@@ -3,14 +3,14 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { Button, IconButton, Tag } from "../../components/controls";
 import { relAgo } from "../../state/format";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { formatFileMention } from "./filesTreeHelpers";
+import { formatFileMention, gitStatusLabel } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { filterDiffByFile } from "./gitGraph";
@@ -24,16 +24,17 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   sessionId: string;
   title: string;
   path: string | null;
+  staged?: boolean;
+  embedded?: boolean;
   repoPrefix?: string;
   diff: string;
   truncated: boolean;
   ignoreWhitespace: boolean;
-  hideIgnoreWhitespace?: boolean;
   onToggleIgnoreWhitespace: () => void;
-  onClose: () => void;
+  onClose?: () => void;
   note?: string | null;
 }) {
-  const { sessionId, path, repoPrefix, diff, truncated, ignoreWhitespace, hideIgnoreWhitespace } =
+  const { sessionId, path, staged, embedded, repoPrefix, diff, truncated, ignoreWhitespace } =
     props;
   const [selection, setSelection] = useState<LineSelection | null>(null);
 
@@ -52,40 +53,43 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   );
 
   return (
-    <div className={chrome.root}>
-      <div className={chrome.paneHeader}>
-        <IconButton title="返回" onClick={props.onClose}>
-          <Icon name="back" size={14} />
-        </IconButton>
-        <PathBreadcrumbs
-          path={props.title}
-          onSelectDir={
-            path && props.title === path && !repoPrefix
-              ? (dir) => openWorkspaceDir(sessionId, dir)
-              : undefined
-          }
-        />
-        {hideIgnoreWhitespace ? null : (
+    <div className={embedded ? chrome.paneFlex : chrome.root}>
+      {embedded ? null : (
+        <div className={chrome.paneHeader}>
+          {props.onClose ? (
+            <IconButton title="返回" onClick={props.onClose}>
+              <Icon name="back" size={14} />
+            </IconButton>
+          ) : null}
+          <PathBreadcrumbs
+            path={props.title}
+            onSelectDir={
+              path && props.title === path && !repoPrefix
+                ? (dir) => openWorkspaceDir(sessionId, dir)
+                : undefined
+            }
+          />
+          {staged ? <Tag accent>已暂存</Tag> : null}
           <IgnoreWsToggle active={ignoreWhitespace} onToggle={props.onToggleIgnoreWhitespace} />
-        )}
-        {path ? (
-          <>
-            <Button size="xs" onClick={() => handleOpenFile(path)}>
-              打开文件
-            </Button>
-            <Button
-              size="xs"
-              onClick={() => {
-                const mention = formatFileMention(path);
-                insertToComposer(sessionId, mention);
-                toast(`已插入引用 ${mention}`, "check");
-              }}
-            >
-              引用
-            </Button>
-          </>
-        ) : null}
-      </div>
+          {path ? (
+            <>
+              <Button size="xs" onClick={() => handleOpenFile(path)}>
+                打开文件
+              </Button>
+              <Button
+                size="xs"
+                onClick={() => {
+                  const mention = formatFileMention(path);
+                  insertToComposer(sessionId, mention);
+                  toast(`已插入引用 ${mention}`, "check");
+                }}
+              >
+                引用
+              </Button>
+            </>
+          ) : null}
+        </div>
+      )}
       {selection ? (
         <ReviewSelectionBar
           sessionId={sessionId}
@@ -250,7 +254,12 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
                 }
                 onClick={() => props.onSelectFile(f.path)}
               >
-                <span className={styles.fileStatus} data-st={f.status}>
+                <span
+                  className={styles.fileStatus}
+                  data-st={f.status}
+                  title={gitStatusLabel(f.status)}
+                  aria-label={gitStatusLabel(f.status)}
+                >
                   {f.status}
                 </span>
                 <span className={layout.truncateFlex}>{f.path}</span>

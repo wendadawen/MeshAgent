@@ -74,15 +74,9 @@ export function ImageZoomView(props: {
   src: string;
   alt: string;
   meta: string;
-  classNames?: {
-    stage?: string;
-    img?: string;
-    meta?: string;
-    lightboxBtn?: string;
-  };
   onOpenLightbox?: () => void;
 }) {
-  const { src, alt, meta, classNames, onOpenLightbox } = props;
+  const { src, alt, meta, onOpenLightbox } = props;
   const [mode, setMode] = useState<"fit" | "actual">("fit");
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -273,7 +267,6 @@ export function ImageZoomView(props: {
 
   const zoomPercent = Math.round(scale * 100);
   const viewportCls = [
-    classNames?.stage ?? "",
     styles.viewport,
     canPan ? styles.viewportPan : "",
     panning ? styles.viewportPanning : "",
@@ -300,21 +293,12 @@ export function ImageZoomView(props: {
           src={src}
           alt={alt}
           draggable={false}
-          className={[
-            classNames?.img ?? "",
-            styles.img,
-            mode === "fit" ? styles.imgFit : styles.imgActual,
-          ]
-            .filter(Boolean)
-            .join(" ")}
+          className={`${styles.img} ${mode === "fit" ? styles.imgFit : styles.imgActual}`}
         />
       </div>
 
       <div className={styles.toolbar} role="toolbar" aria-label="图片缩放工具栏">
-        <span
-          className={classNames?.meta ? `${classNames.meta} ${styles.meta}` : styles.meta}
-          title={meta}
-        >
+        <span className={styles.meta} title={meta}>
           {meta}
         </span>
         <span className={`${styles.divider} ${styles.metaDivider}`} aria-hidden="true" />
@@ -328,15 +312,9 @@ export function ImageZoomView(props: {
         >
           −
         </Button>
-        <Button
-          size="xs"
-          variant="ghost"
-          className={`${styles.pillBtn} ${styles.ratio}`}
-          title="双击或点击切换适应窗口 / 实际尺寸"
-          onClick={toggleFitActual}
-        >
+        <span className={styles.ratio} aria-live="polite">
           {zoomPercent}%
-        </Button>
+        </span>
         <Button
           size="xs"
           variant="ghost"
@@ -365,21 +343,18 @@ export function ImageZoomView(props: {
               ? `${styles.pillBtn} ${styles.pillBtnActive}`
               : styles.pillBtn
           }
+          title="100% 原始尺寸"
           aria-pressed={mode === "actual" && scale === 1}
           onClick={setActual}
         >
-          100%
+          原寸
         </Button>
         {onOpenLightbox ? (
           <>
             <span className={styles.divider} aria-hidden="true" />
             <IconButton
               size="sm"
-              className={
-                classNames?.lightboxBtn
-                  ? `${classNames.lightboxBtn} ${styles.lightboxBtn}`
-                  : styles.lightboxBtn
-              }
+              className={styles.lightboxBtn}
               title="全屏查看图片"
               onClick={onOpenLightbox}
             >

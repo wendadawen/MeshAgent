@@ -375,11 +375,13 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
 
     expect(dispatchBack()).toBe(true);
     await view.findByText("feat: demo");
+    // 历史列表页不再展示无意义的「忽略空白」按钮
+    expect(view.queryByRole("button", { name: "忽略空白" })).toBeNull();
 
-    fireEvent.click(view.getByRole("button", { name: "忽略空白" }));
     fireEvent.click(view.getByText("feat: demo"));
     const fileItems = await view.findAllByText("src/a.ts");
     fireEvent.click(fileItems[0]!);
+    fireEvent.click(await view.findByRole("button", { name: "忽略空白" }));
     await waitFor(() => {
       expect(commitSpy).toHaveBeenCalledWith("s-git", "aaaa1111bbbb2222", "src/a.ts", true);
     });
@@ -444,7 +446,6 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
           dialogType: "prompt",
           message: "输入",
           defaultPrompt: "abc",
-          url: "https://a.test",
         }}
         selectMenu={{
           tabId: "t1",

@@ -186,7 +186,7 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
     Object.defineProperty(img, "naturalWidth", { value: 4000, configurable: true });
     Object.defineProperty(img, "naturalHeight", { value: 3000, configurable: true });
 
-    fireEvent.click(screen.getByRole("button", { name: "100%", pressed: false }));
+    fireEvent.click(screen.getByRole("button", { name: "原寸", pressed: false }));
     expect(stage.getAttribute("data-zoom-mode")).toBe("actual");
 
     fireEvent.pointerDown(stage, { pointerId: 1, button: 0, clientX: 0, clientY: 0 });

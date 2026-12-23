@@ -22,7 +22,8 @@ import {
 import { WebNavBar } from "./WebAddressForm";
 import { WebKeyboardBar } from "./WebKeyboardBar";
 import { WebNativeCard } from "./WebNativeCard";
-import { WebControlBanner, WebOverlayDialogs } from "./WebOverlayDialogs";
+import { WebOverlayDialogs } from "./WebOverlayDialogs";
+import { openLocalUrlInWebTab } from "./openWebUrl";
 import type { AiCursorPulse } from "./webFrameDecoder";
 import { WebStage } from "./WebStage";
 import { useWebOverlays } from "./useWebOverlays";
@@ -432,13 +433,24 @@ export function WebTab(props: {
     return observeElementResize(stageRef.current, () => void syncViewport(), 220);
   }, [hubId, connected, nativeMode, target?.id, syncViewport]);
 
+  const openingUrlRef = useRef(false);
   const goToUrl = async () => {
     const scope = captureScope();
-    const curTarget = liveRef.current.target;
-    if (!scope || !curTarget) return;
+    if (!scope) return;
     const url = normalizeWebUrl(urlInput);
     if (!url) return;
     setUrlInput(url);
+    const curTarget = liveRef.current.target;
+    if (!curTarget) {
+      if (openingUrlRef.current) return;
+      openingUrlRef.current = true;
+      try {
+        await openLocalUrlInWebTab(scope.sessionId, url);
+      } finally {
+        openingUrlRef.current = false;
+      }
+      return;
+    }
     if (nativeMode) {
       await openNativeWindow({ kind: "goto", url });
       return;
@@ -514,12 +526,6 @@ export function WebTab(props: {
         onToggleKeyboard={() => setShowKeyboard((v) => !v)}
       />
 
-      <WebControlBanner
-        visible={connected}
-        holder={overlays.controlHolder}
-        onRelease={() => void overlays.toggleControl()}
-      />
-
       <div className={styles.stageShell}>
         {nativeMode && target ? (
           <WebNativeCard
@@ -535,7 +541,6 @@ export function WebTab(props: {
               stageRef={stageRef}
               attachedTabRef={attachedTabRef}
               agentPointerSinkRef={agentPointerSinkRef}
-              onFirstPaint={markFrameReceived}
               onFrameDecoded={markFrameReceived}
               frameSinkRef={frameSinkRef}
               scopeKey={stageScopeKey}

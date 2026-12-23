@@ -19,20 +19,25 @@ interface CompactFolderNode {
 
 const GIT_STATUS_LABEL: Record<string, string> = {
   M: "已修改",
-  A: "已暂存新增",
-  U: "未跟踪新文件",
-  R: "已重命名",
+  A: "新增",
+  U: "未跟踪",
+  "?": "未跟踪",
+  R: "重命名",
   D: "已删除",
   C: "合并冲突",
 };
 
 const MAX_COMPACT_CHAIN = 8;
 
+export function gitStatusLabel(code: string, staged?: boolean): string {
+  const base = GIT_STATUS_LABEL[code] ?? "已变更";
+  return staged ? `${base}（已暂存）` : base;
+}
+
 export function gitStatusTitle(entry: FileEntry): string {
   if (!entry.git_status) return "";
   if (entry.is_dir) return `目录内含${GIT_STATUS_LABEL[entry.git_status] ?? "未提交改动"}`;
-  const base = GIT_STATUS_LABEL[entry.git_status] ?? "未提交改动";
-  return entry.git_staged ? `${base}（已暂存）` : base;
+  return gitStatusLabel(entry.git_status, entry.git_staged);
 }
 
 export function filterVisibleEntries(

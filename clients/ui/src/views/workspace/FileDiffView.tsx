@@ -66,7 +66,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   fallbackDiff?: string;
   autoOpened?: boolean;
   ignoreWs?: boolean;
-  onIgnoreWsChange?: (next: boolean) => void;
   onFallbackStateChange?: (isFallback: boolean) => void;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
@@ -82,8 +81,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
     gitHeadSha,
     fallbackDiff,
     autoOpened = false,
-    ignoreWs: controlledIgnoreWs,
-    onIgnoreWsChange,
+    ignoreWs = false,
     onFallbackStateChange,
     onEmptyAutoFallback,
     onSwitchToSource,
@@ -91,15 +89,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   } = props;
   const hubId = useMesh((s) => s.hubId);
   const [scopeMode, setScopeMode] = useState<GitDiffScope>("auto");
-  const [localIgnoreWs, setLocalIgnoreWs] = useState(false);
-  const ignoreWs = controlledIgnoreWs ?? localIgnoreWs;
-  const setIgnoreWs = useCallback(
-    (next: boolean) => {
-      if (onIgnoreWsChange) onIgnoreWsChange(next);
-      else setLocalIgnoreWs(next);
-    },
-    [onIgnoreWsChange],
-  );
   const [retryTick, setRetryTick] = useState(0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [state, setState] = useState<DiffState>({
@@ -117,7 +106,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   useEffect(() => {
     setScopeMode("auto");
-    setLocalIgnoreWs(false);
   }, [path, gitBaseSha, gitHeadSha]);
 
   useEffect(() => {
@@ -291,6 +279,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
               </>
             ) : null}
             {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+            {ignoreWs && !state.fromTurnFallback ? (
+              <span className={chrome.miniChip}>已忽略空白</span>
+            ) : null}
           </div>
           <div className={diffStyles.metaRight}>
             {showDualScope ? (
@@ -319,11 +310,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
                 onClick={() => openWorkspaceCommit(sessionId, commit.sha, path)}
               >
                 查看提交
-              </Button>
-            ) : null}
-            {ignoreWs && !state.fromTurnFallback ? (
-              <Button size="xs" variant="ghost" onClick={() => setIgnoreWs(false)}>
-                已忽略空白
               </Button>
             ) : null}
           </div>

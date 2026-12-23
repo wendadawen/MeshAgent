@@ -26,11 +26,9 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   sessionId: string;
   selection: LineSelection;
   onClear: () => void;
-  onExitFullscreen?: () => void;
 }) {
-  const { sessionId, selection, onClear, onExitFullscreen } = props;
-  const ctxExitFullscreen = useContext(FullscreenExitContext);
-  const exitFullscreen = onExitFullscreen ?? ctxExitFullscreen;
+  const { sessionId, selection, onClear } = props;
+  const exitFullscreen = useContext(FullscreenExitContext);
   const hubId = useMesh((s) => s.hubId);
   const narrow = useNarrow();
   const ime = useCompositionGuard();
@@ -121,13 +119,9 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   );
 });
 
-export const ReviewBatchDock = memo(function ReviewBatchDock(props: {
-  sessionId: string;
-  onExitFullscreen?: () => void;
-}) {
-  const { sessionId, onExitFullscreen } = props;
-  const ctxExitFullscreen = useContext(FullscreenExitContext);
-  const exitFullscreen = onExitFullscreen ?? ctxExitFullscreen;
+export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId: string }) {
+  const { sessionId } = props;
+  const exitFullscreen = useContext(FullscreenExitContext);
   const hubId = useMesh((s) => s.hubId);
   const items = useReviewAnnotations(sessionId);
   const [expanded, setExpanded] = useState(false);

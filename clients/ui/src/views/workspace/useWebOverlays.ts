@@ -1,16 +1,9 @@
-// 网页实况人机控制权锁与无头 Chrome 弹窗/<select>/文件选择代理状态钩子。
+// 无头 Chrome 弹窗/<select>/文件选择代理与 AI 光标波纹状态钩子。
 
 import { type RefObject, useCallback, useEffect, useState } from "react";
-import type { EventEnvelope, WebControlHolder } from "../../protocol";
+import type { EventEnvelope } from "../../protocol";
 import { reportError } from "../../state/errors";
-import {
-  getWebControl,
-  handleCdpDialog,
-  onWorkspaceEvent,
-  selectCdpOption,
-  setCdpFileInput,
-  setWebControl,
-} from "../../state/workspace";
+import { handleCdpDialog, selectCdpOption, setCdpFileInput } from "../../state/workspace";
 import type { AiCursorPulse } from "./webFrameDecoder";
 import type { ActiveWebDialog, ActiveWebFileChooser, ActiveWebSelect } from "./WebOverlayDialogs";
 
@@ -32,7 +25,6 @@ export function useWebOverlays(opts: {
     targetId,
     agentPointerSinkRef,
   } = opts;
-  const [controlHolder, setControlHolder] = useState<WebControlHolder>("ai");
   const [dialog, setDialog] = useState<ActiveWebDialog | null>(null);
   const [selectMenu, setSelectMenu] = useState<ActiveWebSelect | null>(null);
   const [fileChooser, setFileChooser] = useState<ActiveWebFileChooser | null>(null);
@@ -44,53 +36,12 @@ export function useWebOverlays(opts: {
   }, []);
 
   useEffect(() => {
-    if (!hubId || !connected) {
-      setControlHolder("ai");
-      resetOverlays();
-      return;
-    }
-    let alive = true;
-    void getWebControl(rootOwnerId)
-      .then((state) => {
-        if (alive) setControlHolder(state.holder);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [hubId, connected, rootOwnerId, resetOverlays]);
-
-  // 独立订阅控制权变更事件（与 nativeMode 解耦），保证切到真实 Chrome 窗口模式后状态仍实时同步。
-  useEffect(() => {
-    if (!hubId || !connected) return;
-    return onWorkspaceEvent((env) => {
-      const ev = env.event;
-      if (
-        ev.type === "web_control_changed" &&
-        (ev.state.session_id === rootOwnerId || ev.state.session_id === sessionId)
-      ) {
-        setControlHolder(ev.state.holder);
-      }
-    });
-  }, [hubId, connected, rootOwnerId, sessionId]);
-
-  const toggleControl = useCallback(async () => {
-    if (!hubId || !connected) return;
-    const next: WebControlHolder = controlHolder === "human" ? "ai" : "human";
-    try {
-      const state = await setWebControl(rootOwnerId, next);
-      setControlHolder(state.holder);
-    } catch (err) {
-      reportError(err);
-    }
-  }, [hubId, connected, controlHolder, rootOwnerId]);
+    if (!hubId || !connected) resetOverlays();
+  }, [hubId, connected, resetOverlays]);
 
   const handleOverlayEvent = useCallback(
     (env: EventEnvelope): boolean => {
       const ev = env.event;
-      if (ev.type === "web_control_changed") {
-        return true;
-      }
       if (ev.type === "web_agent_pointer") {
         const sameSession =
           !env.session_id || env.session_id === rootOwnerId || env.session_id === sessionId;
@@ -113,7 +64,6 @@ export function useWebOverlays(opts: {
             dialogType: ev.dialog_type,
             message: ev.message,
             defaultPrompt: ev.default_prompt ?? "",
-            url: ev.url,
           });
         }
         return true;
@@ -176,12 +126,10 @@ export function useWebOverlays(opts: {
   );
 
   return {
-    controlHolder,
     dialog,
     selectMenu,
     fileChooser,
     resetOverlays,
-    toggleControl,
     handleOverlayEvent,
     respondDialog,
     submitSelect,

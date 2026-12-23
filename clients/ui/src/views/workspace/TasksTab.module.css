@@ -25,6 +25,7 @@
 
 .card {
   display: flex;
+  flex: none;
   flex-direction: column;
   border-radius: var(--radius-lg);
   background: var(--color-surface);
@@ -236,6 +237,7 @@
 
 .treeToggle {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   width: 100%;

@@ -5,7 +5,7 @@ import { useCompositionGuard } from "../../components/keys";
 import type { WebCdpNavAction } from "../../state/types";
 import styles from "./WebTab.module.css";
 
-export function WebAddressForm(props: {
+function WebAddressForm(props: {
   value: string;
   disabled?: boolean;
   onChange: (value: string) => void;

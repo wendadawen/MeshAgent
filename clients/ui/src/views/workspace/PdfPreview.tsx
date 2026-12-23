@@ -125,7 +125,7 @@ function applyTextLayerHighlights(
   }
 }
 
-export default function PdfPreview(props: { base64: string; onDownload: () => void }) {
+export default function PdfPreview(props: { base64: string }) {
   const [loaded, setLoaded] = useState<{ data: string; pdf: PDFDocumentProxy } | null>(null);
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
@@ -460,14 +460,16 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       {pdf ? (
         <div className={styles.toolbar}>
           {hasOutline ? (
-            <IconButton
-              size="sm"
+            <Button
+              size="xs"
+              variant={outlineOpen ? "primary" : "ghost"}
               title="文档目录"
-              active={outlineOpen}
+              aria-pressed={outlineOpen}
               onClick={() => setOutlineOpen((v) => !v)}
             >
-              <Icon name="sidebar" size={14} />
-            </IconButton>
+              <Icon name="sidebar" size={13} />
+              目录
+            </Button>
           ) : null}
           <IconButton title="上一页" disabled={page <= 1} onClick={() => changePage(page - 1)}>
             <Icon name="chevR" className={styles.prev} />
@@ -518,9 +520,6 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
             onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
           >
             <Icon name="search" size={13} />
-          </IconButton>
-          <IconButton title="下载 PDF" onClick={props.onDownload}>
-            <Icon name="download" size={14} />
           </IconButton>
         </div>
       ) : null}

@@ -116,7 +116,7 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
       ignoreWhitespace: true,
     });
   });
-  expect(screen.getByRole("button", { name: "已忽略空白" })).toBeTruthy();
+  expect(screen.getByText("已忽略空白")).toBeTruthy();
 
   // 单行选择并 Shift+点击扩展至区间 L2-L3
   fireEvent.click(await screen.findByRole("button", { name: "选择第 2 行" }));

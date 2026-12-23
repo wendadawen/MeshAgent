@@ -4,12 +4,12 @@ import { Fragment, useLayoutEffect, useMemo, useRef } from "react";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import chrome from "./workspaceChrome.module.css";
 
-export interface PathBreadcrumbDir {
+interface PathBreadcrumbDir {
   name: string;
   path: string;
 }
 
-export interface ParsedPathBreadcrumbs {
+interface ParsedPathBreadcrumbs {
   dirs: PathBreadcrumbDir[];
   leaf: string;
 }
@@ -53,7 +53,13 @@ export function PathBreadcrumbs(props: {
 
   if (!clickable) {
     return (
-      <div key={path} ref={scrollRef} className={chrome.monoScroll} title={path}>
+      <div
+        key={path}
+        ref={scrollRef}
+        className={chrome.monoScroll}
+        data-path-breadcrumbs=""
+        title={path}
+      >
         {path}
       </div>
     );
@@ -66,6 +72,7 @@ export function PathBreadcrumbs(props: {
       role="navigation"
       aria-label="文件路径导航"
       className={`${chrome.monoScroll} ${chrome.pathBar}`}
+      data-path-breadcrumbs=""
       title={path}
     >
       {parsed.dirs.map((dir) => (

@@ -13,7 +13,7 @@ import { toast, useMesh } from "../../state/store";
 import { copyText, insertToComposer } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
-import { formatFileMention } from "./filesTreeHelpers";
+import { formatFileMention, gitStatusLabel } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
@@ -88,7 +88,12 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         onSelectDir={props.isExternal ? undefined : props.onSelectDir}
       />
       {props.gitStatus && !props.isExternal && !props.deleted ? (
-        <span className={styles.gitChip} data-git={props.gitStatus}>
+        <span
+          className={styles.gitChip}
+          data-git={props.gitStatus}
+          title={gitStatusLabel(props.gitStatus)}
+          aria-label={gitStatusLabel(props.gitStatus)}
+        >
           {props.gitStatus}
         </span>
       ) : null}
@@ -102,7 +107,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             aria-label="上一个变更文件"
             onClick={() => props.onStepReview?.(-1)}
           >
-            <Icon name="back" size={12} />
+            <Icon name="chevR" size={12} className={diffStyles.reviewPrev} />
           </IconButton>
           <span className={diffStyles.reviewStepCount}>
             {review.index + 1} / {review.files.length}

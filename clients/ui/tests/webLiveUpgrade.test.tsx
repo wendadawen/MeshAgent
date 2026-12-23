@@ -57,35 +57,15 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
     vi.unstubAllGlobals();
   });
 
-  it("顶栏不常驻「我来接管」按钮，收到人工接管态事件时展示横幅并支持一键交还", async () => {
+  it("彻底移除网页接管死管道：不渲染「我来接管」且不发 web_control_get 请求", async () => {
     const target = makeTarget("page-lock", "控制锁测试页", "https://example.com");
     syncWebTabs(session.id, 9222, [target], target.id);
     const view = render(<BoundWebTab session={session} />);
     await waitFor(() => expect(attachedTabId).not.toBe(""));
 
     expect(view.queryByRole("button", { name: "我来接管" })).toBeNull();
-
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 0,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
-          type: "web_control_changed",
-          state: { session_id: session.id, holder: "human", updated_at: Date.now() },
-        },
-      });
-    });
-    expect((await view.findByRole("status")).textContent).toContain("AI 写操作已暂停");
-
-    fireEvent.click(await view.findByRole("button", { name: "一键交还" }));
-    await waitFor(() => {
-      expect(cmds).toContainEqual({
-        type: "web_control_set",
-        session_id: session.id,
-        holder: "ai",
-      });
-    });
+    expect(view.queryByRole("status")).toBeNull();
+    expect(cmds.some((c) => c.type === "web_control_get")).toBe(false);
   });
 
   it("代理无头 JS prompt/confirm 弹窗并回传结果", async () => {

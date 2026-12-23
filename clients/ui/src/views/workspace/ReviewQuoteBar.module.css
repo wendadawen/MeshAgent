@@ -1,5 +1,6 @@
 .selectionBar {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 6px;
   padding: 6px 10px;
@@ -61,6 +62,7 @@
 
 .dock {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 4px;
   padding: 6px 10px;
@@ -94,6 +96,7 @@
 
 .dockItem {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   padding: 3px 6px;
@@ -104,6 +107,10 @@
 
 .dockItemLoc {
   flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   color: var(--color-accent);
 }

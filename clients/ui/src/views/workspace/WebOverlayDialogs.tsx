@@ -5,12 +5,7 @@ import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
-import type {
-  WebControlHolder,
-  WebDialogKind,
-  WebFileChooserMode,
-  WebSelectOption,
-} from "../../protocol";
+import type { WebDialogKind, WebFileChooserMode, WebSelectOption } from "../../protocol";
 import styles from "./WebOverlayDialogs.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -19,7 +14,6 @@ export interface ActiveWebDialog {
   dialogType: WebDialogKind;
   message: string;
   defaultPrompt: string;
-  url: string;
 }
 
 export interface ActiveWebSelect {
@@ -53,22 +47,6 @@ const DIALOG_LABELS: Record<WebDialogKind, string> = {
   prompt: "页面输入",
   beforeunload: "离开确认",
 };
-
-export function WebControlBanner(props: {
-  visible: boolean;
-  holder: WebControlHolder;
-  onRelease: () => void;
-}) {
-  if (!props.visible || props.holder !== "human") return null;
-  return (
-    <div className={styles.controlBanner} role="status">
-      <span>你已接管控制权，AI 写操作已暂停（只读观察正常）</span>
-      <Button size="sm" variant="ghost" onClick={props.onRelease}>
-        一键交还
-      </Button>
-    </div>
-  );
-}
 
 export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   const {

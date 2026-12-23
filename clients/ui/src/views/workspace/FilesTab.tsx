@@ -506,8 +506,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             </IconButton>
           ) : null}
           <IconButton
-            active={!showHidden}
-            aria-pressed={!showHidden}
+            active={showHidden}
+            aria-pressed={showHidden}
             title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
             onClick={() => setShowHidden((v) => !v)}
           >

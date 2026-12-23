@@ -7,6 +7,7 @@
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  container-type: inline-size;
   background: var(--color-surface-sub);
 }
 
@@ -61,6 +62,8 @@
   align-items: center;
   gap: 2px;
   max-width: calc(100% - 24px);
+  overflow-x: auto;
+  scrollbar-width: none;
   padding: 4px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-full);
@@ -83,6 +86,7 @@
 }
 
 .toolbar .stepBtn {
+  flex: none;
   width: 28px;
   height: 28px;
   min-width: 28px;
@@ -97,6 +101,7 @@
 }
 
 .toolbar .pillBtn {
+  flex: none;
   height: 28px;
   min-height: 28px;
   padding: 0 9px;
@@ -105,6 +110,7 @@
   box-shadow: none;
   font-size: var(--fs-sm);
   color: var(--color-text-2);
+  white-space: nowrap;
 }
 
 .toolbar .pillBtnActive {
@@ -114,17 +120,30 @@
 }
 
 .toolbar .ratio {
-  min-width: 44px;
-  padding: 0 6px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 42px;
+  padding: 0 4px;
   font-family: var(--font-mono);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
   color: var(--color-text);
+  white-space: nowrap;
 }
 
 .toolbar .lightboxBtn {
+  flex: none;
   width: 28px;
   height: 28px;
   border-radius: var(--radius-full);
+}
+
+@media (hover: hover) {
+  .toolbar::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -146,6 +165,13 @@
   margin: 0 2px;
   background: var(--color-line);
   flex: none;
+}
+
+@container (max-width: 380px) {
+  .toolbar .meta,
+  .metaDivider {
+    display: none;
+  }
 }
 
 @media (max-width: 959px) {

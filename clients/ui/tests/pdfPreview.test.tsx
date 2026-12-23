@@ -88,10 +88,7 @@ describe("Android PDF 内嵌预览", () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
       () => ({ drawImage: draw }) as unknown as CanvasRenderingContext2D,
     );
-    const download = vi.fn();
-    const { getByTitle, getByLabelText, unmount } = render(
-      <PdfPreview base64="AA==" onDownload={download} />,
-    );
+    const { getByTitle, getByLabelText, unmount } = render(<PdfPreview base64="AA==" />);
 
     await waitFor(() => expect(pdfMock.finish.has(1)).toBe(true));
     await act(async () => pdfMock.finish.get(1)?.());
@@ -104,8 +101,6 @@ describe("Android PDF 内嵌预览", () => {
     expect(getByLabelText("PDF 第 2 页").hasAttribute("hidden")).toBe(false);
     expect(draw).toHaveBeenCalledTimes(2);
 
-    fireEvent.click(getByTitle("下载 PDF"));
-    expect(download).toHaveBeenCalledOnce();
     const canvasEl = getByLabelText("PDF 第 2 页") as HTMLCanvasElement;
     expect(canvasEl.width).toBeGreaterThan(0);
     unmount();
@@ -124,7 +119,7 @@ describe("Android PDF 内嵌预览", () => {
       () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
     );
 
-    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    const view = render(<PdfPreview base64="JVBERi0=" />);
     await view.findByText("1 / 2");
     const textLayerEl = view.getByLabelText("PDF 可选文本层");
     await waitFor(() => {
@@ -144,7 +139,7 @@ describe("Android PDF 内嵌预览", () => {
     expect(spans[0]?.className).toContain("textHitActive");
     expect(spans[1]?.className).toContain("textHitActive");
 
-    view.rerender(<PdfPreview base64="JVBERi0x" onDownload={() => {}} />);
+    view.rerender(<PdfPreview base64="JVBERi0x" />);
     await waitFor(() => expect(view.queryByLabelText("在 PDF 中查找")).toBeNull());
   });
 
@@ -155,7 +150,7 @@ describe("Android PDF 内嵌预览", () => {
       () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
     );
 
-    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    const view = render(<PdfPreview base64="JVBERi0=" />);
     const outlineBtn = await view.findByTitle("文档目录");
     fireEvent.click(outlineBtn);
     expect(view.getByLabelText("PDF 目录大纲")).toBeTruthy();

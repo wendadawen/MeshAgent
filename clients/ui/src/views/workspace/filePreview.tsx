@@ -349,9 +349,6 @@ export function FilePreviewPane(props: {
       : isSvgType && file.data_base64
         ? `data:image/svg+xml;base64,${file.data_base64}`
         : svgBlobUrl;
-  const svgInlineHref = hasSvgInline
-    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(file.content)}`
-    : null;
 
   const handleDownload = () => {
     void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
@@ -482,7 +479,6 @@ export function FilePreviewPane(props: {
             fallbackDiff={props.fallbackDiff}
             autoOpened={diffAutoOpened}
             ignoreWs={ignoreWs}
-            onIgnoreWsChange={setIgnoreWs}
             onFallbackStateChange={(isFallback) => setCanToggleIgnoreWs(!isFallback)}
             onEmptyAutoFallback={handleEmptyDiffFallback}
             onSwitchToSource={handleSwitchToSource}
@@ -491,7 +487,7 @@ export function FilePreviewPane(props: {
         </FullscreenExitContext.Provider>
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
-          <PdfPreview base64={file.data_base64} onDownload={handleDownload} />
+          <PdfPreview base64={file.data_base64} />
         </Suspense>
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
@@ -500,13 +496,6 @@ export function FilePreviewPane(props: {
           src={imgSrc}
           alt={file.path}
           meta={`${isSvg ? "SVG" : file.mime_type} · ${formatBytes(file.size)}`}
-          classNames={{
-            stage: styles.imageStage,
-            img: styles.imagePreview,
-            meta: styles.imageMeta,
-            lightboxBtn: styles.imageBtn,
-          }}
-          onOpenLightbox={() => openLightbox(isSvg ? (svgInlineHref ?? imgSrc) : imgSrc)}
         />
       ) : file.binary ? (
         <div className={chrome.paneEmpty}>

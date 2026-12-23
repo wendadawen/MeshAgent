@@ -1,6 +1,6 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -19,51 +19,16 @@ import { clearGitCommitRequest, openWorkspaceFile } from "../../state/ui";
 import { useMesh } from "../../state/store";
 import { useHubSlotGuard, useNow } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
+import { gitStatusLabel } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
-import { GitModeBar } from "./GitHeaderExtras";
-import { buildBranchGroups, layoutGitGraph, type GraphRow } from "./gitGraph";
+import { CommitRail, GitModeBar } from "./GitHeaderExtras";
+import { buildBranchGroups, layoutGitGraph } from "./gitGraph";
 import layout from "../../components/layout.module.css";
 import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const EMPTY_REFS: readonly string[] = [];
-const LANE_W = 12;
-const ROW_VIEW_H = 24;
-const laneX = (lane: number) => 6 + lane * LANE_W;
-
-const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
-  const width = row.columns * LANE_W;
-  const x = laneX(row.lane);
-  const merge = row.commit.parents.length > 1;
-  return (
-    <svg
-      className={styles.graphSvg}
-      width={width}
-      height={ROW_VIEW_H}
-      viewBox={`0 0 ${width} ${ROW_VIEW_H}`}
-      aria-hidden="true"
-    >
-      {row.edges.map(({ from, to, color, part }, i) => {
-        const a = laneX(from);
-        const b = laneX(to);
-        const start = part === "out" ? 12 : 0;
-        const end = part === "in" ? 12 : ROW_VIEW_H;
-        const d =
-          a === b
-            ? `M${a} ${start}V${end}`
-            : part === "in"
-              ? `M${a} 0 Q${a} 12 ${b} 12`
-              : `M${a} 12 Q${b} 12 ${b} ${ROW_VIEW_H}`;
-        return <path key={i} d={d} data-track={color} />;
-      })}
-      <g data-track={row.color}>
-        <circle cx={x} cy={12} r={merge ? 4.5 : 4} className={merge ? styles.merge : styles.node} />
-        {merge ? <circle cx={x} cy={12} r={1.9} fill="currentColor" /> : null}
-      </g>
-    </svg>
-  );
-});
 
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
@@ -88,7 +53,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const [branchDiff, setBranchDiff] = useState<{
     current_branch: string | null;
     base_ref: string | null;
-    files: GitCommitDetail["files"];
     diff: string;
     truncated: boolean;
     note?: string | null;
@@ -176,7 +140,15 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       setLoadingBranchDiff(true);
       try {
         const res = await loadGitBranchDiff(session.id, null, undefined, ws);
-        if (alive()) setBranchDiff(res);
+        if (alive()) {
+          setBranchDiff({
+            current_branch: res.current_branch,
+            base_ref: res.base_ref,
+            diff: res.diff,
+            truncated: res.truncated,
+            note: res.note,
+          });
+        }
       } catch (err) {
         if (alive()) reportError(err);
       } finally {
@@ -296,7 +268,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       });
       if (alive()) {
         setDirtyDiff({
-          title: file ? `${file.staged ? "已暂存 · " : ""}${file.path}` : "全部未提交改动",
+          title: file ? file.path : "全部未提交改动",
           path: file?.path ?? null,
           staged: Boolean(file?.staged),
           diff: res.diff,
@@ -371,6 +343,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           sessionId={session.id}
           title={dirtyDiff.title}
           path={dirtyDiff.path}
+          staged={dirtyDiff.staged}
           repoPrefix={graph?.repo_prefix}
           diff={dirtyDiff.diff}
           truncated={dirtyDiff.truncated}
@@ -399,32 +372,44 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       ) : null}
       <div hidden={showingSub} className={`${chrome.root} ${styles.gitRoot}`}>
         <div className={`${chrome.paneHeader} ${styles.gitHeader}`}>
-          <div className={styles.branchSelect}>
-            <SearchableSelect
-              value={selectedBranch}
-              groups={branchGroups}
-              icon="branch"
-              sheetTitle="切换分支"
-              wide
-              searchPlaceholder="搜索分支…"
-              emptyText="没有匹配的分支"
-              onChange={(v) => {
-                guard.invalidate("detail");
-                setLoadingDetail(false);
-                setSelectedBranch(v);
-                setLimit(80);
-              }}
-            />
-          </div>
-          {graph && graph.dirty_files.length > 0 ? (
-            <button
-              type="button"
-              className={dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip}
-              onClick={() => setDirtyOpen((v) => !v)}
-            >
-              {graph.dirty_files.length} 项未提交
-            </button>
-          ) : null}
+          {viewMode === "branch" ? (
+            <span className={chrome.monoTrunc}>
+              {branchDiff?.base_ref
+                ? `${branchDiff.base_ref}...${branchDiff.current_branch ?? "HEAD"}`
+                : "分支总改动"}
+            </span>
+          ) : (
+            <>
+              <div className={styles.branchSelect}>
+                <SearchableSelect
+                  value={selectedBranch}
+                  groups={branchGroups}
+                  icon="branch"
+                  sheetTitle="切换分支"
+                  wide
+                  searchPlaceholder="搜索分支…"
+                  emptyText="没有匹配的分支"
+                  onChange={(v) => {
+                    guard.invalidate("detail");
+                    setLoadingDetail(false);
+                    setSelectedBranch(v);
+                    setLimit(80);
+                  }}
+                />
+              </div>
+              {graph && graph.dirty_files.length > 0 ? (
+                <button
+                  type="button"
+                  className={
+                    dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip
+                  }
+                  onClick={() => setDirtyOpen((v) => !v)}
+                >
+                  {graph.dirty_files.length} 项未提交
+                </button>
+              ) : null}
+            </>
+          )}
           <IconButton
             title="刷新"
             onClick={() => {
@@ -455,13 +440,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   : "分支总改动"
               }
               path={null}
+              embedded
               repoPrefix={graph?.repo_prefix}
               diff={branchDiff.diff}
               truncated={branchDiff.truncated}
               ignoreWhitespace={ignoreWs}
-              hideIgnoreWhitespace
               onToggleIgnoreWhitespace={() => setIgnoreWs((v) => !v)}
-              onClose={() => setViewMode("history")}
               note={branchDiff.note}
             />
           ) : (
@@ -506,7 +490,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         className={styles.fileRow}
                         onClick={() => void openDirtyDiff(f)}
                       >
-                        <span className={styles.fileStatus} data-st={f.status}>
+                        <span
+                          className={styles.fileStatus}
+                          data-st={f.status}
+                          title={gitStatusLabel(f.status, f.staged)}
+                          aria-label={gitStatusLabel(f.status, f.staged)}
+                        >
                           {f.status}
                         </span>
                         <span className={layout.truncateFlex}>{f.path}</span>

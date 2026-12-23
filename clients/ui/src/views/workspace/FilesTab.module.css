@@ -60,7 +60,7 @@
   gap: 5px;
   align-items: center;
   width: 100%;
-  min-height: 28px;
+  height: calc(28px * var(--fz));
   padding: 0 8px 0 calc(8px + var(--tree-d, 0) * 12px);
   border-radius: var(--radius-sm);
   text-align: left;
@@ -127,7 +127,7 @@
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .row {
-    min-height: 36px;
+    height: calc(36px * var(--fz));
     font-size: var(--fs-ui);
   }
 
@@ -235,12 +235,18 @@
 .previewHead {
   display: flex;
   flex: none;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   align-items: center;
   min-height: 44px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
+}
+
+.previewHead [data-path-breadcrumbs] {
+  flex: 1 1 120px;
+  min-width: 80px;
 }
 
 .moreAnchor {
@@ -305,39 +311,6 @@
   min-height: 0;
   overflow: auto;
   padding: 14px 16px;
-}
-
-.imageStage {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  min-height: 0;
-  overflow: auto;
-  padding: 16px;
-}
-
-.imageBtn {
-  max-width: 100%;
-  border-radius: var(--radius-md);
-  cursor: zoom-in;
-}
-
-.imagePreview {
-  display: block;
-  max-width: 100%;
-  max-height: 65vh;
-  border-radius: var(--radius-md);
-  box-shadow: 0 0 0 1px var(--color-line);
-  background: var(--color-surface-sub);
-}
-
-.imageMeta {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
 }
 
 .tableWrap {

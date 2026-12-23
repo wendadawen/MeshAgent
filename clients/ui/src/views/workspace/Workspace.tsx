@@ -329,29 +329,31 @@ const Panel = memo(
                         <Icon name="globe" size={14} />
                         <span className={styles.tabLabel}>{t.title}</span>
                       </button>
-                      {t.cdpTarget ? (
-                        <button
-                          type="button"
-                          className={styles.tabClose}
-                          aria-label={`关闭 ${t.title}`}
-                          onClick={() => handleCloseTab(t)}
-                        >
-                          <Icon name="x" size={11} />
-                        </button>
-                      ) : null}
+                      <button
+                        type="button"
+                        className={styles.tabClose}
+                        aria-label={`关闭 ${t.title}`}
+                        onClick={() => handleCloseTab(t)}
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
                     </div>
                   );
                 })}
               </div>
             ) : null}
             <div className={styles.addTabWrap}>
-              <IconButton
+              <button
+                type="button"
+                className={styles.addWebBtn}
                 title="新建网页标签"
+                aria-label="新建网页标签"
                 disabled={!connected || creatingWeb}
                 onClick={() => void handleNewWebTab()}
               >
-                <Icon name="plus" size={14} />
-              </IconButton>
+                <Icon name="globe" size={13} />
+                <Icon name="plus" size={11} />
+              </button>
               {panel.tabs.length > 0 ? (
                 <IconButton
                   title="关闭全部网页并退出浏览器"

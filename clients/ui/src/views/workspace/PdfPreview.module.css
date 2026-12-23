@@ -35,6 +35,7 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  container-type: inline-size;
 }
 
 .outline {
@@ -45,6 +46,16 @@
   border-right: 1px solid var(--color-line);
   background: var(--color-surface);
   padding: var(--space-2) 0;
+}
+
+@container (max-width: 480px) {
+  .outline {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 2;
+    max-width: min(260px, 82%);
+    box-shadow: var(--shadow-float);
+  }
 }
 
 .outlineTitle {

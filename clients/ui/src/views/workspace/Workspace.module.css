@@ -48,6 +48,30 @@
   margin-left: 2px;
 }
 
+.addWebBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: var(--radius-full);
+  color: var(--color-text-3);
+  transition:
+    background-color 0.14s var(--ease-spring),
+    color 0.14s var(--ease-spring);
+}
+
+.addWebBtn:disabled {
+  opacity: 0.45;
+}
+
+.addWebBtn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -1px;
+}
+
 .panelActions {
   display: flex;
   flex: none;
@@ -104,7 +128,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .tab:hover {
+  .tab:hover,
+  .addWebBtn:hover:not(:disabled) {
     background: var(--color-hover);
     color: var(--color-text);
   }
@@ -172,6 +197,11 @@
     height: 34px;
     padding: 0 12px;
     font-size: var(--fs-body);
+  }
+
+  .addWebBtn {
+    height: 32px;
+    padding: 0 8px;
   }
 
   .tabClose {

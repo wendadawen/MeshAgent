@@ -380,7 +380,7 @@ describe("PdfPreview 文本层、跨页搜索与目录大纲交互", () => {
       destroy: () => Promise.resolve(),
     });
 
-    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    const view = render(<PdfPreview base64="JVBERi0=" />);
     const scrollEl = view.container.querySelector("[aria-busy]") as HTMLElement;
     Object.defineProperty(scrollEl, "clientWidth", { value: 400, configurable: true });
 
@@ -419,7 +419,7 @@ describe("PdfPreview 文本层、跨页搜索与目录大纲交互", () => {
       destroy: () => Promise.resolve(),
     });
 
-    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    const view = render(<PdfPreview base64="JVBERi0=" />);
     await view.findByText("1 / 1");
     expect(view.queryByTitle("文档目录")).toBeNull();
   });

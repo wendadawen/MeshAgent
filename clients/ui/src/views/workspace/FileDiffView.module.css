@@ -76,7 +76,7 @@
   background: var(--color-surface);
   color: var(--color-text);
   font-weight: 560;
-  box-shadow: 0 1px 2px var(--color-shadow-xs);
+  box-shadow: var(--shadow-1);
 }
 
 .reviewNav {
@@ -98,14 +98,18 @@
   white-space: nowrap;
 }
 
+.reviewPrev {
+  transform: rotate(180deg);
+}
+
 .deletedChip {
   flex: none;
   padding: 1px 6px;
   border-radius: var(--radius-sm);
-  background: var(--color-danger-soft);
+  background: var(--color-err-soft);
   font-size: var(--fs-2xs);
   font-weight: 600;
-  color: var(--color-danger-fg);
+  color: var(--color-err-fg);
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {

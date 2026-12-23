@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type DragEvent,
   type MouseEvent,
   type RefObject,
@@ -12,6 +13,7 @@ import {
 import { Icon } from "../../components/Icon";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
 import { formatBytes } from "../../state/format";
+import { usePrefs } from "../../state/prefs";
 import type { FileEntry } from "../../state/types";
 import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
 import {
@@ -28,8 +30,35 @@ import chrome from "./workspaceChrome.module.css";
 type CompactFolderResult = ReturnType<typeof resolveCompactFolderChain>;
 
 const VIRTUAL_THRESHOLD = 80;
-const ROW_HEIGHT = 28;
+const DESKTOP_ROW_HEIGHT = 28;
+const MOBILE_ROW_HEIGHT = 36;
+const TOUCH_ROW_QUERY = "(max-width: 959px), (hover: none), (pointer: coarse)";
 const OVERSCAN_ROWS = 20;
+
+function readFontScale(fallback: number): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return fallback;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--fz").trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(3, Math.max(0.5, parsed)) : fallback;
+}
+
+function useTreeRowHeight(): number {
+  const fontScalePref = usePrefs((s) => s.fontScale);
+  const [touchRow, setTouchRow] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.(TOUCH_ROW_QUERY).matches),
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(TOUCH_ROW_QUERY);
+    setTouchRow(media.matches);
+    const onChange = (e: MediaQueryListEvent) => setTouchRow(e.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  return (touchRow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT) * readFontScale(fontScalePref);
+}
 
 type FlatTreeNode =
   | {
@@ -143,6 +172,7 @@ export function FileTree(props: {
     e.preventDefault();
     onContextMenu(entry, e.clientX, e.clientY);
   };
+  const rowHeight = useTreeRowHeight();
   const icons = useSymbolIcons();
   const rootEntries = tree[""];
   const nodes = useMemo(
@@ -165,13 +195,13 @@ export function FileTree(props: {
     const scroller = scrollRef?.current;
     if (!scroller) return;
     scrolledTickRef.current = focusDir.tick;
-    scroller.scrollTop = Math.max(0, (focusIdx - 1) * ROW_HEIGHT);
-  }, [isVisible, focusDir, focusIdx, scrollRef]);
+    scroller.scrollTop = Math.max(0, (focusIdx - 1) * rowHeight);
+  }, [isVisible, focusDir, focusIdx, rowHeight, scrollRef]);
 
   const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
     useVirtualWindow({
       count: nodes.length,
-      rowHeight: ROW_HEIGHT,
+      rowHeight,
       threshold: VIRTUAL_THRESHOLD,
       overscan: OVERSCAN_ROWS,
       resolveScroller: () => scrollRef?.current ?? null,
@@ -260,6 +290,7 @@ export function FileTree(props: {
                   <span
                     className={styles.gitDot}
                     data-git={compact.gitStatus}
+                    title={statusTitle}
                     aria-label={statusTitle}
                   />
                 ) : null}
@@ -304,6 +335,7 @@ export function FileTree(props: {
                 <span
                   className={styles.gitBadge}
                   data-git={entry.git_status}
+                  title={statusTitle}
                   aria-label={statusTitle}
                 >
                   {entry.git_status}
