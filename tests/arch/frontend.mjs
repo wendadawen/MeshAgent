@@ -134,6 +134,15 @@ function inspectCssFile(content, relPath, fail) {
       fail("css-token", `${relPath} 禁止将圆角变量 var(--radius-*) 用作间距/边距`);
     }
   }
+  const unquoted = clean.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+  const declaredVars = new Set();
+  for (const [, name] of unquoted.matchAll(/(?:^|[;{\s])(--[A-Za-z0-9_-]+)\s*:/gm)) {
+    declaredVars.add(name);
+  }
+  const bareVarRefs = new Set();
+  for (const [, name] of unquoted.matchAll(/\bvar\(\s*(--[A-Za-z0-9_-]+)\s*\)/g)) {
+    bareVarRefs.add(name);
+  }
   const defined = new Set();
   const scan = (text, safe, collectClasses) => {
     for (const { header, body } of parseCssBlocks(text)) {
@@ -158,7 +167,7 @@ function inspectCssFile(content, relPath, fail) {
     }
   };
   scan(clean, false, true);
-  return defined;
+  return { defined, declaredVars, bareVarRefs };
 }
 
 // ---------- TypeScript AST 检查（类型纪律、层级、Zustand、样式与调用） ----------
@@ -383,9 +392,17 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
 
   const moduleCssFiles = [];
   const cssClasses = new Map();
+  const definedCssVars = new Set();
+  const cssVarRefs = new Map();
   for (const file of walkFiles(uiSrc, (f) => f.endsWith(".css"))) {
     const r = rel(file);
-    const defined = inspectCssFile(fs.readFileSync(file, "utf8"), r, fail);
+    const { defined, declaredVars, bareVarRefs } = inspectCssFile(
+      fs.readFileSync(file, "utf8"),
+      r,
+      fail,
+    );
+    for (const v of declaredVars) definedCssVars.add(v);
+    if (bareVarRefs.size > 0) cssVarRefs.set(r, bareVarRefs);
     if (r.endsWith(".module.css")) {
       moduleCssFiles.push(file);
       cssClasses.set(path.resolve(file), defined);
@@ -473,8 +490,20 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         }
       } else if (ts.isJsxAttribute(node) && r.endsWith(".tsx") && ts.isIdentifier(node.name) && node.name.text === "style") {
         fail("ui-no-inline-style", `${r} 禁止内联 style 属性，请使用 CSS Modules`);
-      } else if (r.endsWith(".tsx") && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && /#[0-9a-fA-F]{3,8}\b/.test(node.text)) {
-        fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
+      } else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        if (r.endsWith(".tsx") && /#[0-9a-fA-F]{3,8}\b/.test(node.text)) {
+          fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
+        }
+        if (
+          /^--[A-Za-z0-9_-]+$/.test(node.text) &&
+          !(
+            ts.isCallExpression(node.parent) &&
+            ts.isPropertyAccessExpression(node.parent.expression) &&
+            node.parent.expression.name.text === "getPropertyValue"
+          )
+        ) {
+          definedCssVars.add(node.text);
+        }
       } else if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
         const obj = node.expression.text;
         const prop = node.name.text;
@@ -514,6 +543,13 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   }
 
   checkStateAcyclic(stateEdges, fail);
+
+  for (const [r, refs] of cssVarRefs) {
+    const missing = [...refs].filter((v) => !definedCssVars.has(v));
+    if (missing.length > 0) {
+      fail("css-token-defined", `${r} 引用了未定义的 CSS 变量: ${missing.join(", ")}`);
+    }
+  }
 
   for (const cssFile of moduleCssFiles) {
     const abs = path.resolve(cssFile);
