@@ -48,7 +48,13 @@ export function QuotaBuckets(props: {
               </span>
             </div>
             {rem !== null ? (
-              <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={props.lowAt} />
+              <ProgressBar
+                percent={rem}
+                variant="meter"
+                tone="remaining"
+                warnAt={props.lowAt}
+                errAt={props.zeroAt}
+              />
             ) : null}
             {item.detail ? <div className={styles.detail}>{item.detail}</div> : null}
             {item.resetText ? <div className={styles.reset}>{item.resetText}</div> : null}

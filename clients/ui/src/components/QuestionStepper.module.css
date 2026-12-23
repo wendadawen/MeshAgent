@@ -17,20 +17,26 @@
 }
 
 .counter {
+  flex: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-weight: 600;
   color: var(--color-accent);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dots {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .dot {
+  flex: none;
   width: 8px;
   height: 8px;
   padding: 0;
@@ -198,9 +204,6 @@
 
   .dots {
     gap: 0;
-    min-width: 0;
-    max-width: 100%;
-    overflow-x: auto;
   }
 
   .dot {

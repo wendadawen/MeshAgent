@@ -2,6 +2,7 @@
 
 .tool,
 .group {
+  flex: none;
   min-width: 0;
   background: transparent;
 }
@@ -328,6 +329,7 @@
 }
 
 .groupHint {
+  flex: none;
   align-self: flex-start;
   padding: 2px var(--space-2);
   border-radius: var(--radius-xs);

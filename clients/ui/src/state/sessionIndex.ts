@@ -159,7 +159,7 @@ export class SessionBatch {
 let sessionMutationSeq = 0;
 const localCreatedSeq = new Map<string, number>();
 
-export function sortSessions(list: Session[]): Session[] {
+function sortSessions(list: Session[]): Session[] {
   return [...list].sort((a, b) => b.updated_at - a.updated_at);
 }
 

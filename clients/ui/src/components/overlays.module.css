@@ -9,7 +9,7 @@
   z-index: var(--z-popover);
   min-width: 210px;
   max-width: calc(100vw - 16px);
-  max-height: var(--pop-max-h, calc(100vh - 24px));
+  max-height: var(--pop-max-h, calc(100dvh - 24px));
   padding: 5px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -29,12 +29,14 @@
 }
 
 .mh {
+  flex: none;
   padding: 6px 10px 4px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
 }
 
 .sep {
+  flex: none;
   height: 1px;
   margin: 4px 6px;
   background: var(--color-line);
@@ -57,7 +59,6 @@
   width: 100%;
   max-width: 100%;
   max-height: 78dvh;
-  padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   overflow: hidden;
   border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   background: var(--color-surface);
@@ -87,13 +88,14 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  padding: var(--space-2) var(--space-3) 0;
+  padding: var(--space-2) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   scrollbar-width: none;
 }
 
 .mi {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 10px;
   width: 100%;

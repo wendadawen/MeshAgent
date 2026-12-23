@@ -5,14 +5,12 @@ import { Icon } from "./Icon";
 import { MenuItem, MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
 import styles from "./Select.module.css";
 
-const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
-
-export interface SelectOption {
+interface SelectOption {
   value: string;
   label: string;
 }
 
-export interface SelectGroup {
+interface SelectGroup {
   label?: string;
   options: SelectOption[];
 }
@@ -22,10 +20,9 @@ export function Select(props: {
   onChange?: (value: string) => void;
   groups: SelectGroup[];
   title?: string;
-  wide?: boolean;
   disabled?: boolean;
 }) {
-  const { value, onChange, groups, title, wide, disabled } = props;
+  const { value, onChange, groups, title, disabled } = props;
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -66,7 +63,7 @@ export function Select(props: {
   }
 
   return (
-    <div ref={rootRef} className={cx(styles.selWrap, wide && styles.selWide)}>
+    <div ref={rootRef} className={styles.selWrap}>
       <button
         type="button"
         role="combobox"
@@ -76,7 +73,7 @@ export function Select(props: {
         aria-label={title}
         title={title}
         disabled={disabled}
-        className={cx(styles.sel, wide && styles.selWide)}
+        className={styles.sel}
         onClick={() => {
           if (!disabled) setOpen((v) => !v);
         }}

@@ -183,7 +183,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               disabled={!online || refreshing}
               onClick={() => void runRefresh(refreshProviders)}
             >
-              <Icon name="refresh" size={12} />
+              <Icon name="refresh" size={12} spin={refreshing} />
               {refreshing ? "刷新中…" : "刷新"}
             </Button>
             {provider.models.length > 0 ? (
@@ -277,15 +277,6 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
-        </Row>
-        <Row label="状态检测">
-          <Button
-            size="xs"
-            disabled={!online || refreshing}
-            onClick={() => void runRefresh(refreshProviders)}
-          >
-            {refreshing ? "检测中…" : "重新检测"}
-          </Button>
         </Row>
       </Card>
     </>

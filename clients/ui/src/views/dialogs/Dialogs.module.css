@@ -8,10 +8,6 @@
   color: var(--color-text-3);
 }
 
-.full {
-  width: 100%;
-}
-
 .scanRow {
   display: flex;
   align-items: center;
@@ -139,7 +135,7 @@
   align-items: center;
   gap: 9px;
   width: 100%;
-  height: 34px;
+  min-height: 34px;
   padding: 0 10px;
   border-radius: var(--radius-md);
   text-align: left;
@@ -224,7 +220,7 @@
   }
 
   .fsRow {
-    height: 40px;
+    min-height: 40px;
   }
 
   .recentChip {

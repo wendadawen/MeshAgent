@@ -5,7 +5,7 @@ import { Icon } from "./Icon";
 import styles from "./controls.module.css";
 
 export { ImageAttachments } from "./ImageAttachments";
-export { Select, type SelectGroup, type SelectOption } from "./Select";
+export { Select } from "./Select";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 
@@ -142,12 +142,14 @@ export function ProgressBar(props: {
   percent: number;
   variant: "thin" | "meter";
   warnAt: number;
+  errAt?: number;
   tone?: "used" | "remaining";
 }) {
   const pct = Math.max(0, Math.min(100, props.percent));
+  const errAt = props.errAt ?? 5;
   const fillClass =
     props.tone === "remaining"
-      ? pct <= 5
+      ? pct <= errAt
         ? styles.barErr
         : pct <= props.warnAt
           ? styles.barWarn

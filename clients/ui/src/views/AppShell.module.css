@@ -300,7 +300,6 @@
 .app[data-narrow] .panelIn {
   width: 100%;
   opacity: 1;
-  transform: none;
 }
 
 .app[data-narrow] .sideDrag,

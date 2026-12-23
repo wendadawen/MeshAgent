@@ -68,8 +68,7 @@
 
 .source,
 .sourceBtn {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   max-width: 220px;
   padding: 1px var(--space-2);
   border-radius: var(--radius-xs);
@@ -85,6 +84,7 @@
 .collapseBtn,
 .collapseBtnInline {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 24px;
@@ -99,6 +99,7 @@
 
 .state {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: var(--space-1);
   margin-left: auto;

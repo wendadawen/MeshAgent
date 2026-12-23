@@ -36,7 +36,7 @@ export function parseCssColor(raw: string): [number, number, number] | null {
 }
 
 /** 计算 WCAG sRGB 相对亮度（0 = 纯黑，1 = 纯白）。 */
-export function relativeLuminance(r: number, g: number, b: number): number {
+function relativeLuminance(r: number, g: number, b: number): number {
   const channel = (v: number) => {
     const n = v / 255;
     return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;

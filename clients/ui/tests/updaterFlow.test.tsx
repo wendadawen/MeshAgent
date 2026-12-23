@@ -127,7 +127,7 @@ describe("updaterFlow", () => {
     expect(installUpdate).not.toHaveBeenCalled();
     expect(screen.getByText("当前有 2 个会话正在运行，重启将中断当前轮次")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(installUpdate).not.toHaveBeenCalled();
     expect(screen.queryByText(/重启将中断当前轮次/)).toBeNull();
 

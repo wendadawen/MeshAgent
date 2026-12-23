@@ -147,7 +147,7 @@ describe("搜索与筛选能力", () => {
     fireEvent.click(view.getByTitle(/Documents$/));
     await view.findByTitle("上级");
     fireEvent.click(view.getByTitle("上级"));
-    await view.findByText("此目录只能浏览，请选择其他目录");
+    await view.findByText(/此目录不可选：/);
     expect(confirmBtn().disabled).toBe(true);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);

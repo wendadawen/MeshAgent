@@ -62,8 +62,10 @@
 }
 
 .menuMeta {
+  flex: none;
   margin-left: auto;
   padding-left: 16px;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
+  white-space: nowrap;
 }

@@ -15,30 +15,27 @@ import {
 } from "../state/updater";
 import styles from "./Banner.module.css";
 
-export function UpdateBanner() {
-  const update = useUpdater((s) => s.state);
-  const dismissed = useUpdater((s) => s.dismissedVersion);
-  const installing = useUpdater((s) => s.installing);
-  const sessions = useMesh((s) => s.sessions);
-  const { localOutdated } = useHubStatus();
-  const busy = useMesh((s) => s.localHubBusy);
+function ReadyUpdateBanner(props: {
+  status: "ready" | "available";
+  version: string;
+  notes?: string | null;
+  installing: boolean;
+}) {
+  const { status, version, installing } = props;
+  const activeCount = useMesh((s) => countActiveSessions(s.sessions));
   const [notesOpenFor, setNotesOpenFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
-  const activeVersion =
-    update.status === "ready" || update.status === "available" ? update.version : null;
-  const activeCount = countActiveSessions(sessions);
-
   useEffect(() => {
-    if (confirmFor && confirmFor !== activeVersion) setConfirmFor(null);
-    if (notesOpenFor && notesOpenFor !== activeVersion) setNotesOpenFor(null);
-  }, [activeVersion, confirmFor, notesOpenFor]);
+    if (confirmFor && confirmFor !== version) setConfirmFor(null);
+    if (notesOpenFor && notesOpenFor !== version) setNotesOpenFor(null);
+  }, [version, confirmFor, notesOpenFor]);
 
   useEffect(() => {
     if (activeCount === 0 && confirmFor) setConfirmFor(null);
   }, [activeCount, confirmFor]);
 
-  const requestInstall = (version: string) => {
+  const requestInstall = () => {
     if (activeCount > 0) {
       setConfirmFor(version);
       return;
@@ -47,69 +44,79 @@ export function UpdateBanner() {
     void installUpdate();
   };
 
+  const isReady = status === "ready";
+  const notes = props.notes?.trim() ? props.notes.trim() : null;
+  const isLongNotes = notes !== null && (notes.length > 80 || notes.includes("\n"));
+  const notesOpen = notes !== null && (!isLongNotes || notesOpenFor === version);
+  const confirming = confirmFor === version && activeCount > 0;
+  const primaryLabel = isReady ? "立即重启更新" : "立即更新";
+  return (
+    <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
+      <div className={styles.row}>
+        <Icon name="download" size={13} />
+        {isReady ? `v${version} 已就绪，重启即可生效` : `发现新版本 v${version}`}
+        {isLongNotes ? (
+          <Button
+            size="xs"
+            onClick={() => setNotesOpenFor(notesOpenFor === version ? null : version)}
+          >
+            {notesOpen ? "收起说明" : "更新说明"}
+          </Button>
+        ) : null}
+        {confirming ? (
+          <>
+            <span className={styles.confirmNote}>
+              当前有 {activeCount} 个会话正在运行，重启将中断当前轮次
+            </span>
+            <Button
+              size="xs"
+              variant="primary"
+              disabled={installing}
+              onClick={() => {
+                setConfirmFor(null);
+                void installUpdate();
+              }}
+            >
+              {installing ? "准备中…" : "确认重启更新"}
+            </Button>
+            <Button size="xs" onClick={() => setConfirmFor(null)}>
+              取消
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button size="xs" variant="primary" disabled={installing} onClick={requestInstall}>
+              {installing ? "准备中…" : primaryLabel}
+            </Button>
+            <Button size="xs" onClick={() => dismissUpdateBanner(version)}>
+              稍后
+            </Button>
+          </>
+        )}
+      </div>
+      {notesOpen ? <div className={styles.notes}>{notes}</div> : null}
+    </div>
+  );
+}
+
+export function UpdateBanner() {
+  const update = useUpdater((s) => s.state);
+  const dismissed = useUpdater((s) => s.dismissedVersion);
+  const installing = useUpdater((s) => s.installing);
+  const { localOutdated } = useHubStatus();
+  const busy = useMesh((s) => s.localHubBusy);
+
   if (
     (update.status === "ready" || update.status === "available") &&
     dismissed !== update.version
   ) {
-    const isReady = update.status === "ready";
-    const notes = update.notes?.trim() ? update.notes.trim() : null;
-    const isLongNotes = notes !== null && (notes.length > 80 || notes.includes("\n"));
-    const notesOpen = notes !== null && (!isLongNotes || notesOpenFor === update.version);
-    const confirming = confirmFor === update.version && activeCount > 0;
-    const primaryLabel = isReady ? "立即重启更新" : "立即更新";
     return (
-      <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
-        <div className={styles.row}>
-          <Icon name="download" size={13} />
-          {isReady ? `v${update.version} 已就绪，重启即可生效` : `发现新版本 v${update.version}`}
-          {isLongNotes ? (
-            <Button
-              size="xs"
-              onClick={() =>
-                setNotesOpenFor(notesOpenFor === update.version ? null : update.version)
-              }
-            >
-              {notesOpen ? "收起说明" : "更新说明"}
-            </Button>
-          ) : null}
-          {confirming ? (
-            <>
-              <span className={styles.confirmNote}>
-                当前有 {activeCount} 个会话正在运行，重启将中断当前轮次
-              </span>
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={installing}
-                onClick={() => {
-                  setConfirmFor(null);
-                  void installUpdate();
-                }}
-              >
-                {installing ? "准备中…" : "确认重启更新"}
-              </Button>
-              <Button size="xs" onClick={() => setConfirmFor(null)}>
-                稍后
-              </Button>
-            </>
-          ) : (
-            <>
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={installing}
-                onClick={() => requestInstall(update.version)}
-              >
-                {installing ? "准备中…" : primaryLabel}
-              </Button>
-              <Button size="xs" onClick={() => dismissUpdateBanner(update.version)}>
-                稍后
-              </Button>
-            </>
-          )}
-        </div>
-        {notesOpen ? <div className={styles.notes}>{notes}</div> : null}
-      </div>
+      <ReadyUpdateBanner
+        status={update.status}
+        version={update.version}
+        notes={update.notes}
+        installing={installing}
+      />
     );
   }
 

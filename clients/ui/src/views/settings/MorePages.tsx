@@ -235,7 +235,6 @@ export function McpPage() {
                     <Icon name={expanded ? "chevD" : "chevR"} size={13} className={styles.rowIco} />
                     <span className={styles.rowText}>
                       <b>{server.name}</b>
-                      <small>stdio</small>
                     </span>
                   </button>
                   <Button size="xs" disabled={formLocked} onClick={() => editServer(server)}>

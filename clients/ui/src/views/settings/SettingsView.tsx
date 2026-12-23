@@ -28,7 +28,7 @@ const HUB_PAGES: [Page, string, IconName][] = [
   ["links", "Link", "phone"],
   ["network", "网络", "globe"],
   ["agents", "Agents", "cpu"],
-  ["mcp", "外部 MCP", "plug"],
+  ["mcp", "扩展与 MCP", "plug"],
 ];
 const TITLES = Object.fromEntries(
   [...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t]),

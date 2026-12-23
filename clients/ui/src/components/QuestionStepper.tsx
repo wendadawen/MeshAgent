@@ -262,7 +262,7 @@ export function QuestionStepper(props: {
           <div className={styles.options}>
             {item.options.map((o, idx) => {
               const on = sel.includes(o.id);
-              const hotkey = idx < 9 ? `${hintPrefix}${idx + 1}` : null;
+              const hotkey = enableHotkeys && idx < 9 ? `${hintPrefix}${idx + 1}` : null;
               return (
                 <button
                   key={o.id}

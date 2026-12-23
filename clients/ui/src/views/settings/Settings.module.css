@@ -428,7 +428,7 @@
 }
 
 .logPre {
-  max-height: 60vh;
+  max-height: 60dvh;
   margin: 0;
   padding: 12px;
   overflow: auto;

@@ -21,6 +21,7 @@ import { Card, EmptyRow, Group } from "./parts";
 import styles from "./Settings.module.css";
 
 function ProcIdleMeta(props: {
+  busy: boolean;
   providerLabel: string;
   pid: number | null;
   memoryBytes: number | null;
@@ -28,7 +29,7 @@ function ProcIdleMeta(props: {
   lastActiveAt: number;
   idleMinutes: number | null;
 }) {
-  const now = useNow(1000);
+  const now = useNow(props.busy ? null : 1000);
   const meta = [
     props.providerLabel,
     props.pid !== null ? `PID ${props.pid}` : null,
@@ -146,6 +147,7 @@ export function ProcessCard(props: { online: boolean }) {
                     </button>
                   </b>
                   <ProcIdleMeta
+                    busy={busy}
                     providerLabel={VENDOR_NAME[proc.provider]}
                     pid={proc.pid}
                     memoryBytes={proc.memory_bytes}
@@ -182,7 +184,6 @@ export function ProcessCard(props: { online: boolean }) {
             <Card>
               {sleepingSessions.map((s) => (
                 <div key={s.id} className={styles.row}>
-                  <StatusDot tone="offline" />
                   <VendorMark kind={s.provider} title={VENDOR_NAME[s.provider]} />
                   <div className={styles.rowText}>
                     <b>

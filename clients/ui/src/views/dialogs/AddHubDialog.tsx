@@ -92,7 +92,6 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           grow
           autoFocus={!canScan}
           disabled={busy}
-          className={styles.full}
           value={code}
           placeholder="输入 ma1-… 配对码"
           onChange={(e) => {

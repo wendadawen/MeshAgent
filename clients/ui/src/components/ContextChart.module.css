@@ -8,41 +8,48 @@
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   margin-bottom: 6px;
   font-size: var(--fs-2xs);
 }
 
 .title {
+  min-width: 0;
   color: var(--color-text-3);
   font-weight: 500;
 }
 
 .stats {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
 }
 
 .compactBadge {
+  flex: none;
   padding: 1px 5px;
   border-radius: var(--radius-sm);
   background: var(--color-warn-soft);
   color: var(--color-warn-fg);
   font-family: var(--font-sans);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   margin-bottom: 2px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -54,6 +61,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   color: var(--color-warn-fg);
 }
 
@@ -65,6 +73,7 @@
 }
 
 .thresholdHint {
+  min-width: 0;
   color: var(--color-text-4);
 }
 
@@ -139,26 +148,30 @@
 }
 
 .yMaxLabel {
+  flex: none;
   margin-left: auto;
   color: var(--color-text-4);
 }
 
 .foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   margin-top: 4px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
 }
 
 .footTime {
+  flex: none;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-4);
 }
 
 .footVal {
+  min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--color-text);
@@ -166,6 +179,7 @@
 }
 
 .footTag {
+  flex: none;
   margin-left: auto;
   color: var(--color-warn-fg);
   font-weight: 500;

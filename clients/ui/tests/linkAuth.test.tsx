@@ -219,7 +219,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       );
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "外部 MCP" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "扩展与 MCP" })).toBeTruthy();
       settingsView.unmount();
 
       const session = makeSession({
@@ -264,7 +264,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       );
       expect(screen.queryByRole("button", { name: "Hub 服务" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "外部 MCP" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "扩展与 MCP" })).toBeNull();
       expect(screen.getByText("正在确认身份…")).toBeTruthy();
       settings.unmount();
 
@@ -432,7 +432,6 @@ describe("设备配对、平等管理与身份安全边界", () => {
         });
       });
       await screen.findByText("browser");
-      expect(screen.getByText("stdio")).toBeTruthy();
       expect(screen.queryByText(/Applications\/MeshAgent\.app/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /browser/ }));
       expect(screen.getByText(/Applications\/MeshAgent\.app/)).toBeTruthy();

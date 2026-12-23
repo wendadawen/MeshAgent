@@ -29,7 +29,7 @@ const UNIFIED_OLD_RE = /^--- /m;
 const UNIFIED_NEW_RE = /^\+\+\+ /m;
 
 /** 识别适合直接内联渲染结构化 Diff 的工具输出（避免把超长二进制日志塞给 Diff 解析器）。 */
-export function extractInlineDiff(kindLabel: string, output: string): string | null {
+function extractInlineDiff(kindLabel: string, output: string): string | null {
   if (!output || output.length > INLINE_DIFF_MAX_CHARS) return null;
   if (DIFF_GIT_HEADER_RE.test(output)) return output;
   if (UNIFIED_HUNK_RE.test(output)) {

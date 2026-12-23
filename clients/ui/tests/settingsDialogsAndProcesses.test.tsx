@@ -368,7 +368,7 @@ it("同 Hub 重连后旧请求收尾只释放各自按钮，不覆盖编辑内�
   vi.spyOn(hubActions, "setProviderAutoCompact").mockReturnValue(compact.promise);
   const view = render(<AgentDetail kind="claude" onBack={vi.fn()} />);
   const clear = view.getByRole("button", { name: "清空" });
-  const detect = view.getByRole("button", { name: "重新检测" });
+  const detect = view.getByRole("button", { name: "刷新" });
   const input = view.getByPlaceholderText(/85%/);
   fireEvent.click(clear);
   fireEvent.click(detect);

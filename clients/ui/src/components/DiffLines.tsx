@@ -44,7 +44,6 @@ export const DiffLines = memo(function DiffLines(props: {
   /** 当 raw diff 不含文件头时作为默认路径传入（用于选行引用与批注归属）。 */
   filePath?: string;
   collapsibleFiles?: boolean;
-  defaultCollapsed?: boolean;
   selectable?: boolean;
   selectedRange?: DiffSelectedRange | null;
   onLineClick?: (info: DiffLineClickInfo) => void;
@@ -55,7 +54,6 @@ export const DiffLines = memo(function DiffLines(props: {
     variant = "card",
     filePath = "",
     collapsibleFiles = true,
-    defaultCollapsed = false,
     selectable = false,
     selectedRange = null,
     onLineClick,
@@ -67,14 +65,8 @@ export const DiffLines = memo(function DiffLines(props: {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (!defaultCollapsed) {
-      setCollapsedMap({});
-      return;
-    }
-    const next: Record<string, boolean> = {};
-    for (const b of blocks) next[b.key] = true;
-    setCollapsedMap(next);
-  }, [diff, defaultCollapsed, blocks]);
+    setCollapsedMap({});
+  }, [blocks]);
 
   const toggleFile = useCallback((key: string) => {
     setCollapsedMap((prev) => ({ ...prev, [key]: !prev[key] }));

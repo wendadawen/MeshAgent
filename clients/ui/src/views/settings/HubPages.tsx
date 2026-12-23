@@ -13,6 +13,7 @@ import {
   StatusDot,
   Tag,
   TextInput,
+  type DotTone,
 } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
@@ -79,6 +80,7 @@ function idleOptions(current: number | null) {
 export function HubServicePage() {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
@@ -90,8 +92,19 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const dotTone =
-    connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
+  const dotTone: DotTone =
+    connection.state === "connected"
+      ? connection.via === "relay"
+        ? "relay"
+        : "online"
+      : localStopped || connection.state === "disconnected"
+        ? "offline"
+        : connection.state === "reconnecting" && reconnectGrace !== null
+          ? reconnectGrace.via === "relay"
+            ? "relay"
+            : "online"
+          : "warn";
+  const [editingName, setEditingName] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const closeLog = useCallback(() => setLogOpen(false), []);
 
@@ -115,10 +128,24 @@ export function HubServicePage() {
                 value={hubName}
                 onCommit={(name) => void hubActions.updateHubSettings({ name })}
                 disabled={!online}
+                onEditingChange={setEditingName}
                 title={online ? "点击改名" : undefined}
                 className={online ? `${styles.hubName} ${styles.editable}` : styles.hubName}
                 inputClassName={styles.hubNameInput}
               />
+              {online && !editingName ? (
+                <button
+                  type="button"
+                  className={styles.editCue}
+                  aria-label="修改名称"
+                  onClick={(e) => {
+                    const target = e.currentTarget.previousElementSibling;
+                    if (target instanceof HTMLElement) target.click();
+                  }}
+                >
+                  <Icon name="compose" size={13} />
+                </button>
+              ) : null}
             </b>
             <small>
               {connection.state === "connected"
@@ -196,13 +223,9 @@ export function HubServicePage() {
           )}
         </Row>
         <Row label="日志">
-          {online ? (
-            <Button size="xs" onClick={() => setLogOpen(true)}>
-              查看
-            </Button>
-          ) : (
-            copyPath(server?.log_path, "已复制日志路径")
-          )}
+          <Button size="xs" disabled={!online} onClick={() => setLogOpen(true)}>
+            查看
+          </Button>
         </Row>
       </Card>
       <ProcessCard online={online} />

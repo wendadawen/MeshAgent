@@ -284,15 +284,15 @@ export function DirPicker(props: {
               <span className={styles.mono}>{homePath(selected)}</span>
             </>
           ) : (
-            <span title={listing?.selection_error}>
+            <span>
               {!connected && !listing
                 ? "等待连接 Hub…"
                 : loading
                   ? "读取中…"
                   : listing?.selection_error
-                    ? "此目录只能浏览，请选择其他目录"
+                    ? `此目录不可选：${listing.selection_error}`
                     : listing || error
-                      ? "请选择项目目录，或选择「无项目」"
+                      ? "请选择项目目录"
                       : "读取中…"}
             </span>
           )}
