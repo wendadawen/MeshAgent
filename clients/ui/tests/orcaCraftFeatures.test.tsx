@@ -337,6 +337,7 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
       listening_ports: [5173],
     };
     const cmds: Command[] = [];
+    let createdTab = false;
     const { bridge, emit } = createTestBridge({
       listHubs: async () => [hub],
       connect: async () => {
@@ -356,6 +357,7 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
           return { type: "web_browser", port: 9222, headed: false, targets: [] };
         }
         if (cmd.type === "web_cdp_new_tab") {
+          createdTab = true;
           return {
             type: "web_cdp_target",
             id: "tab-5173",
@@ -367,14 +369,16 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
         if (cmd.type === "web_cdp_targets") {
           return {
             type: "web_cdp_targets",
-            targets: [
-              {
-                id: "tab-5173",
-                title: "Vite App",
-                url: "http://127.0.0.1:5173",
-                ws_url: "ws://127.0.0.1:9222/devtools/page/tab-5173",
-              },
-            ],
+            targets: createdTab
+              ? [
+                  {
+                    id: "tab-5173",
+                    title: "Vite App",
+                    url: "http://127.0.0.1:5173",
+                    ws_url: "ws://127.0.0.1:9222/devtools/page/tab-5173",
+                  },
+                ]
+              : [],
           };
         }
         return defaultHubReply(cmd, { name: "Hub A", sessions: [s1] });
@@ -397,6 +401,11 @@ describe("Orca 级体验与 7 项核心能力回归", () => {
       }),
     );
     expect(useMesh.getState().panels.s1?.tab).toBe("web:tab-5173");
+
+    // 再次点击同端口复用已有标签，不重复新建标签页
+    fireEvent.click(screen.getByTitle("在工作区网页打开 http://127.0.0.1:5173"));
+    await waitFor(() => expect(useMesh.getState().panels.s1?.tab).toBe("web:tab-5173"));
+    expect(cmds.filter((c) => c.type === "web_cdp_new_tab")).toHaveLength(1);
   });
 
   it("客户端图片压缩正确计算缩放尺寸，并跳过小图与 GIF 动图", async () => {

@@ -216,7 +216,8 @@ const Panel = memo(
           );
           if (visibleTargets.length > 0) {
             const active = visibleTargets[visibleTargets.length - 1]!;
-            syncWebTabs(expectedSession, info.port, visibleTargets, active.id, startGen, headed);
+            const commitGen = bumpWebSyncGen(expectedSession);
+            syncWebTabs(expectedSession, info.port, visibleTargets, active.id, commitGen, headed);
           } else {
             const created = await createWebTab(info.port, expectedSession, null);
             if (!genOk()) return;
@@ -227,12 +228,13 @@ const Panel = memo(
               if (t && !isWebTargetClosing(expectedSession, t.id)) merged.set(t.id, t);
             }
             if (!isWebTargetClosing(expectedSession, created.id)) merged.set(created.id, created);
+            const commitGen = bumpWebSyncGen(expectedSession);
             syncWebTabs(
               expectedSession,
               info.port,
               [...merged.values()],
               created.id,
-              startGen,
+              commitGen,
               headed,
             );
           }
@@ -267,12 +269,13 @@ const Panel = memo(
         const merged = visibleTargets.some((t) => t.id === created.id)
           ? visibleTargets
           : [...visibleTargets, created];
+        const commitGen = bumpWebSyncGen(expectedSession);
         syncWebTabs(
           expectedSession,
           port,
           merged,
           created.id,
-          startGen,
+          commitGen,
           headed ?? knownHeadedRef.current,
         );
       } catch (err) {

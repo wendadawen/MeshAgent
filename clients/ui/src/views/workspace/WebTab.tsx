@@ -69,6 +69,9 @@ export function WebTab(props: {
   const hubId = useMesh((s) => s.hubId);
   const activeHub = useMesh((s) => s.hubs.find((h) => h.hubId === s.hubId));
   const connected = useMesh((s) => s.connection.state === "connected");
+  const connGen = useMesh((s) =>
+    s.connection.state === "connected" ? (s.connection.connGen ?? 0) : 0,
+  );
   const target = tab.cdpTarget ?? null;
   const port = tab.cdpPort ?? null;
   const rootOwnerId = session.parent_id ?? session.id;
@@ -365,7 +368,7 @@ export function WebTab(props: {
     overlays.handleOverlayEvent,
   ]);
 
-  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
+  // 会话、Hub、连接态（含无感切链 connGen 递增）或选定页面变化时清理旧画面与连接；桌面同机真窗口模式下跳过内嵌推流，避免挤压真实 Chrome 视口。
   useEffect(() => {
     if (!hubId || !connected || nativeMode) {
       resetScope();
@@ -376,6 +379,7 @@ export function WebTab(props: {
   }, [
     hubId,
     connected,
+    connGen,
     nativeMode,
     session.id,
     target?.id,
@@ -498,7 +502,6 @@ export function WebTab(props: {
         urlInput={urlInput}
         canUseNativeWindow={canUseNativeWindow}
         embedPreview={embedPreview}
-        controlHolder={overlays.controlHolder}
         hasHardwareKeyboard={hasHardwareKeyboard}
         showKeyboard={showKeyboard}
         onUrlChange={setUrlInput}
@@ -508,7 +511,6 @@ export function WebTab(props: {
         onSubmitUrl={() => void goToUrl()}
         onNavAction={(action) => void runNavAction(action)}
         onOpenNativeMode={() => setEmbedPreview(false)}
-        onToggleControl={() => void overlays.toggleControl()}
         onToggleKeyboard={() => setShowKeyboard((v) => !v)}
       />
 

@@ -130,7 +130,7 @@ async fn browser_status_when_stopped_never_spawns_chrome() {
     let (tx, _) = broadcast::channel(8);
     let mgr = WebPreviewManager::new(dir.clone(), tx);
 
-    let status = mgr.browser_status().await;
+    let status = mgr.browser_status().await.expect("browser_status");
     assert_eq!(status.port, 0);
     assert!(status.targets.is_empty());
     assert!(!dir.join("browser-profile").exists());
@@ -194,7 +194,7 @@ async fn target_destroyed_syncs_clients_and_auto_shuts_down_empty_browser() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if mgr.browser_status().await.port == 0 {
+        if mgr.browser_status().await.is_ok_and(|info| info.port == 0) {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "浏览器状态未清空");

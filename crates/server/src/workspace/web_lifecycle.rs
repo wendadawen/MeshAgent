@@ -44,8 +44,9 @@ fn empty_browser_info() -> WebBrowserInfo {
 }
 
 impl WebPreviewManager {
-    /// 只读查询托管浏览器当前状态与全部存活页面；浏览器未运行时直接返回空清单，绝不触发冷启动。
-    pub async fn browser_status(&self) -> WebBrowserInfo {
+    /// 只读查询托管浏览器当前状态与全部存活页面；浏览器未运行时返回空清单，绝不触发冷启动。
+    /// 若浏览器进程仍在运行但 CDP 瞬时繁忙，返回连接错误而非伪造 `port=0` 空清单，避免前端误踢回「文件」页。
+    pub async fn browser_status(&self) -> Result<WebBrowserInfo, WorkspaceError> {
         let (port, headed) = {
             let mut guard = self.browser.lock().await;
             if let Some(browser) = guard.as_mut() {
@@ -54,23 +55,37 @@ impl WebPreviewManager {
                 } else {
                     guard.take();
                     self.reset_browser_meta();
-                    return empty_browser_info();
+                    return Ok(empty_browser_info());
                 }
             } else {
-                return empty_browser_info();
+                return Ok(empty_browser_info());
             }
         };
-        if !probe_cdp_port(port).await {
-            return empty_browser_info();
-        }
-        let Ok(targets) = cdp_list_targets(port).await else {
-            return empty_browser_info();
-        };
-        self.sync_zero_tab_state(targets.is_empty());
-        WebBrowserInfo {
-            port,
-            targets,
-            headed,
+        match cdp_list_targets(port).await {
+            Ok(targets) => {
+                self.sync_zero_tab_state(targets.is_empty());
+                Ok(WebBrowserInfo {
+                    port,
+                    targets,
+                    headed,
+                })
+            }
+            Err(err) => {
+                let mut guard = self.browser.lock().await;
+                let still_running = guard
+                    .as_mut()
+                    .is_some_and(|browser| browser.port == port && browser.is_running());
+                if !still_running {
+                    if guard.as_ref().is_some_and(|b| b.port == port) {
+                        guard.take();
+                        self.reset_browser_meta();
+                    }
+                    return Ok(empty_browser_info());
+                }
+                Err(WorkspaceError::BrowserConnection(format!(
+                    "浏览器繁忙，暂未返回标签列表: {err}"
+                )))
+            }
         }
     }
 

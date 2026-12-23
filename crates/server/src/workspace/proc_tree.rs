@@ -17,8 +17,14 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
     };
     let raw = snapshot_processes().await.unwrap_or_default();
     let tree = collect_tree(root, &raw);
-    let pids: Vec<u32> = tree.iter().map(|info| info.pid).collect();
-    let ports = collect_listening_ports(&pids).await;
+    // 跳过 Agent 根进程（如 agy/claude 自身内部 RPC 端口）及 MeshAgent 内置 MCP 桥接进程，
+    // 只向用户展示子进程启动的真实本地服务端口。
+    let probe_pids: Vec<u32> = tree
+        .iter()
+        .filter(|info| should_probe_listening_ports(root, info))
+        .map(|info| info.pid)
+        .collect();
+    let ports = collect_listening_ports(&probe_pids).await;
     tree.into_iter()
         .map(|info| SessionProcessEntry {
             pid: info.pid,
@@ -31,6 +37,48 @@ pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProces
             listening_ports: ports.get(&info.pid).cloned().unwrap_or_default(),
         })
         .collect()
+}
+
+/// 仅对非根、非内置基础设施的用户子进程探测监听端口，避免暴露 Agent 内部 RPC 端口（404 且不可关闭）。
+fn should_probe_listening_ports(root: u32, info: &ProcessSnapshot) -> bool {
+    if info.pid == root {
+        return false;
+    }
+    !is_internal_infra_command(&info.command)
+}
+
+fn is_internal_infra_command(command: &str) -> bool {
+    let mut tokens = command.split_whitespace();
+    let Some(argv0) = tokens.next() else {
+        return false;
+    };
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    let mut candidates = vec![argv0];
+    if matches!(
+        base.to_ascii_lowercase().as_str(),
+        "node" | "nodejs" | "npx" | "pnpm" | "yarn" | "bun" | "meshagent" | "mesh-server"
+    ) && let Some(sub) = tokens.find(|t| !t.starts_with('-'))
+    {
+        candidates.push(sub);
+    }
+    candidates.into_iter().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        [
+            "mcp-bridge",
+            "browser-mcp",
+            "bg-mcp",
+            "@playwright/mcp",
+            "playwright-mcp",
+        ]
+        .iter()
+        .any(|pat| {
+            lower == *pat
+                || lower.starts_with(&format!("{pat}@"))
+                || lower
+                    .split(['/', '\\'])
+                    .any(|seg| seg == *pat || seg.starts_with(&format!("{pat}@")))
+        })
+    })
 }
 
 /// 脱敏进程命令行中的内部临时配置文件路径（如 Claude `--mcp-config`），避免通过进程列表泄漏临时密钥路径。
@@ -328,5 +376,17 @@ mod tests {
             ),
             "claude --mcp-config=<redacted>"
         );
+    }
+
+    #[test]
+    fn skips_root_and_internal_infra_processes_from_port_probing() {
+        let parsed = parse_process_snapshot(
+            "100 1 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 agy acp\n\
+             101 100 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 mesh-server mcp-bridge\n\
+             102 100 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 node /app/vite.js --port 5173\n",
+        );
+        assert!(!should_probe_listening_ports(100, &parsed[0]));
+        assert!(!should_probe_listening_ports(100, &parsed[1]));
+        assert!(should_probe_listening_ports(100, &parsed[2]));
     }
 }

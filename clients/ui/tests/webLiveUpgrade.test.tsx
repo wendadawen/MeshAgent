@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Command } from "../src/protocol";
+import { dispatchBack } from "../src/state/back";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { syncWebTabs } from "../src/state/ui";
@@ -56,25 +57,28 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
     vi.unstubAllGlobals();
   });
 
-  it("显式切换「我来接管 / 交还 AI」并显示状态横幅", async () => {
+  it("顶栏不常驻「我来接管」按钮，收到人工接管态事件时展示横幅并支持一键交还", async () => {
     const target = makeTarget("page-lock", "控制锁测试页", "https://example.com");
     syncWebTabs(session.id, 9222, [target], target.id);
     const view = render(<BoundWebTab session={session} />);
     await waitFor(() => expect(attachedTabId).not.toBe(""));
 
-    const takeBtn = await view.findByRole("button", { name: "我来接管" });
-    fireEvent.click(takeBtn);
+    expect(view.queryByRole("button", { name: "我来接管" })).toBeNull();
 
-    await waitFor(() => {
-      expect(cmds).toContainEqual({
-        type: "web_control_set",
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
         session_id: session.id,
-        holder: "human",
+        event: {
+          type: "web_control_changed",
+          state: { session_id: session.id, holder: "human", updated_at: Date.now() },
+        },
       });
     });
     expect((await view.findByRole("status")).textContent).toContain("AI 写操作已暂停");
 
-    fireEvent.click(await view.findByRole("button", { name: "交还 AI" }));
+    fireEvent.click(await view.findByRole("button", { name: "一键交还" }));
     await waitFor(() => {
       expect(cmds).toContainEqual({
         type: "web_control_set",
@@ -299,5 +303,107 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
         1000 + AI_CURSOR_DURATION_MS + 1,
       ),
     ).toBe(false);
+  });
+
+  it("无感切链递增 connGen 时 WebTab 自动重新附着新 conn_id", async () => {
+    const target = makeTarget("page-gen", "无感切链页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    render(<BoundWebTab session={session} />);
+    await waitFor(() => {
+      expect(cmds.filter((c) => c.type === "web_cdp_attach")).toHaveLength(1);
+    });
+    const firstTabId = attachedTabId;
+
+    // 模拟底层无感切链：保持 connected 态，仅递增 connGen。
+    act(() => {
+      const cur = useMesh.getState().connection;
+      if (cur.state !== "connected") throw new Error("expected connected");
+      useMesh.setState({
+        connection: { ...cur, connGen: (cur.connGen ?? 0) + 1 },
+      });
+    });
+
+    await waitFor(() => {
+      expect(cmds.filter((c) => c.type === "web_cdp_attach")).toHaveLength(2);
+    });
+    expect(attachedTabId).not.toBe(firstTabId);
+  });
+
+  it("WebOverlayDialogs 的弹窗、文件选择器与下拉菜单均响应 Android 返回键关闭", async () => {
+    const target = makeTarget("page-back", "返回键代理页", "https://example.com");
+    syncWebTabs(session.id, 9222, [target], target.id);
+    const view = render(<BoundWebTab session={session} />);
+    await waitFor(() => expect(attachedTabId).not.toBe(""));
+
+    // 1. JS confirm 弹窗 -> 返回键取消
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_dialog_opening",
+          tab_id: attachedTabId,
+          dialog_type: "confirm",
+          message: "确认离开？",
+          url: target.url,
+        },
+      });
+    });
+    expect(await view.findByText("确认离开？")).toBeTruthy();
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_handle_dialog",
+        tab_id: attachedTabId,
+        accept: false,
+      });
+    });
+
+    // 2. 文件选择器 -> 返回键取消
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_file_chooser",
+          tab_id: attachedTabId,
+          backend_node_id: 88,
+          mode: "single",
+          accept: [],
+        },
+      });
+    });
+    expect(await view.findByLabelText("上传文件路径")).toBeTruthy();
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    await waitFor(() => expect(view.queryByLabelText("上传文件路径")).toBeNull());
+
+    // 3. 下拉菜单 -> 返回键关闭
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_select_menu",
+          tab_id: attachedTabId,
+          selector_id: "mesh-sel-back",
+          x: 10,
+          y: 20,
+          multiple: false,
+          options: [{ label: "选项一", value: "1", index: 0, selected: false, disabled: false }],
+        },
+      });
+    });
+    expect(await view.findByRole("option", { name: "选项一" })).toBeTruthy();
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    await waitFor(() => expect(view.queryByRole("option", { name: "选项一" })).toBeNull());
   });
 });

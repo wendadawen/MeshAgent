@@ -73,11 +73,10 @@ pub(super) async fn probe_cdp_browser_ws(port: u16) -> Option<String> {
     let (status, bytes) = cdp_http_request("GET", port, "/json/version", PROBE_TIMEOUT)
         .await
         .ok()?;
-    if status >= 400 {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(&bytes).ok()?;
-    val.get("webSocketDebuggerUrl")
+    (status < 400).then_some(())?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()?
+        .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
@@ -284,17 +283,34 @@ pub(super) async fn cdp_create_tab(port: u16, url: Option<&str>) -> Result<Value
         .map_err(|err| WorkspaceError::Io(format!("解析新建标签页信息失败: {err}")))
 }
 
-/// 关闭指定 CDP 端口浏览器中的目标标签页。
+/// 关闭指定 CDP 端口浏览器中的目标标签页：404 视作已关闭，HTTP 失败时回落浏览器 WS `Target.closeTarget`。
 pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), WorkspaceError> {
     let safe_id = validate_target_id(target_id)?;
     let path = format!("/json/close/{safe_id}");
-    let (status, _) = cdp_http_request("GET", port, &path, HTTP_TIMEOUT).await?;
-    if !(200..300).contains(&status) {
-        return Err(WorkspaceError::Io(format!(
-            "关闭浏览器标签页失败（HTTP {status}）"
-        )));
+    if let Ok((status, _)) = cdp_http_request("GET", port, &path, HTTP_TIMEOUT).await
+        && ((200..300).contains(&status) || status == 404)
+    {
+        return Ok(());
     }
-    Ok(())
+    if let Some(raw_ws) = probe_cdp_browser_ws(port).await
+        && let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws)
+        && let Ok(Ok((mut ws, _))) =
+            tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)).await
+    {
+        let res = crate::workspace::web_window::cdp_call_once(
+            &mut ws,
+            1,
+            "Target.closeTarget",
+            json!({ "targetId": safe_id }),
+            HTTP_TIMEOUT,
+        )
+        .await;
+        let _ = ws.close(None).await;
+        if res.is_ok() {
+            return Ok(());
+        }
+    }
+    Err(WorkspaceError::Io("关闭浏览器标签页失败".into()))
 }
 
 /// 始终分配随机隔离回环端口，彻底避免与宿主机用户手动打开的 9222 浏览器冲突。
@@ -501,7 +517,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-chrome-smoke-{}", uuid::Uuid::new_v4()));
         let (tx, _rx) = broadcast::channel(32);
         let mgr = WebPreviewManager::new(dir.clone(), tx);
-        let before = mgr.browser_status().await;
+        let before = mgr.browser_status().await.expect("before");
         assert_eq!(before.port, 0);
         assert!(before.targets.is_empty());
 
@@ -570,7 +586,7 @@ mod tests {
         assert!(!targets_after_close.iter().any(|t| t.id == created.id));
 
         mgr.close_browser().await;
-        let after = mgr.browser_status().await;
+        let after = mgr.browser_status().await.expect("after");
         assert_eq!(after.port, 0);
         assert!(after.targets.is_empty());
         assert!(

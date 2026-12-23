@@ -74,7 +74,7 @@ pub(super) async fn dispatch_or_workspace(
             .await
         }
         Command::WebBrowserStatus => {
-            Ok(Reply::WebBrowser(state.web_preview.browser_status().await))
+            Ok(Reply::WebBrowser(state.web_preview.browser_status().await?))
         }
         Command::WebBrowserClose { session_id } => {
             let owner = require_active_session(state, &session_id).await?;

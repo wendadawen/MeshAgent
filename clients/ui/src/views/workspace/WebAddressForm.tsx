@@ -1,8 +1,7 @@
 // 网页顶栏导航控件与地址输入（含输入法组词防护）：动作回调统一由 WebTab 驱动。
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import type { WebControlHolder } from "../../protocol";
 import type { WebCdpNavAction } from "../../state/types";
 import styles from "./WebTab.module.css";
 
@@ -63,7 +62,6 @@ export function WebNavBar(props: {
   urlInput: string;
   canUseNativeWindow: boolean;
   embedPreview: boolean;
-  controlHolder: WebControlHolder;
   hasHardwareKeyboard: boolean;
   showKeyboard: boolean;
   onUrlChange: (value: string) => void;
@@ -71,7 +69,6 @@ export function WebNavBar(props: {
   onSubmitUrl: () => void;
   onNavAction: (action: Extract<WebCdpNavAction, { kind: "back" | "forward" | "reload" }>) => void;
   onOpenNativeMode: () => void;
-  onToggleControl: () => void;
   onToggleKeyboard: () => void;
 }) {
   const navDisabled = !props.connected || !props.hasTarget;
@@ -114,14 +111,6 @@ export function WebNavBar(props: {
           <Icon name="external" size={14} />
         </IconButton>
       ) : null}
-      <Button
-        size="sm"
-        variant={props.controlHolder === "human" ? "primary" : "ghost"}
-        disabled={navDisabled}
-        onClick={props.onToggleControl}
-      >
-        {props.controlHolder === "human" ? "交还 AI" : "我来接管"}
-      </Button>
       {props.hasHardwareKeyboard ? null : (
         <IconButton
           title="输入键盘"

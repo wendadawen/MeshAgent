@@ -21,6 +21,9 @@
   gap: 3px;
   min-width: 0;
   height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
 .fixedTabs {
@@ -32,11 +35,9 @@
 
 .dynTabs {
   display: flex;
-  flex: 0 1 auto;
+  flex: none;
   align-items: center;
   gap: 3px;
-  min-width: 0;
-  overflow-x: auto;
 }
 
 .addTabWrap {
@@ -55,11 +56,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .dynTabs {
-    scrollbar-width: none;
-  }
-
-  .dynTabs::-webkit-scrollbar {
+  .tabStrip::-webkit-scrollbar {
     display: none;
   }
 }

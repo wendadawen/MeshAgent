@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler } from "../../components/overlays";
+import { registerBackHandler } from "../../state/back";
 import type {
   WebControlHolder,
   WebDialogKind,
@@ -108,7 +109,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
 
   useEffect(() => {
     if (!activeKind) return;
-    return registerEscapeHandler(() => {
+    const dismiss = () => {
       if (activeKind === "dialog") {
         handlersRef.current.onRespondDialog(dialogType === "alert");
         return true;
@@ -119,7 +120,13 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
       }
       handlersRef.current.onCloseSelect();
       return true;
-    }, 2);
+    };
+    const offEscape = registerEscapeHandler(dismiss, 2);
+    const offBack = registerBackHandler(dismiss);
+    return () => {
+      offEscape();
+      offBack();
+    };
   }, [activeKind, dialogType]);
 
   // 单浮层队列（优先级：JS 弹窗 > 文件选择 > 下拉菜单），避免三者同时叠于顶部造成视觉遮挡。

@@ -167,11 +167,30 @@ impl WebPreviewManager {
         cdp_close_tab(port, safe_id).await?;
         self.detach_target_streams(safe_id).await;
         crate::util::lock_unpoisoned(&self.quota).remove_tab(safe_id);
+        // Chrome `/json/close` 会先返回 "Target is closing" 再异步销毁页面；
+        // 短暂等到目标真正从 `/json/list` 消失再广播，避免前端立刻拉列表把刚关的标签复活。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        let mut remaining_empty = false;
+        loop {
+            match cdp_list_targets(port).await {
+                Ok(live) => {
+                    if !live.iter().any(|t| t.id == safe_id) {
+                        remaining_empty = live.is_empty();
+                        break;
+                    }
+                }
+                Err(_) => {
+                    remaining_empty = true;
+                    break;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
         self.notify_targets_changed(None);
-        if cdp_list_targets(port)
-            .await
-            .is_ok_and(|live| live.is_empty())
-        {
+        if remaining_empty {
             self.arm_zero_tab_timer();
         }
         Ok(())
