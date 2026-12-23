@@ -28,7 +28,9 @@ it("文件工具栏与预览顶栏一键用 VS Code 打开项目与文件，不�
 
   fireEvent.click(await view.findByText("README.md"));
   await waitFor(() => expect(view.getByTitle("全屏阅读")).toBeTruthy());
-  fireEvent.click(view.getByTitle("在 VS Code 中打开"));
+  // 文件预览顶栏已做减法，外部编辑器入口收纳在「更多操作」菜单中。
+  fireEvent.click(view.getByTitle("更多操作"));
+  fireEvent.click(view.getByRole("menuitem", { name: /在 VS Code 中打开/ }));
   expect(open).toHaveBeenCalledWith(hubId, session.id, "README.md");
   expect(view.queryByText("Cursor")).toBeNull();
 
@@ -39,5 +41,6 @@ it("文件工具栏与预览顶栏一键用 VS Code 打开项目与文件，不�
       hubs: s.hubs.map((hub) => ({ ...hub, lanUrls: ["ws://192.168.1.5:39771/ws"] })),
     }));
   });
-  expect(view.queryByTitle("在 VS Code 中打开")).toBeNull();
+  fireEvent.click(view.getByTitle("更多操作"));
+  expect(view.queryByRole("menuitem", { name: /在 VS Code 中打开/ })).toBeNull();
 });

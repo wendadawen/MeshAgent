@@ -92,6 +92,39 @@ describe("中继草稿与 MCP 环境变量", () => {
     expect(input.value).toBe("");
   });
 
+  it("未编辑时实时跟随异步同步到达的 relayUrl，不误亮保存按钮；主动清空才进入脏态", async () => {
+    const updateSpy = vi.spyOn(hubActions, "updateHubSettings").mockResolvedValue(true);
+
+    useMesh.setState({
+      hubId: "h1",
+      hubs: [hub("h1", null)],
+      connection: connected("h1"),
+      relayUrl: null,
+    });
+    render(<NetworkPage />);
+    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
+    const saveBtn = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    expect(input.value).toBe("");
+    expect(saveBtn.disabled).toBe(true);
+
+    // 异步拉取到 Hub 已配置的 WSS 中继地址：输入框同步展示且保存按钮仍禁用，防止误点清空。
+    act(() => {
+      useMesh.setState({
+        relayUrl: "wss://synced.example.com",
+        hubs: [hub("h1", "wss://synced.example.com")],
+      });
+    });
+    expect(input.value).toBe("wss://synced.example.com");
+    expect(saveBtn.disabled).toBe(true);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // 用户主动清空输入框后才允许提交清空。
+    fireEvent.change(input, { target: { value: "" } });
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ relayUrl: "" }));
+  });
+
   it("提交前拦截受限 MCP 环境变量，合法变量名仍可解析", async () => {
     expect(parseEnvLines("LD_PRELOAD=/tmp/evil.so")).toEqual({
       entries: [],

@@ -1,3 +1,12 @@
+.gitRoot {
+  background: var(--color-bg-grouped);
+}
+
+.gitHeader {
+  padding: 8px 10px 4px;
+  border-bottom: none;
+}
+
 .branchSelect {
   flex: 1;
   min-width: 0;
@@ -26,23 +35,37 @@
 }
 
 .list {
-  padding-block: 0.3em;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 10px 16px;
   container-type: inline-size;
 }
 
+.commitCard {
+  padding: 4px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
+  overflow: hidden;
+}
+
 .dirtyBox {
-  margin: 6px 10px 8px;
-  padding: 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
 }
 
 .dirtyHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
   font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-2);
@@ -54,11 +77,13 @@
   gap: 0.45em;
   inline-size: 100%;
   block-size: var(--lh-input);
-  padding-inline: 0.4em 0.65em;
+  padding-inline: 0.45em 0.65em;
+  border-radius: var(--radius-md);
   text-align: left;
   font-size: var(--fs-ui);
   line-height: 1.3;
   color: var(--color-text-2);
+  transition: background-color 0.14s var(--ease-spring);
 }
 
 .commitRow:focus-visible {
@@ -225,12 +250,13 @@
   gap: 8px;
   align-items: center;
   width: 100%;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
   background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   text-align: left;
+  transition: background-color 0.14s var(--ease-spring);
 }
 
 .fileRowOn {
@@ -275,9 +301,7 @@
   flex: none;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-line);
-  background: var(--color-bg);
+  padding: 4px 10px 6px;
 }
 
 .modeSeg {
@@ -287,7 +311,7 @@
   gap: 2px;
   height: 30px;
   padding: 2px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-full);
   background: var(--color-surface-sub);
   box-shadow: inset 0 0 0 1px var(--color-line);
 }
@@ -298,8 +322,8 @@
   align-items: center;
   justify-content: center;
   height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-sm);
+  padding: 0 11px;
+  border-radius: var(--radius-full);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
   white-space: nowrap;

@@ -356,28 +356,28 @@ export function NetworkPage() {
   const hubId = current?.hubId ?? null;
   const relayUrl = useMesh((s) => s.relayUrl);
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
-  const [draftRelay, setDraftRelay] = useState(savedRelay);
+  // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
+  const [draftRelay, setDraftRelay] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const mountedRef = useMountedRef();
   const saveSeqRef = useRef(0);
-  const savedRelayRef = useRef(savedRelay);
   const ime = useCompositionGuard();
-  savedRelayRef.current = savedRelay;
 
   // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
   useEffect(() => {
     saveSeqRef.current += 1;
     savingRef.current = false;
     ime.reset();
-    setDraftRelay(savedRelayRef.current);
+    setDraftRelay(null);
     setSaving(false);
   }, [hubId, ime.reset]);
 
-  const dirty = draftRelay.trim() !== savedRelay;
+  const inputValue = draftRelay ?? savedRelay;
+  const dirty = draftRelay !== null && draftRelay.trim() !== savedRelay;
 
   const saveRelay = async () => {
-    if (!dirty || savingRef.current) return;
+    if (!dirty || draftRelay === null || savingRef.current) return;
     const next = draftRelay.trim();
     const normalized = normalizeRelayUrl(next);
     const epoch = conn.currentHubEpoch();
@@ -385,11 +385,18 @@ export function NetworkPage() {
     const seq = (saveSeqRef.current += 1);
     savingRef.current = true;
     setSaving(true);
+    const settleSavedDraft = () => {
+      const s = useMesh.getState();
+      const hub = s.hubs.find((h) => h.hubId === s.hubId);
+      const latestSaved =
+        s.connection.state === "connected" ? (s.relayUrl ?? "") : (hub?.relayUrl ?? "");
+      setDraftRelay(latestSaved === normalized ? null : normalized);
+    };
     try {
       if (online) {
         const ok = await hubActions.updateHubSettings({ relayUrl: next });
         if (ok && mountedRef.current && conn.isHubEpoch(epoch) && saveSeqRef.current === seq) {
-          setDraftRelay(normalized);
+          settleSavedDraft();
         }
       } else {
         const ok = Boolean(await hubActions.setHubNetwork({ relayUrl: next }));
@@ -399,7 +406,7 @@ export function NetworkPage() {
           useMesh.getState().hubId === targetHubId &&
           saveSeqRef.current === seq
         ) {
-          setDraftRelay(normalized);
+          settleSavedDraft();
         }
       }
     } finally {
@@ -449,7 +456,7 @@ export function NetworkPage() {
               <TextInput
                 grow
                 disabled={saving}
-                value={draftRelay}
+                value={inputValue}
                 onChange={(e) => setDraftRelay(e.target.value)}
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}

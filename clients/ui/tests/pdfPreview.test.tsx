@@ -1,6 +1,7 @@
 // PDF 翻页渲染保护、高 DPR 文本层缩放对齐、跨 span 短语高亮与切文件复位搜索测试。
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dispatchBack } from "../src/state/back";
 import PdfPreview from "../src/views/workspace/PdfPreview";
 import { createPdfTextLayerMock } from "./fixtures/stubs";
 
@@ -32,10 +33,12 @@ const pdfMock = vi.hoisted(() => {
   }));
   const destroy = vi.fn(async () => {});
   const docDestroy = vi.fn(async () => {});
+  const getOutline = vi.fn(async () => [{ title: "第一章", dest: [0] }]);
   return {
     finish,
     cancel,
     getPage,
+    getOutline,
     destroy,
     docDestroy,
     TextLayer,
@@ -56,6 +59,7 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
     promise: Promise.resolve({
       numPages: 2,
       getPage: pdfMock.getPage,
+      getOutline: pdfMock.getOutline,
       destroy: pdfMock.docDestroy,
     }),
     destroy: pdfMock.destroy,
@@ -142,5 +146,35 @@ describe("Android PDF 内嵌预览", () => {
 
     view.rerender(<PdfPreview base64="JVBERi0x" onDownload={() => {}} />);
     await waitFor(() => expect(view.queryByLabelText("在 PDF 中查找")).toBeNull());
+  });
+
+  it("Android 返回键按搜索栏优先于目录抽屉的顺序逐级关闭，不穿透退出预览", async () => {
+    pdfMock.setAutoResolve(true);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(360);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+    );
+
+    const view = render(<PdfPreview base64="JVBERi0=" onDownload={() => {}} />);
+    const outlineBtn = await view.findByTitle("文档目录");
+    fireEvent.click(outlineBtn);
+    expect(view.getByLabelText("PDF 目录大纲")).toBeTruthy();
+
+    fireEvent.click(view.getByTitle("搜索 PDF"));
+    expect(await view.findByLabelText("在 PDF 中查找")).toBeTruthy();
+
+    // 第一次返回关闭搜索栏，保留目录抽屉。
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    expect(view.queryByLabelText("在 PDF 中查找")).toBeNull();
+    expect(view.getByLabelText("PDF 目录大纲")).toBeTruthy();
+
+    // 第二次返回关闭目录抽屉。
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    expect(view.queryByLabelText("PDF 目录大纲")).toBeNull();
+    expect(dispatchBack()).toBe(false);
   });
 });

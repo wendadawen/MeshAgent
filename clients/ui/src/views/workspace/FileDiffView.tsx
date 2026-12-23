@@ -11,7 +11,6 @@ import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/
 import { openWorkspaceCommit } from "../../state/ui";
 import { loadGitDiff } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
-import { IgnoreWsToggle } from "./GitHeaderExtras";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
@@ -66,6 +65,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
   gitHeadSha?: string;
   fallbackDiff?: string;
   autoOpened?: boolean;
+  ignoreWs?: boolean;
+  onIgnoreWsChange?: (next: boolean) => void;
+  onFallbackStateChange?: (isFallback: boolean) => void;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
   refreshTick: number;
@@ -80,13 +82,24 @@ export const FileDiffView = memo(function FileDiffView(props: {
     gitHeadSha,
     fallbackDiff,
     autoOpened = false,
+    ignoreWs: controlledIgnoreWs,
+    onIgnoreWsChange,
+    onFallbackStateChange,
     onEmptyAutoFallback,
     onSwitchToSource,
     refreshTick,
   } = props;
   const hubId = useMesh((s) => s.hubId);
   const [scopeMode, setScopeMode] = useState<GitDiffScope>("auto");
-  const [ignoreWs, setIgnoreWs] = useState(false);
+  const [localIgnoreWs, setLocalIgnoreWs] = useState(false);
+  const ignoreWs = controlledIgnoreWs ?? localIgnoreWs;
+  const setIgnoreWs = useCallback(
+    (next: boolean) => {
+      if (onIgnoreWsChange) onIgnoreWsChange(next);
+      else setLocalIgnoreWs(next);
+    },
+    [onIgnoreWsChange],
+  );
   const [retryTick, setRetryTick] = useState(0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [state, setState] = useState<DiffState>({
@@ -104,8 +117,12 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   useEffect(() => {
     setScopeMode("auto");
-    setIgnoreWs(false);
+    setLocalIgnoreWs(false);
   }, [path, gitBaseSha, gitHeadSha]);
+
+  useEffect(() => {
+    onFallbackStateChange?.(state.fromTurnFallback);
+  }, [onFallbackStateChange, state.fromTurnFallback]);
 
   useEffect(() => {
     setSelection(null);
@@ -247,65 +264,71 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const commitRange = commit?.base_short_sha
     ? `${commit.base_short_sha}..${commit.short_sha}`
     : commit?.short_sha;
+  // 仅在确有上下文或范围可切换时才展示精简次级条，常态单侧工作区 Diff 零多余按钮条。
+  const showMetaBar =
+    showDualScope ||
+    state.source === "staged" ||
+    Boolean(commit) ||
+    state.fromTurnFallback ||
+    state.truncated ||
+    ignoreWs;
 
   return (
     <div className={chrome.paneFlex}>
-      <div className={diffStyles.metaBar}>
-        <div className={diffStyles.metaLeft}>
-          <span className={diffStyles.metaLabel}>
-            {sourceLabel(state)}
-            {state.loading ? " · 更新中…" : ""}
-          </span>
-          {commit && commitRange ? (
-            <>
-              <span className={diffStyles.commitSha}>{commitRange}</span>
-              <span className={diffStyles.commitMsg} title={commit.message}>
-                {commit.message}
-              </span>
-            </>
-          ) : null}
-          {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+      {showMetaBar ? (
+        <div className={diffStyles.metaBar}>
+          <div className={diffStyles.metaLeft}>
+            <span className={diffStyles.metaLabel}>
+              {sourceLabel(state)}
+              {state.loading ? " · 更新中…" : ""}
+            </span>
+            {commit && commitRange ? (
+              <>
+                <span className={diffStyles.commitSha}>{commitRange}</span>
+                <span className={diffStyles.commitMsg} title={commit.message}>
+                  {commit.message}
+                </span>
+              </>
+            ) : null}
+            {state.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+          </div>
+          <div className={diffStyles.metaRight}>
+            {showDualScope ? (
+              <div className={diffStyles.scopeSeg} role="group" aria-label="切换差异范围">
+                {SCOPE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.scope}
+                    type="button"
+                    aria-pressed={activeScope === opt.scope}
+                    className={
+                      activeScope === opt.scope
+                        ? `${diffStyles.scopeBtn} ${diffStyles.scopeBtnOn}`
+                        : diffStyles.scopeBtn
+                    }
+                    onClick={() => setScopeMode(opt.scope)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {commit ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => openWorkspaceCommit(sessionId, commit.sha, path)}
+              >
+                查看提交
+              </Button>
+            ) : null}
+            {ignoreWs && !state.fromTurnFallback ? (
+              <Button size="xs" variant="ghost" onClick={() => setIgnoreWs(false)}>
+                已忽略空白
+              </Button>
+            ) : null}
+          </div>
         </div>
-        <div className={diffStyles.metaRight}>
-          {showDualScope ? (
-            <div className={diffStyles.scopeSeg} role="group" aria-label="切换差异范围">
-              {SCOPE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.scope}
-                  type="button"
-                  aria-pressed={activeScope === opt.scope}
-                  className={
-                    activeScope === opt.scope
-                      ? `${diffStyles.scopeBtn} ${diffStyles.scopeBtnOn}`
-                      : diffStyles.scopeBtn
-                  }
-                  onClick={() => setScopeMode(opt.scope)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          ) : null}
-          {commit ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() =>
-                openWorkspaceCommit(sessionId, commit.sha, pathInRepo ? path : undefined)
-              }
-            >
-              查看提交
-            </Button>
-          ) : null}
-          {!state.fromTurnFallback ? (
-            <IgnoreWsToggle
-              active={ignoreWs}
-              disabled={state.loading}
-              onToggle={() => setIgnoreWs((v) => !v)}
-            />
-          ) : null}
-        </div>
-      </div>
+      ) : null}
       {selection ? (
         <ReviewSelectionBar
           sessionId={sessionId}

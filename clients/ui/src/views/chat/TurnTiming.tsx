@@ -1,4 +1,4 @@
-// 单轮性能触发器与极简详情面板：展示模型、完成时间、TTFT、TPS、令牌与原生逐次推理表。
+// 单轮性能触发器与精简遥测卡片：突出 TTFT / TPS 与输入、输出、缓存命中率，按需展示逐次推理明细。
 
 import { memo, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
@@ -70,56 +70,88 @@ export const TurnTiming = memo(function TurnTiming(props: {
   const cacheText = usage
     ? formatCacheSummary(usage.cache_read_tokens, usage.cache_creation_tokens, "short")
     : null;
+  const cacheHitPct =
+    usage && usage.input_tokens > 0 && usage.cache_read_tokens > 0
+      ? Math.min(100, Math.round((usage.cache_read_tokens / usage.input_tokens) * 100))
+      : null;
   const modelDisplay = props.modelLabel || turn.model;
+  const hasHeader = Boolean(modelDisplay || turn.finishedAt !== null || turn.waitMs > 1000);
 
   return (
     <div className={styles.detail} role="region" aria-label="本轮性能详情">
-      <dl className={styles.metrics}>
-        {modelDisplay ? (
-          <div className={styles.metric}>
-            <dt>模型</dt>
-            <dd title={turn.model ?? undefined}>{modelDisplay}</dd>
+      {hasHeader ? (
+        <div className={styles.head}>
+          <div className={styles.headLeft}>
+            {modelDisplay ? (
+              <span className={styles.modelName} title={turn.model ?? undefined}>
+                {modelDisplay}
+              </span>
+            ) : null}
+            {turn.waitMs > 1000 ? (
+              <span className={styles.waitChip}>等待 {compactDuration(turn.waitMs)}</span>
+            ) : null}
           </div>
-        ) : null}
-        {turn.finishedAt !== null ? (
-          <div className={styles.metric}>
-            <dt>完成于</dt>
-            <dd title={fullTime(turn.finishedAt)}>{clock(turn.finishedAt)}</dd>
-          </div>
-        ) : null}
-        <div className={styles.metric}>
-          <dt>TTFT</dt>
-          <dd>{ttftText}</dd>
+          {turn.finishedAt !== null ? (
+            <span className={styles.clock} title={fullTime(turn.finishedAt)}>
+              {clock(turn.finishedAt)}
+            </span>
+          ) : null}
         </div>
-        <div className={styles.metric}>
-          <dt>TPS</dt>
-          <dd>{tpsText}</dd>
+      ) : null}
+
+      <dl className={styles.speedGrid}>
+        <div className={styles.kpiCell}>
+          <dt className={styles.kpiLabel}>TTFT</dt>
+          <dd className={styles.kpiValue}>{ttftText}</dd>
         </div>
-        {turn.waitMs > 1000 ? (
-          <div className={styles.metric}>
-            <dt>等待</dt>
-            <dd>{compactDuration(turn.waitMs)}</dd>
-          </div>
-        ) : null}
-        {usage ? (
-          <>
-            <div className={styles.metric}>
-              <dt>输入</dt>
-              <dd>{tokens(usage.input_tokens)}</dd>
+        <div className={styles.kpiCell}>
+          <dt className={styles.kpiLabel}>TPS</dt>
+          <dd className={rate ? `${styles.kpiValue} ${styles.kpiAccent}` : styles.kpiValue}>
+            {tpsText}
+          </dd>
+        </div>
+      </dl>
+
+      {usage ? (
+        <div className={styles.tokenBand}>
+          <dl className={cacheText ? styles.tokenGrid3 : styles.tokenGrid2}>
+            <div className={styles.tokenCell}>
+              <dt className={styles.tokenLabel}>输入</dt>
+              <dd className={styles.tokenValue}>{tokens(usage.input_tokens)}</dd>
             </div>
-            <div className={styles.metric}>
-              <dt>输出</dt>
-              <dd>{tokens(usage.output_tokens)}</dd>
+            <div className={styles.tokenCell}>
+              <dt className={styles.tokenLabel}>输出</dt>
+              <dd className={styles.tokenValue}>{tokens(usage.output_tokens)}</dd>
             </div>
             {cacheText ? (
-              <div className={styles.metric}>
-                <dt>缓存</dt>
-                <dd>{cacheText}</dd>
+              <div className={styles.tokenCell}>
+                <dt className={styles.tokenLabel}>
+                  <span>缓存</span>
+                  {cacheHitPct !== null ? (
+                    <span className={styles.hitBadge}>{cacheHitPct}%</span>
+                  ) : null}
+                </dt>
+                <dd className={styles.tokenValue}>{cacheText}</dd>
               </div>
             ) : null}
-          </>
-        ) : null}
-      </dl>
+          </dl>
+          {cacheHitPct !== null ? (
+            <div className={styles.hitBarWrap} aria-hidden="true">
+              <svg className={styles.hitBar} viewBox="0 0 100 3" preserveAspectRatio="none">
+                <rect className={styles.hitTrack} x="0" y="0" width="100" height="3" rx="1.5" />
+                <rect
+                  className={styles.hitFill}
+                  x="0"
+                  y="0"
+                  width={Math.max(2, cacheHitPct)}
+                  height="3"
+                  rx="1.5"
+                />
+              </svg>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {inferences.steps.length > 0 ? (
         <div className={styles.stepsSection}>

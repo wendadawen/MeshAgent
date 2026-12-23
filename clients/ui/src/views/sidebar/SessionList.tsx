@@ -32,7 +32,7 @@ import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { PinnedList } from "./PinnedList";
 import { SessionRow } from "./SessionRow";
-import { createSidebarShiftGuard } from "./shiftGuard";
+import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import { useSessionContentSearch } from "./useSessionContentSearch";
 import styles from "./Sidebar.module.css";
@@ -174,11 +174,7 @@ export function SessionList(props: {
   useLayoutEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
-    const nodes = container.querySelectorAll<HTMLElement>("[data-session-id]");
-    const entries = Array.from(nodes, (el) => ({
-      id: el.dataset.sessionId ?? "",
-      top: el.getBoundingClientRect().top,
-    })).filter((item) => item.id);
+    const entries = collectShiftGuardEntries(container);
     const userInitiated = userLayoutChangeRef.current;
     userLayoutChangeRef.current = false;
     shiftGuardRef.current.record(entries, userInitiated);

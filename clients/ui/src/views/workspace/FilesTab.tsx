@@ -481,8 +481,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           }
         />
       ) : null}
-      <div hidden={Boolean(preview)} className={chrome.root}>
-        <div className={chrome.paneHeader}>
+      <div hidden={Boolean(preview)} className={`${chrome.root} ${styles.treeRoot}`}>
+        <div className={`${chrome.paneHeader} ${styles.treeHeader}`}>
           <FilterInput
             grow
             value={query}
@@ -533,30 +533,32 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         </div>
 
         <div ref={listScrollRef} className={`${chrome.paneList} ${styles.list}`}>
-          {loadingFile ? <div className={chrome.paneEmpty}>正在读取文件…</div> : null}
-          {searching ? (
-            <div className={chrome.paneEmpty}>正在搜索…</div>
-          ) : matches ? (
-            <FileSearchResults
-              matches={matches}
-              tree={tree}
-              onOpen={(path, line, entry) => void openFile(path, { line, entry })}
-            />
-          ) : (
-            <FileTree
-              tree={tree}
-              expanded={expanded}
-              loadingDir={loadingDir}
-              filter={filter}
-              visible={!preview}
-              focusDir={focusDir}
-              scrollRef={listScrollRef}
-              onToggle={toggleDirChain}
-              onOpen={handleOpenEntry}
-              onInsert={handleInsertRef}
-              onContextMenu={(entry, x, y) => setCtxMenu({ entry, x, y })}
-            />
-          )}
+          <div className={styles.treeCard}>
+            {loadingFile ? <div className={chrome.paneEmpty}>正在读取文件…</div> : null}
+            {searching ? (
+              <div className={chrome.paneEmpty}>正在搜索…</div>
+            ) : matches ? (
+              <FileSearchResults
+                matches={matches}
+                tree={tree}
+                onOpen={(path, line, entry) => void openFile(path, { line, entry })}
+              />
+            ) : (
+              <FileTree
+                tree={tree}
+                expanded={expanded}
+                loadingDir={loadingDir}
+                filter={filter}
+                visible={!preview}
+                focusDir={focusDir}
+                scrollRef={listScrollRef}
+                onToggle={toggleDirChain}
+                onOpen={handleOpenEntry}
+                onInsert={handleInsertRef}
+                onContextMenu={(entry, x, y) => setCtxMenu({ entry, x, y })}
+              />
+            )}
+          </div>
         </div>
         {ctxMenu ? (
           <FileContextMenu

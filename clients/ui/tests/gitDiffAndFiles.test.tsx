@@ -86,11 +86,27 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
     has_staged: false,
   });
 
-  render(<FileDiffView sessionId="s1" path="src/a.ts" preferStaged={false} refreshTick={0} />);
+  const { rerender } = render(
+    <FileDiffView
+      sessionId="s1"
+      path="src/a.ts"
+      preferStaged={false}
+      ignoreWs={false}
+      refreshTick={0}
+    />,
+  );
   await screen.findByText("+const b = 2;");
 
-  // 切换忽略空白 (-w)
-  fireEvent.click(screen.getByRole("button", { name: "忽略空白" }));
+  // 通过顶栏菜单开启忽略空白 (-w) 后按 ignoreWhitespace=true 重新加载，并展示已忽略空白恢复入口
+  rerender(
+    <FileDiffView
+      sessionId="s1"
+      path="src/a.ts"
+      preferStaged={false}
+      ignoreWs={true}
+      refreshTick={0}
+    />,
+  );
   await waitFor(() => {
     expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", {
       scope: "auto",
@@ -100,6 +116,7 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
       ignoreWhitespace: true,
     });
   });
+  expect(screen.getByRole("button", { name: "已忽略空白" })).toBeTruthy();
 
   // 单行选择并 Shift+点击扩展至区间 L2-L3
   fireEvent.click(await screen.findByRole("button", { name: "选择第 2 行" }));

@@ -211,4 +211,62 @@ describe("updaterFlow", () => {
     expect(screen.getByText(`v0.7.0 · ${warning}`)).toBeTruthy();
     expect(screen.getByRole("button", { name: "检查更新" })).toHaveProperty("disabled", false);
   });
+
+  it("switches to local draft mode when selecting custom mirror without saved URL and submits mode+customUrl together", async () => {
+    const setUpdateConfig = vi.fn(async (input) => input);
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
+      getUpdateConfig: async () => ({
+        mode: "auto",
+        customUrl: "",
+        autoCheck: true,
+      }),
+      setUpdateConfig,
+    });
+    await initUpdater(bridge);
+
+    render(<AboutPage />);
+    // 初始无自定义输入框。
+    expect(screen.queryByPlaceholderText("https://你的加速镜像域名/")).toBeNull();
+
+    // 选择「自定义镜像」且尚无已保存 URL 时，不立即提交后端，先展开本地草稿输入框。
+    fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自定义镜像" }));
+    expect(setUpdateConfig).not.toHaveBeenCalled();
+
+    const input = screen.getByPlaceholderText("https://你的加速镜像域名/") as HTMLInputElement;
+    const saveBtn = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+
+    // 切回「自动」仅退出草稿态，不触发多余后端请求。
+    fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自动" }));
+    expect(screen.queryByPlaceholderText("https://你的加速镜像域名/")).toBeNull();
+    expect(setUpdateConfig).not.toHaveBeenCalled();
+
+    // 重新切入草稿态，填写镜像地址后点击「保存」，连同 mode: "custom" 一并提交。
+    fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自定义镜像" }));
+    fireEvent.change(screen.getByPlaceholderText("https://你的加速镜像域名/"), {
+      target: { value: "  https://mirror.example.com/  " },
+    });
+    expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(setUpdateConfig).toHaveBeenCalledWith({
+        mode: "custom",
+        customUrl: "https://mirror.example.com/",
+        autoCheck: true,
+      }),
+    );
+    expect(useUpdater.getState().config.mode).toBe("custom");
+    expect(input.isConnected).toBe(false);
+    expect(
+      (screen.getByPlaceholderText("https://你的加速镜像域名/") as HTMLInputElement).value,
+    ).toBe("https://mirror.example.com/");
+  });
 });

@@ -19,8 +19,26 @@
   background: var(--color-surface);
 }
 
+.treeRoot {
+  background: var(--color-bg-grouped);
+}
+
+.treeHeader {
+  padding: 8px 10px 6px;
+  border-bottom: none;
+}
+
 .list {
-  padding: 6px 4px;
+  padding: 2px 10px 16px;
+}
+
+.treeCard {
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
 }
 
 .rowWrap {
@@ -470,7 +488,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .row:hover,
   .rowWrap:hover,
   .matchRow:hover {
     background: var(--color-hover);

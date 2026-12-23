@@ -13,6 +13,7 @@ import { Icon } from "../../components/Icon";
 import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
+import { registerBackHandler } from "../../state/back";
 import { base64ToBytes } from "../../state/bytes";
 import { collectCrossNodeMatches } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
@@ -86,12 +87,8 @@ async function resolveOutlinePage(pdf: PDFDocumentProxy, dest: unknown): Promise
   }
 }
 
-function outlineLevelClass(level: number): string {
-  if (level <= 0) return styles.outlineL0 ?? "";
-  if (level === 1) return styles.outlineL1 ?? "";
-  if (level === 2) return styles.outlineL2 ?? "";
-  return styles.outlineL3 ?? "";
-}
+const OUTLINE_LEVELS = [styles.outlineL0, styles.outlineL1, styles.outlineL2, styles.outlineL3];
+const outlineLevelClass = (level: number) => OUTLINE_LEVELS[Math.min(3, Math.max(0, level))] ?? "";
 
 function applyTextLayerHighlights(
   container: HTMLDivElement | null,
@@ -208,28 +205,20 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       (doc) => {
         const destroyable = doc as DestroyablePdfDoc;
         if (disposed) {
-          if (typeof destroyable.destroy === "function") {
-            void destroyable.destroy().catch(() => undefined);
-          }
+          void destroyable.destroy?.().catch(() => undefined);
           return;
         }
         resolvedDoc = destroyable;
         setLoaded({ data: props.base64, pdf: doc });
-        if (typeof doc.getOutline === "function") {
-          void doc.getOutline().then(
-            (rawOutline) => {
-              if (!disposed) {
-                setOutline(flattenOutline(rawOutline as OutlineNode[] | null));
-              }
-            },
-            () => undefined,
-          );
-        }
+        void doc.getOutline?.().then(
+          (raw) => {
+            if (!disposed) setOutline(flattenOutline(raw as OutlineNode[] | null));
+          },
+          () => undefined,
+        );
       },
       (err: unknown) => {
-        if (!disposed) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
+        if (!disposed) setError(err instanceof Error ? err.message : String(err));
       },
     );
     return () => {
@@ -238,9 +227,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
       pdfRef.current = null;
       const docToDestroy = resolvedDoc;
       resolvedDoc = null;
-      if (docToDestroy && typeof docToDestroy.destroy === "function") {
-        void docToDestroy.destroy().catch(() => undefined);
-      }
+      void docToDestroy?.destroy?.().catch(() => undefined);
       void task.destroy().catch(() => undefined);
     };
   }, [props.base64]);
@@ -310,24 +297,26 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
         setRendered({ pdf, page, width, zoom });
 
         const textHost = textLayerRef.current;
-        if (textHost && typeof pdfPage.getTextContent === "function") {
+        if (
+          textHost &&
+          typeof pdfPage.getTextContent === "function" &&
+          typeof TextLayer === "function"
+        ) {
           try {
-            if (typeof TextLayer === "function") {
-              textHost.replaceChildren();
-              // 文本层缩放严格对齐画布 CSS 显示宽度（不受像素/边长上限钳制影响），消除高 DPR/高倍缩放偏移。
-              const cssScale = Math.max(0.01, (width * zoom) / (natural.width * 100));
-              textHost.style.setProperty("--total-scale-factor", String(cssScale));
-              const textContent = await pdfPage.getTextContent();
-              if (!disposed) {
-                const cssViewport = pdfPage.getViewport({ scale: cssScale });
-                textLayer = new TextLayer({
-                  textContentSource: textContent,
-                  container: textHost,
-                  viewport: cssViewport,
-                });
-                await textLayer.render();
-                if (!disposed) setTextLayerTick((t) => t + 1);
-              }
+            textHost.replaceChildren();
+            // 文本层缩放严格对齐画布 CSS 显示宽度（不受像素/边长上限钳制影响），消除高 DPR/高倍缩放偏移。
+            const cssScale = Math.max(0.01, (width * zoom) / (natural.width * 100));
+            textHost.style.setProperty("--total-scale-factor", String(cssScale));
+            const textContent = await pdfPage.getTextContent();
+            if (!disposed) {
+              const cssViewport = pdfPage.getViewport({ scale: cssScale });
+              textLayer = new TextLayer({
+                textContentSource: textContent,
+                container: textHost,
+                viewport: cssViewport,
+              });
+              await textLayer.render();
+              if (!disposed) setTextLayerTick((t) => t + 1);
             }
           } catch {
             // 文本层失败不阻塞画布渲染。
@@ -426,6 +415,23 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
     applyTextLayerHighlights(textLayerRef.current, searchQuery, pageHit);
   }, [rendering, searchOpen, searchQuery, activeHit, page, textLayerTick]);
 
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen && !outlineOpen) return;
+    return registerBackHandler(() => {
+      if (searchOpen) {
+        closeSearch();
+        return true;
+      }
+      setOutlineOpen(false);
+      return true;
+    });
+  }, [searchOpen, outlineOpen, closeSearch]);
+
   const changePage = useCallback((next: number) => {
     outlineSeqRef.current += 1;
     setPage(next);
@@ -509,14 +515,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
             size="sm"
             title="搜索 PDF"
             active={searchOpen}
-            onClick={() => {
-              if (searchOpen) {
-                setSearchOpen(false);
-                setSearchQuery("");
-              } else {
-                setSearchOpen(true);
-              }
-            }}
+            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
           >
             <Icon name="search" size={13} />
           </IconButton>
@@ -539,10 +538,7 @@ export default function PdfPreview(props: { base64: string; onDownload: () => vo
           onChange={setSearchQuery}
           onPrev={() => jumpToHit(safeHitIdx - 1)}
           onNext={() => jumpToHit(safeHitIdx + 1)}
-          onClose={() => {
-            setSearchOpen(false);
-            setSearchQuery("");
-          }}
+          onClose={closeSearch}
         />
       ) : null}
 

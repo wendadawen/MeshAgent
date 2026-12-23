@@ -172,8 +172,9 @@ export function AppShell() {
         return;
       }
 
-      // Mod+Alt+E 切换桌面端右侧工作区最大化 / 还原。
-      if (mod && e.altKey && !e.shiftKey && key === "e" && !narrow && s.activeId) {
+      // Mod+Alt+E 切换桌面端右侧工作区最大化 / 还原（优先匹配物理键位 KeyE，兼容 macOS Option+E 死键）。
+      const isKeyE = e.code === "KeyE" || key === "e";
+      if (mod && e.altKey && !e.shiftKey && isKeyE && !narrow && s.activeId) {
         e.preventDefault();
         togglePanelMaximized(s.activeId);
         return;
@@ -276,83 +277,95 @@ export function AppShell() {
       {isMac ? (
         <div className={styles.macDragBar} data-tauri-drag-region aria-hidden="true" />
       ) : null}
-      <aside className={styles.side} inert={!sideShown}>
-        <div className={styles.sideIn}>
-          <Sidebar narrow={narrow} active={sideShown} onCollapse={() => setCollapsed(true)} />
+      {narrow ? (
+        <div className={styles.narrowBanners} inert={modalOpen}>
+          <ConnBanner />
+          <UpdateBanner />
         </div>
-        <div
-          className={styles.sideDrag}
-          title="拖动调整宽度，双击还原"
-          onPointerDown={dragSide}
-          onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
-        />
-      </aside>
-      <main className={styles.main} inert={!mainShown}>
-        <ConnBanner />
-        <UpdateBanner />
-        <div key={mode} className={styles.stageEnter}>
-          {mode === "settings" ? (
-            <ErrorBoundary
-              onReset={() =>
-                useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
-              }
-            >
-              <Suspense fallback={null}>
-                <SettingsView
-                  key={hubId ?? "none"}
+      ) : null}
+      <div className={styles.stage}>
+        <aside className={styles.side} inert={!sideShown}>
+          <div className={styles.sideIn}>
+            <Sidebar narrow={narrow} active={sideShown} onCollapse={() => setCollapsed(true)} />
+          </div>
+          <div
+            className={styles.sideDrag}
+            title="拖动调整宽度，双击还原"
+            onPointerDown={dragSide}
+            onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
+          />
+        </aside>
+        <main className={styles.main} inert={!mainShown}>
+          {narrow ? null : (
+            <>
+              <ConnBanner />
+              <UpdateBanner />
+            </>
+          )}
+          <div key={mode} className={styles.stageEnter}>
+            {mode === "settings" ? (
+              <ErrorBoundary
+                onReset={() =>
+                  useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
+                }
+              >
+                <Suspense fallback={null}>
+                  <SettingsView
+                    key={hubId ?? "none"}
+                    narrow={narrow}
+                    collapsed={sideCollapsed}
+                    onExpand={() => setCollapsed(false)}
+                  />
+                </Suspense>
+              </ErrorBoundary>
+            ) : (
+              <ErrorBoundary
+                key={`chat:${hubId ?? "none"}:${activeId ?? "none"}`}
+                onReset={() =>
+                  useMesh.setState((s) => {
+                    const nextTimelines = { ...s.timelines };
+                    if (s.activeId) delete nextTimelines[s.activeId];
+                    return {
+                      activeId: null,
+                      newChat: null,
+                      narrowView: "list",
+                      timelines: nextTimelines,
+                    };
+                  })
+                }
+              >
+                <ChatView
                   narrow={narrow}
                   collapsed={sideCollapsed}
                   onExpand={() => setCollapsed(false)}
                 />
-              </Suspense>
+              </ErrorBoundary>
+            )}
+          </div>
+        </main>
+        <aside
+          ref={panelRef}
+          className={styles.panel}
+          data-workspace-panel="true"
+          inert={!panelShown}
+        >
+          <div
+            className={styles.panelDrag}
+            title="拖动调整宽度，双击还原"
+            onPointerDown={dragPanel}
+            onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
+          />
+          <div className={styles.panelIn}>
+            <ErrorBoundary onReset={() => setNarrowView("chat")}>
+              {panelMount ? (
+                <Suspense fallback={null}>
+                  <Workspace narrow={narrow} />
+                </Suspense>
+              ) : null}
             </ErrorBoundary>
-          ) : (
-            <ErrorBoundary
-              key={`chat:${hubId ?? "none"}:${activeId ?? "none"}`}
-              onReset={() =>
-                useMesh.setState((s) => {
-                  const nextTimelines = { ...s.timelines };
-                  if (s.activeId) delete nextTimelines[s.activeId];
-                  return {
-                    activeId: null,
-                    newChat: null,
-                    narrowView: "list",
-                    timelines: nextTimelines,
-                  };
-                })
-              }
-            >
-              <ChatView
-                narrow={narrow}
-                collapsed={sideCollapsed}
-                onExpand={() => setCollapsed(false)}
-              />
-            </ErrorBoundary>
-          )}
-        </div>
-      </main>
-      <aside
-        ref={panelRef}
-        className={styles.panel}
-        data-workspace-panel="true"
-        inert={!panelShown}
-      >
-        <div
-          className={styles.panelDrag}
-          title="拖动调整宽度，双击还原"
-          onPointerDown={dragPanel}
-          onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
-        />
-        <div className={styles.panelIn}>
-          <ErrorBoundary onReset={() => setNarrowView("chat")}>
-            {panelMount ? (
-              <Suspense fallback={null}>
-                <Workspace narrow={narrow} />
-              </Suspense>
-            ) : null}
-          </ErrorBoundary>
-        </div>
-      </aside>
+          </div>
+        </aside>
+      </div>
       <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
       <ErrorBoundary onReset={closeDialog}>
         <Dialogs />

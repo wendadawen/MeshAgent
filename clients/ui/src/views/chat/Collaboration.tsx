@@ -1,13 +1,12 @@
-// 主对话协作区：紧凑极简卡片，默认聚焦当前活跃批次并自动收纳已结清历史，支持单项与批量停止。
+// 主对话协作区：紧凑极简卡片，默认聚焦当前活跃批次并自动收纳已结清历史，支持单项停止与跳转。
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
+import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
-import { interrupt, interruptAll, selectSession } from "../../state/actions";
+import { interrupt, selectSession } from "../../state/actions";
 import {
-  canInterruptAll,
   canInterruptChild,
   childState,
   collabTurnKey,
@@ -78,7 +77,6 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
   const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
     {},
   );
-  const { busy: busyStop, run: runStopAll } = useSubmitLock();
   const { busyKeys: stoppingChild, run: runStopChild } = useKeyedLock();
 
   useEffect(() => {
@@ -97,7 +95,6 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
     [active],
   );
   const liveNow = useNow(hasLiveChild ? 1000 : null);
-  const canStopAll = canInterruptAll(session, children);
 
   const handleToggleChild = useCallback((childId: string) => {
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
@@ -111,10 +108,6 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
   const handleStopChild = useCallback(
     (childId: string) => runStopChild(childId, () => interrupt(childId)),
     [runStopChild],
-  );
-  const handleStopAll = useCallback(
-    () => runStopAll(() => interruptAll(session.id)),
-    [runStopAll, session.id],
   );
   const handleOpenChild = useCallback((childId: string) => {
     selectSession(childId);
@@ -144,15 +137,11 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
   );
 
   return {
-    connected,
     active,
     history,
     hasActiveBatch,
-    canStopAll,
-    busyStop,
     showHistory,
     setShowHistory,
-    handleStopAll,
     renderChildList,
   };
 }
@@ -215,9 +204,6 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
             ) : null}
           </span>
         </button>
-        {open && ctrl.canStopAll ? (
-          <StopAllButton disabled={!ctrl.connected || ctrl.busyStop} onClick={ctrl.handleStopAll} />
-        ) : null}
       </div>
 
       {open ? (
@@ -231,54 +217,49 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
   );
 });
 
-function StopAllButton(props: { disabled: boolean; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      className={styles.stopAllBtn}
-      disabled={props.disabled}
-      title="停止主会话及全部运行中的协作"
-      onClick={props.onClick}
-    >
-      <Icon name="stop" size={11} />
-      停止全部
-    </button>
-  );
-}
-
 function CollabListBody(props: {
   ctrl: ReturnType<typeof useCollabListState>;
   primaryList: CollabChild[];
   noun: "协作" | "子会话";
   emptyText?: string;
+  carded?: boolean;
 }) {
-  const { ctrl, primaryList, noun } = props;
+  const { ctrl, primaryList, noun, carded } = props;
   const primaryLabel = noun === "协作" ? "协作项列表" : "子会话列表";
+  const primaryContent =
+    primaryList.length === 0 && props.emptyText ? (
+      <div className={styles.emptyNote}>{props.emptyText}</div>
+    ) : (
+      ctrl.renderChildList(primaryList, primaryLabel)
+    );
+  const historyContent =
+    ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
+      <div className={carded ? styles.paneCard : styles.historyBlock}>
+        <button
+          type="button"
+          className={styles.historyToggle}
+          aria-expanded={ctrl.showHistory}
+          onClick={() => ctrl.setShowHistory((v) => !v)}
+        >
+          <span className={styles.chev}>
+            <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
+          </span>
+          <span>
+            历史{noun}（{ctrl.history.length}）
+          </span>
+        </button>
+        {ctrl.showHistory ? (
+          <div className={styles.historyList}>
+            {ctrl.renderChildList(ctrl.history, `历史${noun}列表`)}
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+
   return (
     <>
-      {primaryList.length === 0 && props.emptyText ? (
-        <div className={styles.emptyNote}>{props.emptyText}</div>
-      ) : (
-        ctrl.renderChildList(primaryList, primaryLabel)
-      )}
-      {ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
-        <div className={styles.historyBlock}>
-          <button
-            type="button"
-            className={styles.historyToggle}
-            aria-expanded={ctrl.showHistory}
-            onClick={() => ctrl.setShowHistory((v) => !v)}
-          >
-            <span className={styles.chev}>
-              <Icon name={ctrl.showHistory ? "chevD" : "chevR"} size={12} />
-            </span>
-            <span>
-              历史{noun}（{ctrl.history.length}）
-            </span>
-          </button>
-          {ctrl.showHistory ? ctrl.renderChildList(ctrl.history, `历史${noun}列表`) : null}
-        </div>
-      ) : null}
+      {carded ? <div className={styles.paneCard}>{primaryContent}</div> : primaryContent}
+      {historyContent}
     </>
   );
 }
@@ -319,9 +300,6 @@ export const CollaborationTab = memo(function CollaborationTab(props: { session:
             {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
           </span>
         </span>
-        {ctrl.canStopAll ? (
-          <StopAllButton disabled={!ctrl.connected || ctrl.busyStop} onClick={ctrl.handleStopAll} />
-        ) : null}
       </div>
       <div className={styles.paneBody}>
         <CollabListBody
@@ -329,6 +307,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: { session:
           primaryList={primaryList}
           noun="子会话"
           emptyText="暂无子会话"
+          carded
         />
       </div>
     </div>

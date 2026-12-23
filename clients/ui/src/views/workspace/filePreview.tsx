@@ -17,7 +17,7 @@ import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
-import { FileReviewBar, type ReviewSessionContext } from "./fileReviewHelpers";
+import type { ReviewSessionContext } from "./fileReviewHelpers";
 import {
   detectCodeLanguage,
   fileExt,
@@ -33,6 +33,7 @@ import {
   createHighlightOwner,
 } from "./markdownHighlight";
 import { VirtualCodeLines } from "./VirtualCodeLines";
+import { FullscreenExitContext } from "./ReviewQuoteBar";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -79,6 +80,9 @@ export function FilePreviewPane(props: {
   const isJson = ext === "json" && !file.binary;
   const isCanvas = file.path.toLowerCase().endsWith(".canvas.tsx") && !file.binary;
   const hubId = useMesh((s) => s.hubId);
+  const composerInsertTick = useMesh((s) =>
+    s.composerInsert?.sessionId === sessionId ? s.composerInsert.tick : null,
+  );
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
   const isImage = Boolean(
@@ -103,6 +107,8 @@ export function FilePreviewPane(props: {
   );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
+  const [ignoreWs, setIgnoreWs] = useState(false);
+  const [canToggleIgnoreWs, setCanToggleIgnoreWs] = useState(!isExternal);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -118,20 +124,42 @@ export function FilePreviewPane(props: {
   }
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
+  const prevInsertTickRef = useRef(composerInsertTick);
+  const skipFocusRestoreRef = useRef(false);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
   const isFullscreen = fullscreen && active;
 
   useEffect(() => {
+    if (isFullscreen) skipFocusRestoreRef.current = false;
+  }, [isFullscreen]);
+
+  useEffect(() => {
     if (!active && fullscreen) setFullscreen(false);
   }, [active, fullscreen]);
 
-  useFocusTrap(rootRef, isFullscreen);
+  const exitFullscreenForComposer = useCallback(() => {
+    skipFocusRestoreRef.current = true;
+    setFullscreen(false);
+  }, []);
+
+  useEffect(() => {
+    const prev = prevInsertTickRef.current;
+    prevInsertTickRef.current = composerInsertTick;
+    if (composerInsertTick !== null && composerInsertTick !== prev && fullscreen) {
+      skipFocusRestoreRef.current = true;
+      setFullscreen(false);
+    }
+  }, [composerInsertTick, fullscreen]);
+
+  useFocusTrap(rootRef, isFullscreen, () => !skipFocusRestoreRef.current);
 
   // 同文件重复点击行号链接或 Diff 审阅入口时不卸载重挂，按 jumpTick 平滑切到对应视图。
   useEffect(() => {
     const prevTick = prevJumpTickRef.current;
     prevJumpTickRef.current = props.jumpTick;
+    const prev = prevTargetLineRef.current;
+    prevTargetLineRef.current = targetLine;
     if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
       if (props.initialDiff && canDiff) {
         setDiffAutoOpened(true);
@@ -144,10 +172,13 @@ export function FilePreviewPane(props: {
         return setViewMode("source");
       }
     }
-    const prev = prevTargetLineRef.current;
-    prevTargetLineRef.current = targetLine;
     if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
   }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff]);
+
+  useEffect(() => {
+    setIgnoreWs(false);
+    setCanToggleIgnoreWs(!isExternal);
+  }, [file.path, isExternal, props.gitBaseSha, props.gitHeadSha]);
 
   const handleEmptyDiffFallback = useCallback(() => {
     setDiffAutoOpened(false);
@@ -172,6 +203,10 @@ export function FilePreviewPane(props: {
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const isFullscreenRef = useRef(isFullscreen);
+  isFullscreenRef.current = isFullscreen;
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchQuery("");
@@ -182,18 +217,18 @@ export function FilePreviewPane(props: {
   useEffect(() => {
     if (!active) return;
     return registerBackHandler(() => {
-      if (searchOpen) {
+      if (searchOpenRef.current) {
         closeSearch();
         return true;
       }
-      if (isFullscreen) {
+      if (isFullscreenRef.current) {
         setFullscreen(false);
         return true;
       }
       onBackRef.current();
       return true;
     });
-  }, [active, isFullscreen, searchOpen, closeSearch]);
+  }, [active, closeSearch]);
 
   useEffect(() => {
     if (!active) return;
@@ -367,6 +402,11 @@ export function FilePreviewPane(props: {
         targetLine={targetLine}
         highlightEndLine={highlightEndLine}
         displayedSource={displayedSource}
+        review={props.review}
+        onStepReview={props.onStepReview}
+        ignoreWs={ignoreWs}
+        canToggleIgnoreWs={canToggleIgnoreWs}
+        onToggleIgnoreWs={() => setIgnoreWs((v) => !v)}
         onBack={props.onBack}
         onExitFullscreen={() => setFullscreen(false)}
         onEnterFullscreen={() => setFullscreen(true)}
@@ -389,10 +429,6 @@ export function FilePreviewPane(props: {
         }}
         onDownload={handleDownload}
       />
-
-      {props.review && props.onStepReview ? (
-        <FileReviewBar review={props.review} onStep={props.onStepReview} />
-      ) : null}
 
       {searchOpen && !file.binary && !props.deleted ? (
         <InlineSearchBar
@@ -434,20 +470,25 @@ export function FilePreviewPane(props: {
       ) : null}
 
       {canDiff && viewMode === "diff" ? (
-        <FileDiffView
-          sessionId={sessionId}
-          path={props.gitPath ?? file.path}
-          pathInRepo={Boolean(props.gitPath)}
-          preferStaged={Boolean(props.gitStaged)}
-          deleted={props.deleted}
-          gitBaseSha={props.gitBaseSha}
-          gitHeadSha={props.gitHeadSha}
-          fallbackDiff={props.fallbackDiff}
-          autoOpened={diffAutoOpened}
-          onEmptyAutoFallback={handleEmptyDiffFallback}
-          onSwitchToSource={handleSwitchToSource}
-          refreshTick={refreshTick}
-        />
+        <FullscreenExitContext.Provider value={exitFullscreenForComposer}>
+          <FileDiffView
+            sessionId={sessionId}
+            path={props.gitPath ?? file.path}
+            pathInRepo={Boolean(props.gitPath)}
+            preferStaged={Boolean(props.gitStaged)}
+            deleted={props.deleted}
+            gitBaseSha={props.gitBaseSha}
+            gitHeadSha={props.gitHeadSha}
+            fallbackDiff={props.fallbackDiff}
+            autoOpened={diffAutoOpened}
+            ignoreWs={ignoreWs}
+            onIgnoreWsChange={setIgnoreWs}
+            onFallbackStateChange={(isFallback) => setCanToggleIgnoreWs(!isFallback)}
+            onEmptyAutoFallback={handleEmptyDiffFallback}
+            onSwitchToSource={handleSwitchToSource}
+            refreshTick={refreshTick}
+          />
+        </FullscreenExitContext.Provider>
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
           <PdfPreview base64={file.data_base64} onDownload={handleDownload} />
@@ -534,19 +575,21 @@ export function FilePreviewPane(props: {
           </table>
         </div>
       ) : (
-        <VirtualCodeLines
-          sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
-          filePath={file.path}
-          lines={lines}
-          sourceLength={displayedSource.length}
-          lang={lang}
-          targetLine={targetLine}
-          endLine={endLine}
-          jumpTick={props.jumpTick}
-          matchedLineSet={matchedLineSet}
-          activeSearchLine={activeSearchLine}
-          searchJumpKey={safeHitIdx}
-        />
+        <FullscreenExitContext.Provider value={exitFullscreenForComposer}>
+          <VirtualCodeLines
+            sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
+            filePath={file.path}
+            lines={lines}
+            sourceLength={displayedSource.length}
+            lang={lang}
+            targetLine={targetLine}
+            endLine={endLine}
+            jumpTick={props.jumpTick}
+            matchedLineSet={matchedLineSet}
+            activeSearchLine={activeSearchLine}
+            searchJumpKey={safeHitIdx}
+          />
+        </FullscreenExitContext.Provider>
       )}
     </div>
   );

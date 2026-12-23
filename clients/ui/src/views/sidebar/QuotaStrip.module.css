@@ -132,6 +132,14 @@
   max-width: 348px;
 }
 
+@media (max-width: 959px) {
+  .pop {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
 .wrapNarrow .card {
   gap: 6px;
   padding: 7px;

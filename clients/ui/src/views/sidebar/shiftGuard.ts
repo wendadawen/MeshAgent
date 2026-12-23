@@ -8,6 +8,23 @@ interface ShiftGuardEntry {
   top: number;
 }
 
+/** 采集滚动容器内各会话行相对内容顶部的纵向坐标，剔除用户正常滚动造成的视口偏移。 */
+export function collectShiftGuardEntries(container: HTMLElement): ShiftGuardEntry[] {
+  const containerTop = container.getBoundingClientRect().top;
+  const scrollTop = container.scrollTop;
+  const nodes = container.querySelectorAll<HTMLElement>("[data-session-id]");
+  const entries: ShiftGuardEntry[] = [];
+  for (const el of nodes) {
+    const id = el.dataset.sessionId;
+    if (!id) continue;
+    entries.push({
+      id,
+      top: el.getBoundingClientRect().top - containerTop + scrollTop,
+    });
+  }
+  return entries;
+}
+
 interface SidebarShiftGuardOptions {
   lockMs?: number;
   minShiftPx?: number;

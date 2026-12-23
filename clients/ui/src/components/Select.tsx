@@ -92,7 +92,7 @@ export function Select(props: {
           onDismiss={close}
           className={styles.selMenu}
         >
-          <div id={listId} role="listbox" aria-label={title || "选项列表"}>
+          <div id={listId} role="listbox" data-ss-pop="" aria-label={title || "选项列表"}>
             {groups.map((g, gi) => (
               <Fragment key={g.label ?? `g${gi}`}>
                 {g.label ? <MenuTitle>{g.label}</MenuTitle> : null}

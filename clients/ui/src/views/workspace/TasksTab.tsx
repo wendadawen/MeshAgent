@@ -81,6 +81,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const [taskSnapshot, setTaskSnapshot] = useState<Task[]>([]);
   const [list, setList] = useState<SessionProcessEntry[]>([]);
   const [treeOpen, setTreeOpen] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [showInternal, setShowInternal] = useState(false);
   const [expandedPids, setExpandedPids] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
@@ -99,8 +100,17 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     return taskSnapshot.filter((task) => currentOwners.has(task.owner));
   }, [taskSnapshot, owners]);
 
-  const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
+  const runningTasks = useMemo(() => bgTasks.filter((t) => t.status === "running"), [bgTasks]);
+  const historyTasks = useMemo(() => bgTasks.filter((t) => t.status !== "running"), [bgTasks]);
+  const runningBgCount = runningTasks.length;
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
+
+  // 若用户正在查看某条运行中任务日志，它结束归入历史时自动展开历史卡，避免日志突然被收起。
+  useEffect(() => {
+    if (openLogKey && historyTasks.some((t) => t.key === openLogKey)) {
+      setShowHistory(true);
+    }
+  }, [openLogKey, historyTasks]);
 
   const guard = useSlotGuard();
   const ownersRef = useRef(owners);
@@ -325,8 +335,70 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   if (treeOpen && listeningPortCount > 0) summaryParts.push(`${listeningPortCount} 个端口`);
   const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
 
+  const renderTaskItem = (task: Task) => {
+    const status = bgStatusMeta(task);
+    const stopKey = `bg:${task.key}`;
+    const armed = confirmArmed === stopKey;
+    const isOpen = openLogKey === task.key;
+    const isRunning = task.status === "running";
+    const stopLabel = task.kind === "timer" ? "取消" : "停止";
+    return (
+      <div key={task.key} className={styles.taskItem}>
+        <div className={styles.taskRow}>
+          <span
+            className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
+            aria-hidden="true"
+          />
+          <span className={styles.taskName} title={task.command}>
+            {task.name}
+          </span>
+          <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
+          <div className={styles.actions}>
+            {task.kind === "command" ? (
+              <button
+                type="button"
+                className={isOpen ? `${styles.actionBtn} ${styles.actionBtnOn}` : styles.actionBtn}
+                disabled={!connected}
+                onClick={() => setOpenLogKey(isOpen ? null : task.key)}
+              >
+                {isOpen ? "收起" : "日志"}
+              </button>
+            ) : null}
+            {isRunning ? (
+              <button
+                type="button"
+                className={armed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn}
+                disabled={!connected || busyKeys.includes(stopKey)}
+                onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
+              >
+                {busyKeys.includes(stopKey) ? "处理中…" : armed ? `确认${stopLabel}` : stopLabel}
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <div className={styles.taskSub}>
+          {owners.length > 1 ? (
+            <span className={styles.owner}>
+              {task.owner === session.id
+                ? "本会话"
+                : titleOf(sessions.find((s) => s.id === task.owner))}
+            </span>
+          ) : null}
+          <span className={status.err ? styles.statusErr : styles.statusText}>{status.label}</span>
+          {task.exit_code !== null && task.exit_code !== 0 ? (
+            <span className={styles.statusErr}>退出 {task.exit_code}</span>
+          ) : null}
+          <span className={styles.cmdSnippet} title={task.command}>
+            {task.command}
+          </span>
+        </div>
+        {isOpen ? <TaskLog task={task} /> : null}
+      </div>
+    );
+  };
+
   return (
-    <div className={chrome.root}>
+    <div className={`${chrome.root} ${styles.tasksRoot}`}>
       <div className={styles.header}>
         <span className={styles.summary}>{summaryText}</span>
         <IconButton
@@ -342,95 +414,17 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       </div>
 
       <div className={`${chrome.paneList} ${styles.list}`}>
-        {bgTasks.length > 0 ? (
-          <div className={styles.section}>
+        {runningTasks.length > 0 ? (
+          <div className={styles.card}>
             <div className={styles.sectionHead}>
-              <span>后台任务</span>
-              <span className={styles.sectionCount}>{bgTasks.length}</span>
+              <span>运行中任务</span>
+              <span className={styles.sectionCount}>{runningTasks.length}</span>
             </div>
-            <div className={styles.rows}>
-              {bgTasks.map((task) => {
-                const status = bgStatusMeta(task);
-                const stopKey = `bg:${task.key}`;
-                const armed = confirmArmed === stopKey;
-                const isOpen = openLogKey === task.key;
-                const isRunning = task.status === "running";
-                const stopLabel = task.kind === "timer" ? "取消" : "停止";
-                return (
-                  <div key={task.key} className={styles.taskItem}>
-                    <div className={styles.taskRow}>
-                      <span
-                        className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
-                        aria-hidden="true"
-                      />
-                      <span className={styles.taskName} title={task.command}>
-                        {task.name}
-                      </span>
-                      <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
-                      <div className={styles.actions}>
-                        {task.kind === "command" ? (
-                          <button
-                            type="button"
-                            className={
-                              isOpen
-                                ? `${styles.actionBtn} ${styles.actionBtnOn}`
-                                : styles.actionBtn
-                            }
-                            disabled={!connected}
-                            onClick={() => setOpenLogKey(isOpen ? null : task.key)}
-                          >
-                            {isOpen ? "收起" : "日志"}
-                          </button>
-                        ) : null}
-                        {isRunning ? (
-                          <button
-                            type="button"
-                            className={
-                              armed
-                                ? `${styles.actionBtn} ${styles.actionDanger}`
-                                : styles.actionBtn
-                            }
-                            disabled={!connected || busyKeys.includes(stopKey)}
-                            onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
-                          >
-                            {busyKeys.includes(stopKey)
-                              ? "处理中…"
-                              : armed
-                                ? `确认${stopLabel}`
-                                : stopLabel}
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className={styles.taskSub}>
-                      {owners.length > 1 ? (
-                        <span className={styles.owner}>
-                          {task.owner === session.id
-                            ? "本会话"
-                            : titleOf(sessions.find((s) => s.id === task.owner))}
-                        </span>
-                      ) : null}
-                      <span className={status.err ? styles.statusErr : styles.statusText}>
-                        {status.label}
-                      </span>
-                      {task.exit_code !== null && task.exit_code !== 0 ? (
-                        <span className={styles.statusErr}>退出 {task.exit_code}</span>
-                      ) : null}
-                      <span className={styles.cmdSnippet} title={task.command}>
-                        {task.command}
-                      </span>
-                    </div>
-                    {isOpen ? <TaskLog task={task} /> : null}
-                  </div>
-                );
-              })}
-            </div>
+            <div className={styles.rows}>{runningTasks.map(renderTaskItem)}</div>
           </div>
-        ) : !loading ? (
-          <div className={styles.empty}>暂无后台任务</div>
         ) : null}
 
-        <div className={styles.treeSection}>
+        <div className={styles.card}>
           <button
             type="button"
             aria-expanded={treeOpen}
@@ -556,6 +550,28 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
             </div>
           )}
         </div>
+
+        {historyTasks.length > 0 ? (
+          <div className={styles.card}>
+            <button
+              type="button"
+              aria-expanded={showHistory}
+              onClick={() => setShowHistory((v) => !v)}
+              className={styles.treeToggle}
+            >
+              <Icon name={showHistory ? "chevD" : "chevR"} size={13} />
+              <span>历史任务</span>
+              <span className={styles.sectionCount}>{historyTasks.length}</span>
+            </button>
+            {showHistory ? (
+              <div className={`${styles.rows} ${styles.historyRows}`}>
+                {historyTasks.map(renderTaskItem)}
+              </div>
+            ) : null}
+          </div>
+        ) : runningTasks.length === 0 && !loading ? (
+          <div className={styles.empty}>暂无后台任务</div>
+        ) : null}
       </div>
     </div>
   );

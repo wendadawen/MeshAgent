@@ -309,21 +309,9 @@
   color: var(--color-text-3);
 }
 
-.arch {
-  flex: none;
-  max-height: 38%;
-  margin: 4px 10px 2px;
-  overflow-y: auto;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-}
-
 .archInline {
-  margin-top: 10px;
-  border-radius: var(--radius-xl);
+  margin-top: 8px;
+  border-radius: var(--radius-lg);
   background: var(--color-surface);
   box-shadow:
     var(--shadow-card),
@@ -519,6 +507,10 @@
   }
   .groupRows {
     padding: 4px 6px;
+  }
+  .archInline {
+    margin-top: 10px;
+    border-radius: var(--radius-xl);
   }
   .archBody {
     padding: 4px 6px 6px;

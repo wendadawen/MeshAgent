@@ -206,6 +206,30 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           setDetail(d);
           const matched = focusFile ? d.files.find((f) => f.path === focusFile)?.path : undefined;
           setDetailFile(matched ?? null);
+          if (matched && d.truncated) {
+            const fileAlive = guard.begin("fileDiff");
+            setLoadingFileDiff(true);
+            void (async () => {
+              try {
+                const res = ws
+                  ? await loadGitCommit(session.id, sha, matched, true)
+                  : await loadGitCommit(session.id, sha, matched);
+                if (fileAlive()) {
+                  setDetailFileDiffs((prev) => ({
+                    ...prev,
+                    [matched]: { diff: res.diff, truncated: res.truncated },
+                  }));
+                }
+              } catch (err) {
+                if (fileAlive()) {
+                  reportError(err);
+                  setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
+                }
+              } finally {
+                if (fileAlive()) setLoadingFileDiff(false);
+              }
+            })();
+          }
         }
       } catch (err) {
         if (alive()) reportError(err);
@@ -266,7 +290,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     setLoadingDetail(true);
     try {
       const res = await loadGitDiff(session.id, file?.path ?? null, {
-        scope: file?.staged ? "staged" : "unstaged",
+        scope: file ? (file.staged ? "staged" : "unstaged") : "head",
         pathInRepo: true,
         ignoreWhitespace: ws,
       });
@@ -295,9 +319,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         next,
       );
     } else if (detail) {
-      void openCommit(detail.sha, next);
+      void openCommit(detail.sha, next, detailFile ?? undefined);
     }
-  }, [ignoreWs, dirtyDiff, detail]);
+  }, [ignoreWs, dirtyDiff, detail, detailFile]);
 
   const branchGroups = useMemo(() => buildBranchGroups(graph?.branches ?? []), [graph?.branches]);
 
@@ -373,8 +397,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           onFileFilterChange={setDetailFileFilter}
         />
       ) : null}
-      <div hidden={showingSub} className={chrome.root}>
-        <div className={chrome.paneHeader}>
+      <div hidden={showingSub} className={`${chrome.root} ${styles.gitRoot}`}>
+        <div className={`${chrome.paneHeader} ${styles.gitHeader}`}>
           <div className={styles.branchSelect}>
             <SearchableSelect
               value={selectedBranch}
@@ -510,7 +534,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               ) : rows.length === 0 ? (
                 <div className={chrome.paneEmpty}>暂无提交记录</div>
               ) : (
-                <>
+                <div className={styles.commitCard}>
                   {rows.map((row) => {
                     const { commit } = row;
                     const age = relAgo(commit.timestamp, now);
@@ -545,7 +569,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                       </Button>
                     </div>
                   ) : null}
-                </>
+                </div>
               )}
             </div>
           </>

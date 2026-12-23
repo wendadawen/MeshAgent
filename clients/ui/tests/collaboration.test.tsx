@@ -231,7 +231,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     );
     expect(invokeSpy.mock.calls.some(([, c]) => c.type === "interrupt_session_all")).toBe(false);
 
-    // 父空闲子仍忙（s-collab-4 运行中）：折叠条不放停止全部，展开后支持单项停止与停止全部。
+    // 父空闲子仍忙（s-collab-4 运行中）：协作区不展示易误触的「停止全部」，展开后仅支持对单项子会话停止。
     invokeSpy.mockClear();
     setSessionStatus(COLLAB_PARENT_ID, "idle");
     expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
@@ -239,11 +239,12 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
 
     const collab = screen.getByRole("region", { name: "协作会话" });
     fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
-    fireEvent.click(within(collab).getByRole("button", { name: "停止全部" }));
+    expect(within(collab).queryByRole("button", { name: "停止全部" })).toBeNull();
+    fireEvent.click(within(collab).getByRole("button", { name: "停止 归档压测" }));
     await waitFor(() =>
       expect(invokeSpy).toHaveBeenCalledWith(MOCK_HUB_ID, {
-        type: "interrupt_session_all",
-        session_id: COLLAB_PARENT_ID,
+        type: "interrupt_session",
+        session_id: "s-collab-4",
       }),
     );
     expect(invokeSpy.mock.calls.map(([, c]) => c.type)).not.toContain("send_message");

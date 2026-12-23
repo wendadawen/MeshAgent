@@ -92,14 +92,17 @@ describe("turn timing", () => {
 
     fireEvent.click(btn);
     const region = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(region.textContent).toContain("模型");
     expect(region.textContent).toContain("claude-4");
-    expect(region.textContent).toContain("完成于");
+    expect(region.textContent).toMatch(/\d{2}:\d{2}/);
     expect(region.textContent).toContain("TTFT");
     expect(region.textContent).toContain("600ms");
     expect(region.textContent).toContain("TPS");
+    expect(region.textContent).toContain("输入");
     expect(region.textContent).toContain("12.0k");
+    expect(region.textContent).toContain("输出");
     expect(region.textContent).toContain("40");
+    expect(region.textContent).toContain("缓存");
+    expect(region.textContent).toContain("67%");
     expect(region.textContent).toContain("读 8.0k · 写 500");
     expect(region.textContent).not.toContain("TPOT");
     expect(region.textContent).not.toContain("首正文观测");

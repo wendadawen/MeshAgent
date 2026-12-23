@@ -1,13 +1,18 @@
-// 文件预览顶栏（从 filePreview.tsx 拆出保持单文件精简）：面包屑、Diff/源码切换、搜索、全屏与更多操作菜单。
+// 文件预览顶栏（从 FilePreview.tsx 拆出保持单文件精简）：克制单栏排版，核心切换留在顶栏，低频操作统一收进更多菜单。
 
 import { memo, useCallback, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import { toast } from "../../state/store";
+import {
+  canOpenWorkspaceEditor,
+  isOnThisMachine,
+  openWorkspaceEditor,
+} from "../../state/connection";
+import { toast, useMesh } from "../../state/store";
 import { copyText, insertToComposer } from "../../state/ui";
 import { useDismiss } from "../hooks";
-import { EditorOpenMenu } from "./EditorOpenMenu";
+import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { formatFileMention } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import diffStyles from "./FileDiffView.module.css";
@@ -33,6 +38,11 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   targetLine?: number;
   highlightEndLine?: number;
   displayedSource: string;
+  review?: ReviewSessionContext;
+  onStepReview?: (delta: -1 | 1) => void;
+  ignoreWs?: boolean;
+  canToggleIgnoreWs?: boolean;
+  onToggleIgnoreWs?: () => void;
   onBack: () => void;
   onExitFullscreen: () => void;
   onEnterFullscreen: () => void;
@@ -47,6 +57,20 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const moreRef = useRef<HTMLDivElement | null>(null);
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
+
+  const sessionCwd = useMesh(
+    (s) => s.sessions.find((item) => item.id === props.sessionId)?.cwd ?? null,
+  );
+  const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
+  const canOpenEditor = Boolean(
+    !props.deleted &&
+    !props.isExternal &&
+    sessionCwd &&
+    canOpenWorkspaceEditor() &&
+    isOnThisMachine(hub),
+  );
+  const review = props.review;
+  const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
 
   return (
     <div className={styles.previewHead}>
@@ -69,31 +93,52 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </span>
       ) : null}
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+      {showReviewNav && review && props.onStepReview ? (
+        <span className={diffStyles.reviewNav} data-review-bar>
+          <IconButton
+            size="sm"
+            disabled={review.index <= 0}
+            title="上一个变更文件"
+            aria-label="上一个变更文件"
+            onClick={() => props.onStepReview?.(-1)}
+          >
+            <Icon name="back" size={12} />
+          </IconButton>
+          <span className={diffStyles.reviewStepCount}>
+            {review.index + 1} / {review.files.length}
+          </span>
+          <IconButton
+            size="sm"
+            disabled={review.index >= review.files.length - 1}
+            title="下一个变更文件"
+            aria-label="下一个变更文件"
+            onClick={() => props.onStepReview?.(1)}
+          >
+            <Icon name="chevR" size={12} />
+          </IconButton>
+        </span>
+      ) : null}
       {props.canDiff && props.viewMode !== "diff" ? (
         <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("diff")}>
           Diff
         </Button>
       ) : null}
       {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
-        <Button size="xs" onClick={() => props.onSetViewMode("preview")}>
+        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("preview")}>
           预览
         </Button>
       ) : null}
       {!props.deleted && (props.canDiff || props.hasRichPreview) && props.viewMode !== "source" ? (
-        <Button
-          size="xs"
-          variant={props.viewMode === "diff" && !props.hasRichPreview ? "primary" : "ghost"}
-          onClick={() => props.onSetViewMode("source")}
-        >
+        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("source")}>
           源码
         </Button>
       ) : null}
       {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
-        <Button size="xs" onClick={props.onTogglePrettyJson}>
+        <Button size="xs" variant="ghost" onClick={props.onTogglePrettyJson}>
           {props.prettyJson ? "原文" : "格式化"}
         </Button>
       ) : null}
-      {!props.deleted && !props.binary ? (
+      {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
         <IconButton title="文件内搜索" active={props.searchOpen} onClick={props.onToggleSearch}>
           <Icon name="search" size={13} />
         </IconButton>
@@ -103,13 +148,32 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           <Icon name="maximize" size={13} />
         </IconButton>
       )}
-      {props.deleted ? null : <EditorOpenMenu sessionId={props.sessionId} path={props.filePath} />}
       <div className={styles.moreAnchor} ref={moreRef}>
         <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
           <Icon name="more" size={14} />
         </IconButton>
         {moreOpen ? (
           <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
+            {props.viewMode === "diff" && props.canToggleIgnoreWs && props.onToggleIgnoreWs ? (
+              <MenuItem
+                icon={props.ignoreWs ? "check" : "branch"}
+                label={props.ignoreWs ? "显示空白差异" : "忽略空白"}
+                onClick={() => {
+                  closeMore();
+                  props.onToggleIgnoreWs?.();
+                }}
+              />
+            ) : null}
+            {canOpenEditor ? (
+              <MenuItem
+                icon="compose"
+                label="在 VS Code 中打开"
+                onClick={() => {
+                  closeMore();
+                  void openWorkspaceEditor(props.sessionId, props.filePath);
+                }}
+              />
+            ) : null}
             <MenuItem
               icon="refresh"
               label="刷新"

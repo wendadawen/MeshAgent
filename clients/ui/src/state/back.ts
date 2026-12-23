@@ -17,8 +17,11 @@ export function registerBackHandler(handler: BackHandler): () => void {
 
 /** 依次询问栈顶拦截器；若返回 true 表示已消费本次返回，false 表示已处于最顶层。 */
 export function dispatchBack(): boolean {
-  // 下拉选择器位于弹窗之上，系统返回优先关闭它，不能穿透到底层页面或弹窗。
-  if (typeof document !== "undefined" && document.querySelector("[data-ss-pop]")) {
+  // 下拉选择器与弹出浮层位于弹窗之上，系统返回优先关闭它们，不能穿透到底层页面或弹窗。
+  if (
+    typeof document !== "undefined" &&
+    document.querySelector("[data-ss-pop], [data-mesh-popover]")
+  ) {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     return true;
   }

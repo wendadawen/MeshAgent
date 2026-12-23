@@ -21,7 +21,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const [query, setQuery] = useState("");
   const [archOpen, setArchOpen] = useState(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
-  const archScrollRef = useRef<HTMLDivElement | null>(null);
   const ime = useCompositionGuard();
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
@@ -137,84 +136,48 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           <div ref={listScrollRef} className={styles.list}>
             {props.narrow && !query.trim() ? <QuotaStrip narrow /> : null}
             <SessionList query={query} narrow={props.narrow} scrollRef={listScrollRef} />
-            {props.narrow && archived.length > 0 && !query.trim() ? (
+            {archived.length > 0 && !query.trim() ? (
               <div className={styles.archInline}>
                 <button
                   type="button"
                   className={styles.archHead}
                   onClick={() => setArchOpen((v) => !v)}
                 >
-                  <Icon name={archOpen ? "chevD" : "chevR"} size={14} />
+                  <Icon name={archOpen ? "chevD" : "chevR"} size={props.narrow ? 14 : 13} />
                   已归档
                   <span className={styles.archCount}>{archived.length}</span>
                 </button>
                 {archOpen ? (
                   <div className={styles.archBody}>
-                    {archived.map((s) => {
-                      const count = kidsByParent.get(s.id) ?? 0;
-                      return (
-                        <SessionRow
-                          key={s.id}
-                          session={s}
-                          narrow
-                          active={false}
-                          unread={false}
-                          pinned={false}
-                          runStartedAt={null}
-                          note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                          actionsDisabled={!online}
-                          onSelect={handleSelect}
-                          onArchive={handleRestore}
-                        />
-                      );
-                    })}
+                    <SidebarVirtualList
+                      items={archived}
+                      rowHeight={props.narrow ? 48 : 36}
+                      scrollRef={listScrollRef}
+                      renderItem={(s) => {
+                        const count = kidsByParent.get(s.id) ?? 0;
+                        return (
+                          <SessionRow
+                            key={s.id}
+                            session={s}
+                            narrow={props.narrow}
+                            active={!props.narrow && s.id === activeId}
+                            unread={false}
+                            pinned={false}
+                            runStartedAt={null}
+                            note={count > 0 ? `含 ${count} 条归档协作` : undefined}
+                            actionsDisabled={!online}
+                            onSelect={handleSelect}
+                            onArchive={handleRestore}
+                          />
+                        );
+                      }}
+                    />
                   </div>
                 ) : null}
               </div>
             ) : null}
           </div>
         </div>
-
-        {!props.narrow && archived.length > 0 && !query.trim() ? (
-          <div ref={archScrollRef} className={styles.arch}>
-            <button
-              type="button"
-              className={styles.archHead}
-              onClick={() => setArchOpen((v) => !v)}
-            >
-              <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
-              已归档
-              <span className={styles.archCount}>{archived.length}</span>
-            </button>
-            {archOpen ? (
-              <div className={styles.archBody}>
-                <SidebarVirtualList
-                  items={archived}
-                  rowHeight={36}
-                  scrollRef={archScrollRef}
-                  renderItem={(s) => {
-                    const count = kidsByParent.get(s.id) ?? 0;
-                    return (
-                      <SessionRow
-                        key={s.id}
-                        session={s}
-                        narrow={false}
-                        active={s.id === activeId}
-                        unread={false}
-                        pinned={false}
-                        runStartedAt={null}
-                        note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                        actionsDisabled={!online}
-                        onSelect={handleSelect}
-                        onArchive={handleRestore}
-                      />
-                    );
-                  }}
-                />
-              </div>
-            ) : null}
-          </div>
-        ) : null}
 
         {props.narrow ? null : <QuotaStrip />}
 

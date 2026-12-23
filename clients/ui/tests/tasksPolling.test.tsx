@@ -167,6 +167,15 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     const view = render(<TasksTab session={session} />);
     await flushMicrotasks();
 
+    // 已结束任务默认收纳在「历史任务」折叠卡片内，且排在「会话进程树」之后
+    const treeBtn = view.getByRole("button", { name: /会话进程树/ });
+    const historyBtn = view.getByRole("button", { name: /历史任务/ });
+    expect(
+      treeBtn.compareDocumentPosition(historyBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(view.queryByText("完成任务")).toBeNull();
+    fireEvent.click(historyBtn);
+
     const runRow = view.getByText("运行任务").closest("div")?.parentElement;
     const doneRow = view.getByText("完成任务").closest("div")?.parentElement;
     if (!runRow || !doneRow) throw new Error("未找到任务行");

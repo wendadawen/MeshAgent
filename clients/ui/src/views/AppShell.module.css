@@ -28,7 +28,21 @@
   height: var(--macos-titlebar-h);
 }
 
-.app[data-platform="macos"] .sideIn {
+.stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.narrowBanners {
+  position: relative;
+  z-index: var(--z-pane-top);
+  flex: none;
+}
+
+.app[data-platform="macos"]:not([data-narrow]) .sideIn {
   padding-top: var(--macos-titlebar-h);
 }
 
@@ -252,13 +266,24 @@
 
 /* 屏幕外的相邻页只参与动画。输入法聚焦或滚入视野不能把外层容器横向滚走。 */
 .app[data-narrow] {
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+  overflow: clip;
+}
+
+/* macOS 窄屏以 max() 合并标题栏与安全区顶距，防止顶部横幅与三栏被红绿灯遮挡或产生双倍留白。 */
+.app[data-platform="macos"][data-narrow] {
+  padding-top: max(var(--macos-titlebar-h), env(safe-area-inset-top, 0px));
+}
+
+.app[data-narrow] .stage {
   overflow: clip;
 }
 
 .app[data-narrow] .side {
   position: absolute;
-  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
+  inset: 0;
   z-index: var(--z-base);
   width: auto;
   overflow: hidden;
@@ -285,8 +310,7 @@
 
 .app[data-narrow] .main {
   position: absolute;
-  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
+  inset: 0;
   z-index: var(--z-pane);
   margin: 0;
   overflow: hidden;
@@ -326,8 +350,7 @@
 
 .app[data-narrow] .panel {
   position: absolute;
-  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
+  inset: 0;
   z-index: var(--z-pane-top);
   width: auto;
   overflow: hidden;
@@ -347,19 +370,6 @@
   transition:
     transform 0.34s var(--ease-spring),
     visibility 0s;
-}
-
-/* macOS 窄屏以 max() 合并标题栏与安全区顶距，防止 padding-top 与 inset 叠加产生双倍留白。 */
-.app[data-platform="macos"][data-narrow] .side,
-.app[data-platform="macos"][data-narrow] .main,
-.app[data-platform="macos"][data-narrow] .panel {
-  top: 0;
-}
-
-.app[data-platform="macos"][data-narrow] .sideIn,
-.app[data-platform="macos"][data-narrow] .main,
-.app[data-platform="macos"][data-narrow] .panelIn {
-  padding-top: max(var(--macos-titlebar-h), env(safe-area-inset-top, 0px));
 }
 
 /* 子预览全屏覆盖时解除面板裁切与堆叠上下文限制，让 position: fixed 覆满视口且不压过 body Portal 浮层。 */

@@ -1,6 +1,6 @@
 // 选行引用与行内审查批注浮条：支持直接引用选中行区间、按当前 Hub 分桶暂存多条批注并一键汇总回流至输入框。
 
-import { memo, useState, type KeyboardEvent } from "react";
+import { createContext, memo, useContext, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
@@ -19,12 +19,18 @@ import { insertToComposer } from "../../state/ui";
 import { useNarrow } from "../hooks";
 import styles from "./ReviewQuoteBar.module.css";
 
+/** 全屏预览退出回调上下文：引用或批量批注回流输入框时同步退出全屏，避免全屏层遮挡输入框。 */
+export const FullscreenExitContext = createContext<(() => void) | null>(null);
+
 export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   sessionId: string;
   selection: LineSelection;
   onClear: () => void;
+  onExitFullscreen?: () => void;
 }) {
-  const { sessionId, selection, onClear } = props;
+  const { sessionId, selection, onClear, onExitFullscreen } = props;
+  const ctxExitFullscreen = useContext(FullscreenExitContext);
+  const exitFullscreen = onExitFullscreen ?? ctxExitFullscreen;
   const hubId = useMesh((s) => s.hubId);
   const narrow = useNarrow();
   const ime = useCompositionGuard();
@@ -34,6 +40,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
 
   const handleQuote = () => {
     const mention = formatQuoteMention(selection.path, selection.startLine, selection.endLine);
+    exitFullscreen?.();
     insertToComposer(sessionId, mention);
     toast(`已引用 ${mention}`, "check");
     setComposing(false);
@@ -114,8 +121,13 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   );
 });
 
-export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId: string }) {
-  const { sessionId } = props;
+export const ReviewBatchDock = memo(function ReviewBatchDock(props: {
+  sessionId: string;
+  onExitFullscreen?: () => void;
+}) {
+  const { sessionId, onExitFullscreen } = props;
+  const ctxExitFullscreen = useContext(FullscreenExitContext);
+  const exitFullscreen = onExitFullscreen ?? ctxExitFullscreen;
   const hubId = useMesh((s) => s.hubId);
   const items = useReviewAnnotations(sessionId);
   const [expanded, setExpanded] = useState(false);
@@ -125,6 +137,7 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
   const handleFlush = () => {
     const count = flushReviewAnnotationsToComposer(sessionId, hubId);
     if (count > 0) {
+      exitFullscreen?.();
       toast(`已汇总回流 ${count} 条批注到输入框`, "check");
       setExpanded(false);
     }

@@ -2,6 +2,7 @@
 // 顶栏待处理分诊跳转、Mod+K 快切、Ctrl+Tab 乒乓、布局持久化与最大化、窄屏 FAB 与 Bottom Sheet。
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dialog } from "../src/components/overlays";
 import * as actionsMod from "../src/state/actions";
@@ -16,6 +17,7 @@ import {
 } from "../src/state/triage";
 import type { Session } from "../src/state/types";
 import { togglePanel } from "../src/state/ui";
+import { useUpdater } from "../src/state/updater";
 import { AppShell } from "../src/views/AppShell";
 import { TopBar } from "../src/views/chat/TopBar";
 import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
@@ -221,6 +223,58 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
     expect(onPrefetch).toHaveBeenCalledTimes(1);
     expect(onPrefetch).toHaveBeenCalledWith("pref-1");
   });
+
+  it("侧栏正常滚动导致视口坐标偏移 >12px 后，立即点击会话行绝不被 shiftGuard 误吞", () => {
+    vi.useFakeTimers();
+    const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
+    const s1 = makeSession({ id: "sc-1", title: "滚动会话一", updated_at: 2_000 });
+    const s2 = makeSession({ id: "sc-2", title: "滚动会话二", updated_at: 1_000 });
+    useMesh.setState({ sessions: [s1, s2], activeId: null });
+
+    let scrollTop = 0;
+    const containerTop = 100;
+    const contentTops: Record<string, number> = { "sc-1": 0, "sc-2": 44 };
+
+    function ScrollHarness() {
+      const ref = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={ref} data-testid="scroll-host">
+          <SessionList query="" narrow={false} scrollRef={ref} />
+        </div>
+      );
+    }
+
+    const view = render(<ScrollHarness />);
+    const host = view.getByTestId("scroll-host");
+    Object.defineProperty(host, "scrollTop", {
+      get: () => scrollTop,
+      configurable: true,
+    });
+    vi.spyOn(host, "getBoundingClientRect").mockImplementation(
+      () => ({ top: containerTop }) as DOMRect,
+    );
+    for (const id of ["sc-1", "sc-2"]) {
+      const el = view.container.querySelector(`[data-session-id="${id}"]`) as HTMLElement;
+      vi.spyOn(el, "getBoundingClientRect").mockImplementation(
+        () => ({ top: containerTop + contentTops[id]! - scrollTop }) as DOMRect,
+      );
+    }
+
+    // 先记录稳定基线并等待初始布局锁窗口过期，随后模拟用户向下滚动 80px 并触发后台重绘。
+    act(() => {
+      useMesh.setState({ sessions: [{ ...s1 }, { ...s2 }] });
+    });
+    vi.advanceTimersByTime(SHIFT_GUARD_MS + 50);
+
+    scrollTop = 80;
+    act(() => {
+      useMesh.setState({ sessions: [{ ...s1 }, { ...s2, unread: true }] });
+    });
+
+    // 滚动后 0ms 内立即用真实指针点击（detail=1），绝不被 shiftGuard 吞掉。
+    fireEvent.click(view.getByText("滚动会话二"), { detail: 1 });
+    expect(selectSpy).toHaveBeenCalledWith("sc-2");
+  });
 });
 
 describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最大化", () => {
@@ -399,11 +453,11 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "快速切换会话" })).toBeNull();
 
-    // Mod+Alt+E 切换桌面端工作区最大化 / 还原，且 AppShell 不再渲染遮挡顶栏的悬浮还原按钮（不含 Mod 文案）。
-    fireEvent.keyDown(window, { key: "e", metaKey: true, altKey: true });
+    // Mod+Alt+E 切换桌面端工作区最大化 / 还原，且兼容 macOS Option+E 死键（key="Dead", code="KeyE"）。
+    fireEvent.keyDown(window, { key: "Dead", code: "KeyE", metaKey: true, altKey: true });
     expect(usePrefs.getState().panelMaximized).toBe(true);
     expect(view.queryByTitle(/Mod\+Alt\+E/)).toBeNull();
-    fireEvent.keyDown(window, { key: "e", metaKey: true, altKey: true });
+    fireEvent.keyDown(window, { key: "Dead", code: "KeyE", metaKey: true, altKey: true });
     expect(usePrefs.getState().panelMaximized).toBe(false);
 
     // Mod+Shift+J 一键跳到未读待处理会话。
@@ -477,5 +531,44 @@ describe("窄屏 Dialog Bottom Sheet 与移动端顶栏新建入口", () => {
       });
     });
     expect(newBtn?.disabled).toBe(true);
+  });
+
+  it("窄屏下 ConnBanner 与 UpdateBanner 位于外层壳顶部，在 list/chat/panel 三页均可见且不被 inert 屏蔽", () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query.includes("max-width: 959px"),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    useMesh.setState({
+      hubId: "hub-1",
+      hubName: "测试 Hub",
+      connection: { state: "reconnecting", attempt: 2 },
+      reconnectGrace: null,
+      narrowView: "list",
+    });
+    useUpdater.setState({
+      supported: true,
+      state: { status: "available", current: "0.7.0", version: "0.9.0", notes: null },
+      dismissedVersion: null,
+    });
+
+    const view = render(<AppShell />);
+    for (const v of ["list", "chat", "panel"] as const) {
+      act(() => {
+        useMesh.setState({ narrowView: v });
+      });
+      const connText = view.getByText(/与 测试 Hub 的连接已断开，正在重连（第 2 次）/);
+      const updateText = view.getByText(/发现新版本 v0\.9\.0/);
+      expect(connText.closest("main")).toBeNull();
+      expect(updateText.closest("main")).toBeNull();
+      expect(connText.closest("[inert]")).toBeNull();
+      expect(updateText.closest("[inert]")).toBeNull();
+    }
+    useUpdater.setState({ state: { status: "idle", current: "" }, dismissedVersion: null });
   });
 });

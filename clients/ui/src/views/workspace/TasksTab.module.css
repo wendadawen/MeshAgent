@@ -1,10 +1,13 @@
+.tasksRoot {
+  background: var(--color-bg-grouped);
+}
+
 .header {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--color-line);
+  padding: 8px 10px 4px 14px;
 }
 
 .summary {
@@ -16,18 +19,26 @@
 .list {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  padding: 4px 10px 16px;
 }
 
-.section {
+.card {
   display: flex;
   flex-direction: column;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
+  overflow: hidden;
 }
 
 .sectionHead {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 12px 4px;
+  padding: 10px 12px 6px;
   font-size: var(--fs-2xs);
   font-weight: 560;
   color: var(--color-text-3);
@@ -43,12 +54,20 @@
   flex-direction: column;
 }
 
+.historyRows {
+  border-top: 1px solid var(--color-line);
+}
+
 .taskItem {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--color-line);
+  padding: 9px 12px;
+  border-top: 1px solid var(--color-line);
+}
+
+.taskItem:first-child {
+  border-top: none;
 }
 
 .taskRow {
@@ -209,16 +228,10 @@
 }
 
 .empty {
-  padding: 20px 12px;
+  padding: 14px 12px;
   text-align: center;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
-  border-bottom: 1px solid var(--color-line);
-}
-
-.treeSection {
-  display: flex;
-  flex-direction: column;
 }
 
 .treeToggle {
@@ -229,12 +242,14 @@
   padding: 10px 12px;
   font-size: var(--fs-sm);
   font-weight: 560;
-  color: var(--color-text-3);
+  color: var(--color-text-2);
   text-align: left;
+  transition: background-color 0.14s var(--ease-spring);
 }
 
 .treeEmpty {
-  padding: 8px 12px 14px 31px;
+  padding: 10px 12px 12px 30px;
+  border-top: 1px solid var(--color-line);
   font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
@@ -242,21 +257,21 @@
 .procList {
   display: flex;
   flex-direction: column;
-  padding-bottom: 12px;
+  padding: 4px 6px 8px;
+  border-top: 1px solid var(--color-line);
 }
 
 .procItem {
   display: flex;
   flex-direction: column;
-  padding: 0 10px 0 12px;
 }
 
 .depth1 {
-  padding-left: 24px;
+  padding-left: 14px;
 }
 
 .depth2 {
-  padding-left: 36px;
+  padding-left: 28px;
 }
 
 .procRow {
@@ -264,7 +279,9 @@
   align-items: center;
   gap: 4px;
   min-height: 30px;
-  border-radius: var(--radius-sm);
+  padding: 0 4px;
+  border-radius: var(--radius-md);
+  transition: background-color 0.14s var(--ease-spring);
 }
 
 .procSummary {
@@ -274,7 +291,7 @@
   gap: 6px;
   min-width: 0;
   padding: 4px 4px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   text-align: left;
 }
 
@@ -389,11 +406,11 @@
 
   .treeToggle:hover,
   .infraToggle:hover {
-    color: var(--color-text-2);
+    color: var(--color-text);
     background: var(--color-hover);
   }
 
-  .procSummary:hover {
+  .procRow:hover {
     background: var(--color-hover);
   }
 

@@ -15,18 +15,50 @@ export function clampImageZoom(scale: number): number {
   return Math.round(Math.min(MAX_IMAGE_ZOOM, Math.max(MIN_IMAGE_ZOOM, scale)) * 100) / 100;
 }
 
-/** 将平移偏移限制在容器与当前缩放倍率的合理边界内，防止图片被拖出视野。 */
+/** 将平移偏移限制在容器与图片真实溢出余量内，兼顾 100% 实际尺寸大图边缘可达且防止拖出视野。 */
 export function clampImagePan(
   pan: { x: number; y: number },
   scale: number,
   viewport: { width: number; height: number },
+  image?: { width: number; height: number },
 ): { x: number; y: number } {
-  const maxX = Math.max(viewport.width * 0.5, viewport.width * scale * 0.75);
-  const maxY = Math.max(viewport.height * 0.5, viewport.height * scale * 0.75);
+  const vw = Math.max(0, viewport.width);
+  const vh = Math.max(0, viewport.height);
+  const hasImage = Boolean(image && image.width > 0 && image.height > 0);
+  const maxX = hasImage
+    ? Math.max(0, (image!.width * scale - vw) / 2)
+    : Math.max(vw * 0.5, vw * scale * 0.75);
+  const maxY = hasImage
+    ? Math.max(0, (image!.height * scale - vh) / 2)
+    : Math.max(vh * 0.5, vh * scale * 0.75);
   return {
     x: Math.min(maxX, Math.max(-maxX, pan.x)),
     y: Math.min(maxY, Math.max(-maxY, pan.y)),
   };
+}
+
+/** 获取当前缩放模式对应的未缩放基准尺寸（actual 取原始尺寸，fit 取实测渲染尺寸或按视口等比推算）。 */
+function measureBaseImageSize(
+  img: HTMLImageElement | null,
+  targetMode: "fit" | "actual",
+  viewport: { width: number; height: number },
+): { width: number; height: number } | undefined {
+  if (!img) return undefined;
+  const natW = img.naturalWidth;
+  const natH = img.naturalHeight;
+  if (targetMode === "actual") {
+    const width = natW || img.offsetWidth || img.clientWidth;
+    const height = natH || img.offsetHeight || img.clientHeight;
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+  const layoutW = img.offsetWidth || img.clientWidth;
+  const layoutH = img.offsetHeight || img.clientHeight;
+  if (layoutW > 0 && layoutH > 0) return { width: layoutW, height: layoutH };
+  if (natW > 0 && natH > 0 && viewport.width > 0 && viewport.height > 0) {
+    const fitRatio = Math.min(1, viewport.width / natW, viewport.height / natH);
+    return { width: natW * fitRatio, height: natH * fitRatio };
+  }
+  return undefined;
 }
 
 interface PointerPoint {
@@ -107,12 +139,12 @@ export function ImageZoomView(props: {
     }
     const vp = viewportRef.current;
     if (vp) {
-      setPan((prev) =>
-        clampImagePan(prev, clamped, {
-          width: vp.clientWidth || 600,
-          height: vp.clientHeight || 400,
-        }),
-      );
+      const vpSize = {
+        width: vp.clientWidth || 600,
+        height: vp.clientHeight || 400,
+      };
+      const imgSize = measureBaseImageSize(imgRef.current, nextMode, vpSize);
+      setPan((prev) => clampImagePan(prev, clamped, vpSize, imgSize));
     }
   }, []);
 
@@ -213,13 +245,16 @@ export function ImageZoomView(props: {
       const dx = e.clientX - dragRef.current.startX;
       const dy = e.clientY - dragRef.current.startY;
       const vp = viewportRef.current;
+      const vpSize = {
+        width: vp?.clientWidth || 600,
+        height: vp?.clientHeight || 400,
+      };
+      const imgSize = measureBaseImageSize(imgRef.current, modeRef.current, vpSize);
       const next = clampImagePan(
         { x: dragRef.current.baseX + dx, y: dragRef.current.baseY + dy },
         scaleRef.current,
-        {
-          width: vp?.clientWidth || 600,
-          height: vp?.clientHeight || 400,
-        },
+        vpSize,
+        imgSize,
       );
       setPan(next);
     }

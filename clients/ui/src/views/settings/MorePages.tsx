@@ -350,14 +350,17 @@ export function AboutPage() {
   const config = useUpdater((s) => s.config);
   const installing = useUpdater((s) => s.installing);
   const [customDraft, setCustomDraft] = useState<string | null>(null);
+  const [editingCustom, setEditingCustom] = useState(false);
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const customUrl = customDraft ?? config.customUrl;
+  const displayMode: UpdateMirrorMode = editingCustom ? "custom" : config.mode;
   const mirrorLock = useSubmitLock();
   const activeCount = countActiveSessions(sessions);
 
   useEffect(() => {
     setCustomDraft(null);
+    setEditingCustom(false);
   }, [config.mode]);
 
   useEffect(() => {
@@ -421,7 +424,10 @@ export function AboutPage() {
     update.status === "checking" ||
     update.status === "downloading" ||
     update.status === "installing";
-  const dirtyCustomUrl = customUrl.trim() !== config.customUrl;
+  const trimmedCustomUrl = customUrl.trim();
+  const canSaveCustom =
+    trimmedCustomUrl.length > 0 &&
+    (config.mode !== "custom" || trimmedCustomUrl !== config.customUrl);
   const mirrorHint = "安装包均校验官方签名，不可用时自动回落直连。";
 
   const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
@@ -429,6 +435,7 @@ export function AboutPage() {
       const ok = await saveUpdateConfig(patch);
       if (ok && mirrorLock.mountedRef.current && patch.customUrl !== undefined) {
         setCustomDraft(null);
+        setEditingCustom(false);
       }
     });
   };
@@ -509,13 +516,22 @@ export function AboutPage() {
             <Row label="更新源" hint={mirrorHint}>
               <Select
                 title="更新源"
-                value={config.mode}
+                value={displayMode}
                 disabled={busy || mirrorLock.busy}
                 groups={[{ options: MIRROR_MODES }]}
-                onChange={(v) => saveMirror({ mode: v as UpdateMirrorMode })}
+                onChange={(v) => {
+                  const nextMode = v as UpdateMirrorMode;
+                  if (nextMode === "custom" && !config.customUrl.trim()) {
+                    setEditingCustom(true);
+                    return;
+                  }
+                  setEditingCustom(false);
+                  setCustomDraft(null);
+                  if (nextMode !== config.mode) saveMirror({ mode: nextMode });
+                }}
               />
             </Row>
-            {config.mode === "custom" ? (
+            {displayMode === "custom" ? (
               <div className={styles.row}>
                 <TextInput
                   grow
@@ -527,8 +543,8 @@ export function AboutPage() {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={busy || mirrorLock.busy || !dirtyCustomUrl}
-                  onClick={() => saveMirror({ mode: "custom", customUrl: customUrl.trim() })}
+                  disabled={busy || mirrorLock.busy || !canSaveCustom}
+                  onClick={() => saveMirror({ mode: "custom", customUrl: trimmedCustomUrl })}
                 >
                   {mirrorLock.busy ? "保存中…" : "保存"}
                 </Button>

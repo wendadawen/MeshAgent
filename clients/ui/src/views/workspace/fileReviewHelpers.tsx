@@ -1,8 +1,6 @@
-// 回合多文件连续审阅条、已删除文件占位构造与 Git 仓库子目录路径换算辅助。
+// 回合多文件审阅上下文、已删除文件占位构造与 Git 仓库子目录路径换算辅助。
 
 import { memo } from "react";
-import { Icon } from "../../components/Icon";
-import { Button } from "../../components/controls";
 import type {
   FileContent,
   FileEntry,
@@ -12,7 +10,6 @@ import type {
 } from "../../state/types";
 import { findTreeEntry, useSymbolIcons } from "./filesTreeHelpers";
 import layout from "../../components/layout.module.css";
-import styles from "./FileDiffView.module.css";
 import tabStyles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -135,52 +132,5 @@ export const FileSearchResults = memo(function FileSearchResults(props: {
         );
       })}
     </>
-  );
-});
-
-export const FileReviewBar = memo(function FileReviewBar(props: {
-  review: ReviewSessionContext;
-  onStep: (delta: -1 | 1) => void;
-}) {
-  const { review, onStep } = props;
-  const total = review.files.length;
-  if (total < 2) return null;
-  const current = review.files[review.index];
-  const hasPrev = review.index > 0;
-  const hasNext = review.index < total - 1;
-  const shortName = current?.path.split("/").at(-1) ?? "";
-  return (
-    <div className={styles.reviewBar} data-review-bar>
-      <div className={styles.reviewInfo}>
-        <span className={styles.reviewCount}>
-          {review.index + 1} / {total}
-        </span>
-        <span className={styles.reviewHint} title={current?.path}>
-          本轮变更 · {shortName}
-        </span>
-      </div>
-      <div className={styles.reviewActs}>
-        <Button
-          size="xs"
-          variant="ghost"
-          disabled={!hasPrev}
-          onClick={() => onStep(-1)}
-          aria-label="上一个变更文件"
-        >
-          <Icon name="back" size={12} />
-          上一个
-        </Button>
-        <Button
-          size="xs"
-          variant="ghost"
-          disabled={!hasNext}
-          onClick={() => onStep(1)}
-          aria-label="下一个变更文件"
-        >
-          下一个
-          <Icon name="chevR" size={12} />
-        </Button>
-      </div>
-    </div>
   );
 });
