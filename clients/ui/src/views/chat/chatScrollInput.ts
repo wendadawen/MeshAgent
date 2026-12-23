@@ -48,6 +48,7 @@ export function bindChatScrollInput(
     releaseFocus();
     s.touch = "hold";
     s.touchY = e.touches?.[0]?.clientY ?? null;
+    s.touchStartTop = el.scrollTop;
     abortJump();
   };
   const onTouchMove = (e: TouchEvent) => {
@@ -60,8 +61,17 @@ export function bindChatScrollInput(
     }
   };
   const onTouchEnd = () => {
+    const startTop = s.touchStartTop;
     s.touchY = null;
+    s.touchStartTop = null;
     if (s.touch === "idle") return;
+    // 若触摸结束时滚动位置已明显上移（如快速甩动尚未超过 12px 阈值），松手绝不反手钉底打断惯性。
+    const movedUp = startTop !== null && el.scrollTop < startTop - 2;
+    if (movedUp) {
+      s.touch = "idle";
+      unlockStick();
+      return;
+    }
     const pin = s.touch === "deferred" && s.stick;
     s.touch = "idle";
     if (pin) handlers.followBottom(el);

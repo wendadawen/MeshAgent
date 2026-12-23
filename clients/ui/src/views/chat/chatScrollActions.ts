@@ -1,6 +1,6 @@
 // 对话滚动控制器核心原语：从 useChatScroll 抽离测量、锚点回补、贴底与切窗动作，守住 Hook 体量与单职责。
 
-import type { RefObject } from "react";
+import type { Dispatch, RefObject, SetStateAction } from "react";
 import {
   alignToViewportAnchor,
   buildOffsets,
@@ -8,11 +8,14 @@ import {
   captureViewportAnchor,
   CHAT_VIRTUAL_THRESHOLD,
   computeChatWindow,
+  distBottom,
   sameWindowIndices,
   type ChatScrollOptions,
   type ChatScrollState,
 } from "./chatWindow";
 import { canFollowBottom, getCachedOffsets, needsWindowShift } from "./chatScrollObserver";
+import { NEAR_BOTTOM } from "./chatScrollInput";
+import { forgetScrollPosition } from "./scrollMemory";
 
 export const BOTTOM_EPSILON = 36;
 export const SHOW_JUMP = 400;
@@ -25,23 +28,32 @@ export interface ChatScrollWindowState {
   released: string | null;
 }
 
+export type ScrollPillState = "none" | "jump" | "fresh";
+
 interface ChatScrollActionsDeps {
   state: ChatScrollState;
   optsRef: RefObject<ChatScrollOptions>;
   scrollRef: RefObject<HTMLDivElement | null>;
   flowRef: RefObject<HTMLDivElement | null>;
-  setPill: (next: "none" | "jump" | "fresh") => void;
-  setWin: (updater: (prev: ChatScrollWindowState) => ChatScrollWindowState) => void;
+  setPill: Dispatch<SetStateAction<ScrollPillState>>;
+  setWin: Dispatch<SetStateAction<ChatScrollWindowState>>;
 }
 
-/** 取消所有挂起的滚动/抑制 rAF 句柄，确保组件卸载零泄漏。 */
+/** 取消所有挂起的滚动/抑制 rAF 与跳底超时句柄，确保组件卸载零泄漏。 */
 export function cancelScrollRafs(s: ChatScrollState) {
   if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
   if (s.windowRaf !== null) window.cancelAnimationFrame(s.windowRaf);
   if (s.resizeRaf !== null) window.cancelAnimationFrame(s.resizeRaf);
   if (s.suppressTopRaf !== null) window.cancelAnimationFrame(s.suppressTopRaf);
   if (s.suppressFollowRaf !== null) window.cancelAnimationFrame(s.suppressFollowRaf);
-  s.followRaf = s.windowRaf = s.resizeRaf = s.suppressTopRaf = s.suppressFollowRaf = null;
+  if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
+  s.followRaf =
+    s.windowRaf =
+    s.resizeRaf =
+    s.suppressTopRaf =
+    s.suppressFollowRaf =
+    s.jumpTimer =
+      null;
 }
 
 export function createChatScrollActions(deps: ChatScrollActionsDeps) {
@@ -114,9 +126,9 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
   };
 
   const alignViewport = (box: HTMLDivElement) => {
-    const adjusted = alignToViewportAnchor(box, flowRef.current, s.viewAnchor);
+    const prevTop = s.lastScrollTop;
+    const adjusted = alignToViewportAnchor(box, flowRef.current, s.viewAnchor, prevTop);
     if (adjusted) {
-      const prevTop = s.lastScrollTop;
       s.programmaticTop = Math.abs(box.scrollTop - prevTop) >= 0.5 ? box.scrollTop : null;
       syncMetrics(box);
       syncWindowTop(box);
@@ -186,6 +198,133 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     cur.onLoadEarlier();
   };
 
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ch = el.clientHeight;
+    const sh = el.scrollHeight;
+    const st = el.scrollTop;
+    if (s.programmaticTop !== null) {
+      const expected = s.programmaticTop;
+      s.programmaticTop = null;
+      if (ch === s.lastClientH && Math.abs(st - expected) <= 2) {
+        s.lastClientH = ch;
+        s.lastScrollH = sh;
+        s.lastScrollTop = st;
+        return;
+      }
+    }
+    const { lastScrollTop: prevTop, lastClientH: prevClientH } = s;
+    const dist = sh - st - ch;
+    if (ch !== prevClientH) {
+      if (followBottom(el) || el.scrollTop !== st) return;
+    }
+    s.lastClientH = ch;
+    s.lastScrollH = sh;
+    s.lastScrollTop = st;
+    if (s.windowRaf === null) {
+      s.windowRaf = window.requestAnimationFrame(() => {
+        s.windowRaf = null;
+        const box = scrollRef.current;
+        if (!box) return;
+        if (s.opened && !s.stick && !s.jumping) {
+          s.viewAnchor = captureViewportAnchor(box, flowRef.current);
+        }
+        if (optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD && s.vh > 0) {
+          syncWindowTop(box, { captureAnchor: false });
+        }
+      });
+    }
+    const movingUp = st < prevTop;
+    if (s.jumping) {
+      if (dist < NEAR_BOTTOM || st >= s.jumpTarget - BOTTOM_EPSILON) {
+        settleJump(el);
+        return;
+      }
+      if (st > prevTop) return;
+      s.jumping = s.stick = false;
+    }
+    const wasStick = s.stick;
+    if (movingUp && dist > BOTTOM_EPSILON) {
+      if (s.touch !== "idle") s.touch = "scrolled";
+      s.stick = false;
+    } else if (s.touch !== "idle" && s.stick) return;
+    else if (s.stick) s.stick = dist <= BOTTOM_EPSILON;
+    else if (st > prevTop && dist <= BOTTOM_EPSILON) {
+      // 非贴底态仅在用户真实向下滚回底部时恢复吸底，绝不因下方回合折叠/输入舱收起被动夹底误锁贴底。
+      s.stick = true;
+    }
+    if (wasStick && !s.stick) {
+      s.viewAnchor = captureViewportAnchor(el, flowRef.current);
+      syncWindowTop(el, { force: true });
+    }
+    if (s.stick) {
+      s.viewAnchor = null;
+      setPill("none");
+      forgetScrollPosition(optsRef.current.memoryKey);
+    } else if (dist > SHOW_JUMP) {
+      setPill((p) => (p === "none" ? "jump" : p));
+    }
+    if (!s.suppressTopLoad && movingUp && !s.stick && st <= TOP_LOAD_THRESHOLD) {
+      triggerLoadEarlier();
+    }
+  };
+
+  /** 用户在贴底或近底区域（未达「回到底部」阈值）主动发消息时恢复贴底跟随并连续两帧滚到底部；远距翻看历史时不打断阅读。 */
+  const followOnSend = () => {
+    const cur = scrollRef.current;
+    if (!s.stick && (!cur || distBottom(cur) > SHOW_JUMP)) return;
+    Object.assign(s, {
+      stick: true,
+      jumping: false,
+      skipPin: false,
+      suppressFollow: false,
+      touch: "idle",
+      viewAnchor: null,
+    });
+    if (s.focusKey) {
+      setWin((w) => (w.released === s.focusKey ? w : { ...w, released: s.focusKey }));
+    }
+    setPill("none");
+    forgetScrollPosition(optsRef.current.memoryKey);
+    if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
+    s.followRaf = window.requestAnimationFrame(() => {
+      const box = scrollRef.current;
+      if (!box || !s.stick) {
+        s.followRaf = null;
+        return;
+      }
+      settleJump(box);
+      s.followRaf = window.requestAnimationFrame(() => {
+        s.followRaf = null;
+        if (scrollRef.current && s.stick) pinBottom(scrollRef.current);
+      });
+    });
+  };
+
+  const jump = () => {
+    const el = scrollRef.current;
+    Object.assign(s, { stick: true, jumping: true });
+    if (s.focusKey) setWin((w) => ({ ...w, released: s.focusKey }));
+    setPill("none");
+    if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
+    s.jumpTimer = null;
+    if (!el) {
+      s.jumpTarget = 0;
+      return;
+    }
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    s.jumpTarget = target;
+    el.scrollTo({ top: target, behavior: "smooth" });
+    if (target - el.scrollTop < NEAR_BOTTOM) settleJump(el);
+    else {
+      s.jumpTimer = window.setTimeout(() => {
+        s.jumpTimer = null;
+        if (scrollRef.current && s.jumping && s.stick) settleJump(scrollRef.current);
+      }, 800);
+    }
+  };
+
   return {
     getOffsets,
     syncMetrics,
@@ -199,5 +338,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     followBottom,
     alignToAnchor,
     triggerLoadEarlier,
+    handleScroll,
+    followOnSend,
+    jump,
   };
 }
