@@ -72,7 +72,6 @@ function RowTime(props: { running: boolean; runStartedAt: number | null; updated
 
 export const SessionRow = memo(function SessionRow(props: {
   session: Session;
-  narrow?: boolean;
   active: boolean;
   unread: boolean;
   pinned: boolean;

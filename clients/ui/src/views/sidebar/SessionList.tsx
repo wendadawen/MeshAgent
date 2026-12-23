@@ -31,7 +31,7 @@ import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { PinnedList } from "./PinnedList";
-import { SessionRow } from "./SessionRow";
+import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
 import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import { useSessionContentSearch } from "./useSessionContentSearch";
@@ -149,15 +149,22 @@ export function SessionList(props: {
     busyParents: busyCollabParents,
   } = sessionGroups(sessions);
 
-  const busyChildCounts = useMemo(() => {
+  const { busyChildCounts, waitingCollabNotes } = useMemo(() => {
     const counts = new Map<string, number>();
+    const waitNotes = new Map<string, string>();
     for (const s of sessions) {
       if (s.archived || !s.parent_id) continue;
       if (s.status === "running" || s.status === "waiting_approval") {
         counts.set(s.parent_id, (counts.get(s.parent_id) ?? 0) + 1);
       }
+      if (s.status === "waiting_approval" && !waitNotes.has(s.parent_id)) {
+        waitNotes.set(
+          s.parent_id,
+          s.pending_summary ? `协作待处理：${s.pending_summary}` : "协作等待审批或回答",
+        );
+      }
     }
-    return counts;
+    return { busyChildCounts: counts, waitingCollabNotes: waitNotes };
   }, [sessions]);
 
   const handlePrefetch = useCallback((sessionId: string) => {
@@ -252,21 +259,23 @@ export function SessionList(props: {
   );
 
   const row = (s: Session, note?: string) => {
+    const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
     const effectiveNote =
       note ??
       (!s.archived && s.status === "waiting_approval" && s.pending_summary
         ? s.pending_summary
-        : undefined);
+        : waitingCollab
+          ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
+          : undefined);
     return (
       <SessionRow
         key={s.id}
         session={s}
-        narrow={props.narrow}
         active={!props.narrow && s.id === activeId}
         unread={s.unread}
         pinned={s.pinned_at !== null}
         runStartedAt={runStartedAt[s.id] ?? null}
-        waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
+        waitingCollab={waitingCollab}
         busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
         note={effectiveNote}
         actionsDisabled={!online || checkingArchive}
@@ -335,7 +344,7 @@ export function SessionList(props: {
             <div className={styles.cardGroup}>
               <SidebarVirtualList
                 items={hits}
-                rowHeight={props.narrow ? 48 : 46}
+                rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
                 scrollRef={scrollRef}
                 renderItem={(h) => row(h.session, h.note)}
               />
@@ -399,31 +408,29 @@ export function SessionList(props: {
           ? g.sessions.length > PREVIEW
           : shown.length < g.sessions.length;
         const groupAttention = (() => {
-          if (!isClosed) return { tone: null as DotTone | null, count: 0 };
-          let hasWait = false;
-          let hasErr = false;
-          let hasUnread = false;
-          let hasRun = false;
-          let count = 0;
+          if (!isClosed) return { tone: null as DotTone | null, count: 0, title: "" };
+          let waitCount = 0;
+          let errCount = 0;
+          let unreadCount = 0;
+          let runCount = 0;
           for (const s of g.sessions) {
             const att = attentionOf(s, waitingCollabParents.has(s.id), busyCollabParents.has(s.id));
-            if (att === "idle") continue;
-            count += 1;
-            if (att === "waiting") hasWait = true;
-            else if (att === "error") hasErr = true;
-            else if (att === "unread") hasUnread = true;
-            else if (att === "running") hasRun = true;
+            if (att === "waiting") waitCount += 1;
+            else if (att === "error") errCount += 1;
+            else if (att === "unread") unreadCount += 1;
+            else if (att === "running") runCount += 1;
           }
-          const tone: DotTone | null = hasWait
-            ? "waiting"
-            : hasErr
-              ? "error"
-              : hasUnread
-                ? "unread"
-                : hasRun
-                  ? "running"
-                  : null;
-          return { tone, count };
+          const parts: string[] = [];
+          if (waitCount > 0) parts.push(`${waitCount} 个待处理`);
+          if (errCount > 0) parts.push(`${errCount} 个失败未读`);
+          if (unreadCount > 0) parts.push(`${unreadCount} 个未读`);
+          if (runCount > 0) parts.push(`${runCount} 个运行中`);
+          const title = parts.join(" · ");
+          if (waitCount > 0) return { tone: "waiting" as DotTone, count: waitCount, title };
+          if (errCount > 0) return { tone: "error" as DotTone, count: errCount, title };
+          if (unreadCount > 0) return { tone: "unread" as DotTone, count: unreadCount, title };
+          if (runCount > 0) return { tone: "running" as DotTone, count: runCount, title };
+          return { tone: null as DotTone | null, count: 0, title: "" };
         })();
         return (
           <div key={g.key} className={styles.groupCard}>
@@ -449,7 +456,7 @@ export function SessionList(props: {
               <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
               <span className={styles.groupName}>{g.name}</span>
               {groupAttention.tone ? (
-                <span className={styles.groupCount}>
+                <span className={styles.groupCount} title={groupAttention.title}>
                   <StatusDot tone={groupAttention.tone} />
                   <span>{groupAttention.count}</span>
                 </span>

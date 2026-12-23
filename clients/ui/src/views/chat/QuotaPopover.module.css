@@ -1,4 +1,4 @@
-/* 内嵌官方额度区块样式：零重复弹层外壳，随会话信息弹层自然排版。 */
+/* 官方额度明细区块样式：随弹层或移动端抽屉自然排版。 */
 
 .wrap {
   display: flex;
@@ -41,6 +41,7 @@
 
 .item {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 5px;
   min-width: 0;
@@ -77,4 +78,18 @@
   font-size: var(--fs-2xs);
   color: var(--color-text-4);
   white-space: nowrap;
+}
+
+@media (max-width: 959px) {
+  .headHideMobileTitle {
+    justify-content: flex-end;
+  }
+
+  .headHideMobileTitle .headTitle {
+    display: none;
+  }
+
+  .list {
+    max-height: none;
+  }
 }

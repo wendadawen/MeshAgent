@@ -5,6 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { VENDOR_NAME } from "../../state/format";
+import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota } from "../../state/types";
 import { QuotaPopover } from "../chat/QuotaPopover";
@@ -14,18 +15,10 @@ import styles from "./QuotaStrip.module.css";
 
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
 
-const SHORT_NAME: Record<ProviderKind, string> = {
-  codex: "Codex",
-  agy: "Agy",
-  claude: "Claude",
-  mock: "Mock",
-};
-
 export interface StripEntry {
   provider: ProviderKind;
   remaining: number | null;
   label: string;
-  shortLabel: string;
 }
 
 /** 提炼三家主厂商（Codex / Antigravity / Claude）的最小剩余额度；无快照或未登录的厂商仍占位保持三栏整齐。 */
@@ -48,21 +41,31 @@ export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntr
       provider,
       remaining: minPct,
       label: VENDOR_NAME[provider],
-      shortLabel: SHORT_NAME[provider],
     };
   });
 }
 
+function QuotaStripPopoverBody(props: {
+  online: boolean;
+  loading: boolean;
+  onReload: () => Promise<void>;
+}) {
+  const active = useActiveSession();
+  const fallbackProvider = useMesh((s) => s.providers.find((p) => p.available)?.kind ?? "codex");
+  return (
+    <QuotaPopover
+      currentProvider={active?.provider ?? fallbackProvider}
+      currentModel={active?.model ?? ""}
+      online={props.online}
+      loading={props.loading}
+      onReload={props.onReload}
+      hideMobileTitle
+    />
+  );
+}
+
 export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) {
   const quotas = useMesh((s) => s.quotas);
-  const currentProvider = useMesh((s) => {
-    const active = s.sessions.find((x) => x.id === s.activeId);
-    return active?.provider ?? s.providers.find((p) => p.available)?.kind ?? "codex";
-  });
-  const currentModel = useMesh((s) => {
-    const active = s.sessions.find((x) => x.id === s.activeId);
-    return active?.model ?? "";
-  });
   const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -143,7 +146,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           onDismiss={close}
           className={styles.pop}
         >
-          <QuotaPopover currentProvider={currentProvider} currentModel={currentModel} />
+          <QuotaStripPopoverBody online={online} loading={loading} onReload={reload} />
         </Popover>
       ) : null}
     </div>

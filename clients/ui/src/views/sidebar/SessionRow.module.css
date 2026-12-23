@@ -176,10 +176,6 @@
   .row[data-menu-open] .acts {
     display: flex;
   }
-
-  .row[data-menu-open] .moreWrap {
-    display: inline-flex;
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {

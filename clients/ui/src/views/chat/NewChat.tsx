@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
 import type { NewChatDraft } from "../../state/drafts";
@@ -15,6 +15,7 @@ import {
   resolveProviderModel,
 } from "../../state/modelPrefs";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
+import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
 import { setNarrowView, updateNewChat } from "../../state/ui";
@@ -31,7 +32,22 @@ export function NewChat(props: {
 }) {
   const hubId = useMesh((s) => s.hubId);
   const hubName = useMesh((s) => s.hubName);
-  const connected = useMesh((s) => s.connection.state === "connected");
+  const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
+  const { localStopped, meta: hubMeta } = useHubStatus();
+  const connected = connection.state === "connected";
+  const hubTone: DotTone =
+    connection.state === "connected"
+      ? connection.via === "relay"
+        ? "relay"
+        : "online"
+      : localStopped || connection.state === "disconnected"
+        ? "offline"
+        : connection.state === "reconnecting" && reconnectGrace !== null
+          ? reconnectGrace.via === "relay"
+            ? "relay"
+            : "online"
+          : "warn";
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const sessions = useMesh((s) => s.sessions);
@@ -131,13 +147,8 @@ export function NewChat(props: {
   const mode = permission ?? last.permission;
   // 任何时候只要未挂载有效项目且不在校验中，即自动处于「无项目」可发状态，消除无法点击发送的死锁态。
   const effectiveNoDir = noDir || (!dir && !validatingDir);
-  const projectLabel = effectiveNoDir
-    ? "未挂载项目"
-    : dir
-      ? baseName(dir)
-      : validatingDir
-        ? baseName(validatingDir)
-        : "选择项目";
+  const activeDir = dir ?? validatingDir;
+  const projectLabel = effectiveNoDir || !activeDir ? "未挂载项目" : baseName(activeDir);
 
   const handleSelectProvider = useCallback(
     (kind: ProviderKind) => {
@@ -236,8 +247,8 @@ export function NewChat(props: {
             </IconButton>
           )}
           {hubName ? (
-            <span className={styles.hubBadge}>
-              <span className={connected ? styles.hubDotOn : styles.hubDotOff} aria-hidden="true" />
+            <span className={styles.hubBadge} title={`${hubName} · ${hubMeta}`}>
+              <StatusDot tone={hubTone} title={hubMeta} />
               <span className={styles.hubName}>{hubName}</span>
             </span>
           ) : null}
@@ -301,11 +312,9 @@ export function NewChat(props: {
                 <span className={styles.dirPath}>
                   {validatingDir
                     ? `正在校验 ${baseName(validatingDir)}…`
-                    : effectiveNoDir
-                      ? "不挂载工作区，自由发起对话"
-                      : dir
-                        ? homePath(dir)
-                        : "点击浏览本机目录"}
+                    : !effectiveNoDir && dir
+                      ? homePath(dir)
+                      : "不挂载工作区，自由发起对话"}
                 </span>
               </span>
               <span className={styles.dirAction}>

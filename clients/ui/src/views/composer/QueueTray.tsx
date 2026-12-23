@@ -169,12 +169,19 @@ export const QueueTray = memo(function QueueTray(props: {
                 <IconButton
                   size="row"
                   title="保存"
+                  aria-label="保存"
                   disabled={saving || (!draftText.trim() && !hasImages)}
                   onClick={() => void commitEdit(item)}
                 >
                   <Icon name="check" size={13} />
                 </IconButton>
-                <IconButton size="row" title="取消编辑" disabled={saving} onClick={cancelEdit}>
+                <IconButton
+                  size="row"
+                  title="取消编辑"
+                  aria-label="取消编辑"
+                  disabled={saving}
+                  onClick={cancelEdit}
+                >
                   <Icon name="x" size={13} />
                 </IconButton>
               </div>
@@ -183,7 +190,12 @@ export const QueueTray = memo(function QueueTray(props: {
 
           return (
             <div key={item.id} className={styles.row}>
-              {!showHeader ? <Icon name="queue" size={13} className={styles.ico} /> : null}
+              {!showHeader ? (
+                <>
+                  <Icon name="queue" size={13} className={styles.ico} />
+                  <span className={styles.queueTag}>排队中</span>
+                </>
+              ) : null}
               <span className={styles.text} title={label}>
                 {label}
               </span>
@@ -195,13 +207,19 @@ export const QueueTray = memo(function QueueTray(props: {
               ) : null}
               <span className={styles.acts}>
                 {onSendNow ? (
-                  <IconButton size="row" title="立即发送" onClick={() => onSendNow(item)}>
-                    <Icon name="inter" size={13} />
+                  <IconButton
+                    size="row"
+                    title="立即发送"
+                    aria-label="立即发送"
+                    onClick={() => onSendNow(item)}
+                  >
+                    <Icon name="up" size={13} />
                   </IconButton>
                 ) : null}
                 <IconButton
                   size="row"
                   title="编辑排队消息"
+                  aria-label="编辑排队消息"
                   disabled={!canMutate}
                   onClick={() => beginEdit(item)}
                 >
@@ -210,6 +228,7 @@ export const QueueTray = memo(function QueueTray(props: {
                 <IconButton
                   size="row"
                   title="删除排队消息"
+                  aria-label="删除排队消息"
                   disabled={!canMutate}
                   onClick={() => onDelete(item)}
                 >

@@ -7,7 +7,7 @@ import bucketStyles from "../src/components/QuotaBuckets.module.css";
 import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
-import { isBurnPaceFast, QuotaPopover, resolveSessionQuota } from "../src/views/chat/QuotaPopover";
+import { isBurnPaceFast, QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
 const connected = testConnectedState("h1", "Hub", {
@@ -139,9 +139,6 @@ describe("额度补拉与告警阈值", () => {
       },
     ];
 
-    const summary = resolveSessionQuota(quotas, "agy", "gemini-2.5-pro");
-    expect(summary?.remaining).toBe(40);
-    expect(summary?.shortTag).toBe("Gemini");
     expect(isBurnPaceFast(quotas[0]!.buckets[1]!, now)).toBe(true);
     // 窗口刚开始 2% 不误报偏快。
     expect(

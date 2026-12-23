@@ -1,4 +1,4 @@
-// 输入舱右侧单一动作键：空闲与输入态显示发送键，忙且空白时切换为停止键，带 500ms 防误连击保护。
+// 输入舱右侧动作键：运行中始终保留停止键（有草稿时并排显示发送/插话/排队键），带 500ms 防误连击保护。
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -73,7 +73,6 @@ export const ComposerActions = memo(function ComposerActions(props: {
   stopCooling: boolean;
   sendCooling: boolean;
   canSteer: boolean;
-  steer: boolean;
   sendKey: SendKey;
   hasKeyboard: boolean;
   onStop: () => void;
@@ -89,15 +88,15 @@ export const ComposerActions = memo(function ComposerActions(props: {
     stopCooling,
     sendCooling,
     canSteer,
-    steer,
     sendKey,
     hasKeyboard,
     onStop,
     onSend,
   } = props;
 
-  const primary = steer ? "插话" : busy ? "加入排队" : "发送";
-  const showStop = busy && !archived && !hasInput;
+  const primary = canSteer ? "插话" : busy ? "加入排队" : "发送";
+  const showStop = busy && !archived;
+  const showSend = !busy || archived || hasInput;
   const modLabel = capabilities().platform === "macos" ? "⌘" : "Ctrl+";
   const hint =
     canSteer && hasKeyboard && !archived
@@ -123,7 +122,8 @@ export const ComposerActions = memo(function ComposerActions(props: {
         >
           <Icon name="stop" size={12} />
         </button>
-      ) : (
+      ) : null}
+      {showSend ? (
         <button
           type="button"
           className={styles.send}
@@ -137,7 +137,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
         >
           <Icon name="up" size={16} />
         </button>
-      )}
+      ) : null}
     </div>
   );
 });

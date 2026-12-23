@@ -98,9 +98,9 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
     session_id: session.id,
   });
 
-  // 输入内容后切为单个发送动作按钮，不再并排堆出停止键或插话/排队切换胶囊。
+  // 输入内容后保留停止键以便随时中断，同时展示单一发送/插话按钮，不堆出插话/排队切换胶囊。
   fireEvent.change(input, { target: { value: "还在写，先别发" } });
-  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /当前模式：/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
@@ -170,12 +170,12 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
       <SessionInfo session={runningNoSteer} />
     </>,
   );
-  // 空输入显示单停止按钮；输入后切为单排队按钮，且不展示伪造的插话或压缩能力。
+  // 空输入显示单停止按钮；输入后保留停止键并切为排队按钮，且不展示伪造的插话或压缩能力。
   expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条任务" } });
-  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   vi.mocked(connection.invoke).mockClear();
   fireEvent.click(screen.getByRole("button", { name: "加入排队" }));
   await waitFor(() =>

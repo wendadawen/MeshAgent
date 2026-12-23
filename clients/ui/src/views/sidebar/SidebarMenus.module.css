@@ -32,6 +32,7 @@
 }
 
 .ibxWhen {
+  flex: none;
   font-size: var(--fs-2xs);
   font-weight: 400;
   color: var(--color-text-4);

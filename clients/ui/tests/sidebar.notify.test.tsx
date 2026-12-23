@@ -293,26 +293,27 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       quotas: sampleQuotas(future),
     });
 
-    // 1. Gemini 模型会话通过顶栏上下文入口的悬停提示展示 Gemini 池 84%，弹层仅展示会话信息不重复塞官方额度
+    // 1. 顶栏上下文胶囊彻底回归纯粹的上下文入口：不再附带官方额度点或悬停提示，弹层仅展示会话信息
     const view = render(
       <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
     const ctxBtn = view.container.querySelector('button[aria-label^="会话信息"]');
     expect(ctxBtn).not.toBeNull();
-    expect(ctxBtn?.getAttribute("title")).toContain("Gemini 剩余 84%");
+    expect(ctxBtn?.getAttribute("title")).toBe("上下文 0");
     expect(view.container.textContent).not.toContain("Gemini84%");
     if (ctxBtn) fireEvent.click(ctxBtn);
     expect(document.body.textContent).toContain("上下文与会话");
     expect(document.body.textContent).not.toContain("官方额度");
     view.unmount();
 
-    // 2. Claude 模型会话池子归零但 Gemini/其他厂商有余量时，单一入口提示已用尽且其他可用
+    // 2. 其他模型额度归零时，顶栏上下文胶囊同样不混入官方额度文案或圆点（额度统一在侧栏查看）
     const view2 = render(
       <TopBar session={claudeSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
     const zeroBtn = view2.container.querySelector('button[aria-label^="会话信息"]');
     expect(zeroBtn).not.toBeNull();
-    expect(zeroBtn?.getAttribute("title")).toContain("已用尽 · 其他可用");
+    expect(zeroBtn?.getAttribute("title")).toBe("上下文 0");
+    expect(zeroBtn?.querySelectorAll("span").length).toBe(1);
     view2.unmount();
   });
 

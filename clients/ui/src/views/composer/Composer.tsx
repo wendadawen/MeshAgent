@@ -126,7 +126,6 @@ export const Composer = memo(
       (s) => s.providers.find((p) => p.kind === session.provider)?.native_steer,
     );
     const canSteer = Boolean(!props.start && nativeSteer && props.session?.status === "running");
-    const steer = canSteer;
     const model = models.find((m) => m.id === activeModel);
     const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
@@ -216,7 +215,7 @@ export const Composer = memo(
 
     const canSend =
       !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
-    const submit = async (inline = steer, fromClick = false) => {
+    const submit = async (inline = canSteer, fromClick = false) => {
       if (fromClick && sendCooldown.isCooling()) return;
       flushText(sid, input.current?.value ?? textRef.current, hubId);
       const current = draftOf(sid);
@@ -325,7 +324,7 @@ export const Composer = memo(
       const current = draftOf(sid);
       if (current.text.trim().length > 0 || current.images.length > 0) {
         // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
-        void submit(wantsAltMode ? false : steer);
+        void submit(wantsAltMode ? false : canSteer);
       } else if (!wantsAltMode && !props.start && !archived && interactive && queue.length > 0) {
         // 输入框为空且已有排队消息时，再按发送键立即发送队首消息（忙态由 Hub 先打断再发）。
         void sendQueuedNow(sid, queue[0]!);
@@ -578,12 +577,11 @@ export const Composer = memo(
               stopCooling={stopCooldown.cooling}
               sendCooling={sendCooldown.cooling}
               canSteer={canSteer}
-              steer={steer}
               sendKey={sendKey}
               hasKeyboard={hasKeyboard}
               onStop={stopFromClick}
               onSend={() => {
-                void submit(steer, true);
+                void submit(canSteer, true);
                 if (hasKeyboard) focusInput();
               }}
             />

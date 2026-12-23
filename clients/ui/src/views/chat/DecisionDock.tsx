@@ -41,7 +41,6 @@ function extractPendingFromTimeline(
   sessionId: string,
   isChild: boolean,
   sourceTitle: string | null,
-  skipAwaitingParent: boolean,
 ): DockedDecisionItem[] {
   if (!timeline) return [];
   const out: DockedDecisionItem[] = [];
@@ -50,7 +49,6 @@ function extractPendingFromTimeline(
     for (const part of entry.parts) {
       if (part.kind !== "approval" && part.kind !== "question") continue;
       if (!isPendingPart(part)) continue;
-      if (skipAwaitingParent && part.kind === "question" && part.awaitingParent) continue;
       out.push({
         key: `${sessionId}:${part.id}`,
         sessionId,
@@ -323,7 +321,6 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       session.id,
       Boolean(session.parent_id),
       null,
-      false,
     );
     const bubbled: DockedDecisionItem[] = [];
     if (!session.parent_id && hasWaitingChild) {

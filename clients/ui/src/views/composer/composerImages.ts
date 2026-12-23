@@ -7,7 +7,7 @@ import type { ImageAttachment } from "../../state/types";
 import { draftOf, updateDraftImages } from "../../state/ui";
 import { readImage, resolveImageMime } from "./ComposerParts";
 
-export const MAX_IMAGES = 20;
+const MAX_IMAGES = 20;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
 

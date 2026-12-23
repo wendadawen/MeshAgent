@@ -20,6 +20,7 @@ import { assistantReplyText } from "../../state/timelineHelpers";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow, useScheduledText } from "../hooks";
+import layout from "../../components/layout.module.css";
 import styles from "./Flow.module.css";
 import { TurnTiming, TurnTimingTrigger } from "./TurnTiming";
 
@@ -45,7 +46,9 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
         <div className={`${styles.foot} ${styles.footLive}`}>
           <span className={styles.footLiveText}>
             <Icon name="alert" size={12} />
-            {waiting.kind === "approval" ? "等待审批" : "等待回答"} · {tick(now - waiting.ts)}
+            <span className={layout.truncate}>
+              {waiting.kind === "approval" ? "等待审批" : "等待回答"} · {tick(now - waiting.ts)}
+            </span>
           </span>
         </div>
       </div>
@@ -66,7 +69,7 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
       <div className={`${styles.foot} ${styles.footLive}`}>
         <span className={styles.footLiveText}>
           <Icon name="spin" size={12} spin className={styles.run} />
-          {tick(now - turn.ts - waited)}
+          <span className={layout.truncate}>{tick(now - turn.ts - waited)}</span>
         </span>
       </div>
     </div>

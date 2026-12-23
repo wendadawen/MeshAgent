@@ -59,6 +59,7 @@
 
 .detail {
   display: flex;
+  flex: none;
   flex-direction: column;
   min-width: 0;
   width: 100%;
@@ -198,6 +199,7 @@
 
 .tokenLabel {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   font-size: var(--fs-2xs);
@@ -206,6 +208,7 @@
 }
 
 .hitBadge {
+  flex: none;
   padding: 0 5px;
   border-radius: var(--radius-full);
   background: var(--color-ok-soft);
@@ -214,6 +217,7 @@
   font-weight: 600;
   color: var(--color-ok-fg);
   line-height: 1.45;
+  white-space: nowrap;
 }
 
 .tokenValue {

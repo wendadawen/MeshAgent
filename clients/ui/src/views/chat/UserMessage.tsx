@@ -103,7 +103,7 @@ export const UserMessage = memo(function UserMessage({
               aria-expanded={!collapsed}
               onClick={toggleExpand}
             >
-              <Icon name={collapsed ? "chevD" : "chevR"} size={12} />
+              <Icon name={collapsed ? "chevR" : "chevD"} size={12} />
               {collapsed ? "展开全部" : "收起"}
             </button>
           </div>

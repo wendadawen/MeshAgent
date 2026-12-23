@@ -402,7 +402,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
     }
   });
 
-  it("TopBar 会话信息入口仅展示「上下文与会话」避免与侧栏额度卡重复，同时保留顶栏低额度悬停提示", () => {
+  it("TopBar 会话信息入口专注展示「上下文与会话」，彻底移除官方额度圆点与文案避免与侧栏重复", () => {
     const mkSession = (over: Partial<Session>) =>
       testSession({
         id: "s-top",
@@ -429,11 +429,12 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const view = render(
       <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    // 顶栏不再出现独立的额度胶囊文字
+    // 顶栏不再出现独立的额度胶囊文字或提示
     expect(view.container.textContent).not.toContain("Gemini84%");
     expect(view.container.textContent).not.toContain("额度");
     const entryBtn = screen.getByRole("button", { name: /会话信息/ });
     expect(entryBtn.textContent).toContain("126.5k / 1M");
+    expect(entryBtn.getAttribute("title")).toBe("上下文 126.5k / 1M");
 
     // 点击入口展开弹层，专注展示「上下文与会话」，不再重复内嵌官方额度区块
     fireEvent.click(entryBtn);
@@ -442,12 +443,12 @@ describe("timeline contextHistory & cross-page stitching", () => {
     expect(screen.queryByRole("region", { name: "官方额度" })).toBeNull();
     view.unmount();
 
-    // 当前模型额度用尽但其他可用时：仍保持单一胶囊，用提示与警示点标识
+    // 即使当前模型额度归零，顶栏胶囊仍保持纯净上下文展示，不再亮无说明圆点
     const depletedView = render(
       <TopBar session={claudeOnAgy} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
     const depletedBtn = screen.getByRole("button", { name: /会话信息/ });
-    expect(depletedBtn.getAttribute("title")).toContain("已用尽 · 其他可用");
+    expect(depletedBtn.getAttribute("title")).toBe("上下文 126.5k / 1M");
     expect(depletedBtn.textContent).toContain("126.5k / 1M");
     expect(depletedView.container.textContent).not.toContain("当前0%");
     depletedView.unmount();

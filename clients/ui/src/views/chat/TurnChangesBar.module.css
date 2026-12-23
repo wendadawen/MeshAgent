@@ -31,8 +31,12 @@
 }
 
 .label {
+  min-width: 0;
+  overflow: hidden;
   font-weight: 560;
   color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stats {
@@ -55,6 +59,7 @@
 }
 
 .hint {
+  flex: none;
   margin-left: auto;
   font-size: var(--fs-2xs);
   color: var(--color-text-4);

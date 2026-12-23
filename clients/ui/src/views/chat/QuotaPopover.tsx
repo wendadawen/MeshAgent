@@ -1,4 +1,4 @@
-// 官方额度区块：内嵌于会话信息弹层，优先按结构化 scope/id 归类并支持消耗节奏与 stale 轻提示。
+// 官方额度明细弹层：按当前会话厂商置顶并按结构化 scope/id 归类，支持消耗节奏与 stale 轻提示。
 
 import { Icon, VendorMark } from "../../components/Icon";
 import { QuotaBuckets } from "../../components/QuotaBuckets";
@@ -9,14 +9,6 @@ import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types
 import { useNow } from "../hooks";
 import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaPopover.module.css";
-
-interface SessionQuotaSummary {
-  remaining: number;
-  shortTag: string;
-  resetsAt: number | null;
-  /** 当前模型池归零但同厂商其他模型池或其他厂商仍有余量，避免误报「全站没额度」。 */
-  hasOtherAvailable: boolean;
-}
 
 function modelPoolFor(provider: ProviderKind, model: string): string | null {
   const lower = model.toLowerCase();
@@ -39,29 +31,6 @@ function matchesModelPool(provider: ProviderKind, model: string, bucket: QuotaBu
   return bucket.scope === "global" || (target !== null && bucket.scope === target);
 }
 
-function shortQuotaTag(bucket: QuotaBucket): string {
-  switch (bucket.scope) {
-    case "gemini":
-      return "Gemini";
-    case "claude_gpt":
-      return "Claude / GPT";
-    case "sonnet":
-      return "Sonnet";
-    case "opus":
-      return "Opus";
-    case "api":
-      return "API";
-    default:
-      break;
-  }
-  const id = bucket.id ?? "";
-  if (id === "five_hour" || id.endsWith("_5h")) return "5h";
-  if (id === "seven_day" || id.endsWith("_7d")) return "7d";
-  if (bucket.window_duration_mins === 300) return "5h";
-  if (bucket.window_duration_mins === 10_080) return "7d";
-  return bucket.label.split("·")[0]?.trim() || bucket.label;
-}
-
 /** 基于窗口总时长与剩余时间推算消耗节奏是否明显偏快（克制阈值防刚开窗误报）。 */
 export function isBurnPaceFast(bucket: QuotaBucket, nowMs: number): boolean {
   if (
@@ -80,61 +49,8 @@ export function isBurnPaceFast(bucket: QuotaBucket, nowMs: number): boolean {
   return elapsedRatio >= 0.05 && usedRatio >= 0.15 && usedRatio - elapsedRatio >= 0.18;
 }
 
-function pickMinRemaining(buckets: QuotaBucket[]): QuotaBucket | null {
-  let best: QuotaBucket | null = null;
-  for (const b of buckets) {
-    if (b.remaining_percent === null) continue;
-    if (!best || b.remaining_percent < (best.remaining_percent ?? 101)) {
-      best = b;
-    }
-  }
-  return best;
-}
-
 function bucketIdentity(b: QuotaBucket): string {
   return b.id ?? b.label;
-}
-
-function pickProviderPrimaryBucket(
-  provider: ProviderKind,
-  model: string,
-  official: QuotaBucket[],
-): QuotaBucket | null {
-  if (official.length === 0) return null;
-  if (provider === "agy" || provider === "claude") {
-    const matched = official.filter((b) => matchesModelPool(provider, model, b));
-    if (matched.length > 0) return pickMinRemaining(matched);
-  }
-  return pickMinRemaining(official);
-}
-
-/** 解析当前会话（厂商 + 模型）真正受约束的剩余额度快照；不拿无关模型池的 0% 误报。 */
-export function resolveSessionQuota(
-  quotas: ProviderQuota[],
-  provider: ProviderKind,
-  model: string,
-): SessionQuotaSummary | null {
-  const item = quotas.find((q) => q.provider === provider);
-  if (!item) return null;
-  const official = item.buckets.filter((b) => b.remaining_percent !== null);
-  const picked = pickProviderPrimaryBucket(provider, model, official);
-  if (!picked || picked.remaining_percent === null) return null;
-
-  const pickedKey = bucketIdentity(picked);
-  const hasOtherAvailable = quotas.some((q) =>
-    q.buckets.some(
-      (b) =>
-        b.remaining_percent !== null &&
-        b.remaining_percent > 0 &&
-        !(q.provider === provider && bucketIdentity(b) === pickedKey),
-    ),
-  );
-  return {
-    remaining: picked.remaining_percent,
-    shortTag: shortQuotaTag(picked),
-    resetsAt: picked.resets_at,
-    hasOtherAvailable,
-  };
 }
 
 function fallbackSummary(q: ProviderQuota): string {
@@ -145,9 +61,15 @@ function fallbackSummary(q: ProviderQuota): string {
   return q.provider === "claude" ? "首轮对话后同步" : "暂无官方额度";
 }
 
-export function QuotaPopover(props: { currentProvider: ProviderKind; currentModel: string }) {
+function QuotaPopoverContent(props: {
+  currentProvider: ProviderKind;
+  currentModel: string;
+  online: boolean;
+  loading: boolean;
+  onReload: () => void | Promise<unknown>;
+  hideMobileTitle?: boolean;
+}) {
   const quotas = useMesh((s) => s.quotas);
-  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
   const now = useNow(30_000);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
@@ -157,16 +79,24 @@ export function QuotaPopover(props: { currentProvider: ProviderKind; currentMode
 
   return (
     <section className={styles.wrap} aria-label="官方额度">
-      <div className={styles.head}>
+      <div
+        className={
+          props.hideMobileTitle ? `${styles.head} ${styles.headHideMobileTitle}` : styles.head
+        }
+      >
         <span className={styles.headTitle}>官方额度</span>
-        <Button size="xs" disabled={!online || loading} onClick={() => void reload()}>
-          <Icon name="refresh" size={12} spin={loading} />
-          {loading ? "刷新中…" : "刷新"}
+        <Button
+          size="xs"
+          disabled={!props.online || props.loading}
+          onClick={() => void props.onReload()}
+        >
+          <Icon name="refresh" size={12} spin={props.loading} />
+          {props.loading ? "刷新中…" : "刷新"}
         </Button>
       </div>
       {list.length === 0 ? (
         <div className={styles.empty}>
-          {loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
+          {props.loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
         </div>
       ) : (
         <div className={styles.list}>
@@ -221,5 +151,52 @@ export function QuotaPopover(props: { currentProvider: ProviderKind; currentMode
         </div>
       )}
     </section>
+  );
+}
+
+function StandaloneQuotaPopover(props: {
+  currentProvider: ProviderKind;
+  currentModel: string;
+  hideMobileTitle?: boolean;
+}) {
+  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
+  return (
+    <QuotaPopoverContent
+      currentProvider={props.currentProvider}
+      currentModel={props.currentModel}
+      online={online}
+      loading={loading}
+      onReload={reload}
+      hideMobileTitle={props.hideMobileTitle}
+    />
+  );
+}
+
+export function QuotaPopover(props: {
+  currentProvider: ProviderKind;
+  currentModel: string;
+  online?: boolean;
+  loading?: boolean;
+  onReload?: () => void | Promise<unknown>;
+  hideMobileTitle?: boolean;
+}) {
+  if (props.onReload !== undefined) {
+    return (
+      <QuotaPopoverContent
+        currentProvider={props.currentProvider}
+        currentModel={props.currentModel}
+        online={props.online ?? false}
+        loading={props.loading ?? false}
+        onReload={props.onReload}
+        hideMobileTitle={props.hideMobileTitle}
+      />
+    );
+  }
+  return (
+    <StandaloneQuotaPopover
+      currentProvider={props.currentProvider}
+      currentModel={props.currentModel}
+      hideMobileTitle={props.hideMobileTitle}
+    />
   );
 }

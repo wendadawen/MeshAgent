@@ -268,6 +268,7 @@
 
 .msearch {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   height: 28px;
@@ -314,6 +315,8 @@
 }
 
 .mname {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -326,6 +329,7 @@
 
 .mopt {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -337,6 +341,7 @@
 
 .moptCol {
   display: flex;
+  flex: none;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
@@ -492,6 +497,7 @@
   .mpanel {
     flex: 1;
     min-height: 0;
+    overflow-y: auto;
   }
 
   .msearch {
@@ -502,7 +508,7 @@
 
   .mlist {
     flex: 1;
-    min-height: 120px;
+    min-height: 88px;
     max-height: none;
   }
 
@@ -564,6 +570,7 @@
 
 .agents {
   display: flex;
+  flex: none;
   overflow-x: auto;
   padding-inline: var(--space-2);
   gap: var(--space-2);

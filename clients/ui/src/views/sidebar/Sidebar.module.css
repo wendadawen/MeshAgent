@@ -132,16 +132,13 @@
   color: var(--color-warn-fg);
 }
 
-.inboxOn {
-  background: var(--color-warn-soft);
-}
-
 .inboxIco {
   color: var(--color-warn);
 }
 
 .badge {
   display: grid;
+  flex: none;
   place-items: center;
   min-width: 18px;
   height: 18px;
@@ -329,7 +326,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 34px;
+  min-height: 34px;
   padding: 0 10px;
   border-radius: 0;
   font-size: var(--fs-ui);
@@ -337,6 +334,7 @@
 }
 
 .archCount {
+  flex: none;
   margin-left: auto;
   padding: 1px 7px;
   border-radius: var(--radius-full);
@@ -344,6 +342,7 @@
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-3);
+  white-space: nowrap;
 }
 
 .foot {
@@ -365,6 +364,7 @@
   border-radius: var(--radius-md);
   font-size: var(--fs-ui);
   color: var(--color-text-2);
+  white-space: nowrap;
   transition:
     background-color 0.16s var(--ease-spring),
     color 0.16s var(--ease-spring);
@@ -480,9 +480,6 @@
       var(--shadow-card),
       0 0 0 1px var(--color-line);
   }
-  .search input {
-    font-size: var(--fs-body);
-  }
   .list {
     padding: 2px 14px max(24px, env(safe-area-inset-bottom));
   }
@@ -531,7 +528,6 @@
   }
   .archHead {
     min-height: 48px;
-    height: auto;
     padding: 0 14px;
     border-radius: 0;
     font-size: var(--fs-body);

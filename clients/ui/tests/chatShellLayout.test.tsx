@@ -7,13 +7,12 @@ import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, useMesh } from "../src/state/store";
-import type { ProviderQuota, Session, TurnEntry } from "../src/state/types";
+import type { Session, TurnEntry } from "../src/state/types";
 import * as ui from "../src/state/ui";
 import { AppShell } from "../src/views/AppShell";
 import { ChatView } from "../src/views/chat/ChatView";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { NewChat } from "../src/views/chat/NewChat";
-import { resolveSessionQuota } from "../src/views/chat/QuotaPopover";
 import { TopBar } from "../src/views/chat/TopBar";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
@@ -416,23 +415,6 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
     fireEvent.click(screen.getByRole("button", { name: /终端/ }));
     fireEvent.click(screen.getByRole("button", { name: "复制输出" }));
     expect(copySpy).toHaveBeenCalledWith("hello-world");
-  });
-
-  it("QuotaPopover 仅认结构化 scope，不再靠旧 Hub 文案正则兜底", () => {
-    const legacyQuotas: ProviderQuota[] = [
-      {
-        provider: "agy",
-        logged_in: true,
-        plan_label: "Antigravity",
-        buckets: [
-          { label: "Gemini · 5 小时", remaining_percent: 80, resets_at: null },
-          { label: "Claude / GPT · 5 小时", remaining_percent: 10, resets_at: null },
-        ],
-      },
-    ];
-    // 无 scope 时按最小剩余回退（不再走字符串正则匹配 Gemini），验证旧正则兜底已移除。
-    const summary = resolveSessionQuota(legacyQuotas, "agy", "gemini-2.5-pro");
-    expect(summary?.remaining).toBe(10);
   });
 
   it("ProcessCard 休眠行展示 context_tier", () => {

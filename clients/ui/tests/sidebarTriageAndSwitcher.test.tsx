@@ -148,10 +148,10 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
     expect(view.getByTitle("第8未读失败")).toBeTruthy();
     expect(view.getByText("更多 (1)")).toBeTruthy();
 
-    // 折叠分组：展示聚合待关注/活跃数量（运行中 + 未读完成 + 未读失败 = 3）。
+    // 折叠分组：胶囊仅统计与最高优先级圆点同级的数量（1 条未读失败），不与运行中/普通未读混加误导。
     fireEvent.click(view.getByRole("button", { name: "proj-a" }));
     const groupHeader = view.container.querySelector('[aria-expanded="false"]');
-    expect(groupHeader?.textContent).toContain("3");
+    expect(groupHeader?.textContent).toContain("1");
   });
 
   it("shiftGuard 在非用户重排后锁定 500ms 阻止指针误击，放行键盘激活与用户主动操作", () => {
@@ -329,13 +329,13 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     ]);
   });
 
-  it("TopBar 待处理胶囊在 N=0 隐藏、N>0 点击直达最高优目标，且不再重复渲染工作区最大化按钮", () => {
+  it("TopBar 待处理胶囊在侧栏展开时隐藏防重复、侧栏收起后 N>0 点击直达最高优目标，且不再重复渲染工作区最大化按钮", () => {
     const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
     const cur = makeSession({ id: "cur", title: "当前会话" });
     useMesh.setState({ sessions: [cur], activeId: "cur" });
 
     const view = render(
-      <TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />,
+      <TopBar session={cur} narrow={false} collapsed={true} onExpand={() => {}} />,
     );
     expect(view.queryByLabelText(/待处理/)).toBeNull();
     expect(view.queryByTitle("最大化工作区")).toBeNull();
@@ -358,6 +358,10 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
     const pill = view.getByRole("button", { name: "待处理 2，跳到下一待处理会话" });
     fireEvent.click(pill);
     expect(selectSpy).toHaveBeenCalledWith("w");
+
+    // 桌面端侧栏已展开时隐藏顶栏待处理胶囊，避免与侧栏收件箱重复。
+    view.rerender(<TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />);
+    expect(view.queryByLabelText(/待处理/)).toBeNull();
 
     // 展开工作区后，最大化按钮归属右侧工作区顶栏唯一持有，TopBar 不重复显示。
     act(() => togglePanel("cur", false));

@@ -178,21 +178,6 @@
   }
 }
 
-.quotaDot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-full);
-}
-
-.quotaDotWarn {
-  background: var(--color-warn);
-}
-
-.quotaDotErr {
-  background: var(--color-err);
-}
-
 .info {
   width: min(348px, calc(100vw - 16px));
   padding: 10px 14px 12px;
@@ -340,6 +325,8 @@
   }
 
   .titleInput {
+    flex: 1;
+    min-width: 0;
     margin-left: 0;
     padding: 2px var(--space-1);
     font-size: var(--fs-lg);
@@ -347,8 +334,14 @@
   }
 
   .path,
-  .ctxBar {
+  .ctxBar,
+  .uhTitle,
+  .uhOnlyTitle {
     display: none;
+  }
+
+  .uh {
+    justify-content: flex-end;
   }
 
   .info {
@@ -356,5 +349,6 @@
     max-width: 100%;
     padding-top: 0;
     padding-inline: 0;
+    padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   }
 }

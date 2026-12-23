@@ -56,8 +56,9 @@ const PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
 
 function PromptCacheRow(props: { finishedAt: number | null }) {
   const { finishedAt } = props;
-  const now = useNow(finishedAt !== null ? 1000 : null);
-  if (finishedAt === null) return null;
+  const withinWindow = finishedAt !== null && Date.now() - finishedAt < PROMPT_CACHE_WINDOW_MS;
+  const now = useNow(withinWindow ? 1000 : null);
+  if (finishedAt === null || !withinWindow) return null;
   const leftMs = PROMPT_CACHE_WINDOW_MS - (now - finishedAt);
   if (leftMs <= 0) return null;
   const secs = Math.ceil(leftMs / 1000);
@@ -173,8 +174,8 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
   return (
     <>
       <section aria-label="上下文与会话">
-        <div className={styles.uh}>
-          <span>上下文与会话</span>
+        <div className={canCompact ? styles.uh : `${styles.uh} ${styles.uhOnlyTitle}`}>
+          <span className={styles.uhTitle}>上下文与会话</span>
           {canCompact ? (
             <Button
               size="xs"
@@ -294,7 +295,7 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
         </div>
         {!session.parent_id && childCount > 0 ? (
           <div className={styles.ur}>
-            <span>子会话</span>
+            <span>协作</span>
             <button
               type="button"
               className={styles.upath}

@@ -25,6 +25,7 @@
 
 .head {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
@@ -95,12 +96,9 @@
   overflow-y: auto;
 }
 
-.listCollapsedMobile {
-  display: flex;
-}
-
 .row {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   min-height: 32px;
@@ -126,6 +124,14 @@
 .heldIco {
   flex: none;
   color: var(--color-warn-fg);
+}
+
+.queueTag {
+  flex: none;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-3);
+  white-space: nowrap;
 }
 
 .text {

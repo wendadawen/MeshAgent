@@ -11,7 +11,7 @@ import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
 import { SessionList } from "./SessionList";
-import { SessionRow, SidebarActiveCtx } from "./SessionRow";
+import { MOBILE_ROW_HEIGHT, SessionRow, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -36,25 +36,21 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const handleRestore = useCallback((sessionId: string) => {
     void archive(sessionId, false);
   }, []);
-  const { aliveCount, archived, kidsByParent } = useMemo(() => {
+  const { archived, kidsByParent } = useMemo(() => {
     const kids = new Map<string, number>();
     const arch: typeof sessions = [];
-    let alive = 0;
     for (const s of sessions) {
-      if (s.process_alive) alive += 1;
       if (s.archived) {
         if (s.parent_id) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
         else arch.push(s);
       }
     }
     return {
-      aliveCount: alive,
       archived: arch,
       kidsByParent: kids,
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
-  const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh(isInteractive);
   const canScan = capabilities().canScanQr;
 
@@ -151,7 +147,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                   <div className={styles.archBody}>
                     <SidebarVirtualList
                       items={archived}
-                      rowHeight={props.narrow ? 48 : 36}
+                      rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 36}
                       scrollRef={listScrollRef}
                       renderItem={(s) => {
                         const count = kidsByParent.get(s.id) ?? 0;
@@ -159,7 +155,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                           <SessionRow
                             key={s.id}
                             session={s}
-                            narrow={props.narrow}
                             active={!props.narrow && s.id === activeId}
                             unread={false}
                             pinned={false}
@@ -180,38 +175,45 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
         </div>
 
         {props.narrow ? null : <QuotaStrip />}
-
-        {props.narrow ? null : (
-          <div className={styles.foot}>
-            <button
-              type="button"
-              className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
-              onClick={() => openSettings()}
-            >
-              <Icon name="gear" size={16} />
-              设置
-            </button>
-            <button
-              type="button"
-              className={styles.procBtn}
-              disabled={!online}
-              title={
-                online
-                  ? aliveCount > 0
-                    ? `${aliveCount} 个后台进程，点击管理`
-                    : "管理后台进程"
-                  : `${aliveCount} 个后台进程`
-              }
-              onClick={() => {
-                if (online) openSettings("host");
-              }}
-            >
-              <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
-              <span>{aliveCount} 进程</span>
-            </button>
-          </div>
-        )}
+        {props.narrow ? null : <SidebarFooter online={online} />}
       </div>
     </SidebarActiveCtx.Provider>
+  );
+}
+
+function SidebarFooter(props: { online: boolean }) {
+  const settingsOpen = useMesh((s) => s.mode === "settings");
+  const aliveCount = useMesh((s) =>
+    s.sessions.reduce((count, session) => count + (session.process_alive ? 1 : 0), 0),
+  );
+  return (
+    <div className={styles.foot}>
+      <button
+        type="button"
+        className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
+        onClick={() => openSettings()}
+      >
+        <Icon name="gear" size={16} />
+        设置
+      </button>
+      <button
+        type="button"
+        className={styles.procBtn}
+        disabled={!props.online}
+        title={
+          props.online
+            ? aliveCount > 0
+              ? `${aliveCount} 个后台进程，点击管理`
+              : "管理后台进程"
+            : `${aliveCount} 个后台进程`
+        }
+        onClick={() => {
+          if (props.online) openSettings("host");
+        }}
+      >
+        <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
+        <span>{aliveCount} 进程</span>
+      </button>
+    </div>
   );
 }

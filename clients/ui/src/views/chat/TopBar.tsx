@@ -1,4 +1,4 @@
-// 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文与额度入口胶囊、搜索与工作区开关。
+// 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文入口胶囊、搜索与工作区开关。
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
@@ -8,13 +8,12 @@ import { Popover } from "../../components/overlays";
 import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
-import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
+import { limit, tailPath, titleOf, tokens } from "../../state/format";
 import { useSession, useTriageSummary } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
-import { useDismiss, useNow } from "../hooks";
-import { resolveSessionQuota } from "./QuotaPopover";
+import { useDismiss } from "../hooks";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
@@ -30,35 +29,16 @@ export function contextPercent(session: Session): number | null {
     : null;
 }
 
-/** 独立叶节点持有额度倒计时时钟，避免每 60s 牵连整条顶栏重绘。 */
-const ContextQuotaButton = memo(function ContextQuotaButton(props: {
+const ContextButton = memo(function ContextButton(props: {
   session: Session;
   narrow: boolean;
   open: boolean;
   onToggle: () => void;
 }) {
   const { session } = props;
-  const quotas = useMesh((s) => s.quotas);
-  const quota = resolveSessionQuota(quotas, session.provider, session.model);
-  const now = useNow(!props.narrow && quota?.resetsAt != null ? 60_000 : null);
   const ctx = contextText(session);
   const pct = contextPercent(session);
-  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
-  const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
-  const quotaDotTone =
-    quota && quota.remaining <= 5
-      ? styles.quotaDotErr
-      : quota && quota.remaining <= 20
-        ? styles.quotaDotWarn
-        : null;
-  const quotaNote = quota
-    ? quotaDepletedWithAlt
-      ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
-      : quota.remaining === 0
-        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
-        : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
-    : "";
-  const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
+  const ctxTitle = `上下文 ${ctx}`;
 
   return (
     <button
@@ -71,13 +51,43 @@ const ContextQuotaButton = memo(function ContextQuotaButton(props: {
     >
       {pct === null ? null : (
         <span className={styles.ctxBar}>
-          <ProgressBar percent={pct} variant="thin" warnAt={70} />
+          <ProgressBar percent={pct} variant="thin" warnAt={75} />
         </span>
       )}
       <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
-      {quotaDotTone ? (
-        <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
-      ) : null}
+    </button>
+  );
+});
+
+const TriagePill = memo(function TriagePill(props: {
+  sessionId: string;
+  narrow: boolean;
+  onBeforeSelect: () => void;
+}) {
+  const triage = useTriageSummary(props.sessionId);
+  if (triage.count === 0 || !triage.next) return null;
+  const triageChipCls =
+    triage.topLevel === "waiting"
+      ? `${styles.triageChip} ${styles.triageWait}`
+      : triage.topLevel === "error"
+        ? `${styles.triageChip} ${styles.triageErr}`
+        : `${styles.triageChip} ${styles.triageUnread}`;
+
+  return (
+    <button
+      type="button"
+      className={styles.triagePill}
+      title={`跳到下一待处理：${titleOf(triage.next.session)}`}
+      aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
+      onClick={() => {
+        props.onBeforeSelect();
+        selectSession(triage.next!.session.id);
+      }}
+    >
+      <span className={triageChipCls}>
+        <span className={styles.triageDot} aria-hidden="true" />
+        <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
+      </span>
     </button>
   );
 });
@@ -97,7 +107,6 @@ export const TopBar = memo(
     const [cancelTitleTick, setCancelTitleTick] = useState(0);
     const infoRef = useRef<HTMLDivElement>(null);
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
-    const triage = useTriageSummary(session.id);
     const parent = useSession(session.parent_id);
     const closeInfo = useCallback(() => setInfoOpen(false), []);
     useDismiss(infoRef, infoOpen, closeInfo);
@@ -131,13 +140,6 @@ export const TopBar = memo(
       void markSessionRead(session.id);
     }, [session.id, props.narrow]);
 
-    const triageChipCls =
-      triage.topLevel === "waiting"
-        ? `${styles.triageChip} ${styles.triageWait}`
-        : triage.topLevel === "error"
-          ? `${styles.triageChip} ${styles.triageErr}`
-          : `${styles.triageChip} ${styles.triageUnread}`;
-
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
@@ -156,22 +158,12 @@ export const TopBar = memo(
           </IconButton>
         ) : null}
 
-        {triage.count > 0 && triage.next ? (
-          <button
-            type="button"
-            className={styles.triagePill}
-            title={`跳到下一待处理：${titleOf(triage.next.session)}`}
-            aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
-            onClick={() => {
-              markVisibleRead();
-              selectSession(triage.next!.session.id);
-            }}
-          >
-            <span className={triageChipCls}>
-              <span className={styles.triageDot} aria-hidden="true" />
-              <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
-            </span>
-          </button>
+        {props.narrow || props.collapsed ? (
+          <TriagePill
+            sessionId={session.id}
+            narrow={props.narrow}
+            onBeforeSelect={markVisibleRead}
+          />
         ) : null}
 
         <div className={styles.titleWrap}>
@@ -213,7 +205,7 @@ export const TopBar = memo(
           ) : null}
 
           <div className={styles.anchor} ref={infoRef}>
-            <ContextQuotaButton
+            <ContextButton
               session={session}
               narrow={props.narrow}
               open={infoOpen}
@@ -260,18 +252,8 @@ export const TopBar = memo(
     prev.onToggleSearch === next.onToggleSearch &&
     prev.session.id === next.session.id &&
     prev.session.parent_id === next.session.parent_id &&
-    prev.session.archived === next.session.archived &&
     prev.session.title === next.session.title &&
     prev.session.cwd === next.session.cwd &&
-    prev.session.provider === next.session.provider &&
-    prev.session.model === next.session.model &&
-    prev.session.status === next.session.status &&
-    prev.session.process_alive === next.session.process_alive &&
-    prev.session.effort === next.session.effort &&
-    prev.session.fast === next.session.fast &&
-    prev.session.thinking === next.session.thinking &&
-    prev.session.context_tier === next.session.context_tier &&
-    prev.session.auto_compact_threshold === next.session.auto_compact_threshold &&
     prev.session.context_used === next.session.context_used &&
     prev.session.context_limit === next.session.context_limit,
 );

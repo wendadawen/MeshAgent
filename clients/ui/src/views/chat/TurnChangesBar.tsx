@@ -8,7 +8,7 @@ import {
   normalizeRelativePath,
   resolveRelativeFromDir,
 } from "../../state/linkRouter";
-import { useMesh } from "../../state/store";
+import { useSession } from "../../state/selectors";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
 import styles from "./TurnChangesBar.module.css";
@@ -250,7 +250,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   gitHeadSha?: string;
 }) {
   const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
-  const sessionCwd = useMesh((s) => s.sessions.find((x) => x.id === sessionId)?.cwd ?? null);
+  const sessionCwd = useSession(sessionId)?.cwd ?? null;
   const [open, setOpen] = useState(false);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
 

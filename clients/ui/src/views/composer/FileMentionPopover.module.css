@@ -17,6 +17,7 @@
 
 .head {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
@@ -43,6 +44,8 @@
 }
 
 .list {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: var(--space-1);
 }
@@ -65,7 +68,12 @@
 }
 
 .name {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-weight: 500;
   color: var(--color-text);

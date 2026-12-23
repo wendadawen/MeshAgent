@@ -73,9 +73,8 @@ export async function compressImageIfNeeded(
   let bitmap: ImageBitmap | null = null;
   try {
     bitmap = await createImageBitmap(file);
-    const { width, height, scaled } = computeScaledSize(bitmap.width, bitmap.height);
+    const { width, height } = computeScaledSize(bitmap.width, bitmap.height);
     if (width <= 0 || height <= 0) return { blob: file, mime };
-    if (!scaled && file.size <= COMPRESS_MIN_BYTES) return { blob: file, mime };
 
     // WebP 同时兼容透明通道与文字锐度，且被 Claude / Codex / Antigravity 三家全线支持。
     const webp = await encodeCanvasBlob(bitmap, width, height, "image/webp", WEBP_QUALITY);

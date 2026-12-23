@@ -147,7 +147,17 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
 }
 
 export const Collaboration = memo(function Collaboration({ session }: { session: Session }) {
-  const children = useMesh((s) => s.collabs[session.id] ?? EMPTY_COLLAB);
+  const children = useMesh((s) =>
+    session.parent_id ? EMPTY_COLLAB : (s.collabs[session.id] ?? EMPTY_COLLAB),
+  );
+  if (session.parent_id || children.length === 0) {
+    return null;
+  }
+  return <CollaborationPanel session={session} childrenList={children} />;
+});
+
+function CollaborationPanel(props: { session: Session; childrenList: readonly CollabChild[] }) {
+  const { session, childrenList: children } = props;
   const [open, setOpen] = useState(false);
   const ctrl = useCollabListState(session, children);
   const stats = useMemo(
@@ -155,11 +165,7 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
     [ctrl.hasActiveBatch, ctrl.active, children],
   );
 
-  if (
-    session.parent_id ||
-    children.length === 0 ||
-    (!session.archived && !open && isCollabAllSettledAndHandled(children))
-  ) {
+  if (!session.archived && !open && isCollabAllSettledAndHandled(children)) {
     return null;
   }
 
@@ -215,7 +221,7 @@ export const Collaboration = memo(function Collaboration({ session }: { session:
       ) : null}
     </section>
   );
-});
+}
 
 function CollabListBody(props: {
   ctrl: ReturnType<typeof useCollabListState>;

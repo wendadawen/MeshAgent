@@ -24,12 +24,11 @@ const ATTENTION_RANK: Record<SessionAttention, number> = {
   idle: 4,
 };
 
-const ATTENTION_TONE: Record<SessionAttention, DotTone> = {
+const ATTENTION_TONE: Partial<Record<SessionAttention, DotTone>> = {
   waiting: "waiting",
   error: "error",
   unread: "unread",
   running: "running",
-  idle: "idle",
 };
 
 const ATTENTION_TAG: Partial<Record<SessionAttention, { label: string; cls: string | undefined }>> =
@@ -228,13 +227,14 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={() => pickItem(item)}
                   >
-                    <StatusDot tone={ATTENTION_TONE[attention]} />
+                    {ATTENTION_TONE[attention] ? (
+                      <StatusDot tone={ATTENTION_TONE[attention]} />
+                    ) : null}
                     <span className={styles.body}>
                       <span className={styles.title}>{titleOf(session)}</span>
                       <span className={styles.sub}>{sub}</span>
                     </span>
                     <span className={styles.meta}>
-                      {source === "content" ? <span className={styles.tag}>内容命中</span> : null}
                       {tag ? (
                         <span className={tag.cls ? `${styles.tag} ${tag.cls}` : styles.tag}>
                           {tag.label}

@@ -27,7 +27,6 @@ const MODEL_SEARCH_THRESHOLD = 8;
 
 type Selection = ModelSelection;
 export type AgentSelection = AgentModelSelection;
-export { selectModel };
 
 export function ModelMenu({
   session,
@@ -137,6 +136,9 @@ export function ModelMenu({
     });
   };
 
+  const availableProviders = useMemo(() => providers.filter((p) => p.available), [providers]);
+  const showAgentTabs = availableProviders.length > 1;
+
   return (
     <Popover
       placement="above-start"
@@ -145,10 +147,9 @@ export function ModelMenu({
       onDismiss={onClose}
       className={styles.mpop}
     >
-      <div className={styles.agents} role="tablist" aria-label="选择 Agent">
-        {providers
-          .filter((p) => p.available)
-          .map((p) => (
+      {showAgentTabs ? (
+        <div className={styles.agents} role="tablist" aria-label="选择 Agent">
+          {availableProviders.map((p) => (
             <button
               key={p.kind}
               type="button"
@@ -168,8 +169,13 @@ export function ModelMenu({
               {VENDOR_NAME[p.kind]}
             </button>
           ))}
-      </div>
-      <div className={styles.mpanel} role="tabpanel" aria-label={VENDOR_NAME[choice.provider]}>
+        </div>
+      ) : null}
+      <div
+        className={styles.mpanel}
+        role={showAgentTabs ? "tabpanel" : undefined}
+        aria-label={showAgentTabs ? VENDOR_NAME[choice.provider] : undefined}
+      >
         {showSearch ? (
           <div className={styles.msearch}>
             <Icon name="search" size={13} />

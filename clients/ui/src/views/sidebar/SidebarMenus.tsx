@@ -43,14 +43,20 @@ export function HubMenu() {
             : "online"
           : "warn";
 
+  const statusTitle = current ? `连接状态：${meta}` : "未添加 Hub";
+  const buttonLabel = current ? `切换 Hub：${hubName}，${meta}` : "切换或添加 Hub";
+
   return (
     <div className={styles.anchor} ref={ref}>
       <button
         type="button"
+        aria-label={buttonLabel}
+        aria-expanded={open}
+        title={current ? `${hubName} · ${meta}` : "未添加 Hub"}
         className={open ? `${styles.host} ${styles.hostOn}` : styles.host}
         onClick={() => setOpen((v) => !v)}
       >
-        <StatusDot tone={tone} />
+        <StatusDot tone={tone} title={statusTitle} />
         <span className={styles.hostName}>{current ? hubName : "未添加 Hub"}</span>
         <Icon name="updown" size={13} className={styles.hostIco} />
       </button>
@@ -142,7 +148,7 @@ export function InboxMenu() {
       <button
         type="button"
         aria-expanded={open}
-        className={open ? `${styles.inbox} ${styles.inboxOn}` : styles.inbox}
+        className={styles.inbox}
         onClick={() => setOpen((v) => !v)}
       >
         <Icon name="inbox" size={15} className={styles.inboxIco} />
