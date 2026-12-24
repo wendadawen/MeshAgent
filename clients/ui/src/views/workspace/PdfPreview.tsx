@@ -13,7 +13,7 @@ import { Icon } from "../../components/Icon";
 import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { base64ToBytes } from "../../state/bytes";
 import { collectCrossNodeMatches } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
@@ -125,7 +125,8 @@ function applyTextLayerHighlights(
   }
 }
 
-export default function PdfPreview(props: { base64: string }) {
+export default function PdfPreview(props: { base64: string; active?: boolean }) {
+  const active = props.active ?? true;
   const [loaded, setLoaded] = useState<{ data: string; pdf: PDFDocumentProxy } | null>(null);
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
@@ -421,7 +422,7 @@ export default function PdfPreview(props: { base64: string }) {
   }, []);
 
   useEffect(() => {
-    if (!searchOpen && !outlineOpen) return;
+    if (!active || (!searchOpen && !outlineOpen)) return;
     return registerBackHandler(() => {
       if (searchOpen) {
         closeSearch();
@@ -429,8 +430,8 @@ export default function PdfPreview(props: { base64: string }) {
       }
       setOutlineOpen(false);
       return true;
-    });
-  }, [searchOpen, outlineOpen, closeSearch]);
+    }, BACK_PRIORITY.overlay);
+  }, [active, searchOpen, outlineOpen, closeSearch]);
 
   const changePage = useCallback((next: number) => {
     outlineSeqRef.current += 1;

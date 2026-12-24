@@ -6,7 +6,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { markSessionRead, rename, selectSession } from "../../state/actions";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
 import { limit, tailPath, titleOf, tokens } from "../../state/format";
 import { useSession, useTriageSummary } from "../../state/selectors";
@@ -120,7 +120,7 @@ export const TopBar = memo(
       return registerBackHandler(() => {
         setCancelTitleTick((n) => n + 1);
         return true;
-      });
+      }, BACK_PRIORITY.overlay);
     }, [editingTitle]);
     const toggleInfo = useCallback(() => {
       setInfoOpen((v) => !v);

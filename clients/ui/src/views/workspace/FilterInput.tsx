@@ -2,7 +2,7 @@
 
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { Icon } from "../../components/Icon";
-import { isComposing } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import layout from "../../components/layout.module.css";
 import styles from "./FilterInput.module.css";
 
@@ -40,6 +40,7 @@ export function FilterInput(props: {
   trailing?: ReactNode;
   onKeyDown?: (e: KeyboardEvent<HTMLInputElement>) => void;
 }) {
+  const ime = useCompositionGuard();
   const variant = props.variant ?? "box";
   const iconSize = variant === "compact" ? 12 : 13;
   const cls = [
@@ -61,9 +62,12 @@ export function FilterInput(props: {
         placeholder={props.placeholder}
         aria-label={props.ariaLabel}
         onChange={(e) => props.onChange(e.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
+          if (ime.shouldIgnoreKeyDown(e)) return;
           props.onKeyDown?.(e);
-          if (e.defaultPrevented || isComposing(e)) return;
+          if (e.defaultPrevented) return;
           if (e.key === "Escape" && props.value) {
             if (document.querySelector("[data-mesh-popover], [data-ss-pop]")) return;
             e.preventDefault();

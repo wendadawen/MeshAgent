@@ -1,9 +1,21 @@
 // 手势只改变跟随意图；测量、贴底与虚拟窗口坐标均由滚动控制器维护。
+import { isEditableTarget } from "../../components/keys";
 import { distBottom, type ChatScrollState } from "./chatWindow";
 
 export const NEAR_BOTTOM = 90;
 /** 折叠块展开时冒泡，避免增高触发贴底把刚展开的内容顶出视口上方。 */
 export const CHAT_RELEASE_STICK_EVENT = "mesh:release-stick";
+
+const SCROLL_KEYS = new Set([
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  "ArrowUp",
+  "ArrowDown",
+  " ",
+  "Space",
+]);
 
 /** 通知所属对话滚动容器释放本轮贴底，防止点击展开折叠块后被自动拽到底部。 */
 export function releaseChatStick(target: EventTarget | null) {
@@ -109,7 +121,16 @@ export function bindChatScrollInput(
   window.addEventListener("blur", onTouchInterrupt, winOpts);
   document.addEventListener("visibilitychange", onTouchInterrupt, winOpts);
   on("pointerdown", () => (releaseFocus(), abortJump()));
-  on("keydown", abortJump);
+  on("keydown", (e) => {
+    if (
+      !e.defaultPrevented &&
+      !isEditableTarget(e.target) &&
+      (SCROLL_KEYS.has(e.key) || e.code === "Space")
+    ) {
+      releaseFocus();
+    }
+    abortJump();
+  });
   on("scrollend", () => {
     if (!s.jumping) return;
     handlers.settleJump(el);

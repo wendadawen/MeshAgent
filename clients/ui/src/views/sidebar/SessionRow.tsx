@@ -12,8 +12,16 @@ import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
 
-/** 移动端单行会话行固定高度，与 SessionRow.module.css 中窄屏 .row 高度保持单一真源对齐。 */
+/** 侧栏会话行固定盒高单一真源（与 SessionRow.module.css 1:1 严格对齐，零外边距折叠）。 */
+export const DESKTOP_ROW_HEIGHT = 36;
 export const MOBILE_ROW_HEIGHT = 48;
+export const DESKTOP_SUB_ROW_HEIGHT = 52;
+export const MOBILE_SUB_ROW_HEIGHT = 56;
+
+export function sessionRowHeight(narrow: boolean, twoLine = false): number {
+  if (twoLine) return narrow ? MOBILE_SUB_ROW_HEIGHT : DESKTOP_SUB_ROW_HEIGHT;
+  return narrow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT;
+}
 
 function canHoverPrefetch(): boolean {
   return (
@@ -79,6 +87,7 @@ export const SessionRow = memo(function SessionRow(props: {
   waitingCollab?: boolean;
   busyChildCount?: number;
   note?: string;
+  twoLine?: boolean;
   actionsDisabled?: boolean;
   onSelect: (sessionId: string) => void;
   onPin?: (sessionId: string) => void;
@@ -138,7 +147,7 @@ export const SessionRow = memo(function SessionRow(props: {
   const cls = [
     styles.row,
     ATTENTION_CLASS[attention],
-    props.note ? styles.rowSub : "",
+    props.twoLine || props.note ? styles.rowSub : "",
     props.active ? styles.rowOn : "",
   ]
     .filter(Boolean)

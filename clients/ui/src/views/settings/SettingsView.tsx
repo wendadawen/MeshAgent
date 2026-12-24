@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../state/format";
 import { useHubStatus } from "../../state/selectors";
 import { usePrefs } from "../../state/prefs";
@@ -75,7 +75,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         return true;
       }
       return false;
-    });
+    }, BACK_PRIORITY.view);
   }, [props.narrow]);
 
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。

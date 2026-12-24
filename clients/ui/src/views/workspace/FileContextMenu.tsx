@@ -16,7 +16,7 @@ import {
   suppressNextClick,
   useViewportReposition,
 } from "../../components/overlays";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import type { FileEntry } from "../../state/types";
 import chrome from "./workspaceChrome.module.css";
 
@@ -60,7 +60,7 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
     const offBack = registerBackHandler(() => {
       closeRef.current();
       return true;
-    });
+    }, BACK_PRIORITY.overlay);
     document.addEventListener("pointerdown", onPointerDown);
     return () => {
       offEscape();

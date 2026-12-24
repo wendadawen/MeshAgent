@@ -19,9 +19,10 @@ import {
   openNewChat,
   retryLoadSession,
 } from "../../state/actions";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { subscribeHostResume } from "../../state/connection";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
+import { usePrefs } from "../../state/prefs";
 import { sessionById, useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -127,9 +128,12 @@ function ActiveChatView(props: {
   onExpand: () => void;
 }) {
   const { session } = props;
+  const narrowRef = useRef(props.narrow);
+  narrowRef.current = props.narrow;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const [searchNavTick, setSearchNavTick] = useState(0);
   // 仅在搜索栏展开时订阅时间线条目，并用 useDeferredValue 延后流式重扫，避免每帧阻塞主线程。
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
   const deferredEntries = useDeferredValue(searchEntries);
@@ -166,9 +170,14 @@ function ActiveChatView(props: {
         !e.defaultPrevented &&
         !isNativeImeEvent(e)
       ) {
-        // 对话框或全屏覆盖层打开、窄屏未在对话页、或焦点位于工作区面板内时不抢焦点。
+        // 对话框或全屏覆盖层打开、窄屏未在对话页、桌面工作区最大化、或焦点位于工作区面板内时不抢焦点。
         if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
-        if (props.narrow && useMesh.getState().narrowView !== "chat") return;
+        const s = useMesh.getState();
+        if (props.narrow) {
+          if (s.narrowView !== "chat") return;
+        } else if (Boolean(s.panels[session.id]?.open) && usePrefs.getState().panelMaximized) {
+          return;
+        }
         const inWorkspace = (node: EventTarget | null) =>
           node instanceof Element && Boolean(node.closest("[data-workspace-panel]"));
         if (inWorkspace(e.target) || inWorkspace(document.activeElement)) return;
@@ -178,11 +187,12 @@ function ActiveChatView(props: {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [props.narrow]);
+  }, [props.narrow, session.id]);
 
   const stepMatch = useCallback(
     (delta: number) => {
       if (matchedKeys.length === 0) return;
+      setSearchNavTick((n) => n + 1);
       setActiveIdx((cur) => (cur + delta + matchedKeys.length) % matchedKeys.length);
     },
     [matchedKeys.length],
@@ -197,11 +207,11 @@ function ActiveChatView(props: {
   useEffect(() => {
     if (!searchOpen) return;
     return registerBackHandler(() => {
-      if (props.narrow && useMesh.getState().narrowView !== "chat") return false;
+      if (narrowRef.current && useMesh.getState().narrowView !== "chat") return false;
       closeSearch();
       return true;
-    });
-  }, [searchOpen, closeSearch, props.narrow]);
+    }, BACK_PRIORITY.overlay);
+  }, [searchOpen, closeSearch]);
 
   const toggleSearch = useCallback(() => {
     setSearchOpen((open) => {
@@ -244,6 +254,7 @@ function ActiveChatView(props: {
           narrow={props.narrow}
           matchedKeys={matchedSet}
           activeMatchKey={activeMatchKey}
+          searchNavTick={searchNavTick}
         />
       </div>
     </section>
@@ -257,6 +268,7 @@ function ChatScroll(props: {
   narrow: boolean;
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
+  searchNavTick: number;
 }) {
   const hubId = useMesh((s) => s.hubId);
   const timeline = useTimeline(props.session.id);
@@ -341,6 +353,7 @@ function ChatScroll(props: {
     narrow: props.narrow,
     memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
+    searchNavTick: props.searchNavTick,
     notificationTarget,
     onLoadEarlier,
     onNotificationTargetApplied: consumeNotificationTarget,

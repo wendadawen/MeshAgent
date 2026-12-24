@@ -96,6 +96,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   useEffect(() => clearFocusDir, [clearFocusDir]);
 
+  useEffect(() => {
+    if (!active) setCtxMenu(null);
+  }, [active]);
+
   const loadDir = useCallback(
     async (rel: string, opts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
       const alive = guard.begin(`dir:${rel}`);

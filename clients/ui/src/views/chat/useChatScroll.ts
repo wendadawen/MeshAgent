@@ -96,11 +96,9 @@ export function useChatScroll(options: ChatScrollOptions) {
     setWin,
   }));
 
-  const focusKey = notificationTarget
-    ? `n:${notificationTarget.id}`
-    : activeMatchKey
-      ? `m:${activeMatchKey}`
-      : null;
+  const searchNavTick = options.searchNavTick ?? 0;
+  const matchFocusKey = activeMatchKey ? `m:${activeMatchKey}:${searchNavTick}` : null;
+  const focusKey = notificationTarget ? `n:${notificationTarget.id}` : matchFocusKey;
   s.focusKey = focusKey;
   const rawFocusIdx = useMemo(
     () => findFocusIndex(entries, notificationTarget ? null : activeMatchKey, notificationTarget),
@@ -260,8 +258,8 @@ export function useChatScroll(options: ChatScrollOptions) {
     }
     if (notificationTarget && s.appliedTargetId !== notificationTarget.id) {
       if (rawFocusIdx !== null && (rawFocusIdx < range.start || rawFocusIdx > range.end)) return;
-      s.lastMatchKey = activeMatchKey;
-      if (activeMatchKey) setWin((w) => ({ ...w, released: `m:${activeMatchKey}` }));
+      s.lastMatchKey = matchFocusKey;
+      if (matchFocusKey) setWin((w) => ({ ...w, released: matchFocusKey }));
       s.opened = true;
       s.appliedTargetId = notificationTarget.id;
       if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
@@ -270,6 +268,10 @@ export function useChatScroll(options: ChatScrollOptions) {
       return;
     }
     if (s.opened) {
+      if (focusIndex !== null && activeMatchKey) {
+        s.jumping = s.stick = false;
+        return;
+      }
       // 从隐藏视图（如窄屏列表或工作区）切回时若 smooth 跳转被中断残留 jumping，主动收敛后再补齐贴底高度。
       if (s.jumping && s.stick) act.settleJump(box);
       else if (s.stick) act.followBottom(box);
@@ -303,27 +305,29 @@ export function useChatScroll(options: ChatScrollOptions) {
     win.vh,
     entries.length,
     rawFocusIdx,
+    focusIndex,
     range.start,
     range.end,
     activeMatchKey,
+    matchFocusKey,
     narrow,
   ]);
 
   // 搜索定位：等待目标条目真实挂载后再一次性居中定位，避免先按估算坐标瞬移歪掉或未挂载就提前消费命中。
   useEffect(() => {
     if (notificationTarget) return;
-    if (!activeMatchKey) {
+    if (!activeMatchKey || !matchFocusKey) {
       if (s.lastMatchKey) setWin((w) => (w.released ? { ...w, released: null } : w));
       s.lastMatchKey = null;
       return;
     }
-    if (!flow.current || rawFocusIdx === null || s.lastMatchKey === activeMatchKey) return;
+    if (!flow.current || rawFocusIdx === null || s.lastMatchKey === matchFocusKey) return;
     const targetNode = flow.current.querySelector<HTMLElement>(
       `[data-entry-key="${escAttr(activeMatchKey)}"]`,
     );
     const box = scroll.current;
     if (!targetNode) return;
-    s.lastMatchKey = activeMatchKey;
+    s.lastMatchKey = matchFocusKey;
     s.jumping = s.stick = false;
     act.suppressTopBriefly();
     if (box) {
@@ -338,7 +342,15 @@ export function useChatScroll(options: ChatScrollOptions) {
       }
     }
     targetNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [activeMatchKey, rawFocusIdx, entries, range.start, range.end, notificationTarget]);
+  }, [
+    activeMatchKey,
+    matchFocusKey,
+    rawFocusIdx,
+    entries,
+    range.start,
+    range.end,
+    notificationTarget,
+  ]);
 
   // 向上翻页补齐更早消息时的位置补偿。
   useLayoutEffect(() => {

@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
 import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
@@ -94,6 +94,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const guard = useHubSlotGuard<"graph" | "detail" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const pendingFocusRef = useRef<string | null>(null);
 
   const reload = useCallback(
     async (branchVal: string, queryVal: string, limitVal: number) => {
@@ -148,6 +151,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const closeDetail = useCallback(() => {
     guard.invalidate("detail");
     guard.invalidate("fileDiff");
+    pendingFocusRef.current = null;
     setLoadingDetail(false);
     setLoadingFileDiff(false);
     setDetail(null);
@@ -157,10 +161,37 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     setDetailFileFilter("");
   }, [guard]);
 
+  const loadTruncatedCommitFile = useCallback(
+    (sha: string, filePath: string) => {
+      const fileAlive = guard.begin("fileDiff");
+      setLoadingFileDiff(true);
+      void (async () => {
+        try {
+          const res = await loadGitCommit(session.id, sha, filePath);
+          if (fileAlive()) {
+            setDetailFileDiffs((prev) => ({
+              ...prev,
+              [filePath]: { diff: res.diff, truncated: res.truncated },
+            }));
+          }
+        } catch (err) {
+          if (fileAlive()) {
+            reportError(err);
+            setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
+          }
+        } finally {
+          if (fileAlive()) setLoadingFileDiff(false);
+        }
+      })();
+    },
+    [guard, session.id],
+  );
+
   const openCommit = useCallback(
     async (sha: string, focusFile?: string) => {
       const alive = guard.begin("detail");
       guard.invalidate("fileDiff");
+      pendingFocusRef.current = focusFile ?? null;
       setLoadingDetail(true);
       setLoadingFileDiff(false);
       setDetailFileDiffs({});
@@ -169,39 +200,45 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         const d = await loadGitCommit(session.id, sha);
         if (alive()) {
           setDetail(d);
-          const matched = focusFile ? d.files.find((f) => f.path === focusFile)?.path : undefined;
+          const curGraph = graphRef.current;
+          const matched = focusFile
+            ? d.files.find(
+                (f) =>
+                  f.path === focusFile ||
+                  repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
+              )?.path
+            : undefined;
+          if (matched || curGraph) pendingFocusRef.current = null;
           setDetailFile(matched ?? null);
           if (matched && d.truncated) {
-            const fileAlive = guard.begin("fileDiff");
-            setLoadingFileDiff(true);
-            void (async () => {
-              try {
-                const res = await loadGitCommit(session.id, sha, matched);
-                if (fileAlive()) {
-                  setDetailFileDiffs((prev) => ({
-                    ...prev,
-                    [matched]: { diff: res.diff, truncated: res.truncated },
-                  }));
-                }
-              } catch (err) {
-                if (fileAlive()) {
-                  reportError(err);
-                  setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
-                }
-              } finally {
-                if (fileAlive()) setLoadingFileDiff(false);
-              }
-            })();
+            loadTruncatedCommitFile(sha, matched);
           }
         }
       } catch (err) {
-        if (alive()) reportError(err);
+        if (alive()) {
+          pendingFocusRef.current = null;
+          reportError(err);
+        }
       } finally {
         if (alive()) setLoadingDetail(false);
       }
     },
-    [guard, session.id],
+    [guard, session.id, loadTruncatedCommitFile],
   );
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending || !detail || !graph) return;
+    pendingFocusRef.current = null;
+    const matched = detail.files.find(
+      (f) => f.path === pending || repoPathToWorkspacePath(f.path, graph.repo_prefix) === pending,
+    )?.path;
+    if (!matched) return;
+    setDetailFile(matched);
+    if (detail.truncated && !detailFileDiffs[matched]) {
+      loadTruncatedCommitFile(detail.sha, matched);
+    }
+  }, [graph, detail, detailFileDiffs, loadTruncatedCommitFile]);
 
   useEffect(() => {
     if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
@@ -213,36 +250,18 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   // 整次提交被截断时，点击具体文件按单文件单独拉取其 256 KB Diff，避免被前排大文件挤掉。
   const selectDetailFile = useCallback(
     (path: string | null) => {
+      pendingFocusRef.current = null;
       const next = path !== null && detailFile === path ? null : path;
       setDetailFile(next);
-      const alive = guard.begin("fileDiff");
       setDetailFileErr(null);
       if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
+        guard.invalidate("fileDiff");
         setLoadingFileDiff(false);
         return;
       }
-      const sha = detail.sha;
-      setLoadingFileDiff(true);
-      void (async () => {
-        try {
-          const res = await loadGitCommit(session.id, sha, next);
-          if (alive()) {
-            setDetailFileDiffs((prev) => ({
-              ...prev,
-              [next]: { diff: res.diff, truncated: res.truncated },
-            }));
-          }
-        } catch (err) {
-          if (alive()) {
-            reportError(err);
-            setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
-          }
-        } finally {
-          if (alive()) setLoadingFileDiff(false);
-        }
-      })();
+      loadTruncatedCommitFile(detail.sha, next);
     },
-    [detail, detailFile, detailFileDiffs, session.id, guard],
+    [detail, detailFile, detailFileDiffs, guard, loadTruncatedCommitFile],
   );
 
   const openDirtyDiff = async (file: GitStatusFile | null) => {
@@ -283,7 +302,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         return true;
       }
       return false;
-    });
+    }, BACK_PRIORITY.view);
   }, [active, dirtyDiff, detail, closeDirtyDiff, closeDetail]);
 
   const dirtyCount = graph?.dirty_files.length ?? 0;

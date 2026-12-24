@@ -59,8 +59,8 @@ export async function closeSessionWebBrowser(sessionId: string): Promise<void> {
   }
 }
 
-export function WebTab(props: { session: Session; tab: PanelTabItem }) {
-  const { session, tab } = props;
+export function WebTab(props: { session: Session; tab: PanelTabItem; active?: boolean }) {
+  const { session, tab, active = true } = props;
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const connGen = useMesh((s) =>
@@ -99,12 +99,12 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     mounted: true,
     timers: [] as number[],
   });
-  const liveRef = useRef({ hubId, connected, sessionId: session.id, port, target });
-  liveRef.current = { hubId, connected, sessionId: session.id, port, target };
+  const liveRef = useRef({ hubId, connected, active, sessionId: session.id, port, target });
+  liveRef.current = { hubId, connected, active, sessionId: session.id, port, target };
 
   const captureScope = useCallback((): WebScopeGuard | null => {
-    const { hubId: curHub, connected: isConn, sessionId } = liveRef.current;
-    if (!curHub || !isConn) return null;
+    const { hubId: curHub, connected: isConn, active: isActive, sessionId } = liveRef.current;
+    if (!curHub || !isConn || !isActive) return null;
     const seq = lifeRef.current.scopeSeq;
     return {
       hubId: curHub,
@@ -113,6 +113,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         lifeRef.current.mounted &&
         lifeRef.current.scopeSeq === seq &&
         liveRef.current.connected &&
+        liveRef.current.active &&
         liveRef.current.hubId === curHub &&
         liveRef.current.sessionId === sessionId,
     };
@@ -276,7 +277,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
 
   // 订阅实时画面帧，声明在 connectTarget 之前保证先建监听再建流。
   useEffect(() => {
-    if (!hubId || !connected) return;
+    if (!hubId || !connected || !active) return;
     return onWorkspaceEvent((env) => {
       const scope = captureScope();
       if (!scope || scope.hubId !== hubId) return;
@@ -340,6 +341,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   }, [
     hubId,
     connected,
+    active,
     session.id,
     rootOwnerId,
     captureScope,
@@ -349,22 +351,37 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     overlays.handleOverlayEvent,
   ]);
 
-  // 会话、Hub、连接态（含无感切链 connGen 递增）或选定页面变化时清理旧画面与连接。
+  // 会话、Hub、连接态（含无感切链 connGen 递增）、可见态或选定页面变化时清理旧画面与连接。
   useEffect(() => {
     if (!hubId || !connected) {
       resetScope();
       return;
     }
+    if (!active) {
+      resetOverlays();
+      void detachCurrent();
+      return;
+    }
     if (liveRef.current.target) void connectTarget(liveRef.current.target);
-    return () => resetScope();
+    return () => {
+      if (!liveRef.current.active && lifeRef.current.mounted) {
+        resetOverlays();
+        void detachCurrent();
+      } else {
+        resetScope();
+      }
+    };
   }, [
     hubId,
     connected,
+    active,
     connGen,
     session.id,
     target?.id,
     target?.ws_url,
     connectTarget,
+    detachCurrent,
+    resetOverlays,
     resetScope,
   ]);
 
@@ -379,10 +396,10 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   }, [connected, target]);
 
   useEffect(() => {
-    if (!hubId || !connected || !target?.id) return;
+    if (!hubId || !connected || !active || !target?.id) return;
     void syncViewport();
     return observeElementResize(stageRef.current, () => void syncViewport(), 220);
-  }, [hubId, connected, target?.id, syncViewport]);
+  }, [hubId, connected, active, target?.id, syncViewport]);
 
   const openingUrlRef = useRef(false);
   const goToUrl = async () => {
@@ -480,6 +497,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
           emptyText={emptyText}
         />
         <WebOverlayDialogs
+          active={active}
           dialog={overlays.dialog}
           selectMenu={overlays.selectMenu}
           fileChooser={overlays.fileChooser}

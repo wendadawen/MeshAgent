@@ -78,7 +78,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   jumpTick?: number;
   matchedLineSet: ReadonlySet<number>;
   activeSearchLine: number | null;
-  searchJumpKey: number;
+  searchJumpKey: number | string;
 }) {
   const {
     sessionId,

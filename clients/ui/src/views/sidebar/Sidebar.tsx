@@ -11,7 +11,7 @@ import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
 import { SessionList } from "./SessionList";
-import { MOBILE_ROW_HEIGHT, SessionRow, SidebarActiveCtx } from "./SessionRow";
+import { SessionRow, sessionRowHeight, SidebarActiveCtx } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./Sidebar.module.css";
@@ -36,7 +36,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const handleRestore = useCallback((sessionId: string) => {
     void archive(sessionId, false);
   }, []);
-  const { archived, kidsByParent } = useMemo(() => {
+  const { archived, kidsByParent, archTwoLine } = useMemo(() => {
     const kids = new Map<string, number>();
     const arch: typeof sessions = [];
     for (const s of sessions) {
@@ -48,6 +48,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
     return {
       archived: arch,
       kidsByParent: kids,
+      archTwoLine: arch.some((s) => (kids.get(s.id) ?? 0) > 0),
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
@@ -147,7 +148,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                   <div className={styles.archBody}>
                     <SidebarVirtualList
                       items={archived}
-                      rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 36}
+                      rowHeight={sessionRowHeight(props.narrow, archTwoLine)}
                       scrollRef={listScrollRef}
                       renderItem={(s) => {
                         const count = kidsByParent.get(s.id) ?? 0;
@@ -159,6 +160,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                             unread={false}
                             pinned={false}
                             runStartedAt={null}
+                            twoLine={archTwoLine}
                             note={count > 0 ? `含 ${count} 条归档协作` : undefined}
                             actionsDisabled={!online}
                             onSelect={handleSelect}

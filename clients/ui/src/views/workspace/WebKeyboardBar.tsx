@@ -2,7 +2,7 @@
 import { type RefObject, useRef } from "react";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
-import { isComposing } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { sendCdpInput } from "../../state/workspace";
 import styles from "./WebTab.module.css";
@@ -14,6 +14,7 @@ export function WebKeyboardBar(props: {
   disabled?: boolean;
 }) {
   const sendLock = useSubmitLock();
+  const ime = useCompositionGuard();
   const latestValueRef = useRef(props.value);
   latestValueRef.current = props.value;
 
@@ -58,8 +59,11 @@ export function WebKeyboardBar(props: {
         disabled={props.disabled}
         placeholder="输入文字到页面焦点…"
         onChange={(e) => props.onChange(e.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !isComposing(e)) {
+          if (ime.shouldIgnoreKeyDown(e)) return;
+          if (e.key === "Enter") {
             e.preventDefault();
             submit(true);
           }

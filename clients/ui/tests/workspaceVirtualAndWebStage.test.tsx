@@ -433,7 +433,21 @@ describe("P2-18: WebKeyboardBar、Canvas 折叠卡、输入框与图表尺寸监
         ],
       },
     };
-    render(<CanvasContent value={tree} renderer={renderer} />);
+    const makeTree = (val: string) => ({
+      ...tree,
+      props: {
+        children: [
+          tree.props.children[0],
+          tree.props.children[1],
+          {
+            marker: "mesh-canvas-node" as const,
+            type: "TextInput",
+            props: { value: val, placeholder: "输入测试", onChange: { event: "1" } },
+          },
+        ],
+      },
+    });
+    const view = render(<CanvasContent value={makeTree("规范值")} renderer={renderer} />);
     expect(screen.getByText("首段内容")).toBeTruthy();
     expect(screen.getByText("次段内容")).toBeTruthy();
     expect(screen.getByText("单节点标题")).toBeTruthy();
@@ -442,8 +456,11 @@ describe("P2-18: WebKeyboardBar、Canvas 折叠卡、输入框与图表尺寸监
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: "临时脏值" } });
     expect(input.value).toBe("临时脏值");
+    // Worker 尚未回包期间失焦不丢字；后续远端 value 同步到达后再对齐规范值。
     fireEvent.blur(input);
-    expect(input.value).toBe("规范值");
+    expect(input.value).toBe("临时脏值");
+    view.rerender(<CanvasContent value={makeTree("已规范化值")} renderer={renderer} />);
+    expect(input.value).toBe("已规范化值");
 
     // CanvasChart 从空数据恢复后通过回调 ref 挂载 ResizeObserver
     const observed: Element[] = [];

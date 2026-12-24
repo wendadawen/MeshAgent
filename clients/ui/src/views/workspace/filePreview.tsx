@@ -5,7 +5,7 @@ import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { isNativeImeEvent } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
 import { useMesh } from "../../state/store";
 import { capabilities, openExternalUrl } from "../../state/connection";
@@ -113,6 +113,7 @@ export function FilePreviewPane(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
+  const [searchNavTick, setSearchNavTick] = useState(0);
   const [mdSearchTotal, setMdSearchTotal] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
@@ -169,9 +170,12 @@ export function FilePreviewPane(props: {
         setDiffFallbackNotice(false);
         return setViewMode("source");
       }
+      setDiffAutoOpened(false);
+      setDiffFallbackNotice(false);
+      return setViewMode(hasRichPreview ? "preview" : "source");
     }
     if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
-  }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff]);
+  }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff, hasRichPreview]);
 
   const handleEmptyDiffFallback = useCallback(() => {
     setDiffAutoOpened(false);
@@ -220,7 +224,7 @@ export function FilePreviewPane(props: {
       }
       onBackRef.current();
       return true;
-    });
+    }, BACK_PRIORITY.view);
   }, [active, closeSearch]);
 
   useEffect(() => {
@@ -321,7 +325,7 @@ export function FilePreviewPane(props: {
       owner,
     });
     setMdSearchTotal(result.total);
-  }, [isMdPreview, searchOpen, searchQuery, activeHitIdx, file.content]);
+  }, [isMdPreview, searchOpen, searchQuery, activeHitIdx, searchNavTick, file.content]);
 
   useEffect(() => {
     const owner = highlightOwnerRef.current ?? undefined;
@@ -433,10 +437,14 @@ export function FilePreviewPane(props: {
           onChange={setSearchQuery}
           onPrev={() => {
             const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
+            if (count <= 0) return;
+            setSearchNavTick((n) => n + 1);
             setActiveHitIdx((i) => (i - 1 + count) % count);
           }}
           onNext={() => {
             const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
+            if (count <= 0) return;
+            setSearchNavTick((n) => n + 1);
             setActiveHitIdx((i) => (i + 1) % count);
           }}
           onClose={closeSearch}
@@ -460,7 +468,8 @@ export function FilePreviewPane(props: {
         <FullscreenExitContext.Provider value={exitFullscreenForComposer}>
           <FileDiffView
             sessionId={sessionId}
-            path={props.gitPath ?? file.path}
+            path={file.path}
+            gitPath={props.gitPath}
             pathInRepo={Boolean(props.gitPath)}
             preferStaged={Boolean(props.gitStaged)}
             deleted={props.deleted}
@@ -475,7 +484,7 @@ export function FilePreviewPane(props: {
         </FullscreenExitContext.Provider>
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
-          <PdfPreview base64={file.data_base64} />
+          <PdfPreview base64={file.data_base64} active={active} />
         </Suspense>
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
@@ -564,7 +573,7 @@ export function FilePreviewPane(props: {
             jumpTick={props.jumpTick}
             matchedLineSet={matchedLineSet}
             activeSearchLine={activeSearchLine}
-            searchJumpKey={safeHitIdx}
+            searchJumpKey={`${safeHitIdx}:${searchNavTick}`}
           />
         </FullscreenExitContext.Provider>
       )}

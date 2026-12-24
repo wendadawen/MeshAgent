@@ -43,6 +43,7 @@ export function applyAtMention(
 export function handleMentionKeyDown(
   e: {
     key: string;
+    shiftKey?: boolean;
     metaKey: boolean;
     ctrlKey: boolean;
     altKey: boolean;
@@ -63,7 +64,13 @@ export function handleMentionKeyDown(
     setActiveIndex((idx) => (idx - 1 + matches.length) % matches.length);
     return true;
   }
-  if ((e.key === "Enter" || e.key === "Tab") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  if (
+    (e.key === "Enter" || e.key === "Tab") &&
+    !e.shiftKey &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey
+  ) {
     const picked = matches[activeIndex];
     if (picked) {
       e.preventDefault();
@@ -134,6 +141,15 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   onSelect: (path: string) => void;
 }) {
   const { query, matches, loading, activeIndex, onHoverIndex, onSelect } = props;
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = listRef.current?.children[activeIndex];
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [activeIndex]);
+
   return (
     <div
       className={styles.popover}
@@ -150,7 +166,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
       ) : matches.length === 0 ? (
         <div className={styles.empty}>未找到匹配文件</div>
       ) : (
-        <div className={styles.list}>
+        <div ref={listRef} className={styles.list}>
           {matches.map((match, idx) => {
             const { name, dir } = splitPath(match.path);
             const selected = idx === activeIndex;

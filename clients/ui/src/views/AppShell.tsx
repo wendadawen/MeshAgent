@@ -8,7 +8,7 @@ import { Button } from "../components/controls";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
 import { openNewChat, selectSession } from "../state/actions";
-import { registerBackHandler } from "../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
 import { errorText, reportError } from "../state/errors";
@@ -49,6 +49,8 @@ function StoreToasts() {
 
 export function AppShell() {
   const narrow = useNarrow();
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
   const collapsed = usePrefs((s) => s.sideCollapsed);
   const panelExpandedPref = usePrefs((s) => s.panelExpanded);
   const panelMaximized = usePrefs((s) => s.panelMaximized);
@@ -95,22 +97,23 @@ export function AppShell() {
 
   useEffect(() => {
     return registerBackHandler(() => {
+      const isNarrow = narrowRef.current;
       const s = useMesh.getState();
-      if (narrow && s.narrowView === "panel") {
+      if (isNarrow && s.narrowView === "panel") {
         setNarrowView("chat");
         return true;
       }
       if (s.mode === "settings") {
-        useMesh.setState({ mode: "chat", narrowView: narrow ? "list" : s.narrowView });
+        useMesh.setState({ mode: "chat", narrowView: isNarrow ? "list" : s.narrowView });
         return true;
       }
-      if (narrow && s.narrowView === "chat") {
+      if (isNarrow && s.narrowView === "chat") {
         setNarrowView("list");
         return true;
       }
       return false;
-    });
-  }, [narrow]);
+    }, BACK_PRIORITY.shell);
+  }, []);
 
   useModalBack(() => openLightbox(null), lightbox !== null);
   useModalBack(() => setQuickOpen(false), quickOpen);
@@ -251,8 +254,9 @@ export function AppShell() {
   const isMac = platform === "macos";
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelLayoutMax = panelLayoutOpen && panelMaximized;
-  const panelMount = narrow ? view === "panel" : panelLayoutOpen;
-  const panelShown = !modalOpen && panelMount;
+  const panelActive = narrow ? view === "panel" : panelLayoutOpen;
+  const panelMount = narrow ? panelOpen || view === "panel" : panelLayoutOpen;
+  const panelShown = !modalOpen && panelActive;
   const sideActive = narrow ? view === "list" : !sideCollapsed;
   const sideShown = !modalOpen && sideActive;
   const mainShown = !modalOpen && !panelLayoutMax && (!narrow || view === "chat");

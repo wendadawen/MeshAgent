@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler } from "../../components/overlays";
-import { registerBackHandler } from "../../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import type { WebDialogKind, WebFileChooserMode, WebSelectOption } from "../../protocol";
 import styles from "./WebOverlayDialogs.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -31,6 +31,7 @@ export interface ActiveWebFileChooser {
 }
 
 interface WebOverlayDialogsProps {
+  active?: boolean;
   dialog: ActiveWebDialog | null;
   selectMenu: ActiveWebSelect | null;
   fileChooser: ActiveWebFileChooser | null;
@@ -50,6 +51,7 @@ const DIALOG_LABELS: Record<WebDialogKind, string> = {
 
 export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   const {
+    active = true,
     dialog,
     selectMenu,
     fileChooser,
@@ -86,7 +88,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   const dialogType = dialog?.dialogType ?? null;
 
   useEffect(() => {
-    if (!activeKind) return;
+    if (!active || !activeKind) return;
     const dismiss = () => {
       if (activeKind === "dialog") {
         handlersRef.current.onRespondDialog(dialogType === "alert");
@@ -100,12 +102,12 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
       return true;
     };
     const offEscape = registerEscapeHandler(dismiss, 2);
-    const offBack = registerBackHandler(dismiss);
+    const offBack = registerBackHandler(dismiss, BACK_PRIORITY.overlay);
     return () => {
       offEscape();
       offBack();
     };
-  }, [activeKind, dialogType]);
+  }, [active, activeKind, dialogType]);
 
   // 单浮层队列（优先级：JS 弹窗 > 文件选择 > 下拉菜单），避免三者同时叠于顶部造成视觉遮挡。
   if (dialog) {

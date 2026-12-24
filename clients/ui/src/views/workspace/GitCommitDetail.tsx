@@ -30,15 +30,24 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   onClose: () => void;
 }) {
   const { sessionId, path, staged, repoPrefix, diff, truncated } = props;
-  const [selection, setSelection] = useState<LineSelection | null>(null);
+  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
+    null,
+  );
 
   useEffect(() => {
     setSelection(null);
   }, [path, diff]);
 
-  const handleLineClick = useCallback((info: DiffLineClickInfo) => {
-    setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
-  }, []);
+  const handleLineClick = useCallback(
+    (info: DiffLineClickInfo) => {
+      const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
+      setSelection((prev) => {
+        const next = nextLineSelection(prev?.range ?? null, wsPath, info.line, info.shiftKey);
+        return next ? { range: next, rawPath: info.filePath } : null;
+      });
+    },
+    [repoPrefix],
+  );
 
   const handleOpenFile = useCallback(
     (targetPath: string) =>
@@ -69,7 +78,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             <Button
               size="xs"
               onClick={() => {
-                const mention = formatFileMention(path);
+                const mention = formatFileMention(repoPathToWorkspacePath(path, repoPrefix));
                 insertToComposer(sessionId, mention);
                 toast(`已插入引用 ${mention}`, "check");
               }}
@@ -82,7 +91,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
       {selection ? (
         <ReviewSelectionBar
           sessionId={sessionId}
-          selection={selection}
+          selection={selection.range}
           onClear={() => setSelection(null)}
         />
       ) : null}
@@ -96,9 +105,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             selectedRange={
               selection
                 ? {
-                    filePath: selection.path,
-                    startLine: selection.startLine,
-                    endLine: selection.endLine,
+                    filePath: selection.rawPath,
+                    startLine: selection.range.startLine,
+                    endLine: selection.range.endLine,
                   }
                 : null
             }
@@ -141,7 +150,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
     loadingFileDiff,
     detailFileErr,
   } = props;
-  const [selection, setSelection] = useState<LineSelection | null>(null);
+  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
+    null,
+  );
 
   useEffect(() => {
     setSelection(null);
@@ -162,9 +173,16 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   const shownDiff = useRemoteFile ? (remoteFile?.diff ?? null) : filteredDiff;
   const shownTruncated = useRemoteFile ? Boolean(remoteFile?.truncated) : detail.truncated;
 
-  const handleLineClick = useCallback((info: DiffLineClickInfo) => {
-    setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
-  }, []);
+  const handleLineClick = useCallback(
+    (info: DiffLineClickInfo) => {
+      const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
+      setSelection((prev) => {
+        const next = nextLineSelection(prev?.range ?? null, wsPath, info.line, info.shiftKey);
+        return next ? { range: next, rawPath: info.filePath } : null;
+      });
+    },
+    [repoPrefix],
+  );
 
   const handleOpenFile = useCallback(
     (targetPath: string) =>
@@ -193,7 +211,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
       {selection ? (
         <ReviewSelectionBar
           sessionId={sessionId}
-          selection={selection}
+          selection={selection.range}
           onClear={() => setSelection(null)}
         />
       ) : null}
@@ -255,7 +273,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
               <IconButton
                 title="引用文件路径"
                 onClick={() => {
-                  const mention = formatFileMention(f.path);
+                  const mention = formatFileMention(repoPathToWorkspacePath(f.path, repoPrefix));
                   insertToComposer(sessionId, mention);
                   toast(`已插入引用 ${mention}`, "check");
                 }}
@@ -280,9 +298,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
             selectedRange={
               selection
                 ? {
-                    filePath: selection.path,
-                    startLine: selection.startLine,
-                    endLine: selection.endLine,
+                    filePath: selection.rawPath,
+                    startLine: selection.range.startLine,
+                    endLine: selection.range.endLine,
                   }
                 : null
             }

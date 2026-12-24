@@ -5,8 +5,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 34px;
-  margin: 1px 0;
+  height: 36px;
+  margin: 0;
   padding: 0 8px 0 10px;
   border-radius: var(--radius-md);
   transition:
@@ -30,8 +30,7 @@
 }
 
 .rowSub {
-  height: auto;
-  padding-block: var(--space-2);
+  height: 52px;
 }
 
 /* 视觉层级分级：空闲保持清晰可读（不再发灰），待审批/未读失败/未读完成清晰前推。 */
@@ -243,9 +242,7 @@
     gap: 8px;
   }
   .rowSub {
-    height: auto;
-    min-height: 52px;
-    padding-block: 6px;
+    height: 56px;
   }
   .title {
     font-size: var(--fs-body);

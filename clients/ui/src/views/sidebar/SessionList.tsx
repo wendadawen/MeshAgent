@@ -31,7 +31,7 @@ import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { PinnedList } from "./PinnedList";
-import { MOBILE_ROW_HEIGHT, SessionRow } from "./SessionRow";
+import { SessionRow, sessionRowHeight } from "./SessionRow";
 import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import { useSessionContentSearch } from "./useSessionContentSearch";
@@ -258,15 +258,21 @@ export function SessionList(props: {
     [requestArchive, markUserLayoutChange],
   );
 
-  const row = (s: Session, note?: string) => {
+  const effectiveNoteOf = (s: Session, note?: string) => {
     const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
-    const effectiveNote =
+    return (
       note ??
       (!s.archived && s.status === "waiting_approval" && s.pending_summary
         ? s.pending_summary
         : waitingCollab
           ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
-          : undefined);
+          : undefined)
+    );
+  };
+
+  const row = (s: Session, note?: string, twoLine?: boolean) => {
+    const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
+    const effectiveNote = effectiveNoteOf(s, note);
     return (
       <SessionRow
         key={s.id}
@@ -278,6 +284,7 @@ export function SessionList(props: {
         waitingCollab={waitingCollab}
         busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
         note={effectiveNote}
+        twoLine={twoLine}
         actionsDisabled={!online || checkingArchive}
         onSelect={handleSelect}
         onPin={handlePin}
@@ -336,6 +343,7 @@ export function SessionList(props: {
 
   if (q) {
     const empty = hits.length === 0 && contentHits.length === 0 && !ftsLoading;
+    const hitsTwoLine = hits.some((h) => Boolean(effectiveNoteOf(h.session, h.note)));
     return (
       <>
         {hits.length > 0 ? (
@@ -344,9 +352,9 @@ export function SessionList(props: {
             <div className={styles.cardGroup}>
               <SidebarVirtualList
                 items={hits}
-                rowHeight={props.narrow ? MOBILE_ROW_HEIGHT : 46}
+                rowHeight={sessionRowHeight(props.narrow, hitsTwoLine)}
                 scrollRef={scrollRef}
-                renderItem={(h) => row(h.session, h.note)}
+                renderItem={(h) => row(h.session, h.note, hitsTwoLine)}
               />
             </div>
           </>

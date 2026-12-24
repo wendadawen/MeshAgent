@@ -7,8 +7,48 @@ import { loadPersistedHubDraft } from "../../state/drafts";
 import { useMesh } from "../../state/store";
 import type { Draft } from "../../state/types";
 import { syncDraftText, syncDraftTextForHub } from "../../state/ui";
+import { clamp, useDragSize } from "../hooks";
 
 const DRAFT_SYNC_DEBOUNCE_MS = 200;
+
+/** 输入舱顶部抓手拖动调高 Hook：拖动期直写局部 CSS 变量，松手一次落盘偏好。 */
+export function useComposerHeightDrag(
+  inputRef: RefObject<HTMLTextAreaElement | null>,
+  boxRef: RefObject<HTMLDivElement | null>,
+  onCommitInputMin: (next: number) => void,
+) {
+  const dragRafRef = useRef<number | null>(null);
+  const dragPendingRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
+    },
+    [],
+  );
+
+  return useDragSize({
+    axis: "y",
+    sign: -1,
+    get: () => inputRef.current?.offsetHeight ?? 0,
+    apply: (h) => {
+      dragPendingRef.current = clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6));
+      if (dragRafRef.current !== null) return;
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        boxRef.current?.style.setProperty("--input-min", `${dragPendingRef.current}px`);
+      });
+    },
+    commit: (h) => {
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      boxRef.current?.style.removeProperty("--input-min");
+      onCommitInputMin(clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6)));
+    },
+  });
+}
 
 export function useComposerDraft(opts: {
   sid: string;

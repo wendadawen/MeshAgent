@@ -242,10 +242,11 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   liveRef.current.refreshTree = refreshTree;
 
   useEffect(() => {
-    void refreshTree();
-  }, [refreshTree]);
+    if (active) void refreshTree();
+  }, [active, refreshTree]);
 
   useEffect(() => {
+    if (!active) return;
     void refresh();
     if (!connected) return;
     const off = onWorkspaceEvent((env) => {
@@ -260,7 +261,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       off();
       guard.invalidate("tasks");
     };
-  }, [connected, owners, refresh, refreshOwner, guard]);
+  }, [active, connected, owners, refresh, refreshOwner, guard]);
 
   const runAction = async (
     key: string,
@@ -392,7 +393,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
             {task.command}
           </span>
         </div>
-        {isOpen ? <TaskLog task={task} /> : null}
+        {isOpen ? <TaskLog task={task} active={active} /> : null}
       </div>
     );
   };

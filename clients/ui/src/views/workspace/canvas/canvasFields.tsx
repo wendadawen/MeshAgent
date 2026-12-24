@@ -56,11 +56,27 @@ export function CanvasTextField({
   multiline: boolean;
   onChange: (value: string) => void;
 }) {
-  const [value, setValue] = useState(text(props.value));
+  const controlled = props.value !== undefined;
+  const initialValue = controlled ? text(props.value) : text(props.defaultValue);
+  const [value, setValue] = useState(initialValue);
   const focused = useRef(false);
+  const pendingRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!focused.current) setValue(text(props.value));
-  }, [props.value]);
+    if (!controlled) {
+      pendingRef.current = null;
+      return;
+    }
+    const nextRemote = text(props.value);
+    if (pendingRef.current !== null && nextRemote === pendingRef.current) {
+      pendingRef.current = null;
+    }
+    if (!focused.current) {
+      pendingRef.current = null;
+      setValue(nextRemote);
+    }
+  }, [controlled, props.value]);
+
   const controls = {
     className: `${styles.node} ${styles.input}`,
     value,
@@ -71,11 +87,17 @@ export function CanvasTextField({
     },
     onBlur: () => {
       focused.current = false;
-      setValue(text(props.value));
+      if (controlled && pendingRef.current === null) {
+        setValue(text(props.value));
+      }
     },
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-      setValue(event.target.value);
-      onChange(event.target.value);
+      const next = event.target.value;
+      setValue(next);
+      if (controlled) {
+        pendingRef.current = next === text(props.value) ? null : next;
+      }
+      onChange(next);
     },
   };
   return multiline ? (

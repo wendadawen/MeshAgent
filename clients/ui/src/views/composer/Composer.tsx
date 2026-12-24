@@ -14,6 +14,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePendingModel } from "../../state/modelSwitch";
@@ -31,7 +32,7 @@ import {
   setDraft,
   updateDraftImages,
 } from "../../state/ui";
-import { clamp, useDismiss, useDragSize } from "../hooks";
+import { useDismiss } from "../hooks";
 import { Attachments } from "./ComposerParts";
 import { ComposerActions, sameComposerSession, useActionCooldown } from "./ComposerActions";
 import {
@@ -49,7 +50,7 @@ import {
 } from "./FileMentionPopover";
 import { type AgentSelection, ModelMenu } from "./ModelMenu";
 import { QueueTray } from "./QueueTray";
-import { useComposerDraft } from "./useComposerDraft";
+import { useComposerDraft, useComposerHeightDrag } from "./useComposerDraft";
 import { useComposerQueue } from "./useComposerQueue";
 import styles from "./Composer.module.css";
 
@@ -92,8 +93,7 @@ export const Composer = memo(
     const stopCooldown = useActionCooldown(`${sid}:${session.provider}`);
     const sendCooldown = useActionCooldown(`${sid}:${session.provider}`);
     const lastSubmittedDraftRef = useRef<Draft | null>(null);
-    const dragRafRef = useRef<number | null>(null);
-    const dragPendingRef = useRef(0);
+    const composingRef = useRef(false);
     const boxRef = useRef<HTMLDivElement>(null);
     const ime = useCompositionGuard();
     const input = useRef<HTMLTextAreaElement>(null);
@@ -107,13 +107,6 @@ export const Composer = memo(
       storeDraft,
       inputRef: input,
     });
-
-    useEffect(
-      () => () => {
-        if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
-      },
-      [],
-    );
 
     const busy = isBusy(props.session);
     const pendingModel = usePendingModel(props.start ? null : sid);
@@ -146,9 +139,21 @@ export const Composer = memo(
       setModelOpen(false);
       setMention(null);
       lastSubmittedDraftRef.current = null;
+      composingRef.current = false;
       ime.reset();
-      return ime.reset;
+      return () => {
+        composingRef.current = false;
+        ime.reset();
+      };
     }, [sid, ime.reset]);
+
+    useEffect(() => {
+      if (!showMention) return;
+      return registerBackHandler(() => {
+        setMention(null);
+        return true;
+      }, BACK_PRIORITY.overlay);
+    }, [showMention]);
 
     // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
     useEffect(() => {
@@ -279,6 +284,7 @@ export const Composer = memo(
     const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.defaultPrevented) return;
       if (ime.shouldIgnoreKeyDown(e)) return;
+      composingRef.current = false;
       // 分层 Esc：先关 @ 提及菜单 → 再关模型菜单 → 最后中断正在运行的会话。
       if (e.key === "Escape") {
         if (showMention) {
@@ -363,27 +369,7 @@ export const Composer = memo(
       }
       addImages(Array.from(e.dataTransfer.files));
     };
-    const dragHeight = useDragSize({
-      axis: "y",
-      sign: -1,
-      get: () => input.current?.offsetHeight ?? 0,
-      apply: (h) => {
-        dragPendingRef.current = clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6));
-        if (dragRafRef.current !== null) return;
-        dragRafRef.current = window.requestAnimationFrame(() => {
-          dragRafRef.current = null;
-          boxRef.current?.style.setProperty("--input-min", `${dragPendingRef.current}px`);
-        });
-      },
-      commit: (h) => {
-        if (dragRafRef.current !== null) {
-          window.cancelAnimationFrame(dragRafRef.current);
-          dragRafRef.current = null;
-        }
-        boxRef.current?.style.removeProperty("--input-min");
-        setPrefs({ inputMin: clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6)) });
-      },
-    });
+    const dragHeight = useComposerHeightDrag(input, boxRef, (inputMin) => setPrefs({ inputMin }));
     const removeImage = useCallback(
       (index: number) => {
         updateDraftImages(sid, (images) => images.filter((_, j) => j !== index));
@@ -466,11 +452,18 @@ export const Composer = memo(
                 syncMention(e.target.value, e.target.selectionStart);
               }}
               onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart)}
+              onSelect={(e) => {
+                if (!composingRef.current) {
+                  syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
+                }
+              }}
               onCompositionStart={() => {
+                composingRef.current = true;
                 ime.onCompositionStart();
                 setMention(null);
               }}
               onCompositionEnd={(e) => {
+                composingRef.current = false;
                 ime.onCompositionEnd(e);
                 syncDraftFromDom(e.currentTarget.value, true);
                 syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
@@ -479,6 +472,7 @@ export const Composer = memo(
               onPaste={onPaste}
               onFocus={() => setFocused(true)}
               onBlur={(e) => {
+                composingRef.current = false;
                 setFocused(false);
                 setMention(null);
                 syncDraftFromDom(e.currentTarget.value, true);

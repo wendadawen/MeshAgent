@@ -13,7 +13,7 @@ import {
 } from "react";
 import { useSlotGuard, type SlotGuard } from "../components/asyncHooks";
 import { registerEscapeHandler, suppressNextClick } from "../components/overlays";
-import { registerBackHandler } from "../state/back";
+import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { currentHubEpoch, isHubEpoch } from "../state/connection";
 import { NARROW_MEDIA_QUERY } from "../state/format";
 import { useMesh } from "../state/store";
@@ -199,7 +199,7 @@ export function useModalBack(onClose: () => void, open = true) {
     return registerBackHandler(() => {
       close.current();
       return true;
-    });
+    }, BACK_PRIORITY.modal);
   }, [open]);
 }
 
@@ -227,7 +227,7 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
     const offBack = registerBackHandler(() => {
       dismiss();
       return true;
-    });
+    }, BACK_PRIORITY.overlay);
     document.addEventListener("pointerdown", onDown);
     return () => {
       openMenus.delete(dismiss);

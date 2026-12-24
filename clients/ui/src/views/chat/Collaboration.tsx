@@ -68,7 +68,7 @@ function childPreview(child: CollabChild): { text: string; isError: boolean } | 
 }
 
 /** 协作列表交互态（主对话底部卡片与工作区协作页共用）：脏快照刷新、展开态、停止锁与跳转。 */
-function useCollabListState(session: Session, children: readonly CollabChild[]) {
+function useCollabListState(session: Session, children: readonly CollabChild[], pageActive = true) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
@@ -81,8 +81,9 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
   const { busyKeys: stoppingChild, run: runStopChild } = useKeyedLock();
 
   useEffect(() => {
-    if (connected && dirty && !session.parent_id) void refreshCollabIfDirty(session.id);
-  }, [connected, dirty, session.id, session.parent_id]);
+    if (pageActive && connected && dirty && !session.parent_id)
+      void refreshCollabIfDirty(session.id);
+  }, [pageActive, connected, dirty, session.id, session.parent_id]);
 
   const { active, history } = useMemo(() => partitionCollabChildren(children), [children]);
   const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
@@ -95,7 +96,7 @@ function useCollabListState(session: Session, children: readonly CollabChild[]) 
       }),
     [active],
   );
-  const liveNow = useNow(hasLiveChild ? 1000 : null);
+  const liveNow = useNow(pageActive && hasLiveChild ? 1000 : null);
 
   const handleToggleChild = useCallback((childId: string) => {
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
@@ -274,7 +275,11 @@ function CollabListBody(props: {
 }
 
 /** 工作区「协作」标签页：完整纵向浏览当前主会话全部活跃与历史子会话，支持按轮回放、停止与跳转完整对话。 */
-export const CollaborationTab = memo(function CollaborationTab(props: { session: Session }) {
+export const CollaborationTab = memo(function CollaborationTab(props: {
+  session: Session;
+  active?: boolean;
+}) {
+  const pageActive = props.active ?? true;
   const liveSession = useSession(props.session.id);
   const session = liveSession ?? props.session;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
@@ -296,7 +301,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: { session:
     }));
   }, [storedCollab, sessions, session.id]);
 
-  const ctrl = useCollabListState(session, children);
+  const ctrl = useCollabListState(session, children, pageActive);
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
   const stats = useMemo(() => summarizeCollab(children), [children]);
 

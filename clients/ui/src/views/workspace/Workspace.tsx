@@ -41,17 +41,23 @@ import styles from "./Workspace.module.css";
 export function Workspace(props: { narrow: boolean }) {
   const session = useActiveSession();
   const panel = useMesh((s) => (session ? s.panels[session.id] : undefined)) ?? DEFAULT_PANEL;
-  const visible = useMesh((s) =>
-    props.narrow ? s.narrowView === "panel" : s.mode === "chat" && panel.open,
-  );
-  if (!session || !visible) return null;
-  return <Panel session={session} panel={panel} narrow={props.narrow} />;
+  const narrowView = useMesh((s) => s.narrowView);
+  const desktopOpen = useMesh((s) => s.mode === "chat" && panel.open);
+  const mounted = props.narrow ? panel.open || narrowView === "panel" : desktopOpen;
+  if (!session || !mounted) return null;
+  const panelActive = !props.narrow || narrowView === "panel";
+  return <Panel session={session} panel={panel} narrow={props.narrow} panelActive={panelActive} />;
 }
 
 // 屏蔽流式 session_updated / context_updated 对右侧工作区标签页的无效全量重绘。
 const Panel = memo(
-  function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) {
-    const { session, panel } = props;
+  function Panel(props: {
+    session: Session;
+    panel: PanelState;
+    narrow: boolean;
+    panelActive: boolean;
+  }) {
+    const { session, panel, panelActive } = props;
     const hubId = useMesh((s) => s.hubId);
     const connected = useMesh((s) => s.connection.state === "connected");
     const panelMaximized = usePrefs((s) => s.panelMaximized);
@@ -110,7 +116,7 @@ const Panel = memo(
 
     // 以宿主机 Chrome 为唯一真源：首载、切会话与收到变更广播时只读同步，绝不隐式启动浏览器。
     useEffect(() => {
-      if (!connected) return;
+      if (!connected || !panelActive) return;
       let alive = true;
       let inFlight = false;
       let pendingFollow: string | null | undefined;
@@ -159,7 +165,7 @@ const Panel = memo(
         alive = false;
         off();
       };
-    }, [rootOwnerId, session.id, hubId, connected]);
+    }, [rootOwnerId, session.id, hubId, connected, panelActive]);
 
     const handleCloseBrowser = async () => {
       if (!connected) return;
@@ -358,7 +364,11 @@ const Panel = memo(
         <div className={styles.body}>
           {visited.has("files") ? (
             <div hidden={Boolean(dynamic) || tab !== "files"} className={styles.tabPane}>
-              <FilesTab key={session.id} session={session} active={!dynamic && tab === "files"} />
+              <FilesTab
+                key={session.id}
+                session={session}
+                active={panelActive && !dynamic && tab === "files"}
+              />
             </div>
           ) : null}
           {session.cwd && visited.has("git") ? (
@@ -366,18 +376,26 @@ const Panel = memo(
               <GitTab
                 key={`${hubId ?? ""}\0${session.id}\0${session.cwd ?? ""}`}
                 session={session}
-                active={!dynamic && tab === "git"}
+                active={panelActive && !dynamic && tab === "git"}
               />
             </div>
           ) : null}
           {visited.has("tasks") ? (
             <div hidden={Boolean(dynamic) || tab !== "tasks"} className={styles.tabPane}>
-              <TasksTab key={session.id} session={session} active={!dynamic && tab === "tasks"} />
+              <TasksTab
+                key={session.id}
+                session={session}
+                active={panelActive && !dynamic && tab === "tasks"}
+              />
             </div>
           ) : null}
           {!session.parent_id && childCount > 0 && visited.has("collab") ? (
             <div hidden={Boolean(dynamic) || tab !== "collab"} className={styles.tabPane}>
-              <CollaborationTab key={session.id} session={session} />
+              <CollaborationTab
+                key={session.id}
+                session={session}
+                active={panelActive && !dynamic && tab === "collab"}
+              />
             </div>
           ) : null}
           {dynamic ? (
@@ -386,6 +404,7 @@ const Panel = memo(
                 key={`${hubId ?? ""}\0${session.id}\0${dynamic.id}`}
                 session={session}
                 tab={dynamic}
+                active={panelActive}
               />
             </div>
           ) : null}
@@ -395,6 +414,7 @@ const Panel = memo(
   },
   (prev, next) =>
     prev.narrow === next.narrow &&
+    prev.panelActive === next.panelActive &&
     prev.panel === next.panel &&
     prev.session.id === next.session.id &&
     prev.session.cwd === next.session.cwd &&

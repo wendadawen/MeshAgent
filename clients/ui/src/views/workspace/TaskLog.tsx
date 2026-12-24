@@ -9,7 +9,13 @@ import styles from "./TasksTab.module.css";
 
 const LOG_POLL_INTERVAL_MS = 2000;
 
-export function TaskLog({ task }: { task: BgTaskInfo & { owner: string } }) {
+export function TaskLog({
+  task,
+  active = true,
+}: {
+  task: BgTaskInfo & { owner: string };
+  active?: boolean;
+}) {
   const [log, setLog] = useState({ text: "", truncated: false });
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
@@ -18,6 +24,7 @@ export function TaskLog({ task }: { task: BgTaskInfo & { owner: string } }) {
   const filteredLog = useMemo(() => filterLogLines(log.text, logFilter), [log.text, logFilter]);
 
   useEffect(() => {
+    if (!active) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = async (silent: boolean) => {
@@ -53,7 +60,7 @@ export function TaskLog({ task }: { task: BgTaskInfo & { owner: string } }) {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [task, refresh]);
+  }, [active, task, refresh]);
   return (
     <div className={styles.logBox}>
       <div className={styles.logBar}>

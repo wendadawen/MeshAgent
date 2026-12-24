@@ -58,6 +58,7 @@ function sourceLabel(state: DiffState): string {
 export const FileDiffView = memo(function FileDiffView(props: {
   sessionId: string;
   path: string;
+  gitPath?: string;
   pathInRepo?: boolean;
   preferStaged?: boolean;
   deleted?: boolean;
@@ -72,6 +73,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const {
     sessionId,
     path,
+    gitPath,
     pathInRepo = false,
     preferStaged = false,
     deleted = false,
@@ -83,10 +85,15 @@ export const FileDiffView = memo(function FileDiffView(props: {
     onSwitchToSource,
     refreshTick,
   } = props;
+  const workspacePath = path;
+  const gitQueryPath = gitPath ?? path;
+  const queryInRepo = pathInRepo || Boolean(gitPath);
   const hubId = useMesh((s) => s.hubId);
   const [scopeMode, setScopeMode] = useState<GitDiffScope>("auto");
   const [retryTick, setRetryTick] = useState(0);
-  const [selection, setSelection] = useState<LineSelection | null>(null);
+  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
+    null,
+  );
   const [state, setState] = useState<DiffState>({
     loaded: false,
     loading: true,
@@ -102,16 +109,16 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   useEffect(() => {
     setScopeMode("auto");
-  }, [path, gitBaseSha, gitHeadSha]);
+  }, [workspacePath, gitQueryPath, gitBaseSha, gitHeadSha]);
 
   useEffect(() => {
     setSelection(null);
-  }, [path, scopeMode, refreshTick, retryTick]);
+  }, [workspacePath, gitQueryPath, scopeMode, refreshTick, retryTick]);
 
   useEffect(() => {
     const valid = guard.begin("diff");
     // 项目外绝对路径不在当前项目 Git 仓库内：直接展示本轮捕获的工具 Diff，无 Diff 时平滑回退源码。
-    if (isAbsoluteFilePath(path)) {
+    if (isAbsoluteFilePath(workspacePath)) {
       if (fallbackDiff?.trim()) {
         setState({
           loaded: true,
@@ -145,9 +152,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
     setState((prev) => ({ ...prev, loading: true, error: null }));
     void (async () => {
       try {
-        const res = await loadGitDiff(sessionId, path, {
+        const res = await loadGitDiff(sessionId, gitQueryPath, {
           scope: scopeMode,
-          pathInRepo,
+          pathInRepo: queryInRepo,
           baseSha: gitBaseSha,
           headSha: gitHeadSha,
         });
@@ -207,8 +214,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
     guard,
     hubId,
     sessionId,
-    path,
-    pathInRepo,
+    workspacePath,
+    gitQueryPath,
+    queryInRepo,
     deleted,
     gitBaseSha,
     gitHeadSha,
@@ -220,9 +228,20 @@ export const FileDiffView = memo(function FileDiffView(props: {
     retryTick,
   ]);
 
-  const handleLineClick = useCallback((info: DiffLineClickInfo) => {
-    setSelection((prev) => nextLineSelection(prev, info.filePath, info.line, info.shiftKey));
-  }, []);
+  const handleLineClick = useCallback(
+    (info: DiffLineClickInfo) => {
+      setSelection((prev) => {
+        const next = nextLineSelection(
+          prev?.range ?? null,
+          workspacePath,
+          info.line,
+          info.shiftKey,
+        );
+        return next ? { range: next, rawPath: info.filePath } : null;
+      });
+    },
+    [workspacePath],
+  );
 
   if (!state.loaded && state.loading) {
     return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
@@ -292,7 +311,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => openWorkspaceCommit(sessionId, commit.sha, path)}
+                onClick={() => openWorkspaceCommit(sessionId, commit.sha, gitQueryPath)}
               >
                 查看提交
               </Button>
@@ -303,7 +322,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
       {selection ? (
         <ReviewSelectionBar
           sessionId={sessionId}
-          selection={selection}
+          selection={selection.range}
           onClear={() => setSelection(null)}
         />
       ) : null}
@@ -341,14 +360,14 @@ export const FileDiffView = memo(function FileDiffView(props: {
         <DiffLines
           diff={state.diff}
           variant="pane"
-          filePath={path}
+          filePath={workspacePath}
           selectable
           selectedRange={
             selection
               ? {
-                  filePath: selection.path,
-                  startLine: selection.startLine,
-                  endLine: selection.endLine,
+                  filePath: selection.rawPath,
+                  startLine: selection.range.startLine,
+                  endLine: selection.range.endLine,
                 }
               : null
           }
