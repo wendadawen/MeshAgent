@@ -97,6 +97,7 @@ pub(super) const FORBIDDEN_METHODS: &[&str] = &[
     "Network.deleteCookies",
     "Network.clearBrowserCookies",
     "Network.clearBrowserCache",
+    "Network.loadNetworkResource",
     "Browser.close",
     "Browser.crash",
     "Browser.crashGpuProcess",
@@ -129,7 +130,10 @@ const TARGET_SCOPED_METHODS: &[&str] = &[
 ];
 
 pub(super) fn is_globally_forbidden_method(method: &str) -> bool {
-    method.starts_with("Storage.") || FORBIDDEN_METHODS.contains(&method)
+    method.starts_with("Storage.")
+        || method.starts_with("Fetch.")
+        || method.starts_with("IO.")
+        || FORBIDDEN_METHODS.contains(&method)
 }
 
 pub(super) fn is_browser_global_allowed_method(method: &str) -> bool {
@@ -273,25 +277,37 @@ pub(in crate::workspace::web_proxy) fn resolve_cdp_target_id<'a>(
     ResolvedTarget::BrowserGlobal
 }
 
-/// 丢弃 `Target.attachedToTarget`；若目标处于调试暂停态，补发释放与解绑指令防止永久挂死。
+/// 丢弃 `Target.attachedToTarget`：只要 `sessionId` 非空即无条件回发 `Target.detachFromTarget` 释放上游附着会话，
+/// 若同时处于调试暂停态则先补发 `Runtime.runIfWaitingForDebugger` 防止目标页挂死。
 pub(super) fn drop_attached_target(
     val: &Value,
     sid: &str,
     guard: &mut ProxyGuardState,
 ) -> UpstreamAction {
+    if sid.is_empty() {
+        return UpstreamAction::Drop;
+    }
+    let mut cmds = Vec::with_capacity(2);
     if val
         .pointer("/params/waitingForDebugger")
         .and_then(Value::as_bool)
         == Some(true)
     {
         let run_id = guard.alloc_internal_id();
-        let detach_id = guard.alloc_internal_id();
-        return UpstreamAction::DropAndSendUpstream(vec![
-            json!({"id": run_id, "sessionId": sid, "method": "Runtime.runIfWaitingForDebugger", "params": {}}),
-            json!({"id": detach_id, "method": "Target.detachFromTarget", "params": {"sessionId": sid}}),
-        ]);
+        cmds.push(json!({
+            "id": run_id,
+            "sessionId": sid,
+            "method": "Runtime.runIfWaitingForDebugger",
+            "params": {}
+        }));
     }
-    UpstreamAction::Drop
+    let detach_id = guard.alloc_internal_id();
+    cmds.push(json!({
+        "id": detach_id,
+        "method": "Target.detachFromTarget",
+        "params": { "sessionId": sid }
+    }));
+    UpstreamAction::DropAndSendUpstream(cmds)
 }
 
 pub(super) fn collect_drop_cmds(ev: &Value, guard: &mut ProxyGuardState, out: &mut Vec<Value>) {

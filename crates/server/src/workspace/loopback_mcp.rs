@@ -185,13 +185,21 @@ impl<Meta> TokenBook<Meta> {
         let _ = self.revoke_returning_meta(key);
     }
 
-    /// 吊销全部令牌并回收凭据文件。
-    pub fn revoke_all(&mut self) {
+    /// 吊销全部令牌并回收凭据文件，同时返回所有绑定元数据（供活跃连接广播关闭通知）。
+    pub fn revoke_all_returning_meta(&mut self) -> Vec<Meta> {
+        let mut metas = Vec::with_capacity(self.entries.len());
         for (_, entry) in self.entries.drain() {
             if let Some(file) = &entry.file {
                 remove_token_file(file);
             }
+            metas.push(entry.meta);
         }
+        metas
+    }
+
+    /// 吊销全部令牌并回收凭据文件。
+    pub fn revoke_all(&mut self) {
+        let _ = self.revoke_all_returning_meta();
     }
 
     pub fn is_empty(&self) -> bool {

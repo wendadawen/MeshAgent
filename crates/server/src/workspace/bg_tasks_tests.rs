@@ -475,5 +475,29 @@ async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), Stri
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn in_process_timer_uses_monotonic_deadline_despite_wall_clock_jumps() -> Result<(), String> {
+    clock::set_wall_skew_for_test(0);
+    let mut h = Harness::new();
+    let (t1, t1_ref, _) = h
+        .schedule_timer("s1", "防时钟跳变", Duration::from_secs(10), "准时唤醒")
+        .await?;
+
+    // 墙钟突然前跳 +2 小时：进程内新建定时器不得提前抢跑。
+    clock::set_wall_skew_for_test(7_200_000);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert!(h.wake_rx.try_recv().is_err(), "墙钟前跳不得抢跑");
+
+    // 墙钟突然回拨 -2 小时：进程内新建定时器在满 10s 单调时长后仍必须准时唤醒。
+    clock::set_wall_skew_for_test(-7_200_000);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let notice = h.recv_wake().await?;
+    wait_task_exit(&t1_ref).await?;
+    assert!(notice.message.contains(&t1.id));
+    clock::set_wall_skew_for_test(0);
+    Ok(())
+}
+
 #[path = "bg_tasks/archive_persist_tests.rs"]
 mod archive_persist_tests;

@@ -256,28 +256,127 @@ pub(super) fn filter_sensitive_diff(paths: &RepoPaths, raw: String) -> String {
     out
 }
 
+pub(super) struct NameStatusEntry<'a> {
+    pub(super) kind: char,
+    pub(super) old_path: Option<&'a str>,
+    pub(super) path: &'a str,
+}
+
+/// 解析 `-M --name-status -z` 输出，保留 `R`/`C` 的 `(old_path, new_path)` 配对。
+pub(super) fn parse_name_status_z(status: &str) -> Vec<NameStatusEntry<'_>> {
+    let end = status.rfind('\0').map_or(0, |n| n + 1);
+    let mut fields = status[..end].split_terminator('\0');
+    let mut out = Vec::new();
+    while let Some(code) = fields.next() {
+        let Some(kind) = code.chars().next() else {
+            continue;
+        };
+        let Some(first) = fields.next() else { break };
+        if matches!(kind, 'R' | 'C') {
+            let Some(new_path) = fields.next() else { break };
+            out.push(NameStatusEntry {
+                kind,
+                old_path: Some(first),
+                path: new_path,
+            });
+        } else {
+            out.push(NameStatusEntry {
+                kind,
+                old_path: None,
+                path: first,
+            });
+        }
+    }
+    out
+}
+
+/// 单文件 Git Diff / Show 的重命名感知路径解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SingleFilePathspec {
+    /// 目标文件在当前比较集中无变更。
+    Untouched,
+    /// 普通文件变更（传 `-- <path>`）。
+    Single(String),
+    /// 非敏感重命名/拷贝配对（传 `-M -- <old_path> <new_path>`）。
+    Renamed { old_path: String, new_path: String },
+}
+
+/// 基于不带单路径裁剪的 `-M --name-status -z` 解析单文件重命名/拷贝配对，拦截任一侧触及敏感凭据的路径。
+pub(super) fn resolve_single_file_from_name_status(
+    paths: &RepoPaths,
+    status_z: &str,
+    candidates: &[String],
+) -> Result<SingleFilePathspec, WorkspaceError> {
+    let denied = || WorkspaceError::FileAccessDenied("禁止查看受保护的敏感凭据文件差异".into());
+    let entries = parse_name_status_z(status_z);
+    for cand in candidates {
+        let mut matched = false;
+        let mut rename_pair: Option<(String, String)> = None;
+        for entry in &entries {
+            let hits =
+                entry.path == cand || (entry.kind == 'R' && entry.old_path == Some(cand.as_str()));
+            if !hits {
+                continue;
+            }
+            matched = true;
+            if paths.sensitive(cand)
+                || paths.sensitive(entry.path)
+                || entry.old_path.is_some_and(|old| paths.sensitive(old))
+            {
+                return Err(denied());
+            }
+            if let Some(old) = entry.old_path
+                && old != entry.path
+            {
+                rename_pair = Some((old.to_owned(), entry.path.to_owned()));
+            }
+        }
+        if matched {
+            return Ok(match rename_pair {
+                Some((old_path, new_path)) => SingleFilePathspec::Renamed { old_path, new_path },
+                None => SingleFilePathspec::Single(cand.clone()),
+            });
+        }
+    }
+    if let Some(sub_cand) = candidates.get(1)
+        && paths.root.join(sub_cand).symlink_metadata().is_ok()
+    {
+        if paths.sensitive(sub_cand) {
+            return Err(denied());
+        }
+        return Ok(SingleFilePathspec::Untouched);
+    }
+    if candidates.iter().any(|c| paths.sensitive(c)) {
+        return Err(denied());
+    }
+    Ok(SingleFilePathspec::Untouched)
+}
+
+pub(super) async fn resolve_single_file_pathspec(
+    repo_root: &Path,
+    data_dir: &Path,
+    status_z: String,
+    candidates: Vec<String>,
+) -> Result<SingleFilePathspec, WorkspaceError> {
+    with_repo_paths(repo_root, data_dir, move |paths| {
+        resolve_single_file_from_name_status(paths, &status_z, &candidates)
+    })
+    .await?
+}
+
 // -z 的状态、路径各自占一个字段；重命名的 numstat 则以空路径引出旧、新两个字段。
 pub(in crate::workspace) fn parse_commit_files(
     paths: &RepoPaths,
     status: &str,
     numstat: &str,
 ) -> Vec<mesh_protocol::GitFileChange> {
-    // 有界读取可能截在路径中间，绝不能将尾部残片当作真实文件名。
     let complete = |s: &str| s.rfind('\0').map_or(0, |n| n + 1);
-    let mut fields = status[..complete(status)].split_terminator('\0');
     let mut by_path = std::collections::HashMap::new();
-    while let Some(code) = fields.next() {
-        let Some(kind) = code.chars().next() else {
+    for entry in parse_name_status_z(status) {
+        if entry.old_path.is_some_and(|old| paths.sensitive(old)) {
             continue;
-        };
-        let Some(first) = fields.next() else { break };
-        let path = if matches!(kind, 'R' | 'C') {
-            let Some(new) = fields.next() else { break };
-            new
-        } else {
-            first
-        };
-        by_path.insert(path, kind);
+        }
+        by_path.insert(entry.path, entry.kind);
     }
     let mut fields = numstat[..complete(numstat)].split_terminator('\0');
     let mut files = Vec::new();

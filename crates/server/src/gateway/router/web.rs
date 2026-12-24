@@ -33,17 +33,19 @@ pub(super) async fn dispatch_or_workspace(
     command: Command,
 ) -> Result<Reply, ErrorPayload> {
     match command {
-        Command::WebBrowserStatus => {
-            Ok(Reply::WebBrowser(state.web_preview.browser_status().await?))
-        }
+        Command::WebBrowserStatus => Ok(Reply::WebBrowser(
+            state.web_preview.browser_status_for_owner(None).await?,
+        )),
         Command::WebBrowserClose { session_id } => {
             let owner = require_active_session(state, &session_id).await?;
             state.web_preview.close_browser_for_owner(&owner).await?;
             Ok(Reply::Ok)
         }
         Command::WebBrowserEnsure { session_id } => {
-            require_active_session(state, &session_id).await?;
-            Ok(Reply::WebBrowser(state.web_preview.ensure_browser().await?))
+            let owner = require_active_session(state, &session_id).await?;
+            Ok(Reply::WebBrowser(
+                state.web_preview.ensure_browser_for_owner(&owner).await?,
+            ))
         }
         Command::WebCdpTargets { port, session_id } => {
             let owner = require_active_session(state, &session_id).await?;

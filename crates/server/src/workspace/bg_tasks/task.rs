@@ -47,6 +47,8 @@ pub(super) struct ManagedTask {
     pub(super) pid_start: Option<String>,
     pub(super) started_at: i64,
     pub(super) fire_at: Option<i64>,
+    /// 进程内新建定时器的单调截止点；仅落盘重启恢复任务为 `None` 并回退墙钟 `fire_at`。
+    pub(super) mono_deadline: Option<tokio::time::Instant>,
     pub(super) state: StdMutex<TaskState>,
     pub(super) cancel: watch::Sender<bool>,
 }
@@ -67,6 +69,7 @@ impl ManagedTask {
         let started_at = now_ms();
         let fire_at = delay
             .map(|d| started_at.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
+        let mono_deadline = delay.and_then(|d| tokio::time::Instant::now().checked_add(d));
         let (cancel, cancel_rx) = watch::channel(false);
         let task = Arc::new(Self {
             id: short_task_id(prefix),
@@ -76,6 +79,7 @@ impl ManagedTask {
             pid_start,
             started_at,
             fire_at,
+            mono_deadline,
             state: StdMutex::new(TaskState {
                 status: BgTaskStatus::Running,
                 pid,
@@ -108,6 +112,7 @@ impl ManagedTask {
             pid_start: record.pid_start,
             started_at: record.started_at,
             fire_at: record.fire_at,
+            mono_deadline: None,
             state: StdMutex::new(TaskState {
                 status: record.status,
                 pid: record.pid,
@@ -457,69 +462,59 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
     drained
 }
 
-/// 采样同进程组内除组长外的存活后代 `(pid, started)` 身份（必须在 `child.wait()` 回收组长之前调用）。
-#[cfg(unix)]
-async fn sample_group_descendants(leader_pid: u32) -> Vec<(u32, String)> {
-    mesh_execution::snapshot_processes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row.pgid == leader_pid && row.pid != leader_pid)
-        .map(|row| (row.pid, row.started))
+/// 从组长已由 `wait()` 回收后的单次进程快照中提取同进程组遗留后代：
+/// - 若快照中仍存在 `row.pid == leader_pid`，说明 `leader_pid` 已被内核复用（POSIX 保证进程组尚未清空前内核绝不复用其 PGID 对应的 PID），原进程组必已无存活成员，直接返回空列表避免误杀；
+/// - 若不存在 `row.pid == leader_pid`，则所有 `row.pgid == leader_pid` 的存活进程均属刚退出进程组的遗留后代。
+#[cfg(any(unix, test))]
+pub(super) fn collect_unreused_group_descendants(
+    leader_pid: u32,
+    rows: &[mesh_execution::ProcessSnapshot],
+) -> Vec<(u32, String)> {
+    if leader_pid <= 1 || rows.iter().any(|row| row.pid == leader_pid) {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|row| row.pgid == leader_pid)
+        .map(|row| (row.pid, row.started.clone()))
         .collect()
 }
 
-/// 在 `child.try_wait()` 回收组长之前采样同组存活后代，彻底避免 `wait()` 之后 PID/PGID 复用裸调 `killpg`。
+/// 零轮询等待根命令退出或取消，并在自然退出后单次快照识别未复用进程组的存活后代。
 pub(super) async fn wait_child_with_pre_reap_group(
     child: &mut tokio::process::Child,
     leader_pid: Option<u32>,
     cancel_rx: &mut watch::Receiver<bool>,
     stopping: &mut watch::Receiver<bool>,
 ) -> (CommandOutcome, Vec<(u32, String)>) {
-    #[cfg(unix)]
-    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
-        loop {
-            let sampled = match leader_pid {
-                Some(pid) => sample_group_descendants(pid).await,
-                None => Vec::new(),
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => return (CommandOutcome::Exited(Ok(status)), sampled),
-                Err(err) => return (CommandOutcome::Exited(Err(err)), sampled),
-                Ok(None) => {}
-            }
-            tokio::select! {
-                biased;
-                _ = wait_cancelled(cancel_rx) => {
-                    mesh_execution::terminate(child).await;
-                    return (CommandOutcome::Cancelled, Vec::new());
-                }
-                _ = wait_cancelled(stopping) => {
-                    mesh_execution::terminate(child).await;
-                    return (CommandOutcome::Shutdown, Vec::new());
-                }
-                _ = sig.recv() => {}
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = leader_pid;
     let outcome = tokio::select! {
         biased;
         _ = wait_cancelled(cancel_rx) => {
             mesh_execution::terminate(child).await;
-            CommandOutcome::Cancelled
+            return (CommandOutcome::Cancelled, Vec::new());
         }
         _ = wait_cancelled(stopping) => {
             mesh_execution::terminate(child).await;
-            CommandOutcome::Shutdown
+            return (CommandOutcome::Shutdown, Vec::new());
         }
         res = child.wait() => CommandOutcome::Exited(res),
     };
-    (outcome, Vec::new())
+    #[cfg(unix)]
+    let descendants = match leader_pid {
+        Some(pid) => mesh_execution::snapshot_processes()
+            .await
+            .map(|rows| collect_unreused_group_descendants(pid, &rows))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    #[cfg(not(unix))]
+    let descendants = {
+        let _ = leader_pid;
+        Vec::new()
+    };
+    (outcome, descendants)
 }
 
-/// 仅对回收组长前采样到的存活后代逐个复核 `(pgid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
+/// 对组长退出后采样到的同进程组后代逐个复核 `(pgid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
 pub(super) async fn reap_verified_descendants(
     leader_pid: Option<u32>,
     descendants: &[(u32, String)],

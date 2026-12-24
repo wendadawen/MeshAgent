@@ -74,7 +74,13 @@ pub(crate) fn mark_deduplicated(mut value: Value) -> Value {
     value
 }
 
-type CacheKey = (String, String, String);
+type CacheKey = (String, String);
+
+/// 幂等占位结果：首次取得执行权或命中同指纹去重缓存。
+pub enum ReserveOutcome {
+    Acquired(IdempotencyGuard),
+    Deduplicated(Value),
+}
 
 /// 并发请求按键原子占位守卫：成功时调用 [`Self::complete`] 落盘并广播；失败或取消时 Drop 自动释放占位。
 pub struct IdempotencyGuard {
@@ -114,36 +120,38 @@ impl IdempotencyCache {
                 max_bytes,
                 max_single_entry_bytes: max_bytes,
                 max_inflight: MAX_INFLIGHT_RESERVATIONS,
-                reject_on_overload: false,
+                reject_on_overload: true,
             }),
         }
     }
 
-    /// 原子占位：若已有完成记录返回 `Err(deduplicated)`；若同键正在执行则等待结果；否则获得执行守卫。
+    /// 原子占位：同键同指纹命中完成记录返回 `Deduplicated`、在途等待共享结果；异参返回冲突错误，会话吊销立即中止。
     pub async fn reserve(
         &self,
         session_id: &str,
-        tool: &str,
         request_id: &str,
-    ) -> Result<IdempotencyGuard, Value> {
-        let key_bytes = session_id.len() + tool.len() + request_id.len();
-        let key = (
-            session_id.to_owned(),
-            tool.to_owned(),
-            request_id.to_owned(),
-        );
-        loop {
-            match self.inner.reserve(key.clone(), None).await {
-                Ok(inner) => return Ok(IdempotencyGuard { inner, key_bytes }),
-                Err(ReserveError::Hit(val)) => return Err(mark_deduplicated(val)),
-                Err(ReserveError::Revoked | ReserveError::Conflict | ReserveError::Overloaded) => {}
-            }
+        fingerprint: &str,
+    ) -> Result<ReserveOutcome, String> {
+        let key_bytes = session_id.len() + request_id.len() + 32;
+        let key = (session_id.to_owned(), request_id.to_owned());
+        match self.inner.reserve(key, Some(fingerprint)).await {
+            Ok(inner) => Ok(ReserveOutcome::Acquired(IdempotencyGuard {
+                inner,
+                key_bytes,
+            })),
+            Err(ReserveError::Hit(val)) => Ok(ReserveOutcome::Deduplicated(mark_deduplicated(val))),
+            Err(ReserveError::Conflict) => Err(
+                "client_request_id 已被用于不同参数的后台任务请求，请更换新的 client_request_id"
+                    .into(),
+            ),
+            Err(ReserveError::Revoked) => Err("会话已归档或令牌已吊销，请求已中止".into()),
+            Err(ReserveError::Overloaded) => Err("并发后台任务请求过多，请稍后重试".into()),
         }
     }
 
-    /// 清理指定会话的已完成去重缓存（会话归档/令牌吊销时调用）。
+    /// 清理指定会话的已完成去重缓存并立即吊销在途等待占位（会话归档/令牌吊销时调用）。
     pub fn remove_session(&self, session_id: &str) {
-        self.inner.retain_keys(|(sid, _, _)| sid != session_id);
+        self.inner.retain_keys(|(sid, _)| sid != session_id);
     }
 
     /// 清空全部缓存（服务停机时调用）。
@@ -154,6 +162,8 @@ impl IdempotencyCache {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use serde_json::json;
 
@@ -176,17 +186,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_marks_deduplicated_and_isolates_by_session_and_tool() {
-        let cache = IdempotencyCache::default();
-        let g = cache.reserve("s1", "run", "r1").await.ok().unwrap();
+    async fn reserve_enforces_fingerprint_conflict_revocation_and_session_isolation() {
+        let cache = Arc::new(IdempotencyCache::default());
+        let g = match cache.reserve("s1", "r1", "fp-run-a").await.unwrap() {
+            ReserveOutcome::Acquired(g) => g,
+            ReserveOutcome::Deduplicated(_) => panic!("首次占位应获得守卫"),
+        };
         g.complete(json!({ "id": "bg-1" }));
-        assert_eq!(
-            cache.reserve("s1", "run", "r1").await.err(),
-            Some(json!({ "id": "bg-1", "deduplicated": true }))
-        );
-        assert!(cache.reserve("s2", "run", "r1").await.is_ok());
-        assert!(cache.reserve("s1", "timer", "r1").await.is_ok());
+        match cache.reserve("s1", "r1", "fp-run-a").await.unwrap() {
+            ReserveOutcome::Deduplicated(v) => {
+                assert_eq!(v, json!({ "id": "bg-1", "deduplicated": true }));
+            }
+            ReserveOutcome::Acquired(_) => panic!("同参重试应命中去重缓存"),
+        }
+        assert!(cache.reserve("s1", "r1", "fp-run-b").await.is_err());
+        assert!(matches!(
+            cache.reserve("s2", "r1", "fp-run-b").await,
+            Ok(ReserveOutcome::Acquired(_))
+        ));
+
+        let hold = match cache.reserve("s1", "r2", "fp-hold").await.unwrap() {
+            ReserveOutcome::Acquired(g) => g,
+            ReserveOutcome::Deduplicated(_) => panic!("应获得在途守卫"),
+        };
+        let c2 = Arc::clone(&cache);
+        let waiter = tokio::spawn(async move { c2.reserve("s1", "r2", "fp-hold").await });
+        tokio::task::yield_now().await;
         cache.remove_session("s1");
-        assert!(cache.reserve("s1", "run", "r1").await.is_ok());
+        let err = waiter
+            .await
+            .unwrap()
+            .err()
+            .expect("吊销会话应立即中止等待者");
+        assert!(err.contains("吊销") || err.contains("归档"));
+        drop(hold);
+        assert!(matches!(
+            cache.reserve("s1", "r1", "fp-run-a").await,
+            Ok(ReserveOutcome::Acquired(_))
+        ));
     }
 }

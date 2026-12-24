@@ -1,6 +1,5 @@
 //! 会话进程树只信任 Hub 的直接子进程；发信号前再次校验目标身份。
-use std::collections::{BTreeSet, HashMap, VecDeque};
-#[cfg(target_os = "macos")]
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use mesh_execution::{
@@ -231,6 +230,10 @@ fn collect_listening_ports_linux(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
     out
 }
 
+const SUBTREE_TERM_GRACE: Duration = Duration::from_millis(350);
+const SUBTREE_KILL_GRACE: Duration = Duration::from_millis(150);
+const SUBTREE_POLL_STEP: Duration = Duration::from_millis(25);
+
 pub async fn kill_session_child_process(
     agent_pid: Option<u32>,
     target_pid: u32,
@@ -247,25 +250,96 @@ pub async fn kill_session_child_process(
         || WorkspaceError::NotFound(format!("PID {target_pid} 不在当前会话的进程树内或已退出"));
     let root = agent_pid.ok_or_else(missing)?;
     let raw = snapshot_processes().await.ok_or_else(missing)?;
-    let entry = collect_tree(root, &raw)
-        .into_iter()
-        .find(|p| p.pid == target_pid)
+    let subtree = collect_target_subtree_bottom_up(std::process::id(), root, target_pid, &raw)
         .ok_or_else(missing)?;
+    let target_entry = subtree.last().ok_or_else(missing)?;
     let identity = process_identity(target_pid).await.ok_or_else(missing)?;
-    if identity.0 != entry.pgid || identity.1 != entry.started {
+    if identity.1 != target_entry.started {
         return Err(missing());
     }
-    // 仅组长可按组终止，绝不向继承自 Agent 的进程组发信号。
-    if entry.pgid == target_pid {
-        kill_group(target_pid, ProcessSignal::Term)
-    } else {
-        kill_pid(target_pid, ProcessSignal::Term)
+
+    // 自底向上先发 SIGTERM，逐节点复核 started 启动标识，绝不向继承自 Agent 的进程组发组信号。
+    for node in &subtree {
+        if let Err(err) = signal_verified_node(root, node, ProcessSignal::Term).await
+            && node.pid == target_pid
+        {
+            return Err(WorkspaceError::Io(format!("发送终止信号失败: {err}")));
+        }
     }
-    .map_err(|err| WorkspaceError::Io(format!("发送终止信号失败: {err}")))
+
+    // 短暂有界等待后，对仍存活的同身份节点自底向上升级 SIGKILL。
+    if !wait_subtree_exit(&subtree, SUBTREE_TERM_GRACE).await {
+        for node in &subtree {
+            let _ = signal_verified_node(root, node, ProcessSignal::Kill).await;
+        }
+        let _ = wait_subtree_exit(&subtree, SUBTREE_KILL_GRACE).await;
+    }
+    Ok(())
+}
+
+async fn signal_verified_node(
+    root: u32,
+    node: &ProcessSnapshot,
+    signal: ProcessSignal,
+) -> Result<bool, std::io::Error> {
+    let Some((cur_pgid, cur_started)) = process_identity(node.pid).await else {
+        return Ok(false);
+    };
+    if cur_started != node.started {
+        return Ok(false);
+    }
+    let res = if cur_pgid == node.pid && node.pid != root {
+        kill_group(node.pid, signal)
+    } else {
+        kill_pid(node.pid, signal)
+    };
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            if process_identity(node.pid)
+                .await
+                .is_some_and(|(_, s)| s == node.started)
+            {
+                Err(err)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+async fn wait_subtree_exit(subtree: &[ProcessSnapshot], grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        let mut any_alive = false;
+        for node in subtree {
+            if process_identity(node.pid)
+                .await
+                .is_some_and(|(_, s)| s == node.started)
+            {
+                any_alive = true;
+                break;
+            }
+        }
+        if !any_alive {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(SUBTREE_POLL_STEP).await;
+    }
 }
 
 fn collect_tree(root: u32, raw: &[ProcessSnapshot]) -> Vec<&ProcessSnapshot> {
-    let owner = std::process::id();
+    collect_tree_with_owner(std::process::id(), root, raw)
+}
+
+fn collect_tree_with_owner(
+    owner: u32,
+    root: u32,
+    raw: &[ProcessSnapshot],
+) -> Vec<&ProcessSnapshot> {
     let by_pid: HashMap<_, _> = raw.iter().map(|p| (p.pid, p)).collect();
     if root <= 1 || !by_pid.get(&root).is_some_and(|p| p.ppid == owner) {
         return Vec::new();
@@ -292,101 +366,51 @@ fn collect_tree(root: u32, raw: &[ProcessSnapshot]) -> Vec<&ProcessSnapshot> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mesh_execution::parse_process_snapshot;
-
-    #[test]
-    fn parses_ps_rows_with_spaces_in_command() {
-        let sample = "1234 1 1234 1.5 20480 02:15 Sat Dec 5 13:34:05 2026 node /work/user/My App/server.js --port 3000\n1235 1234 1234 12.4 4096 00:10 Sat Dec 5 13:35:00 2026 cargo test --lib\n";
-        let parsed = parse_process_snapshot(sample);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].pid, 1234);
-        assert_eq!(parsed[0].cpu_tenths, 15);
-        assert_eq!(parsed[0].memory_bytes, 20480 * 1024);
-        assert!(parsed[0].command.contains("My App/server.js"));
-        assert_eq!(parsed[1].ppid, 1234);
-        assert_eq!(parsed[1].cpu_tenths, 124);
+/// 在已校验归属 `root` 的会话进程树内，收集以 `target_pid` 为根的子树并按自底向上顺序返回（绝不含 `owner` 或 `root`）。
+fn collect_target_subtree_bottom_up(
+    owner: u32,
+    root: u32,
+    target_pid: u32,
+    raw: &[ProcessSnapshot],
+) -> Option<Vec<ProcessSnapshot>> {
+    if target_pid <= 1 || target_pid == root {
+        return None;
     }
-
-    #[test]
-    fn rejects_reparented_root_and_protects_owner_chain() {
-        let owner = std::process::id();
-        let root = owner + 10;
-        let ancestor = owner + 11;
-        let child = owner + 12;
-        let rows = [
-            (owner, ancestor),
-            (ancestor, 1),
-            (root, owner),
-            (child, root),
-        ];
-        let mut raw = parse_process_snapshot(
-            &rows
-                .into_iter()
-                .map(|(pid, ppid)| {
-                    format!("{pid} {ppid} {pid} 0 0 00:01 Sat Dec 5 13:34:05 2026 cli\n")
-                })
-                .collect::<String>(),
-        );
-        assert_eq!(
-            collect_tree(root, &raw)
-                .iter()
-                .map(|p| p.pid)
-                .collect::<Vec<_>>(),
-            vec![root, child]
-        );
-        // 异常父链成环时根也成了宿主祖先，整个子树都不得放行。
-        raw[1].ppid = root;
-        assert!(collect_tree(root, &raw).is_empty());
-        raw[1].ppid = 1;
-        raw[2].ppid = 1;
-        assert!(collect_tree(root, &raw).is_empty());
-        assert!(collect_tree(root, &raw[3..]).is_empty());
+    let tree = collect_tree_with_owner(owner, root, raw);
+    let by_pid: HashMap<u32, &ProcessSnapshot> = tree
+        .into_iter()
+        .filter(|p| p.pid != root)
+        .map(|p| (p.pid, p))
+        .collect();
+    if !by_pid.contains_key(&target_pid) {
+        return None;
     }
-
-    #[test]
-    fn parses_lsof_and_proc_net_tcp_listening_ports() {
-        let lsof =
-            "p4201\nf12\nn127.0.0.1:5173\nf14\nn[::1]:5173\nf15\nn*:3000\np4202\nf8\nn[::]:8080\n";
-        let parsed = parse_lsof_listen_output(lsof);
-        assert_eq!(parsed.get(&4201), Some(&vec![3000, 5173]));
-        assert_eq!(parsed.get(&4202), Some(&vec![8080]));
-
-        let proc_tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765 1 0 100 0 0 10 0\n\
-   1: 0100007F:1F90 0100007F:C123 01 00000000:00000000 00:00000000 00000000  1000        0 99999 1 0 100 0 0 10 0\n";
-        let inodes = parse_proc_net_tcp_listen(proc_tcp);
-        assert_eq!(inodes.get(&98765), Some(&0x1435));
-        assert_eq!(inodes.get(&99999), None);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in by_pid.values() {
+        children.entry(p.ppid).or_default().push(p.pid);
     }
-
-    #[test]
-    fn redacts_mcp_config_paths_in_process_command() {
-        assert_eq!(
-            redact_process_command(
-                "claude --mcp-config /tmp/meshagent-claude-mcp-1234.json --verbose"
-            ),
-            "claude --mcp-config <redacted> --verbose"
-        );
-        assert_eq!(
-            redact_process_command(
-                "claude --mcp-config=/var/folders/x/meshagent-claude-mcp-9.json"
-            ),
-            "claude --mcp-config=<redacted>"
-        );
+    let mut visited = HashSet::from([owner, root]);
+    let mut queue = VecDeque::from([target_pid]);
+    let mut bfs = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        if pid <= 1 || !visited.insert(pid) {
+            continue;
+        }
+        if let Some(&snap) = by_pid.get(&pid) {
+            bfs.push(snap.clone());
+            if let Some(kids) = children.get_mut(&pid) {
+                kids.sort_unstable();
+                queue.extend(kids.iter().copied());
+            }
+        }
     }
-
-    #[test]
-    fn skips_root_and_internal_infra_processes_from_port_probing() {
-        let parsed = parse_process_snapshot(
-            "100 1 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 agy acp\n\
-             101 100 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 mesh-server mcp-bridge\n\
-             102 100 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 node /app/vite.js --port 5173\n",
-        );
-        assert!(!should_probe_listening_ports(100, &parsed[0]));
-        assert!(!should_probe_listening_ports(100, &parsed[1]));
-        assert!(should_probe_listening_ports(100, &parsed[2]));
+    if bfs.is_empty() {
+        return None;
     }
+    bfs.reverse();
+    Some(bfs)
 }
+
+#[cfg(test)]
+#[path = "proc_tree_tests.rs"]
+mod tests;

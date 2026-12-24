@@ -88,7 +88,7 @@ impl WebPreviewManager {
     pub async fn ensure_browser(&self) -> Result<WebBrowserInfo, WorkspaceError> {
         self.touch_activity();
         let mut guard = self.browser.lock().await;
-        let port = if let Some(browser) = guard.as_mut()
+        if let Some(browser) = guard.as_mut()
             && browser.is_running()
         {
             let port = browser.port;
@@ -99,16 +99,37 @@ impl WebPreviewManager {
                     "浏览器正在恢复，请重试连接".into(),
                 ));
             }
-            port
-        } else {
-            guard.take();
-            let launched = launch_managed_browser(&self.data_dir).await?;
-            let port = launched.port;
-            *guard = Some(launched);
-            port
-        };
-        let targets = self.activate_browser(port).await?;
-        Ok(WebBrowserInfo { port, targets })
+            let targets = self.activate_browser(port).await?;
+            return Ok(WebBrowserInfo { port, targets });
+        }
+        guard.take();
+        let launched = launch_managed_browser(&self.data_dir).await?;
+        self.activate_fresh_browser(guard, launched).await
+    }
+
+    /// 写入新拉起的托管浏览器实例、同步 `last_port` 并完成激活；若激活失败立即摘下并关停子进程，杜绝恢复死锁与僵尸 Chrome。
+    pub(super) async fn activate_fresh_browser(
+        &self,
+        mut guard: tokio::sync::MutexGuard<
+            '_,
+            Option<crate::workspace::web_browser::ManagedBrowser>,
+        >,
+        launched: crate::workspace::web_browser::ManagedBrowser,
+    ) -> Result<WebBrowserInfo, WorkspaceError> {
+        let port = launched.port;
+        self.last_port.store(port, Ordering::Relaxed);
+        *guard = Some(launched);
+        match self.activate_browser(port).await {
+            Ok(targets) => Ok(WebBrowserInfo { port, targets }),
+            Err(err) => {
+                let failed = self.take_managed_for_shutdown(&mut guard).await;
+                drop(guard);
+                if let Some(mut b) = failed {
+                    b.shutdown().await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// 绑定当前存活浏览器实例、启动实时事件监控与自动退出守卫，直接返回 Chrome 真实页面列表。
@@ -345,9 +366,7 @@ impl WebPreviewManager {
     /// 先判定单页故障，确认托管浏览器失去整体渲染能力后才重启子进程并通知客户端刷新。
     pub(super) async fn recover_unhealthy_browser(&self, port: u16, failed_target: &str) {
         let mut guard = self.browser.lock().await;
-        if self.last_port.load(Ordering::Relaxed) != port
-            || guard.as_ref().is_some_and(|browser| browser.port != port)
-        {
+        if !guard.as_ref().is_some_and(|browser| browser.port == port) {
             return;
         }
         let now_ms = now_millis();
@@ -403,13 +422,14 @@ impl WebPreviewManager {
                 return;
             }
         };
-        let next_port = launched.port;
-        *guard = Some(launched);
-        match self.activate_browser(next_port).await {
-            Ok(targets) => {
-                self.notify_targets_changed(targets.first().map(|t| t.id.clone()));
+        match self.activate_fresh_browser(guard, launched).await {
+            Ok(info) => {
+                self.notify_targets_changed(info.targets.first().map(|t| t.id.clone()));
             }
-            Err(err) => tracing::error!("激活恢复后的托管浏览器失败: {err}"),
+            Err(err) => {
+                self.notify_targets_changed(None);
+                tracing::error!("激活恢复后的托管浏览器失败: {err}");
+            }
         }
     }
 

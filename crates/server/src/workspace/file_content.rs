@@ -51,6 +51,42 @@ fn text_read_limit_for_path(path: &Path) -> usize {
     }
 }
 
+fn trim_incomplete_utf8_tail(buf: &[u8]) -> &[u8] {
+    let len = buf.len();
+    let tail_start = len.saturating_sub(3);
+    for i in (tail_start..len).rev() {
+        if (buf[i] & 0b1100_0000) != 0b1000_0000 {
+            if let Err(err) = std::str::from_utf8(&buf[i..])
+                && err.error_len().is_none()
+            {
+                return &buf[..i];
+            }
+            break;
+        }
+    }
+    buf
+}
+
+fn decode_text_preview(mut buf: Vec<u8>, read_limit: usize, size: u64) -> (String, bool, bool) {
+    let truncated = buf.len() > read_limit || size > read_limit as u64;
+    if buf.len() > read_limit {
+        buf.truncate(read_limit);
+    }
+    if is_probably_binary(&buf) {
+        return (String::new(), false, true);
+    }
+    let slice = if truncated {
+        trim_incomplete_utf8_tail(&buf)
+    } else {
+        &buf
+    };
+    (
+        String::from_utf8_lossy(slice).into_owned(),
+        truncated,
+        false,
+    )
+}
+
 pub(super) fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
     sample.contains(&0)
@@ -191,11 +227,8 @@ pub(super) async fn read_file_content(
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-    let truncated = buf.len() > read_limit || size > read_limit as u64;
-    if buf.len() > read_limit {
-        buf.truncate(read_limit);
-    }
-    if is_probably_binary(&buf) {
+    let (content, truncated, binary) = decode_text_preview(buf, read_limit, size);
+    if binary {
         return Ok(FileContent {
             path: display_path_str,
             content: String::new(),
@@ -209,7 +242,6 @@ pub(super) async fn read_file_content(
             git_path: None,
         });
     }
-    let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(FileContent {
         path: display_path_str,
         content,
@@ -222,4 +254,26 @@ pub(super) async fn read_file_content(
         git_staged: false,
         git_path: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_multibyte_utf8_never_emits_trailing_replacement_char() {
+        let text = "前缀ASCII与中文测试🚀结尾";
+        let bytes = text.as_bytes();
+        // 逐字节枚举所有截断切点，确认任何多字节字符中间截断均回退到完整 UTF-8 边界且不含 U+FFFD。
+        for limit in 1..bytes.len() {
+            let (decoded, truncated, binary) =
+                decode_text_preview(bytes.to_vec(), limit, bytes.len() as u64);
+            assert!(truncated && !binary);
+            assert!(
+                !decoded.contains(char::REPLACEMENT_CHARACTER),
+                "limit={limit} 产生了尾部替代字符: {decoded:?}"
+            );
+            assert!(text.starts_with(&decoded));
+        }
+    }
 }

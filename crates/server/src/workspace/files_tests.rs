@@ -40,6 +40,25 @@ async fn list_files_skips_ancestor_and_self_directory_symlinks() -> TestRes {
 
     let sub_entries = fs.list_files(root, Some("a/sub")).await?;
     assert!(sub_entries.is_empty(), "自指与祖先目录软链应全部跳过");
+
+    // 多跳互指目录软链环（p/to_q -> ../q 且 q/to_p -> ../p）：展开 p/to_q 时必须隐藏 to_p，直查多跳环直接拒绝。
+    tokio::fs::create_dir_all(root.join("p")).await?;
+    tokio::fs::create_dir_all(root.join("q")).await?;
+    tokio::fs::write(root.join("q/leaf.txt"), "ok").await?;
+    std::os::unix::fs::symlink("../q", root.join("p/to_q"))?;
+    std::os::unix::fs::symlink("../p", root.join("q/to_p"))?;
+
+    let pq_names: Vec<_> = fs
+        .list_files(root, Some("p/to_q"))
+        .await?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(pq_names, vec!["leaf.txt".to_owned()]);
+    assert!(matches!(
+        fs.list_files(root, Some("p/to_q/to_p")).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
     Ok(())
 }
 

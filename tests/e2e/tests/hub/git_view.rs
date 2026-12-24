@@ -160,7 +160,13 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             "+sub-staged-v2",
             &["root-staged-v2"],
         ),
-        ("子目录 app/新 名字.txt", true, "R", "+renamed-body", &[]),
+        (
+            "子目录 app/新 名字.txt",
+            true,
+            "R",
+            "rename from 旧 名字.txt",
+            &[],
+        ),
         (
             "未跟踪 笔记.txt",
             false,

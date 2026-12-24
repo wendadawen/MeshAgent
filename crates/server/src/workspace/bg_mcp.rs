@@ -12,8 +12,8 @@ use tokio::net::TcpListener;
 use crate::fs_util::ensure_runtime_subdir;
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
-    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, truncate_utf8_tail, validate_request_id,
-    with_next_hint,
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, ReserveOutcome, truncate_utf8_tail,
+    validate_request_id, with_next_hint,
 };
 use crate::workspace::loopback_mcp::{
     BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
@@ -154,8 +154,8 @@ impl BgMcpServer {
     async fn run_idempotent<T, F, Fut>(
         &self,
         sid: &str,
-        tool: &str,
         args: &Value,
+        fingerprint: &str,
         exec: F,
     ) -> Result<String, String>
     where
@@ -164,9 +164,9 @@ impl BgMcpServer {
         Fut: std::future::Future<Output = Result<T, String>>,
     {
         let guard = match optional_req_id(args)? {
-            Some(id) => match self.dedup.reserve(sid, tool, id).await {
-                Ok(g) => Some(g),
-                Err(cached) => {
+            Some(id) => match self.dedup.reserve(sid, id, fingerprint).await? {
+                ReserveOutcome::Acquired(g) => Some(g),
+                ReserveOutcome::Deduplicated(cached) => {
                     return serde_json::to_string_pretty(&cached).map_err(|e| e.to_string());
                 }
             },
@@ -199,7 +199,15 @@ impl BgMcpServer {
                     .get("notify_on_finish")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                self.run_idempotent(sid, tool, args, || async move {
+                let fp = bg_tool_fingerprint(
+                    tool,
+                    &json!([
+                        &cmd,
+                        name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        notify,
+                    ]),
+                );
+                self.run_idempotent(sid, args, &fp, || async move {
                     self.bg
                         .spawn_command(sid, cwd, name, cmd, notify)
                         .await
@@ -214,7 +222,15 @@ impl BgMcpServer {
                     .ok_or_else(|| "缺少正整数参数 delay_secs".to_owned())?;
                 let prompt = arg_trimmed("prompt").to_owned();
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
-                self.run_idempotent(sid, tool, args, || async move {
+                let fp = bg_tool_fingerprint(
+                    tool,
+                    &json!([
+                        delay_secs,
+                        &prompt,
+                        name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ]),
+                );
+                self.run_idempotent(sid, args, &fp, || async move {
                     self.bg
                         .schedule_timer(sid, name, delay_secs, prompt)
                         .await
@@ -291,6 +307,11 @@ fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {
     validate_request_id(args.get("client_request_id").and_then(Value::as_str))
 }
 
+fn bg_tool_fingerprint(tool: &str, key_params: &Value) -> String {
+    let payload = serde_json::to_vec(&json!([tool, key_params])).unwrap_or_default();
+    crate::util::sha256_hex(&payload)
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -354,171 +375,5 @@ fn tool_definitions() -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::workspace::loopback_mcp::{forward_tool_call, initialize_result};
-    use tokio::sync::broadcast;
-    use uuid::Uuid;
-
-    #[test]
-    fn safe_bg_tool_whitelist_never_auto_approves_shell_run() {
-        assert!(is_safe_bg_tool("mesh_bg_list"));
-        assert!(is_safe_bg_tool("mcp__mesh_bg__mesh_bg_timer"));
-        assert!(is_safe_bg_tool("mesh_bg:mesh_bg_logs"));
-        assert!(is_safe_bg_tool("mesh_bg.mesh_bg_list"));
-        assert!(is_safe_bg_tool("mesh_bg/mesh_bg_stop"));
-        assert!(!is_safe_bg_tool("mesh_bg_run"));
-        assert!(!is_safe_bg_tool("mcp__mesh_bg__mesh_bg_run"));
-        assert!(!is_safe_bg_tool("mesh_bg.mesh_bg_run"));
-    }
-
-    #[test]
-    fn initialize_result_includes_standard_instructions() {
-        let res = initialize_result(BG_MCP_NAME, BG_MCP_INSTRUCTIONS);
-        let inst = res["instructions"].as_str().unwrap_or("");
-        assert!(inst.contains("mesh_bg_run"));
-        assert!(inst.contains("mesh_bg_timer"));
-        let tools = tool_definitions().to_string();
-        assert!(tools.contains("Tasks panel"));
-        assert!(!tools.contains("进程"));
-    }
-
-    #[tokio::test]
-    async fn token_lives_under_runtime_with_strict_perms_and_cleans_up_on_revoke_and_shutdown()
-    -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("mesh-bg-mcp-{}", Uuid::new_v4()));
-        let (tx, _) = broadcast::channel(8);
-        let bg = BackgroundTaskManager::new(tx, dir.clone());
-        let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
-
-        let token_a = srv
-            .ensure_cred("sess-a", dir.clone())
-            .ok_or("签发令牌 A 失败")?;
-        let token_b = srv
-            .ensure_cred("sess-b", dir.clone())
-            .ok_or("签发令牌 B 失败")?;
-        assert!(token_a.starts_with(dir.join("runtime/bg-tokens")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let file_mode = std::fs::metadata(&token_a)
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .mode()
-                & 0o777;
-            let dir_mode = std::fs::metadata(dir.join("runtime/bg-tokens"))
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(file_mode, 0o600);
-            assert_eq!(dir_mode, 0o700);
-        }
-
-        let raw_a = std::fs::read_to_string(&token_a).map_err(|e| e.to_string())?;
-        let bad = forward_tool_call(
-            srv.rpc_addr,
-            "wrong-token",
-            "mesh_bg_list".into(),
-            json!({}),
-            Duration::from_secs(2),
-            "后台任务",
-        )
-        .await;
-        assert!(!bad.ok);
-        let ok = forward_tool_call(
-            srv.rpc_addr,
-            &raw_a,
-            "mesh_bg_list".into(),
-            json!({}),
-            Duration::from_secs(2),
-            "后台任务",
-        )
-        .await;
-        assert!(ok.ok);
-
-        srv.revoke_session("sess-a");
-        assert!(!token_a.exists());
-        let revoked = forward_tool_call(
-            srv.rpc_addr,
-            &raw_a,
-            "mesh_bg_list".into(),
-            json!({}),
-            Duration::from_secs(2),
-            "后台任务",
-        )
-        .await;
-        assert!(!revoked.ok);
-
-        bg.begin_shutdown();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while token_b.exists() && tokio::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        assert!(!token_b.exists(), "停机后必须清理剩余令牌文件");
-
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn timer_returns_next_hint_deduplicates_and_logs_cap_utf8_bytes() -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("mesh-bg-guard-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (tx, _) = broadcast::channel(8);
-        let bg = BackgroundTaskManager::new(tx, dir.clone());
-        let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
-
-        let timer_args = json!({
-            "delay_secs": 300,
-            "prompt": "稍后检查",
-            "client_request_id": "tmr-req-1",
-        });
-        let first: Value = serde_json::from_str(
-            &srv.call_tool("sess-1", dir.clone(), "mesh_bg_timer", &timer_args)
-                .await?,
-        )
-        .map_err(|e| e.to_string())?;
-        let task_id = first["id"].as_str().ok_or("缺少 id")?.to_owned();
-        assert!(
-            first["next"]
-                .as_str()
-                .is_some_and(|s| s.contains("Do not poll")),
-            "mesh_bg_timer 应附带防轮询 next 指令"
-        );
-
-        let dup: Value = serde_json::from_str(
-            &srv.call_tool("sess-1", dir.clone(), "mesh_bg_timer", &timer_args)
-                .await?,
-        )
-        .map_err(|e| e.to_string())?;
-        assert_eq!(dup["id"], task_id);
-        assert_eq!(dup["deduplicated"], true);
-        assert_eq!(bg.list("sess-1").await.len(), 1);
-
-        // 直接写入中文日志验证 mesh_bg_logs 的 UTF-8 字节末尾截断（零外部进程）。
-        bg.append_log_for_test("sess-1", &task_id, &"你好世界".repeat(10))
-            .await?;
-        let logs: Value = serde_json::from_str(
-            &srv.call_tool(
-                "sess-1",
-                dir.clone(),
-                "mesh_bg_logs",
-                &json!({ "task_id": task_id, "max_bytes": 14 }),
-            )
-            .await?,
-        )
-        .map_err(|e| e.to_string())?;
-        let log_text = logs["log"].as_str().ok_or("缺少 log")?;
-        assert!(log_text.len() <= 14);
-        assert_eq!(logs["truncated"], true);
-
-        bg.begin_shutdown();
-        let _ = bg.stop("sess-1", &task_id).await;
-        bg.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-}
+#[path = "bg_mcp_tests.rs"]
+mod tests;

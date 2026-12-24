@@ -147,3 +147,56 @@ async fn non_git_subdir_anchored_gitignore_and_git_bracket_dir() -> TestRes {
     assert!(hits.iter().any(|m| m.path == "page.tsx"));
     Ok(())
 }
+
+#[tokio::test]
+async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> TestRes {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let repo = TestDir::new("fuzzy-large-6500");
+    let root = repo.path();
+    git(root, &["init"]);
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::create_dir_all(root.join("tests"))?;
+    std::fs::create_dir_all(root.join("views"))?;
+    std::fs::write(root.join("src/CoreEngine.rs"), "pub struct CoreEngine;\n")?;
+    std::fs::write(root.join("tests/smoke_suite.rs"), "fn test_smoke() {}\n")?;
+    std::fs::write(
+        root.join("views/GitTab.tsx"),
+        "export function GitTab() {}\n",
+    )?;
+    git(root, &["add", "src", "tests", "views"]);
+
+    // 向 Git 索引批量注入 6500 条排在字母序最前的 `aaa_generated/item_XXXX.txt`，无需落盘 6500 个物理文件。
+    let empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let mut index_lines = String::with_capacity(6500 * 80);
+    for i in 0..6500 {
+        index_lines.push_str(&format!(
+            "100644 {empty_blob} 0\taaa_generated/item_{i:04}.txt\n"
+        ));
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(index_lines.as_bytes())?;
+    }
+    assert!(child.wait()?.success());
+
+    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    for (query, expected) in [
+        ("CoreEngine", "src/CoreEngine.rs"),
+        ("smoke_suite", "tests/smoke_suite.rs"),
+        ("GitTab", "views/GitTab.tsx"),
+    ] {
+        let hits = fs.search_files(root, query).await?;
+        assert!(
+            hits.iter().any(|m| m.path == expected && m.line.is_none()),
+            "6500+ 文件仓库搜索 {query} 不应遗漏 {expected}: {hits:?}"
+        );
+    }
+    Ok(())
+}

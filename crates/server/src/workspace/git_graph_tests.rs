@@ -1,0 +1,191 @@
+use super::*;
+use crate::workspace::test_support::{git, git_commit, git_commit_staged, init_git_repo};
+
+#[tokio::test]
+async fn merge_commit_detail_returns_files_and_diff_including_single_file_query()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-merge", Some("main"));
+    let root = dir.path();
+
+    git(root, &["checkout", "-b", "feat"]);
+    std::fs::write(root.join("feature.txt"), "alpha\nbeta\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("README.md"), "hello\nfrom feat\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "feat commit");
+
+    git(root, &["checkout", "main"]);
+    std::fs::write(root.join("main_only.txt"), "main\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "main commit");
+
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "feat",
+            "-m",
+            "merge feat",
+        ],
+    );
+    let merge_sha = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let merge_sha = merge_sha.trim();
+
+    let data_dir = Path::new("");
+    let detail = load_git_commit_detail(root, data_dir, merge_sha, None).await?;
+    assert!(
+        detail
+            .files
+            .iter()
+            .any(|f| f.path == "feature.txt" && f.status == "A" && f.additions == 2)
+    );
+    assert!(
+        detail
+            .files
+            .iter()
+            .any(|f| f.path == "README.md" && f.status == "M" && f.additions == 1)
+    );
+    assert!(detail.diff.contains("+alpha"));
+    assert!(detail.diff.contains("+from feat"));
+
+    let single = load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt")).await?;
+    assert!(
+        single
+            .diff
+            .contains("diff --git a/feature.txt b/feature.txt")
+    );
+    assert!(single.diff.contains("+alpha"));
+    assert!(!single.diff.contains("from feat"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn detached_head_does_not_emit_pseudo_branch_entry() -> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-detached", Some("main"));
+    let root = dir.path();
+    git(root, &["checkout", "--detach", "HEAD"]);
+
+    let graph = load_git_graph(root, Path::new(""), 20, None, None).await?;
+    assert_eq!(graph.current_branch, None);
+    assert_eq!(graph.branches.len(), 1);
+    assert_eq!(graph.branches[0].name, "main");
+    assert!(!graph.branches[0].current);
+    assert!(
+        graph
+            .branches
+            .iter()
+            .all(|b| validate_ref_name(&b.name).is_ok())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_file_commit_detail_blocks_sensitive_rename_preserves_rename_patch_and_resolves_subdir()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-commit-rename", Some("main"));
+    let root = dir.path();
+    let sub = root.join("packages/core");
+    std::fs::create_dir_all(&sub).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    std::fs::write(
+        root.join(".env"),
+        "DB_SECRET=top_secret_line_1\nPORT=5432\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(
+        sub.join("old_mod.rs"),
+        "pub fn one() -> i32 {\n    1\n}\npub fn keep() -> i32 {\n    42\n}\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "seed sensitive and old_mod");
+
+    // 提交 1：将 .env 重命名为 safe_config.txt，同时将 packages/core/old_mod.rs 重命名为 new_mod.rs 并微调一行。
+    git(root, &["mv", ".env", "safe_config.txt"]);
+    git(
+        root,
+        &["mv", "packages/core/old_mod.rs", "packages/core/new_mod.rs"],
+    );
+    std::fs::write(
+        sub.join("new_mod.rs"),
+        "pub fn one() -> i32 {\n    2\n}\npub fn keep() -> i32 {\n    42\n}\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(root, &["add", "packages/core/new_mod.rs"]);
+    git_commit_staged(root, "rename env and old_mod");
+    let sha_out = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha = sha_out.trim();
+
+    // 1) 单文件查询敏感文件重命名后的新路径必须直接返回 FileAccessDenied，绝不能退化成新增文件泄漏凭据。
+    assert!(matches!(
+        load_git_commit_detail(root, Path::new(""), sha, Some("safe_config.txt")).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    // 2) 非敏感重命名单文件查询在子目录会话下既兼容工作区相对路径又兼容仓库根相对路径，且返回增量 rename 补丁。
+    for query_path in ["new_mod.rs", "packages/core/new_mod.rs"] {
+        let detail = load_git_commit_detail(&sub, Path::new(""), sha, Some(query_path)).await?;
+        assert!(
+            detail.diff.contains("rename from packages/core/old_mod.rs"),
+            "应保留真实 rename 补丁: {}",
+            detail.diff
+        );
+        assert!(detail.diff.contains("rename to packages/core/new_mod.rs"));
+        assert!(detail.diff.contains("-    1\n+    2"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_graph_excludes_stash_commits_and_tolerates_deleted_branch_bad_revision()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-stash-badrev", Some("main"));
+    let root = dir.path();
+
+    // 制造一条 stash 提交，默认全分支图不得混入 refs/stash 内部节点。
+    std::fs::write(root.join("README.md"), "stashed secret WIP\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "stash",
+            "push",
+            "-m",
+            "stash_only_marker_xyz",
+        ],
+    );
+
+    let all_graph = load_git_graph(root, Path::new(""), 50, None, None).await?;
+    assert!(!all_graph.commits.is_empty(), "正常分支提交仍应正常返回");
+    assert!(
+        all_graph
+            .commits
+            .iter()
+            .all(|c| !c.message.contains("stash_only_marker_xyz")),
+        "默认提交图应排除 refs/stash: {:?}",
+        all_graph.commits
+    );
+
+    // 筛选已删除或尚未提交的分支（触发 `bad revision`）应平滑返回空提交列表而非整页报错。
+    let deleted_branch_graph = load_git_graph(
+        root,
+        Path::new(""),
+        50,
+        Some("deleted-feature-branch"),
+        None,
+    )
+    .await?;
+    assert!(deleted_branch_graph.commits.is_empty());
+    assert!(!deleted_branch_graph.branches.is_empty());
+    Ok(())
+}

@@ -267,6 +267,20 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
     .expect("revoke 必须即时断开活跃 WS");
     assert!(closed);
 
+    // 7) revoke_all（关闭 browser_mcp_enabled 时调用）必须即时踢断所有剩余会话的活跃 WS 连接并吊销令牌。
+    proxy.revoke_all();
+    let closed_b = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws_b.next().await {
+            if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("revoke_all 必须即时断开所有活跃代理 WS");
+    assert!(closed_b);
+
     proxy.shutdown_handle().notify_waiters();
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);

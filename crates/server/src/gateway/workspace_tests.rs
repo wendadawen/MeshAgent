@@ -38,21 +38,40 @@ async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_sec
         .map_err(|e| e.detail)?;
     assert_eq!(abs_ok.path, parent_rel.path);
 
-    // 4. 指向项目外非敏感文件的软链正常放行；指向敏感凭据的软链或 `../` 一律硬拦截
+    // 4. 指向项目外非敏感文件的合法工作区内软链正常放行，且保留不含 `..` 的工作区相对 display_path；指向敏感凭据或多跳软链环一律拦截
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(external.join("p900_exec.py"), project.join("ext-link.py"))?;
+        std::os::unix::fs::symlink(&external, project.join(".agents"))?;
         std::os::unix::fs::symlink(external.join("id_ed25519"), project.join("key-link.txt"))?;
         let sym_ok = resolve_file_with_root(&project, &data_dir, "ext-link.py")
             .await
             .map_err(|e| e.detail)?;
         assert_eq!(sym_ok.path, parent_rel.path);
+        assert_eq!(sym_ok.display_path, "ext-link.py");
+
+        let dir_sym_ok = resolve_file_with_root(&project, &data_dir, ".agents/p900_exec.py")
+            .await
+            .map_err(|e| e.detail)?;
+        assert_eq!(dir_sym_ok.path, parent_rel.path);
+        assert_eq!(dir_sym_ok.display_path, ".agents/p900_exec.py");
 
         let sym_err = resolve_file_with_root(&project, &data_dir, "key-link.txt")
             .await
             .err()
             .ok_or("指向私钥的软链必须被拦截")?;
         assert_eq!(sym_err.code, ErrorCode::FileAccessDenied);
+
+        tokio::fs::create_dir_all(project.join("loop_a")).await?;
+        tokio::fs::create_dir_all(project.join("loop_b")).await?;
+        tokio::fs::write(project.join("loop_a/note.md"), "ok").await?;
+        std::os::unix::fs::symlink("../loop_b", project.join("loop_a/to_b"))?;
+        std::os::unix::fs::symlink("../loop_a", project.join("loop_b/to_a"))?;
+        let loop_err = resolve_file_with_root(&project, &data_dir, "loop_a/to_b/to_a/note.md")
+            .await
+            .err()
+            .ok_or("多跳互指目录软链环必须被拦截")?;
+        assert_eq!(loop_err.code, ErrorCode::InvalidInput);
     }
 
     for blocked in [

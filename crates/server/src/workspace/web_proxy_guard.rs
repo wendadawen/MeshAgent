@@ -144,16 +144,19 @@ pub(super) async fn inspect_client_cdp_command(
             }
         }
         "Page.navigate" => {
-            let ok = val
+            let normalized = val
                 .pointer("/params/url")
                 .and_then(Value::as_str)
-                .is_some_and(|u| validate_cdp_navigate_url(u).is_ok());
-            if !ok {
+                .and_then(|u| validate_cdp_navigate_url(u).ok());
+            let Some(safe_url) = normalized else {
                 return deny(
                     val,
                     "安全限制：仅允许导航到 http:// 或 https:// 网址",
                     "invalid_navigate_url",
                 );
+            };
+            if let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) {
+                params.insert("url".to_owned(), Value::String(safe_url));
             }
         }
         "Target.attachToTarget" => {
@@ -181,17 +184,26 @@ pub(super) async fn inspect_client_cdp_command(
                     "invalid_cdp_message",
                 );
             };
-            if let Some(url) = val.pointer("/params/url").and_then(Value::as_str) {
-                let trimmed = url.trim();
-                if !trimmed.is_empty()
-                    && trimmed != "about:blank"
-                    && validate_cdp_navigate_url(trimmed).is_err()
-                {
+            if let Some(url_val) = val.pointer("/params/url").filter(|v| !v.is_null()) {
+                let Some(url) = url_val.as_str() else {
                     return deny(
                         val,
                         "安全限制：仅允许打开 http://、https:// 或 about:blank 网址",
                         "invalid_navigate_url",
                     );
+                };
+                let trimmed = url.trim();
+                if !trimmed.is_empty() && trimmed != "about:blank" {
+                    let Ok(safe_url) = validate_cdp_navigate_url(trimmed) else {
+                        return deny(
+                            val,
+                            "安全限制：仅允许打开 http://、https:// 或 about:blank 网址",
+                            "invalid_navigate_url",
+                        );
+                    };
+                    if let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) {
+                        params.insert("url".to_owned(), Value::String(safe_url));
+                    }
                 }
             }
             if guard.pending_create_ids.len() >= MAX_PENDING_CREATE_IDS {

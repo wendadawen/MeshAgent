@@ -205,3 +205,254 @@ async fn subdir_cwd_resolves_same_name_deleted_files_and_annotates_single_file_s
 
     Ok(())
 }
+
+#[tokio::test]
+async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rename_patch()
+-> Result<(), WorkspaceError> {
+    let dir = TestDir::new("git-diff-rename");
+    let root = dir.path();
+    git(root, &["init"]);
+    std::fs::write(root.join(".env"), "API_KEY=secret_val_1\nLINE=2\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(
+        root.join("before.rs"),
+        "pub fn calc() -> i32 {\n    10\n}\npub fn stay() -> i32 {\n    99\n}\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "init");
+    let base_sha = read_head_sha(root)
+        .await
+        .ok_or_else(|| WorkspaceError::Git("missing base sha".into()))?;
+
+    // 1) 工作区暂存重命名：.env -> exported.txt（并附带未暂存修改），各 scope 查询均须返回 FileAccessDenied。
+    git(root, &["mv", ".env", "exported.txt"]);
+    std::fs::write(root.join("exported.txt"), "API_KEY=secret_val_1\nLINE=3\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(root, &["mv", "before.rs", "after.rs"]);
+    std::fs::write(
+        root.join("after.rs"),
+        "pub fn calc() -> i32 {\n    20\n}\npub fn stay() -> i32 {\n    99\n}\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(root, &["add", "after.rs"]);
+
+    let ops = LocalGitOps::with_data_dir(PathBuf::new());
+    for scope in [
+        GitDiffScope::Auto,
+        GitDiffScope::Staged,
+        GitDiffScope::Unstaged,
+        GitDiffScope::Head,
+    ] {
+        assert!(
+            matches!(
+                ops.git_diff(
+                    root,
+                    GitDiffQuery {
+                        path: Some("exported.txt"),
+                        scope,
+                        ..Default::default()
+                    },
+                )
+                .await,
+                Err(WorkspaceError::FileAccessDenied(_))
+            ),
+            "scope {scope:?} 必须拦截敏感文件重命名"
+        );
+    }
+
+    // 非敏感暂存重命名应返回真实增量 rename 补丁而非全量新增。
+    let staged_rename = ops
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("after.rs"),
+                scope: GitDiffScope::Auto,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(staged_rename.diff.contains("rename from before.rs"));
+    assert!(staged_rename.diff.contains("rename to after.rs"));
+    assert!(staged_rename.diff.contains("-    10\n+    20"));
+
+    // 2) 提交后通过 TurnCommit / LastCommit 查询：敏感重命名继续拒绝，普通重命名继续保留增量补丁。
+    git(root, &["add", "exported.txt"]);
+    git_commit_staged(root, "commit renames");
+    let head_sha = read_head_sha(root)
+        .await
+        .ok_or_else(|| WorkspaceError::Git("missing head sha".into()))?;
+
+    for base in [Some(base_sha.as_str()), None] {
+        assert!(matches!(
+            ops.git_diff(
+                root,
+                GitDiffQuery {
+                    path: Some("exported.txt"),
+                    scope: GitDiffScope::Auto,
+                    base_sha: base,
+                    head_sha: base.map(|_| head_sha.as_str()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(WorkspaceError::FileAccessDenied(_))
+        ));
+    }
+
+    let committed_rename = ops
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("after.rs"),
+                scope: GitDiffScope::Auto,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(committed_rename.source, GitDiffSource::LastCommit);
+    assert!(committed_rename.diff.contains("rename from before.rs"));
+    assert!(committed_rename.diff.contains("-    10\n+    20"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unborn_head_submodule_multi_repo_and_merge_fallback_diffs_work()
+-> Result<(), WorkspaceError> {
+    let ops = LocalGitOps::with_data_dir(PathBuf::new());
+
+    // 1) 空仓库（unborn HEAD）：同时保留未跟踪文件预览与 AM 文件工作区未暂存改动。
+    let unborn_dir = TestDir::new("git-unborn");
+    let unborn = unborn_dir.path();
+    git(unborn, &["init"]);
+    std::fs::write(unborn.join("untracked.md"), "hello unborn\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(unborn.join("am.rs"), "let staged = 1;\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(unborn, &["add", "am.rs"]);
+    std::fs::write(
+        unborn.join("am.rs"),
+        "let staged = 1;\nlet unstaged_edit = 2;\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    let untracked_head = ops
+        .git_diff(
+            unborn,
+            GitDiffQuery {
+                path: Some("untracked.md"),
+                scope: GitDiffScope::Head,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(untracked_head.diff.contains("+hello unborn"));
+
+    let am_auto = ops
+        .git_diff(
+            unborn,
+            GitDiffQuery {
+                path: Some("am.rs"),
+                scope: GitDiffScope::Auto,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(am_auto.source, GitDiffSource::Head);
+    assert!(am_auto.diff.contains("+let staged = 1;"));
+    assert!(am_auto.diff.contains("+let unstaged_edit = 2;"));
+
+    // 2) 多仓非 Git 父目录与含 .git 文件的 submodule：从目标文件父目录解析归属 repo_root。
+    let parent_dir = TestDir::new("git-multi-submod");
+    let multi_root = parent_dir.path().join("multi");
+    let child_repo = multi_root.join("svc_a");
+    std::fs::create_dir_all(child_repo.join("src"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(&child_repo, &["init"]);
+    std::fs::write(child_repo.join("src/lib.rs"), "v1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(&child_repo, "init child");
+    std::fs::write(child_repo.join("src/lib.rs"), "v2_in_child\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    let child_diff = ops
+        .git_diff(
+            &multi_root,
+            GitDiffQuery {
+                path: Some("svc_a/src/lib.rs"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(child_diff.diff.contains("+v2_in_child"));
+
+    let outer = parent_dir.path().join("outer");
+    let submod = outer.join("submod");
+    let submod_git = outer.join(".git/modules/submod");
+    std::fs::create_dir_all(&submod).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(&outer, &["init"]);
+    std::fs::create_dir_all(outer.join(".git/modules"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    let submod_git_str = submod_git.to_string_lossy().into_owned();
+    git(&submod, &["init", "--separate-git-dir", &submod_git_str]);
+    std::fs::write(submod.join("mod.rs"), "sub_v1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(&submod, "submod init");
+    std::fs::write(submod.join("mod.rs"), "sub_v2\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    let submod_diff = ops
+        .git_diff(
+            &outer,
+            GitDiffQuery {
+                path: Some("submod/mod.rs"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(submod_diff.diff.contains("+sub_v2"));
+
+    // 3) Merge 提交单文件回退：TurnCommit（无 base_sha）与 LastCommit 均补齐 `-m --first-parent`。
+    git(&child_repo, &["checkout", "-b", "m_base"]);
+    git_commit(&child_repo, "save v2");
+    git(&child_repo, &["checkout", "-b", "m_feat"]);
+    std::fs::write(child_repo.join("merged_only.txt"), "from_merge_branch\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(&child_repo, "add merged_only");
+    git(&child_repo, &["checkout", "m_base"]);
+    std::fs::write(child_repo.join("base_only.txt"), "base\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(&child_repo, "add base_only");
+    git(
+        &child_repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "m_feat",
+            "-m",
+            "merge m_feat",
+        ],
+    );
+    let merge_head = read_head_sha(&child_repo)
+        .await
+        .ok_or_else(|| WorkspaceError::Git("missing merge sha".into()))?;
+    let merge_turn = ops
+        .git_diff(
+            &child_repo,
+            GitDiffQuery {
+                path: Some("merged_only.txt"),
+                scope: GitDiffScope::Auto,
+                head_sha: Some(&merge_head),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(merge_turn.source, GitDiffSource::TurnCommit);
+    assert!(merge_turn.diff.contains("+from_merge_branch"));
+    Ok(())
+}

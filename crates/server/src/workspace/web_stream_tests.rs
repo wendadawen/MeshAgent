@@ -522,3 +522,69 @@ async fn init_enables_drag_interception_supports_back_forward_and_unfreezes_dyna
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn javascript_dialog_pauses_first_frame_stall_and_shot_errors_until_closed() {
+    let rx = mailbox();
+    let (mut browser, ctrl, task) = spawn_loop_harness(
+        16 * 1024,
+        8,
+        rx.clone(),
+        CdpViewport::from_request(800, 600, Some(2), Some(false)),
+    )
+    .await;
+    let init_shot = next_command(&mut browser, "Page.captureScreenshot").await;
+
+    // 页面加载立即弹出 JS prompt 阻塞渲染，同时首张截图因弹窗阻塞报错。
+    send_json(
+        &mut browser,
+        json!({
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "prompt", "message": "请输入口令", "url": "https://app.test" }
+        }),
+    )
+    .await;
+    send_json(
+        &mut browser,
+        json!({
+            "id": init_shot["id"],
+            "error": { "code": -32000, "message": "Unable to capture screenshot" }
+        }),
+    )
+    .await;
+
+    // 用户思考与填写弹窗耗时 30s（远超 5s 首帧超时）：推流连接绝不能被强断而导致弹窗自动取消。
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "JS 弹窗开启期间必须暂停首帧超时断流");
+
+    ctrl.send(CdpControl::HandleDialog {
+        accept: true,
+        prompt_text: Some("123456".into()),
+    })
+    .await
+    .unwrap();
+    let handled = next_command(&mut browser, "Page.handleJavaScriptDialog").await;
+    assert_eq!(handled["params"]["accept"], true);
+    assert_eq!(handled["params"]["promptText"], "123456");
+
+    // 弹窗关闭后立即恢复补帧截图并重置首帧超时窗口。
+    send_json(
+        &mut browser,
+        json!({
+            "method": "Page.javascriptDialogClosed",
+            "params": { "result": true, "userInput": "123456" }
+        }),
+    )
+    .await;
+    let resumed_shot = next_command(&mut browser, "Page.captureScreenshot").await;
+    send_json(
+        &mut browser,
+        json!({ "id": resumed_shot["id"], "result": { "data": "post-dialog-webp" } }),
+    )
+    .await;
+    assert_eq!(next_image(&rx).await, "post-dialog-webp");
+
+    drop(ctrl);
+    assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+}

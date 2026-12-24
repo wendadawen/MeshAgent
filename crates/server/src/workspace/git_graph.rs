@@ -4,10 +4,11 @@ use std::path::Path;
 
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile};
 
-use crate::workspace::files::ensure_safe_rel_path;
+use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{
-    RepoPaths, filter_sensitive_diff, parse_commit_files, parse_porcelain_z, with_repo_paths,
+    RepoPaths, SingleFilePathspec, filter_sensitive_diff, parse_commit_files, parse_porcelain_z,
+    resolve_single_file_pathspec, with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -119,6 +120,7 @@ pub(super) async fn load_git_graph(
     if let Some(b) = clean_branch {
         args.push(b.to_owned());
     } else {
+        args.push("--exclude=refs/stash".into());
         args.push("--all".into());
     }
     args.push("--topo-order".into());
@@ -205,7 +207,8 @@ pub(super) async fn load_git_graph(
         Ok(out) => out,
         Err(WorkspaceError::Git(msg))
             if msg.contains("does not have any commits yet")
-                || msg.contains("unknown revision") =>
+                || msg.contains("unknown revision")
+                || msg.contains("bad revision") =>
         {
             return Ok(GitGraphData {
                 current_branch,
@@ -350,8 +353,18 @@ pub(super) async fn load_patch_with_files(
     Ok((files, diff, truncated))
 }
 
+fn compute_repo_prefix(repo_root: &Path, dir: &Path) -> Option<String> {
+    let canon_repo = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    canon_dir
+        .strip_prefix(&canon_repo)
+        .ok()
+        .and_then(to_slash_path)
+        .filter(|s| !s.is_empty())
+}
+
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
-/// 传入 `path` 时仅按单文件拉取有界 diff（跳过元信息与全量文件列表），避免被同提交内的大文件截断连累。
+/// 传入 `path` 时先通过全量 `-M --name-status -z` 解析重命名配对并拦截敏感源/目标路径，再按单文件拉取有界 diff。
 pub(super) async fn load_git_commit_detail(
     dir: &Path,
     data_dir: &Path,
@@ -367,8 +380,29 @@ pub(super) async fn load_git_commit_detail(
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
     if let Some(p) = clean_path {
-        check_diff_path(&repo_root, data_dir, p).await?;
-        let diff_args = [
+        let mut candidates = vec![p.to_owned()];
+        if let Some(prefix) = compute_repo_prefix(&repo_root, dir) {
+            let prefixed = format!("{prefix}/{p}");
+            if prefixed != p {
+                candidates.push(prefixed);
+            }
+        }
+        let status_z = run_git(
+            &repo_root,
+            &[
+                "show",
+                "-m",
+                "--first-parent",
+                "-M",
+                "--name-status",
+                "-z",
+                "--format=",
+                sha,
+            ],
+        )
+        .await?;
+        let spec = resolve_single_file_pathspec(&repo_root, data_dir, status_z, candidates).await?;
+        let mut diff_args: Vec<&str> = vec![
             "--literal-pathspecs",
             "show",
             "-m",
@@ -377,10 +411,26 @@ pub(super) async fn load_git_commit_detail(
             "--patch",
             "--no-ext-diff",
             "--no-textconv",
-            sha,
-            "--",
-            p,
         ];
+        match &spec {
+            SingleFilePathspec::Untouched => {
+                return Ok(GitCommitDetail {
+                    sha: sha.to_owned(),
+                    author: String::new(),
+                    timestamp: 0,
+                    message: String::new(),
+                    files: Vec::new(),
+                    diff: String::new(),
+                    truncated: false,
+                });
+            }
+            SingleFilePathspec::Single(target) => {
+                diff_args.extend([sha, "--", target.as_str()]);
+            }
+            SingleFilePathspec::Renamed { old_path, new_path } => {
+                diff_args.extend(["-M", sha, "--", old_path.as_str(), new_path.as_str()]);
+            }
+        }
         let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
         let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw_diff).await?;
         return Ok(GitCommitDetail {
@@ -398,6 +448,7 @@ pub(super) async fn load_git_commit_detail(
         "show",
         "-m",
         "--first-parent",
+        "-M",
         "--name-status",
         "-z",
         "--format=",
@@ -407,6 +458,7 @@ pub(super) async fn load_git_commit_detail(
         "show",
         "-m",
         "--first-parent",
+        "-M",
         "--numstat",
         "-z",
         "--format=",
@@ -416,6 +468,7 @@ pub(super) async fn load_git_commit_detail(
         "show",
         "-m",
         "--first-parent",
+        "-M",
         "--format=",
         "--patch",
         "--no-ext-diff",
@@ -457,92 +510,5 @@ pub(super) async fn load_git_commit_detail(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::workspace::test_support::{git, git_commit, init_git_repo};
-
-    #[tokio::test]
-    async fn merge_commit_detail_returns_files_and_diff_including_single_file_query()
-    -> Result<(), WorkspaceError> {
-        let dir = init_git_repo("git-merge", Some("main"));
-        let root = dir.path();
-
-        git(root, &["checkout", "-b", "feat"]);
-        std::fs::write(root.join("feature.txt"), "alpha\nbeta\n")
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        std::fs::write(root.join("README.md"), "hello\nfrom feat\n")
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        git_commit(root, "feat commit");
-
-        git(root, &["checkout", "main"]);
-        std::fs::write(root.join("main_only.txt"), "main\n")
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        git_commit(root, "main commit");
-
-        git(
-            root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local",
-                "-c",
-                "commit.gpgsign=false",
-                "merge",
-                "--no-ff",
-                "feat",
-                "-m",
-                "merge feat",
-            ],
-        );
-        let merge_sha = run_git(root, &["rev-parse", "HEAD"]).await?;
-        let merge_sha = merge_sha.trim();
-
-        let data_dir = Path::new("");
-        let detail = load_git_commit_detail(root, data_dir, merge_sha, None).await?;
-        assert!(
-            detail
-                .files
-                .iter()
-                .any(|f| f.path == "feature.txt" && f.status == "A" && f.additions == 2)
-        );
-        assert!(
-            detail
-                .files
-                .iter()
-                .any(|f| f.path == "README.md" && f.status == "M" && f.additions == 1)
-        );
-        assert!(detail.diff.contains("+alpha"));
-        assert!(detail.diff.contains("+from feat"));
-
-        let single = load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt")).await?;
-        assert!(
-            single
-                .diff
-                .contains("diff --git a/feature.txt b/feature.txt")
-        );
-        assert!(single.diff.contains("+alpha"));
-        assert!(!single.diff.contains("from feat"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn detached_head_does_not_emit_pseudo_branch_entry() -> Result<(), WorkspaceError> {
-        let dir = init_git_repo("git-detached", Some("main"));
-        let root = dir.path();
-        git(root, &["checkout", "--detach", "HEAD"]);
-
-        let graph = load_git_graph(root, Path::new(""), 20, None, None).await?;
-        assert_eq!(graph.current_branch, None);
-        assert_eq!(graph.branches.len(), 1);
-        assert_eq!(graph.branches[0].name, "main");
-        assert!(!graph.branches[0].current);
-        assert!(
-            graph
-                .branches
-                .iter()
-                .all(|b| validate_ref_name(&b.name).is_ok())
-        );
-        Ok(())
-    }
-}
+#[path = "git_graph_tests.rs"]
+mod tests;

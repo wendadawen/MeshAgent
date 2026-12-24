@@ -50,6 +50,23 @@ fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
     (pid > 1).then_some(pid)
 }
 
+/// 校验命令行是否显式指向当前 `profile_dir`（精确边界匹配，杜绝 `browser-profile-2` 前缀碰撞）。
+#[cfg(any(unix, test))]
+fn uses_profile_dir(cmdline: &str, profile_dir: &Path, canon_dir: Option<&Path>) -> bool {
+    let matches_dir = |dir: &Path| -> bool {
+        let needle = format!("--user-data-dir={}", dir.to_string_lossy());
+        cmdline.match_indices(&needle).any(|(start, _)| {
+            let before_ok =
+                start == 0 || cmdline[..start].ends_with(|c: char| c.is_ascii_whitespace());
+            let end = start + needle.len();
+            let after_ok = end == cmdline.len()
+                || cmdline[end..].starts_with(|c: char| c.is_ascii_whitespace());
+            before_ok && after_ok
+        })
+    };
+    matches_dir(profile_dir) || canon_dir.is_some_and(matches_dir)
+}
+
 /// 精确核实命令行属于「托管隔离模式（无头或本机回环调试） + 指向同一 `profile_dir` + 非子 Helper 进程」的主进程。
 #[cfg(any(unix, test))]
 fn is_owned_managed_browser(cmdline: &str, profile_dir: &Path, canon_dir: Option<&Path>) -> bool {
@@ -69,18 +86,7 @@ fn is_owned_managed_browser(cmdline: &str, profile_dir: &Path, canon_dir: Option
     {
         return false;
     }
-    let matches_dir = |dir: &Path| -> bool {
-        let needle = format!("--user-data-dir={}", dir.to_string_lossy());
-        cmdline.match_indices(&needle).any(|(start, _)| {
-            let before_ok =
-                start == 0 || cmdline[..start].ends_with(|c: char| c.is_ascii_whitespace());
-            let end = start + needle.len();
-            let after_ok = end == cmdline.len()
-                || cmdline[end..].starts_with(|c: char| c.is_ascii_whitespace());
-            before_ok && after_ok
-        })
-    };
-    matches_dir(profile_dir) || canon_dir.is_some_and(matches_dir)
+    uses_profile_dir(cmdline, profile_dir, canon_dir)
 }
 
 /// 从命令行提取 `--remote-debugging-port=<port>`，用于优先走 CDP 优雅关闭。
@@ -135,11 +141,20 @@ pub(super) async fn reclaim_stale_profile_lock(profile_dir: &Path) -> bool {
     };
 
     let canon_dir = tokio::fs::canonicalize(profile_dir).await.ok();
+    if !uses_profile_dir(&cmdline, profile_dir, canon_dir.as_deref()) {
+        // 已确认存活 PID 属于未占用当前 profile_dir 的无关复用进程：不发任何信号，但直接清理残留锁文件避免永久 exit 21。
+        tracing::info!(
+            pid,
+            profile = %profile_dir.display(),
+            "SingletonLock 指向无关复用进程，不发信号并直接清理陈旧 Singleton 锁文件"
+        );
+        return remove_singleton_files(profile_dir).await;
+    }
     if !is_owned_managed_browser(&cmdline, profile_dir, canon_dir.as_deref()) {
         tracing::warn!(
             pid,
             profile = %profile_dir.display(),
-            "SingletonLock 指向非托管隔离浏览器进程，拒绝自动终止"
+            "SingletonLock 指向正占用当前配置目录的非托管浏览器进程，拒绝自动终止或删锁"
         );
         return false;
     }
@@ -236,7 +251,7 @@ async fn remove_singleton_files(profile_dir: &Path) -> bool {
     removed_any
 }
 
-/// 判断配置目录 `SingletonLock` 是否正指向仍在存活的进程，避免在运行期误触其会话文件。
+/// 判断配置目录 `SingletonLock` 是否正指向仍在存活且确实占用当前 `profile_dir` 的进程，避免运行期误触会话文件。
 #[cfg(unix)]
 pub(super) async fn has_live_profile_lock(profile_dir: &Path) -> bool {
     let lock_path = profile_dir.join("SingletonLock");
@@ -246,7 +261,14 @@ pub(super) async fn has_live_profile_lock(profile_dir: &Path) -> bool {
     let Some(pid) = parse_singleton_lock_pid(&target.to_string_lossy()) else {
         return false;
     };
-    process_alive(pid).await
+    if !process_alive(pid).await {
+        return false;
+    }
+    let Some(cmdline) = read_process_cmdline(pid).await else {
+        return true;
+    };
+    let canon_dir = tokio::fs::canonicalize(profile_dir).await.ok();
+    uses_profile_dir(&cmdline, profile_dir, canon_dir.as_deref())
 }
 
 #[cfg(not(unix))]
@@ -349,17 +371,48 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn refuses_to_kill_live_unrelated_process_referenced_by_lock()
+    async fn reclaims_stale_files_without_signaling_reused_unrelated_pid_and_protects_occupying_non_managed_proc()
     -> Result<(), Box<dyn std::error::Error>> {
+        // 1) PID 被无关进程（本测试进程自身，未携带 --user-data-dir=<dir>）复用：不发信号，直接清理残留 Singleton* 文件。
         let dir = std::env::temp_dir().join(format!("mesh-lock-live-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         let my_pid = std::process::id();
         std::os::unix::fs::symlink(format!("localhost-{my_pid}"), dir.join("SingletonLock"))?;
+        std::os::unix::fs::symlink("cookie", dir.join("SingletonCookie"))?;
+        std::os::unix::fs::symlink("/tmp/stale.sock", dir.join("SingletonSocket"))?;
 
-        assert!(!reclaim_stale_profile_lock(&dir).await);
-        assert!(std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok());
+        assert!(!has_live_profile_lock(&dir).await);
+        assert!(reclaim_stale_profile_lock(&dir).await);
+        assert!(std::fs::symlink_metadata(dir.join("SingletonLock")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("SingletonCookie")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("SingletonSocket")).is_err());
 
+        // 2) 存活的非托管进程显式占用了当前 --user-data-dir=<dir>：既不发终止信号，也不误删锁文件。
+        let occupied =
+            std::env::temp_dir().join(format!("mesh-lock-occupied-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&occupied)?;
+        let user_data_arg = format!("--user-data-dir={}", occupied.display());
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 60; :", "chrome-gui", &user_data_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let child_pid = child.id().ok_or("missing child pid")?;
+        std::os::unix::fs::symlink(
+            format!("localhost-{child_pid}"),
+            occupied.join("SingletonLock"),
+        )?;
+
+        assert!(has_live_profile_lock(&occupied).await);
+        assert!(!reclaim_stale_profile_lock(&occupied).await);
+        assert!(std::fs::symlink_metadata(occupied.join("SingletonLock")).is_ok());
+        assert!(child.try_wait()?.is_none(), "非托管占用进程不得被终止");
+
+        let _ = child.kill().await;
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&occupied);
         Ok(())
     }
 

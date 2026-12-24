@@ -4,16 +4,39 @@ use std::path::{Path, PathBuf};
 
 use crate::workspace::traits::WorkspaceError;
 
-/// 判断请求路径是否为宿主机绝对路径或 `~/` 主目录路径。
+/// 判断请求路径是否为宿主机绝对路径（含 Windows `\\?\` 前缀）或 `~/` 主目录路径。
 pub fn is_absolute_path_str(s: &str) -> bool {
     if s.starts_with('/') || s.starts_with('\\') || s.starts_with("~/") || s.starts_with("~\\") {
         return true;
     }
-    let bytes = s.as_bytes();
+    let clean = strip_verbatim_prefix(s);
+    let bytes = clean.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// 剥离 Windows 扩展长度前缀（`\\?\UNC\`、`//?/UNC/`、`\\?\`、`//?/`），保留原始分隔符。
+pub fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(unc) = raw.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// 将宿主机路径统一转换为 `/` 分隔并剥离 Windows `\\?\` / `//?/` 扩展长度前缀。
+pub fn normalize_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    strip_verbatim_prefix(&raw)
 }
 
 /// 展开 `~` / `~/` 前缀为宿主机用户主目录。
@@ -23,19 +46,42 @@ pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
     }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         let home = home_dir()?;
-        return Ok(home.join(rest));
+        return Ok(join_slash_segments(&home, rest));
     }
-    Ok(PathBuf::from(raw))
+    Ok(PathBuf::from(strip_verbatim_prefix(raw)))
 }
 
 pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {
     crate::util::home_dir().ok_or_else(|| WorkspaceError::InvalidPath("无法确定用户主目录".into()))
 }
 
+fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
+    segments
+        .iter()
+        .filter(|seg| !seg.is_empty())
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
+fn join_slash_segments(base: &Path, rel: &str) -> PathBuf {
+    rel.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
 fn to_slash_string(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    // 统一剥离 Windows 扩展长度前缀 `\\?\` / `//?/`，确保历史或未规范路径仍命中私有目录拦截。
-    raw.strip_prefix("//?/").map(str::to_owned).unwrap_or(raw)
+    normalize_display_path(path)
+}
+
+fn same_normalized_path(a: &Path, b: &Path) -> bool {
+    let sa = normalize_display_path(a);
+    let sb = normalize_display_path(b);
+    let sa = sa.trim_end_matches('/');
+    let sb = sb.trim_end_matches('/');
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        sa.eq_ignore_ascii_case(sb)
+    } else {
+        sa == sb
+    }
 }
 
 /// 跨大小写不敏感文件系统（macOS/Windows）安全的路径前缀判断。
@@ -77,17 +123,17 @@ const BLOCKED_HOME_DIRS: &[&str] = &[
     "Library/Application Support",
 ];
 
-/// Agent 目录内不含凭据的产物与技能子目录（仍受敏感文件名/私钥后缀拦截保护）。
-const SAFE_AGENT_SUBDIRS: &[&str] = &[
-    ".gemini/antigravity-cli/brain",
-    ".gemini/config/skills",
-    ".claude/plans",
-    ".claude/skills",
-    ".claude/commands",
-    ".cursor/plans",
-    ".cursor/skills",
-    ".codex/plans",
-    ".codex/skills",
+/// Agent 目录内不含凭据的产物与技能子目录（按路径段构造以兼容 Windows `\\?\` 前缀，仍受敏感文件名/私钥后缀拦截保护）。
+const SAFE_AGENT_SUBDIRS: &[&[&str]] = &[
+    &[".gemini", "antigravity-cli", "brain"],
+    &[".gemini", "config", "skills"],
+    &[".claude", "plans"],
+    &[".claude", "skills"],
+    &[".claude", "commands"],
+    &[".cursor", "plans"],
+    &[".cursor", "skills"],
+    &[".codex", "plans"],
+    &[".codex", "skills"],
 ];
 
 const BLOCKED_HOME_FILES: &[&str] = &[
@@ -130,27 +176,69 @@ pub struct PathPolicy {
     private_dirs: Vec<PathBuf>,
     private_files: Vec<PathBuf>,
     artifacts: Vec<PathBuf>,
+    logical_artifacts: Vec<PathBuf>,
 }
 
 impl PathPolicy {
     pub fn new(data_dir: &Path) -> Self {
+        Self::build(data_dir, home_dir().ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_home_for_test(data_dir: &Path, home: &Path) -> Self {
+        Self::build(data_dir, Some(home.to_path_buf()))
+    }
+
+    fn build(data_dir: &Path, raw_home: Option<PathBuf>) -> Self {
         let data = (!data_dir.as_os_str().is_empty())
             .then(|| std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()));
-        let home = home_dir()
-            .ok()
-            .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
-        let roots = |names: &[&str]| -> Vec<PathBuf> {
-            home.iter()
-                .flat_map(|home| names.iter().map(move |name| home.join(name)))
+        let mut homes: Vec<PathBuf> = Vec::new();
+        if let Some(h) = raw_home {
+            if let Ok(canon_h) = std::fs::canonicalize(&h) {
+                homes.push(canon_h);
+            }
+            if !homes
+                .iter()
+                .any(|existing| same_normalized_path(existing, &h))
+            {
+                homes.push(h);
+            }
+        }
+        let slash_roots = |names: &[&str]| -> Vec<PathBuf> {
+            homes
+                .iter()
+                .flat_map(|home| {
+                    names
+                        .iter()
+                        .map(move |name| join_slash_segments(home, name))
+                })
                 .collect()
         };
-        let mut artifacts = roots(SAFE_AGENT_SUBDIRS);
-        artifacts.retain(|root| std::fs::canonicalize(root).is_ok_and(|real| real == *root));
+        let logical_artifacts: Vec<PathBuf> = homes
+            .iter()
+            .flat_map(|home| {
+                SAFE_AGENT_SUBDIRS
+                    .iter()
+                    .map(move |segs| join_segments(home, segs))
+            })
+            .collect();
+        let mut artifacts: Vec<PathBuf> = Vec::new();
+        for root in &logical_artifacts {
+            if let Ok(real) = std::fs::canonicalize(root)
+                && same_normalized_path(&real, root)
+                && !artifacts
+                    .iter()
+                    .any(|existing| same_normalized_path(existing, &real))
+            {
+                artifacts.push(real);
+            }
+        }
         Self {
             data,
-            private_dirs: roots(BLOCKED_HOME_DIRS),
-            private_files: roots(BLOCKED_HOME_FILES),
+            private_dirs: slash_roots(BLOCKED_HOME_DIRS),
+            private_files: slash_roots(BLOCKED_HOME_FILES),
             artifacts,
+            logical_artifacts,
         }
     }
 
@@ -160,8 +248,26 @@ impl PathPolicy {
             .any(|root| path_starts_with_safe(path, root))
     }
 
+    pub(crate) fn is_logical_artifact(&self, path: &Path) -> bool {
+        self.is_artifact(path)
+            || self
+                .logical_artifacts
+                .iter()
+                .any(|root| path_starts_with_safe(path, root))
+    }
+
+    /// 软链解析前的逻辑路径前置敏感检查：放行白名单技能/计划逻辑目录（交由 `canonicalize` 后再由 `is_sensitive` 严格核验真实落点），
+    /// 同时继续前置拦截 `.env`、私钥等敏感文件名与 `.ssh` 等非白名单私密目录。
+    pub fn is_sensitive_before_canonicalize(&self, requested_path: &Path) -> bool {
+        self.check_sensitive(requested_path, true)
+    }
+
     pub fn is_sensitive(&self, canon_path: &Path) -> bool {
-        if canon_path.to_str().is_none() {
+        self.check_sensitive(canon_path, false)
+    }
+
+    fn check_sensitive(&self, target_path: &Path, allow_logical_artifact: bool) -> bool {
+        if target_path.to_str().is_none() {
             return true;
         }
         let mut inside_safe_session_workspace = false;
@@ -173,18 +279,18 @@ impl PathPolicy {
                 "browser-profile",
                 "attachments",
             ] {
-                if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
+                if path_starts_with_safe(target_path, &canon_data.join(sub)) {
                     return true;
                 }
             }
-            if is_sensitive_session_internal(canon_path, canon_data) {
+            if is_sensitive_session_internal(target_path, canon_data) {
                 return true;
             }
-            if path_starts_with_safe(canon_path, &canon_data.join("sessions")) {
+            if path_starts_with_safe(target_path, &canon_data.join("sessions")) {
                 inside_safe_session_workspace = true;
             }
-            if path_starts_with_safe(canon_path, canon_data)
-                && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
+            if path_starts_with_safe(target_path, canon_data)
+                && let Some(name) = target_path.file_name().and_then(|n| n.to_str())
             {
                 let lower = name.to_ascii_lowercase();
                 if lower.ends_with(".db")
@@ -202,17 +308,23 @@ impl PathPolicy {
             }
         }
 
+        let allowed_artifact = if allow_logical_artifact {
+            self.is_logical_artifact(target_path)
+        } else {
+            self.is_artifact(target_path)
+        };
+
         // 报告、技能与当前 Hub 的会话工作区白名单只豁免父目录；敏感文件名、私钥后缀仍须校验。
-        if (!self.is_artifact(canon_path)
+        if (!allowed_artifact
             && !inside_safe_session_workspace
             && self
                 .private_dirs
                 .iter()
-                .any(|root| path_starts_with_safe(canon_path, root)))
+                .any(|root| path_starts_with_safe(target_path, root)))
             || self
                 .private_files
                 .iter()
-                .any(|root| path_starts_with_safe(canon_path, root))
+                .any(|root| path_starts_with_safe(target_path, root))
         {
             return true;
         }
@@ -227,12 +339,12 @@ impl PathPolicy {
             "/private/etc/shadow",
             "/private/etc/sudoers",
         ] {
-            if path_starts_with_safe(canon_path, Path::new(sys_secret)) {
+            if path_starts_with_safe(target_path, Path::new(sys_secret)) {
                 return true;
             }
         }
 
-        let Some(file_name) = canon_path.file_name().and_then(|n| n.to_str()) else {
+        let Some(file_name) = target_path.file_name().and_then(|n| n.to_str()) else {
             return true;
         };
         let lower = file_name.to_ascii_lowercase();

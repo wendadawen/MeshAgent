@@ -52,7 +52,7 @@ async fn mock_managed_browser(
                                         let _ = ws.send(Message::Text(json!({"id": id, "result": {}}).to_string().into())).await;
                                     }
                                     Some("Browser.close") => {
-                                        close_conn.notify_waiters();
+                                        close_conn.notify_one();
                                         let _ = ws.send(Message::Text(json!({"id": id, "result": {}}).to_string().into())).await;
                                         break;
                                     }
@@ -234,4 +234,117 @@ async fn idle_timeout_shuts_down_browser_cleanly() {
         .await
         .expect("idle auto shutdown should call Browser.close");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn owner_filtered_status_and_ensure_isolate_tabs_and_recovery_uses_instance_port() {
+    let dir = std::env::temp_dir().join(format!("mesh-web-owner-{}", uuid::Uuid::new_v4()));
+    // 将 data_dir 占位为普通文件，确保单测绝不拉起宿主机真实 Chrome 重进程。
+    std::fs::write(&dir, b"unit-test-no-real-chrome").expect("write sentinel");
+    let (tx, _) = broadcast::channel(16);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+
+    let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pages = Arc::new(Mutex::new(vec![
+        json!({
+            "id": "t-a",
+            "type": "page",
+            "title": "Secret A",
+            "url": "https://a.internal/secret",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/t-a"
+        }),
+        json!({
+            "id": "t-shared",
+            "type": "page",
+            "title": "Blank",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/t-shared"
+        }),
+    ]));
+    let (browser, port, close_notified) =
+        mock_managed_browser(Arc::clone(&pages), Arc::new(Mutex::new(Some(ev_rx)))).await;
+    for item in pages.lock().await.iter_mut() {
+        let tid = item["id"].as_str().unwrap_or("").to_owned();
+        item["webSocketDebuggerUrl"] =
+            Value::String(format!("ws://127.0.0.1:{port}/devtools/page/{tid}"));
+    }
+    mgr.attach_managed_for_test(browser).await;
+    mgr.record_ai_tab_owner("t-a", "sess-a");
+
+    // 1) ensure_browser_for_owner 与 browser_status_for_owner 严格过滤他会话私有标签。
+    let for_b = mgr
+        .ensure_browser_for_owner("sess-b")
+        .await
+        .expect("ensure b");
+    assert_eq!(for_b.port, port);
+    assert_eq!(for_b.targets.len(), 1);
+    assert_eq!(for_b.targets[0].id, "t-shared");
+
+    let unowned_only = mgr
+        .browser_status_for_owner(None)
+        .await
+        .expect("status none");
+    assert_eq!(unowned_only.port, port);
+    assert_eq!(unowned_only.targets.len(), 1);
+    assert_eq!(unowned_only.targets[0].id, "t-shared");
+
+    let for_a = mgr
+        .browser_status_for_owner(Some("sess-a"))
+        .await
+        .expect("status a");
+    assert_eq!(for_a.targets.len(), 2);
+
+    // 2) 即使 last_port 处于未激活 0 态，recover_unhealthy_browser 仍直接核对 browser 实例端口并关停故障实例。
+    mgr.last_port.store(0, Ordering::Relaxed);
+    pages.lock().await.clear();
+    mgr.recover_unhealthy_browser(port, "t-a").await;
+    tokio::time::timeout(Duration::from_secs(3), close_notified.notified())
+        .await
+        .expect("recovery must inspect browser.port directly even when last_port == 0");
+
+    // 3) activate_fresh_browser 激活失败时必须摘下并关停刚拉起的实例，不留僵尸子进程或残留端口。
+    let broken_close = Arc::new(Notify::new());
+    let broken_close_ws = Arc::clone(&broken_close);
+    let (broken_browser, _broken_port) = mock_cdp_server(
+        move |mut ws, _p| {
+            let notify = Arc::clone(&broken_close_ws);
+            async move {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let val: Value = serde_json::from_str(&text).unwrap_or_default();
+                    let id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                    if val.get("method").and_then(Value::as_str) == Some("Browser.close") {
+                        notify.notify_one();
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({"id": id, "result": {}}).to_string().into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        },
+        move |mut socket, first_line, p| async move {
+            if first_line.contains("/json/version") {
+                let body = json!({
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{p}/devtools/browser/broken")
+                })
+                .to_string();
+                write_json(&mut socket, &body).await;
+            }
+            // /json/list 直接断开不返回合法 JSON，模拟激活阶段失败。
+        },
+    )
+    .await;
+    let guard = mgr.browser.lock().await;
+    let res = mgr.activate_fresh_browser(guard, broken_browser).await;
+    assert!(res.is_err(), "损坏的 /json/list 应导致激活失败");
+    tokio::time::timeout(Duration::from_secs(3), broken_close.notified())
+        .await
+        .expect("activate_fresh_browser 失败时必须关停新拉起的浏览器");
+    assert!(mgr.browser.lock().await.is_none());
+    assert_eq!(mgr.last_port.load(Ordering::Relaxed), 0);
+
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_file(&dir);
 }

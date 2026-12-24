@@ -359,3 +359,97 @@ async fn model_prefs_load_legacy_persist_by_provider_and_survive_settings_update
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn disabling_browser_mcp_immediately_revokes_cdp_proxy_tokens() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_dir, base) = crate::gateway::tests::test_app_state().await?;
+    let proxy = crate::workspace::WebCdpProxy::start(base.web_preview.clone()).await?;
+    let state = Arc::new(AppState {
+        sessions: Arc::clone(&base.sessions),
+        fs: Arc::clone(&base.fs),
+        git: Arc::clone(&base.git),
+        web_preview: base.web_preview.clone(),
+        web_proxy: Some(Arc::clone(&proxy)),
+        bg_tasks: Arc::clone(&base.bg_tasks),
+        bg_mcp: Arc::clone(&base.bg_mcp),
+        ephemeral_tx: base.ephemeral_tx.clone(),
+        providers: Arc::clone(&base.providers),
+        auth: Arc::clone(&base.auth),
+        store: Arc::clone(&base.store),
+        settings: SettingsService::load(Arc::clone(&base.store), "TestHub".into()).await?,
+        discovery: crate::gateway::Discovery::new(
+            base.discovery.path.clone(),
+            "ws://127.0.0.1:0".into(),
+            "127.0.0.1:0".into(),
+            base.meta.node_id.clone(),
+            base.auth.pub_key_base64(),
+            std::process::id(),
+        ),
+        meta: crate::gateway::ServerMeta {
+            node_id: base.meta.node_id.clone(),
+            version: base.meta.version.clone(),
+            platform: base.meta.platform.clone(),
+            data_dir: base.meta.data_dir.clone(),
+            log_path: base.meta.log_path.clone(),
+        },
+        listen_addr: base.listen_addr.clone(),
+        stop_request: Arc::clone(&base.stop_request),
+        pre_hello_conns: Arc::new(tokio::sync::Semaphore::new(8)),
+        unauth_conns: Arc::new(tokio::sync::Semaphore::new(8)),
+        shutdown_rx: base.shutdown_rx.clone(),
+        idempotency: Arc::clone(&base.idempotency),
+        detached_tasks: Arc::clone(&base.detached_tasks),
+        archive_locks: crate::gateway::ArchiveLocks::default(),
+        focus: crate::gateway::focus::FocusRegistry::default(),
+    });
+
+    let data_path = std::path::Path::new(&state.meta.data_dir);
+    let mcp = proxy
+        .mcp_for_owner("sess-1", data_path)
+        .ok_or("签发 browser MCP 令牌失败")?;
+    let token_file = mcp
+        .env
+        .iter()
+        .find(|(k, _)| k == "MESH_BROWSER_CDP_TOKEN_FILE")
+        .map(|(_, v)| std::path::PathBuf::from(v))
+        .ok_or("缺少令牌文件路径")?;
+    assert!(token_file.is_file());
+
+    let ep = proxy.endpoint_for_owner("sess-1");
+    let uri: tokio_tungstenite::tungstenite::http::Uri = ep.parse()?;
+    let proxy_port = uri.port_u16().ok_or("缺少代理端口")?;
+    let token = uri.path().trim_matches('/').to_owned();
+
+    // 关闭 browser_mcp_enabled：已落盘令牌文件必须立即删除，已签发口令访问 HTTP 必须立即 403。
+    let updated = apply(
+        &state,
+        SettingsPatch {
+            browser_mcp_enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(!updated.browser_mcp_enabled);
+    assert!(!token_file.exists(), "关闭开关后必须立即回收落盘令牌文件");
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+    sock.write_all(
+        format!("GET /{token}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
+    )
+    .await?;
+    let mut resp = String::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sock.read_to_string(&mut resp),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "吊销后访问必须返回 403: {resp}"
+    );
+
+    proxy.shutdown_handle().notify_waiters();
+    Ok(())
+}

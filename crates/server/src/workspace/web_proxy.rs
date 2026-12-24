@@ -104,9 +104,16 @@ impl WebCdpProxy {
         Arc::clone(&self.shutdown)
     }
 
-    /// 停机时回收全部浏览器代理令牌文件。
+    /// 吊销全部已签发令牌并即时断开所有活跃 CDP 代理连接（关闭 `browser_mcp_enabled` 或停机时调用）。
+    pub fn revoke_all(&self) {
+        for tx in crate::util::lock_unpoisoned(&self.tokens).revoke_all_returning_meta() {
+            tx.send_replace(true);
+        }
+    }
+
+    /// 停机时回收全部浏览器代理令牌文件并断开活跃连接。
     pub fn cleanup_all_tokens(&self) {
-        crate::util::lock_unpoisoned(&self.tokens).revoke_all();
+        self.revoke_all();
     }
 
     /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（供测试与直连调试使用）。

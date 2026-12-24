@@ -57,7 +57,18 @@ pub(super) async fn restore_all(mgr: &Arc<BackgroundTaskManager>, active_session
     let now = now_ms();
 
     for (session_id, path) in mgr.store.list_session_files().await {
-        if !is_valid_session_id(&session_id) || !active.contains(session_id.as_str()) {
+        if !is_valid_session_id(&session_id) {
+            mgr.store.remove_session_file(path).await;
+            continue;
+        }
+        if !active.contains(session_id.as_str()) {
+            if let Some(snapshot) = mgr
+                .store
+                .load_session(session_id.clone(), path.clone())
+                .await
+            {
+                let _ = reap_verified_commands(&snapshot.tasks).await;
+            }
             mgr.store.remove_session_file(path).await;
             continue;
         }

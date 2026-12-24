@@ -162,3 +162,114 @@ async fn runtime_exited_leader_reaps_orphan_grandchild_holding_stdout() -> Resul
     .map_err(|_| format!("孙子进程 {grandchild_pid} (pgid={leader_pid}) 未被回收"))?;
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_exited_leader_reaps_daemon_grandchild_redirected_to_dev_null() -> Result<(), String>
+{
+    let data = TestDir::new("runtime-daemon-null");
+    let mut h = RecoveryHarness::open(data.path());
+    // 守护孙子进程彻底关闭/重定向 stdio 到 /dev/null，管道立即 EOF（drain_log_pumps 返回 true），仍须无条件回收。
+    let info = h
+        .mgr
+        .spawn_command(
+            "s1",
+            data.path().to_path_buf(),
+            Some("daemon-null".into()),
+            "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!".into(),
+            true,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let leader_pid = info.pid.ok_or("缺少组长 PID")?;
+
+    tokio::time::timeout(Duration::from_secs(5), h.wake_rx.recv())
+        .await
+        .map_err(|_| "等待守护子进程任务收尾超时".to_owned())?
+        .ok_or("唤醒通道提前关闭")?;
+
+    let (log, _) = h
+        .mgr
+        .read_log("s1", &info.id, 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let daemon_pid: u32 = log
+        .trim()
+        .parse()
+        .map_err(|e| format!("无法解析守护子进程 PID ({log:?}): {e}"))?;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = mesh_execution::snapshot_processes()
+                .await
+                .unwrap_or_default();
+            if !rows
+                .iter()
+                .any(|r| r.pgid == leader_pid || r.pid == daemon_pid)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("重定向 >/dev/null 的守护子进程 {daemon_pid} 未被回收"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_reaps_orphan_commands_from_archived_inactive_session_snapshots()
+-> Result<(), String> {
+    let data = TestDir::new("reap-inactive");
+    let mut orphan = spawn_sleeper()?;
+    let pid = orphan.id();
+    let start = mesh_execution::start_identity(pid)
+        .await
+        .ok_or("无法取得孤儿进程启动标识")?;
+    write_snapshot(
+        data.path(),
+        "s-archived",
+        vec![stale_cmd("bg-archived-orphan", pid, Some(start.clone()))],
+    );
+
+    let h = RecoveryHarness::open(data.path());
+    // s-archived 不在活跃会话列表中：restore 应先回收已核实孤儿进程组，再删除残留快照文件。
+    h.mgr.restore(&["s-active".into()]).await;
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || orphan.wait()),
+    )
+    .await
+    .map_err(|_| "归档会话残留快照中的孤儿进程组应被回收".to_owned())?
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(!status.success());
+    assert!(!super::recovery_tests::snapshot_file(data.path(), "s-archived").exists());
+    assert!(h.mgr.list("s-archived").await.is_empty());
+    Ok(())
+}
+
+#[test]
+fn collect_unreused_group_descendants_skips_when_leader_pid_is_reused() {
+    let rows = mesh_execution::parse_process_snapshot(
+        "500 1 999 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 reused_proc\n\
+         501 1 500 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 stale_row\n",
+    );
+    assert!(
+        task::collect_unreused_group_descendants(500, &rows).is_empty(),
+        "快照中存在 pid == leader_pid 说明已被复用，绝不能查杀"
+    );
+
+    let unreused = mesh_execution::parse_process_snapshot(
+        "501 1 500 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 daemon_a\n\
+         502 1 500 0.0 1024 00:01 Sat Dec 5 13:34:06 2026 daemon_b\n\
+         600 1 600 0.0 1024 00:01 Sat Dec 5 13:34:06 2026 other\n",
+    );
+    assert_eq!(
+        task::collect_unreused_group_descendants(500, &unreused),
+        vec![
+            (501, "Sat Dec 5 13:34:05 2026".to_owned()),
+            (502, "Sat Dec 5 13:34:06 2026".to_owned()),
+        ]
+    );
+}

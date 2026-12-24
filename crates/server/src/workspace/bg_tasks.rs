@@ -213,9 +213,8 @@ impl BackgroundTaskManager {
                 &mut stopping,
             )
             .await;
-            if !task::drain_log_pumps([out_pump, err_pump]).await
-                && matches!(outcome, CommandOutcome::Exited(_))
-            {
+            let _ = task::drain_log_pumps([out_pump, err_pump]).await;
+            if matches!(outcome, CommandOutcome::Exited(_)) && !descendants.is_empty() {
                 task::reap_verified_descendants(pid, &descendants).await;
             }
             let ctx = TaskCtx {
@@ -283,7 +282,7 @@ impl BackgroundTaskManager {
         Ok(info)
     }
 
-    /// 按墙钟 `fire_at` 分段等待的定时器驱动；正常创建与重启恢复共用，到点、取消、停机三者互斥收尾。
+    /// 定时器驱动：进程内新建任务使用单调截止点，重启恢复任务回退墙钟 `fire_at`，到点、取消、停机三者互斥收尾。
     fn spawn_timer_driver(
         self: &Arc<Self>,
         sid: String,
@@ -292,8 +291,8 @@ impl BackgroundTaskManager {
         mut cancel_rx: watch::Receiver<bool>,
         mut stopping: watch::Receiver<bool>,
     ) {
-        // 定时器必有 fire_at；缺失（畸形快照）按已到点处理。
-        let fire_at = task_run.fire_at.unwrap_or(i64::MIN);
+        let mono_deadline = task_run.mono_deadline;
+        let fire_at = task_run.fire_at;
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -301,7 +300,7 @@ impl BackgroundTaskManager {
                 biased;
                 _ = wait_cancelled(&mut cancel_rx) => TimerOutcome::Cancelled,
                 _ = wait_cancelled(&mut stopping) => TimerOutcome::Shutdown,
-                _ = clock::wait_until(fire_at) => TimerOutcome::Fired,
+                _ = clock::wait_timer(mono_deadline, fire_at) => TimerOutcome::Fired,
             };
             let ctx = TaskCtx {
                 session_id: &sid,

@@ -452,3 +452,91 @@ async fn create_target_replays_own_pre_reply_attached_event_and_drops_other_sess
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rewrites_normalized_urls_blocks_page_fetch_io_load_resource_and_detaches_non_waiting_foreign_attach()
+ {
+    let (dir, mgr) = make_mgr("rewrite-and-block");
+    mgr.record_ai_tab_owner("t-a", "sess-a");
+    let mut guard = ProxyGuardState::new();
+    guard
+        .session_targets
+        .insert("sid-a".to_owned(), "t-a".to_owned());
+
+    // 1) Page.navigate 与 Target.createTarget 必须将归一化后的完整 URL 写回请求参数。
+    let mut nav = json!({
+        "id": 1,
+        "method": "Page.navigate",
+        "params": { "url": "localhost:5173/app" }
+    });
+    assert!(
+        inspect_client_cdp_command(&mgr, "sess-a", "Page.navigate", &mut nav, "t-a", &mut guard)
+            .await
+            .is_none()
+    );
+    assert_eq!(nav["params"]["url"], "http://localhost:5173/app");
+
+    let mut create = json!({
+        "id": 2,
+        "method": "Target.createTarget",
+        "params": { "url": "example.com/docs" }
+    });
+    assert!(
+        inspect_client_cdp_command(
+            &mgr,
+            "sess-a",
+            "Target.createTarget",
+            &mut create,
+            "",
+            &mut guard,
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(create["params"]["url"], "https://example.com/docs");
+    guard.pending_create_ids.clear();
+
+    // 2) 页面级直连与 flattened 页级会话均必须拦截 Fetch.*、Network.loadNetworkResource、IO.*。
+    for forbidden in [
+        "Fetch.enable",
+        "Fetch.fulfillRequest",
+        "Network.loadNetworkResource",
+        "IO.read",
+        "IO.resolveBlob",
+    ] {
+        let mut page_msg = json!({ "id": 10, "method": forbidden, "params": {} });
+        let err =
+            inspect_client_cdp_command(&mgr, "sess-a", forbidden, &mut page_msg, "t-a", &mut guard)
+                .await
+                .expect("page ws must block");
+        assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
+
+        let mut flat_msg =
+            json!({ "id": 11, "sessionId": "sid-a", "method": forbidden, "params": {} });
+        let flat_err =
+            inspect_client_cdp_command(&mgr, "sess-a", forbidden, &mut flat_msg, "", &mut guard)
+                .await
+                .expect("flattened page session must block");
+        assert_eq!(flat_err["error"]["data"]["reason"], "browser_method_denied");
+    }
+
+    // 3) 非 waitingForDebugger 的跨会话 Target.attachedToTarget 只要 sessionId 非空也必须无条件回发 Target.detachFromTarget。
+    let foreign_attach = json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "sid-foreign-no-wait",
+            "targetInfo": { "targetId": "t-foreign", "type": "page" },
+            "waitingForDebugger": false
+        }
+    });
+    match filter_upstream_cdp_message(&mgr, "sess-a", foreign_attach, &mut guard) {
+        UpstreamAction::DropAndSendUpstream(cmds) => {
+            assert_eq!(cmds.len(), 1);
+            assert_eq!(cmds[0]["method"], "Target.detachFromTarget");
+            assert_eq!(cmds[0]["params"]["sessionId"], "sid-foreign-no-wait");
+        }
+        _ => panic!("非空 sessionId 的丢弃附着事件必须无条件补发 Target.detachFromTarget"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

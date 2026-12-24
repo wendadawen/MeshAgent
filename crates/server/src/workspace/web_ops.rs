@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use mesh_protocol::{CdpTargetInfo, Event, WebPointerAction};
+use mesh_protocol::{CdpTargetInfo, Event, WebBrowserInfo, WebPointerAction};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -91,6 +91,38 @@ impl WebPreviewManager {
             Some(existing) if !existing.is_empty() => existing == owner_id,
             _ => true,
         }
+    }
+
+    fn is_target_unowned(&self, target_id: &str) -> bool {
+        crate::util::lock_unpoisoned(&self.quota)
+            .owner_of(target_id)
+            .is_none_or(str::is_empty)
+    }
+
+    /// 按可选会话归属过滤托管浏览器只读状态：传入 `owner_id` 时过滤他会话私有标签；未传时仅返回未认领标签。
+    pub async fn browser_status_for_owner(
+        &self,
+        owner_id: Option<&str>,
+    ) -> Result<WebBrowserInfo, WorkspaceError> {
+        let mut info = self.browser_status().await?;
+        match owner_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(owner) => info
+                .targets
+                .retain(|t| self.is_target_accessible_by(&t.id, owner)),
+            None => info.targets.retain(|t| self.is_target_unowned(&t.id)),
+        }
+        Ok(info)
+    }
+
+    /// 按需拉起或复用托管浏览器，并仅返回当前 `owner_id` 可访问的存活页面。
+    pub async fn ensure_browser_for_owner(
+        &self,
+        owner_id: &str,
+    ) -> Result<WebBrowserInfo, WorkspaceError> {
+        let mut info = self.ensure_browser().await?;
+        info.targets
+            .retain(|t| self.is_target_accessible_by(&t.id, owner_id));
+        Ok(info)
     }
 
     /// 会话侧请求关闭托管浏览器：存在其他会话存活标签时拒绝，防止跨会话误杀。

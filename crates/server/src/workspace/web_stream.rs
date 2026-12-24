@@ -104,6 +104,7 @@ struct CdpStreamLoop<S> {
     last_refine_sent_at: Option<Instant>,
     first_frame_deadline: Instant,
     refine_deadline: Option<Instant>,
+    dialog_open: bool,
     cur_url: String,
 }
 
@@ -138,12 +139,16 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             last_refine_sent_at: None,
             first_frame_deadline: now + FIRST_FRAME_STALL_TIMEOUT,
             refine_deadline: None,
+            dialog_open: false,
             cur_url: String::new(),
         }
     }
 
     async fn trigger_refine_shot(&mut self) -> Option<CdpLoopExit> {
         self.refine_deadline = None;
+        if self.dialog_open {
+            return None;
+        }
         let now = Instant::now();
         if let Some(shot) = &self.pending_shot
             && shot.is_current(self.motion_seq, self.nav_seq)
@@ -190,6 +195,31 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 return self.handle_shot_reply(shot, &mut val).await;
             }
         }
+        match val.get("method").and_then(Value::as_str) {
+            Some("Page.javascriptDialogOpening") => {
+                self.dialog_open = true;
+                self.refine_deadline = None;
+            }
+            Some("Page.javascriptDialogClosed") => {
+                if self.dialog_open {
+                    self.dialog_open = false;
+                    let now = Instant::now();
+                    if self.last_frame_at.is_none() {
+                        self.first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
+                    }
+                    self.consecutive_shot_errors = 0;
+                    self.first_shot_error_at = None;
+                    self.pending_shot = None;
+                    self.refine_deadline = Some(if self.last_frame_at.is_none() {
+                        now
+                    } else {
+                        now + HI_RES_REFINE_DELAY
+                    });
+                }
+                return None;
+            }
+            _ => {}
+        }
         if self.handle_ext_event(&val) {
             return None;
         }
@@ -202,6 +232,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     .and_then(Value::as_str)
                     .is_none()
                 {
+                    self.dialog_open = false;
                     self.reset_view_transition(true, false);
                     self.nav_seq += 1;
                     self.cur_url = val
@@ -242,6 +273,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             self.refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
         }
         if let Some(err) = val.get("error") {
+            if self.dialog_open {
+                self.refine_deadline = None;
+                return None;
+            }
             self.has_hi_res = false;
             self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
             tracing::warn!(
@@ -261,6 +296,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             return None;
         }
         let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) else {
+            if self.dialog_open {
+                self.refine_deadline = None;
+                return None;
+            }
             self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
             let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
             if self.consecutive_shot_errors >= 3 {
@@ -317,6 +356,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 },
             );
         } else {
+            if self.dialog_open {
+                self.refine_deadline = None;
+                return None;
+            }
             self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
             let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
             if self.consecutive_shot_errors >= 3 {
@@ -438,7 +481,7 @@ where
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(state.first_frame_deadline), if state.last_frame_at.is_none() => {
+            _ = tokio::time::sleep_until(state.first_frame_deadline), if state.last_frame_at.is_none() && !state.dialog_open => {
                 tracing::error!(tab_id = %state.ctx.tab_id, "CDP 页面未能返回首帧");
                 return CdpLoopExit::FrameUnavailable;
             }

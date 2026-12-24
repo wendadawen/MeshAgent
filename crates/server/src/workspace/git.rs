@@ -226,6 +226,36 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+/// 只读隔离 Git 命令固定安全前缀：在已禁用 hooks/fsmonitor/textconv/ext-diff/filter 的前提下放开 `safe.directory=*`，
+/// 避免清空全局配置后跨 UID / 容器挂载目录报 `dubious ownership`。
+const ISOLATED_GIT_PREFIX: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "safe.directory=*",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+];
+
 fn configure_isolated_git_env(cmd: &mut Command) {
     for key in STRIPPED_GIT_ENV {
         cmd.env_remove(key);
@@ -234,6 +264,9 @@ fn configure_isolated_git_env(cmd: &mut Command) {
         if key.to_str().is_some_and(is_git_config_kv_env) {
             cmd.env_remove(&key);
         }
+    }
+    if let Some(path) = mesh_execution::tool_search_path() {
+        cmd.env("PATH", path);
     }
     let null_dev = null_device();
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -292,12 +325,13 @@ fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
 
 async fn exec_isolated_git(
     dir: &Path,
-    pre_args: &[String],
+    extra_pre_args: &[String],
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     label: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
+    let null_dev = null_device();
     let mut cmd = Command::new("git");
     configure_isolated_git_env(&mut cmd);
     cmd.stdin(if stdin_bytes.is_some() {
@@ -307,7 +341,14 @@ async fn exec_isolated_git(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .args(pre_args)
+    .args(ISOLATED_GIT_PREFIX)
+    .args([
+        "-c",
+        &format!("core.attributesFile={null_dev}"),
+        "-c",
+        &format!("core.hooksPath={null_dev}"),
+    ])
+    .args(extra_pre_args)
     .arg("-C")
     .arg(dir)
     .args(args)
@@ -362,19 +403,9 @@ async fn collect_repo_driver_disables(
     dir: &Path,
     timeout: Duration,
 ) -> Result<Vec<String>, WorkspaceError> {
-    let pre_args: Vec<String> = [
-        "--no-pager",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.pager=cat",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
     let (out, err, truncated, status) = exec_isolated_git(
         dir,
-        &pre_args,
+        &[],
         &[
             "config",
             "--includes",
@@ -416,45 +447,9 @@ pub(super) async fn run_git_io(
     timeout: Duration,
 ) -> Result<GitOut, WorkspaceError> {
     let driver_disables = collect_repo_driver_disables(dir, timeout).await?;
-    let null_dev = null_device();
-    let mut pre_args: Vec<String> = [
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.quotepath=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.external=",
-        "-c",
-        "core.sshCommand=false",
-        "-c",
-        "protocol.ext.allow=never",
-        "-c",
-        "filter.lfs.clean=",
-        "-c",
-        "filter.lfs.smudge=",
-        "-c",
-        "filter.lfs.process=",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    pre_args.extend([
-        "-c".to_owned(),
-        format!("core.attributesFile={null_dev}"),
-        "-c".to_owned(),
-        format!("core.hooksPath={null_dev}"),
-    ]);
-    pre_args.extend(driver_disables);
-
     let label = format!("git {}", args.join(" "));
     let (out, err, truncated, status) =
-        exec_isolated_git(dir, &pre_args, args, stdin_bytes, timeout, &label).await?;
+        exec_isolated_git(dir, &driver_disables, args, stdin_bytes, timeout, &label).await?;
     let ok = truncated || status.is_some_and(|s| s.success());
     // 路径输出不可用替代字符再次寻址；正文则允许展示非 UTF-8 文本的可读部分。
     let stdout = if args.contains(&"-z")

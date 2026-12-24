@@ -457,4 +457,14 @@ fn stripped_git_env_and_kv_prefix_cover_override_vars() {
     assert!(is_git_config_kv_env("git_config_key_0"));
     assert!(!is_git_config_kv_env("GIT_CONFIG_GLOBAL"));
     assert!(!is_git_config_kv_env("PATH"));
+    assert!(ISOLATED_GIT_PREFIX.contains(&"safe.directory=*"));
+    let mut cmd = Command::new("git");
+    configure_isolated_git_env(&mut cmd);
+    if let Some(expected_path) = mesh_execution::tool_search_path() {
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "PATH" && *v == Some(expected_path.as_os_str()))
+        );
+    }
 }

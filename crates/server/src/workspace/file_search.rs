@@ -307,7 +307,7 @@ async fn list_git_files(canon_root: &Path) -> Option<Vec<String>> {
     };
     let mut files = Vec::new();
     for raw in out.stdout.split('\0') {
-        if raw.is_empty() || files.len() >= MAX_WALK_FILES {
+        if raw.is_empty() {
             continue;
         }
         let rel = if strip_prefix.is_empty() {
@@ -384,11 +384,25 @@ fn rank_and_search(
     files: Vec<String>,
     needle: &str,
 ) -> Vec<FileSearchMatch> {
-    let mut scored_names: Vec<(i32, String)> = Vec::new();
+    // 先在纯内存中对全量候选路径打分排序，再截断并执行磁盘 canonicalize/metadata/正文扫描，
+    // 消除超过 6000 文件的大仓库按字母序截断导致 src/、tests/、views/ 丢失的问题。
+    let mut ranked: Vec<(Option<i32>, String)> = files
+        .into_iter()
+        .map(|rel| (fuzzy_score(&rel, needle), rel))
+        .collect();
+    ranked.sort_by(|a, b| match (a.0, b.0) {
+        (Some(sa), Some(sb)) => sb.cmp(&sa).then_with(|| a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    ranked.truncate(MAX_WALK_FILES);
+
+    let mut results: Vec<FileSearchMatch> = Vec::new();
     let mut content_matches: Vec<FileSearchMatch> = Vec::new();
     let mut safe_files: Vec<(String, PathBuf, u64)> = Vec::new();
 
-    for rel in files {
+    for (score, rel) in ranked {
         let abs = root.join(&rel);
         if policy.is_sensitive(&abs) {
             continue;
@@ -412,22 +426,15 @@ fn rank_and_search(
         if !canon_meta.is_file() {
             continue;
         }
-        if let Some(score) = fuzzy_score(&rel, needle) {
-            scored_names.push((score, rel.clone()));
+        if score.is_some() && results.len() < MAX_SEARCH_MATCHES {
+            results.push(FileSearchMatch {
+                path: rel.clone(),
+                line: None,
+                preview: None,
+            });
         }
         safe_files.push((rel, canon, canon_meta.len()));
     }
-
-    scored_names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut results: Vec<FileSearchMatch> = scored_names
-        .into_iter()
-        .take(MAX_SEARCH_MATCHES)
-        .map(|(_, path)| FileSearchMatch {
-            path,
-            line: None,
-            preview: None,
-        })
-        .collect();
 
     let content_cap = MAX_SEARCH_MATCHES.saturating_sub(results.len());
     if content_cap > 0 {

@@ -3,6 +3,7 @@
 use super::session_root_dir;
 use crate::gateway::AppState;
 use crate::workspace::external_files;
+use crate::workspace::files::{check_rel_file_ancestors, ensure_safe_rel_path, to_slash_path};
 use mesh_protocol::{ErrorCode, ErrorPayload, Reply};
 use std::path::{Path, PathBuf};
 
@@ -13,11 +14,16 @@ struct ScopedFile {
 }
 
 impl ScopedFile {
-    fn new(path: PathBuf, relative_to: Option<&Path>) -> Self {
-        let shown = relative_to
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(&path);
-        let display_path = shown.to_string_lossy().replace('\\', "/");
+    fn new(path: PathBuf, relative_to: Option<&Path>, clean_rel_display: Option<String>) -> Self {
+        let display_path = match clean_rel_display {
+            Some(rel) => rel,
+            None => {
+                let shown = relative_to
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .unwrap_or(&path);
+                external_files::normalize_display_path(shown)
+            }
+        };
         Self {
             path,
             display_path,
@@ -30,7 +36,7 @@ fn sensitive() -> ErrorPayload {
     ErrorPayload::new(ErrorCode::FileAccessDenied, "受保护的敏感凭据路径")
 }
 
-/// 将绝对路径、`~/` 路径或相对会话工作目录的路径（含 `../`）统一解析为宿主机路径，并拦截敏感凭据与私钥。
+/// 将绝对路径、`~/` 路径或相对会话工作目录的路径（含 `../`）统一解析为宿主机路径，并拦截敏感凭据、私钥与多跳软链环。
 async fn resolve_file_with_root(
     root: &Path,
     data_dir: &Path,
@@ -40,6 +46,11 @@ async fn resolve_file_with_root(
         return Err(ErrorPayload::new(ErrorCode::InvalidInput, "无效的文件路径"));
     }
     let absolute = external_files::is_absolute_path_str(raw);
+    let clean_rel = (!absolute)
+        .then(|| ensure_safe_rel_path(raw).ok())
+        .flatten()
+        .and_then(|rel| to_slash_path(Path::new(rel)))
+        .filter(|s| !s.is_empty());
     let canon_root = tokio::fs::canonicalize(root).await.ok();
     let requested = if absolute {
         external_files::expand_tilde_path(raw)?
@@ -55,8 +66,11 @@ async fn resolve_file_with_root(
             .await
             .map_err(|_| sensitive())?
     };
-    if policy.is_sensitive(&requested) {
+    if policy.is_sensitive_before_canonicalize(&requested) {
         return Err(sensitive());
+    }
+    if let (Some(c_root), Some(rel_slash)) = (canon_root.as_deref(), clean_rel.as_deref()) {
+        check_rel_file_ancestors(c_root, rel_slash, &policy).await?;
     }
     let canon = match tokio::fs::canonicalize(&requested).await {
         Ok(path) => path,
@@ -80,7 +94,7 @@ async fn resolve_file_with_root(
         return Err(sensitive());
     }
     let inside_root = canon_root.as_deref().filter(|r| canon.starts_with(r));
-    Ok(ScopedFile::new(canon, inside_root))
+    Ok(ScopedFile::new(canon, inside_root, clean_rel))
 }
 
 async fn resolve_file(
