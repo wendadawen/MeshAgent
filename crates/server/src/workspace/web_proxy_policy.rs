@@ -82,42 +82,26 @@ pub(in crate::workspace::web_proxy) enum UpstreamAction {
     DropAndSendUpstream(Vec<Value>),
 }
 
-/// 在浏览器级与页面级连接均永久禁止的危险/越权 CDP 方法。
+/// 仅禁止会直接杀死共享浏览器进程或绕过会话标签隔离的方法；常规调试/Cookie/Storage/Fetch/IO/权限接口全部放行。
 pub(super) const FORBIDDEN_METHODS: &[&str] = &[
     "Target.exposeDevToolsProtocol",
     "Target.sendMessageToTarget",
     "Target.attachToBrowserTarget",
-    "Target.createBrowserContext",
-    "Target.disposeBrowserContext",
-    "Page.setDownloadBehavior",
-    "Network.getAllCookies",
-    "Network.getCookies",
-    "Network.setCookie",
-    "Network.setCookies",
-    "Network.deleteCookies",
-    "Network.clearBrowserCookies",
-    "Network.clearBrowserCache",
-    "Network.loadNetworkResource",
     "Browser.close",
     "Browser.crash",
     "Browser.crashGpuProcess",
-    "Browser.grantPermissions",
-    "Browser.setPermission",
-    "Browser.getWindowForTarget",
-    "Browser.setWindowBounds",
 ];
 
-/// `BrowserGlobal` 域默认拒绝白名单：仅放行 `@playwright/mcp` 必需且受代理约束的方法。
-/// 注：`Target.getTargetInfo` 仅在省略或置空 `targetId`（查询浏览器自身信息）时落入 `BrowserGlobal`；
-/// 携带非空 `targetId` 时仍由 `resolve_cdp_target_id` 路由为 `Target(tid)` 并执行严格跨会话归属校验。
-const BROWSER_GLOBAL_METHODS: &[&str] = &[
-    "Browser.getVersion",
-    "Browser.setDownloadBehavior",
+/// `BrowserGlobal` 下允许的无 targetId `Target.*` 方法（防止缺少 targetId 的 close/attach 绕过跨会话归属校验）。
+const TARGET_GLOBAL_METHODS: &[&str] = &[
     "Target.setAutoAttach",
     "Target.setDiscoverTargets",
     "Target.getTargets",
     "Target.getTargetInfo",
     "Target.createTarget",
+    "Target.createBrowserContext",
+    "Target.disposeBrowserContext",
+    "Target.getBrowserContexts",
 ];
 
 /// 浏览器级 WS 上需要携带目标标识并核验归属的 `Target.*` 白名单。
@@ -130,14 +114,14 @@ const TARGET_SCOPED_METHODS: &[&str] = &[
 ];
 
 pub(super) fn is_globally_forbidden_method(method: &str) -> bool {
-    method.starts_with("Storage.")
-        || method.starts_with("Fetch.")
-        || method.starts_with("IO.")
-        || FORBIDDEN_METHODS.contains(&method)
+    FORBIDDEN_METHODS.contains(&method)
 }
 
 pub(super) fn is_browser_global_allowed_method(method: &str) -> bool {
-    BROWSER_GLOBAL_METHODS.contains(&method)
+    if method.starts_with("Target.") {
+        return TARGET_GLOBAL_METHODS.contains(&method);
+    }
+    !is_globally_forbidden_method(method)
 }
 
 pub(super) fn is_target_scoped_method(method: &str) -> bool {
@@ -187,40 +171,36 @@ pub(super) fn owner_download_subdir(
     Ok(canonical_owner)
 }
 
-/// 校验并收口 `Browser.setDownloadBehavior` 参数：
-/// - 禁止指定非空 `browserContextId`；
-/// - 将 `"default"` 统一改写为 `"deny"` 并移除 `downloadPath`，防止重置回宿主机默认下载目录；
-/// - 将 `"allow"`/`"allowAndName"` 的 `downloadPath` 固定收口至按 `owner_id` 派生的私有子目录。
+/// 规范化 `Browser.setDownloadBehavior` 参数：若开启下载但未显式指定路径，自动补齐按 `owner_id` 派生的下载目录；
+/// 已显式指定 `downloadPath` 或 `"default"` 时原样放行，不再人为拦截。
 pub(super) fn sanitize_download_behavior(
     data_dir: &Path,
     owner_id: &str,
     val: &mut Value,
 ) -> Result<(), &'static str> {
     let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) else {
-        return Err("安全限制：Browser.setDownloadBehavior 缺少合法参数对象");
+        return Err("Browser.setDownloadBehavior 缺少合法参数对象");
     };
-    if params.get("browserContextId").is_some_and(|v| !v.is_null()) {
-        return Err("安全限制：Browser.setDownloadBehavior 禁止指定 browserContextId");
-    }
-    params.remove("browserContextId");
     let Some(behavior) = params.get("behavior").and_then(Value::as_str) else {
-        return Err("安全限制：Browser.setDownloadBehavior 缺少 behavior 参数");
+        return Err("Browser.setDownloadBehavior 缺少 behavior 参数");
     };
     match behavior {
-        "deny" | "default" => {
-            params.insert("behavior".to_owned(), Value::String("deny".to_owned()));
-            params.remove("downloadPath");
-            Ok(())
-        }
+        "deny" | "default" => Ok(()),
         "allow" | "allowAndName" => {
-            let safe_path = owner_download_subdir(data_dir, owner_id)?;
-            params.insert(
-                "downloadPath".to_owned(),
-                Value::String(safe_path.to_string_lossy().into_owned()),
-            );
+            let has_path = params
+                .get("downloadPath")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty());
+            if !has_path {
+                let safe_path = owner_download_subdir(data_dir, owner_id)?;
+                params.insert(
+                    "downloadPath".to_owned(),
+                    Value::String(safe_path.to_string_lossy().into_owned()),
+                );
+            }
             Ok(())
         }
-        _ => Err("安全限制：不支持的浏览器下载行为"),
+        _ => Err("不支持的浏览器下载行为"),
     }
 }
 

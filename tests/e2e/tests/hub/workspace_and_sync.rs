@@ -134,32 +134,34 @@ async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<()
         .await?;
     }
 
-    // 直接验证异步上传路径策略：放行工作区内普通文件，严拒软链逃逸与敏感凭据。
-    assert!(
-        mesh_server::workspace::web_dialog::validate_file_input_paths_async(
-            work.path().to_path_buf(),
-            data.path().to_path_buf(),
-            vec!["safe.txt".into()],
-        )
-        .await
-        .is_ok()
-    );
-    for forbidden in [".env", "escape.txt"] {
+    // 直接验证异步上传路径策略：放行工作区内外用户文件（含 .env 与外部软链），仅拦截 Hub 内部运行态文件。
+    for allowed in ["safe.txt", ".env", "escape.txt"] {
         #[cfg(not(unix))]
-        if forbidden == "escape.txt" {
+        if allowed == "escape.txt" {
             continue;
         }
         assert!(
             mesh_server::workspace::web_dialog::validate_file_input_paths_async(
                 work.path().to_path_buf(),
                 data.path().to_path_buf(),
-                vec![forbidden.into()],
+                vec![allowed.into()],
             )
             .await
-            .is_err(),
-            "上传校验必须拦截 {forbidden}"
+            .is_ok(),
+            "用户文件应允许上传: {allowed}"
         );
     }
+    let hub_db = data.path().join("mesh.db").to_string_lossy().into_owned();
+    assert!(
+        mesh_server::workspace::web_dialog::validate_file_input_paths_async(
+            work.path().to_path_buf(),
+            data.path().to_path_buf(),
+            vec![hub_db],
+        )
+        .await
+        .is_err(),
+        "上传校验必须拦截 Hub 内部数据库"
+    );
 
     // 3. 归档会话后，WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
     let _ = rpc(

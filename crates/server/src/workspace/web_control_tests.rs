@@ -218,51 +218,43 @@ async fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths(
     assert!(expr.contains("dispatchEvent(new Event('change'"));
     assert!(expr.contains("sel\\\"1"));
 
-    // 工作区文件上传路径边界校验：拒绝越权与穿越，放行工作区内普通文件。
+    // 文件上传校验：放行工作区内外任意用户文件（含 .env 与 .git），仅拒绝目录、空清单或不存在文件。
     let root = std::env::temp_dir().join(format!("mesh-web-upload-test-{}", uuid::Uuid::new_v4()));
     let outside = std::env::temp_dir().join(format!("mesh-web-outside-{}", uuid::Uuid::new_v4()));
+    let hub_data = std::env::temp_dir().join(format!("mesh-web-hubdata-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&hub_data).unwrap();
     let ok_file = root.join("docs/a.txt");
-    let bad_file = outside.join("secret.txt");
+    let ext_file = outside.join("report.txt");
     std::fs::write(&ok_file, "ok").unwrap();
-    std::fs::write(&bad_file, "secret").unwrap();
+    std::fs::write(&ext_file, "external").unwrap();
+    std::fs::write(root.join(".env"), "KEY=1").unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "[core]").unwrap();
 
-    let validated =
-        validate_file_input_paths_async(root.clone(), outside.clone(), vec!["docs/a.txt".into()])
-            .await
-            .unwrap();
-    assert_eq!(validated.len(), 1);
-    for denied in [
-        vec!["../secret.txt".into()],
-        vec![bad_file.to_string_lossy().into_owned()],
-        vec!["docs".into()],
-        vec![],
+    for allowed in [
+        vec!["docs/a.txt".into()],
+        vec![ext_file.to_string_lossy().into_owned()],
+        vec![".env".into()],
+        vec![".git/config".into()],
     ] {
+        let validated = validate_file_input_paths_async(root.clone(), hub_data.clone(), allowed)
+            .await
+            .expect("用户文件应放行");
+        assert_eq!(validated.len(), 1);
+    }
+    for invalid in [vec!["docs".into()], vec!["missing.txt".into()], vec![]] {
         assert!(
-            validate_file_input_paths_async(root.clone(), outside.clone(), denied)
+            validate_file_input_paths_async(root.clone(), hub_data.clone(), invalid)
                 .await
                 .is_err()
         );
     }
 
-    // 敏感凭据与 `.git/` 内部文件即便在工作区内也必须被拦截。
-    std::fs::write(root.join(".env"), "SECRET=1").unwrap();
-    std::fs::create_dir_all(root.join(".git")).unwrap();
-    std::fs::write(root.join(".git/config"), "[core]").unwrap();
-    assert!(
-        validate_file_input_paths_async(root.clone(), outside.clone(), vec![".env".into()])
-            .await
-            .is_err()
-    );
-    assert!(
-        validate_file_input_paths_async(root.clone(), outside.clone(), vec![".git/config".into()])
-            .await
-            .is_err()
-    );
-
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&hub_data);
 }
 
 #[tokio::test]

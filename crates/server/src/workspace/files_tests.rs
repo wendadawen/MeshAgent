@@ -75,8 +75,7 @@ async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
     .await?;
     tokio::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3]).await?;
     tokio::fs::write(root.join("node_modules/pkg/a.js"), "hello_mesh").await?;
-    tokio::fs::write(root.join(".env"), "API_KEY=hello_mesh_secret").await?;
-    tokio::fs::write(root.join("server.key"), "hello_mesh_private_key").await?;
+    tokio::fs::write(root.join(".env"), "API_KEY=hello_mesh_env").await?;
 
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
     let top = fs.list_files(root, None).await?;
@@ -99,9 +98,19 @@ async fn lists_reads_searches_and_blocks_traversal() -> TestRes {
     assert_eq!(by_name[0].path, "src/main.rs");
     assert_eq!(by_name[0].line, None);
 
+    // 工作区搜索放开用户 .env 文件，同时继续跳过 node_modules。
     let by_content = fs.search_files(root, "hello_mesh").await?;
-    assert_eq!(by_content.len(), 1);
-    assert_eq!(by_content[0].line, Some(2));
+    assert!(
+        by_content
+            .iter()
+            .any(|m| m.path == "src/main.rs" && m.line == Some(2))
+    );
+    assert!(
+        by_content
+            .iter()
+            .any(|m| m.path == ".env" && m.line == Some(1))
+    );
+    assert!(by_content.iter().all(|m| !m.path.contains("node_modules")));
 
     let spaced = root.join(" 含空格 ");
     tokio::fs::create_dir(&spaced).await?;
@@ -146,29 +155,37 @@ async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
     )
     .await?;
     tokio::fs::write(root.join("sub/alpha_token_only.md"), "无正文关键词\n").await?;
-    // 敏感文件与指向工作区外的软链（文件与目录）必须持续拦截。
-    tokio::fs::write(root.join(".env"), "SECRET=alpha_token\n").await?;
-    tokio::fs::write(root.join("alpha_token.key"), "alpha_token").await?;
+    // 指向工作区外的软链（文件与目录）与 Hub 内部状态文件持续拦截；工作区自身 .env 可正常搜到。
+    let hub_data = TestDir::new("fs-unified-hub");
+    tokio::fs::create_dir_all(hub_data.path().join("secrets")).await?;
+    tokio::fs::write(
+        hub_data.path().join("secrets/alpha_token.txt"),
+        "alpha_token",
+    )
+    .await?;
+    tokio::fs::write(root.join(".env"), "ENV_VAL=alpha_token\n").await?;
     tokio::fs::write(outside.join("leak.rs"), "alpha_token_outside").await?;
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(outside.join("leak.rs"), root.join("alpha_token_link.rs"))?;
         std::os::unix::fs::symlink(outside.path(), root.join("alpha_token_dir"))?;
+        std::os::unix::fs::symlink(
+            hub_data.path().join("secrets/alpha_token.txt"),
+            root.join("hub_alpha_token.txt"),
+        )?;
     }
     // 大文件（超过单文件内容扫描上限）不读正文，但文件名仍可命中。
     let oversized = vec![b'a'; (MAX_SEARCH_FILE_BYTES as usize) + 128];
     tokio::fs::write(root.join("big_alpha_token.txt"), oversized).await?;
 
-    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    let fs = LocalFileSystem::with_data_dir(hub_data.path().to_path_buf());
     assert!(fs.search_files(root, "   ").await?.is_empty());
 
     let hits = fs.search_files(root, "ALPHA_TOKEN").await?;
-    // 不得泄露敏感文件或软链目标。
+    // 不得泄露 Hub 内部文件或工作区外软链目标；工作区内 .env 正常命中。
+    assert!(hits.iter().any(|m| m.path == ".env" && m.line == Some(1)));
     assert!(hits.iter().all(|m| {
-        !m.path.contains(".env")
-            && !m.path.ends_with(".key")
-            && !m.path.contains("link")
-            && !m.path.contains("leak")
+        !m.path.contains("hub_alpha_token") && !m.path.contains("link") && !m.path.contains("leak")
     }));
     // 所有文件名命中（line = None）必须严格排在所有内容命中（line = Some）之前。
     let first_content_idx = hits

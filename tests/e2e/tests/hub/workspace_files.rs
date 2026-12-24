@@ -189,7 +189,15 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     std::fs::write(project.join(".env"), "TEST_VALUE=fixture").map_err(|err| err.to_string())?;
     let hub_db = hub_dir.join("mesh.db").to_string_lossy().into_owned();
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-        for blocked in [".env", hub_db.as_str(), "../hub/mesh.db"] {
+        // 用户项目内 .env 可正常只读预览，仅 Hub 内部数据库与运行态受保护。
+        let env_file = rpc_expect!(
+            pool,
+            hub,
+            preview(&sid, ".env"),
+            Reply::WorkspaceFile(file) => file
+        );
+        assert_eq!(env_file.content, "TEST_VALUE=fixture");
+        for blocked in [hub_db.as_str(), "../hub/mesh.db"] {
             pairing::assert_remote_code(
                 pool,
                 hub,

@@ -447,82 +447,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_combined_rename_and_quoted_sensitive_sections() {
-        let repo = Path::new("/tmp/mesh-repo");
+    fn filters_hub_internal_sections_and_keeps_user_env_diff() {
         let data = Path::new("/tmp/mesh-data");
+        // 若仓库根碰巧位于 data_dir 内，Hub 内部 secrets 仍过滤；用户 .env 与普通源码正常保留。
         let raw = concat!(
-            "diff --cc .env\n",
+            "diff --cc secrets/hub.key\n",
             "index 111,222..333\n",
-            "+++ b/.env\n",
-            "++SECRET=leaked\n",
-            "diff --git a/my b/dir/.env b/safe.txt\n",
-            "rename from my b/dir/.env\n",
+            "+++ b/secrets/hub.key\n",
+            "++HUB_SECRET=leaked\n",
+            "diff --git a/my b/dir/secrets/token b/safe.txt\n",
+            "rename from secrets/token\n",
             "rename to safe.txt\n",
-            "--- a/my b/dir/.env\n",
+            "--- a/secrets/token\n",
             "+++ b/safe.txt\n",
-            "+SECRET=rename_leaked\n",
+            "+HUB_RENAME=leaked\n",
+            "diff --git a/.env b/.env\n",
+            "--- a/.env\n",
+            "+++ b/.env\n",
+            "+APP_ENV=dev\n",
             "diff --git a/src/lib.rs b/src/lib.rs\n",
             "--- a/src/lib.rs\n",
             "+++ b/src/lib.rs\n",
             "+pub fn ok() {}\n",
         )
         .to_owned();
-        let filtered = filter_sensitive_diff(&RepoPaths::new(repo, data), raw);
-        assert!(!filtered.contains("leaked"));
-        assert!(!filtered.contains("rename_leaked"));
+        let filtered = filter_sensitive_diff(&RepoPaths::new(data, data), raw);
+        assert!(!filtered.contains("HUB_SECRET=leaked"));
+        assert!(!filtered.contains("HUB_RENAME=leaked"));
+        assert!(filtered.contains("APP_ENV=dev"));
         assert!(filtered.contains("pub fn ok() {}"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn blocks_env_to_template_and_a_prefix_symlink_bypasses() {
+    fn blocks_a_prefix_symlink_pointing_to_hub_secrets_and_allows_user_env() {
         let base = std::env::temp_dir().join(format!("mesh-diff-sym-{}", uuid::Uuid::new_v4()));
         let data = base.join("hub_data");
-        // 场景 1：`.env` 为指向 `.env.example` 的软链，不得绕过敏感拦截泄露历史提交中的凭据。
-        let repo1 = base.join("repo1");
-        std::fs::create_dir_all(&repo1).expect("创建 repo1");
-        std::fs::write(repo1.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
-        std::os::unix::fs::symlink(repo1.join(".env.example"), repo1.join(".env"))
-            .expect("创建 .env 软链");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(data.join("secrets")).expect("创建 secrets");
+        std::fs::create_dir_all(repo.join("a")).expect("创建 repo/a");
+        std::fs::write(data.join("secrets/hub.key"), "HUB_SECRET=real\n").expect("写 hub.key");
+        std::fs::write(repo.join(".env"), "USER_ENV=ok\n").expect("写 .env");
+        std::fs::write(repo.join("a/ok.txt"), "ok\n").expect("写 ok.txt");
+        std::os::unix::fs::symlink(data.join("secrets/hub.key"), repo.join("a/link"))
+            .expect("创建指向 Hub 内部密钥的软链");
 
-        let paths1 = RepoPaths::new(&repo1, &data);
-        assert!(paths1.sensitive(".env"));
-        assert!(paths1.header_sensitive("a/.env", true));
-        assert!(paths1.header_sensitive("b/.env", true));
-        assert!(!paths1.sensitive(".env.example"));
-        let diff1 = concat!(
-            "diff --git a/.env b/.env\n",
-            "--- a/.env\n",
-            "+++ b/.env\n",
-            "-SECRET=old_committed_secret\n",
-            "+.env.example\n",
-            "diff --git a/src/ok.rs b/src/ok.rs\n",
-            "--- a/src/ok.rs\n",
-            "+++ b/src/ok.rs\n",
-            "+pub fn safe() {}\n",
-        )
-        .to_owned();
-        let out1 = filter_sensitive_diff(&paths1, diff1);
-        assert!(!out1.contains("old_committed_secret"));
-        assert!(out1.contains("pub fn safe() {}"));
-        let status1: Vec<_> = parse_porcelain_z(" M .env\0 M .env.example\0", &paths1)
-            .map(|e| e.path)
-            .collect();
-        assert_eq!(status1, vec![".env.example"]);
-
-        // 场景 2：仓库内真实目录 `a/` 下 `a/link -> ../.env`，原始路径不得误剥离 `a/` 前缀。
-        let repo2 = base.join("repo2");
-        std::fs::create_dir_all(repo2.join("a")).expect("创建 repo2/a");
-        std::fs::write(repo2.join(".env"), "SECRET=real\n").expect("写 .env");
-        std::fs::write(repo2.join("a/ok.txt"), "ok\n").expect("写 ok.txt");
-        std::os::unix::fs::symlink("../.env", repo2.join("a/link")).expect("创建 a/link 软链");
-
-        let paths2 = RepoPaths::new(&repo2, &data);
-        assert!(paths2.sensitive("a/link"));
-        assert!(paths2.header_sensitive("a/a/link", true));
-        assert!(paths2.header_sensitive("b/a/link", true));
-        assert!(!paths2.sensitive("a/ok.txt"));
-        let diff2 = concat!(
+        let paths = RepoPaths::new(&repo, &data);
+        assert!(paths.sensitive("a/link"));
+        assert!(paths.header_sensitive("a/a/link", true));
+        assert!(paths.header_sensitive("b/a/link", true));
+        assert!(!paths.sensitive(".env"));
+        assert!(!paths.sensitive("a/ok.txt"));
+        let diff = concat!(
             "diff --cc a/link\n",
             "++SECRET_CC\n",
             "diff --git a/safe.txt b/a/link\n",
@@ -539,32 +515,35 @@ mod tests {
             "+ok_change\n",
         )
         .to_owned();
-        let out2 = filter_sensitive_diff(&paths2, diff2);
-        assert!(!out2.contains("SECRET_CC"));
-        assert!(!out2.contains("SECRET_RENAME"));
-        assert!(!out2.contains("SECRET_DIRECT"));
-        assert!(out2.contains("ok_change"));
-        let status2: Vec<_> =
-            parse_porcelain_z(" M a/link\0R  safe.txt\0a/link\0 M a/ok.txt\0", &paths2)
-                .map(|e| e.path)
-                .collect();
-        assert_eq!(status2, vec!["a/ok.txt"]);
+        let out = filter_sensitive_diff(&paths, diff);
+        assert!(!out.contains("SECRET_CC"));
+        assert!(!out.contains("SECRET_RENAME"));
+        assert!(!out.contains("SECRET_DIRECT"));
+        assert!(out.contains("ok_change"));
+        let status: Vec<_> = parse_porcelain_z(
+            " M a/link\0R  safe.txt\0a/link\0 M .env\0 M a/ok.txt\0",
+            &paths,
+        )
+        .map(|e| e.path)
+        .collect();
+        assert_eq!(status, vec![".env", "a/ok.txt"]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn quoted_headers_are_decoded_but_hunk_lines_are_not_paths() {
-        let paths = RepoPaths::new(Path::new("."), Path::new(""));
+    fn quoted_headers_are_decoded_and_invalid_octal_headers_are_filtered() {
+        let data = Path::new("/tmp/mesh-quoted-data");
+        let paths = RepoPaths::new(data, data);
         let raw = concat!(
             "diff --git \"a/strange\\t\\\" b/ok\" \"b/strange\\t\\\" b/ok\"\n",
-            "@@ -1 +1 @@\n--- a/.env\n+++ b/.env\n",
-            "diff --git a/ok \"b/\\056env\"\n+secret\n",
+            "@@ -1 +1 @@\n--- a/secrets/hub.key\n+++ b/secrets/hub.key\n",
+            "diff --git a/ok \"b/\\163ecrets/hub.key\"\n+hub_secret\n",
             "diff --git \"a/\\377\" b/other\n+invalid\n",
         );
         let filtered = filter_sensitive_diff(&paths, raw.to_owned());
-        assert!(filtered.contains("+++ b/.env"));
-        assert!(!filtered.contains("secret"));
+        assert!(filtered.contains("+++ b/secrets/hub.key"));
+        assert!(!filtered.contains("hub_secret"));
         assert!(!filtered.contains("invalid"));
     }
 }

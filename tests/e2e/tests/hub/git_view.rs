@@ -118,10 +118,12 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
 
     assert!(!dirty_files.is_empty());
     assert!(
-        dirty_files
-            .iter()
-            .all(|f| !f.path.ends_with(".env") && f.path != "alias.txt"),
-        "敏感文件或指向 Hub 数据目录的软链接不应出现在未提交列表: {dirty_files:?}"
+        dirty_files.iter().any(|f| f.path == ".env"),
+        "用户项目内 .env 应正常显示在未提交列表: {dirty_files:?}"
+    );
+    assert!(
+        dirty_files.iter().all(|f| f.path != "alias.txt"),
+        "指向 Hub 数据目录的软链接不应出现在未提交列表: {dirty_files:?}"
     );
 
     let expectations: &[(&str, bool, &str, &str, &[&str])] = &[
@@ -218,7 +220,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         }
     }
 
-    // 全部未提交差异不得泄露敏感文件，但应包含普通改动
+    // 全部未提交差异不得泄露 Hub 内部文件，但正常包含用户普通与 .env 改动
     let all_diff = rpc_expect!(
         &pool,
         "gitview",
@@ -233,7 +235,8 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         Reply::WorkspaceGitDiff { diff, .. } => diff
     );
     assert!(all_diff.contains("+root-v2") && all_diff.contains("+sub-v2"));
-    assert!(!all_diff.contains("ROOT_SECRET") && !all_diff.contains("SUB_SECRET"));
+    assert!(all_diff.contains("ROOT_SECRET=leaked"));
+    assert!(!all_diff.contains("HUB_SECRET=leaked"));
 
     let clean = rpc(
         &pool,
@@ -253,28 +256,38 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         "已跟踪且无改动的文件不能被当作新增文件"
     );
 
-    // 单文件请求敏感路径（含仓库根软链接逃逸）必须被拒绝
-    let mut sensitive_paths = vec![".env", "子目录 app/.env"];
+    // 用户 .env 单文件 diff 正常放行；指向 Hub 数据目录的软链接依然拒绝
+    let env_diff = rpc_expect!(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitDiff {
+            session_id: sid.clone(),
+            path: Some(".env".into()),
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: true,
+            base_sha: None,
+            head_sha: None,
+        },
+        Reply::WorkspaceGitDiff { diff, .. } => diff
+    );
+    assert!(env_diff.contains("+ROOT_SECRET=leaked"));
     #[cfg(unix)]
-    sensitive_paths.push("alias.txt");
-    for sensitive in sensitive_paths {
-        pairing::assert_remote_code(
-            &pool,
-            "gitview",
-            Command::WorkspaceGitDiff {
-                session_id: sid.clone(),
-                path: Some(sensitive.into()),
-                scope: mesh_protocol::GitDiffScope::Unstaged,
-                path_in_repo: true,
-                base_sha: None,
-                head_sha: None,
-            },
-            ErrorCode::FileAccessDenied,
-        )
-        .await?;
-    }
+    pairing::assert_remote_code(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitDiff {
+            session_id: sid.clone(),
+            path: Some("alias.txt".into()),
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: true,
+            base_sha: None,
+            head_sha: None,
+        },
+        ErrorCode::FileAccessDenied,
+    )
+    .await?;
 
-    // 提交详情在子目录会话下也应正确列出含中文与空格的文件并过滤敏感文件
+    // 提交详情在子目录会话下正确列出含中文、空格与 .env 的文件
     let head = commits.first().ok_or("缺少初始提交")?;
     let detail = rpc_expect!(
         &pool,
@@ -292,10 +305,9 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             .iter()
             .any(|f| f.path == "子目录 app/中文 说明.txt")
     );
-    assert!(detail.files.iter().all(|f| !f.path.ends_with(".env")));
-    assert!(!detail.diff.contains("ROOT_SECRET"));
+    assert!(detail.files.iter().any(|f| f.path == ".env"));
 
-    // 提交详情按单文件精确拉取应返回该文件 diff 并持续拦截敏感路径
+    // 提交详情按单文件精确拉取应返回该文件 diff，用户 .env 同样可读
     let single = rpc_expect!(
         &pool,
         "gitview",
@@ -319,7 +331,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     ] {
         assert!(!single.diff.contains(other), "单文件回包混入了 {other}");
     }
-    pairing::assert_remote_code(
+    let env_commit = rpc_expect!(
         &pool,
         "gitview",
         Command::WorkspaceGitCommit {
@@ -327,9 +339,9 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             sha: head.sha.clone(),
             path: Some(".env".into()),
         },
-        ErrorCode::FileAccessDenied,
-    )
-    .await?;
+        Reply::WorkspaceGitCommit(detail) => detail
+    );
+    assert!(env_commit.diff.contains("+ROOT_SECRET=old"));
 
     // 非 Git 目录保持原契约：git_graph 报 Workspace 错误，git_diff 返回空差异
     let non_git_dir = tmp.path().join("非仓库 目录");

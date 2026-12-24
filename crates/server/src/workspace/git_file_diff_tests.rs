@@ -207,13 +207,17 @@ async fn subdir_cwd_resolves_same_name_deleted_files_and_annotates_single_file_s
 }
 
 #[tokio::test]
-async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rename_patch()
+async fn single_file_diff_blocks_hub_internal_rename_and_preserves_incremental_rename_patch()
 -> Result<(), WorkspaceError> {
     let dir = TestDir::new("git-diff-rename");
     let root = dir.path();
     git(root, &["init"]);
-    std::fs::write(root.join(".env"), "API_KEY=secret_val_1\nLINE=2\n")
-        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::create_dir_all(root.join("secrets")).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(
+        root.join("secrets/hub.key"),
+        "HUB_KEY=secret_val_1\nLINE=2\n",
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     std::fs::write(
         root.join("before.rs"),
         "pub fn calc() -> i32 {\n    10\n}\npub fn stay() -> i32 {\n    99\n}\n",
@@ -224,9 +228,9 @@ async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rena
         .await
         .ok_or_else(|| WorkspaceError::Git("missing base sha".into()))?;
 
-    // 1) 工作区暂存重命名：.env -> exported.txt（并附带未暂存修改），各 scope 查询均须返回 FileAccessDenied。
-    git(root, &["mv", ".env", "exported.txt"]);
-    std::fs::write(root.join("exported.txt"), "API_KEY=secret_val_1\nLINE=3\n")
+    // 1) 工作区暂存重命名：Hub 内部 secrets/hub.key -> exported.txt 须拦截；普通源码重命名保留增量补丁。
+    git(root, &["mv", "secrets/hub.key", "exported.txt"]);
+    std::fs::write(root.join("exported.txt"), "HUB_KEY=secret_val_1\nLINE=3\n")
         .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     git(root, &["mv", "before.rs", "after.rs"]);
     std::fs::write(
@@ -236,7 +240,7 @@ async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rena
     .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     git(root, &["add", "after.rs"]);
 
-    let ops = LocalGitOps::with_data_dir(PathBuf::new());
+    let ops = LocalGitOps::with_data_dir(root.to_path_buf());
     for scope in [
         GitDiffScope::Auto,
         GitDiffScope::Staged,
@@ -256,11 +260,11 @@ async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rena
                 .await,
                 Err(WorkspaceError::FileAccessDenied(_))
             ),
-            "scope {scope:?} 必须拦截敏感文件重命名"
+            "scope {scope:?} 必须拦截 Hub 内部文件重命名"
         );
     }
 
-    // 非敏感暂存重命名应返回真实增量 rename 补丁而非全量新增。
+    // 非 Hub 内部暂存重命名应返回真实增量 rename 补丁而非全量新增。
     let staged_rename = ops
         .git_diff(
             root,
@@ -275,7 +279,7 @@ async fn single_file_diff_blocks_sensitive_rename_and_preserves_incremental_rena
     assert!(staged_rename.diff.contains("rename to after.rs"));
     assert!(staged_rename.diff.contains("-    10\n+    20"));
 
-    // 2) 提交后通过 TurnCommit / LastCommit 查询：敏感重命名继续拒绝，普通重命名继续保留增量补丁。
+    // 2) 提交后通过 TurnCommit / LastCommit 查询：Hub 内部重命名继续拒绝，普通重命名继续保留增量补丁。
     git(root, &["add", "exported.txt"]);
     git_commit_staged(root, "commit renames");
     let head_sha = read_head_sha(root)

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use mesh_protocol::{Event, WebDialogKind, WebFileChooserMode, WebSelectOption};
 use serde_json::{Value, json};
 
-use crate::workspace::external_files::PathPolicy;
+use crate::workspace::external_files::{PathPolicy, expand_tilde_path, is_absolute_path_str};
 use crate::workspace::traits::WorkspaceError;
 
 /// 单次文件选择允许回填的最大文件数量。
@@ -194,17 +194,6 @@ pub fn build_apply_select_expr(selector_id: &str, indices: &[u32]) -> String {
     )
 }
 
-fn has_git_dir_component(path: &Path) -> bool {
-    path.components().any(|c| {
-        let seg = c.as_os_str();
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            seg.eq_ignore_ascii_case(".git")
-        } else {
-            seg == ".git"
-        }
-    })
-}
-
 fn validate_paths_with_policy(
     workspace_root: &Path,
     data_dir: &Path,
@@ -218,46 +207,42 @@ fn validate_paths_with_policy(
             "单次最多上传 {MAX_UPLOAD_FILES} 个文件"
         )));
     }
-    let root_canon = workspace_root
-        .canonicalize()
-        .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?;
     let policy = PathPolicy::new(data_dir);
+    let mut root_canon: Option<PathBuf> = None;
     let mut resolved = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
             return Err(WorkspaceError::InvalidPath("文件路径无效".into()));
         }
-        let candidate = Path::new(trimmed);
-        let joined: PathBuf = if candidate.is_absolute() {
-            candidate.to_path_buf()
+        let joined: PathBuf = if is_absolute_path_str(trimmed) {
+            expand_tilde_path(trimmed)?
         } else {
-            root_canon.join(candidate)
+            let root = match root_canon.as_ref() {
+                Some(path) => path,
+                None => {
+                    let canon = workspace_root
+                        .canonicalize()
+                        .map_err(|e| WorkspaceError::InvalidPath(format!("工作区目录无效: {e}")))?;
+                    root_canon.insert(canon)
+                }
+            };
+            root.join(trimmed)
         };
-        if joined.to_str().is_none()
-            || has_git_dir_component(&joined)
-            || policy.is_sensitive(&joined)
-        {
+        if joined.to_str().is_none() || policy.is_sensitive_before_canonicalize(&joined) {
             return Err(WorkspaceError::InvalidPath(
-                "安全限制：禁止上传敏感凭据、.git 内部或非法路径文件".into(),
+                "禁止上传 Hub 内部运行态文件或非法路径".into(),
             ));
         }
         let canon = joined
             .canonicalize()
             .map_err(|_| WorkspaceError::InvalidPath(format!("文件不存在或无法访问: {trimmed}")))?;
         let Some(canon_str) = canon.to_str() else {
-            return Err(WorkspaceError::InvalidPath(
-                "安全限制：拒绝非 UTF-8 文件路径".into(),
-            ));
+            return Err(WorkspaceError::InvalidPath("拒绝非 UTF-8 文件路径".into()));
         };
-        if has_git_dir_component(&canon) || policy.is_sensitive(&canon) {
+        if policy.is_sensitive(&canon) {
             return Err(WorkspaceError::InvalidPath(
-                "安全限制：禁止上传敏感凭据或 .git 内部文件".into(),
-            ));
-        }
-        if !canon.starts_with(&root_canon) {
-            return Err(WorkspaceError::InvalidPath(
-                "安全限制：仅允许上传工作区目录内的文件".into(),
+                "禁止上传 Hub 内部运行态文件".into(),
             ));
         }
         if !canon.is_file() {
@@ -270,7 +255,7 @@ fn validate_paths_with_policy(
     Ok(resolved)
 }
 
-/// 异步校验待上传文件路径（卸载 `canonicalize` 至阻塞池，并接入含 `data_dir` 的完整 `PathPolicy`）。
+/// 异步校验待上传文件路径（放开宿主机任意用户文件，仅拦截 Hub 内部运行态路径）。
 pub async fn validate_file_input_paths_async(
     workspace_root: PathBuf,
     data_dir: PathBuf,

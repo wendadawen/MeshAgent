@@ -195,7 +195,7 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
         ),
         (
             6,
-            json!({"id": 6, "method": "Target.createTarget", "params": {"url": "file:///etc/passwd"}}),
+            json!({"id": 6, "method": "Target.createTarget", "params": {"url": "javascript:alert(1)"}}),
             "invalid_navigate_url",
         ),
     ] {
@@ -215,9 +215,9 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
         );
     }
 
-    // 代理层必须拦截 file:/// 与 chrome:// 导航及开页。
+    // 代理层放行 file:/// 本地页面导航，同时继续拒绝 chrome:// 等内部协议。
     ws_a.send(Message::Text(
-        json!({"id": 7, "method": "Page.navigate", "params": {"url": "file:///etc/passwd"}})
+        json!({"id": 7, "method": "Page.navigate", "params": {"url": "file:///Users/demo/page.html"}})
             .to_string()
             .into(),
     ))
@@ -229,7 +229,7 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
         .expect("msg")
         .expect("ok");
     let v7: serde_json::Value = serde_json::from_str(&r7.into_text().expect("txt")).expect("json");
-    assert_eq!(v7["error"]["data"]["reason"], "invalid_navigate_url");
+    assert!(v7.get("result").is_some(), "file:// 导航应放行: {v7}");
 
     ws_b.send(Message::Text(
         json!({"id": 8, "method": "Target.createTarget", "params": {"url": "chrome://settings"}})

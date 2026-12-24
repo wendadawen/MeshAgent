@@ -373,10 +373,10 @@ mod tests {
         assert!(!clean.git_ignored);
         assert_eq!(clean.git_path, None);
 
-        // 敏感 .env 绝不暴露脏状态或 git_path
+        // 用户 .env 正常展示 Git 修改状态与仓库相对路径，不再人为隐藏
         let env_file = by_name(".env");
-        assert_eq!(env_file.git_status, None);
-        assert_eq!(env_file.git_path, None);
+        assert_eq!(env_file.git_status.as_deref(), Some("M"));
+        assert_eq!(env_file.git_path.as_deref(), Some("sub/.env"));
 
         // 2) 展开未跟踪目录 new_mod：内部非忽略文件继承 U，忽略日志置灰且不标 U
         let new_mod_entries = fs
@@ -472,12 +472,12 @@ mod tests {
         std::fs::write(submod.join("cache.tmp"), "x\n").expect("写 cache.tmp");
         #[cfg(unix)]
         {
+            let hub_secrets = tmp.path().join("hub_data/secrets");
+            std::fs::create_dir_all(&hub_secrets).expect("创建 hub_data/secrets");
+            std::fs::write(hub_secrets.join("hub.key"), "HUB_KEY=1\n").expect("写 hub.key");
             std::fs::create_dir_all(submod.join("a")).expect("创建 a");
-            std::fs::create_dir_all(submod.join("s")).expect("创建 s");
-            std::fs::write(submod.join("s/.env"), "SECRET=2\n").expect("写 s/.env");
-            std::fs::remove_file(submod.join(".env")).expect("删 .env");
-            std::os::unix::fs::symlink(".env.example", submod.join(".env")).expect(".env 软链");
-            std::os::unix::fs::symlink("../s/.env", submod.join("a/link")).expect("a/link 软链");
+            std::os::unix::fs::symlink(hub_secrets.join("hub.key"), submod.join("a/hub_link"))
+                .expect("a/hub_link 软链");
         }
 
         let sub_entries = fs
@@ -497,14 +497,14 @@ mod tests {
         assert!(tmp_f.git_ignored);
         #[cfg(unix)]
         {
-            let env_entry = sub_entries.iter().find(|e| e.name == ".env").expect(".env");
-            assert_eq!(env_entry.git_status, None);
             let a_entries = fs
                 .list_files(&outer, Some("submod/a"))
                 .await
                 .expect("列出 submod/a");
-            let link = a_entries.iter().find(|e| e.name == "link").expect("link");
-            assert_eq!(link.git_status, None);
+            assert!(
+                a_entries.iter().all(|e| e.name != "hub_link"),
+                "指向 Hub 内部密钥的软链应隐藏"
+            );
         }
     }
 }

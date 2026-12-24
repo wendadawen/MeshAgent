@@ -22,54 +22,59 @@ fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
 }
 
 #[test]
-fn forbidden_methods_block_shared_network_cookie_and_cache_ops() {
+fn forbidden_methods_only_block_browser_crash_and_isolation_bypass() {
     for method in super::policy::FORBIDDEN_METHODS {
         assert!(is_globally_forbidden_method(method), "应禁止 {method}");
     }
-    assert!(is_globally_forbidden_method("Storage.getCookies"));
+    assert!(is_globally_forbidden_method("Browser.close"));
+    assert!(is_globally_forbidden_method(
+        "Target.exposeDevToolsProtocol"
+    ));
+    for allowed in [
+        "Storage.getCookies",
+        "Network.getCookies",
+        "Fetch.enable",
+        "IO.read",
+        "Page.setDownloadBehavior",
+        "Browser.grantPermissions",
+    ] {
+        assert!(!is_globally_forbidden_method(allowed), "应放行 {allowed}");
+    }
 }
 
 #[test]
-fn download_behavior_rewrites_default_rejects_context_id_and_isolates_owners() {
+fn download_behavior_preserves_explicit_paths_and_defaults_missing_path_to_owner_dir() {
     let dir = std::env::temp_dir().join(format!("mesh-dl-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
 
-    // default 改写为 deny 并移除 downloadPath。
+    // default / deny 原样放行。
     let mut def = json!({
         "id": 1,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "default", "downloadPath": "/tmp/escape"}
+        "params": {"behavior": "default"}
     });
     sanitize_download_behavior(&dir, "sess-a", &mut def).expect("default ok");
-    assert_eq!(def["params"]["behavior"], "deny");
-    assert!(def["params"].get("downloadPath").is_none());
+    assert_eq!(def["params"]["behavior"], "default");
 
-    // 非空 browserContextId 拒绝；null browserContextId 移除。
-    let mut with_ctx = json!({
+    // 显式指定 downloadPath 时原样保留。
+    let mut explicit = json!({
         "id": 2,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "deny", "browserContextId": "other-ctx"}
+        "params": {"behavior": "allowAndName", "downloadPath": "/tmp/custom-downloads"}
     });
-    assert!(sanitize_download_behavior(&dir, "sess-a", &mut with_ctx).is_err());
+    sanitize_download_behavior(&dir, "sess-a", &mut explicit).expect("explicit ok");
+    assert_eq!(explicit["params"]["downloadPath"], "/tmp/custom-downloads");
 
-    let mut with_null_ctx = json!({
-        "id": 3,
-        "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "deny", "browserContextId": null}
-    });
-    sanitize_download_behavior(&dir, "sess-a", &mut with_null_ctx).expect("null ctx ok");
-    assert!(with_null_ctx["params"].get("browserContextId").is_none());
-
-    // allow/allowAndName 按 owner_id 派生隔离私有子目录。
+    // 未指定 downloadPath 时按 owner_id 补齐默认隔离下载目录。
     let mut allow_a = json!({
         "id": 4,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "allowAndName", "downloadPath": "/etc"}
+        "params": {"behavior": "allowAndName"}
     });
     let mut allow_b = json!({
         "id": 5,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "allow", "downloadPath": "/etc"}
+        "params": {"behavior": "allow"}
     });
     sanitize_download_behavior(&dir, "sess-a", &mut allow_a).expect("allow a");
     sanitize_download_behavior(&dir, "sess-b", &mut allow_b).expect("allow b");
@@ -496,29 +501,55 @@ async fn rewrites_normalized_urls_blocks_page_fetch_io_load_resource_and_detache
     assert_eq!(create["params"]["url"], "https://example.com/docs");
     guard.pending_create_ids.clear();
 
-    // 2) 页面级直连与 flattened 页级会话均必须拦截 Fetch.*、Network.loadNetworkResource、IO.*。
-    for forbidden in [
+    // 2) 页面级直连与 flattened 页级会话均放行常规调试接口（Fetch.*、Network.*、IO.*、Storage.*），
+    // 并允许 file:// 本地页面导航。
+    for allowed in [
         "Fetch.enable",
         "Fetch.fulfillRequest",
         "Network.loadNetworkResource",
         "IO.read",
         "IO.resolveBlob",
+        "Storage.getCookies",
     ] {
-        let mut page_msg = json!({ "id": 10, "method": forbidden, "params": {} });
-        let err =
-            inspect_client_cdp_command(&mgr, "sess-a", forbidden, &mut page_msg, "t-a", &mut guard)
+        let mut page_msg = json!({ "id": 10, "method": allowed, "params": {} });
+        assert!(
+            inspect_client_cdp_command(&mgr, "sess-a", allowed, &mut page_msg, "t-a", &mut guard)
                 .await
-                .expect("page ws must block");
-        assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
+                .is_none(),
+            "page ws should allow {allowed}"
+        );
 
         let mut flat_msg =
-            json!({ "id": 11, "sessionId": "sid-a", "method": forbidden, "params": {} });
-        let flat_err =
-            inspect_client_cdp_command(&mgr, "sess-a", forbidden, &mut flat_msg, "", &mut guard)
+            json!({ "id": 11, "sessionId": "sid-a", "method": allowed, "params": {} });
+        assert!(
+            inspect_client_cdp_command(&mgr, "sess-a", allowed, &mut flat_msg, "", &mut guard)
                 .await
-                .expect("flattened page session must block");
-        assert_eq!(flat_err["error"]["data"]["reason"], "browser_method_denied");
+                .is_none(),
+            "flattened page session should allow {allowed}"
+        );
     }
+
+    let mut file_nav = json!({
+        "id": 12,
+        "method": "Page.navigate",
+        "params": { "url": "file:///Users/alice/demo.html#sec" }
+    });
+    assert!(
+        inspect_client_cdp_command(
+            &mgr,
+            "sess-a",
+            "Page.navigate",
+            &mut file_nav,
+            "t-a",
+            &mut guard,
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(
+        file_nav["params"]["url"],
+        "file:///Users/alice/demo.html#sec"
+    );
 
     // 3) 非 waitingForDebugger 的跨会话 Target.attachedToTarget 只要 sessionId 非空也必须无条件回发 Target.detachFromTarget。
     let foreign_attach = json!({

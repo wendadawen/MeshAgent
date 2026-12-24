@@ -38,12 +38,15 @@ async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_sec
         .map_err(|e| e.detail)?;
     assert_eq!(abs_ok.path, parent_rel.path);
 
-    // 4. 指向项目外非敏感文件的合法工作区内软链正常放行，且保留不含 `..` 的工作区相对 display_path；指向敏感凭据或多跳软链环一律拦截
+    // 4. 指向项目外用户文件（含 .env 与私钥）的软链与路径全部放行；指向 Hub 内部运行态或软链环一律拦截
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(external.join("p900_exec.py"), project.join("ext-link.py"))?;
         std::os::unix::fs::symlink(&external, project.join(".agents"))?;
-        std::os::unix::fs::symlink(external.join("id_ed25519"), project.join("key-link.txt"))?;
+        std::os::unix::fs::symlink(
+            data_dir.join("secrets/hub.key"),
+            project.join("hub-link.txt"),
+        )?;
         let sym_ok = resolve_file_with_root(&project, &data_dir, "ext-link.py")
             .await
             .map_err(|e| e.detail)?;
@@ -56,10 +59,10 @@ async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_sec
         assert_eq!(dir_sym_ok.path, parent_rel.path);
         assert_eq!(dir_sym_ok.display_path, ".agents/p900_exec.py");
 
-        let sym_err = resolve_file_with_root(&project, &data_dir, "key-link.txt")
+        let sym_err = resolve_file_with_root(&project, &data_dir, "hub-link.txt")
             .await
             .err()
-            .ok_or("指向私钥的软链必须被拦截")?;
+            .ok_or("指向 Hub 内部密钥的软链必须被拦截")?;
         assert_eq!(sym_err.code, ErrorCode::FileAccessDenied);
 
         tokio::fs::create_dir_all(project.join("loop_a")).await?;
@@ -74,17 +77,17 @@ async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_sec
         assert_eq!(loop_err.code, ErrorCode::InvalidInput);
     }
 
-    for blocked in [
-        ".env",
-        "../../shared/id_ed25519",
-        "../../hub-data/secrets/hub.key",
-    ] {
-        let err = resolve_file_with_root(&project, &data_dir, blocked)
+    for allowed in [".env", "../../shared/id_ed25519"] {
+        resolve_file_with_root(&project, &data_dir, allowed)
             .await
-            .err()
-            .ok_or_else(|| format!("敏感路径必须被拦截: {blocked}"))?;
-        assert_eq!(err.code, ErrorCode::FileAccessDenied);
+            .map_err(|e| format!("用户文件应放行 {allowed}: {}", e.detail))?;
     }
+
+    let hub_err = resolve_file_with_root(&project, &data_dir, "../../hub-data/secrets/hub.key")
+        .await
+        .err()
+        .ok_or("Hub 内部路径必须被拦截")?;
+    assert_eq!(hub_err.code, ErrorCode::FileAccessDenied);
 
     for invalid in ["", "a\0b"] {
         let err = resolve_file_with_root(&project, &data_dir, invalid)

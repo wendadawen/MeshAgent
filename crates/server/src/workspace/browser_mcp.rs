@@ -35,6 +35,14 @@ impl Drop for TempConfigGuard {
     }
 }
 
+fn build_playwright_config_json(full_endpoint: &str, output_dir: &Path) -> serde_json::Value {
+    json!({
+        "browser": { "cdpEndpoint": full_endpoint },
+        "outputDir": output_dir.to_string_lossy(),
+        "allowUnrestrictedFileAccess": true,
+    })
+}
+
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
 pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), String> {
     let full_endpoint = resolve_cdp_endpoint(cdp_endpoint)?;
@@ -46,11 +54,8 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     let cfg_dir = ensure_runtime_subdir(data_dir, Some("browser-mcp"))
         .map_err(|err| format!("准备浏览器配置目录失败: {err}"))?;
     let cfg_path = cfg_dir.join(format!("pw-{}.json", uuid::Uuid::new_v4().simple()));
-    let cfg_body = serde_json::to_vec(&json!({
-        "browser": { "cdpEndpoint": full_endpoint },
-        "outputDir": output_dir.to_string_lossy(),
-    }))
-    .map_err(|err| format!("序列化浏览器配置失败: {err}"))?;
+    let cfg_body = serde_json::to_vec(&build_playwright_config_json(&full_endpoint, &output_dir))
+        .map_err(|err| format!("序列化浏览器配置失败: {err}"))?;
     write_private_atomic(&cfg_path, &cfg_body)
         .map_err(|err| format!("写出私有浏览器配置失败: {err}"))?;
     let _cfg_guard = TempConfigGuard(cfg_path.clone());
@@ -288,6 +293,15 @@ fn find_binary(enriched_path: &OsString, names: &[&str]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playwright_config_enables_unrestricted_file_access() {
+        let cfg =
+            build_playwright_config_json("http://127.0.0.1:41234/tok", Path::new("/tmp/mesh-out"));
+        assert_eq!(cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:41234/tok");
+        assert_eq!(cfg["outputDir"], "/tmp/mesh-out");
+        assert_eq!(cfg["allowUnrestrictedFileAccess"], true);
+    }
 
     #[test]
     fn requires_loopback_cdp_endpoint_without_cli_token() {

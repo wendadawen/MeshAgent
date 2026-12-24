@@ -39,12 +39,29 @@ pub(super) fn normalize_loopback_ws_url(raw: &str) -> Result<String, WorkspaceEr
     Ok(format!("ws://{host_part}:{port}{path}"))
 }
 
-/// 校验并规范化浏览器导航网址（支持任意 `http://` / `https://` 与裸域名自动补全，严禁 `file://` / `javascript:` / `chrome://`）。
+/// 校验并规范化浏览器导航网址（放行 `http://`、`https://`、`file://`、`about:blank`、本机绝对路径与裸域名自动补全）。
 pub(super) fn validate_cdp_navigate_url(raw: &str) -> Result<String, WorkspaceError> {
     use tokio_tungstenite::tungstenite::http::Uri;
 
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || has_forbidden_ctrl_or_ws(trimmed) {
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(WorkspaceError::InvalidPath("导航地址无效".into()));
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".to_owned());
+    }
+    if trimmed.starts_with('/') {
+        return Ok(format!("file://{}", trimmed.replace(' ', "%20")));
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        if rest.is_empty() {
+            return Err(WorkspaceError::InvalidPath("本地文件地址缺少路径".into()));
+        }
+        return Ok(format!("file://{}", rest.replace(' ', "%20")));
+    }
+    if has_forbidden_ctrl_or_ws(trimmed) {
         return Err(WorkspaceError::InvalidPath("导航地址无效".into()));
     }
     let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
@@ -71,7 +88,7 @@ pub(super) fn validate_cdp_navigate_url(raw: &str) -> Result<String, WorkspaceEr
         let scheme = uri.scheme_str().unwrap_or("");
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return Err(WorkspaceError::InvalidPath(
-                "仅允许访问 http:// 或 https:// 网址".into(),
+                "仅支持访问 http://、https://、file:// 或 about:blank 网址".into(),
             ));
         }
         if uri.host().is_none_or(str::is_empty) {
@@ -366,7 +383,19 @@ mod tests {
             validate_cdp_navigate_url("example.com/?next=https://foo.test").ok(),
             Some("https://example.com/?next=https://foo.test".to_owned())
         );
-        assert!(validate_cdp_navigate_url("file:///etc/passwd").is_err());
+        assert_eq!(
+            validate_cdp_navigate_url("file:///Users/alice/my doc/index.html#sec").ok(),
+            Some("file:///Users/alice/my%20doc/index.html#sec".to_owned())
+        );
+        assert_eq!(
+            validate_cdp_navigate_url("/Users/alice/demo.html").ok(),
+            Some("file:///Users/alice/demo.html".to_owned())
+        );
+        assert_eq!(
+            validate_cdp_navigate_url("about:blank").ok(),
+            Some("about:blank".to_owned())
+        );
+        assert!(validate_cdp_navigate_url("file://").is_err());
         assert!(validate_cdp_navigate_url("javascript:alert(1)").is_err());
         assert!(validate_cdp_navigate_url("javascript:123").is_err());
         assert!(validate_cdp_navigate_url("chrome://settings").is_err());

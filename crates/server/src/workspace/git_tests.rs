@@ -101,8 +101,7 @@ fn parse_repo_root_output_handles_worktree_and_non_worktree() {
 }
 
 #[test]
-fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive() {
-    let repo = Path::new("/tmp/mesh-repo");
+fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_hub_internals() {
     let data = Path::new("/tmp/mesh-data");
     let raw = concat!(
         " M README.md\0",
@@ -111,11 +110,12 @@ fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive()
         "旧 名字.txt\0",
         " M 子目录 app/a -> b.txt\0",
         "R  safe.txt\0",
-        ".env\0",
+        "secrets/hub.key\0",
         "?? 子目录 app/未跟踪 笔记.txt\0",
         "?? 子目录 app/.env\0",
+        "?? secrets/token.txt\0",
     );
-    let parsed = git_graph::parse_status_files_z(raw, &RepoPaths::new(repo, data));
+    let parsed = git_graph::parse_status_files_z(raw, &RepoPaths::new(data, data));
     assert_eq!(
         parsed
             .iter()
@@ -128,6 +128,7 @@ fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive()
             ("子目录 app/新 名字.txt", "M", false),
             ("子目录 app/a -> b.txt", "M", false),
             ("子目录 app/未跟踪 笔记.txt", "?", false),
+            ("子目录 app/.env", "?", false),
         ]
     );
 }
@@ -193,49 +194,48 @@ fn commit_rename_and_copy_preserve_exact_destination_names() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
+async fn load_git_diff_blocks_hub_symlink_and_reads_user_env_and_special_filenames() {
     let base = TestDir::new("graph-diff");
     let repo = base.join("repo");
     let data = base.join("hub_data");
     std::fs::create_dir_all(repo.join("docs")).expect("创建 docs");
-    std::fs::create_dir_all(repo.join("sub")).expect("创建 sub");
     std::fs::create_dir_all(repo.join("a")).expect("创建 a");
+    std::fs::create_dir_all(data.join("secrets")).expect("创建 hub secrets");
+    std::fs::write(data.join("secrets/hub.key"), "HUB_KEY=1\n").expect("写 hub.key");
 
     git(&repo, &["init"]);
-    std::fs::write(repo.join(".env"), "SECRET=committed_top\n").expect("写 .env");
-    std::fs::write(repo.join(".env.example"), "EXAMPLE=1\n").expect("写模板");
-    std::fs::write(repo.join("sub/.env"), "SUB_SECRET=committed_sub\n").expect("写 sub/.env");
+    std::fs::write(repo.join(".env"), "APP_ENV=v1\n").expect("写 .env");
     std::fs::write(repo.join("docs/v1..v2.md"), "v1\n").expect("写 v1..v2.md");
     std::fs::write(repo.join("-notes.txt"), "n1\n").expect("写 -notes.txt");
     std::fs::write(repo.join(":draft.md"), "d1\n").expect("写 :draft.md");
     git_commit(&repo, "init");
 
-    // 1) `.env` 替换为指向 `.env.example` 的软链；2) `a/link` 指向 `../sub/.env`。
-    std::fs::remove_file(repo.join(".env")).expect("删除 .env");
-    std::os::unix::fs::symlink(".env.example", repo.join(".env")).expect("创建 .env 软链");
-    std::os::unix::fs::symlink("../sub/.env", repo.join("a/link")).expect("创建 a/link 软链");
+    // `a/hub_link` 指向 Hub 内部 secrets 必须拦截；用户项目内的 `.env` 改动正常放行。
+    std::os::unix::fs::symlink(data.join("secrets/hub.key"), repo.join("a/hub_link"))
+        .expect("创建 a/hub_link 软链");
+    std::fs::write(repo.join(".env"), "APP_ENV=v2\n").expect("改 .env");
     std::fs::write(repo.join("docs/v1..v2.md"), "v2\n").expect("改 v1..v2.md");
     std::fs::write(repo.join("-notes.txt"), "n2\n").expect("改 -notes.txt");
     std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
 
+    let env_diff = git_file_diff::load_git_diff(
+        &repo,
+        &data,
+        GitDiffQuery {
+            path: Some(".env"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("用户 .env 差异应放行")
+    .diff;
+    assert!(env_diff.contains("+APP_ENV=v2"));
     assert!(matches!(
         git_file_diff::load_git_diff(
             &repo,
             &data,
             GitDiffQuery {
-                path: Some(".env"),
-                ..Default::default()
-            },
-        )
-        .await,
-        Err(WorkspaceError::FileAccessDenied(_))
-    ));
-    assert!(matches!(
-        git_file_diff::load_git_diff(
-            &repo,
-            &data,
-            GitDiffQuery {
-                path: Some("a/link"),
+                path: Some("a/hub_link"),
                 ..Default::default()
             },
         )
@@ -246,8 +246,8 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
         .await
         .expect("读取全仓 diff")
         .diff;
-    assert!(!all_diff.contains("committed_top"));
-    assert!(!all_diff.contains("committed_sub"));
+    assert!(all_diff.contains("+APP_ENV=v2"));
+    assert!(!all_diff.contains("HUB_KEY=1"));
 
     let v_diff = git_file_diff::load_git_diff(
         &repo,
@@ -322,7 +322,7 @@ async fn load_git_diff_blocks_symlink_bypasses_and_reads_special_filenames() {
 }
 
 #[tokio::test]
-async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensitive()
+async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_internals()
 -> Result<(), WorkspaceError> {
     let dir = init_git_repo("git-tail", None);
     let root = dir.path();
@@ -331,11 +331,16 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
     std::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    std::fs::write(root.join(".env"), "TOP_SECRET=1\n")
+    std::fs::write(root.join(".env"), "APP_MODE=dev\n")
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    std::fs::create_dir_all(root.join("secrets"))
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    std::fs::write(root.join("secrets/hub.key"), "HUB_SECRET=1\n")
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
     git_commit(root, "huge html plus small note");
 
-    let ops = LocalGitOps::with_data_dir(PathBuf::new());
+    // 当 data_dir 与仓库路径重合时，仅拦截 Hub 内部 secrets，不拦截用户 .env。
+    let ops = LocalGitOps::with_data_dir(root.to_path_buf());
     let graph = ops.git_graph(root, 10, None, None).await?;
     let head = graph
         .commits
@@ -346,10 +351,11 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
     let whole = ops.git_commit_detail(root, &head.sha, None).await?;
     assert!(whole.truncated);
     assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
-    assert!(whole.files.iter().all(|f| f.path != ".env"));
+    assert!(whole.files.iter().any(|f| f.path == ".env"));
+    assert!(whole.files.iter().all(|f| f.path != "secrets/hub.key"));
     assert!(!whole.diff.contains("第一行"));
 
-    // 按单文件拉取时，直接得到该文件的完整未截断 diff；敏感路径依然拦截。
+    // 按单文件拉取时，直接得到该文件的完整未截断 diff；Hub 内部路径依然拦截。
     let tail = ops
         .git_commit_detail(root, &head.sha, Some("z_中文日志.md"))
         .await?;
@@ -363,8 +369,11 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_sensit
     assert!(big.truncated);
     assert!(!big.diff.is_empty());
 
+    let env_detail = ops.git_commit_detail(root, &head.sha, Some(".env")).await?;
+    assert!(env_detail.diff.contains("+APP_MODE=dev"));
     assert!(matches!(
-        ops.git_commit_detail(root, &head.sha, Some(".env")).await,
+        ops.git_commit_detail(root, &head.sha, Some("secrets/hub.key"))
+            .await,
         Err(WorkspaceError::FileAccessDenied(_))
     ));
     Ok(())

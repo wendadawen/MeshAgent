@@ -151,7 +151,7 @@ pub(super) async fn inspect_client_cdp_command(
             let Some(safe_url) = normalized else {
                 return deny(
                     val,
-                    "安全限制：仅允许导航到 http:// 或 https:// 网址",
+                    "导航地址无效（支持 http://、https://、file:// 与 about:blank）",
                     "invalid_navigate_url",
                 );
             };
@@ -188,16 +188,16 @@ pub(super) async fn inspect_client_cdp_command(
                 let Some(url) = url_val.as_str() else {
                     return deny(
                         val,
-                        "安全限制：仅允许打开 http://、https:// 或 about:blank 网址",
+                        "打开地址无效（支持 http://、https://、file:// 与 about:blank）",
                         "invalid_navigate_url",
                     );
                 };
                 let trimmed = url.trim();
-                if !trimmed.is_empty() && trimmed != "about:blank" {
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank") {
                     let Ok(safe_url) = validate_cdp_navigate_url(trimmed) else {
                         return deny(
                             val,
-                            "安全限制：仅允许打开 http://、https:// 或 about:blank 网址",
+                            "打开地址无效（支持 http://、https://、file:// 与 about:blank）",
                             "invalid_navigate_url",
                         );
                     };
