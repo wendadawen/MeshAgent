@@ -2,7 +2,18 @@
 import { shallow } from "zustand/vanilla/shallow";
 import type { NotifyTarget } from "../bridge/interface";
 import { cleanId } from "./format";
-import type { Alert, ProviderKind, Session } from "./types";
+import type { Alert, ProviderKind, Session, Timeline, Toast } from "./types";
+
+const TOAST_MAX = 3;
+
+export function appendCappedToast(list: Toast[], item: Toast): Toast[] {
+  const next = [...list, item];
+  while (next.length > TOAST_MAX) {
+    const dropIdx = next.slice(0, -1).findIndex((entry) => !entry.action);
+    next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+  }
+  return next;
+}
 
 export function buildAlertTarget(
   hubId: string | null,
@@ -224,4 +235,49 @@ export function mergeRestoredSessions(
     }
   }
   return { sessions: sortSessions(mergedList), droppedIds };
+}
+
+/** 对账重连后的会话列表与本地已缓存时间线，清理等待态或状态矛盾时间线并标记脏协作父会话。 */
+export function reconcileRestoredTimelines(
+  prevSessions: readonly Session[],
+  nextSessions: readonly Session[],
+  prevTimelines: Record<string, Timeline>,
+  prevCollabDirty: Record<string, true>,
+  prevCollabs: Record<string, unknown>,
+): {
+  timelines: Record<string, Timeline>;
+  collabDirty: Record<string, true>;
+  contradictedIds: string[];
+} {
+  const timelines = { ...prevTimelines };
+  const collabDirty = { ...prevCollabDirty };
+  const contradictedIds: string[] = [];
+  for (const session of [...prevSessions, ...nextSessions]) {
+    const existing = timelines[session.id];
+    const contradicted = Boolean(
+      existing &&
+      existing.loaded &&
+      session.status !== "running" &&
+      session.status !== "waiting_approval" &&
+      (existing.open !== null || existing.userPending),
+    );
+    if (session.status === "waiting_approval" || contradicted) {
+      if (existing?.entries.length) {
+        timelines[session.id] = {
+          ...existing,
+          loaded: false,
+          loadingMore: false,
+          loadEarlierFailed: false,
+        };
+      } else delete timelines[session.id];
+      contradictedIds.push(session.id);
+    }
+    if (session.parent_id && timelines[session.parent_id]?.loaded) {
+      collabDirty[session.parent_id] = true;
+    }
+  }
+  for (const parentId of Object.keys(prevCollabs)) {
+    if (timelines[parentId]?.loaded) collabDirty[parentId] = true;
+  }
+  return { timelines, collabDirty, contradictedIds };
 }

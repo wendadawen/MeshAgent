@@ -1,15 +1,32 @@
 // Markdown 流式增量分块与跨块风险探测：O(L) 扫描 `<details>`、围栏与块级公式，支持已定稿前缀缓存复用。
 
-import { matchFenceOpen, normalizeMathDelimiters } from "./remarkSafeMath";
+import {
+  countPrecedingBackslashes,
+  matchFenceOpen,
+  normalizeMathDelimiters,
+} from "./remarkSafeMath";
 
 type MathBlockState = "none" | "dollar" | "bracket";
 
 const DOLLAR_FENCE_RE = /^[ \t]*(?:>[ \t]?)*[ \t]*\$\$[ \t]*$/;
+const INDENTED_CONTINUATION_RE = /^(?: {2,}|\t)/;
+const THEMATIC_BREAK_RE = /^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const LIST_ITEM_RE = /^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/;
+const MERMAID_FENCE_RE = /^[ \t]*(?:>[ \t]?)*[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid(?:[ \t\r]|$)/i;
 
-function countPrecedingBackslashes(line: string, pos: number): number {
-  let count = 0;
-  for (let i = pos - 1; i >= 0 && line.charCodeAt(i) === 92; i -= 1) count += 1;
-  return count;
+function isListItemLine(clean: string): boolean {
+  return !THEMATIC_BREAK_RE.test(clean) && LIST_ITEM_RE.test(clean);
+}
+
+function shouldKeepAcrossBlank(clean: string, inList: boolean): boolean {
+  return INDENTED_CONTINUATION_RE.test(clean) || (inList && isListItemLine(clean));
+}
+
+function nextListContext(clean: string, prevInList: boolean, afterBlank: boolean): boolean {
+  if (isListItemLine(clean)) return true;
+  if (prevInList && INDENTED_CONTINUATION_RE.test(clean)) return true;
+  if (prevInList && !afterBlank) return true;
+  return false;
 }
 
 /** 扫描单行在非行内代码区域的块级公式开闭状态（兼容 `$$`、引用内 `> $$` 与跨行 `\[...\]`）。 */
@@ -101,20 +118,89 @@ export function scanDetailsDepth(line: string, depth: number): number {
   return depth;
 }
 
-/** 检测整篇文本是否包含跨块链接引用或脚注定义；无此类结构时结束流式可原地保留已定稿块。 */
+/** 检测整篇文本是否含跨块链接/脚注定义、松散列表或缩进续段；命中时流式结束需收敛单树定稿。 */
 const CROSS_BLOCK_DEF_RE = /^[ \t]{0,3}\[(?:\^[^\]]+|[^\]]+)\]:[ \t]*\S/m;
 export function hasCrossBlockDefinitions(source: string): boolean {
-  return source.includes("]:") && CROSS_BLOCK_DEF_RE.test(source);
+  if (source.includes("]:") && CROSS_BLOCK_DEF_RE.test(source)) return true;
+  const lines = source.split("\n");
+  let fenceCloseRe: RegExp | null = null;
+  let mathBlock: MathBlockState = "none";
+  let detailsDepth = 0;
+  let inList = false;
+  let sawBlank = false;
+  let hasContent = false;
+
+  for (const line of lines) {
+    const clean = line.replace(/\r$/, "");
+    if (fenceCloseRe) {
+      if (fenceCloseRe.test(clean)) fenceCloseRe = null;
+      continue;
+    }
+    if (mathBlock !== "none") {
+      mathBlock = advanceMathBlockState(clean, mathBlock);
+      continue;
+    }
+    if (detailsDepth === 0 && clean.trim() === "") {
+      if (hasContent) sawBlank = true;
+      continue;
+    }
+    if (sawBlank) {
+      if (shouldKeepAcrossBlank(clean, inList)) return true;
+      inList = false;
+    }
+    const closeRe = matchFenceOpen(clean);
+    if (closeRe) {
+      fenceCloseRe = closeRe;
+      inList = nextListContext(clean, inList, sawBlank);
+      sawBlank = false;
+      hasContent = true;
+      continue;
+    }
+    mathBlock = advanceMathBlockState(clean, mathBlock);
+    if (mathBlock !== "none") {
+      inList = nextListContext(clean, inList, sawBlank);
+      sawBlank = false;
+      hasContent = true;
+      continue;
+    }
+    detailsDepth = scanDetailsDepth(clean, detailsDepth);
+    inList = nextListContext(clean, inList, sawBlank);
+    sawBlank = false;
+    hasContent = true;
+  }
+  return false;
 }
 
-/** 扫描文本并按顶层空行切分为独立块（完整保护围栏代码块、`$$`/`\[...\]` 块级公式与 `<details>` 折叠块）。 */
+/** 检测顶层是否存在真实 Mermaid 围栏块（用于判断流式结束时是否保留已挂载图表实例）。 */
+export function hasMermaidBlock(source: string): boolean {
+  if (!/mermaid/i.test(source)) return false;
+  const lines = source.split("\n");
+  let fenceCloseRe: RegExp | null = null;
+  for (const line of lines) {
+    const clean = line.replace(/\r$/, "");
+    if (fenceCloseRe) {
+      if (fenceCloseRe.test(clean)) fenceCloseRe = null;
+      continue;
+    }
+    const closeRe = matchFenceOpen(clean);
+    if (closeRe) {
+      if (MERMAID_FENCE_RE.test(clean)) return true;
+      fenceCloseRe = closeRe;
+    }
+  }
+  return false;
+}
+
+/** 扫描文本并按顶层空行切分为独立块（完整保护围栏代码块、块级公式、`<details>` 及松散列表/缩进续段）。 */
 function scanBlocksFrom(raw: string): string[] {
   const lines = raw.split("\n");
   const blocks: string[] = [];
   let buf: string[] = [];
+  let pendingBlanks: string[] = [];
   let fenceCloseRe: RegExp | null = null;
   let mathBlock: MathBlockState = "none";
   let detailsDepth = 0;
+  let bufInList = false;
 
   for (const line of lines) {
     const clean = line.replace(/\r$/, "");
@@ -128,27 +214,38 @@ function scanBlocksFrom(raw: string): string[] {
       mathBlock = advanceMathBlockState(clean, mathBlock);
       continue;
     }
+    if (detailsDepth === 0 && clean.trim() === "") {
+      if (buf.length > 0) pendingBlanks.push(line);
+      continue;
+    }
+    const afterBlank = pendingBlanks.length > 0;
+    if (afterBlank) {
+      if (shouldKeepAcrossBlank(clean, bufInList)) {
+        buf.push(...pendingBlanks);
+      } else {
+        blocks.push(buf.join("\n"));
+        buf = [];
+        bufInList = false;
+      }
+      pendingBlanks = [];
+    }
+
     const closeRe = matchFenceOpen(clean);
     if (closeRe) {
       fenceCloseRe = closeRe;
       buf.push(line);
+      bufInList = nextListContext(clean, bufInList, afterBlank);
       continue;
     }
     mathBlock = advanceMathBlockState(clean, mathBlock);
     if (mathBlock !== "none") {
       buf.push(line);
+      bufInList = nextListContext(clean, bufInList, afterBlank);
       continue;
     }
     detailsDepth = scanDetailsDepth(clean, detailsDepth);
-
-    if (detailsDepth === 0 && clean.trim() === "") {
-      if (buf.length > 0) {
-        blocks.push(buf.join("\n"));
-        buf = [];
-      }
-      continue;
-    }
     buf.push(line);
+    bufInList = nextListContext(clean, bufInList, afterBlank);
   }
   if (buf.length > 0) blocks.push(buf.join("\n"));
   return blocks.length > 0 ? blocks : [raw];
@@ -202,13 +299,17 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
     return cache.blocks;
   }
 
-  // 仅当空行后已出现换行符（idx < lines.length - 1）才确认切块，避免流式分片以单个 `\n` 结尾时误把未闭合公式/表格劈裂定稿。
+  // 延迟空行切块确认至读到下一非空行：保护松散列表、缩进续段及单换行结尾分片。
   const lines = tailSlice.split("\n");
   const newlyStable: string[] = [];
+  const volatileBlocks: string[] = [];
   let buf: string[] = [];
+  let pendingBlanks: string[] = [];
+  let pendingSplitEnd = 0;
   let fenceCloseRe: RegExp | null = null;
   let mathBlock: MathBlockState = "none";
   let detailsDepth = 0;
+  let bufInList = false;
   let cursor = 0;
   let newStableRelOffset = 0;
 
@@ -229,46 +330,71 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
       cursor = lineEnd;
       continue;
     }
+    if (detailsDepth === 0 && clean.trim() === "") {
+      if (buf.length > 0) {
+        pendingBlanks.push(line);
+        if (hasNewline) pendingSplitEnd = lineEnd;
+      } else if (hasNewline && volatileBlocks.length === 0) {
+        newStableRelOffset = lineEnd;
+      }
+      cursor = lineEnd;
+      continue;
+    }
+
+    const afterBlank = pendingBlanks.length > 0;
+    if (afterBlank) {
+      if (shouldKeepAcrossBlank(clean, bufInList)) {
+        buf.push(...pendingBlanks);
+      } else {
+        const finalized = normalizeMathDelimiters(buf.join("\n"));
+        if (hasNewline && volatileBlocks.length === 0 && pendingSplitEnd > 0) {
+          newlyStable.push(finalized);
+          newStableRelOffset = pendingSplitEnd;
+        } else {
+          volatileBlocks.push(finalized);
+        }
+        buf = [];
+        bufInList = false;
+      }
+      pendingBlanks = [];
+      pendingSplitEnd = 0;
+    }
+
     const closeRe = matchFenceOpen(clean);
     if (closeRe) {
       fenceCloseRe = closeRe;
       buf.push(line);
+      bufInList = nextListContext(clean, bufInList, afterBlank);
       cursor = lineEnd;
       continue;
     }
     mathBlock = advanceMathBlockState(clean, mathBlock);
     if (mathBlock !== "none") {
       buf.push(line);
+      bufInList = nextListContext(clean, bufInList, afterBlank);
       cursor = lineEnd;
       continue;
     }
     detailsDepth = scanDetailsDepth(clean, detailsDepth);
-
-    if (hasNewline && detailsDepth === 0 && clean.trim() === "") {
-      if (buf.length > 0) {
-        newlyStable.push(normalizeMathDelimiters(buf.join("\n")));
-        buf = [];
-      }
-      newStableRelOffset = lineEnd;
-      cursor = lineEnd;
-      continue;
-    }
     buf.push(line);
+    bufInList = nextListContext(clean, bufInList, afterBlank);
     cursor = lineEnd;
   }
 
   const tailRaw = buf.join("\n");
   const mergedStable = newlyStable.length > 0 ? [...stableBlocks, ...newlyStable] : stableBlocks;
   const tailNorm =
-    tailRaw === cache.lastTailRaw && newlyStable.length === 0
+    tailRaw === cache.lastTailRaw && newlyStable.length === 0 && volatileBlocks.length === 0
       ? cache.lastTailNormalized
       : tailRaw
         ? normalizeMathDelimiters(tailRaw)
         : "";
+  const prefixBlocks =
+    volatileBlocks.length > 0 ? [...mergedStable, ...volatileBlocks] : mergedStable;
   const nextBlocks = tailNorm
-    ? [...mergedStable, tailNorm]
-    : mergedStable.length > 0
-      ? mergedStable
+    ? [...prefixBlocks, tailNorm]
+    : prefixBlocks.length > 0
+      ? prefixBlocks
       : [""];
 
   cache.rawSource = rawText;

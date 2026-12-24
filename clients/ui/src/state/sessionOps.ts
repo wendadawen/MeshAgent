@@ -2,7 +2,7 @@
 
 import { invoke, isHubEpoch } from "./connection";
 import { reportError } from "./errors";
-import { setQueueHeld } from "./queueMeta";
+import { getQueueSeq, setQueueHeld } from "./queueMeta";
 import { expectReply, runEpoch } from "./rpc";
 import { upsertFreshSession, useMesh } from "./store";
 import type { SessionSearchHit } from "./types";
@@ -24,10 +24,14 @@ export function updateQueued(sessionId: string, queueId: string, text: string): 
 
 /** 恢复搁置态的排队队列（空闲态立即出队启动下一轮）。 */
 export function resumeQueue(sessionId: string): Promise<boolean> {
-  return runEpoch(async () => {
+  return runEpoch(async (epoch) => {
+    const beforeSeq = getQueueSeq(sessionId);
     const reply = await invoke({ type: "resume_queue", session_id: sessionId });
+    if (!isHubEpoch(epoch)) return false;
     expectReply(reply, "ok");
-    setQueueHeld(sessionId, false);
+    if (getQueueSeq(sessionId) === beforeSeq) {
+      setQueueHeld(sessionId, false);
+    }
     return true;
   }, false);
 }

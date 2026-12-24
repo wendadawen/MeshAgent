@@ -105,13 +105,16 @@ describe("P1-D4: MermaidBlock 配置键、串行队列与离屏错误容器清�
     );
 
     await waitFor(() => expect(startedIds).toHaveLength(1));
-    expect(mermaidMock.initialize).toHaveBeenCalledWith(
-      expect.objectContaining({
-        startOnLoad: false,
-        securityLevel: "strict",
-        suppressErrorRendering: true,
-      }),
-    );
+    expect(mermaidMock.initialize).toHaveBeenCalledWith({
+      startOnLoad: false,
+      securityLevel: "strict",
+      suppressErrorRendering: true,
+      theme: "neutral",
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
+      class: { htmlLabels: false },
+      secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels"],
+    });
     expect(mermaidMock.initialize.mock.calls[0]?.[0]).not.toHaveProperty("suppressErrors");
     // 第二个图必须排队等待第一个图完成
     expect(startedIds).toHaveLength(1);

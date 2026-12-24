@@ -191,14 +191,22 @@ export function Popover(props: {
   mobileSheet?: boolean;
   sheetTitle?: string;
   onDismiss?: () => void;
+  contentRef?: RefObject<HTMLDivElement | null>;
   className?: string;
   children: ReactNode;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const backdropDownRef = useRef(false);
-  const { placement, mobileSheet = false, sheetTitle, onDismiss } = props;
+  const { placement, mobileSheet = false, sheetTitle, onDismiss, contentRef } = props;
   const asSheet = useNarrowSheet(mobileSheet);
+  const setPopRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popRef.current = node;
+      if (contentRef) contentRef.current = node;
+    },
+    [contentRef],
+  );
 
   useEffect(() => {
     if (!asSheet) return;
@@ -266,7 +274,7 @@ export function Popover(props: {
               }
             }}
           >
-            <div ref={popRef} className={cx(styles.popSheet, props.className)}>
+            <div ref={setPopRef} className={cx(styles.popSheet, props.className)}>
               <span className={styles.sheetHandle} aria-hidden="true" />
               {sheetTitle ? (
                 <div className={styles.popSheetHead}>
@@ -296,7 +304,7 @@ export function Popover(props: {
     <>
       <span ref={anchorRef} className={styles.popAnchor} aria-hidden="true" />
       {createPortal(
-        <div ref={popRef} data-mesh-popover="" className={cx(styles.pop, props.className)}>
+        <div ref={setPopRef} data-mesh-popover="" className={cx(styles.pop, props.className)}>
           {props.children}
         </div>,
         document.body,

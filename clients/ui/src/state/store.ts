@@ -13,6 +13,11 @@ import {
 import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { isNarrowViewport, titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
+import {
+  hasSettledTimelineCacheEvent,
+  scheduleShellCacheWrite,
+  scheduleTimelineCacheWrite,
+} from "./offlineCache";
 import { clearAllPendingSends, consumePendingSend } from "./pendingSends";
 import {
   applyQueueHeldUpdates,
@@ -29,9 +34,11 @@ import {
   touchTimeline,
 } from "./timelineCache";
 import {
+  appendCappedToast,
   applyContextWatermark,
   buildAlertTarget,
   mergeRestoredSessions,
+  reconcileRestoredTimelines,
   recordLocalSessionCreated,
   SessionBatch,
 } from "./sessionIndex";
@@ -151,17 +158,17 @@ export interface MeshState extends HubScopedState {
 
 export type Dialog = { kind: "addHub"; scan?: boolean };
 
-/** 断线重建或漏帧时需清空的实时流与时间线瞬态切片。 */
-export const EMPTY_LIVE_STATE: Pick<
-  HubScopedState,
+type LiveStateKey =
   | "timelines"
   | "sessionLoadErrors"
   | "collabs"
   | "collabDirty"
   | "collabTurnEvents"
   | "queues"
-  | "runStartedAt"
-> = {
+  | "runStartedAt";
+
+/** 断线重建或漏帧时需清空的实时流与时间线瞬态切片。 */
+export const EMPTY_LIVE_STATE: Pick<HubScopedState, LiveStateKey> = {
   timelines: {},
   sessionLoadErrors: {},
   collabs: {},
@@ -223,17 +230,7 @@ export const useMesh = create<MeshState>()(() => ({
 
 const TOAST_MS = 2000;
 const ERROR_TOAST_MS = 4000;
-const TOAST_MAX = 3;
 let toastSeq = 0;
-
-function appendCappedToast(list: Toast[], item: Toast): Toast[] {
-  const next = [...list, item];
-  while (next.length > TOAST_MAX) {
-    const dropIdx = next.slice(0, -1).findIndex((entry) => !entry.action);
-    next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
-  }
-  return next;
-}
 
 /** 弹出提示；全局最多同屏显示 3 条（普通 + 通知合并封顶），带原始说明的错误不自动消失需手动关闭。 */
 export function toast(
@@ -264,36 +261,17 @@ export function restoreSessionList(list: Session[], listToken?: number) {
     const { sessions, droppedIds } = mergeRestoredSessions(s.sessions, list, listToken);
     for (const id of droppedIds) invalidatedIds.add(id);
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
-    const timelines = { ...s.timelines };
-    const collabDirty = { ...s.collabDirty };
-    for (const session of [...s.sessions, ...sessions]) {
-      const existing = timelines[session.id];
-      const contradicted = Boolean(
-        existing &&
-        existing.loaded &&
-        session.status !== "running" &&
-        session.status !== "waiting_approval" &&
-        (existing.open !== null || existing.userPending),
-      );
-      if (session.status === "waiting_approval" || contradicted) {
-        if (existing?.entries.length) {
-          timelines[session.id] = {
-            ...existing,
-            loaded: false,
-            loadingMore: false,
-            loadEarlierFailed: false,
-          };
-        } else delete timelines[session.id];
-        invalidatedIds.add(session.id);
-        const pending = loadingBuffers.get(session.id);
-        if (pending) pending.stale = true;
-      }
-      if (session.parent_id && timelines[session.parent_id]?.loaded) {
-        collabDirty[session.parent_id] = true;
-      }
-    }
-    for (const parentId of Object.keys(s.collabs)) {
-      if (timelines[parentId]?.loaded) collabDirty[parentId] = true;
+    const { timelines, collabDirty, contradictedIds } = reconcileRestoredTimelines(
+      s.sessions,
+      sessions,
+      s.timelines,
+      s.collabDirty,
+      s.collabs,
+    );
+    for (const id of contradictedIds) {
+      invalidatedIds.add(id);
+      const pending = loadingBuffers.get(id);
+      if (pending) pending.stale = true;
     }
     return {
       sessions,
@@ -309,6 +287,10 @@ export function restoreSessionList(list: Session[], listToken?: number) {
     };
   });
   for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
+  const next = useMesh.getState();
+  if (next.hubId && next.sessions.length > 0) {
+    scheduleShellCacheWrite(next.hubId, next.sessions, next.activeId);
+  }
 }
 
 export interface LoadingBuffer {
@@ -343,6 +325,10 @@ export function resumeVisibleTimeline() {
   const next = resumeTimeline(id, tl);
   const timelines = pruneTimelines(next === tl ? s.timelines : { ...s.timelines, [id]: next }, id);
   if (timelines !== s.timelines) useMesh.setState({ timelines });
+  const kept = timelines[id];
+  if (s.hubId && next !== tl && kept?.loaded) {
+    scheduleTimelineCacheWrite(s.hubId, id, kept);
+  }
 }
 
 /** 未加载完成期间到达的实时 user_message 暂存，待时间线 loaded 后补消乐观发送气泡。 */
@@ -354,12 +340,22 @@ useMesh.subscribe((s, prev) => {
     clearQueueHeld();
     clearAllPendingSends();
     deferredPendingConsumes.clear();
-  } else if (s.timelines !== prev.timelines) {
-    forgetTimelines(s.timelines);
-    for (const [sid, list] of deferredPendingConsumes) {
-      if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
-      deferredPendingConsumes.delete(sid);
-      for (const item of list) consumePendingSend(sid, item.text, item.imageCount);
+  } else {
+    if (s.timelines !== prev.timelines) {
+      forgetTimelines(s.timelines);
+      for (const [sid, list] of deferredPendingConsumes) {
+        if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
+        deferredPendingConsumes.delete(sid);
+        for (const item of list) consumePendingSend(sid, item.text, item.imageCount);
+      }
+    }
+    if (
+      s.hubId &&
+      s.connection.state === "connected" &&
+      s.sessions.length > 0 &&
+      (s.sessions !== prev.sessions || (s.activeId !== prev.activeId && s.activeId !== null))
+    ) {
+      scheduleShellCacheWrite(s.hubId, s.sessions, s.activeId);
     }
   }
   if (
@@ -387,6 +383,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   const activeHubId = useMesh.getState().hubId;
   const consumedPending: Array<{ sid: string; text: string; imageCount: number }> = [];
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
+  const settledTimelines: string[] = [];
+  let sessionsChanged = false;
   for (const env of regular) {
     if (
       env.event.type === "session_updated" &&
@@ -536,24 +534,13 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
       if (tl.loaded && !next.loaded) invalidatedAny = true;
+      else if (next.loaded && hasSettledTimelineCacheEvent(events)) settledTimelines.push(id);
     }
     if (invalidatedAny) sessionLoadGen += 1;
     if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
     const sessions = batchSessions.finish();
-    if (
-      sessions === s.sessions &&
-      queues === s.queues &&
-      runStartedAt === s.runStartedAt &&
-      timelines === s.timelines &&
-      collabs === s.collabs &&
-      collabDirty === s.collabDirty &&
-      collabTurnEvents === s.collabTurnEvents &&
-      lastSeq === s.lastSeq &&
-      pendingVersion === s.pendingVersion &&
-      sessionLoadGen === s.sessionLoadGen
-    )
-      return s;
-    return {
+    sessionsChanged = sessions !== s.sessions;
+    const patch = {
       sessions,
       queues,
       runStartedAt,
@@ -565,10 +552,22 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       pendingVersion,
       sessionLoadGen,
     };
+    const changed = (Object.keys(patch) as (keyof typeof patch)[]).some((k) => patch[k] !== s[k]);
+    return changed ? patch : s;
   });
   applyQueueHeldUpdates(heldUpdates);
   for (const item of consumedPending) {
     consumePendingSend(item.sid, item.text, item.imageCount);
+  }
+  const after = useMesh.getState();
+  if (after.hubId && after.hubId === activeHubId) {
+    if (sessionsChanged && after.sessions.length > 0) {
+      scheduleShellCacheWrite(after.hubId, after.sessions, after.activeId);
+    }
+    for (const sid of settledTimelines) {
+      const tl = after.timelines[sid];
+      if (tl?.loaded) scheduleTimelineCacheWrite(after.hubId, sid, tl);
+    }
   }
   return alerts;
 }

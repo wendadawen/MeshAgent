@@ -10,8 +10,10 @@ import {
   MAX_TOTAL_TIMELINES,
   OFFLINE_CACHE_LIMITS,
   compactTimelineForCache,
+  hasSettledTimelineCacheEvent,
   isValidShellSnapshot,
   isValidTimelineSnapshot,
+  normalizeOfflineTimeline,
   type HubShellSnapshot,
   type TimelineSnapshot,
   type TimelineSnapshotMeta,
@@ -23,6 +25,8 @@ export {
   CACHE_SCHEMA_VERSION,
   OFFLINE_CACHE_LIMITS,
   compactTimelineForCache,
+  hasSettledTimelineCacheEvent,
+  normalizeOfflineTimeline,
   type HubShellSnapshot,
   type TimelineSnapshot,
   type TimelineSnapshotMeta,
@@ -378,7 +382,7 @@ export async function readTimelineCache(
   if (!raw) return null;
   return {
     ...raw,
-    timeline: { ...raw.timeline, loaded: false, loadingMore: false, loadEarlierFailed: false },
+    timeline: normalizeOfflineTimeline(raw.timeline),
   };
 }
 

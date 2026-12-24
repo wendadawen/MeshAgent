@@ -9,8 +9,8 @@ import {
   type KeyboardEvent,
 } from "react";
 
-/** WKWebView 中 compositionend 后紧随同帧伴随 Enter 的最大拦截窗口（毫秒）。 */
-const POST_COMPOSITION_ENTER_MS = 24;
+/** WKWebView 中 compositionend 后紧随同帧伴随 Enter / Escape 的最大拦截窗口（毫秒）。 */
+const POST_COMPOSITION_KEY_MS = 24;
 
 /** WKWebView 中输入法上屏后补发的 Enter 带 keyCode 229，isComposing 已为 false。 */
 export function isComposing(e: KeyboardEvent): boolean {
@@ -22,11 +22,15 @@ export function isNativeImeEvent(e: globalThis.KeyboardEvent): boolean {
   return e.isComposing || e.keyCode === 229 || e.key === "Process";
 }
 
-/** 判断是否为 WebKit 在 compositionend 同帧伴随派发的上屏 Enter。 */
-function isPostCompositionEnter(e: KeyboardEvent, compositionEndAt: number | null): boolean {
-  if (compositionEndAt === null || e.key !== "Enter") return false;
+function isPostCompositionCommitKey(key: string): boolean {
+  return key === "Enter" || key === "Escape";
+}
+
+/** 判断是否为 WebKit 在 compositionend 同帧伴随派发的上屏 Enter 或取消预编辑 Escape。 */
+function isPostCompositionKey(e: KeyboardEvent, compositionEndAt: number | null): boolean {
+  if (compositionEndAt === null || !isPostCompositionCommitKey(e.key)) return false;
   const delta = e.timeStamp - compositionEndAt;
-  return delta >= 0 && delta <= POST_COMPOSITION_ENTER_MS;
+  return delta >= 0 && delta <= POST_COMPOSITION_KEY_MS;
 }
 
 /** 不在输入法组词中的 Enter。 */
@@ -61,9 +65,9 @@ export function hasBlockingOverlay(root?: HTMLElement | null): boolean {
   return false;
 }
 
-/** 复用输入法组词态防护：拦截组词中及 WKWebView compositionend 同帧伴随的 Enter。 */
+/** 复用输入法组词态防护：拦截组词中及 WKWebView compositionend 同帧伴随的 Enter / Escape。 */
 export function useCompositionGuard() {
-  const composingEnterAtRef = useRef<number | null>(null);
+  const composingKeyAtRef = useRef<number | null>(null);
   const postCompEndAtRef = useRef<number | null>(null);
   const postCompRafRef = useRef<number | null>(null);
 
@@ -76,24 +80,24 @@ export function useCompositionGuard() {
   }, []);
 
   const reset = useCallback(() => {
-    composingEnterAtRef.current = null;
+    composingKeyAtRef.current = null;
     clear();
   }, [clear]);
 
   useEffect(() => clear, [clear]);
 
   const onCompositionStart = useCallback(() => {
-    composingEnterAtRef.current = null;
+    composingKeyAtRef.current = null;
     clear();
   }, [clear]);
 
   const onCompositionEnd = useCallback(
     (e: CompositionEvent) => {
-      const enterAt = composingEnterAtRef.current;
-      composingEnterAtRef.current = null;
-      const enterHandledBeforeEnd =
-        enterAt !== null && e.timeStamp - enterAt >= 0 && e.timeStamp - enterAt <= 80;
-      if (!enterHandledBeforeEnd) {
+      const keyAt = composingKeyAtRef.current;
+      composingKeyAtRef.current = null;
+      const keyHandledBeforeEnd =
+        keyAt !== null && e.timeStamp - keyAt >= 0 && e.timeStamp - keyAt <= 80;
+      if (!keyHandledBeforeEnd) {
         clear();
         postCompEndAtRef.current = e.timeStamp;
         postCompRafRef.current = window.requestAnimationFrame(() => {
@@ -109,12 +113,12 @@ export function useCompositionGuard() {
     (e: KeyboardEvent) => {
       if (isComposing(e)) {
         clear();
-        if (e.key === "Enter") composingEnterAtRef.current = e.timeStamp;
+        if (isPostCompositionCommitKey(e.key)) composingKeyAtRef.current = e.timeStamp;
         return true;
       }
       const postCompAt = postCompEndAtRef.current;
       clear();
-      return isPostCompositionEnter(e, postCompAt);
+      return isPostCompositionKey(e, postCompAt);
     },
     [clear],
   );

@@ -177,7 +177,10 @@ function applyPendingNotificationIfReady(epoch: number) {
     epoch,
     isHubEpoch,
   );
-  if (opened && useMesh.getState().collabDirty[opened]) void refreshCollabIfDirty(opened, epoch);
+  const activeId = opened ?? useMesh.getState().activeId;
+  if (activeId && useMesh.getState().collabDirty[activeId]) {
+    void refreshCollabIfDirty(activeId, epoch);
+  }
 }
 
 /** 异步水合本地离线缓存（会话列表壳 + 最近活跃对话快照），绝不用旧缓存覆盖已到达的线上真源。 */

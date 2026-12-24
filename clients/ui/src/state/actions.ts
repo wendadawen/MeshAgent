@@ -22,6 +22,7 @@ import {
   stashCurrentNewChat,
 } from "./drafts";
 import { fail, reportError, toError, unexpected } from "./errors";
+import { isNarrowViewport } from "./format";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearPendingModel, setModel } from "./modelSwitch";
 import { clearNotificationTarget } from "./notificationTarget";
@@ -132,6 +133,9 @@ export function selectSession(sessionId: string) {
   touchTimeline(sessionId);
   clearNotificationTarget();
   const prev = useMesh.getState();
+  if (prev.activeId !== sessionId && !isNarrowViewport() && usePrefs.getState().panelMaximized) {
+    usePrefs.getState().set({ panelMaximized: false });
+  }
   dismissNotifyToastsForSession(prev.hubId, sessionId);
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),
@@ -255,6 +259,10 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
               ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
             };
           });
+          const afterStale = useMesh.getState();
+          if (afterStale.hubId === targetHubId && afterStale.sessions.length > 0) {
+            scheduleShellCacheWrite(afterStale.hubId, afterStale.sessions, afterStale.activeId);
+          }
           return false;
         }
         claimSyncSeq("modelPrefs", nextSyncSeq());
@@ -265,6 +273,10 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
           modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
           ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
         }));
+        const afterCreate = useMesh.getState();
+        if (afterCreate.hubId === targetHubId && afterCreate.sessions.length > 0) {
+          scheduleShellCacheWrite(afterCreate.hubId, afterCreate.sessions, afterCreate.activeId);
+        }
         const prefs = usePrefs.getState();
         const prev = resolveLastChoice(
           targetHubId ? prefs.lastByHub[targetHubId] : undefined,
@@ -336,6 +348,10 @@ export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
       sessions: upsertFreshSession(s.sessions, session),
       modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
     }));
+    const afterSwitch = useMesh.getState();
+    if (afterSwitch.hubId && afterSwitch.sessions.length > 0) {
+      scheduleShellCacheWrite(afterSwitch.hubId, afterSwitch.sessions, afterSwitch.activeId);
+    }
     toast("已切换，下一轮自动延续上下文", "check");
     return true;
   }, false);

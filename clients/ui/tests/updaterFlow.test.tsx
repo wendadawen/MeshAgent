@@ -232,7 +232,7 @@ describe("updaterFlow", () => {
 
     // 选择「自定义镜像」且尚无已保存 URL 时，不立即提交后端，先展开本地草稿输入框。
     fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自定义镜像" }));
+    fireEvent.click(screen.getByRole("option", { name: "自定义镜像" }));
     expect(setUpdateConfig).not.toHaveBeenCalled();
 
     const input = screen.getByPlaceholderText("https://你的加速镜像域名/") as HTMLInputElement;
@@ -241,13 +241,13 @@ describe("updaterFlow", () => {
 
     // 切回「自动」仅退出草稿态，不触发多余后端请求。
     fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自动" }));
+    fireEvent.click(screen.getByRole("option", { name: "自动" }));
     expect(screen.queryByPlaceholderText("https://你的加速镜像域名/")).toBeNull();
     expect(setUpdateConfig).not.toHaveBeenCalled();
 
     // 重新切入草稿态，填写镜像地址后点击「保存」，连同 mode: "custom" 一并提交。
     fireEvent.click(screen.getByRole("combobox", { name: "更新源" }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自定义镜像" }));
+    fireEvent.click(screen.getByRole("option", { name: "自定义镜像" }));
     fireEvent.change(screen.getByPlaceholderText("https://你的加速镜像域名/"), {
       target: { value: "  https://mirror.example.com/  " },
     });

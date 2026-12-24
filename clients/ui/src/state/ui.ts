@@ -107,7 +107,13 @@ function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
 
 export function togglePanel(sessionId: string, narrow: boolean) {
   if (narrow) {
-    setNarrowView("panel");
+    useMesh.setState((s) => {
+      const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+      return {
+        panels: { ...s.panels, [sessionId]: { ...prev, open: true } },
+        narrowView: "panel",
+      };
+    });
     return;
   }
   const prevOpen = useMesh.getState().panels[sessionId]?.open ?? DEFAULT_PANEL.open;

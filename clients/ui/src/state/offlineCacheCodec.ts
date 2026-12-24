@@ -1,5 +1,6 @@
 // 离线缓存快照结构、体量上限、时间线精简压缩与读取期损坏校验（纯逻辑模块）。
 
+import type { EventEnvelope } from "../protocol";
 import type { Entry, ImageAttachment, Part, Session, Timeline, TurnEntry } from "./types";
 
 export const CACHE_DB_NAME = "meshagent-offline-cache";
@@ -54,7 +55,21 @@ const compactImages = (images: ImageAttachment[]) =>
     (img) => img.data_base64.length > 0 && img.data_base64.length <= MAX_IMAGE_BASE64_CHARS,
   );
 
-function compactPart(part: Part): Part {
+const SETTLED_TIMELINE_EVENTS: ReadonlySet<EventEnvelope["event"]["type"]> = new Set([
+  "user_message",
+  "user_steered",
+  "turn_finished",
+  "agent_switched",
+  "approval_resolved",
+  "question_resolved",
+]);
+
+/** 判断事件批次是否包含需触发离线时间线快照落盘的关键落定事件。 */
+export function hasSettledTimelineCacheEvent(events: readonly EventEnvelope[]): boolean {
+  return events.some((env) => SETTLED_TIMELINE_EVENTS.has(env.event.type));
+}
+
+function compactPart(part: Part, settleLiveTurn = false): Part {
   switch (part.kind) {
     case "steer":
       return { ...part, text: truncateText(part.text), images: compactImages(part.images) };
@@ -64,13 +79,20 @@ function compactPart(part: Part): Part {
     case "tool":
       return {
         ...part,
+        ok: part.ok ?? false,
         input: truncateText(part.input),
         output: part.output === null ? null : truncateText(part.output),
       };
     case "approval":
-      return { ...part, command: truncateText(part.command) };
+      return {
+        ...part,
+        ...(settleLiveTurn && part.decision === null ? { cancelled: true } : {}),
+        command: truncateText(part.command),
+      };
     case "question":
-      return part;
+      return settleLiveTurn && part.answer === null && !part.deferred
+        ? { ...part, cancelled: true }
+        : part;
   }
 }
 
@@ -79,23 +101,76 @@ function compactEntry(entry: Entry): Entry {
     return { ...entry, text: truncateText(entry.text), images: compactImages(entry.images) };
   if (entry.kind === "note") return { ...entry, text: truncateText(entry.text) };
   if (entry.kind !== "turn") return entry;
+  const wasLive = entry.state === "live";
   const turn: TurnEntry = {
     ...entry,
-    parts: entry.parts.map(compactPart),
+    state: wasLive ? "done" : entry.state,
+    parts: entry.parts.map((part) => compactPart(part, wasLive)),
     retry: entry.retry
       ? { text: truncateText(entry.retry.text), images: compactImages(entry.retry.images) }
       : null,
+    lastStreamAt: null,
     streamSamples: [],
   };
   return turn;
 }
 
-function sliceTimelineTail(entries: Entry[], open: number | null, maxCount: number) {
-  if (entries.length <= maxCount) return { entries, open, trimmed: false };
+/** 将离线快照中的未闭合 live 回合与运行中工具归一化为静态收尾态，杜绝冷启动卡在假生成态。 */
+export function normalizeOfflineTimeline(timeline: Timeline): Timeline {
+  let entriesChanged = false;
+  const entries = timeline.entries.map((entry) => {
+    if (entry.kind !== "turn") return entry;
+    const wasLive = entry.state === "live";
+    let partsChanged = false;
+    const parts = entry.parts.map((part) => {
+      if (part.kind === "tool" && part.ok === null) {
+        partsChanged = true;
+        return { ...part, ok: false };
+      }
+      if (wasLive && part.kind === "approval" && part.decision === null && !part.cancelled) {
+        partsChanged = true;
+        return { ...part, cancelled: true };
+      }
+      if (
+        wasLive &&
+        part.kind === "question" &&
+        part.answer === null &&
+        !part.deferred &&
+        !part.cancelled
+      ) {
+        partsChanged = true;
+        return { ...part, cancelled: true };
+      }
+      return part;
+    });
+    if (wasLive || partsChanged || entry.lastStreamAt !== null || entry.streamSamples.length > 0) {
+      entriesChanged = true;
+      return {
+        ...entry,
+        state: wasLive ? "done" : entry.state,
+        parts: partsChanged ? parts : entry.parts,
+        lastStreamAt: null,
+        streamSamples: [],
+      };
+    }
+    return entry;
+  });
+  return {
+    ...timeline,
+    entries: entriesChanged ? entries : timeline.entries,
+    open: null,
+    userPending: false,
+    loaded: false,
+    loadingMore: false,
+    loadEarlierFailed: false,
+  };
+}
+
+function sliceTimelineTail(entries: Entry[], maxCount: number) {
+  if (entries.length <= maxCount) return { entries, trimmed: false };
   const drop = entries.length - maxCount;
   return {
     entries: entries.slice(drop),
-    open: open !== null && open >= drop ? open - drop : null,
     trimmed: true,
   };
 }
@@ -108,10 +183,10 @@ function firstSeqOf(entries: Entry[]): number | null {
   return null;
 }
 
-/** 精简时间线以便安全落盘：保留最近 N 条、剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并标记 loaded=false。 */
+/** 精简时间线以便安全落盘：保留最近 N 条、剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并静态收尾。 */
 export function compactTimelineForCache(timeline: Timeline): Timeline | null {
   const compacted = timeline.entries.map(compactEntry);
-  let sliced = sliceTimelineTail(compacted, timeline.open, MAX_TIMELINE_ENTRIES);
+  let sliced = sliceTimelineTail(compacted, MAX_TIMELINE_ENTRIES);
   const lastUser = timeline.lastUser
     ? {
         text: truncateText(timeline.lastUser.text),
@@ -122,7 +197,8 @@ export function compactTimelineForCache(timeline: Timeline): Timeline | null {
   const build = (): Timeline => ({
     ...timeline,
     entries: sliced.entries,
-    open: sliced.open,
+    open: null,
+    userPending: false,
     firstSeq: sliced.trimmed ? firstSeqOf(sliced.entries) : timeline.firstSeq,
     loaded: false,
     loadingMore: false,
@@ -143,7 +219,7 @@ export function compactTimelineForCache(timeline: Timeline): Timeline | null {
     if (size <= MAX_SERIALIZED_BYTES) return candidate;
     const nextCount = Math.floor(sliced.entries.length / 2);
     if (nextCount === 0) return null;
-    sliced = sliceTimelineTail(sliced.entries, sliced.open, nextCount);
+    sliced = sliceTimelineTail(sliced.entries, nextCount);
     candidate = build();
   }
   return null;

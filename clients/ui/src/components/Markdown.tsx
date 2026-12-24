@@ -25,6 +25,7 @@ import { extractLatexSelectionText } from "./katexCopy";
 import {
   createStreamingBlockCache,
   hasCrossBlockDefinitions,
+  hasMermaidBlock,
   splitStreamingBlocks,
   updateStreamingBlocks,
 } from "./markdownBlocks";
@@ -469,9 +470,10 @@ export const Markdown = memo(function Markdown(props: {
       stickyBlocksRef.current &&
       stickyBlocksRef.current.length > 1 &&
       props.text === blockCacheRef.current.rawSource &&
+      hasMermaidBlock(props.text) &&
       !hasCrossBlockDefinitions(props.text)
     ) {
-      // 回复结束且无跨块引用定义时原地保留已定稿块，避免整篇销毁重挂载与 Mermaid 闪烁。
+      // 回复结束且含已挂载 Mermaid 图表（又无跨块定义或松散列表）时原地保留定稿块，其余情况收敛单树定稿。
       return { blocks: stickyBlocksRef.current, fullSource: "" };
     }
     stickyBlocksRef.current = null;

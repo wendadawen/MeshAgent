@@ -33,6 +33,7 @@ interface AlertBatcher {
   onConnected(hubId: string | null, latestSeq: number, enteredConnected: boolean): void;
   processBatch(hubId: string | null, batch: EventEnvelope[], rawAlerts: Alert[]): Alert[];
   flushCatchup(hubId: string | null): Alert[];
+  discardCatchup(hubId: string | null): void;
   leaveHub(hubId: string | null): void;
   clearHub(hubId: string | null): void;
   reset(): void;
@@ -267,6 +268,14 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const out: Alert[] = [];
       flushPendingMap(state, state.catchupPending, out, limit);
       return out;
+    },
+
+    discardCatchup(hubId) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      if (!state) return;
+      state.catchupUntil = null;
+      state.catchupPending.clear();
     },
 
     leaveHub(hubId) {

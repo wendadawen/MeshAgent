@@ -509,6 +509,10 @@ function onConnection(next: HubConnectionState) {
     // 跳过已完成初始同步的大体积切片（如全量会话列表），大幅压低弱网重连流量突刺。
     const skipSynced = prev === "reconnecting" && !seqRolledBack && lastSeq > 0;
     void refreshHub(false, { skipSynced });
+    const activeId = useMesh.getState().activeId;
+    if (activeId && useMesh.getState().collabDirty[activeId]) {
+      void refreshCollabIfDirty(activeId, rpc.currentHubEpoch());
+    }
   } else if (isSessionsScopeSynced(rpc.currentHubEpoch())) {
     const epoch = rpc.currentHubEpoch();
     const opened = notifyNav.applyNotificationOnSessionsReady(
@@ -516,18 +520,19 @@ function onConnection(next: HubConnectionState) {
       epoch,
       rpc.isHubEpoch,
     );
-    if (opened && useMesh.getState().collabDirty[opened]) {
-      void refreshCollabIfDirty(opened, epoch);
+    const activeId = opened ?? useMesh.getState().activeId;
+    if (activeId && useMesh.getState().collabDirty[activeId]) {
+      void refreshCollabIfDirty(activeId, epoch);
     }
   }
 }
 
-/** 桥接广播溢出导致漏帧时，仅处理归属当前 Hub 的漏帧事件：清过期通知、原地保旧画面并全量对账重拉。 */
+/** 桥接广播溢出导致漏帧时，仅处理归属当前 Hub 的漏帧事件：清过期通知、丢弃半截补齐缓冲、原地保旧画面并全量对账重拉。 */
 function onStreamLagged(laggedHubId?: string) {
   const hubId = useMesh.getState().hubId;
   if (!hubId || (laggedHubId && laggedHubId !== hubId)) return;
   dismissNotifyToastsForHub(hubId);
-  announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(hubId));
+  alertBatch.discardCatchup(hubId);
   markLiveStateStaleForRecovery(() => drainPendingBatch("discard"));
   void refreshHub(true);
 }

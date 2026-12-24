@@ -105,6 +105,11 @@ export function QuestionStepper(props: {
         onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });
         return;
       }
+      // 多题单选模式下再次点击已选选项可取消选中，且不触发自动翻页。
+      if (cur.includes(optionId)) {
+        onDraftChange({ picked: { ...draft.picked, [targetItem.id]: [] } });
+        return;
+      }
       // 单选选中后保留已有补充文字（不默默清空手打内容）。
       const nextIds = [optionId];
       onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });

@@ -241,10 +241,14 @@ export function rollbackTurn(turn: TurnEntry, kind: "think" | "text", chars: num
   };
 }
 
-function cardKey(part: Part) {
+export function cardKey(part: Part): string | null {
   return part.kind === "tool" || part.kind === "approval" || part.kind === "question"
     ? `${part.kind}:${part.id}`
     : null;
+}
+
+export function isSyntheticPendingTurn(entry: Entry): boolean {
+  return entry.kind === "turn" && entry.key.startsWith("pending-");
 }
 
 /** 同一回合的切片复用实时回滚规则；起点数据来自旧页，收尾数据来自新页。 */
@@ -292,26 +296,32 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
   };
 }
 
-/** 从最新的同类卡片向前匹配；异步问题允许跨回合结算。entries 是本批私有数组。 */
+/** 遍历更新全部匹配 cardKey 的条目后再返回是否命中（兼容合成 pending 回合与真实回合同时存在）。 */
 export function applyDecision(entries: Entry[], key: string, value: OrphanDecision): boolean {
+  let matched = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry?.kind !== "turn") continue;
-    const index = entry.parts.findIndex((p) => cardKey(p) === key);
-    if (index < 0) continue;
-    const part = entry.parts[index];
-    const parts = entry.parts.slice();
-    if (part?.kind === "approval" && value.kind === "approval")
-      parts[index] = { ...part, ...value, cancelled: false };
-    else if (part?.kind === "question" && value.kind === "question")
-      parts[index] = { ...part, ...value, awaitingParent: false, cancelled: false };
-    else if (part?.kind === "question" && value.kind === "escalated")
-      parts[index] = { ...part, awaitingParent: false };
-    else continue;
-    entries[i] = { ...entry, parts };
-    return true;
+    let parts: Part[] | null = null;
+    for (let j = 0; j < entry.parts.length; j += 1) {
+      const part = entry.parts[j];
+      if (!part || cardKey(part) !== key) continue;
+      let updated: Part | null = null;
+      if (part.kind === "approval" && value.kind === "approval") {
+        updated = { ...part, ...value, cancelled: false };
+      } else if (part.kind === "question" && value.kind === "question") {
+        updated = { ...part, ...value, awaitingParent: false, cancelled: false };
+      } else if (part.kind === "question" && value.kind === "escalated") {
+        updated = { ...part, awaitingParent: false };
+      }
+      if (!updated) continue;
+      parts ??= entry.parts.slice();
+      parts[j] = updated;
+      matched = true;
+    }
+    if (parts) entries[i] = { ...entry, parts };
   }
-  return false;
+  return matched;
 }
 
 export function emptyTurn(key: string, ts: number): TurnEntry {
@@ -395,12 +405,18 @@ export function reconcilePending(
     return { ...base, entries };
   }
   const ts = approvals[0]?.created_at ?? questions[0]?.created_at ?? Date.now();
+  const allDeferredQuestions = extraParts.every((p) => p.kind === "question" && p.deferred);
   const synthetic: TurnEntry = {
     ...emptyTurn(`pending-${ts}`, ts),
+    state: allDeferredQuestions ? "done" : "live",
     parts: extraParts,
     timing: markPreBlocked(EMPTY_TIMING),
   };
-  return { ...base, entries: [...base.entries, synthetic], open: base.entries.length };
+  return {
+    ...base,
+    entries: [...base.entries, synthetic],
+    open: allDeferredQuestions ? null : base.entries.length,
+  };
 }
 
 function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart): ApprovalPart {

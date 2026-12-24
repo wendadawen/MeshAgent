@@ -3,13 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useCompositionGuard } from "./keys";
-import {
-  MenuTitle,
-  NARROW_SHEET_QUERY,
-  Popover,
-  registerEscapeHandler,
-  suppressNextClick,
-} from "./overlays";
+import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
 import layout from "./layout.module.css";
 import styles from "./SearchableSelect.module.css";
 
@@ -59,7 +53,7 @@ export function SearchableSelect(props: {
   const [activeIdx, setActiveIdx] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const popRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const ime = useCompositionGuard();
@@ -91,13 +85,13 @@ export function SearchableSelect(props: {
 
   useEffect(() => {
     if (!open) return;
-    const isNarrow =
-      typeof window.matchMedia === "function" && window.matchMedia(NARROW_SHEET_QUERY).matches;
-    const raf = isNarrow ? 0 : window.requestAnimationFrame(() => inputRef.current?.focus());
+    const isCoarsePointer =
+      typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+    const raf = isCoarsePointer ? 0 : window.requestAnimationFrame(() => inputRef.current?.focus());
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target;
       if (!(target instanceof Node)) return;
-      if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      if (wrapRef.current?.contains(target) || contentRef.current?.contains(target)) return;
       e.stopPropagation();
       suppressNextClick(e);
       setOpen(false);
@@ -156,6 +150,13 @@ export function SearchableSelect(props: {
       listRef.current
         ?.querySelectorAll("[role='option']")
         [next]?.scrollIntoView?.({ block: "nearest" });
+    } else if ((e.key === "Home" || e.key === "End") && e.target !== inputRef.current) {
+      e.preventDefault();
+      const next = e.key === "Home" ? 0 : flatOptions.length - 1;
+      setActiveIdx(next);
+      listRef.current
+        ?.querySelectorAll("[role='option']")
+        [next]?.scrollIntoView?.({ block: "nearest" });
     } else if (e.key === "Enter") {
       const target = flatOptions[currentIdx];
       if (target) {
@@ -179,6 +180,25 @@ export function SearchableSelect(props: {
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
         onClick={toggleOpen}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (open) {
+            if (
+              e.key === "ArrowDown" ||
+              e.key === "ArrowUp" ||
+              e.key === "Home" ||
+              e.key === "End" ||
+              e.key === "Enter" ||
+              e.key === "Tab" ||
+              e.key === "Escape"
+            ) {
+              handleKeyDown(e);
+            }
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            toggleOpen();
+          }
+        }}
       >
         {icon ? <Icon name={icon} size={13} className={styles.leadIcon} /> : null}
         <span className={layout.truncateFlex}>{selectedOption?.label ?? placeholder}</span>
@@ -191,9 +211,10 @@ export function SearchableSelect(props: {
           className={styles.pop}
           mobileSheet
           sheetTitle={sheetTitle ?? title ?? placeholder}
+          contentRef={contentRef}
           onDismiss={() => setOpen(false)}
         >
-          <div ref={popRef} data-ss-pop="" className={styles.panel} onKeyDown={handleKeyDown}>
+          <div data-ss-pop="" className={styles.panel} onKeyDown={handleKeyDown}>
             <div className={styles.searchRow}>
               <Icon name="search" size={13} />
               <input

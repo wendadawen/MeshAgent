@@ -113,7 +113,7 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
         ? raw.panelWidth
         : current.panelWidth,
     panelExpanded: typeof raw.panelExpanded === "boolean" ? raw.panelExpanded : false,
-    panelMaximized: typeof raw.panelMaximized === "boolean" ? raw.panelMaximized : false,
+    panelMaximized: false,
     inputMin:
       typeof raw.inputMin === "number" && Number.isFinite(raw.inputMin)
         ? raw.inputMin
@@ -163,6 +163,7 @@ export const usePrefs = create<Prefs>()(
     }),
     {
       name: "meshagent.v4.prefs",
+      partialize: ({ panelMaximized: _panelMaximized, ...persisted }) => persisted,
       merge: mergePersistedPrefs,
     },
   ),

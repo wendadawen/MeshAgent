@@ -22,11 +22,23 @@ const CJK_RE = /[\u4e00-\u9fff]/;
 const LATEX_CMD_RE = /\\[A-Za-z]+/;
 const TEMPLATE_VAR_RE = /^\{[A-Za-z_][A-Za-z0-9_.]*\}/;
 const CURRENCY_RANGE_RE = /^\d[\d,.]*(?:\s*(?:USD|RMB|CNY)|[-+/,–—])$/i;
+const INLINE_BRACKET_CITATION_RE = /^\d+(?:[.,\s\-–—]+\d+)*$/;
+const DOLLAR_FENCE_LINE_RE = /^[ \t]*(?:>[ \t]?)*[ \t]*\$\$[ \t]*$/;
+const STANDALONE_PREFIX_RE = /^[ \t]*(?:>[ \t]?)*[ \t]*$/;
+const STANDALONE_LIST_PREFIX_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+$/;
+const TRAILING_HSPACE_RE = /^[ \t]*$/;
 const ENTITY_PUA_RE = /\uE200entity\uE202([^\uE201]*)\uE201/g;
 const COMPLETE_PUA_RE = /\uE200[^\uE201]*\uE201/g;
 // 仅裁剪行尾未闭合的合法控制令牌前缀（如流式吐出的 `\uE200cite\uE202turn1`），避免孤立 `\uE200` 误吞整段正文。
 const TRAILING_PUA_RE = /\uE200(?:[a-z_]+(?:\uE202[^\uE201\n]*)?)?$/;
 const STRAY_PUA_RE = /[\uE200-\uE202]/g;
+
+/** 统计位置 `pos` 之前紧邻的连续反斜杠数量（偶数说明 `pos` 处的字符未被前导 `\` 转义）。 */
+export function countPrecedingBackslashes(text: string, pos: number): number {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && text.charCodeAt(i) === 92; i -= 1) count += 1;
+  return count;
+}
 
 /** 剥离模型协议层的 Unicode 私有区引用/实体控制令牌（在行内代码切分前运行，避免令牌内反引号切裂）。 */
 function stripModelControlTokens(text: string): string {
@@ -48,7 +60,54 @@ function stripModelControlTokens(text: string): string {
     .replace(STRAY_PUA_RE, "");
 }
 
-/** 对非行内代码片段执行数学定界符规范化（保留行内多反引号代码如 `` ` `` 不被改写）。 */
+/** 去除多行块公式内部可能携带的引用块 `> ` 前缀，并按外层容器前缀重建块级 `$$`。 */
+function formatDisplayBlock(prefix: string, rawExpr: string): string {
+  const quoteLead = prefix.includes(">") ? prefix : "";
+  const cleaned = quoteLead
+    ? rawExpr
+        .split("\n")
+        .map((line) => line.replace(/^[ \t]*(?:>[ \t]?)+/, ""))
+        .join("\n")
+        .trim()
+    : rawExpr.trim();
+  const body = prefix
+    ? cleaned
+        .split("\n")
+        .map((line) => `${prefix}${line}`)
+        .join("\n")
+    : cleaned;
+  return `${prefix}$$\n${body}\n${prefix}$$`;
+}
+
+function findClosingDollarFence(text: string, afterOpenLine: number): number {
+  let pos = afterOpenLine;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? text.length : nl;
+    if (DOLLAR_FENCE_LINE_RE.test(text.slice(pos, lineEnd))) return lineEnd;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return -1;
+}
+
+function findInlineDoubleDollarClose(text: string, from: number, lineEnd: number): number {
+  for (let k = from; k + 1 < lineEnd; k += 1) {
+    const ch = text.charCodeAt(k);
+    if (ch === 96) return -1;
+    if (
+      ch === 36 &&
+      text.charCodeAt(k + 1) === 36 &&
+      text.charCodeAt(k + 2) !== 36 &&
+      countPrecedingBackslashes(text, k) % 2 === 0
+    ) {
+      return k;
+    }
+  }
+  return -1;
+}
+
+/** 对非行内代码且非已闭合 `$$...$$` 片段执行数学定界符规范化（独占一行的单行 `$$...$$` 同步升格为块级公式）。 */
 function transformOutsideInlineCode(text: string, fn: (plain: string) => string): string {
   let out = "";
   let plainStart = 0;
@@ -75,65 +134,176 @@ function transformOutsideInlineCode(text: string, fn: (plain: string) => string)
       i += ticks;
       continue;
     }
+
+    if (
+      text.charCodeAt(i) === 36 &&
+      text.charCodeAt(i + 1) === 36 &&
+      text.charCodeAt(i + 2) !== 36 &&
+      countPrecedingBackslashes(text, i) % 2 === 0
+    ) {
+      const lineStart = text.lastIndexOf("\n", i - 1) + 1;
+      const nl = text.indexOf("\n", i + 2);
+      const lineEnd = nl === -1 ? text.length : nl;
+      const beforeOnLine = text.slice(lineStart, i);
+      const restOnLine = text.slice(i + 2, lineEnd);
+
+      // 1. 已闭合的多行 `$$ ... $$` 块级公式：整段原样保留，绝不进入 `\[`/`\(` 扫描。
+      if (
+        lineStart >= plainStart &&
+        STANDALONE_PREFIX_RE.test(beforeOnLine) &&
+        TRAILING_HSPACE_RE.test(restOnLine) &&
+        nl !== -1
+      ) {
+        const closeLineEnd = findClosingDollarFence(text, nl + 1);
+        if (closeLineEnd !== -1) {
+          if (lineStart > plainStart) out += fn(text.slice(plainStart, lineStart));
+          out += text.slice(lineStart, closeLineEnd);
+          i = closeLineEnd;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // 2. 已闭合的单行 `$$...$$`：跳过内部扫描；若独占一行则保留容器前缀升格为块级公式。
+      const close = findInlineDoubleDollarClose(text, i + 2, lineEnd);
+      if (close !== -1) {
+        const expr = text.slice(i + 2, close);
+        const trimmed = expr.trim();
+        if (trimmed && !isLikelyProseOrCode(trimmed, true)) {
+          const afterClose = text.slice(close + 2, lineEnd);
+          if (lineStart >= plainStart && TRAILING_HSPACE_RE.test(afterClose)) {
+            if (STANDALONE_PREFIX_RE.test(beforeOnLine)) {
+              if (lineStart > plainStart) out += fn(text.slice(plainStart, lineStart));
+              out += formatDisplayBlock(beforeOnLine, expr);
+              i = lineEnd;
+              plainStart = i;
+              continue;
+            }
+            if (STANDALONE_LIST_PREFIX_RE.test(beforeOnLine)) {
+              if (lineStart > plainStart) out += fn(text.slice(plainStart, lineStart));
+              out += `${beforeOnLine}\n${formatDisplayBlock(" ".repeat(beforeOnLine.length), expr)}`;
+              i = lineEnd;
+              plainStart = i;
+              continue;
+            }
+          }
+          if (i > plainStart) out += fn(text.slice(plainStart, i));
+          out += text.slice(i, close + 2);
+          i = close + 2;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += 2;
+      continue;
+    }
+
     i += 1;
   }
   if (plainStart < text.length) out += fn(text.slice(plainStart));
   return out;
 }
 
-/** 去除多行块公式内部可能携带的引用块 `> ` 前缀，并按外层容器前缀重建块级 `$$`。 */
-function formatDisplayBlock(prefix: string, rawExpr: string): string {
-  const quoteLead = prefix.includes(">") ? prefix : "";
-  const cleaned = quoteLead
-    ? rawExpr
-        .split("\n")
-        .map((line) => line.replace(/^[ \t]*(?:>[ \t]?)+/, ""))
-        .join("\n")
-        .trim()
-    : rawExpr.trim();
-  const body = prefix
-    ? cleaned
-        .split("\n")
-        .map((line) => `${prefix}${line}`)
-        .join("\n")
-    : cleaned;
-  return `${prefix}$$\n${body}\n${prefix}$$`;
+function findMatchingEscapedClose(
+  chunk: string,
+  from: number,
+  openCode: number,
+  closeCode: number,
+): number {
+  for (let j = from; j + 1 < chunk.length; j += 1) {
+    if (chunk.charCodeAt(j) !== 92 || countPrecedingBackslashes(chunk, j) % 2 !== 0) continue;
+    const next = chunk.charCodeAt(j + 1);
+    if (next === closeCode) return j;
+    if (next === openCode) return -1;
+  }
+  return -1;
 }
 
 function normalizeMathChunk(chunk: string): string {
-  // 1. 保留行首容器前缀（引用 `> `、列表缩进）转换 `\[...\]` 块级公式，避免跨过提前闭合标记吞并同行多段公式。
-  let next = chunk.replace(
-    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\\\[((?:(?!\\\]|\\\[)[\s\S])*?)\\\][ \t]*(?=\n|$)/g,
-    (_m, nl: string, prefix: string, expr: string) => `${nl}${formatDisplayBlock(prefix, expr)}`,
-  );
-  // 2. 其余行内残留的 `\[...\]`（如与文字同行）。
-  next = next.replace(/\\\[([\s\S]*?)\\\]/g, (_m, expr: string) => `\n$$\n${expr.trim()}\n$$\n`);
-  // 3. 保留容器前缀（引用 `> `、列表项 `- ` / `1. ` 或缩进）将独占一行的单行 `$$...$$` 升格为块级公式。
-  next = next.replace(
-    /(^|\n)([ \t]*(?:>[ \t]?)*[ \t]*)\$\$((?:(?!\$\$)[^\n])+)\$\$[ \t]*(?=\n|$)/g,
-    (_m, nl: string, prefix: string, expr: string) => `${nl}${formatDisplayBlock(prefix, expr)}`,
-  );
-  next = next.replace(
-    /(^|\n)([ \t]*(?:[-*+]|\d+[.)])[ \t]+)\$\$((?:(?!\$\$)[^\n])+)\$\$[ \t]*(?=\n|$)/g,
-    (_m, nl: string, listLead: string, expr: string) => {
-      const indent = " ".repeat(listLead.length);
-      return `${nl}${listLead}\n${formatDisplayBlock(indent, expr)}`;
-    },
-  );
-  // 4. 将无歧义 `\(...\)`（支持跨行）规范化为行内 `$$...$$`；若紧邻 `$` 则补空分隔防 `$$$` 粘连。
-  next = next.replace(
-    /\\\(([\s\S]+?)\\\)/g,
-    (match, expr: string, offset: number, full: string) => {
-      const inner = expr.trim().replace(/\s*\n\s*/g, " ");
-      if (!inner) return match;
-      const before = offset > 0 ? full[offset - 1] : "";
-      const after = offset + match.length < full.length ? full[offset + match.length] : "";
-      const padL = before === "$" ? " " : "";
-      const padR = after === "$" ? " " : "";
-      return `${padL}$$${inner}$$${padR}`;
-    },
-  );
-  return next;
+  if (!chunk.includes("\\[") && !chunk.includes("\\(")) return chunk;
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+
+  while (i + 1 < chunk.length) {
+    if (chunk.charCodeAt(i) !== 92 || countPrecedingBackslashes(chunk, i) % 2 !== 0) {
+      i += 1;
+      continue;
+    }
+    const delim = chunk.charCodeAt(i + 1);
+
+    // 1. 转换偶反斜杠起止的 `\[...\]`（排除 `\\[6pt]`，行内过滤数字引用 `\[1\]` 与裸中文散文）。
+    if (delim === 91) {
+      const closeIdx = findMatchingEscapedClose(chunk, i + 2, 91, 93);
+      if (closeIdx !== -1) {
+        const rawExpr = chunk.slice(i + 2, closeIdx);
+        const lineStart = chunk.lastIndexOf("\n", i - 1) + 1;
+        const nl = chunk.indexOf("\n", closeIdx + 2);
+        const lineEnd = nl === -1 ? chunk.length : nl;
+        const beforeOnLine = chunk.slice(lineStart, i);
+        const afterOnLine = chunk.slice(closeIdx + 2, lineEnd);
+
+        if (
+          lineStart >= cursor &&
+          STANDALONE_PREFIX_RE.test(beforeOnLine) &&
+          TRAILING_HSPACE_RE.test(afterOnLine)
+        ) {
+          out += chunk.slice(cursor, lineStart) + formatDisplayBlock(beforeOnLine, rawExpr);
+          i = lineEnd;
+          cursor = lineEnd;
+          continue;
+        }
+
+        const trimmed = rawExpr.trim();
+        const collapsed = trimmed.replace(/\s*\n\s*/g, " ");
+        if (
+          !collapsed ||
+          INLINE_BRACKET_CITATION_RE.test(collapsed) ||
+          isLikelyProseOrCode(collapsed, false)
+        ) {
+          i = closeIdx + 2;
+          continue;
+        }
+        out += `${chunk.slice(cursor, i)}\n$$\n${trimmed}\n$$\n`;
+        i = closeIdx + 2;
+        cursor = i;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    // 2. 转换偶反斜杠起止的 `\(...\)` 为行内显式 `$$...$$`，邻接 `$` 自动补空格防 `$$$` 粘连。
+    if (delim === 40) {
+      const closeIdx = findMatchingEscapedClose(chunk, i + 2, 40, 41);
+      if (closeIdx !== -1) {
+        const inner = chunk
+          .slice(i + 2, closeIdx)
+          .trim()
+          .replace(/\s*\n\s*/g, " ");
+        if (!inner) {
+          i = closeIdx + 2;
+          continue;
+        }
+        const prefixSlice = chunk.slice(cursor, i);
+        const before = prefixSlice ? prefixSlice.at(-1) : out.at(-1);
+        const after = closeIdx + 2 < chunk.length ? chunk[closeIdx + 2] : "";
+        const padL = before === "$" ? " " : "";
+        const padR = after === "$" ? " " : "";
+        out += `${prefixSlice}${padL}$$${inner}$$${padR}`;
+        i = closeIdx + 2;
+        cursor = i;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (cursor === 0) return chunk;
+  return out + chunk.slice(cursor);
 }
 
 /**

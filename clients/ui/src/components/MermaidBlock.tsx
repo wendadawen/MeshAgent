@@ -15,6 +15,10 @@ interface MermaidApi {
     securityLevel: "strict";
     suppressErrorRendering: boolean;
     theme: "dark" | "neutral";
+    htmlLabels: boolean;
+    flowchart: { htmlLabels: boolean };
+    class: { htmlLabels: boolean };
+    secure: string[];
   }): void;
   render(id: string, text: string, container?: Element): Promise<{ svg: string }>;
 }
@@ -128,6 +132,10 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
           securityLevel: "strict",
           suppressErrorRendering: true,
           theme,
+          htmlLabels: false,
+          flowchart: { htmlLabels: false },
+          class: { htmlLabels: false },
+          secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels"],
         });
         lastTheme = theme;
       }

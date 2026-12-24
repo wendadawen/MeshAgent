@@ -12,6 +12,11 @@ const useQueueMetaStore = create<QueueMetaState>()(() => ({
 
 const queueSeqBySession = new Map<string, number>();
 
+/** 读取指定会话当前已生效的队列快照序号水位。 */
+export function getQueueSeq(sessionId: string): number {
+  return queueSeqBySession.get(sessionId) ?? 0;
+}
+
 /** 判断指定会话的 `queue_updated` 事件序号是否新于已提交快照（seq=0 视为瞬态直通）。 */
 export function isFreshQueueSeq(sessionId: string, seq: number): boolean {
   if (seq <= 0) return true;

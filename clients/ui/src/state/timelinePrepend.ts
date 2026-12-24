@@ -2,7 +2,14 @@
 
 import type { EventEnvelope } from "../protocol";
 import { tokens } from "./format";
-import { addUsage, applyDecision, mergeContextHistory, mergeSplitTurn } from "./timelineHelpers";
+import {
+  addUsage,
+  applyDecision,
+  cardKey,
+  isSyntheticPendingTurn,
+  mergeContextHistory,
+  mergeSplitTurn,
+} from "./timelineHelpers";
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
 export function openTurn(t: Timeline): TurnEntry | null {
@@ -57,6 +64,87 @@ export function finalizeEntry(turn: TurnEntry): Entry {
   };
 }
 
+/** 旧页出现真实同 cardKey 卡片后，将合成 pending-* 回合中的最新决策回填至真实卡片并剔除重复 Part。 */
+function dedupeSyntheticPending(
+  entries: Entry[],
+  open: number | null,
+  fallbackOpen: number | null,
+): { entries: Entry[]; open: number | null } {
+  const realCards = new Set<string>();
+  let hasSynthetic = false;
+  for (const entry of entries) {
+    if (entry.kind !== "turn") continue;
+    if (isSyntheticPendingTurn(entry)) {
+      hasSynthetic = true;
+      continue;
+    }
+    for (const part of entry.parts) {
+      const key = cardKey(part);
+      if (key) realCards.add(key);
+    }
+  }
+  if (!hasSynthetic || realCards.size === 0) return { entries, open };
+
+  for (const entry of entries) {
+    if (entry.kind !== "turn" || !isSyntheticPendingTurn(entry)) continue;
+    for (const part of entry.parts) {
+      const key = cardKey(part);
+      if (!key || !realCards.has(key)) continue;
+      if (part.kind === "approval" && part.decision !== null && part.resolvedAt !== null) {
+        applyDecision(entries, key, {
+          kind: "approval",
+          decision: part.decision,
+          by: part.by,
+          resolvedAt: part.resolvedAt,
+        });
+      } else if (part.kind === "question" && part.answer !== null && part.resolvedAt !== null) {
+        applyDecision(entries, key, {
+          kind: "question",
+          answer: part.answer,
+          by: part.by,
+          resolvedAt: part.resolvedAt,
+        });
+      } else if (
+        part.kind === "question" &&
+        part.answer === null &&
+        part.awaitingParent === false
+      ) {
+        applyDecision(entries, key, { kind: "escalated" });
+      }
+    }
+  }
+
+  const cleaned: Entry[] = [];
+  let nextOpen = open;
+  for (const entry of entries) {
+    if (entry.kind !== "turn" || !isSyntheticPendingTurn(entry)) {
+      cleaned.push(entry);
+      continue;
+    }
+    const remaining = entry.parts.filter((p) => {
+      const key = cardKey(p);
+      return !key || !realCards.has(key);
+    });
+    if (remaining.length === 0) {
+      if (nextOpen === cleaned.length) nextOpen = fallbackOpen;
+      else if (nextOpen !== null && nextOpen > cleaned.length) nextOpen -= 1;
+      continue;
+    }
+    if (remaining.length !== entry.parts.length) {
+      const allDeferred = remaining.every((p) => p.kind === "question" && p.deferred);
+      if (allDeferred && nextOpen === cleaned.length) {
+        cleaned.push({ ...entry, state: "done", parts: remaining });
+        nextOpen = fallbackOpen;
+      } else {
+        cleaned.push({ ...entry, parts: remaining });
+      }
+    } else {
+      cleaned.push(entry);
+    }
+  }
+  return { entries: cleaned, open: nextOpen };
+}
+
 /** 先按游标去掉重叠区间，再折叠并缝合跨页回合；权威统计不受翻页影响。 */
 export function prependOlderPage(
   olderEvents: EventEnvelope[],
@@ -71,11 +159,13 @@ export function prependOlderPage(
   if (old === emptyTimeline) return { ...current, ...flags };
   if (old.entries === emptyTimeline.entries) old.entries = [];
   const older = openTurn(old);
-  const first = current.entries[0];
+  const firstRaw = current.entries[0];
+  const first = firstRaw && !isSyntheticPendingTurn(firstRaw) ? firstRaw : undefined;
   let skip = 0;
   let context = current.contextSeq ? current.context : old.context;
   let contextSeq = current.contextSeq ?? old.contextSeq;
   let open = current.open === null ? null : current.open + old.entries.length;
+  let fallbackOpen: number | null = null;
   if (
     older &&
     old.open !== null &&
@@ -123,7 +213,8 @@ export function prependOlderPage(
       skip = 1;
     }
   } else if (older && old.open !== null) {
-    open = old.open;
+    fallbackOpen = old.open;
+    if (open === null) open = old.open;
     old.entries[old.open] = {
       ...older,
       measuredContext: current.headContext ?? older.measuredContext,
@@ -134,7 +225,10 @@ export function prependOlderPage(
   for (const [key, value] of Object.entries(unresolved)) {
     if (applyDecision(old.entries, key, value)) delete unresolved[key];
   }
-  const entries = old.entries.concat(current.entries.slice(skip));
+  const rawEntries = old.entries.concat(current.entries.slice(skip));
+  const deduped = dedupeSyntheticPending(rawEntries, open, fallbackOpen);
+  const { entries } = deduped;
+  open = deduped.open;
   const stats = current.statsAuthoritative
     ? {}
     : {
