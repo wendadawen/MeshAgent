@@ -20,6 +20,7 @@ use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
     is_configured, publish,
 };
+use crate::commands::DesktopState;
 use crate::tauri_shared::update_cache_dir;
 
 /// 桌面端启动后延迟多久执行首次后台静默检查（避开首屏渲染与连接初始化峰值）。
@@ -192,11 +193,20 @@ pub fn notify_window_resumed(app: &AppHandle) {
 async fn inspect_install_record_on_startup(app: &AppHandle) {
     let current = app.package_info().version.to_string();
     let dir = app.path().app_data_dir().ok();
-    match evaluate_install_record_in_dir(dir.as_deref(), &current, now_unix_ms()).await {
-        InstallRecordOutcome::ClearedUpgraded { target_version } => {
-            tracing::info!(target = %target_version, current = %current, "检测到更新已生效，已清理安装记录");
+    let outcome = evaluate_install_record_in_dir(dir.as_deref(), &current, now_unix_ms()).await;
+    let resume_local_hub = outcome.resume_local_hub();
+    match outcome {
+        InstallRecordOutcome::ClearedUpgraded { target_version, .. } => {
+            tracing::info!(
+                target = %target_version,
+                current = %current,
+                resume_local_hub,
+                "检测到更新已生效，已清理安装记录"
+            );
         }
-        InstallRecordOutcome::Suppressed { record, message } => {
+        InstallRecordOutcome::Suppressed {
+            record, message, ..
+        } => {
             tracing::warn!(
                 target = %record.target_version,
                 attempts = record.attempts,
@@ -208,6 +218,9 @@ async fn inspect_install_record_on_startup(app: &AppHandle) {
             }
         }
         InstallRecordOutcome::Pending { .. } | InstallRecordOutcome::None => {}
+    }
+    if resume_local_hub && let Err(err) = app.state::<DesktopState>().local_hub.start().await {
+        tracing::warn!(error = %err, "更新重启后自动恢复内嵌同机 Hub 失败");
     }
 }
 
@@ -342,6 +355,7 @@ mod tests {
             target_version: "0.8.0".into(),
             attempts: MAX_AUTO_INSTALL_ATTEMPTS,
             last_attempt_ms: t0,
+            resume_local_hub: false,
         };
         match decide_silent_action(Some(&record), "0.7.0", "v0.8.0", false, t0 + 1_000) {
             SilentAction::Suppress { message } => {
@@ -363,6 +377,7 @@ mod tests {
             target_version: "0.8.0".into(),
             attempts: 1,
             last_attempt_ms: t0,
+            resume_local_hub: false,
         };
         assert!(matches!(
             decide_silent_action(

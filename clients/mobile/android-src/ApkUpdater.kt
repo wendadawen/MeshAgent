@@ -158,7 +158,10 @@ class ApkUpdater(
     @Suppress("DEPRECATION")
     private fun readArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+            pm.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
+            )
         } else {
             pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
         }
@@ -167,7 +170,10 @@ class ApkUpdater(
     private fun readInstalledPackageInfo(pm: PackageManager, pkg: String): PackageInfo? =
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                pm.getPackageInfo(
+                    pkg,
+                    PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
+                )
             } else {
                 pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
             }
@@ -175,18 +181,23 @@ class ApkUpdater(
             null
         }
 
-    @Suppress("DEPRECATION")
     private fun extractCertSha256(info: PackageInfo): Set<String> {
         val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = info.signingInfo
-            if (signingInfo == null) {
-                emptyArray()
-            } else if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners ?: emptyArray()
+            val signingCerts = info.signingInfo?.let { signingInfo ->
+                if (signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory
+                }
+            }
+            if (!signingCerts.isNullOrEmpty()) {
+                signingCerts
             } else {
-                signingInfo.signingCertificateHistory ?: emptyArray()
+                @Suppress("DEPRECATION")
+                info.signatures ?: emptyArray()
             }
         } else {
+            @Suppress("DEPRECATION")
             info.signatures ?: emptyArray()
         }
         val md = MessageDigest.getInstance("SHA-256")

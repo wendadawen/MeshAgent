@@ -57,6 +57,44 @@ fn register_notification_action_listener(
 const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
 #[cfg(unix)]
 const NET_WAKE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+const MAIN_WINDOW: &str = "main";
+
+/// 判断移动端 `ExitRequested` 是否应被拦截：仅拦截窗口销毁触发的 `code == None`，放行显式退出或重启。
+const fn should_prevent_mobile_exit(code: Option<i32>) -> bool {
+    code.is_none()
+}
+
+/// 从应用窗口配置列表中选取主窗口配置（优先 `"main"`，缺失时回退首项）。
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn select_main_window_config(
+    windows: &[tauri::utils::config::WindowConfig],
+) -> Option<&tauri::utils::config::WindowConfig> {
+    windows
+        .iter()
+        .find(|w| w.label == MAIN_WINDOW)
+        .or_else(|| windows.first())
+}
+
+/// Android 前台保活期间宿主 Activity 销毁后重新拉起时，为新 `MainActivity` 重新挂载主窗口 WebView。
+#[cfg(target_os = "android")]
+fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
+    if handle.get_webview_window(MAIN_WINDOW).is_some() {
+        return;
+    }
+    let windows = &handle.config().app.windows;
+    let Some(cfg) = select_main_window_config(windows) else {
+        tracing::error!(
+            activity_id,
+            "移动端缺少主窗口配置，无法为新 MainActivity 挂载 WebView"
+        );
+        return;
+    };
+    if let Err(err) = tauri::WebviewWindowBuilder::from_config(handle, cfg)
+        .and_then(|b| b.activity_id(activity_id).build())
+    {
+        tracing::error!(activity_id, "为新 MainActivity 挂载 WebView 失败: {err}");
+    }
+}
 
 /// 判断 Unix `accept()` 报错是否属于不可恢复的监听描述符致命错误。
 #[cfg(unix)]
@@ -266,15 +304,55 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        Ok(app) => app.run(|_, _| {}),
+        Ok(app) => app.run(|handle, event| {
+            #[cfg(not(target_os = "android"))]
+            let _ = handle;
+            match event {
+                tauri::RunEvent::ExitRequested { code, api, .. }
+                    if should_prevent_mobile_exit(code) =>
+                {
+                    api.prevent_exit();
+                }
+                #[cfg(target_os = "android")]
+                tauri::RunEvent::ActivityRequested { activity_id, .. } => {
+                    attach_main_window_to_activity(handle, activity_id);
+                }
+                _ => {}
+            }
+        }),
         Err(err) => tracing::error!("MeshAgent 移动端启动失败: {err}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
+
+    #[test]
+    fn select_main_window_config_prefers_main_and_falls_back_to_first() {
+        assert!(select_main_window_config(&[]).is_none());
+
+        let secondary = tauri::utils::config::WindowConfig {
+            label: "secondary".into(),
+            ..Default::default()
+        };
+        let main = tauri::utils::config::WindowConfig {
+            label: "main".into(),
+            ..Default::default()
+        };
+        let both = [secondary.clone(), main];
+        let picked = select_main_window_config(&both).expect("选中 main");
+        assert_eq!(picked.label, "main");
+
+        let only_secondary = [secondary];
+        let fallback = select_main_window_config(&only_secondary).expect("回退首项");
+        assert_eq!(fallback.label, "secondary");
+
+        assert!(should_prevent_mobile_exit(None));
+        assert!(!should_prevent_mobile_exit(Some(0)));
+        assert!(!should_prevent_mobile_exit(Some(1)));
+        assert!(include_str!("../tauri.conf.json").contains(r#""label": "main""#));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

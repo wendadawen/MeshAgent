@@ -12,10 +12,10 @@ use mesh_protocol::{ErrorCode, ErrorPayload};
 #[cfg(windows)]
 use mesh_updater::load_install_record_in_dir;
 use mesh_updater::{
-    EMBEDDED_PUBKEY, UpdateStateDto, UpdaterConfig, UpdaterCore, apply_mirror_prefix,
-    build_check_attempts, build_download_attempts, desktop_default_endpoint, download_progress_pct,
-    is_allowed_endpoint_download, is_same_version, load_config_in_dir, now_unix_ms,
-    record_install_attempt_in_dir, system_proxy_url,
+    EMBEDDED_PUBKEY, InstallRecord, UpdateStateDto, UpdaterConfig, UpdaterCore,
+    apply_mirror_prefix, build_check_attempts, build_download_attempts, desktop_default_endpoint,
+    download_progress_pct, is_allowed_endpoint_download, is_same_version, load_config_in_dir,
+    now_unix_ms, system_proxy_url,
 };
 pub use schedule::{notify_window_resumed, start_background_scheduler};
 use tauri::{AppHandle, Emitter, Manager, State, Url};
@@ -419,6 +419,7 @@ pub async fn mesh_update_install(
     #[cfg(windows)]
     let (restored_update, installed) = {
         let stopped = desktop.local_hub.stop_embedded_for_update().await;
+        let resume_local_hub = matches!(stopped, Ok(true));
         let record_dir = dir.clone();
         let current_ver = current.clone();
         let target_ver = version.clone();
@@ -427,11 +428,12 @@ pub async fn mesh_update_install(
             update,
             |u| async move {
                 let prev_record = load_install_record_in_dir(record_dir.as_deref()).await;
-                if let Err(err) = record_install_attempt_in_dir(
+                if let Err(err) = InstallRecord::record_attempt_in_dir(
                     record_dir.as_deref(),
                     &current_ver,
                     &target_ver,
                     now_unix_ms(),
+                    resume_local_hub,
                 )
                 .await
                 {
@@ -469,13 +471,21 @@ pub async fn mesh_update_install(
     remove_cache_file(ready_file);
     #[cfg(not(windows))]
     {
-        if let Err(err) =
-            record_install_attempt_in_dir(dir.as_deref(), &current, &version, now_unix_ms()).await
+        let stopped = desktop.local_hub.stop_embedded_with_plan(stop_plan).await;
+        let resume_local_hub = matches!(stopped, Ok(true));
+        if let Err(err) = stopped {
+            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+        }
+        if let Err(err) = InstallRecord::record_attempt_in_dir(
+            dir.as_deref(),
+            &current,
+            &version,
+            now_unix_ms(),
+            resume_local_hub,
+        )
+        .await
         {
             tracing::warn!(error = %err, "写入更新安装记录失败，继续重启");
-        }
-        if let Err(err) = desktop.local_hub.stop_embedded_with_plan(stop_plan).await {
-            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
         }
     }
     if let Some(g) = gate {

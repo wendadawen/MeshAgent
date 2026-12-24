@@ -15,6 +15,7 @@ workspace = true
 async-trait.workspace = true        # 异步接口
 base64.workspace = true             # 公私钥 Base64 编解码
 futures-util.workspace = true       # 异步流读写
+if-addrs.workspace = true           # 跨平台网卡枚举
 rustls.workspace = true             # 显式 ring TLS 配置
 serde.workspace = true              # 序列化支持
 serde_json.workspace = true         # JSON 编解码

@@ -62,6 +62,7 @@ base64 = "0.22"              # Base64 编解码（配对码、图片数据）
 chrono = { version = "0.4", features = ["serde"] } # 时间处理
 futures-util = "0.3"         # 异步流工具
 hex = "0.4"                  # 十六进制编解码
+if-addrs = "0.16"            # 跨平台本机网卡 IP 枚举（零 unsafe，兼容 macOS/Linux/Windows/Android）
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] } # 纯 Rust TLS（显式锁定 ring 后端，避免无默认 provider 时崩溃）
 serde = { version = "1", features = ["derive", "rc"] } # 结构体序列化（对齐 tauri 特性集合，避免 server 与桌面壳把 mesh-protocol 重复编译两遍）
 serde_json = "1"             # JSON 读写

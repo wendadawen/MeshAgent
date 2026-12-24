@@ -52,6 +52,8 @@ class KeepAliveService : Service() {
         @Volatile private var stateGeneration = 0L
         @Volatile private var desiredRunning = false
         @Volatile private var running = false
+        // 仅在主线程读写：标记 startForegroundService 已发出但尚未进入 onStartCommand。
+        private var startInFlight = false
         @Volatile private var activeInstance: KeepAliveService? = null
         @Volatile private var appContext: Context? = null
         @Volatile private var latestTitle = DEFAULT_TITLE
@@ -169,6 +171,11 @@ class KeepAliveService : Service() {
             text: String,
             generation: Long,
         ) {
+            latestTitle = title
+            latestText = text
+            if (startInFlight) {
+                return
+            }
             val intent = Intent(appCtx, KeepAliveService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title)
@@ -177,6 +184,7 @@ class KeepAliveService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
+                startInFlight = true
             } catch (_: Exception) {
                 // Android 12+ 后台冷启动受限时保留 desiredRunning，回到前台由 refreshNotification 自动补拉
             }
@@ -192,10 +200,12 @@ class KeepAliveService : Service() {
                 latestText = DEFAULT_TEXT
                 activeInstance?.stopForegroundAndSelf(null)
                 cancelNotification(appCtx)
-                try {
-                    appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
-                } catch (_: Exception) {
-                    // 忽略已停止异常
+                if (!startInFlight) {
+                    try {
+                        appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+                    } catch (_: Exception) {
+                        // 忽略已停止异常
+                    }
                 }
             }
         }
@@ -277,6 +287,7 @@ class KeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startInFlight = false
         if (intent == null) {
             stopForegroundAndSelf(startId)
             return START_NOT_STICKY
@@ -326,6 +337,9 @@ class KeepAliveService : Service() {
     }
 
     private fun stopForegroundAndSelf(startId: Int?) {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         running = false
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -341,6 +355,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        startInFlight = false
         if (networkMonitorHeld) {
             networkMonitorHeld = false
             DefaultNetworkMonitor.release()
