@@ -39,10 +39,17 @@ async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() ->
             matches!(env.event, Event::TurnFinished {ok, interrupted, ..} if (ok, interrupted) == (expected_ok, expected_stop))
         );
     }
-    assert_eq!(
-        *h.sent.lock().await,
-        ["[BLOCK]", "[LAUNCH_ERR]", "普通排队", "系统提醒"]
+    let sent = h.sent.lock().await;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0], "[BLOCK]");
+    assert_eq!(sent[1], "[LAUNCH_ERR]");
+    assert!(
+        sent[2].contains("[用户未完成请求]\n[LAUNCH_ERR]") && sent[2].ends_with("普通排队"),
+        "{}",
+        sent[2]
     );
+    assert_eq!(sent[3], "系统提醒");
+    drop(sent);
     let page = h.manager.get_session_detail(&sid, None).await?;
     assert!(page.queue.is_empty());
     assert_eq!(page.events.iter().filter(|env| matches!(&env.event, Event::UserMessage { text, .. } if text == "[LAUNCH_ERR]")).count(), 1);

@@ -12,7 +12,7 @@ pub(in crate::sessions) fn sync_pending_summary(state: &mut LiveState) {
         compute_pending_summary(&state.pending, &state.pending_questions);
 }
 
-fn compute_pending_summary(
+pub(in crate::sessions) fn compute_pending_summary(
     pending: &[ApprovalRequest],
     questions: &[QuestionRequest],
 ) -> Option<String> {
@@ -258,7 +258,7 @@ mod tests {
         drop(tx);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            run_pump(rx, manager.engine.clone(), live.clone(), generation),
+            run_pump(rx, manager.engine.clone(), live.clone(), generation, None),
         )
         .await?;
         let mut finishes = vec![];

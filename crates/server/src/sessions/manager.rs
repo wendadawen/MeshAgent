@@ -23,7 +23,7 @@ use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::SqliteStore;
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
-pub use controls::SwitchAgentParams;
+pub use switch::SwitchAgentParams;
 
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
 pub const DEFAULT_IDLE_MINUTES: u32 = 15;
@@ -538,6 +538,7 @@ pub(super) async fn sweep_idle(
 
 mod controls;
 mod queue_ops;
+mod switch;
 
 #[cfg(test)]
 mod tests;

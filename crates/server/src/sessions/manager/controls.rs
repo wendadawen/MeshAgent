@@ -1,30 +1,17 @@
-//! 会话控制原语：切换 Agent、排队提升、普通停止、停止全部与协作自动继续暂停/恢复。
+//! 会话控制原语：排队提升、普通停止、停止全部与协作自动继续暂停/恢复。
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{Event, ModelSelection, ProviderKind, Session, SessionStatus};
+use mesh_protocol::Session;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
 use crate::sessions::queue_state::QueueGate;
-use crate::sessions::records::{ResolvedModel, resolve_provider_model};
 use crate::sessions::turn::launch_promoted_message;
-use crate::storage::AgentProfile;
-
-/// 会话中途切换 Agent 的入参。
-pub struct SwitchAgentParams {
-    pub session_id: String,
-    pub provider: ProviderKind,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub fast: bool,
-    pub thinking: bool,
-    pub context_tier: Option<String>,
-}
 
 /// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
 pub(super) struct PreparedInterruptAll {
@@ -33,148 +20,6 @@ pub(super) struct PreparedInterruptAll {
 }
 
 impl SessionManager {
-    /// 同会话直接切换执行 Agent 或模型（仅空闲/出错态允许），各自保留并自动恢复对应原生线程。
-    pub async fn switch_session_agent(
-        &self,
-        params: SwitchAgentParams,
-    ) -> Result<Session, SessionError> {
-        let live = self.live_for(&params.session_id).await?;
-        // 预热目标厂商探测缓存，避免首次冷探测持有会话 `action` 锁阻塞其余交互。
-        let _ = self.engine.providers.probe_one(params.provider).await;
-        let _action = live.action.lock().await;
-        let prev = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            if is_busy(state.session.status) || !state.queue.is_empty() {
-                return Err(SessionError::Busy);
-            }
-            state.session.clone()
-        };
-
-        let mut profiles = self
-            .engine
-            .store
-            .get_agent_profiles(&prev.id)
-            .await
-            .map_err(engine::map_store)?;
-        let saved = profiles
-            .iter()
-            .find(|profile| profile.provider == params.provider);
-        let default_profile = saved.filter(|_| params.model.is_none());
-        let ResolvedModel {
-            model,
-            effort,
-            fast,
-            thinking,
-            context_tier,
-        } = resolve_provider_model(
-            &self.engine.providers,
-            params.provider,
-            ModelSelection {
-                model: params
-                    .model
-                    .or_else(|| default_profile.map(|profile| profile.model.clone())),
-                effort: params
-                    .effort
-                    .or_else(|| default_profile.and_then(|profile| profile.effort.clone())),
-                fast: default_profile.map_or(params.fast, |profile| profile.fast),
-                thinking: default_profile.map_or(params.thinking, |profile| profile.thinking),
-                context_tier: params
-                    .context_tier
-                    .or_else(|| default_profile.and_then(|profile| profile.context_tier.clone())),
-            },
-        )
-        .await?;
-
-        if prev.provider == params.provider
-            && prev.model == model
-            && prev.effort == effort
-            && prev.fast == fast
-            && prev.thinking == thinking
-            && prev.context_tier == context_tier
-        {
-            return Ok(self.engine.enrich(prev).await);
-        }
-
-        let target_external_id = saved
-            .filter(|profile| profile.provider != prev.provider)
-            .and_then(|profile| profile.external_id.clone());
-        let resumed = target_external_id.is_some();
-
-        let outgoing_last_seq = self
-            .engine
-            .store
-            .latest_seq()
-            .await
-            .map_err(engine::map_store)?;
-        profiles.retain(|profile| profile.provider != prev.provider);
-        profiles.push(AgentProfile {
-            provider: prev.provider,
-            model: prev.model.clone(),
-            effort: prev.effort.clone(),
-            fast: prev.fast,
-            thinking: prev.thinking,
-            context_tier: prev.context_tier.clone(),
-            external_id: prev.external_id.clone(),
-            last_seq: outgoing_last_seq,
-        });
-
-        let mut updated = prev.clone();
-        updated.provider = params.provider;
-        updated.model = model.clone();
-        updated.effort = effort;
-        updated.fast = fast;
-        updated.thinking = thinking;
-        updated.context_tier = context_tier;
-        updated.external_id = target_external_id;
-        updated.agent_models = profiles
-            .iter()
-            .map(|profile| (profile.provider, profile.to_model_pref()))
-            .collect();
-        updated.context_used = None;
-        updated.context_limit = 0;
-        updated.status = SessionStatus::Idle;
-        updated.process_alive = false;
-        updated.updated_at = now_ms();
-
-        // 旧驱动立即分离并在后台异步退出，切换结果和注记在同一事务里落盘。
-        let _ = live.detach_driver_async().await;
-        let mut gate = live.persist_gate.lock().await;
-        let _publish = self.engine.publish_lock.lock().await;
-        let mut state = live.inner.lock().await;
-        // 切换准备期间允许标记已读，提交时以当前内存快照为准。
-        updated.unread = state.session.unread;
-        let events = self
-            .engine
-            .store
-            .save_session_switch_events(
-                &updated,
-                &profiles,
-                vec![
-                    Event::SessionUpdated {
-                        session: Box::new(updated.clone()),
-                    },
-                    Event::AgentSwitched {
-                        to_provider: params.provider,
-                        to_model: model,
-                        resumed: Some(resumed),
-                    },
-                ],
-            )
-            .await
-            .map_err(engine::map_store)?;
-        state.pending_questions.clear();
-        state.session = updated.clone();
-        *gate = state.advance_rev();
-        drop(state);
-        for envelope in events {
-            let _ = self.engine.events.send(envelope);
-        }
-        Ok(self.engine.enrich(updated).await)
-    }
-
     /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息。
     pub async fn promote_queued_message(
         &self,

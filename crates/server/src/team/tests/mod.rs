@@ -151,6 +151,7 @@ pub(super) async fn make_manual_coordinator(
         lag_recovery_pending: AtomicBool::new(false),
         escalation_timeout,
         notified_questions: Mutex::new(HashSet::new()),
+        armed_escalations: Mutex::new(HashSet::new()),
         inflight_spawns: std::sync::Mutex::new(HashMap::new()),
         dedup: crate::team::dedup::SpawnDedup::default(),
         on_child_archived: std::sync::Mutex::new(None),

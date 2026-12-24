@@ -5,6 +5,7 @@
 
 mod dedup;
 mod events;
+mod prompts;
 mod schema;
 mod tools;
 
@@ -71,6 +72,8 @@ pub struct TeamCoordinator {
     escalation_timeout: Duration,
     /// 仅记录已成功唤醒或正在尝试唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
     notified_questions: Mutex<HashSet<QuestionKey>>,
+    /// 按提问去重记录已挂载 `escalation_timeout` 兜底定时器的提问键（含父忙碌暂缓唤醒期）。
+    armed_escalations: Mutex<HashSet<QuestionKey>>,
     /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
@@ -156,6 +159,7 @@ impl TeamCoordinator {
             lag_recovery_pending: AtomicBool::new(false),
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
+            armed_escalations: Mutex::new(HashSet::new()),
             inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
@@ -408,8 +412,21 @@ impl TeamCoordinator {
         })
     }
 
+    pub(super) async fn try_arm_escalation(&self, key: QuestionKey) -> bool {
+        self.armed_escalations.lock().await.insert(key)
+    }
+
+    pub(super) async fn clear_question_key(&self, key: &QuestionKey) {
+        self.notified_questions.lock().await.remove(key);
+        self.armed_escalations.lock().await.remove(key);
+    }
+
     pub(super) async fn clear_notified_for_child(&self, child_id: &str) {
         self.notified_questions
+            .lock()
+            .await
+            .retain(|(cid, _, _)| cid != child_id);
+        self.armed_escalations
             .lock()
             .await
             .retain(|(cid, _, _)| cid != child_id);
@@ -420,11 +437,19 @@ impl TeamCoordinator {
             .lock()
             .await
             .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
+        self.armed_escalations
+            .lock()
+            .await
+            .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
     }
 
     /// 广播滞后恢复时对照当前活跃待决提问裁剪已结束的过期键，避免只增不减。
     pub(super) async fn retain_notified_questions(&self, active: &HashSet<QuestionKey>) {
         self.notified_questions
+            .lock()
+            .await
+            .retain(|key| active.contains(key));
+        self.armed_escalations
             .lock()
             .await
             .retain(|key| active.contains(key));

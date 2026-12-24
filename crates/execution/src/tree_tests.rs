@@ -207,3 +207,31 @@ fn turn_reap_never_kills_new_turn_direct_children_under_same_root() {
         HashSet::from([101, 102, 103, 120, 121])
     );
 }
+
+#[test]
+fn same_group_orphans_are_captured_and_reaped_even_after_leader_exits_on_sigterm() {
+    // 102 已在停机前脱离中间父进程过继给 ppid=1，但仍留在组长 100 的进程组内；
+    // 103 为 102 另建进程组的子进程；104 为被复用的无关进程；105 为同 owner 下的兄弟会话。
+    let before_term = parse(
+        "10 1 10 hub\n100 10 100 cli\n102 1 100 orphan_worker\n103 102 103 sub_tool\n105 10 105 peer",
+    );
+    let captured = Children::shutdown_snapshot(100, 10, &before_term, None).expect("停机前快照");
+    assert!(
+        !captured.is_empty(),
+        "仅存 ppid=1 同组 worker 时快照不得为空，确保组长响应 SIGTERM 先退出后仍执行 reap"
+    );
+    assert_eq!(
+        captured
+            .members
+            .iter()
+            .map(|p| p.pid)
+            .collect::<HashSet<_>>(),
+        HashSet::from([102, 103])
+    );
+
+    // 组长 100 先响应 SIGTERM 退出，102 忽略 SIGTERM 存活且新派生 106，103 被其他进程复用启动时间变化。
+    let after_leader_exited = parse(
+        "10 1 10 hub\n102 1 100 orphan_worker\n103 1 103 reused\n105 10 105 peer\n106 102 100 late",
+    );
+    assert_eq!(captured.reap_plan(10, &after_leader_exited), vec![102, 106]);
+}

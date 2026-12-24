@@ -247,3 +247,258 @@ async fn switch_detaches_slow_driver_async_and_sends_direct_followup() -> Result
     manager.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn switch_syncs_target_and_existing_agent_models_without_overwriting_thread_or_seq()
+-> Result<(), String> {
+    let h = harness().await?;
+    let m = &h.manager;
+    let mut rx = m.subscribe();
+    let s = m
+        .create_session(mock_params(None, None, Some(PermissionMode::Auto)))
+        .await
+        .map_err(|e| e.to_string())?;
+    m.send_message(&s.id, "TURN-A1", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    // 跨厂商切到 Claude 并显式指定新模型：同时写入旧厂商与目标厂商模型偏好。
+    let to_claude = m
+        .switch_session_agent(SwitchAgentParams {
+            model: Some("claude-opus".into()),
+            ..switch(&s.id, ProviderKind::Claude)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        to_claude
+            .agent_models
+            .get(&ProviderKind::Claude)
+            .map(|p| p.model.as_str()),
+        Some("claude-opus")
+    );
+    m.send_message(&s.id, "TURN-B1", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    let mock_before = h
+        .store
+        .get_agent_profiles(&s.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.provider == ProviderKind::Mock)
+        .ok_or("缺少 Mock 档案")?;
+    assert_eq!(mock_before.external_id.as_deref(), Some("ext-1"));
+    assert!(mock_before.last_seq > 0);
+
+    // 跨厂商切回 Mock 并显式换模型：更新 agent_models 偏好，但不覆写既有 external_id 与 last_seq。
+    let back_mock = m
+        .switch_session_agent(SwitchAgentParams {
+            model: Some("mock-v2".into()),
+            ..switch(&s.id, ProviderKind::Mock)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(back_mock.external_id.as_deref(), Some("ext-1"));
+    assert_eq!(
+        back_mock
+            .agent_models
+            .get(&ProviderKind::Mock)
+            .map(|p| p.model.as_str()),
+        Some("mock-v2")
+    );
+    let mock_mid = h
+        .store
+        .get_agent_profiles(&s.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.provider == ProviderKind::Mock)
+        .ok_or("缺少 Mock 档案")?;
+    assert_eq!(mock_mid.external_id, mock_before.external_id);
+    assert_eq!(mock_mid.last_seq, mock_before.last_seq);
+
+    // 同厂商再次切模型（此时 agent_models 已有 Mock 条目）：同步更新偏好，不推进 last_seq，不丢 external_id。
+    let same_mock = m
+        .switch_session_agent(SwitchAgentParams {
+            model: Some("mock-v3".into()),
+            ..switch(&s.id, ProviderKind::Mock)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(same_mock.external_id.as_deref(), Some("ext-1"));
+    assert_eq!(
+        same_mock
+            .agent_models
+            .get(&ProviderKind::Mock)
+            .map(|p| p.model.as_str()),
+        Some("mock-v3")
+    );
+    let mock_after = h
+        .store
+        .get_agent_profiles(&s.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.provider == ProviderKind::Mock)
+        .ok_or("缺少 Mock 档案")?;
+    assert_eq!(mock_after.model, "mock-v3");
+    assert_eq!(mock_after.external_id, mock_before.external_id);
+    assert_eq!(mock_after.last_seq, mock_before.last_seq);
+
+    m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary()
+-> Result<(), String> {
+    use mesh_protocol::{DecisionActor, QuestionItem};
+    use mesh_providers::DriverEvent;
+
+    let hook = Arc::new(
+        |ctx: &crate::sessions::test_support::fake_driver::TurnContext<'_>| {
+            if ctx.text.ends_with("[ASK_DEFERRED]") {
+                ctx.emit(DriverEvent::QuestionRequested {
+                    question_id: "q-def-sw".into(),
+                    items: vec![QuestionItem {
+                        id: "qi".into(),
+                        prompt: "请选择迁移方案".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                    deferred: true,
+                });
+                ctx.finish(true);
+                return Ok(true);
+            }
+            Ok(false)
+        },
+    );
+    let drivers: Vec<Arc<dyn SessionDriver>> = [ProviderKind::Mock, ProviderKind::Claude]
+        .into_iter()
+        .map(|kind| {
+            Arc::new(FakeDriver::from_config(FakeDriverConfig {
+                turn_hook: Some(Arc::clone(&hook) as _),
+                ..FakeDriverConfig::new(kind)
+            })) as Arc<dyn SessionDriver>
+        })
+        .collect();
+    let hub = TestHub::with_drivers("sw-def-q", drivers).await?;
+    let m = &hub.manager;
+    let mut rx = m.subscribe();
+    let s = m
+        .create_session(mock_params(None, None, Some(PermissionMode::Auto)))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 1. 产生回合后 deferred 提问，通过跨厂商切到 Claude 后点击原提问卡片（respond_question）闭合。
+    m.send_message(&s.id, "[ASK_DEFERRED]", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let switched = m
+        .switch_session_agent(switch(&s.id, ProviderKind::Claude))
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(switched.pending_summary.as_deref(), Some("请选择迁移方案"));
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::SessionUpdated { session }
+                if session.provider == ProviderKind::Claude
+                    && session.pending_summary.as_deref() == Some("请选择迁移方案")
+        )
+    })
+    .await?;
+    let detail = m
+        .get_session_detail(&s.id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(detail.pending_questions.len(), 1);
+    assert_eq!(detail.pending_questions[0].id, "q-def-sw");
+    assert_eq!(
+        detail.session.pending_summary.as_deref(),
+        Some("请选择迁移方案")
+    );
+
+    m.respond_question(&s.id, "q-def-sw", "卡片确认方案A")
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::QuestionResolved {
+                question_id,
+                answer,
+                resolved_by: DecisionActor::Human,
+            } if question_id == "q-def-sw" && answer == "卡片确认方案A"
+        )
+    })
+    .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let resolved = m
+        .get_session_detail(&s.id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(resolved.pending_questions.is_empty());
+    assert!(resolved.session.pending_summary.is_none());
+
+    // 2. 再次产生 deferred 提问，切回 Mock 后直接发消息同样正常闭合 QuestionResolved。
+    m.send_message(&s.id, "[ASK_DEFERRED]", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let back = m
+        .switch_session_agent(switch(&s.id, ProviderKind::Mock))
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(back.pending_summary.as_deref(), Some("请选择迁移方案"));
+    m.send_message(&s.id, "直接输入方案B", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::QuestionResolved {
+                question_id,
+                answer,
+                ..
+            } if question_id == "q-def-sw" && answer == "直接输入方案B"
+        )
+    })
+    .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(
+        m.get_session_detail(&s.id, None)
+            .await
+            .map_err(|e| e.to_string())?
+            .session
+            .pending_summary
+            .is_none()
+    );
+
+    m.shutdown_all().await;
+    Ok(())
+}

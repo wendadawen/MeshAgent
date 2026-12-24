@@ -148,6 +148,13 @@ pub(super) fn render_event_summary<'a>(
     body
 }
 
+fn is_disconnect_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::AgentConnection | ErrorCode::AgentExited | ErrorCode::ProviderUnavailable
+    )
+}
+
 /// 提取本会话在 `before_seq` 之前未确认的断流尾部段落（不含 `[用户最新消息]`）。
 pub(super) async fn recover_disconnected_tail(
     engine: &Engine,
@@ -180,14 +187,9 @@ pub(super) async fn recover_disconnected_tail(
             interrupted: false,
             error,
             ..
-        } => !error.as_ref().is_some_and(|err| {
-            matches!(
-                err.code,
-                ErrorCode::AgentConnection
-                    | ErrorCode::AgentExited
-                    | ErrorCode::ProviderUnavailable
-            )
-        }),
+        } => !error
+            .as_ref()
+            .is_some_and(|err| is_disconnect_error(err.code)),
         _ => false,
     });
     let switch_boundary = boundary.and_then(|idx| match &events[idx].event {
@@ -207,7 +209,7 @@ pub(super) async fn recover_disconnected_tail(
                 interrupted: false,
                 error: Some(err),
                 ..
-            } if matches!(err.code, ErrorCode::AgentConnection | ErrorCode::AgentExited)
+            } if is_disconnect_error(err.code)
         )
     });
     let has_user_request = tail
@@ -272,6 +274,14 @@ mod tests {
     fn only_chat_turns_keep_the_user_label() {
         assert_eq!(latest_label(TurnKind::Chat), "[用户最新消息]");
         assert_eq!(latest_label(TurnKind::System), "[本轮最新输入]");
+    }
+
+    #[test]
+    fn disconnect_error_codes_include_provider_unavailable() {
+        assert!(is_disconnect_error(ErrorCode::AgentConnection));
+        assert!(is_disconnect_error(ErrorCode::AgentExited));
+        assert!(is_disconnect_error(ErrorCode::ProviderUnavailable));
+        assert!(!is_disconnect_error(ErrorCode::TurnFailed));
     }
 
     #[test]

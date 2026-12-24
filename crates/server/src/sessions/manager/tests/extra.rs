@@ -235,7 +235,7 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
 #[tokio::test]
 async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
     let h = harness().await?;
-    let (manager, log) = (&h.manager, &h.log);
+    let (manager, log, opens) = (&h.manager, &h.log, &h.opens);
     let mut rx = manager.subscribe();
     let session = manager
         .create_session(mock_params(
@@ -246,8 +246,10 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
         .await?;
 
     run_ok(manager, &mut rx, &session.id, "原始需求：第一轮对话").await?;
+    let before = manager.get_session(&session.id).await?;
+    assert_eq!(before.external_id.as_deref(), Some("ext-1"));
 
-    // 切到不同模型：写入一次 AgentSwitched，重复切换幂等短路
+    // 同厂商切模型：复用 set_model 保留 external_id 与热驱动，不写伪跨厂商 AgentSwitched，重复调用幂等短路。
     let switch = || crate::sessions::SwitchAgentParams {
         session_id: session.id.clone(),
         provider: ProviderKind::Mock,
@@ -257,20 +259,22 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
         thinking: false,
         context_tier: None,
     };
-    manager.switch_session_agent(switch()).await?;
+    let switched = manager.switch_session_agent(switch()).await?;
+    assert_eq!(switched.model, "mock-fast");
+    assert_eq!(switched.external_id, before.external_id);
+    assert!(switched.agent_models.is_empty());
     manager.switch_session_agent(switch()).await?;
 
     let detail = manager.get_session_detail(&session.id, Some(100)).await?;
-    assert_eq!(
-        detail
+    assert_eq!(detail.session.external_id, before.external_id);
+    assert!(
+        !detail
             .events
             .iter()
-            .filter(|e| matches!(e.event, Event::AgentSwitched { .. }))
-            .count(),
-        1
+            .any(|e| matches!(e.event, Event::AgentSwitched { .. }))
     );
 
-    // 切换后首轮失败与后续重发均直接投递用户输入，不注入交接上下文。
+    // 切换后热驱动续聊与休眠唤醒恢复均保持原 external_id，直接投递用户输入且不注入伪交接摘要。
     manager
         .send_message(&session.id, "[FAIL] 首轮异常", Vec::new(), false)
         .await?;
@@ -279,12 +283,19 @@ async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
     })
     .await?;
     run_ok(manager, &mut rx, &session.id, "重试继续").await?;
+    assert_eq!(opens.lock().await.len(), 1, "同厂商切模型应复用热驱动");
+    manager.sleep_session(&session.id).await?;
     run_ok(manager, &mut rx, &session.id, "后续正常对话").await?;
-
-    let sent = log.lock().await.clone();
     assert_eq!(
-        sent,
+        *opens.lock().await,
         vec![
+            (ProviderKind::Mock, None),
+            (ProviderKind::Mock, Some("ext-1".into()))
+        ]
+    );
+    assert_eq!(
+        *log.lock().await,
+        [
             "原始需求：第一轮对话",
             "[FAIL] 首轮异常",
             "重试继续",
@@ -353,31 +364,20 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     .await?;
 
     // 重排多个置顶会话：持久化新顺序、忽略无效/未置顶项、保留并发新增置顶且不改 updated_at
-    let s1 = manager
-        .create_session(mock_params(
-            h.cwd(),
-            Some("置顶一".into()),
-            Some(PermissionMode::Auto),
-        ))
-        .await?;
-    let s2 = manager
-        .create_session(mock_params(
-            h.cwd(),
-            Some("置顶二".into()),
-            Some(PermissionMode::Auto),
-        ))
-        .await?;
-    let s3 = manager
-        .create_session(mock_params(
-            h.cwd(),
-            Some("置顶三".into()),
-            Some(PermissionMode::Auto),
-        ))
-        .await?;
+    let mut top = Vec::new();
+    for title in ["置顶一", "置顶二", "置顶三"] {
+        let s = manager
+            .create_session(mock_params(
+                h.cwd(),
+                Some(title.into()),
+                Some(PermissionMode::Auto),
+            ))
+            .await?;
+        manager.pin_session(&s.id, true).await?;
+        top.push(s);
+    }
+    let (s1, s2, s3) = (&top[0], &top[1], &top[2]);
     let s1_upd = s1.updated_at;
-    manager.pin_session(&s1.id, true).await?;
-    manager.pin_session(&s2.id, true).await?;
-    manager.pin_session(&s3.id, true).await?;
     let reordered = manager
         .reorder_pinned_sessions(&[
             s2.id.clone(),

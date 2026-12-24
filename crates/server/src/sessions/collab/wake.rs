@@ -87,8 +87,8 @@ impl SessionManager {
     /// 受限协作提问唤醒原语：绝不写 `UserMessage`、绝不写入 `system_queue`。
     /// - `Ok(true)`: 已在父会话空闲、未暂停、具授权且无真人排队/阻塞时发起单次系统续跑；
     /// - `Ok(false)`: 子会话已归档或该提问已结束/已上报，无需唤醒也无需再上报；
-    /// - `Err(SessionError::Busy)`: 父会话正忙/有真人排队/有待处理审批提问，可暂留待主动答复、空闲再试或超时上报；
-    /// - `Err(other)`: 父会话已暂停/归档/出错/无协作授权或驱动启动失败，调用方应立即上报给人。
+    /// - `Err(SessionError::Busy)`: 父会话有活跃运行/待审批回合，可暂留待主动答复、回合结束重试或超时上报；
+    /// - `Err(other)`: 父会话已暂停/归档/出错/空闲却挂有人工待处理事项/无协作授权或启动失败，调用方立即上报给人。
     pub async fn try_collab_wake_for_question(
         &self,
         parent_id: &str,
@@ -184,13 +184,14 @@ impl SessionManager {
     }
 
     /// 父会话唤醒统一门禁（调用方持父 `action` 锁）：顶层/归档/错误态/暂停/授权依次判定，
-    /// 全部通过后再区分空闲可唤醒与忙碌（正忙、有真人排队或待审批/提问）。
+    /// 全部通过后：空闲且无待决项为 `Ready`；空闲却挂有待真人处理的 `pending_questions` 或搁置 `queue`
+    /// 因不会自然产出 `TurnFinished`，返回 `Reject` 使子提问立即转人工且不消费协作回执；仅有活跃回合时返回 `Busy`。
     async fn parent_wake_gate(
         &self,
         live: &LiveSession,
         parent_id: &str,
     ) -> Result<WakeGate, SessionError> {
-        let ready = {
+        let (status, ready) = {
             let state = live.inner.lock().await;
             if state.session.parent_id.is_some() {
                 return Err(SessionError::InvalidInput(
@@ -205,10 +206,11 @@ impl SessionManager {
                     "父会话处于错误状态，子提问直接转人工".into(),
                 )));
             }
-            state.session.status == SessionStatus::Idle
+            let ready = state.session.status == SessionStatus::Idle
                 && state.queue.is_empty()
                 && state.pending.is_empty()
-                && state.pending_questions.is_empty()
+                && state.pending_questions.is_empty();
+            (state.session.status, ready)
         };
         if self.collab_auto_continue_paused(parent_id).await? {
             return Ok(WakeGate::Reject(SessionError::InvalidInput(
@@ -222,11 +224,15 @@ impl SessionManager {
                 "全局协作授权已撤销，子提问直接转人工".into(),
             )));
         }
-        Ok(if ready {
-            WakeGate::Ready
+        if ready {
+            Ok(WakeGate::Ready)
+        } else if status == SessionStatus::Idle {
+            Ok(WakeGate::Reject(SessionError::InvalidInput(
+                "父会话空闲但挂有人工待处理事项，子提问直接转人工".into(),
+            )))
         } else {
-            WakeGate::Busy
-        })
+            Ok(WakeGate::Busy)
+        }
     }
 
     /// 恢复协作只认用户的实际暂停状态，不能从近期对话反推。

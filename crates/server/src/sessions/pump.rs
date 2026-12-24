@@ -87,9 +87,15 @@ pub(super) async fn run_pump(
     engine: Engine,
     live: Arc<LiveSession>,
     generation: u64,
+    mut startup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     let mut batch = DeltaBatch::default();
     loop {
+        if rx.is_empty()
+            && let Some(tx) = startup_ready.take()
+        {
+            let _ = tx.send(());
+        }
         tokio::select! {
             biased;
             _ = wait_deadline(batch.deadline) => {
@@ -398,7 +404,7 @@ async fn apply_external_id(
     live.persist_snapshot(engine, rev, &session, event).await
 }
 
-/// 底层 CLI 续聊失败并重置原生线程时，清理失效线程标识并记录上下文切换边界。
+/// 底层 CLI 续聊失败并重置原生线程时，清理失效线程标识、同步清零对应厂商档案游标并记录上下文切换边界。
 async fn on_session_reset(
     engine: &Engine,
     live: &LiveSession,
@@ -412,6 +418,23 @@ async fn on_session_reset(
         state.session.updated_at = now_ms();
         state.snapshot()
     };
+    let mut profiles = engine
+        .store
+        .get_agent_profiles(&session.id)
+        .await
+        .map_err(engine::map_store)?;
+    if let Some(profile) = profiles
+        .iter_mut()
+        .find(|p| p.provider == session.provider && (p.external_id.is_some() || p.last_seq != 0))
+    {
+        profile.external_id = None;
+        profile.last_seq = 0;
+        engine
+            .store
+            .save_agent_profiles(&session.id, &profiles)
+            .await
+            .map_err(engine::map_store)?;
+    }
     live.persist_snapshot(
         engine,
         rev,

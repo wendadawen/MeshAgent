@@ -83,21 +83,15 @@ impl LiveState {
     }
 
     pub(super) fn dispatched(&self) -> bool {
-        self.current_turn
-            .as_ref()
-            .is_some_and(|turn| turn.dispatched)
+        self.current_turn.as_ref().is_some_and(|t| t.dispatched)
     }
 
     pub(super) fn cold_launching(&self) -> bool {
-        self.current_turn
-            .as_ref()
-            .is_some_and(|turn| turn.cold_launching)
+        self.current_turn.as_ref().is_some_and(|t| t.cold_launching)
     }
 
     pub(super) fn interrupting(&self) -> bool {
-        self.current_turn
-            .as_ref()
-            .is_some_and(|turn| turn.interrupting)
+        self.current_turn.as_ref().is_some_and(|t| t.interrupting)
     }
 
     pub(super) fn mark_wait_start(&mut self) {
@@ -267,14 +261,10 @@ impl LiveSession {
         }
     }
 
-    /// 预检本次发消息是否需要冷启动或重建驱动（调用方已持有 `self.action`）：
-    /// - 驱动已热常驻且配置未脏 -> 返回 `Ok(false)` 走同步快路径；
-    /// - 需要拉起/重建 -> 仅同步校验厂商与目录合法性并返回 `Ok(true)` 走秒回异步冷启动；旧脏驱动统一由 `ensure_driver` 退役。
+    /// 预检本次发消息是否需要冷启动或重建驱动（调用方持 `self.action`；旧脏驱动由 `ensure_driver` 退役）。
     pub(super) async fn prepare_cold_launch(&self, engine: &Engine) -> Result<bool, SessionError> {
         if engine.is_shutting_down() {
-            return Err(SessionError::Provider(
-                "Hub 正在停机，已拒绝启动新进程".into(),
-            ));
+            return Err(shutting_down_err());
         }
         let session = self.inner.lock().await.session.clone();
         let auto_compact = engine.resolved_auto_compact(&session).await;
@@ -282,17 +272,13 @@ impl LiveSession {
             return Ok(false);
         }
         if engine.providers.get(session.provider).is_none() {
-            return Err(SessionError::Provider(format!(
-                "未注册厂商: {}",
-                session.provider.as_str()
-            )));
+            return Err(unregistered_provider_err(session.provider));
         }
         let _ = engine.resolve_working_dir(&session).await?;
         Ok(true)
     }
 
-    /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵（由 `driver_init` 互斥，不要求持有 `self.action`）。
-    /// 冷启动窗口内用户切换模型/权限会让本次拉起作废：基于最新会话快照有界重试，而不是让刚发出的消息失败。
+    /// 懒加载或按 `external_id` 恢复底层驱动并启动事件泵（由 `driver_init` 互斥，不占 `self.action`）。
     pub(super) fn ensure_driver<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
@@ -300,7 +286,7 @@ impl LiveSession {
         self.ensure_driver_for_turn(engine, None)
     }
 
-    /// 带可选冷启动轮次绑定地拉起驱动：若绑定的轮次已被停止或替换，立即取消而不重试拉起新进程。
+    /// 带可选冷启动轮次绑定地拉起驱动：若绑定轮次已停止或替换，立即取消而不重试。
     pub(super) fn ensure_driver_for_turn<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
@@ -308,7 +294,6 @@ impl LiveSession {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
             for _ in 0..=MAX_LAUNCH_RETRIES {
-                // 已归档、停机或绑定轮次取消会在每轮开头照常报错，不会被重试吞掉。
                 if self.ensure_driver_once(engine, expected_turn_id).await? {
                     return Ok(());
                 }
@@ -319,7 +304,7 @@ impl LiveSession {
         })
     }
 
-    /// 单次拉起尝试：`Ok(true)` 表示驱动已就绪，`Ok(false)` 表示期间会话参数变更、本次拉起已作废需重试。
+    /// 单次拉起尝试：`Ok(true)` 表示驱动就绪，`Ok(false)` 表示期间参数变更需有界重试。
     async fn ensure_driver_once(
         self: &Arc<Self>,
         engine: &Engine,
@@ -327,9 +312,7 @@ impl LiveSession {
     ) -> Result<bool, SessionError> {
         let _init = self.driver_init.lock().await;
         if engine.is_shutting_down() {
-            return Err(SessionError::Provider(
-                "Hub 正在停机，已拒绝启动新进程".into(),
-            ));
+            return Err(shutting_down_err());
         }
         let session = self.inner.lock().await.session.clone();
         let auto_compact = engine.resolved_auto_compact(&session).await;
@@ -359,9 +342,10 @@ impl LiveSession {
         };
         // 摘除后立即退役并持久化 `process_alive=false` 快照，后续任一早期失败都不会丢失。
         self.retire_and_persist(engine, taken, false).await;
-        let provider = engine.providers.get(session.provider).ok_or_else(|| {
-            SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
-        })?;
+        let provider = engine
+            .providers
+            .get(session.provider)
+            .ok_or_else(|| unregistered_provider_err(session.provider))?;
         let cwd = engine.resolve_working_dir(&session).await?;
         let mut mcp_servers = engine
             .store
@@ -419,60 +403,63 @@ impl LiveSession {
                 .await
         };
         let now = now_ms();
-        let (generation, session_to_emit) = {
+        let post_check = {
             let mut state = self.inner.lock().await;
             if engine.is_shutting_down() {
-                drop(state);
-                stop_driver(driver).await;
-                return Err(SessionError::Provider(
-                    "Hub 正在停机，已拒绝启动新进程".into(),
-                ));
-            }
-            if expected_turn_id.is_some_and(|tid| state.turn_id() != Some(tid)) {
-                drop(state);
-                stop_driver(driver).await;
-                return Err(SessionError::Idle);
-            }
-            if launch_obsolete(
+                Err(Err(shutting_down_err()))
+            } else if expected_turn_id.is_some_and(|tid| state.turn_id() != Some(tid)) {
+                Err(Err(SessionError::Idle))
+            } else if launch_obsolete(
                 &state,
                 &session,
                 start_gen,
                 &auto_compact,
                 &latest_auto_compact,
             ) {
-                drop(state);
-                stop_driver(driver).await;
-                return Ok(false);
-            }
-            if state.driver.is_some() {
-                drop(state);
-                stop_driver(driver).await;
-                return Ok(true);
-            }
-            state.driver_gen = state.driver_gen.saturating_add(1);
-            let generation = state.driver_gen;
-            state.driver = Some(Arc::clone(&driver));
-            state.applied_auto_compact = auto_compact;
-            state.mark_active(now);
-            let emit = if alive_now && !state.session.process_alive {
-                state.session.process_alive = true;
-                state.driver_started_at = Some(now);
-                Some(state.snapshot())
+                Err(Ok(false))
+            } else if state.driver.is_some() {
+                Err(Ok(true))
             } else {
-                None
-            };
-            (generation, emit)
+                state.driver_gen = state.driver_gen.saturating_add(1);
+                let generation = state.driver_gen;
+                state.driver = Some(Arc::clone(&driver));
+                state.applied_auto_compact = auto_compact;
+                state.mark_active(now);
+                let emit = (alive_now && !state.session.process_alive).then(|| {
+                    state.session.process_alive = true;
+                    state.driver_started_at = Some(now);
+                    state.snapshot()
+                });
+                Ok((generation, emit))
+            }
+        };
+        let (generation, session_to_emit) = match post_check {
+            Ok(installed) => installed,
+            Err(outcome) => {
+                stop_driver(driver).await;
+                return outcome;
+            }
         };
         if let Some((rev, session)) = session_to_emit
             && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
         {
             tracing::warn!(session_id = %session.id, "持久化驱动上线快照失败: {err}");
         }
-        let engine = engine.clone();
+        let (startup_tx, startup_rx) = if expected_turn_id.is_some() && !rx.is_empty() {
+            let (tx, wait_rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(wait_rx))
+        } else {
+            (None, None)
+        };
+        let pump_engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
-            pump::run_pump(rx, engine, live, generation).await;
+            pump::run_pump(rx, pump_engine, live, generation, startup_tx).await;
         });
+        drop(_init);
+        if let Some(wait_rx) = startup_rx {
+            let _ = wait_rx.await;
+        }
         Ok(true)
     }
 
@@ -557,18 +544,19 @@ fn launch_obsolete(
     latest_auto_compact: &Option<String>,
 ) -> bool {
     let s = &state.session;
+    let same_session = s.provider == expected.provider
+        && s.permission == expected.permission
+        && s.fast == expected.fast
+        && s.thinking == expected.thinking
+        && s.model == expected.model
+        && s.effort == expected.effort
+        && s.context_tier == expected.context_tier
+        && s.external_id == expected.external_id
+        && s.cwd == expected.cwd;
     state.driver_gen != start_gen
         || state.mcp_dirty
         || s.archived
-        || s.provider != expected.provider
-        || s.model != expected.model
-        || s.effort != expected.effort
-        || s.fast != expected.fast
-        || s.thinking != expected.thinking
-        || s.context_tier != expected.context_tier
-        || s.permission != expected.permission
-        || s.external_id != expected.external_id
-        || s.cwd != expected.cwd
+        || !same_session
         || latest_auto_compact != expected_auto_compact
 }
 
@@ -592,6 +580,14 @@ async fn stop_driver(driver: Arc<dyn DriverSession>) {
 
 pub(super) fn provider_err(err: ProviderError) -> SessionError {
     SessionError::Provider(err.to_string())
+}
+
+fn shutting_down_err() -> SessionError {
+    SessionError::Provider("Hub 正在停机，已拒绝启动新进程".into())
+}
+
+fn unregistered_provider_err(kind: mesh_protocol::ProviderKind) -> SessionError {
+    SessionError::Provider(format!("未注册厂商: {}", kind.as_str()))
 }
 
 #[cfg(test)]

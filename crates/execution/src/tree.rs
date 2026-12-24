@@ -182,7 +182,7 @@ pub struct Children {
 impl Children {
     fn from_snapshot(pid: u32, owner: u32, all: &Processes) -> Option<Self> {
         let (parent, root) = all.get(&pid)?;
-        if *parent != owner || root.group != pid {
+        if *parent != owner || root.group != root.pid {
             return None;
         }
         let protected = owner_ancestors(owner, all);
@@ -191,11 +191,22 @@ impl Children {
             by_parent.entry(*parent).or_default().push(p);
         }
         let mut members = HashSet::new();
-        let mut todo = vec![pid];
+        let mut todo = vec![root.pid];
+        // Unix 独立进程组组长：除沿 ppid 边收集后代外，一并纳入同组存活成员（含已过继 ppid=1 的 worker）。
+        for (_, p) in all.values() {
+            if p.group == root.pid
+                && p.pid != root.pid
+                && !protected.contains(&p.pid)
+                && !is_under_peer_of_root(p.pid, root, owner, all)
+                && members.insert(p.clone())
+            {
+                todo.push(p.pid);
+            }
+        }
         while let Some(parent) = todo.pop() {
             if let Some(children) = by_parent.remove(&parent) {
                 for child in children {
-                    if child.pid != pid
+                    if child.pid != root.pid
                         && !protected.contains(&child.pid)
                         && members.insert(child.clone())
                     {

@@ -43,11 +43,14 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
         Reply::Session(switched) => switched
     );
     assert_eq!(switched.model, "mock-pro");
-    assert!(switched.external_id.is_none());
+    assert!(
+        switched.external_id.is_some(),
+        "同厂商切模型必须保留原生线程 external_id，避免丢失历史上下文"
+    );
 
     wait_for_event(&mut events, EVENT_TIMEOUT, |env| {
         env.session_id.as_deref() == Some(sid.as_str())
-            && matches!(env.event, Event::AgentSwitched { .. })
+            && matches!(&env.event, Event::SessionUpdated { session } if session.model == "mock-pro")
     })
     .await?;
 

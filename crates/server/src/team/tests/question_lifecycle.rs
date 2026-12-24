@@ -360,3 +360,138 @@ async fn parent_failure_escalates_question_without_waking_parent() -> Result<(),
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_parent_with_deferred_question_immediately_escalates_child_question_and_keeps_receipts()
+-> Result<(), String> {
+    let (h, _release) = make_scripted_harness(Duration::from_secs(30)).await?;
+    h.grant_mock_fast().await?;
+    let mut rx = h.manager.subscribe();
+    let parent = h
+        .create_parent("挂起提问空闲父", PermissionMode::Auto)
+        .await?;
+
+    // 父会话产生 deferred 提问后正常结束回合：status 为 Idle，但挂有待人工处理的 pending_questions。
+    h.manager
+        .send_message(&parent.id, "[deferred_question]", Vec::new(), false)
+        .await
+        .map_err(err)?;
+    let _parent_q = wait_question_request(&mut rx, &parent.id, None).await?;
+    wait_turn_done(&mut rx, &parent.id, false).await?;
+    assert_eq!(
+        h.manager.get_session(&parent.id).await.map_err(err)?.status,
+        SessionStatus::Idle
+    );
+
+    // 1. 已完成的子协作轮次回执不得在父挂有 deferred 提问时被消费吞掉。
+    let (done_child, done_turn) = h
+        .spawn_mock_child(&parent.id, "完工子", "quick-done")
+        .await?;
+    wait_session_ev(
+        &mut rx,
+        &done_child,
+        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &done_turn),
+    )
+    .await?;
+    let unhandled = h
+        .manager
+        .list_collab_turns(&parent.id, Some(&done_child), true)
+        .await
+        .map_err(err)?;
+    assert_eq!(
+        unhandled.len(),
+        1,
+        "父挂起人工待决项时协作回执必须保留未消费"
+    );
+
+    // 2. 子会话发起隐藏提问：无需等待 30s 超时，必须立即升级转人工，且不唤醒父会话。
+    let (q_child, q_turn) = h
+        .spawn_mock_child(&parent.id, "提问子", "[ask_question]")
+        .await?;
+    let child_q = wait_question_request(&mut rx, &q_child, Some(true)).await?;
+    wait_session_ev(
+        &mut rx,
+        &q_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &child_q.id),
+    )
+    .await?;
+    assert_eq!(count_system_turns(&h.manager, &parent.id).await?, 0);
+    h.manager
+        .respond_question(&q_child, &child_q.id, "人工直接接手")
+        .await
+        .map_err(err)?;
+    wait_session_ev(
+        &mut rx,
+        &q_child,
+        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &q_turn),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_parent_exceeding_escalation_timeout_auto_escalates_child_question()
+-> Result<(), String> {
+    let h = make_harness(Duration::from_millis(80)).await?;
+    h.grant_mock_fast().await?;
+    let mut rx = h.manager.subscribe();
+    let parent = h
+        .create_parent("长期等待审批父", PermissionMode::Auto)
+        .await?;
+
+    // 父会话长期停留在 WaitingApproval（Busy），超过 escalation_timeout 后子提问必须按时自动升级给人。
+    with_gated_parent(&h.manager, &mut rx, &parent.id, "稍后放行父", async |rx| {
+        let (child_id, child_turn) = h
+            .spawn_mock_child(&parent.id, "超时升级子", "[ask_question]")
+            .await?;
+        let q = wait_question_request(rx, &child_id, Some(true)).await?;
+        wait_session_ev(
+            rx,
+            &child_id,
+            |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &q.id),
+        )
+        .await?;
+        assert!(
+            h.coord
+                .call_tool(
+                    &parent.id,
+                    "mesh_team_decide_request",
+                    &json!({
+                        "child_id": child_id,
+                        "request_id": q.id,
+                        "action": "answer",
+                        "answer": "超时后父无权抢答"
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        h.manager
+            .respond_question(&child_id, &q.id, "人工接手拍板")
+            .await
+            .map_err(err)?;
+        wait_session_ev(
+            rx,
+            &child_id,
+            |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &child_turn),
+        )
+        .await?;
+        let _ = h
+            .coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_read_child",
+                &json!({ "child_id": child_id, "turn_id": child_turn }),
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(
+        count_parent_system_turns(&h.manager, &mut rx, &parent.id, "after-busy-timeout").await?,
+        0,
+        "已按时升级并由人工解决的子提问在父空闲后不得触发陈旧唤醒"
+    );
+    Ok(())
+}

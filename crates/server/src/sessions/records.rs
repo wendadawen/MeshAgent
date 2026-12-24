@@ -193,16 +193,12 @@ impl SessionManager {
         // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行，避免阻塞会话流式刷盘与交互。
         let probed = self.engine.providers.probe_one(provider_kind).await;
         let _action = live.action.lock().await;
-        let (current, driver, applied_auto_compact) = {
+        let current = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            (
-                state.session.clone(),
-                state.driver.clone(),
-                state.applied_auto_compact.clone(),
-            )
+            state.session.clone()
         };
         let probed = if current.provider == provider_kind {
             probed
@@ -240,58 +236,17 @@ impl SessionManager {
             ),
             None => (raw_effort, raw_fast, raw_thinking, raw_tier),
         };
-        let tier_changed = current.context_tier != next_tier;
-        let window_reset = model_changed || tier_changed;
-        let next_auto_compact = self
-            .engine
-            .resolved_auto_compact_for(
-                current.provider,
-                if window_reset {
-                    0
-                } else {
-                    current.context_limit
-                },
-            )
-            .await;
-        let detach_for_auto_compact = window_reset
-            && !is_busy(current.status)
-            && driver.is_some()
-            && applied_auto_compact != next_auto_compact;
-        if !detach_for_auto_compact && let Some(driver) = driver {
-            driver
-                .set_model(
-                    model,
-                    next_effort.as_deref(),
-                    next_fast,
-                    next_thinking,
-                    next_tier.as_deref(),
-                )
-                .await
-                .map_err(|err| SessionError::Provider(err.to_string()))?;
-        }
-        let (rev, updated) = {
-            let mut state = live.inner.lock().await;
-            state.session.model = model.to_owned();
-            state.session.effort = next_effort;
-            state.session.fast = next_fast;
-            state.session.thinking = next_thinking;
-            state.session.context_tier = next_tier;
-            if window_reset {
-                state.session.context_limit = 0;
-                if let Some(turn) = state.current_turn.as_mut() {
-                    turn.reset_context_on_finish = true;
-                }
-            }
-            state.session.updated_at = now_ms();
-            state.snapshot()
-        };
-        if detach_for_auto_compact {
-            live.detach_if_idle_locked(&self.engine, None).await;
-        }
-        live.persist_snapshot(&self.engine, rev, &updated, None)
-            .await?;
-        let session = live.inner.lock().await.session.clone();
-        Ok(self.engine.enrich(session).await)
+        self.apply_model_locked(
+            &live,
+            ResolvedModel {
+                model: model.to_owned(),
+                effort: next_effort,
+                fast: next_fast,
+                thinking: next_thinking,
+                context_tier: next_tier,
+            },
+        )
+        .await
     }
 
     pub async fn set_permission(

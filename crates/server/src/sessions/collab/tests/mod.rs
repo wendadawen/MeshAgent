@@ -24,10 +24,12 @@ use crate::sessions::test_support::fake_driver::{
 use crate::sessions::test_support::{TestHub, mock_delegation_map};
 
 fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
-    if ctx.text.contains("[LAUNCH_ERR]") {
+    // 断流续接会在当前提示前拼入恢复前缀，测试指令始终位于末行。
+    let cmd = ctx.text.lines().last().unwrap_or(ctx.text);
+    if cmd == "[LAUNCH_ERR]" {
         return Err(ProviderError::Process("模拟启动失败".into()));
     }
-    if ctx.text == "[BLOCK]" {
+    if cmd == "[BLOCK]" {
         ctx.emit(DriverEvent::ApprovalRequested {
             approval_id: "ap-1".into(),
             tool_name: "shell".into(),
@@ -36,7 +38,7 @@ fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
         });
         return Ok(true);
     }
-    if ctx.text == "[DEFERRED_Q]" {
+    if cmd == "[DEFERRED_Q]" {
         ctx.emit(DriverEvent::QuestionRequested {
             question_id: "q-def".into(),
             items: vec![QuestionItem {
@@ -50,20 +52,20 @@ fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
         ctx.finish(true);
         return Ok(true);
     }
-    if ctx.text == "[CRASH]" {
+    if cmd == "[CRASH]" {
         ctx.emit(DriverEvent::TextDelta {
             text: "partial-before-crash".into(),
         });
         ctx.close();
         return Ok(true);
     }
-    if ctx.text == "[HOLD]" {
+    if cmd == "[HOLD]" {
         ctx.emit(DriverEvent::TextDelta {
             text: "before-detach-output".into(),
         });
         return Ok(true);
     }
-    if let Some(rest) = ctx.text.strip_prefix("[LONG:") {
+    if let Some(rest) = cmd.strip_prefix("[LONG:") {
         let chunk = rest.trim_end_matches(']');
         for i in 0..10 {
             ctx.emit(DriverEvent::TextDelta {
