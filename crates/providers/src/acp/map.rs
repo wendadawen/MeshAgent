@@ -4,6 +4,7 @@ use crate::json_util::{join_content_text, str_field};
 use mesh_protocol::{ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
+use super::permission::resolve_acp_tool_name;
 pub(crate) use super::permission::{
     cancelled_outcome, parse_permission_request, permission_outcome,
 };
@@ -353,9 +354,10 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
     let input_summary = extract_tool_input_summary(update).unwrap_or_default();
+    let name = resolve_acp_tool_name(Some(update), kind, &input_summary, update.get("rawInput"));
     vec![DriverEvent::ToolStarted {
         call_id,
-        name: kind.to_string(),
+        name,
         input_summary,
     }]
 }

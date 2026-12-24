@@ -382,3 +382,52 @@ fn preserves_both_stdout_and_stderr_and_extracts_builtin_mcp_permission_tool_nam
     }));
     assert_eq!(meta_spoof.tool_name, "execute");
 }
+
+#[test]
+fn resolves_acp_other_kind_into_specific_tool_names() {
+    for (title, expected_name) in [
+        (
+            "Run mcp_browser_browser_navigate",
+            "mcp_browser_browser_navigate",
+        ),
+        (
+            "Run mcp_browser_browser_run_code_unsafe",
+            "mcp_browser_browser_run_code_unsafe",
+        ),
+        (
+            "Run mcp_mesh_team_mesh_team_spawn_child",
+            "mesh_team_spawn_child",
+        ),
+        ("Run mcp_mesh_bg_mesh_bg_run", "mcp_mesh_bg_mesh_bg_run"),
+        ("Run update_steps", "update_steps"),
+        ("Invoke `gongfeng:list_mrs`", "gongfeng:list_mrs"),
+        ("", "tool"),
+        ("正在分析需求", "tool"),
+    ] {
+        let events = map_session_update_with_state(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "c-other",
+                    "kind": "other",
+                    "title": title,
+                    "rawInput": {}
+                }
+            }),
+            false,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [DriverEvent::ToolStarted { name, .. }] if name == expected_name && name != "other"
+            ),
+            "title={title:?} expected={expected_name:?} got={events:?}"
+        );
+    }
+
+    // 审批请求同样提取真实工具名，避免返回空泛动词 Run 或 other。
+    let perm = parse_permission_request(&json!({
+        "toolCall": { "kind": "other", "title": "Run mcp_browser_browser_navigate" }
+    }));
+    assert_eq!(perm.tool_name, "mcp_browser_browser_navigate");
+}

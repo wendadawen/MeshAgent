@@ -12,8 +12,11 @@ import {
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
 import { parseUnifiedDiff, type ParsedDiffLine } from "./diffParser";
-import { Icon, type IconName } from "./Icon";
+import { Icon } from "./Icon";
+import { commandOf, kindOf, toolSummary } from "./toolMeta";
 import styles from "./ToolCard.module.css";
+
+export { toolSummary };
 
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
@@ -96,52 +99,6 @@ function clipHeadSummary(text: string): string {
   return `${flat.slice(0, HEAD_SUMMARY_CHARS)}…`;
 }
 
-/** 各家驱动的工具名归一为五类展示与语义图标。 */
-const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] = [
-  { match: /^(shell|execute|bash|terminal|command)$/i, label: "终端", prompt: "$", icon: "cpu" },
-  { match: /^(read|view|cat|ls)$/i, label: "读取", prompt: "›", icon: "folder" },
-  {
-    match:
-      /^(?:edit|write|edit_file|write_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change)$/i,
-    label: "编辑",
-    prompt: "±",
-    icon: "compose",
-  },
-  { match: /^(search|grep|glob|websearch|find)$/i, label: "搜索", prompt: "⌕", icon: "search" },
-  { match: /(fetch|browser|playwright|navigate)/i, label: "浏览器", prompt: "◎", icon: "globe" },
-];
-
-function kindOf(name: string) {
-  const trimmed = name.trim();
-  if (!trimmed) return { label: "工具", prompt: "›", icon: "info" as IconName };
-  return (
-    KINDS.find((k) => k.match.test(trimmed)) ?? {
-      label: trimmed,
-      prompt: "›",
-      icon: "info" as IconName,
-    }
-  );
-}
-
-/** 去掉各家标题里与类别重复的英文动词、反引号与 `zsh -lc '…' / "…"` 外壳，只留命令本身。 */
-function commandOf(input: string): string {
-  let unwrapped = input.trim().replace(/^`([^`]*)`$/s, "$1");
-  const shellMatch = /^\/bin\/(?:zsh|bash|sh) -l?c ([\s\S]+)$/.exec(unwrapped);
-  if (shellMatch?.[1]) {
-    unwrapped = shellMatch[1].trim();
-  }
-  if (unwrapped.length >= 2 && unwrapped.startsWith("'") && unwrapped.endsWith("'")) {
-    unwrapped = unwrapped.slice(1, -1);
-  } else if (unwrapped.length >= 2 && unwrapped.startsWith('"') && unwrapped.endsWith('"')) {
-    unwrapped = unwrapped.slice(1, -1).replace(/\\"/g, '"');
-  }
-  const rest = unwrapped.replace(
-    /^(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?\s+/i,
-    "",
-  );
-  return rest || unwrapped;
-}
-
 function firstNonEmptyLine(text: string): string {
   let start = 0;
   while (start < text.length) {
@@ -181,7 +138,7 @@ export const ToolCard = memo(function ToolCard(props: {
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
   const { copied, copy } = useCopyFeedback(props.onCopy);
-  const kind = useMemo(() => kindOf(props.name), [props.name]);
+  const kind = useMemo(() => kindOf(props.name, props.input), [props.name, props.input]);
   const command = useMemo(() => commandOf(props.input), [props.input]);
   const output = props.output ?? "";
   const headSummary = useMemo(() => {
@@ -389,29 +346,6 @@ export interface ToolGroupItem {
   output: string | null;
   ok: boolean | null;
   duration: string | null;
-}
-
-/** 同一套计数用于进行中的工具组与完成后的整轮摘要。 */
-export function toolSummary(items: readonly { name: string; ok: boolean | null }[]) {
-  const runningCount = items.filter((item) => item.ok === null).length;
-  const failedCount = items.filter((item) => item.ok === false).length;
-  const doneCount = items.length - runningCount;
-
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const label = kindOf(item.name).label;
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  const breakdown = [...counts.entries()].map(([label, n]) => `${label} ×${n}`).join(" · ");
-
-  const title =
-    runningCount > 0
-      ? `执行中 · 已完成 ${doneCount}/${items.length} 项`
-      : failedCount > 0
-        ? `已执行 ${items.length} 项 · ${failedCount} 项失败`
-        : `已执行 ${items.length} 项操作`;
-
-  return { runningCount, failedCount, title, breakdown };
 }
 
 /** 连续多条工具调用无框聚合：左侧 1.5px 导轨线串联，展开态限高并带边缘渐隐滚动遮罩。 */
