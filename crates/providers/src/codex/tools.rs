@@ -218,7 +218,7 @@ fn file_change_summary(item: &Value) -> Option<String> {
 
 fn file_change_output(item: &Value) -> Option<String> {
     let changes = item.get("changes").and_then(Value::as_array)?;
-    let sections: Vec<String> = changes
+    let mut sections: Vec<String> = changes
         .iter()
         .filter_map(|ch| {
             let path = trimmed_str(ch, "path")?;
@@ -229,7 +229,64 @@ fn file_change_output(item: &Value) -> Option<String> {
             })
         })
         .collect();
-    (!sections.is_empty()).then(|| sections.join("\n\n"))
+    if sections.is_empty() {
+        return None;
+    }
+    let sep_chars = sections.len().saturating_sub(1).saturating_mul(2);
+    let lens: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
+    let total_chars: usize = lens.iter().copied().fold(sep_chars, usize::saturating_add);
+    if total_chars <= TOOL_PAYLOAD_GUARD_CHARS {
+        return Some(sections.join("\n\n"));
+    }
+    // 水位线公平分配单文件字符预算：小文件完整保留，剩余预算均分给大文件，保证每个文件头绝不丢失。
+    let avail = TOOL_PAYLOAD_GUARD_CHARS.saturating_sub(sep_chars);
+    let mut order: Vec<usize> = (0..sections.len()).collect();
+    order.sort_by_key(|&i| lens[i]);
+    let mut remaining_budget = avail;
+    let mut remaining_files = sections.len();
+    let mut per_large_cap = avail / sections.len().max(1);
+    for &idx in &order {
+        let fair = remaining_budget / remaining_files.max(1);
+        if lens[idx] <= fair {
+            remaining_budget = remaining_budget.saturating_sub(lens[idx]);
+            remaining_files = remaining_files.saturating_sub(1);
+        } else {
+            per_large_cap = fair;
+            break;
+        }
+    }
+    for (idx, section) in sections.iter_mut().enumerate() {
+        if lens[idx] > per_large_cap {
+            *section = truncate_patch_section(section, per_large_cap);
+        }
+    }
+    Some(sections.join("\n\n"))
+}
+
+fn truncate_patch_section(section: &str, max_chars: usize) -> String {
+    if max_chars <= 2 {
+        return truncate_chars(section, max_chars);
+    }
+    let line_limit = max_chars.saturating_sub(2);
+    let mut kept = String::new();
+    let mut used = 0usize;
+    for line in section.lines() {
+        let line_chars = line.chars().count();
+        let sep = usize::from(!kept.is_empty());
+        if used + sep + line_chars > line_limit {
+            break;
+        }
+        if sep > 0 {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+        used += sep + line_chars;
+    }
+    if kept.is_empty() {
+        return truncate_chars(section, max_chars);
+    }
+    kept.push_str("\n…");
+    kept
 }
 
 fn mcp_tool_output(item: &Value) -> Option<String> {

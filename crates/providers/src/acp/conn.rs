@@ -8,15 +8,19 @@ use std::time::Duration;
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tracing::warn;
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    AcpSystemPromptMode, attach_session_system_prompt, cancelled_outcome, client_capabilities,
-    detect_resume_capability, detect_system_prompt_mode, map_mcp_servers, merge_session_meta,
+    cancelled_outcome, client_capabilities, detect_resume_capability, detect_system_prompt_mode,
+    map_mcp_servers,
 };
 use crate::acp::models::{
     AcpModel, parse_legacy_default_model, parse_legacy_models, resolve_model,
+};
+#[cfg(test)]
+pub(super) use crate::acp::open_session::StubAdapter;
+pub(super) use crate::acp::open_session::{
+    OpenSessionReq, legacy_fallback_model, open_or_load_session,
 };
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
@@ -25,13 +29,12 @@ use crate::redact::build_mcp_redactor;
 use crate::session_kit::{
     ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcResponseWaiter};
+use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
 
 pub(super) use crate::acp::inbound::pump_inbound;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
-const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct PendingApproval {
@@ -58,7 +61,7 @@ pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
     available_models: Vec<AcpModel>,
-    default_model: Option<DesiredModel>,
+    pub(super) default_model: Option<DesiredModel>,
     model_config_id: Option<String>,
     pub native_steer: bool,
     applied_model: Mutex<Option<DesiredModel>>,
@@ -143,6 +146,20 @@ impl LiveConn {
         });
         self
     }
+
+    pub(super) fn with_parameterized_default(
+        mut self,
+        config_id: impl Into<String>,
+        model: impl Into<String>,
+        effort: Option<&str>,
+    ) -> Self {
+        self.model_config_id = Some(config_id.into());
+        self.default_model = Some(DesiredModel {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        });
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +179,8 @@ pub(super) struct AcpState {
     pub desired_model: Mutex<DesiredModel>,
     /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
     pub known_models: Mutex<Vec<AcpModel>>,
+    /// 冷启动传统模式缺失模型目录时仅同步探测一次 `adapter.probe()`，避免重复拉起短命探测。
+    pub probed_legacy_catalog: AtomicBool,
     pub permission: Mutex<PermissionMode>,
     pub conn: ConnSlot<LiveConn>,
     /// 串行化初始化握手，绝不持 `conn` 锁跨越启动，确保 `stop()`/`interrupt()`/`process_status()` 即时响应。
@@ -176,6 +195,15 @@ pub(super) struct AcpState {
 impl AcpState {
     /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，在 `ready_gate` 下关闭该连接清除永久放行缓存。
     pub(super) async fn reset_allow_always_conn(&self) {
+        if *self.permission.lock().await != PermissionMode::Ask
+            || !self
+                .conn
+                .get()
+                .await
+                .is_some_and(|live| live.used_allow_always.load(Ordering::SeqCst))
+        {
+            return;
+        }
         let _ready = self.ready_gate.lock().await;
         if *self.permission.lock().await == PermissionMode::Ask
             && let Some(live) = self.conn.get().await
@@ -259,16 +287,17 @@ impl AcpState {
             }
         };
 
-        let legacy_models = parse_legacy_models(&session_res);
-        let fallback_legacy = if !legacy_models.is_empty() {
-            *self.known_models.lock().await = legacy_models.clone();
-            legacy_models
+        let is_parameterized = super::parameters::inspect(&session_res).is_some();
+        let fallback_legacy = if is_parameterized {
+            Vec::new()
         } else {
-            let known = self.known_models.lock().await.clone();
-            if !known.is_empty() {
-                known
+            let legacy_models = parse_legacy_models(&session_res);
+            if !legacy_models.is_empty() {
+                *self.known_models.lock().await = legacy_models.clone();
+                self.probed_legacy_catalog.store(true, Ordering::SeqCst);
+                legacy_models
             } else {
-                self.cached_models.lock().await.clone()
+                self.resolve_legacy_catalog().await
             }
         };
         let live = Arc::new(LiveConn::from_session_response(
@@ -297,6 +326,29 @@ impl AcpState {
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
+    }
+
+    async fn resolve_legacy_catalog(&self) -> Vec<AcpModel> {
+        let known = self.known_models.lock().await.clone();
+        if !known.is_empty() {
+            return known;
+        }
+        let cached = self.cached_models.lock().await.clone();
+        if !cached.is_empty() {
+            return cached;
+        }
+        if self.probed_legacy_catalog.swap(true, Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let (_, probed) = self.adapter.probe().await;
+        if !probed.is_empty() {
+            *self.known_models.lock().await = probed.clone();
+            let mut cache = self.cached_models.lock().await;
+            if cache.is_empty() {
+                *cache = probed.clone();
+            }
+        }
+        probed
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<SyncOutcome, ProviderError> {
@@ -340,6 +392,17 @@ impl AcpState {
             return Ok(SyncOutcome::Applied);
         }
         let req_trimmed = desired.model.trim();
+        let parameterized = live.model_config_id.is_some();
+        let probed_catalog = if !parameterized && live.available_models.is_empty() {
+            self.resolve_legacy_catalog().await
+        } else {
+            Vec::new()
+        };
+        let catalog = if !live.available_models.is_empty() {
+            live.available_models.as_slice()
+        } else {
+            probed_catalog.as_slice()
+        };
         if req_trimmed.is_empty() || req_trimmed == "default" {
             let had_explicit = applied.take().is_some();
             if !had_explicit && desired.effort.is_none() {
@@ -350,7 +413,14 @@ impl AcpState {
                     .effort
                     .as_deref()
                     .or(default_model.effort.as_deref());
-                self.apply_remote_model(live, &default_model.model, effort)
+                let (resolved_def, eff_def) = if parameterized {
+                    (default_model.model.clone(), effort.map(str::to_owned))
+                } else {
+                    resolve_model(&default_model.model, effort, catalog, false).unwrap_or_else(
+                        || legacy_fallback_model(&default_model.model, effort, false),
+                    )
+                };
+                self.apply_remote_model(live, &resolved_def, eff_def.as_deref())
                     .await?;
                 if desired.effort.is_some() {
                     *applied = Some(desired.clone());
@@ -363,17 +433,16 @@ impl AcpState {
                 Ok(SyncOutcome::Applied)
             };
         }
-        let parameterized = live.model_config_id.is_some();
         let resolved = resolve_model(
             req_trimmed,
             desired.effort.as_deref(),
-            &live.available_models,
+            catalog,
             parameterized,
         )
         .or_else(|| {
-            live.available_models
-                .is_empty()
-                .then(|| (req_trimmed.to_owned(), desired.effort.clone()))
+            catalog.is_empty().then(|| {
+                legacy_fallback_model(req_trimmed, desired.effort.as_deref(), parameterized)
+            })
         });
         let Some((resolved, effective_effort)) = resolved else {
             return Err(ProviderError::InvalidInput(format!(
@@ -399,134 +468,6 @@ impl AcpState {
     }
 }
 
-fn attach_session_context(
-    params: &mut Value,
-    prompt_mode: Option<AcpSystemPromptMode>,
-    system_prompt: Option<&str>,
-    extra_meta: Option<&Value>,
-) {
-    attach_session_system_prompt(params, prompt_mode, system_prompt);
-    if let Some(meta) = extra_meta {
-        merge_session_meta(params, meta);
-    }
-}
-
-pub(super) struct OpenSessionReq<'a> {
-    pub saved_id: Option<String>,
-    pub cwd: &'a str,
-    pub mcp_json: &'a Value,
-    pub mcp_servers: &'a [ExternalMcpServer],
-    pub prompt_mode: Option<AcpSystemPromptMode>,
-    pub system_prompt: Option<&'a str>,
-    pub can_resume: bool,
-    pub extra_meta: Option<&'a Value>,
-}
-
-async fn try_existing_session(
-    rpc: &JsonRpcClient,
-    method: &str,
-    existing_id: &str,
-    req: &OpenSessionReq<'_>,
-) -> Result<Result<Value, String>, ProviderError> {
-    let mut params = json!({
-        "sessionId": existing_id,
-        "cwd": req.cwd,
-        "mcpServers": req.mcp_json,
-    });
-    attach_session_context(
-        &mut params,
-        req.prompt_mode,
-        req.system_prompt,
-        req.extra_meta,
-    );
-    match rpc
-        .call_detailed(method, params, Some(SESSION_TIMEOUT))
-        .await
-    {
-        Ok(res) => {
-            if let Some(actual) = res.get("sessionId")
-                && actual.as_str() != Some(existing_id)
-            {
-                return Err(ProviderError::Process(
-                    "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
-                ));
-            }
-            Ok(Ok(res))
-        }
-        Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
-            Ok(Err(redact_mcp_secrets(&err.to_string(), req.mcp_servers)))
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub(super) async fn open_or_load_session(
-    rpc: &JsonRpcClient,
-    req: OpenSessionReq<'_>,
-) -> Result<(String, Value, Option<String>), ProviderError> {
-    let mut reset_reason = None;
-    if let Some(existing_id) = req.saved_id.as_deref() {
-        if req.can_resume {
-            match try_existing_session(rpc, "session/resume", existing_id, &req).await? {
-                Ok(res) => return Ok((existing_id.to_owned(), res, None)),
-                Err(redacted) => {
-                    warn!("ACP session/resume 失败，降级尝试 session/load: {redacted}");
-                }
-            }
-        }
-        match try_existing_session(rpc, "session/load", existing_id, &req).await? {
-            Ok(res) => return Ok((existing_id.to_owned(), res, None)),
-            Err(redacted) => {
-                warn!("ACP session/load 失败，回退新建会话: {redacted}");
-                reset_reason = Some(format!("ACP 续聊失败已重建会话: {redacted}"));
-            }
-        }
-    }
-    let mut params = json!({ "cwd": req.cwd, "mcpServers": req.mcp_json });
-    attach_session_context(
-        &mut params,
-        req.prompt_mode,
-        req.system_prompt,
-        req.extra_meta,
-    );
-    let res = rpc
-        .call("session/new", params, Some(SESSION_TIMEOUT))
-        .await?;
-    let sid = res
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
-        .to_string();
-    Ok((sid, res, reset_reason))
-}
-
-#[cfg(test)]
-pub(super) struct StubAdapter;
-
-#[cfg(test)]
-#[async_trait::async_trait]
-impl AcpAdapter for StubAdapter {
-    fn kind(&self) -> mesh_protocol::ProviderKind {
-        mesh_protocol::ProviderKind::Agy
-    }
-
-    async fn probe(&self) -> (mesh_protocol::ProviderInfo, Vec<AcpModel>) {
-        (
-            crate::session_kit::unavailable_provider_info(
-                mesh_protocol::ProviderKind::Agy,
-                "Stub",
-                "ACP",
-            ),
-            Vec::new(),
-        )
-    }
-
-    fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
-        Err(ProviderError::Unavailable("test stub".into()))
-    }
-}
-
 #[cfg(test)]
 impl AcpState {
     pub(super) fn for_test(
@@ -548,6 +489,7 @@ impl AcpState {
                 effort: None,
             }),
             known_models: Mutex::new(Vec::new()),
+            probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(permission),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),

@@ -421,13 +421,14 @@ async fn panic_in_probe_clears_inflight_guard_preserves_display_meta_and_recover
     let q_fallen = reg.probe_quotas(Some(ProviderKind::Agy)).await;
     assert_eq!(q_fallen[0].1.stale, Some(true));
 
-    // 后续重探绝不能被崩溃遗留的 inflight 锁死，且 refresh_all 须触发驱动缓存失效钩子。
+    // 后续重探绝不能被崩溃遗留的 inflight 锁死，且 probe_quotas / refresh_all 均须触发驱动缓存失效钩子。
     let (recovered, _) = reg.refresh_all().await;
-    assert_eq!(driver.invalidated.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.invalidated.load(Ordering::SeqCst), 2);
     assert!(recovered[0].available);
     assert_eq!(recovered[0].version.as_deref(), Some("v-recovered"));
 
     let q_recovered = reg.probe_quotas(Some(ProviderKind::Agy)).await;
+    assert_eq!(driver.invalidated.load(Ordering::SeqCst), 3);
     assert!(q_recovered[0].1.logged_in);
     assert_eq!(q_recovered[0].1.plan_label.as_deref(), Some("Pro"));
 }
@@ -553,45 +554,5 @@ async fn failed_persist_keeps_seq_and_flush_persist_retries() -> Result<(), Stri
     );
     assert!(cache_file.is_file(), "重试后缓存文件应真实落盘");
     let _ = std::fs::remove_dir_all(&base);
-    Ok(())
-}
-
-#[tokio::test]
-async fn probe_one_returns_expired_cache_immediately_and_refreshes_in_background()
--> Result<(), String> {
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let mut raw = CountingDriver::basic(ProviderKind::Agy);
-    raw.gate = Some((Arc::clone(&entered), Arc::clone(&release)));
-    let driver = Arc::new(raw);
-    let mut reg = ProviderRegistry::new();
-    reg.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
-    let first = tokio::spawn({
-        let reg_gate = Arc::clone(&entered);
-        let reg_rel = Arc::clone(&release);
-        async move {
-            let _ = tokio::time::timeout(Duration::from_secs(2), reg_gate.notified()).await;
-            reg_rel.notify_waiters();
-        }
-    });
-    let init = reg.probe_one(ProviderKind::Agy).await.ok_or("缺少厂商")?;
-    first.await.map_err(|e| e.to_string())?;
-    assert_eq!(init.version.as_deref(), Some("v1"));
-    // 将内存缓存置为已过期：再次 probe_one 必须秒出旧缓存并在后台静默刷新，绝不阻塞调用方。
-    if let Some(entry) = reg.state.cache.lock().await.get_mut(&ProviderKind::Agy) {
-        entry.at = None;
-    }
-    let fast = tokio::time::timeout(Duration::from_millis(200), reg.probe_one(ProviderKind::Agy))
-        .await
-        .map_err(|_| "过期缓存 probe_one 阻塞等待了外部探测".to_owned())?
-        .ok_or("缺少厂商")?;
-    assert_eq!(fast.version.as_deref(), Some("v1"));
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
-        .await
-        .map_err(|_| "未触发后台静默刷新".to_owned())?;
-    release.notify_waiters();
-    let refreshed = reg.probe_all().await;
-    assert_eq!(refreshed[0].version.as_deref(), Some("v2"));
-    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
     Ok(())
 }

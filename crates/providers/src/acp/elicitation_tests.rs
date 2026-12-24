@@ -257,3 +257,75 @@ async fn elicitation_and_interaction_roundtrip_via_respond_question() {
         json!({ "outcome": { "outcome": "cancelled" } })
     );
 }
+
+#[test]
+fn elicitation_supports_pause_mark_in_labels_boolean_number_items_oneof_and_rejects_unknown_required()
+ {
+    // 1) 含未知类型必填字段的表单必须拒绝解析（返回 None 交由上层直接回复 cancel）。
+    let unknown_req = json!({
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": { "type": "string", "title": "Name" },
+                "unsupported": { "type": "object", "title": "Nested" }
+            },
+            "required": ["unsupported"]
+        }
+    });
+    assert!(
+        parse_elicitation_request(&unknown_req, ElicitationEnvelope::Flat).is_none(),
+        "含无法解析的必填字段必须直接取消"
+    );
+
+    // 2) items.oneOf 多选支持选项文案自带 '、'（最长前缀贪心匹配），并支持 boolean / integer / number。
+    let schema = json!({
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "array",
+                    "title": "选择水果组合",
+                    "items": {
+                        "oneOf": [
+                            { "const": "combo", "title": "苹果、香蕉与梨" },
+                            { "const": "apple", "title": "苹果" },
+                            { "const": "grape", "title": "葡萄" }
+                        ]
+                    }
+                },
+                "q1_other": { "type": "string", "title": "其他" },
+                "q2": { "type": "boolean", "title": "是否开启缓存" },
+                "q3": { "type": "integer", "title": "并发数" },
+                "q4": { "type": "number", "title": "采样温度" }
+            },
+            "required": ["q1", "q2", "q3", "q4"]
+        }
+    });
+    let parsed = parse_elicitation_request(&schema, ElicitationEnvelope::Flat).expect("parsed");
+    assert_eq!(parsed.items.len(), 4);
+    assert_eq!(parsed.items[1].options.len(), 2);
+
+    let reply =
+        parsed.encode_response("1. 苹果、香蕉与梨、葡萄、自定义火龙果\n2. 是\n3. 16\n4. 0.75");
+    assert_eq!(
+        reply,
+        json!({
+            "action": "accept",
+            "content": {
+                "q1": ["combo", "grape"],
+                "q1_other": "自定义火龙果",
+                "q2": true,
+                "q3": 16,
+                "q4": 0.75
+            }
+        })
+    );
+
+    // 整数题填入小数或非法文本时返回 cancel，不发送违反 schema 的字符串。
+    assert_eq!(
+        parsed.encode_response("1. 苹果\n2. 否\n3. 1.5\n4. 0.5"),
+        json!({ "action": "cancel" })
+    );
+}

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use mesh_protocol::PermissionMode;
 use serde_json::json;
@@ -43,8 +43,48 @@ impl CodexState {
             quota_cache: Arc::new(CodexQuotaCache::default()),
             flags: TurnFlags::default(),
             compacting: AtomicBool::new(false),
+            cancel_grace_ms: AtomicU64::new(5_000),
         };
         (state, rx)
+    }
+}
+
+impl crate::codex::session::CodexSession {
+    pub(in crate::codex) async fn setup_duplex_for_test(
+        thread_id: &str,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<DriverEvent>,
+        crate::test_support::TestPeer,
+    ) {
+        let (state, events) = CodexState::for_test();
+        Self::attach_duplex_for_test(state, events, thread_id).await
+    }
+
+    pub(in crate::codex) async fn attach_duplex_for_test(
+        state: CodexState,
+        events: mpsc::UnboundedReceiver<DriverEvent>,
+        thread_id: &str,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<DriverEvent>,
+        crate::test_support::TestPeer,
+    ) {
+        let (rpc, inbound, peer) = crate::test_support::duplex_rpc(8192);
+        let state = Arc::new(state);
+        tokio::spawn(super::pump_inbound(
+            Arc::clone(&state),
+            Arc::clone(&rpc),
+            inbound,
+        ));
+        state
+            .conn
+            .set(Arc::new(super::LiveCodex {
+                rpc,
+                thread_id: thread_id.into(),
+            }))
+            .await;
+        (Self { state }, events, peer)
     }
 }
 

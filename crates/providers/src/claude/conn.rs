@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use crate::claude::control::{
     ClaudeLaunchArgs, build_claude_args_with_options, build_control_request,
     build_permission_response, encode_mcp_config, exit_reason, resume_session_missing,
 };
+pub(super) use crate::claude::dynamic::{ClaudeModelState, ReconcileOutcome};
 use crate::claude::dynamic::{
     apply_resume_mcp_env, build_flag_settings_request, can_apply_flag_settings_live,
     is_flag_settings_unsupported,
@@ -43,35 +45,6 @@ pub(super) struct PendingQuestion {
     pub request_id: String,
     pub question_keys: Vec<String>,
     pub input: Value,
-}
-
-/// 收拢当前目标模型/窗口/强度/快速档/思考模式及存活进程已应用态，避免多把碎片锁并发错位。
-#[derive(Default)]
-pub(super) struct ClaudeModelState {
-    pub model: String,
-    pub context_tier: Option<String>,
-    pub effort: Option<String>,
-    pub fast: bool,
-    pub thinking: bool,
-    pub applied_effort: Option<String>,
-    pub applied_fast: Option<bool>,
-    pub applied_thinking: Option<bool>,
-    pub applied_model: String,
-}
-
-impl ClaudeModelState {
-    pub(super) fn clear_applied(&mut self) {
-        self.applied_effort = None;
-        self.applied_fast = None;
-        self.applied_thinking = None;
-        self.applied_model.clear();
-    }
-}
-
-/// 在线同步模型与控制参数的结果：`NeedsRestart` 表示需回收常驻进程待下轮按启动参数重建。
-pub(super) enum ReconcileOutcome {
-    Applied,
-    NeedsRestart,
 }
 
 /// 待安装的新拉起常驻通道及其启动快照参数。
@@ -110,9 +83,14 @@ pub(super) struct ClaudeState {
     pub flags: TurnFlags,
     /// 最近已发送输入的轮号；开轮、写入与收尾串行，采集基线期间不接收旧轮结果。
     pub sent_turn: Mutex<u64>,
+    /// 原生打断发送后的兜底强停宽限期（毫秒）。
+    pub cancel_grace_ms: AtomicU64,
 }
 
 impl ClaudeState {
+    pub(super) fn wire_model(&self, model: &str, context_tier: Option<&str>) -> String {
+        super::claude_wire_model_with_cache(model, context_tier, Some(&self.init_cache))
+    }
     /// 主动摘槽回收常驻通道、广播 `alive: false` 并清空已应用模型态。
     pub(super) async fn detach_channel_and_reset_applied(&self, ch: &Arc<NdjsonChannel>) {
         self.channel
@@ -126,9 +104,17 @@ impl ClaudeState {
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
-        let (desired_model, desired_effort, desired_fast, desired_thinking, existing) = {
+        let (
+            raw_model,
+            raw_tier,
+            desired_model,
+            desired_effort,
+            desired_fast,
+            desired_thinking,
+            existing,
+        ) = {
             let m = self.model_state.lock().await;
-            let target = super::claude_wire_model(&m.model, m.context_tier.as_deref());
+            let target = self.wire_model(&m.model, m.context_tier.as_deref());
             let existing = self.channel.get_alive().await;
             if let Some(ref ch) = existing
                 && can_apply_flag_settings_live(
@@ -143,7 +129,15 @@ impl ClaudeState {
             {
                 return Ok(Arc::clone(ch));
             }
-            (target, m.effort.clone(), m.fast, m.thinking, existing)
+            (
+                m.model.clone(),
+                m.context_tier.clone(),
+                target,
+                m.effort.clone(),
+                m.fast,
+                m.thinking,
+                existing,
+            )
         };
         if let Some(existing) = existing {
             match self
@@ -192,10 +186,16 @@ impl ClaudeState {
             }
             Err(err) => return Err(err),
         };
+        let mut effective_model = self.wire_model(&raw_model, raw_tier.as_deref());
+        if effective_model != desired_model
+            && self.apply_model(&channel, &effective_model).await.is_err()
+        {
+            effective_model = desired_model;
+        }
         self.install_channel(LaunchedChannel {
             channel,
             activate_tx,
-            model: desired_model,
+            model: effective_model,
             effort: desired_effort,
             fast: desired_fast,
             thinking: desired_thinking,
@@ -552,6 +552,7 @@ impl ClaudeState {
             init_cache: Arc::new(ClaudeInitCache::default()),
             flags: TurnFlags::default(),
             sent_turn: Mutex::new(0),
+            cancel_grace_ms: AtomicU64::new(5_000),
         });
         (state, rx)
     }

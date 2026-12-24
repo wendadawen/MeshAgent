@@ -11,9 +11,9 @@ use mesh_protocol::QuotaBucket;
 use serde_json::{Map, Value, json};
 
 use crate::codex::{find_codex_bin, with_probe_rpc};
-use crate::process::run_short;
+use crate::process::{run_short, strip_noise};
 use crate::quota::{
-    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
+    logged_out_quota, now_epoch_ms, parse_reset_timestamp, quota_bucket, transient_quota_failure,
     used_to_remaining,
 };
 use crate::traits::ProviderQuotaSnapshot;
@@ -33,7 +33,7 @@ const THIRTY_DAY_MINS: u64 = 30 * 24 * 60;
 struct RateLimitCache {
     merged_raw: Value,
     snapshot: ProviderQuotaSnapshot,
-    updated_at: Instant,
+    updated_at: Option<Instant>,
 }
 
 /// 归属于 `CodexDriver` 实例的实时额度缓存（零全局静态态，登出/切 API Key 时显式清空）。
@@ -72,7 +72,7 @@ impl CodexQuotaCache {
         *guard = Some(RateLimitCache {
             merged_raw: merged,
             snapshot,
-            updated_at: Instant::now(),
+            updated_at: Some(Instant::now()),
         });
         true
     }
@@ -81,7 +81,10 @@ impl CodexQuotaCache {
     pub(super) fn cached_snapshot(&self, max_age: Duration) -> Option<ProviderQuotaSnapshot> {
         let guard = self.slot.lock().ok()?;
         let cached = guard.as_ref()?;
-        (cached.updated_at.elapsed() <= max_age).then(|| cached.snapshot.clone())
+        cached
+            .updated_at
+            .is_some_and(|at| at.elapsed() <= max_age)
+            .then(|| cached.snapshot.clone())
     }
 
     fn store_fresh(&self, raw: &Value, snapshot: &ProviderQuotaSnapshot) {
@@ -92,8 +95,17 @@ impl CodexQuotaCache {
             *guard = Some(RateLimitCache {
                 merged_raw: raw.clone(),
                 snapshot: snapshot.clone(),
-                updated_at: Instant::now(),
+                updated_at: Some(Instant::now()),
             });
+        }
+    }
+
+    /// 使进程内短周期免探活 TTL 失效（强制下一次 `probe_quota` 走 CLI 实探，但不提前销毁会话推送的桶）。
+    pub(super) fn invalidate_ttl(&self) {
+        if let Ok(mut guard) = self.slot.lock()
+            && let Some(entry) = guard.as_mut()
+        {
+            entry.updated_at = None;
         }
     }
 
@@ -112,7 +124,8 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
     };
     match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
         Ok(out) => {
-            let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+            let combined =
+                strip_noise(&format!("{}\n{}", out.stdout, out.stderr)).to_ascii_lowercase();
             if combined.contains("not logged in") {
                 cache.clear();
                 return logged_out_quota();
@@ -340,11 +353,9 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
         let remaining_percent = win
             .get("usedPercent")
             .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .map(used_to_remaining);
-        let resets_at = win
-            .get("resetsAt")
-            .and_then(Value::as_i64)
-            .map(normalize_epoch_ms);
+        let resets_at = parse_reset_timestamp(win.get("resetsAt").or_else(|| win.get("resets_at")));
         buckets.push(quota_bucket(
             id,
             "global",

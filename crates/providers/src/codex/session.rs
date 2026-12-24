@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,24 +11,26 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
-use crate::codex::conn::{CodexState, LiveCodex};
+use crate::codex::conn::CodexState;
 use crate::codex::elicitation::reply_for_decision;
-use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
+use crate::codex::map::build_turn_input;
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
+#[cfg(test)]
+use crate::codex::turn::run_compact_with_live;
+use crate::codex::turn::{classify_codex_failure, interrupt_live_turn, run_compact, start_turn};
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::redact_mcp_secrets;
-use crate::session_kit::{
-    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
-};
+use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
 
-const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_CANCEL_GRACE_MS: u64 = 5_000;
 
 pub(crate) struct CodexSession {
-    state: Arc<CodexState>,
+    pub(super) state: Arc<CodexState>,
 }
 
 impl CodexSession {
@@ -64,6 +66,7 @@ impl CodexSession {
             quota_cache,
             flags: TurnFlags::default(),
             compacting: AtomicBool::new(false),
+            cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
 
         let warm = Arc::clone(&state);
@@ -78,9 +81,21 @@ impl CodexSession {
         Ok((Self { state }, rx))
     }
 
+    #[cfg(test)]
+    pub(super) async fn begin_turn_state(&self, compacting: bool) -> Result<u64, ProviderError> {
+        let _gate = self.state.start_gate.lock().await;
+        if !self.state.flags.is_active() {
+            self.state.compacting.store(compacting, Ordering::SeqCst);
+        }
+        let turn_gen = self.state.flags.try_begin_turn()?;
+        self.state.turn_stream.lock().await.reset();
+        self.state.usage_tracker.lock().await.begin_turn();
+        Ok(turn_gen)
+    }
+
+    #[cfg(not(test))]
     async fn begin_turn_state(&self, compacting: bool) -> Result<u64, ProviderError> {
         let _gate = self.state.start_gate.lock().await;
-        // 在发布轮号前设置类型，避免打断已看见新轮却仍按普通对话处理压缩。
         if !self.state.flags.is_active() {
             self.state.compacting.store(compacting, Ordering::SeqCst);
         }
@@ -93,6 +108,12 @@ impl CodexSession {
     #[cfg(test)]
     pub(super) fn state(&self) -> &Arc<CodexState> {
         &self.state
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_cancel_grace_for_test(&self, grace: Duration) {
+        let ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.state.cancel_grace_ms.store(ms, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -117,10 +138,15 @@ impl DriverSession for CodexSession {
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             if let Err(err) = start_turn(&state, turn_gen, &input).await {
-                let cancelled = state.flags.is_cancelled();
-                let error = (!cancelled).then(|| {
-                    redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers)
-                });
+                let cancelled = state.flags.was_cancelled(turn_gen);
+                let error = if cancelled {
+                    None
+                } else {
+                    Some(
+                        classify_codex_failure(&state, None, &err, false, ErrorCode::TurnFailed)
+                            .await,
+                    )
+                };
                 state.finish_turn(turn_gen, false, cancelled, error).await;
             }
         });
@@ -142,7 +168,6 @@ impl DriverSession for CodexSession {
             "expectedTurnId": turn_id,
             "input": build_turn_input(input),
         });
-        // 仅对等待回执叠加 5s 超时，绝不腰斩写帧；同时区分「超时/断链」与「服务端明确拒绝」。
         let waiter = live.rpc.start_call("turn/steer", params).await?;
         let result = match tokio::time::timeout(Duration::from_secs(5), waiter.wait()).await {
             Err(_) => {
@@ -150,8 +175,7 @@ impl DriverSession for CodexSession {
                     "turn/steer 等待回执超时，未自动重发".into(),
                 ));
             }
-            // 连接仍存活时的 RPC 错误回执即服务端明确拒绝（轮次已结束或不匹配）；连接已断开则保留原错误。
-            Ok(Err(crate::stdio::jsonrpc::RpcFailure::Remote(detail))) if !live.rpc.is_closed() => {
+            Ok(Err(RpcFailure::Remote(detail))) if !live.rpc.is_closed() => {
                 return Err(ProviderError::Unsupported(format!(
                     "Codex 拒绝插话: {detail}"
                 )));
@@ -211,16 +235,31 @@ impl DriverSession for CodexSession {
                 self.state.take_pending(None).await,
             )
         };
-        CodexState::reply_cancelled(pending).await;
-        if let (Some(turn_id), Some(live)) = (
-            turn_id,
-            self.state
+        let _ =
+            tokio::time::timeout(STOP_DRAIN_TIMEOUT, CodexState::reply_cancelled(pending)).await;
+        if let Some(turn_id) = turn_id {
+            if let Some(live) = self
+                .state
                 .conn
                 .get_alive_for_turn(&self.state.flags, turn_gen)
-                .await,
-        ) {
-            interrupt_live_turn(&self.state, &live, turn_gen, &turn_id).await;
+                .await
+            {
+                interrupt_live_turn(&self.state, &live, turn_gen, &turn_id).await;
+            } else {
+                let _ = self
+                    .state
+                    .conn
+                    .detach_for_turn_and_shutdown(&self.state.flags, turn_gen, &self.state.events)
+                    .await;
+                self.state.finish_turn(turn_gen, false, true, None).await;
+            }
         } else if compacting {
+            // 压缩尚未拿到 turnId 时无法发送 turn/interrupt，必须先摘槽并关停已绑定连接再收尾，杜绝孤儿压缩占位。
+            let _ = self
+                .state
+                .conn
+                .detach_for_turn_and_shutdown(&self.state.flags, turn_gen, &self.state.events)
+                .await;
             self.state.finish_turn(turn_gen, false, true, None).await;
         }
         Ok(())
@@ -243,7 +282,6 @@ impl DriverSession for CodexSession {
             prev
         };
         if prev_fast != fast {
-            // 串行发送设置更新并回读最新 `fast`，防止并发快切 `true -> false` 乱序覆盖服务端档位。
             let _settings = self.state.settings_gate.lock().await;
             if let Some(live) = self.state.conn.get_alive().await {
                 let latest_fast = *self.state.fast.lock().await;
@@ -295,238 +333,6 @@ impl DriverSession for CodexSession {
         .await;
         self.state.conn.shutdown().await;
         Ok(())
-    }
-}
-
-async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
-    if !state.flags.running(turn_gen) {
-        finish_cancelled_compact(&state, turn_gen).await;
-        return;
-    }
-    let live = match state.ensure_ready().await {
-        Ok(live) => live,
-        Err(err) => {
-            finish_compact_error(&state, turn_gen, ErrorCode::ProviderUnavailable, err).await;
-            return;
-        }
-    };
-    run_compact_with_live(&state, turn_gen, live).await;
-}
-
-async fn run_compact_with_live(state: &Arc<CodexState>, turn_gen: u64, live: Arc<LiveCodex>) {
-    // 握手期间压缩可能已被打断，或连接在绑定前已断流，必须原子绑定并兜底收尾防悬空。
-    if !state.flags.running(turn_gen) {
-        finish_cancelled_compact(state, turn_gen).await;
-        return;
-    }
-    if state
-        .conn
-        .bind_turn(&live, &state.flags, turn_gen)
-        .await
-        .is_none()
-    {
-        finish_compact_error(
-            state,
-            turn_gen,
-            ErrorCode::AgentExited,
-            ProviderError::Process("Codex 连接在发送前已断开".into()),
-        )
-        .await;
-        return;
-    }
-    match live
-        .rpc
-        .call_detailed(
-            "thread/compact/start",
-            json!({ "threadId": live.thread_id }),
-            Some(TURN_START_TIMEOUT),
-        )
-        .await
-    {
-        Ok(_) => {
-            // 回包到达时压缩轮次已取消或被新轮替代，关停连接防止孤儿压缩任务污染后续回合。
-            if !state.flags.running(turn_gen) {
-                live.rpc.shutdown().await;
-                finish_cancelled_compact(state, turn_gen).await;
-            }
-        }
-        Err(err) => {
-            // 本地超时或断链不确定服务端是否已启动压缩，必须关停连接；远端明确拒绝保留连接存活。
-            if matches!(err, crate::stdio::jsonrpc::RpcFailure::Local(_)) {
-                live.rpc.shutdown().await;
-            }
-            finish_compact_error(state, turn_gen, ErrorCode::TurnFailed, err.into()).await;
-        }
-    }
-}
-
-async fn finish_cancelled_compact(state: &CodexState, turn_gen: u64) {
-    if state.flags.current() == Some(turn_gen) && state.flags.is_cancelled() {
-        state.finish_turn(turn_gen, false, true, None).await;
-    }
-}
-
-async fn finish_compact_error(
-    state: &CodexState,
-    turn_gen: u64,
-    code: ErrorCode,
-    err: ProviderError,
-) {
-    if state.flags.running(turn_gen) {
-        let error = redacted_error(code, &err.to_string(), &state.mcp_servers);
-        state.finish_turn(turn_gen, false, false, Some(error)).await;
-    } else {
-        finish_cancelled_compact(state, turn_gen).await;
-    }
-}
-
-async fn start_turn(
-    state: &Arc<CodexState>,
-    turn_gen: u64,
-    input: &TurnInput,
-) -> Result<(), ProviderError> {
-    let live = state.ensure_ready().await?;
-    if !state.flags.running(turn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
-    }
-    if state
-        .conn
-        .bind_turn(&live, &state.flags, turn_gen)
-        .await
-        .is_none()
-    {
-        return Err(ProviderError::Process(if state.flags.running(turn_gen) {
-            "Codex 连接在发送前已断开".into()
-        } else {
-            "已打断".into()
-        }));
-    }
-    live.rpc.begin_turn().await;
-    if !state.flags.running(turn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
-    }
-    let model = state.model.lock().await.clone();
-    let effort = state.effort.lock().await.clone();
-    let fast = *state.fast.lock().await;
-    let policy = approval_policy(*state.permission.lock().await);
-    let mut params = json!({
-        "threadId": live.thread_id,
-        "input": build_turn_input(input),
-        "approvalPolicy": policy,
-        "sandboxPolicy": sandbox_policy(),
-    });
-    if !model.trim().is_empty() && model != "default" {
-        params["model"] = Value::String(model);
-    }
-    if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
-        params["effort"] = Value::String(eff);
-    }
-    params["serviceTier"] = Value::String(if fast { "fast" } else { "default" }.to_string());
-    // 允许入站泵在等待回执期间继续消费，避免通知填满有界通道后堵住回执。
-    {
-        let mut gate = state.start_gate.lock().await;
-        if !state.flags.running(turn_gen) {
-            return Err(ProviderError::Process("已打断".into()));
-        }
-        *gate = Some(Default::default());
-    }
-    let res = match live
-        .rpc
-        .call_detailed("turn/start", params, Some(TURN_START_TIMEOUT))
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            // 超时或本地未知结果时服务端可能已接收 turn/start，关停连接杜绝孤儿原生回合冲突。
-            if matches!(err, crate::stdio::jsonrpc::RpcFailure::Local(_)) {
-                live.rpc.shutdown().await;
-            }
-            return Err(err.into());
-        }
-    };
-    let tid = res
-        .pointer("/turn/id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProviderError::Process("Codex turn/start 未返回 turn.id".into()))?;
-    let cancelled = {
-        let _gate = state.start_gate.lock().await;
-        if state.flags.current() != Some(turn_gen) {
-            return Ok(());
-        }
-        *state.active_turn_id.lock().await = Some(tid.to_string());
-        state.flags.is_cancelled()
-    };
-    super::routing::replay(state, &live.rpc, turn_gen).await;
-    if cancelled && state.flags.current() == Some(turn_gen) {
-        interrupt_live_turn(state, &live, turn_gen, tid).await;
-    }
-    Ok(())
-}
-
-/// 统一发送原生 `turn/interrupt`：失败或通道已关闭时兜底收尾防卡死，并回收本轮子进程树。
-async fn interrupt_live_turn(state: &CodexState, live: &LiveCodex, turn_gen: u64, turn_id: &str) {
-    let children = live.rpc.turn_children().await;
-    let ok = if state.flags.current() == Some(turn_gen) {
-        !live.rpc.is_closed()
-            && live
-                .rpc
-                .call(
-                    "turn/interrupt",
-                    json!({ "threadId": live.thread_id, "turnId": turn_id }),
-                    Some(Duration::from_secs(5)),
-                )
-                .await
-                .is_ok()
-    } else {
-        true
-    };
-    // 本轮 ReapScope::Turn 快照仅含本轮已验证 Identity，快返 cancelled 时也必须无条件回收。
-    if let Some(children) = children {
-        children.reap().await;
-    }
-    if !ok && state.flags.current() == Some(turn_gen) {
-        state.finish_turn(turn_gen, false, true, None).await;
-    }
-}
-
-#[cfg(test)]
-impl CodexSession {
-    pub(super) async fn setup_duplex_for_test(
-        thread_id: &str,
-    ) -> (
-        Self,
-        mpsc::UnboundedReceiver<DriverEvent>,
-        crate::test_support::TestPeer,
-    ) {
-        let (state, events) = CodexState::for_test();
-        Self::attach_duplex_for_test(state, events, thread_id).await
-    }
-
-    pub(super) async fn attach_duplex_for_test(
-        state: CodexState,
-        events: mpsc::UnboundedReceiver<DriverEvent>,
-        thread_id: &str,
-    ) -> (
-        Self,
-        mpsc::UnboundedReceiver<DriverEvent>,
-        crate::test_support::TestPeer,
-    ) {
-        let (rpc, inbound, peer) = crate::test_support::duplex_rpc(8192);
-        let state = Arc::new(state);
-        tokio::spawn(crate::codex::conn::pump_inbound(
-            Arc::clone(&state),
-            Arc::clone(&rpc),
-            inbound,
-        ));
-        state
-            .conn
-            .set(Arc::new(LiveCodex {
-                rpc,
-                thread_id: thread_id.into(),
-            }))
-            .await;
-        (Self { state }, events, peer)
     }
 }
 

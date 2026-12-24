@@ -97,8 +97,33 @@ async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
     parse_agy_usage_json(&out.stdout).unwrap_or_else(transient_quota_failure)
 }
 
+fn extract_agy_json_value(cleaned: &str) -> Option<Value> {
+    let trimmed = cleaned.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return Some(val);
+    }
+    let mut fallback = None;
+    for (idx, _) in trimmed.match_indices('{') {
+        let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = stream.next()
+            && val.is_object()
+        {
+            if val.get("status").is_some() {
+                return Some(val);
+            }
+            if fallback.is_none() {
+                fallback = Some(val);
+            }
+        }
+    }
+    fallback
+}
+
 pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
-    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let cleaned = crate::process::strip_noise(raw);
+    let val = extract_agy_json_value(&cleaned)?;
     let status = val.get("status").and_then(Value::as_str).unwrap_or("");
     if status.eq_ignore_ascii_case("UNAUTHENTICATED") {
         return Some(logged_out_quota());
@@ -459,5 +484,14 @@ mod tests {
             cache.inner.entry(&()).await.is_none(),
             "并发瞬态失败不得吞掉明确的 confirmed_logged_out"
         );
+    }
+
+    #[test]
+    fn parses_agy_usage_json_with_bom_ansi_and_surrounding_banner_noise() {
+        let noisy = "\u{feff}\x1b[33mWarning: telemetry disabled\x1b[0m\n[agy] fetching quota...\n{\n  \"status\": \"SUCCESS\",\n  \"command\": {\n    \"data\": {\n      \"groups\": [\n        {\n          \"name\": \"Gemini Models\",\n          \"buckets\": [\n            { \"window\": \"5h\", \"remaining_fraction\": 0.5, \"reset_time\": \"2027-01-01T00:00:00Z\" }\n          ]\n        }\n      ]\n    }\n  }\n}\n\x1b[90mDone.\x1b[0m\n";
+        let snap = parse_agy_usage_json(noisy).expect("应清理 BOM/ANSI 并提取 JSON 对象");
+        assert!(snap.logged_in);
+        assert_eq!(snap.buckets.len(), 1);
+        assert_eq!(snap.buckets[0].remaining_percent, Some(50));
     }
 }

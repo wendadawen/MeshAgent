@@ -20,6 +20,7 @@ const STDERR_DRAIN: Duration = Duration::from_millis(100);
 const STDERR_CAP: usize = 8 * 1024;
 /// 单行 NDJSON 上限（16 MiB），防止恶意或异常超长输出撑爆内存。
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const OVERSIZED_LINE_REASON: &str = "NDJSON 单行超过 16 MiB 上限，已主动断开通道";
 /// 单行缓冲回缩阈值，读过超大行（如图片）后释放闲置堆内存。
 const SHRINK_BUF_THRESHOLD: usize = 64 * 1024;
 /// 入站有界通道容量，对失控高噪音 CLI 施加背压避免 OOM。
@@ -175,6 +176,7 @@ impl NdjsonChannel {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let (drained, stderr_done) = watch::channel(false);
+        let stderr_oversize = Arc::clone(&stderr);
         let stderr_task =
             stderr_pipe.map(|pipe| tokio::spawn(collect_stderr(pipe, Arc::clone(&stderr))));
 
@@ -205,6 +207,8 @@ impl NdjsonChannel {
                 match read {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Oversized) => {
+                        append_stderr_bytes(&stderr_oversize, OVERSIZED_LINE_REASON.as_bytes())
+                            .await;
                         tracing::warn!(
                             "NDJSON 单行超过 {MAX_LINE_BYTES} 字节上限，断开通道防协议永久挂起"
                         );
@@ -309,9 +313,14 @@ impl NdjsonChannel {
         }
     }
 
+    fn clone_turn_baseline(slot: &Option<TurnProcesses>) -> Option<Arc<mesh_execution::Children>> {
+        slot.as_ref().map(|turn| Arc::clone(&turn.before))
+    }
+
+    /// 只读克隆本轮子进程快照计算增量，不清空 `self.turn`，确保打断超时后二段强停仍可完整回收。
     pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
-        let turn = self.turn.lock().await.take()?;
-        turn.before.since().await
+        let before = Self::clone_turn_baseline(&*self.turn.lock().await)?;
+        before.since().await
     }
 
     /// 发送一条 JSON 消息（单行序列化 + `\n` + flush，带写超时防卡死管道永久挂起）。
@@ -446,6 +455,8 @@ async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProces
         let turn = turn.lock().await.take();
         mesh_execution::terminate_with_turn(child, turn.as_ref().map(|t| t.before.as_ref())).await;
         guard.take();
+    } else {
+        turn.lock().await.take();
     }
 }
 
@@ -485,6 +496,18 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
         if newline.is_some() {
             return Ok(LineRead::Line);
         }
+    }
+}
+
+async fn append_stderr_bytes(target: &Mutex<Vec<u8>>, extra: &[u8]) {
+    let mut guard = target.lock().await;
+    if !guard.is_empty() && !guard.ends_with(b"\n") {
+        guard.push(b'\n');
+    }
+    guard.extend_from_slice(extra);
+    if guard.len() > STDERR_CAP {
+        let drop_bytes = guard.len() - STDERR_CAP;
+        guard.drain(..drop_bytes);
     }
 }
 

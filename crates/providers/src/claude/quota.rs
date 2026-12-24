@@ -11,12 +11,12 @@ use serde_json::Value;
 use crate::claude::find_claude_bin;
 use crate::claude::probe::{ClaudeInitCache, ProbeSnapshot, run_lightweight_probe};
 use crate::claude::usage::{
-    CLAUDE_WINDOW_META, parse_valid_utilization, scoped_seven_day_bucket_meta,
+    CLAUDE_WINDOW_META, parse_reset_timestamp, parse_valid_utilization,
+    scoped_seven_day_bucket_meta,
 };
 use crate::process::run_short;
 use crate::quota::{
-    logged_out_quota, normalize_epoch_ms, now_epoch_ms, quota_bucket, transient_quota_failure,
-    used_to_remaining,
+    logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure, used_to_remaining,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -53,7 +53,22 @@ impl ClaudeQuotaCache {
         }
     }
 
-    /// 合并外部来源（如官方 `get_usage` 控制回包）解析出的结构化额度桶，并按桶记录真实写入时间。
+    /// 用权威 `get_usage` 控制回包全量替换额度桶快照（清除已下线或不再适用的旧桶）。
+    pub(super) fn replace_buckets(&self, incoming: Vec<QuotaBucket>) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        guard.buckets = incoming
+            .into_iter()
+            .map(|bucket| CachedBucket {
+                bucket,
+                updated_at: now_ms,
+            })
+            .collect();
+    }
+
+    /// 增量合并会话流式限额事件解析出的结构化额度桶，并按桶记录真实写入时间。
     pub(super) fn record_buckets(&self, incoming: Vec<QuotaBucket>) {
         if incoming.is_empty() {
             return;
@@ -173,14 +188,16 @@ fn finalize_quota_after_probe(
 ) -> ProviderQuotaSnapshot {
     let mut usage_confirmed = false;
     if let Some(snap) = probe {
+        init_cache.record_model_1m_map(snap.suffix_1m_map);
         if init_cache.record_account(snap.account.as_ref()) {
             cache.clear();
         }
         if snap.usage_ok {
             cache.set_overage_name(snap.overage_name);
-            cache.record_buckets(snap.usage_buckets);
+            cache.replace_buckets(snap.usage_buckets);
             usage_confirmed = true;
         } else if snap.usage_confirmed_unavailable {
+            cache.clear();
             usage_confirmed = true;
         }
         if snapshot.plan_label.is_none() {
@@ -258,6 +275,14 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
     Some((true, plan))
 }
 
+#[derive(Clone, Copy)]
+enum UtilizationScale {
+    /// `0..=100` 百分比量纲（如 `rate_limits` 对象）。
+    Percent,
+    /// `0.0..=1.0+` 比例量纲（如 `rate_limit_event.rate_limit_info`，超额 `1.01` 表示 `101%` 已用）。
+    Ratio,
+}
+
 pub(super) fn parse_claude_rate_limits_with_overage(
     msg: &Value,
     overage_name: Option<&str>,
@@ -267,7 +292,8 @@ pub(super) fn parse_claude_rate_limits_with_overage(
     if let Some(rl) = msg.get("rate_limits").filter(|v| v.is_object()) {
         for &(id, scope, mins, label) in CLAUDE_WINDOW_META {
             if let Some(win) = rl.get(id)
-                && let Some(bucket) = parse_window(id, scope, Some(mins), label, win)
+                && let Some(bucket) =
+                    parse_window(id, scope, Some(mins), label, win, UtilizationScale::Percent)
             {
                 buckets.push(bucket);
             }
@@ -285,7 +311,14 @@ pub(super) fn parse_claude_rate_limits_with_overage(
             && let Some(name) = overage_name.map(str::trim).filter(|s| !s.is_empty())
         {
             let (id, scope) = scoped_seven_day_bucket_meta(name);
-            if let Some(bucket) = parse_window(&id, &scope, Some(10_080), name, info) {
+            if let Some(bucket) = parse_window(
+                &id,
+                &scope,
+                Some(10_080),
+                name,
+                info,
+                UtilizationScale::Ratio,
+            ) {
                 buckets.push(bucket);
             }
             return buckets;
@@ -303,7 +336,7 @@ pub(super) fn parse_claude_rate_limits_with_overage(
                 };
                 (fallback_id, "global", None, "速率窗口")
             });
-        if let Some(bucket) = parse_window(id, scope, mins, label, info) {
+        if let Some(bucket) = parse_window(id, scope, mins, label, info, UtilizationScale::Ratio) {
             buckets.push(bucket);
         }
     }
@@ -316,19 +349,19 @@ fn parse_window(
     window_duration_mins: Option<u64>,
     label: &str,
     win: &Value,
+    scale: UtilizationScale,
 ) -> Option<QuotaBucket> {
     let used_pct = if let Some(pct) = parse_valid_utilization(win.get("used_percentage")) {
         pct
     } else {
         let util = parse_valid_utilization(win.get("utilization"))?;
-        if util <= 1.0 { util * 100.0 } else { util }
+        match scale {
+            UtilizationScale::Percent => util,
+            UtilizationScale::Ratio => util * 100.0,
+        }
     };
     let remaining_percent = Some(used_to_remaining(used_pct));
-    let resets_at = win
-        .get("resets_at")
-        .or_else(|| win.get("resetsAt"))
-        .and_then(Value::as_i64)
-        .map(normalize_epoch_ms);
+    let resets_at = parse_reset_timestamp(win.get("resets_at").or_else(|| win.get("resetsAt")));
     Some(quota_bucket(
         id,
         scope,

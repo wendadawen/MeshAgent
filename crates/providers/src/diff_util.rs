@@ -11,58 +11,157 @@ pub(crate) fn looks_like_unified_diff(text: &str) -> bool {
         .any(|line| line.starts_with("diff --git ") || line.starts_with("@@ "))
 }
 
-/// 从 Claude `toolUseResult` 提取标准 unified diff（优先读取 `structuredPatch`，兼容新建文件 `content`）。
-pub(crate) fn extract_claude_tool_result_diff(msg: &Value) -> Option<String> {
-    let result = msg.get("toolUseResult")?;
-    let path = str_field(result, "filePath")
-        .or_else(|| str_field(result, "file_path"))
-        .or_else(|| str_field(result, "path"))?
-        .trim();
-    if path.is_empty() {
-        return None;
+/// Claude 编辑工具结果 Diff 提取三态：
+/// - `Patch`：已从 `toolUseResult` 提取出权威补丁；
+/// - `NoChange`：`toolUseResult` 明确表明目标文件无实际变更（如 `Write` 写入相同内容，禁止回退伪造整文件新建）；
+/// - `Absent`：当前结果未携带对应工具的结构化补丁（允许回退使用 `tool_use.input` 预生成补丁）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaudeToolResultDiff {
+    Patch(String),
+    NoChange,
+    Absent,
+}
+
+/// 判断工具名是否属于 Claude 编辑类工具。
+pub(crate) fn is_claude_edit_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "edit" | "multiedit" | "write" | "notebookedit"
+    )
+}
+
+/// 从 Claude 编辑工具 `input` 提取目标文件路径（覆盖 `file_path` / `notebook_path` / `path`）。
+pub(crate) fn extract_claude_edit_target_path(input: &Value) -> Option<String> {
+    [
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "notebookPath",
+        "path",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        str_field(input, key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .map(str::to_owned)
+}
+
+fn extract_result_path(result: &Value) -> Option<&str> {
+    [
+        "filePath",
+        "file_path",
+        "notebookPath",
+        "notebook_path",
+        "path",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        str_field(result, key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn paths_refer_to_same_target(expected: &str, actual: &str) -> bool {
+    let normalize = |p: &str| p.trim().trim_start_matches("./").replace('\\', "/");
+    let exp = normalize(expected);
+    let act = normalize(actual);
+    if exp == act {
+        return true;
     }
-    if let Some(hunks) = result.get("structuredPatch").and_then(Value::as_array)
-        && !hunks.is_empty()
+    let boundary_suffix = |longer: &str, shorter: &str| {
+        longer
+            .strip_suffix(shorter)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+    };
+    boundary_suffix(&exp, &act) || boundary_suffix(&act, &exp)
+}
+
+/// 从 Claude `toolUseResult` 提取与当前 `call_id` / `expected_path` 精确绑定的三态 Diff。
+pub(crate) fn extract_claude_tool_result_diff(
+    result: Option<&Value>,
+    expected_call_id: Option<&str>,
+    expected_path: Option<&str>,
+) -> ClaudeToolResultDiff {
+    let Some(result) = result.filter(|v| v.is_object()) else {
+        return ClaudeToolResultDiff::Absent;
+    };
+    if let (Some(exp_id), Some(res_id)) = (
+        expected_call_id.filter(|s| !s.is_empty()),
+        str_field(result, "toolUseId")
+            .or_else(|| str_field(result, "tool_use_id"))
+            .filter(|s| !s.is_empty()),
+    ) && exp_id != res_id
     {
-        let mut out = format!("--- a/{path}\n+++ b/{path}\n");
-        let mut has_hunk = false;
-        for hunk in hunks {
-            let old_start = hunk.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
-            let old_lines = hunk.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
-            let new_start = hunk.get("newStart").and_then(Value::as_u64).unwrap_or(1);
-            let new_lines = hunk.get("newLines").and_then(Value::as_u64).unwrap_or(0);
-            let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
-                continue;
-            };
-            out.push_str(&format!(
-                "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
-            ));
-            for line in lines.iter().filter_map(Value::as_str) {
-                out.push_str(line);
-                out.push('\n');
+        return ClaudeToolResultDiff::Absent;
+    }
+    let Some(path) = extract_result_path(result) else {
+        return ClaudeToolResultDiff::Absent;
+    };
+    if let Some(exp_path) = expected_path.filter(|s| !s.is_empty())
+        && !paths_refer_to_same_target(exp_path, path)
+    {
+        return ClaudeToolResultDiff::Absent;
+    }
+    if let Some(hunks) = result.get("structuredPatch").and_then(Value::as_array) {
+        if !hunks.is_empty() {
+            let mut out = format!("--- a/{path}\n+++ b/{path}\n");
+            let mut has_hunk = false;
+            for hunk in hunks {
+                let old_start = hunk.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
+                let old_lines = hunk.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
+                let new_start = hunk.get("newStart").and_then(Value::as_u64).unwrap_or(1);
+                let new_lines = hunk.get("newLines").and_then(Value::as_u64).unwrap_or(0);
+                let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
+                    continue;
+                };
+                out.push_str(&format!(
+                    "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
+                ));
+                for line in lines.iter().filter_map(Value::as_str) {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                has_hunk = true;
             }
-            has_hunk = true;
-        }
-        if has_hunk {
-            return Some(out.trim_end_matches('\n').to_owned());
+            if has_hunk {
+                return ClaudeToolResultDiff::Patch(out.trim_end_matches('\n').to_owned());
+            }
+        } else if str_field(result, "type") != Some("create") {
+            return ClaudeToolResultDiff::NoChange;
         }
     }
     if str_field(result, "type") == Some("create")
-        && let Some(content) = str_field(result, "content")
+        && let Some(content) = result.get("content").and_then(Value::as_str)
     {
-        return format_text_diff(path, None, Some(content));
+        return match format_text_diff(path, None, Some(content)) {
+            Some(patch) => ClaudeToolResultDiff::Patch(patch),
+            None => ClaudeToolResultDiff::NoChange,
+        };
     }
-    None
+    let orig = result
+        .get("originalFile")
+        .or_else(|| result.get("original_file"))
+        .and_then(Value::as_str);
+    let updated = result
+        .get("content")
+        .or_else(|| result.get("updatedFile"))
+        .and_then(Value::as_str);
+    if let (Some(old), Some(new)) = (orig, updated) {
+        return match format_text_diff(path, Some(old), Some(new)) {
+            Some(patch) => ClaudeToolResultDiff::Patch(patch),
+            None => ClaudeToolResultDiff::NoChange,
+        };
+    }
+    ClaudeToolResultDiff::Absent
 }
 
-/// 从 Claude `Edit` / `MultiEdit` / `Write` 的 `tool_use.input` 预生成兜底 unified diff。
+/// 从 Claude `Edit` / `MultiEdit` / `Write` / `NotebookEdit` 的 `tool_use.input` 预生成兜底 unified diff。
 pub(crate) fn extract_claude_edit_input_diff(name: &str, input: &Value) -> Option<String> {
-    let path = str_field(input, "file_path")
-        .or_else(|| str_field(input, "path"))?
-        .trim();
-    if path.is_empty() {
-        return None;
-    }
+    let path_buf = extract_claude_edit_target_path(input)?;
+    let path = path_buf.as_str();
     if name.eq_ignore_ascii_case("edit") {
         return format_text_diff(
             path,
@@ -87,6 +186,16 @@ pub(crate) fn extract_claude_edit_input_diff(name: &str, input: &Value) -> Optio
     if name.eq_ignore_ascii_case("write") {
         let content = input.get("content").and_then(Value::as_str)?;
         return format_text_diff(path, None, Some(content));
+    }
+    if name.eq_ignore_ascii_case("notebookedit") {
+        let mode = str_field(input, "edit_mode").unwrap_or("replace");
+        let old_src = input.get("old_source").and_then(Value::as_str);
+        let new_src = input.get("new_source").and_then(Value::as_str);
+        return match mode {
+            "delete" => format_text_diff(path, Some(old_src?), Some("")),
+            "insert" => format_text_diff(path, Some(""), Some(new_src?)),
+            _ => format_text_diff(path, Some(old_src.unwrap_or("")), Some(new_src?)),
+        };
     }
     None
 }
@@ -195,7 +304,10 @@ mod tests {
                 }]
             }
         });
-        let patch = extract_claude_tool_result_diff(&msg).unwrap();
+        let patch = match extract_claude_tool_result_diff(msg.get("toolUseResult"), None, None) {
+            ClaudeToolResultDiff::Patch(p) => p,
+            other => panic!("expected Patch, got {other:?}"),
+        };
         assert!(patch.contains("@@ -10,2 +10,2 @@"));
         assert!(patch.contains("-const b = 2;\n+const b = 3;"));
 

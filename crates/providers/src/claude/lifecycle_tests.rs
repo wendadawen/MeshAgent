@@ -409,3 +409,87 @@ async fn control_request_rejects_mismatched_conn_or_sent_turn_and_allows_current
         Ok(DriverEvent::ApprovalRequested { .. })
     ));
 }
+
+#[tokio::test]
+async fn claude_interrupt_cancel_grace_handshake_cancel_and_missing_bin_error_code() {
+    use crate::claude::session::ClaudeSession;
+    use crate::traits::{DriverSession, TurnInput};
+    use mesh_protocol::ErrorCode;
+    use std::path::PathBuf;
+
+    // 1) 握手锁阻塞期间触发 interrupt() 必须通过 wait_cancelled 立即收尾。
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    let ready_hold = state.ready_gate.lock().await;
+    session
+        .send_turn(TurnInput::text("hello"))
+        .await
+        .expect("send_turn");
+    tokio::task::yield_now().await;
+    session.interrupt().await.expect("握手期打断");
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    ));
+    drop(ready_hold);
+
+    // 2) 发送打断控制帧后若 CLI 无响应不回 result，cancel_grace 看门狗必须兜底摘槽强停。
+    let (ch, _inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+    session.set_cancel_grace_for_test(Duration::from_millis(25));
+    session
+        .send_turn(TurnInput::text("run"))
+        .await
+        .expect("send_turn");
+    let user_msg = peer.recv().await;
+    assert_eq!(user_msg["type"], "user");
+    session.interrupt().await.expect("interrupt");
+    let int_msg = peer.recv().await;
+    assert_eq!(int_msg["request"]["subtype"], "interrupt");
+    let mut saw_finish = false;
+    for _ in 0..3 {
+        match recv_event(&mut events).await {
+            DriverEvent::TurnFinished {
+                ok: false,
+                interrupted: true,
+                error: None,
+                ..
+            } => {
+                saw_finish = true;
+                break;
+            }
+            DriverEvent::ProcessStateChanged { alive: false } => {}
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+    assert!(saw_finish);
+    assert!(ch.is_closed(), "cancel_grace 到期后必须关停无响应通道");
+
+    // 3) 缺失 CLI 可执行文件必须映射为 ErrorCode::ProviderUnavailable。
+    let (missing_state, mut missing_events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let mut bad_state = ClaudeState::for_test(PermissionMode::Auto, None).0;
+    let _ = &missing_state;
+    Arc::get_mut(&mut bad_state).expect("unique").bin =
+        PathBuf::from("/nonexistent/meshagent-missing-claude");
+    let (bad_tx, mut bad_rx) = tokio::sync::mpsc::unbounded_channel();
+    Arc::get_mut(&mut bad_state).expect("unique").events = bad_tx;
+    let _ = &mut missing_events;
+    let bad_session = ClaudeSession::from_state(bad_state);
+    bad_session
+        .send_turn(TurnInput::text("ping"))
+        .await
+        .expect("send_turn");
+    match recv_event(&mut bad_rx).await {
+        DriverEvent::TurnFinished {
+            ok: false,
+            error: Some(err),
+            ..
+        } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
+        other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
+    }
+}

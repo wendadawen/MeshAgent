@@ -1,6 +1,6 @@
-//! Claude Code 单次流式模型响应状态：追踪在途正文/思考草稿、用量与逐次推理观测。
+//! Claude Code 单次流式模型响应状态：按 `(message_id, block_index)` 追踪在途正文/思考草稿、用量与逐次推理观测。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mesh_protocol::{StreamChannel, TurnInference};
@@ -15,70 +15,204 @@ pub(super) fn message_id(message: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// 按消息编号追踪已发射文本前缀：既防止流式/重复快照重放，又避免同一 `message.id` 的多帧文本块被误吞。
+#[derive(Clone, Default)]
+struct TextBlock {
+    block_index: Option<usize>,
+    text: String,
+    confirmed: usize,
+    from_stream: bool,
+}
+
+impl TextBlock {
+    fn pending_chars(&self) -> usize {
+        self.text[self.confirmed..].chars().count()
+    }
+}
+
+/// 按 `(message_id, block_index)` 追踪已发射文本块：既防止流式/重复快照重放，又避免同 `message.id` 多文本块丢字或重复。
 #[derive(Default)]
 pub(super) struct TextOutput {
     current: Option<String>,
-    texts: HashMap<String, String>,
-    current_text: String,
+    seen_ids: HashSet<String>,
+    messages: HashMap<String, Vec<TextBlock>>,
+    unnamed_blocks: Vec<TextBlock>,
     pub(super) emitted: bool,
 }
 
 impl TextOutput {
     pub(super) fn begin(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            self.seen_ids.insert(id.to_owned());
+        }
         self.current = id.map(str::to_owned);
-        self.current_text.clear();
+        self.unnamed_blocks.clear();
         self.emitted = false;
     }
 
-    /// 有些流缺少 message_start.id，允许后续块补全；旧消息副本不能重新占用当前步骤。
+    /// 有些流缺少 `message_start.id`，允许后续块补全；已出现过的旧消息（即使曾被回滚清空）不能重新占用当前步骤。
     pub(super) fn observe_snapshot(&mut self, id: Option<&str>) -> bool {
         let Some(id) = id else {
             return true;
         };
-        if self.current.as_deref() != Some(id) && self.texts.contains_key(id) {
+        if self.current.as_deref() != Some(id) && self.seen_ids.contains(id) {
             return false;
         }
+        self.seen_ids.insert(id.to_owned());
         if self.current.is_none() {
             self.current = Some(id.to_owned());
-            if !self.current_text.is_empty() {
-                self.texts
+            if !self.unnamed_blocks.is_empty() {
+                let migrated = std::mem::take(&mut self.unnamed_blocks);
+                self.messages
                     .entry(id.to_owned())
                     .or_default()
-                    .push_str(&self.current_text);
+                    .extend(migrated);
             }
         }
         true
     }
 
-    /// 记录流式增量文本，用于后续与完整/分块 `assistant` 快照对齐去重。
-    pub(super) fn record_delta(&mut self, delta: &str) {
-        if let Some(id) = &self.current {
-            self.texts.entry(id.clone()).or_default().push_str(delta);
+    fn blocks_mut(&mut self, id: Option<&str>) -> &mut Vec<TextBlock> {
+        if let Some(id) = id {
+            self.seen_ids.insert(id.to_owned());
+            self.current = Some(id.to_owned());
+            self.messages.entry(id.to_owned()).or_default()
+        } else if let Some(ref cur) = self.current {
+            self.messages.entry(cur.clone()).or_default()
         } else {
-            self.current_text.push_str(delta);
+            &mut self.unnamed_blocks
+        }
+    }
+
+    /// 按 `(message_id, block_index)` 记录流式增量文本。
+    pub(super) fn record_delta(&mut self, block_index: usize, delta: &str) {
+        let blocks = if let Some(ref cur) = self.current {
+            self.messages.entry(cur.clone()).or_default()
+        } else {
+            &mut self.unnamed_blocks
+        };
+        if let Some(existing) = blocks
+            .iter_mut()
+            .find(|b| b.from_stream && b.block_index == Some(block_index))
+        {
+            existing.text.push_str(delta);
+        } else {
+            blocks.push(TextBlock {
+                block_index: Some(block_index),
+                text: delta.to_owned(),
+                confirmed: 0,
+                from_stream: true,
+            });
         }
         self.emitted = true;
     }
 
-    /// 对比已发射文本，仅返回尚未发射的新增块或缺失尾段；重复快照返回 `None`。
-    pub(super) fn diff_snapshot(&mut self, id: Option<&str>, text: &str) -> Option<String> {
-        if let Some(id) = id {
-            self.current = Some(id.to_owned());
-            let entry = self.texts.entry(id.to_owned()).or_default();
-            let delta = compute_text_delta(entry, text);
-            if let Some(ref d) = delta {
-                entry.push_str(d);
+    /// 对齐 `assistant` 消息中的文本块集合（兼容累积数组与单块分帧上报），返回 `(新增增量, 该消息完整已提交文本)`。
+    pub(super) fn diff_content_blocks(
+        &mut self,
+        id: Option<&str>,
+        content: &[Value],
+    ) -> (Option<String>, Option<String>) {
+        let incoming: Vec<(usize, Option<usize>, &str)> = content
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|(pos, b)| {
+                let text = b
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                let explicit = b.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                Some((pos, explicit, text))
+            })
+            .collect();
+        if incoming.is_empty() {
+            return (None, None);
+        }
+        let is_single_frame = content.len() == 1 && incoming.len() == 1;
+        let blocks = self.blocks_mut(id);
+        let mut delta_out = String::new();
+
+        for (pos, explicit_idx, snap) in incoming {
+            let target_idx = explicit_idx.unwrap_or(pos);
+            let matched_pos = if let Some(idx) = explicit_idx {
+                blocks.iter().position(|b| b.block_index == Some(idx))
+            } else if !is_single_frame {
+                blocks.iter().position(|b| b.block_index == Some(pos))
+            } else {
+                find_single_frame_target(blocks, snap)
+            };
+
+            if let Some(b_pos) = matched_pos {
+                let blk = &mut blocks[b_pos];
+                if snap == blk.text || blk.text.starts_with(snap) {
+                    blk.confirmed = blk.confirmed.max(snap.len());
+                } else if let Some(tail) = snap.strip_prefix(&blk.text) {
+                    delta_out.push_str(tail);
+                    blk.text.push_str(tail);
+                    blk.confirmed = blk.text.len();
+                } else if !blk.from_stream && is_single_frame {
+                    // 单块逐帧上报的新独立文本块（即使与前一块有公共前后缀也不丢字）。
+                    blocks.push(TextBlock {
+                        block_index: None,
+                        text: snap.to_owned(),
+                        confirmed: snap.len(),
+                        from_stream: false,
+                    });
+                    delta_out.push_str(snap);
+                } else {
+                    delta_out.push_str(snap);
+                    blk.text = snap.to_owned();
+                    blk.confirmed = blk.text.len();
+                }
+            } else {
+                blocks.push(TextBlock {
+                    block_index: if is_single_frame && explicit_idx.is_none() {
+                        None
+                    } else {
+                        Some(target_idx)
+                    },
+                    text: snap.to_owned(),
+                    confirmed: snap.len(),
+                    from_stream: false,
+                });
+                delta_out.push_str(snap);
             }
-            self.emitted = true;
-            delta
+        }
+
+        let full_committed: String = blocks.iter().map(|b| b.text.as_str()).collect();
+        self.emitted = true;
+        (
+            (!delta_out.is_empty()).then_some(delta_out),
+            (!full_committed.is_empty()).then_some(full_committed),
+        )
+    }
+
+    pub(super) fn confirm_all_current(&mut self) {
+        let blocks = if let Some(ref cur) = self.current {
+            self.messages.get_mut(cur)
         } else {
-            let delta = compute_text_delta(&self.current_text, text);
-            if let Some(ref d) = delta {
-                self.current_text.push_str(d);
+            Some(&mut self.unnamed_blocks)
+        };
+        if let Some(blocks) = blocks {
+            for b in blocks {
+                b.confirmed = b.text.len();
             }
-            self.emitted = true;
-            delta
+        }
+    }
+
+    pub(super) fn pending_text_chars(&self, step_id: Option<&str>) -> usize {
+        let target_id = step_id.or(self.current.as_deref());
+        match target_id {
+            Some(id) => self
+                .messages
+                .get(id)
+                .map(|bs| bs.iter().map(TextBlock::pending_chars).sum())
+                .unwrap_or(0),
+            None => self
+                .unnamed_blocks
+                .iter()
+                .map(TextBlock::pending_chars)
+                .sum(),
         }
     }
 
@@ -86,61 +220,59 @@ impl TextOutput {
         if self.current.is_some() && step.id.is_some() && self.current != step.id {
             return Vec::new();
         }
-        let drop_chars = step.text.pending_chars();
-        if drop_chars > 0 {
-            if let Some(id) = &self.current {
-                if let Some(buf) = self.texts.get_mut(id) {
-                    truncate_tail_chars(buf, drop_chars);
-                    if buf.is_empty() {
-                        self.texts.remove(id);
+        let text_chars = self
+            .pending_text_chars(step.id.as_deref())
+            .max(step.text.pending_chars());
+        let target_id = step.id.clone().or_else(|| self.current.clone());
+        if let Some(id) = target_id {
+            if let Some(blocks) = self.messages.get_mut(&id) {
+                for b in blocks.iter_mut() {
+                    b.text.truncate(b.confirmed);
+                }
+                blocks.retain(|b| !b.text.is_empty());
+                if blocks.is_empty() {
+                    self.messages.remove(&id);
+                    if self.current.as_deref() == Some(id.as_str()) {
+                        self.emitted = false;
                     }
                 }
-            } else {
-                truncate_tail_chars(&mut self.current_text, drop_chars);
             }
-        }
-        if step.text.confirmed == 0 && !step.text.body.is_empty() {
-            if let Some(id) = &self.current
-                && self.texts.get(id).is_none_or(String::is_empty)
-            {
-                self.texts.remove(id);
+        } else {
+            for b in &mut self.unnamed_blocks {
+                b.text.truncate(b.confirmed);
             }
-            if self.current_text.is_empty() {
+            self.unnamed_blocks.retain(|b| !b.text.is_empty());
+            if self.unnamed_blocks.is_empty() {
                 self.emitted = false;
             }
         }
-        step.rollback_events()
+        rollback_pair(text_chars, step.thinking.pending_chars())
     }
 }
 
-fn compute_text_delta(already: &str, incoming: &str) -> Option<String> {
-    if incoming.is_empty() {
-        return None;
+fn find_single_frame_target(blocks: &[TextBlock], snap: &str) -> Option<usize> {
+    // 1) 优先匹配尚未完全确认且前缀吻合的流式块；
+    if let Some(pos) = blocks.iter().position(|b| {
+        b.from_stream
+            && b.confirmed < b.text.len()
+            && (snap.starts_with(&b.text) || b.text.starts_with(snap))
+    }) {
+        return Some(pos);
     }
-    if already.is_empty() {
-        return Some(incoming.to_owned());
+    // 2) 匹配已确认流式块的重复/前缀快照重放；
+    if let Some(pos) = blocks.iter().position(|b| {
+        b.from_stream && (b.text == snap || (snap.len() <= b.confirmed && b.text.starts_with(snap)))
+    }) {
+        return Some(pos);
     }
-    if incoming == already || already.starts_with(incoming) || already.ends_with(incoming) {
-        return None;
-    }
-    if let Some(tail) = incoming.strip_prefix(already) {
-        return (!tail.is_empty()).then(|| tail.to_owned());
-    }
-    Some(incoming.to_owned())
+    // 3) 非流式逐块帧：仅当与最后一块完全相等（重复快照）时去重，避免新块因是旧块子串被误吞。
+    blocks
+        .len()
+        .checked_sub(1)
+        .filter(|&last| !blocks[last].from_stream && blocks[last].text == snap)
 }
 
-fn truncate_tail_chars(buf: &mut String, drop_chars: usize) {
-    let keep = buf.chars().count().saturating_sub(drop_chars);
-    if keep == 0 {
-        buf.clear();
-        return;
-    }
-    if let Some((idx, _)) = buf.char_indices().nth(keep) {
-        buf.truncate(idx);
-    }
-}
-
-/// 快照既可能是完整前缀，也可能仅包含刚完成的单个块。只推进实际匹配的水位。
+/// 跟踪单通道草稿已确认水位（思考通道与 `ActiveStream` 未确认判定共用）。
 #[derive(Default)]
 struct Draft {
     body: String,
@@ -149,10 +281,15 @@ struct Draft {
 
 impl Draft {
     fn confirm(&mut self, snapshot: &str) {
+        if snapshot.is_empty() {
+            return;
+        }
         if self.body.starts_with(snapshot) {
             self.confirmed = self.confirmed.max(snapshot.len());
         } else if self.body[self.confirmed..].starts_with(snapshot) {
             self.confirmed += snapshot.len();
+        } else if snapshot.starts_with(&self.body) {
+            self.confirmed = self.body.len();
         }
     }
 
@@ -169,7 +306,7 @@ pub(super) struct ActiveStream {
     has_input: bool,
     pub(super) has_final_output: bool,
     pub(super) has_stop_reason: bool,
-    id: Option<String>,
+    pub(super) id: Option<String>,
     raw_input_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
@@ -198,7 +335,6 @@ impl ActiveStream {
     }
 
     pub(super) fn observe_usage(&mut self, raw: &Value, is_message_delta: bool) {
-        // 流式后续帧可分别补报各字段，计数在单次请求内只前进不累加。
         if let Some(n) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
             self.cache_read_tokens = self.cache_read_tokens.max(n);
         }
@@ -260,15 +396,12 @@ impl ActiveStream {
         self.thinking.confirmed = self.thinking.body.len();
     }
 
-    pub(super) fn has_unconfirmed_draft(&self) -> bool {
+    pub(super) fn has_unconfirmed_draft(&self, output: &TextOutput) -> bool {
         !self.has_stop_reason
             && !self.has_final_output
-            && (self.text.confirmed < self.text.body.len()
+            && (output.pending_text_chars(self.id.as_deref()) > 0
+                || self.text.confirmed < self.text.body.len()
                 || self.thinking.confirmed < self.thinking.body.len())
-    }
-
-    fn rollback_events(&self) -> Vec<DriverEvent> {
-        rollback_pair(self.text.pending_chars(), self.thinking.pending_chars())
     }
 
     pub(super) fn into_inference(self, stopped_at: Instant) -> Option<TurnInference> {

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode};
@@ -24,8 +24,8 @@ use crate::codex::usage::CodexUsageTracker;
 use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::redact::build_mcp_redactor;
 use crate::session_kit::{
-    ConnClosed, ConnSlot, DetachedConn, LiveProcess, PendingMap, TurnFlags, emit_turn_finished,
-    on_conn_closed, publish_external_id,
+    ConnClosed, ConnSlot, DetachedConn, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags,
+    emit_turn_finished, on_conn_closed, publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound};
 use crate::traits::{DriverEvent, ProviderError};
@@ -91,6 +91,8 @@ pub(super) struct CodexState {
     pub flags: TurnFlags,
     /// 是否正在执行显式手动压缩（`/compact`），用于捕获无 `turn.id` 回执的首条压缩事件。
     pub compacting: AtomicBool,
+    /// 原生打断回执成功后的兜底强停宽限期（毫秒）。
+    pub cancel_grace_ms: AtomicU64,
 }
 
 impl CodexState {
@@ -192,6 +194,17 @@ impl CodexState {
             .await;
     }
 
+    /// 主动摘除并关闭指定 `LiveCodex` 连接（若已被替换则仅关闭该旧连接本身）。
+    pub(super) async fn detach_live(&self, live: &Arc<LiveCodex>) {
+        if !self
+            .conn
+            .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, live), &self.events, &self.flags)
+            .await
+        {
+            live.rpc.shutdown().await;
+        }
+    }
+
     async fn finish_turn_inner(
         &self,
         turn_gen: u64,
@@ -204,7 +217,10 @@ impl CodexState {
         let Some(cancelled) = self.flags.finish_turn(turn_gen) else {
             return;
         };
-        *gate = None;
+        let early_requests = gate
+            .take()
+            .map(super::routing::EarlyNotifications::into_requests)
+            .unwrap_or_default();
         self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
         self.turn_stream.lock().await.reset();
@@ -212,7 +228,17 @@ impl CodexState {
         let pending = self.take_pending(rpc).await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
         drop(gate);
-        Self::reply_cancelled(pending).await;
+        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
+            Self::reply_cancelled(pending).await;
+            for (req_rpc, id) in early_requests {
+                if !req_rpc.is_closed() {
+                    let _ = req_rpc
+                        .reply_error(id, -32602, "请求所属会话轮次已结束")
+                        .await;
+                }
+            }
+        })
+        .await;
     }
 
     /// 锁内摘下待决审批与提问（`rpc` 为 `Some` 时按连接隔离）；写管道必须在释放开轮锁之后。

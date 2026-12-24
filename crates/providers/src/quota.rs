@@ -1,6 +1,7 @@
 //! 各厂商官方额度探测共用的百分比换算、时间戳归一与桶构造小工具。
 
 use mesh_protocol::QuotaBucket;
+use serde_json::Value;
 
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -42,6 +43,24 @@ pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
     } else {
         ts
     }
+}
+
+/// 将 Unix 秒/毫秒数值、数字字符串或 RFC3339 时间字符串统一解析为正数毫秒时间戳。
+pub(crate) fn parse_reset_timestamp(val: Option<&Value>) -> Option<i64> {
+    let val = val?;
+    if let Some(ts) = val.as_i64() {
+        return (ts > 0).then(|| normalize_epoch_ms(ts));
+    }
+    if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+            let ms = dt.timestamp_millis();
+            return (ms > 0).then_some(ms);
+        }
+        if let Ok(ts) = raw.parse::<i64>() {
+            return (ts > 0).then(|| normalize_epoch_ms(ts));
+        }
+    }
+    None
 }
 
 /// 将展示名称规范化为小写下划线标识符（折叠连续非 ASCII 字母数字，供各厂商额度桶 ID 去重共用）。

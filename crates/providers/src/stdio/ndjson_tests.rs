@@ -539,3 +539,41 @@ async fn external_cancel_mid_write_trips_circuit_breaker_and_drops_writer() {
     assert_eq!(within(rx.recv(), "读端应随熔断关闭").await, None);
     s.res.assert_all_released().await;
 }
+
+#[tokio::test]
+async fn missing_bin_maps_unavailable_and_oversized_line_records_stderr_cause() {
+    // 1) 缺失 CLI 统一映射为 ProviderError::Unavailable。
+    let missing = Path::new("/nonexistent/meshagent-missing-cli-binary");
+    let err = NdjsonChannel::spawn(missing, &[], &std::env::temp_dir(), &[])
+        .err()
+        .expect("缺失二进制应失败");
+    assert!(matches!(err, ProviderError::Unavailable(_)), "{err:?}");
+
+    // 2) turn_children() 通过只读共享引用访问基线，无子进程内存流返回 None 且不破坏通道。
+    let (writer, _peer_r) = tokio::io::duplex(256);
+    let (_peer_w, reader) = tokio::io::duplex(256);
+    let (ch, _rx) = NdjsonChannel::from_streams(writer, reader);
+    ch.begin_turn().await;
+    assert!(ch.turn_children().await.is_none());
+    assert!(ch.turn_children().await.is_none());
+    ch.shutdown().await;
+
+    // 3) 单行超 16 MiB 断流时必须将原因写入 stderr_snapshot。
+    let (w2, _r2) = tokio::io::duplex(256);
+    let (mut peer_in, reader2) = tokio::io::duplex(64 * 1024);
+    let (ch2, mut rx2) = NdjsonChannel::from_streams(w2, reader2);
+    tokio::spawn(async move {
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..((MAX_LINE_BYTES / chunk.len()) + 2) {
+            if peer_in.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    assert_eq!(within(rx2.recv(), "超长行断流").await, None);
+    let stderr = ch2.stderr_snapshot().await;
+    assert!(
+        stderr.contains("16 MiB"),
+        "stderr_snapshot 应包含 16 MiB 超限断流原因: {stderr}"
+    );
+}

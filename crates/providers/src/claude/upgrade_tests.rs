@@ -109,7 +109,7 @@ fn parses_initialize_models_capabilities_and_gateway_entries() {
 
     assert_eq!(models[2].id, "gateway/custom-model-1m");
     assert_eq!(models[2].label, "Custom Gateway 1M");
-    assert_eq!(models[2].context_tiers, vec!["200k", "1m"]);
+    assert_eq!(models[2].context_tiers, vec!["1m"]);
     assert_eq!(models[2].default_context_tier.as_deref(), Some("1m"));
 
     assert_eq!(models[3].id, "haiku");
@@ -178,12 +178,18 @@ fn live_flag_settings_helpers_cover_restart_boundaries() {
         build_flag_settings_request(None, false),
         json!({
             "subtype": "apply_flag_settings",
-            "settings": { "fastMode": null }
+            "settings": { "fastMode": false }
         })
     );
+    let default_launch: Value =
+        serde_json::from_str(&build_launch_settings_json(false, false)).expect("JSON 合法");
     assert_eq!(
-        build_launch_settings_json(false, false),
-        r#"{"sandbox":{"enabled":false}}"#
+        default_launch,
+        json!({
+            "sandbox": { "enabled": false },
+            "fastMode": false,
+            "alwaysThinkingEnabled": false
+        })
     );
     let custom: Value =
         serde_json::from_str(&build_launch_settings_json(true, true)).expect("JSON 合法");
@@ -495,4 +501,37 @@ fn compacting_status_lifecycle_deduplicates_context_compacted() {
     }));
     assert_eq!(ev7.len(), 1);
     assert!(matches!(ev7[0], DriverEvent::ContextCompacted));
+}
+
+#[test]
+fn wire_model_only_rewrites_1m_for_probed_variants_or_official_200k_family() {
+    let init_cache = ClaudeInitCache::default();
+    let init = json!({
+        "models": [
+            { "value": "sonnet", "displayName": "Sonnet", "contextWindow": 200_000 },
+            { "value": "sonnet[1m]", "displayName": "Sonnet 1M", "contextWindow": 1_000_000 },
+            { "value": "claude-opus-4-7", "displayName": "Opus Native 1M", "contextWindow": 1_000_000 },
+            { "value": "gateway/deepseek-v3", "displayName": "DeepSeek 1M", "contextWindow": 1_048_576 }
+        ]
+    });
+    let _ = init_cache.record_session_init(&init);
+
+    assert_eq!(
+        super::claude_wire_model_with_cache("sonnet", Some("1m"), Some(&init_cache)),
+        "sonnet[1m]"
+    );
+    assert_eq!(
+        super::claude_wire_model_with_cache("claude-opus-4-7", Some("1m"), Some(&init_cache)),
+        "claude-opus-4-7",
+        "原生单档 1M 官方模型未提供 [1m] 变体时必须原 ID 直传"
+    );
+    assert_eq!(
+        super::claude_wire_model_with_cache("gateway/deepseek-v3", Some("1m"), Some(&init_cache)),
+        "gateway/deepseek-v3",
+        "自定义网关 ≥1M 模型严禁拼接非法 [1m] 后缀"
+    );
+    assert_eq!(
+        super::claude_wire_model("openrouter/anthropic/claude-sonnet-4", Some("1m")),
+        "openrouter/anthropic/claude-sonnet-4"
+    );
 }

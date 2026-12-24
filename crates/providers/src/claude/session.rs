@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
@@ -20,11 +22,16 @@ use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
 use crate::process::redact_mcp_secrets;
 use crate::session_kit::{
-    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, append_stderr_detail,
+    classify_driver_error, redacted_error, trim_non_empty,
 };
+use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
+
+const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
+const DEFAULT_CANCEL_GRACE_MS: u64 = 5_000;
 
 pub(crate) struct ClaudeSession {
     state: Arc<ClaudeState>,
@@ -83,6 +90,7 @@ impl ClaudeSession {
             init_cache,
             flags: TurnFlags::default(),
             sent_turn: Mutex::new(0),
+            cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
         // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时。
         let warm = Arc::clone(&state);
@@ -101,6 +109,12 @@ impl ClaudeSession {
     pub(super) fn from_state(state: Arc<ClaudeState>) -> Self {
         Self { state }
     }
+
+    #[cfg(test)]
+    pub(super) fn set_cancel_grace_for_test(&self, grace: Duration) {
+        let ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.state.cancel_grace_ms.store(ms, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -115,22 +129,31 @@ impl DriverSession for ClaudeSession {
 
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            let channel = match state.ensure_channel().await {
-                Ok(ch) => ch,
-                Err(err) => {
-                    if state.flags.is_cancelled() {
-                        state.finish_turn(turn_gen, false, true, None, None).await;
-                    } else {
-                        let error = redacted_error(
-                            ErrorCode::ProviderUnavailable,
-                            &err.to_string(),
-                            &state.mcp_servers,
-                        );
-                        state
-                            .finish_turn(turn_gen, false, false, Some(error), None)
-                            .await;
-                    }
+            let channel = tokio::select! {
+                biased;
+                _ = state.flags.wait_cancelled(turn_gen) => {
+                    state.finish_turn(turn_gen, false, true, None, None).await;
                     return;
+                }
+                res = state.ensure_channel() => match res {
+                    Ok(ch) => ch,
+                    Err(err) => {
+                        if state.flags.was_cancelled(turn_gen) {
+                            state.finish_turn(turn_gen, false, true, None, None).await;
+                        } else {
+                            let error = classify_driver_error(
+                                &err,
+                                false,
+                                "",
+                                ErrorCode::ProviderUnavailable,
+                                &state.mcp_servers,
+                            );
+                            state
+                                .finish_turn(turn_gen, false, false, Some(error), None)
+                                .await;
+                        }
+                        return;
+                    }
                 }
             };
             if !state.flags.running(turn_gen) {
@@ -139,7 +162,14 @@ impl DriverSession for ClaudeSession {
                 }
                 return;
             }
-            channel.begin_turn().await;
+            tokio::select! {
+                biased;
+                _ = state.flags.wait_cancelled(turn_gen) => {
+                    state.finish_turn(turn_gen, false, true, None, None).await;
+                    return;
+                }
+                () = channel.begin_turn() => {}
+            }
             let bound_conn = {
                 let mut sent = state.sent_turn.lock().await;
                 if state.flags.running(turn_gen) {
@@ -158,14 +188,18 @@ impl DriverSession for ClaudeSession {
                 }
             };
             let Some(conn_gen) = bound_conn else {
-                let cancelled = state.flags.is_cancelled() || state.flags.is_stopped();
-                let error = (!cancelled).then(|| {
-                    redacted_error(
+                let cancelled = state.flags.was_cancelled(turn_gen);
+                let error = if cancelled {
+                    None
+                } else {
+                    let stderr = channel.stderr_snapshot().await;
+                    let detail = append_stderr_detail("Claude 连接在发送前已断开", &stderr);
+                    Some(redacted_error(
                         ErrorCode::AgentExited,
-                        "Claude 连接在发送前已断开",
+                        &detail,
                         &state.mcp_servers,
-                    )
-                });
+                    ))
+                };
                 state
                     .finish_turn(turn_gen, false, cancelled, error, None)
                     .await;
@@ -180,10 +214,24 @@ impl DriverSession for ClaudeSession {
                 }
             }
             if let Err(err) = result {
-                let cancelled = state.flags.is_cancelled();
-                let error = (!cancelled).then(|| {
-                    redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers)
-                });
+                let cancelled = state.flags.was_cancelled(turn_gen);
+                let error = if cancelled {
+                    None
+                } else {
+                    let closed = channel.is_closed();
+                    let stderr = if closed {
+                        channel.stderr_snapshot().await
+                    } else {
+                        String::new()
+                    };
+                    Some(classify_driver_error(
+                        &err,
+                        closed,
+                        &stderr,
+                        ErrorCode::TurnFailed,
+                        &state.mcp_servers,
+                    ))
+                };
                 state
                     .finish_turn(turn_gen, false, cancelled, error, None)
                     .await;
@@ -191,12 +239,8 @@ impl DriverSession for ClaudeSession {
                 && !state.flags.is_stopped()
                 && state.flags.current_for_conn(conn_gen) == Some(turn_gen)
             {
-                // `interrupt()` 可能抢在 `user` 帧写入前发出空打断，写完后补发一次确保 Claude CLI 中止本轮。
-                let frame = build_control_request(
-                    &Uuid::new_v4().to_string(),
-                    json!({ "subtype": "interrupt" }),
-                );
-                let _ = channel.send(&frame).await;
+                // `interrupt()` 可能抢在 `user` 帧写入前触发，写完后补发一次确保 Claude CLI 中止本轮。
+                interrupt_bound_channel(&state, &channel, turn_gen).await;
             }
         });
         Ok(())
@@ -235,29 +279,34 @@ impl DriverSession for ClaudeSession {
         let Some(turn_gen) = self.state.flags.mark_cancelled() else {
             return Ok(());
         };
-        let sent = self.state.sent_turn.lock().await;
-        if *sent != turn_gen || self.state.flags.current() != Some(turn_gen) {
+        let sent = *self.state.sent_turn.lock().await;
+        if sent != turn_gen || self.state.flags.current() != Some(turn_gen) {
             return Ok(());
         }
-        drop(sent);
-        self.state.cancel_pending_requests(None, true).await;
+        let _ = tokio::time::timeout(
+            STOP_DRAIN_TIMEOUT,
+            self.state.cancel_pending_requests(None, true),
+        )
+        .await;
         if let Some(ch) = self
             .state
             .channel
             .get_alive_for_turn(&self.state.flags, turn_gen)
             .await
         {
-            let frame = build_control_request(
-                &Uuid::new_v4().to_string(),
-                json!({ "subtype": "interrupt" }),
-            );
-            let children = ch.turn_children().await;
-            if self.state.flags.current() == Some(turn_gen) {
-                let _ = ch.send(&frame).await;
+            interrupt_bound_channel(&self.state, &ch, turn_gen).await;
+        } else if self.state.flags.current() == Some(turn_gen) {
+            if self
+                .state
+                .channel
+                .detach_for_turn_and_shutdown(&self.state.flags, turn_gen, &self.state.events)
+                .await
+            {
+                self.state.model_state.lock().await.clear_applied();
             }
-            if let Some(children) = children {
-                children.reap().await;
-            }
+            self.state
+                .finish_turn(turn_gen, false, true, None, None)
+                .await;
         }
         Ok(())
     }
@@ -272,7 +321,7 @@ impl DriverSession for ClaudeSession {
     ) -> Result<(), ProviderError> {
         let next_effort = trim_non_empty(effort);
         let next_tier = trim_non_empty(context_tier);
-        let wire_model = super::claude_wire_model(model, next_tier.as_deref());
+        let wire_model = self.state.wire_model(model, next_tier.as_deref());
         // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待启动初始化。
         if self.state.flags.is_active() {
             let mut m = self.state.model_state.lock().await;
@@ -341,4 +390,53 @@ impl DriverSession for ClaudeSession {
         self.state.channel.shutdown().await;
         Ok(())
     }
+}
+
+async fn interrupt_bound_channel(state: &Arc<ClaudeState>, ch: &Arc<NdjsonChannel>, turn_gen: u64) {
+    let frame = build_control_request(
+        &Uuid::new_v4().to_string(),
+        json!({ "subtype": "interrupt" }),
+    );
+    let children = ch.turn_children().await;
+    let sent_ok = if state.flags.current() == Some(turn_gen) {
+        !ch.is_closed()
+            && matches!(
+                tokio::time::timeout(INTERRUPT_SEND_TIMEOUT, ch.send(&frame)).await,
+                Ok(Ok(()))
+            )
+    } else {
+        true
+    };
+    if let Some(children) = children {
+        children.reap().await;
+    }
+    if state.flags.current() != Some(turn_gen) {
+        return;
+    }
+    if !sent_ok {
+        state.detach_channel_and_reset_applied(ch).await;
+        state.finish_turn(turn_gen, false, true, None, None).await;
+        return;
+    }
+    spawn_claude_cancel_grace(Arc::clone(state), turn_gen);
+}
+
+fn spawn_claude_cancel_grace(state: Arc<ClaudeState>, turn_gen: u64) {
+    let grace = Duration::from_millis(state.cancel_grace_ms.load(Ordering::SeqCst));
+    tokio::spawn(async move {
+        if tokio::time::timeout(grace, state.flags.wait_finished(turn_gen))
+            .await
+            .is_err()
+            && state.flags.current() == Some(turn_gen)
+        {
+            if state
+                .channel
+                .detach_for_turn_and_shutdown(&state.flags, turn_gen, &state.events)
+                .await
+            {
+                state.model_state.lock().await.clear_applied();
+            }
+            state.finish_turn(turn_gen, false, true, None, None).await;
+        }
+    });
 }

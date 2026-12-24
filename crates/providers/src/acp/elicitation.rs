@@ -1,11 +1,14 @@
 //! ACP 同步原生提问解析与回包映射（覆盖 `session/elicitation` 表单与 `interaction_*` 权限转提问）。
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use mesh_protocol::{QuestionItem, QuestionOption};
 use serde_json::{Map, Value, json};
 
+use crate::acp::elicitation_match::{
+    match_choice, natural_key_cmp, parse_boolean_answer, parse_multi_choice_answer,
+    parse_number_answer, split_single_with_other,
+};
 use crate::acp::map::cancelled_outcome;
 use crate::json_util::str_field;
 use crate::question::decode_answers_by_key;
@@ -20,14 +23,16 @@ pub(crate) enum ElicitationEnvelope {
 }
 
 #[derive(Debug, Clone)]
-struct ChoiceSpec {
-    const_val: String,
-    label: String,
+pub(super) struct ChoiceSpec {
+    pub const_val: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone)]
 enum FieldKind {
     Text,
+    Boolean,
+    Number { integer: bool },
     SingleChoice(Vec<ChoiceSpec>),
     MultiChoice(Vec<ChoiceSpec>),
 }
@@ -176,6 +181,10 @@ pub(crate) fn parse_elicitation_request(
             raw_fields.insert(key.as_str(), kind);
         }
     }
+    // 含未知或无法解析的必填字段时拒绝降级展示，由调用方直接回复 cancel。
+    if required_keys.iter().any(|k| !raw_fields.contains_key(k)) {
+        return None;
+    }
     // 识别伴生 `*_other` 自由输入字段并折叠至对应选择题。
     let mut folded_other: HashSet<String> = HashSet::new();
     for key in props.keys() {
@@ -216,7 +225,20 @@ pub(crate) fn parse_elicitation_request(
             folded_other.contains(&candidate).then_some(candidate)
         };
         let (options, multi_select) = match &kind {
-            FieldKind::Text => (Vec::new(), false),
+            FieldKind::Text | FieldKind::Number { .. } => (Vec::new(), false),
+            FieldKind::Boolean => (
+                vec![
+                    QuestionOption {
+                        id: "true".into(),
+                        label: "是".into(),
+                    },
+                    QuestionOption {
+                        id: "false".into(),
+                        label: "否".into(),
+                    },
+                ],
+                false,
+            ),
             FieldKind::SingleChoice(choices) => (to_question_options(choices), false),
             FieldKind::MultiChoice(choices) => (to_question_options(choices), true),
         };
@@ -277,6 +299,18 @@ impl ParsedElicitation {
                 FieldKind::Text => {
                     content.insert(field.key.clone(), Value::String(raw.to_owned()));
                 }
+                FieldKind::Boolean => {
+                    let Some(flag) = parse_boolean_answer(raw) else {
+                        return elicitation_cancel_response(self.envelope);
+                    };
+                    content.insert(field.key.clone(), Value::Bool(flag));
+                }
+                FieldKind::Number { integer } => {
+                    let Some(num) = parse_number_answer(raw, *integer) else {
+                        return elicitation_cancel_response(self.envelope);
+                    };
+                    content.insert(field.key.clone(), Value::Number(num));
+                }
                 FieldKind::SingleChoice(choices) => {
                     if let Some(const_val) = match_choice(choices, raw) {
                         content.insert(field.key.clone(), Value::String(const_val.to_owned()));
@@ -302,29 +336,14 @@ impl ParsedElicitation {
                     }
                 }
                 FieldKind::MultiChoice(choices) => {
-                    let mut selected: Vec<Value> = Vec::new();
-                    let mut seen: HashSet<&str> = HashSet::new();
-                    let mut extra: Vec<&str> = Vec::new();
-                    for part in raw
-                        .split(['、', '\n'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Some(const_val) = match_choice(choices, part) {
-                            if seen.insert(const_val) {
-                                selected.push(Value::String(const_val.to_owned()));
-                            }
-                        } else {
-                            extra.push(part);
-                        }
-                    }
+                    let (selected, extra) = parse_multi_choice_answer(choices, raw);
                     if !selected.is_empty() {
                         content.insert(field.key.clone(), Value::Array(selected));
                     }
                     if !extra.is_empty()
                         && let Some(other_key) = &field.other_key
                     {
-                        content.insert(other_key.clone(), Value::String(extra.join("\n")));
+                        content.insert(other_key.clone(), Value::String(extra));
                     }
                     let has_primary = content.contains_key(&field.key);
                     let has_other = field
@@ -362,7 +381,11 @@ fn wrap_envelope(envelope: ElicitationEnvelope, inner: Value) -> Value {
 fn parse_field_kind(prop: &Value) -> Option<FieldKind> {
     match str_field(prop, "type") {
         Some("string") => {
-            if let Some(arr) = prop.get("oneOf").and_then(Value::as_array) {
+            if let Some(arr) = prop
+                .get("oneOf")
+                .or_else(|| prop.get("anyOf"))
+                .and_then(Value::as_array)
+            {
                 return parse_titled_choices(arr).map(FieldKind::SingleChoice);
             }
             if let Some(arr) = prop.get("enum").and_then(Value::as_array) {
@@ -370,9 +393,16 @@ fn parse_field_kind(prop: &Value) -> Option<FieldKind> {
             }
             Some(FieldKind::Text)
         }
+        Some("boolean") => Some(FieldKind::Boolean),
+        Some("integer") => Some(FieldKind::Number { integer: true }),
+        Some("number") => Some(FieldKind::Number { integer: false }),
         Some("array") => {
             let items = prop.get("items")?;
-            if let Some(arr) = items.get("anyOf").and_then(Value::as_array) {
+            if let Some(arr) = items
+                .get("anyOf")
+                .or_else(|| items.get("oneOf"))
+                .and_then(Value::as_array)
+            {
                 return parse_titled_choices(arr).map(FieldKind::MultiChoice);
             }
             if let Some(arr) = items.get("enum").and_then(Value::as_array) {
@@ -461,77 +491,4 @@ fn to_question_options(choices: &[ChoiceSpec]) -> Vec<QuestionOption> {
             label: c.label.clone(),
         })
         .collect()
-}
-
-fn match_choice<'a>(choices: &'a [ChoiceSpec], raw: &str) -> Option<&'a str> {
-    choices
-        .iter()
-        .find(|c| c.const_val == raw)
-        .or_else(|| choices.iter().find(|c| c.label == raw))
-        .or_else(|| choices.iter().find(|c| c.label.eq_ignore_ascii_case(raw)))
-        .map(|c| c.const_val.as_str())
-}
-
-fn split_single_with_other<'a>(
-    choices: &'a [ChoiceSpec],
-    raw: &str,
-    has_other: bool,
-) -> Option<(&'a str, String)> {
-    if !has_other {
-        return None;
-    }
-    let (head, tail) = raw.split_once('、')?;
-    let extra = tail.trim();
-    if extra.is_empty() {
-        return None;
-    }
-    let const_val = match_choice(choices, head.trim())?;
-    Some((const_val, extra.to_owned()))
-}
-
-/// 自然数字序比较（确保 `q1, q2, ..., q10` 而非 `q1, q10, q2`）。
-fn natural_key_cmp(a: &str, b: &str) -> Ordering {
-    let mut ia = a.as_bytes();
-    let mut ib = b.as_bytes();
-    while !ia.is_empty() && !ib.is_empty() {
-        let da = ia[0].is_ascii_digit();
-        let db = ib[0].is_ascii_digit();
-        if da && db {
-            let ea = ia
-                .iter()
-                .position(|c| !c.is_ascii_digit())
-                .unwrap_or(ia.len());
-            let eb = ib
-                .iter()
-                .position(|c| !c.is_ascii_digit())
-                .unwrap_or(ib.len());
-            let na = &ia[..ea];
-            let nb = &ib[..eb];
-            let sa = strip_leading_zeros(na);
-            let sb = strip_leading_zeros(nb);
-            let ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            let len_ord = na.len().cmp(&nb.len());
-            if len_ord != Ordering::Equal {
-                return len_ord;
-            }
-            ia = &ia[ea..];
-            ib = &ib[eb..];
-        } else {
-            let ord = ia[0].cmp(&ib[0]);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            ia = &ia[1..];
-            ib = &ib[1..];
-        }
-    }
-    ia.len().cmp(&ib.len())
-}
-
-fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
-    let idx = bytes.iter().position(|&b| b != b'0').unwrap_or(bytes.len());
-    &bytes[idx..]
 }

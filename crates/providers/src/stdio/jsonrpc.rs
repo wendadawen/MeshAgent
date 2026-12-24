@@ -457,22 +457,16 @@ impl JsonRpcClient {
 
     /// 发送单向 JSON-RPC 通知（无 `id`）。
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), ProviderError> {
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        self.channel.send(&frame).await
+        self.channel
+            .send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+            .await
     }
 
     /// 回复服务端发起的反向请求（成功结果）。
     pub(crate) async fn reply_ok(&self, id: Value, result: Value) -> Result<(), ProviderError> {
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        });
-        self.channel.send(&frame).await
+        self.channel
+            .send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await
     }
 
     /// 回复服务端发起的反向请求（错误结果）。
@@ -482,12 +476,13 @@ impl JsonRpcClient {
         code: i64,
         message: &str,
     ) -> Result<(), ProviderError> {
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": message },
-        });
-        self.channel.send(&frame).await
+        self.channel
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message },
+            }))
+            .await
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -508,6 +503,10 @@ impl JsonRpcClient {
 
     pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
         self.channel.turn_children().await
+    }
+
+    pub(crate) async fn stderr_snapshot(&self) -> String {
+        self.channel.stderr_snapshot().await
     }
 
     pub(crate) async fn shutdown(&self) {

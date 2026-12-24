@@ -1,11 +1,14 @@
 //! ACP 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可独立单测）。
 
 use crate::json_util::{join_content_text, str_field};
-use mesh_protocol::{ApprovalDecision, ExternalMcpServer, TurnUsage};
+use mesh_protocol::{ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
+pub(crate) use super::permission::{
+    cancelled_outcome, parse_permission_request, permission_outcome,
+};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::session_kit::{brief_json_text, brief_json_value};
+use crate::session_kit::{brief_json_text, brief_json_value, trim_non_empty};
 use crate::traits::{DriverEvent, TurnInput};
 
 const ACP_BRIEF_KEYS: &[&str] = &[
@@ -120,17 +123,6 @@ fn merge_json_objects(target: &mut Value, src: &serde_json::Map<String, Value>) 
             dst.insert(k.clone(), v.clone());
         }
     }
-}
-
-/// 解析后的 ACP 工具权限审批请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedPermission {
-    pub tool_name: String,
-    pub summary: String,
-    pub detail: Option<String>,
-    pub allow_option_id: Option<String>,
-    pub allow_is_always: bool,
-    pub deny_option_id: Option<String>,
 }
 
 /// ACP 服务端声明的系统提示词注入模式（根据 `initialize` 回包能力自动协商）。
@@ -318,79 +310,18 @@ pub(crate) fn map_session_update_with_state(
     }
 }
 
-/// 解析 ACP `session/request_permission` 反向请求。
-pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
-    let tool = params.get("toolCall");
-    let kind = tool
-        .and_then(|t| t.get("kind"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool");
-    let summary = tool
-        .and_then(|t| t.get("title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
-        .unwrap_or_default();
-    let detail = tool
-        .and_then(extract_tool_content_text)
-        .map(|text| truncate_chars(&text, TOOL_PAYLOAD_GUARD_CHARS));
-    let options = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    let allow_once = pick_option_id(options, &["allow_once"]);
-    let allow_always = pick_option_id(options, &["allow_always"]);
-    let (allow_option_id, allow_is_always) = match allow_once {
-        Some(id) => (Some(id), false),
-        None => (allow_always.clone(), allow_always.is_some()),
-    };
-
-    let explicit_name = tool
-        .and_then(|t| t.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let tool_name = match explicit_name {
-        Some(name) => name.to_string(),
-        None if matches!(kind, "other" | "tool") && !summary.is_empty() => summary
-            .split_whitespace()
-            .next()
-            .map(str::to_string)
-            .unwrap_or_else(|| kind.to_string()),
-        None => kind.to_string(),
-    };
-
-    ParsedPermission {
-        tool_name,
-        summary,
-        detail,
-        allow_option_id,
-        allow_is_always,
-        deny_option_id: pick_option_id(options, &["reject_once", "reject_always"]),
-    }
-}
-
-pub(crate) fn permission_outcome(
-    decision: ApprovalDecision,
-    allow_option_id: Option<&str>,
-    deny_option_id: Option<&str>,
-) -> Value {
-    let chosen = match decision {
-        ApprovalDecision::Allow => allow_option_id,
-        ApprovalDecision::Deny => deny_option_id,
-    };
-    match chosen {
-        Some(option_id) => json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-        None => cancelled_outcome(),
-    }
-}
-
-pub(crate) fn cancelled_outcome() -> Value {
-    json!({ "outcome": { "outcome": "cancelled" } })
+fn extract_locations_summary(update: &Value) -> Option<String> {
+    let locs = update.get("locations")?.as_array()?;
+    let paths: Vec<&str> = locs
+        .iter()
+        .filter_map(|loc| {
+            str_field(loc, "path")
+                .or_else(|| str_field(loc, "uri"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    (!paths.is_empty()).then(|| truncate_chars(&paths.join(", "), TOOL_PAYLOAD_GUARD_CHARS))
 }
 
 fn extract_tool_input_summary(update: &Value) -> Option<String> {
@@ -398,6 +329,13 @@ fn extract_tool_input_summary(update: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
+        .or_else(|| {
+            update
+                .get("rawInput")
+                .and_then(|v| brief_json_text(v, ACP_BRIEF_KEYS))
+                .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
+        })
+        .or_else(|| extract_locations_summary(update))
         .or_else(|| {
             update
                 .get("rawInput")
@@ -437,15 +375,20 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
         .unwrap_or("call")
         .to_string();
     let raw_output = update.get("rawOutput");
-    let raw_text = raw_output.and_then(|v| brief_json_text(v, ACP_BRIEF_KEYS));
+    let raw_text = raw_output.and_then(extract_raw_output_text);
+    let content_text = extract_tool_content_text(update);
     let diff_content = ok
         .then(|| crate::diff_util::extract_acp_diff_content(update))
         .flatten();
     let chosen = match (raw_text, diff_content) {
         (Some(raw), _) if crate::diff_util::looks_like_unified_diff(&raw) => Some(raw),
         (_, Some(diff)) => Some(diff),
-        (Some(raw), None) => Some(raw),
-        (None, None) => extract_tool_content_text(update).or_else(|| {
+        (Some(raw), None) => Some(merge_streamed_stdout_with_stderr(
+            raw,
+            raw_output,
+            content_text.as_deref(),
+        )),
+        (None, None) => content_text.or_else(|| {
             raw_output
                 .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
                 .filter(|s| !s.is_empty())
@@ -470,6 +413,47 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     events
 }
 
+fn extract_raw_output_text(raw_output: &Value) -> Option<String> {
+    if let Some(s) = raw_output.as_str() {
+        return trim_non_empty(Some(s));
+    }
+    for key in ["diff", "patch", "combinedOutput", "combined_output"] {
+        if let Some(val) = trim_non_empty(raw_output.get(key).and_then(Value::as_str)) {
+            return Some(val);
+        }
+    }
+    let primary = trim_non_empty(raw_output.get("stdout").and_then(Value::as_str))
+        .or_else(|| trim_non_empty(raw_output.get("output").and_then(Value::as_str)));
+    let err_out = trim_non_empty(raw_output.get("stderr").and_then(Value::as_str))
+        .or_else(|| trim_non_empty(raw_output.get("error").and_then(Value::as_str)));
+    match (primary, err_out) {
+        (Some(out), Some(err)) if !out.contains(&err) => Some(format!("{out}\n{err}")),
+        (Some(out), _) => Some(out),
+        (None, Some(err)) => Some(err),
+        (None, None) => brief_json_text(raw_output, ACP_BRIEF_KEYS),
+    }
+}
+
+fn merge_streamed_stdout_with_stderr(
+    raw: String,
+    raw_output: Option<&Value>,
+    content_text: Option<&str>,
+) -> String {
+    let has_primary = raw_output.is_some_and(|v| {
+        ["stdout", "output", "combinedOutput", "combined_output"]
+            .iter()
+            .any(|k| trim_non_empty(v.get(*k).and_then(Value::as_str)).is_some())
+    });
+    if !has_primary
+        && let Some(streamed) = trim_non_empty(content_text)
+        && !streamed.contains(&raw)
+        && !raw.contains(&streamed)
+    {
+        return format!("{streamed}\n{raw}");
+    }
+    raw
+}
+
 fn map_usage_update(update: &Value) -> Option<DriverEvent> {
     let used = update
         .get("used")
@@ -490,7 +474,7 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-fn extract_tool_content_text(obj: &Value) -> Option<String> {
+pub(super) fn extract_tool_content_text(obj: &Value) -> Option<String> {
     let items = obj.get("content")?.as_array()?;
     join_content_text(items.iter().filter_map(|item| {
         item.get("content")
@@ -499,16 +483,6 @@ fn extract_tool_content_text(obj: &Value) -> Option<String> {
             .map(str::trim)
     }))
     .or_else(|| crate::diff_util::extract_acp_diff_content(obj))
-}
-
-fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
-    preferred_kinds.iter().find_map(|target| {
-        options
-            .iter()
-            .find(|opt| str_field(opt, "kind") == Some(*target))
-            .and_then(|opt| str_field(opt, "optionId"))
-            .map(str::to_string)
-    })
 }
 
 /// 白名单校验 ACP `stopReason`：仅 `"end_turn"` 视作正常成功，其余非取消结束均返回可读错误。

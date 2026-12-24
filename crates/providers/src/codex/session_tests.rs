@@ -36,35 +36,44 @@ async fn compact_cancelled_during_handshake_cannot_send_into_next_turn() {
 #[tokio::test]
 async fn late_compact_failure_cannot_finish_new_turn() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    let live = session.state.conn.get().await.expect("连接");
     let first = session.begin_turn_state(true).await.expect("压缩");
     let task = tokio::spawn(run_compact(Arc::clone(&session.state), first));
     let req = peer.recv().await;
     assert_eq!(req["method"], "thread/compact/start");
+    // 尚未拿到 turnId 的压缩被打断时，必须先摘槽关停已绑定连接再收尾，防止孤儿压缩占位。
     session.interrupt().await.expect("打断");
-    assert!(matches!(
-        events.try_recv(),
-        Ok(DriverEvent::TurnFinished {
-            interrupted: true,
-            ..
-        })
-    ));
+    assert!(
+        live.rpc.is_closed(),
+        "打断未绑定 turnId 的压缩必须关停孤儿连接"
+    );
+    let mut saw_finish = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev,
+            DriverEvent::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        ) {
+            saw_finish = true;
+        }
+    }
+    assert!(saw_finish);
     let next = session.begin_turn_state(false).await.expect("下一轮");
-    peer.send(&json!({"id":req["id"], "error":{"code":-32000,"message":"压缩失败"}}))
-        .await;
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .expect("旧任务退出")
         .expect("正常退出");
     session.state.finish_turn(first, false, false, None).await;
-    let live = session.state.conn.get().await.expect("连接");
-    assert!(!live.rpc.is_closed(), "远端明确拒绝压缩不得关停连接");
     assert!(session.state.flags.running(next));
     assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn interrupt_during_turn_start_roundtrip_finishes_on_interrupt_error() {
+async fn interrupt_during_turn_start_roundtrip_finishes_immediately_and_closes_orphan() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    let live = session.state.conn.get().await.expect("连接");
     session
         .send_turn(TurnInput::text("你好"))
         .await
@@ -73,40 +82,27 @@ async fn interrupt_during_turn_start_roundtrip_finishes_on_interrupt_error() {
     let start_req = peer.recv().await;
     assert_eq!(start_req["method"], "turn/start");
 
-    // `turn/start` 往返窗口内尚未拿到 turnId 时触发打断，仅标记取消，留待拿到 turnId 后补发。
+    // `turn/start` 往返窗口内点击停止：start_turn 监听 wait_cancelled 立即摘槽关停连接并收尾。
     session.interrupt().await.expect("窗口内打断");
-    assert!(events.try_recv().is_err());
 
-    peer.send(&json!({
-        "jsonrpc": "2.0",
-        "id": start_req["id"],
-        "result": { "turn": { "id": "turn-42" } }
-    }))
-    .await;
-
-    let int_req = peer.recv().await;
-    assert_eq!(int_req["method"], "turn/interrupt");
-    assert_eq!(int_req["params"]["threadId"], "t");
-    assert_eq!(int_req["params"]["turnId"], "turn-42");
-
-    // 补发的 `turn/interrupt` 返回错误时必须兜底收尾，不得卡死活跃态。
-    peer.send(&json!({
-        "jsonrpc": "2.0",
-        "id": int_req["id"],
-        "error": { "code": -32000, "message": "turn already finished" }
-    }))
-    .await;
-
-    let ev = recv_event(&mut events).await;
-    assert!(matches!(
-        ev,
-        DriverEvent::TurnFinished {
-            ok: false,
-            interrupted: true,
-            error: None,
-            ..
+    let mut saw_finish = false;
+    for _ in 0..3 {
+        match recv_event(&mut events).await {
+            DriverEvent::TurnFinished {
+                ok: false,
+                interrupted: true,
+                error: None,
+                ..
+            } => {
+                saw_finish = true;
+                break;
+            }
+            DriverEvent::ProcessStateChanged { alive: false } => {}
+            other => panic!("意外事件: {other:?}"),
         }
-    ));
+    }
+    assert!(saw_finish);
+    assert!(live.rpc.is_closed(), "窗口期打断必须关停孤儿连接");
     assert!(!session.state.flags.is_active());
 }
 
@@ -225,13 +221,23 @@ async fn bound_compact_uses_native_interrupt() {
     };
     let (res, ()) = tokio::join!(session.interrupt(), answer);
     res.unwrap();
-    assert!(matches!(
-        events.try_recv(),
-        Ok(DriverEvent::TurnFinished {
-            interrupted: true,
-            ..
-        })
-    ));
+    assert!(
+        live.rpc.is_closed(),
+        "turn/interrupt 失败时必须摘槽关停连接"
+    );
+    let mut saw_finish = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev,
+            DriverEvent::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        ) {
+            saw_finish = true;
+        }
+    }
+    assert!(saw_finish);
 }
 
 #[tokio::test]
@@ -387,13 +393,19 @@ async fn compact_ok_after_interrupt_shuts_down_orphan_connection() {
     let req = peer.recv().await;
     assert_eq!(req["method"], "thread/compact/start");
     session.interrupt().await.expect("打断");
-    assert!(matches!(
-        events.try_recv(),
-        Ok(DriverEvent::TurnFinished {
-            interrupted: true,
-            ..
-        })
-    ));
+    let mut saw_finish = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev,
+            DriverEvent::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        ) {
+            saw_finish = true;
+        }
+    }
+    assert!(saw_finish);
     peer.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
         .await;
     tokio::time::timeout(Duration::from_secs(2), task)
@@ -401,4 +413,111 @@ async fn compact_ok_after_interrupt_shuts_down_orphan_connection() {
         .expect("压缩退出")
         .expect("无 panic");
     assert!(live.rpc.is_closed(), "取消后收到 Ok 回执必须关停连接");
+}
+
+#[tokio::test]
+async fn compact_normal_turn_completed_before_rpc_ack_keeps_connection_alive() {
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    let live = session.state.conn.get().await.expect("连接");
+    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let task = tokio::spawn({
+        let state = Arc::clone(&session.state);
+        let live = Arc::clone(&live);
+        async move { run_compact_with_live(&state, turn_gen, live).await }
+    });
+    let req = peer.recv().await;
+    assert_eq!(req["method"], "thread/compact/start");
+
+    // 模拟 app-server 先推送正常 turn/completed 完成本轮，随后才回发 thread/compact/start 的 Ok 回执。
+    session.state.finish_turn(turn_gen, true, false, None).await;
+    assert!(!session.state.flags.was_cancelled(turn_gen));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            ..
+        })
+    ));
+
+    peer.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("压缩退出")
+        .expect("无 panic");
+    assert!(
+        !live.rpc.is_closed(),
+        "正常先到达的 turn/completed 绝不能误杀存活 app-server"
+    );
+    assert!(session.state.conn.get_alive().await.is_some());
+}
+
+#[tokio::test]
+async fn interrupt_ok_triggers_cancel_grace_and_missing_bin_maps_provider_unavailable() {
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    session.set_cancel_grace_for_test(Duration::from_millis(25));
+    begin_active_turn(&session).await;
+    let live = session.state.conn.get().await.expect("连接");
+
+    // turn/interrupt 返回 Ok 但 CLI 忽略中断不发 turn/completed，cancel_grace 看门狗必须强停收尾。
+    let answer = async {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "turn/interrupt");
+        peer.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
+            .await;
+    };
+    let (res, ()) = tokio::join!(session.interrupt(), answer);
+    res.expect("interrupt");
+
+    let mut saw_finish = false;
+    for _ in 0..3 {
+        match recv_event(&mut events).await {
+            DriverEvent::TurnFinished {
+                ok: false,
+                interrupted: true,
+                error: None,
+                ..
+            } => {
+                saw_finish = true;
+                break;
+            }
+            DriverEvent::ProcessStateChanged { alive: false } => {}
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+    assert!(saw_finish);
+    assert!(live.rpc.is_closed(), "cancel_grace 超时必须关停无响应连接");
+
+    // 缺失 CLI 二进制发送轮次时必须回报 ErrorCode::ProviderUnavailable。
+    let (missing_session, mut missing_rx) = CodexSession::open(
+        PathBuf::from("/nonexistent/meshagent-missing-codex"),
+        SessionLaunchSpec {
+            cwd: std::env::temp_dir(),
+            model: "default".into(),
+            context_tier: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            permission: PermissionMode::Auto,
+            external_id: None,
+            mcp_servers: Vec::new(),
+            auto_compact: None,
+            system_prompt: None,
+        },
+        Arc::new(CodexQuotaCache::default()),
+    )
+    .expect("open");
+    missing_session
+        .send_turn(TurnInput::text("ping"))
+        .await
+        .expect("send_turn");
+    match recv_event(&mut missing_rx).await {
+        DriverEvent::TurnFinished {
+            ok: false,
+            error: Some(err),
+            ..
+        } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
+        other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
+    }
 }

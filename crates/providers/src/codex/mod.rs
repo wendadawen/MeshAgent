@@ -11,6 +11,7 @@ mod routing;
 mod session;
 mod stream;
 mod tools;
+mod turn;
 mod usage;
 
 #[cfg(test)]
@@ -77,7 +78,7 @@ impl SessionDriver for CodexDriver {
     }
 
     async fn invalidate_probe_caches(&self) {
-        self.quota_cache.clear();
+        self.quota_cache.invalidate_ttl();
     }
 
     async fn open(

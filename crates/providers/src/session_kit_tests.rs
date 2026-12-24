@@ -1,5 +1,6 @@
 //! `session_kit` 单元测试：验证取消唤醒、`ConnSlot` 无锁停机与代号隔离防覆盖 `alive: false`。
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;

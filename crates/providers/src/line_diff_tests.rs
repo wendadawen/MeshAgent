@@ -127,3 +127,64 @@ fn myers_matches_exact_lcs_and_roundtrips_on_randomized_sequences() {
         assert_eq!(edits, lcs_distance(&a, &b), "Myers 应产出最优最短编辑脚本");
     }
 }
+
+#[test]
+fn format_text_diff_distinguishes_none_from_empty_text_and_claude_result_diff_is_three_state() {
+    use crate::diff_util::{
+        ClaudeToolResultDiff, extract_claude_edit_input_diff, extract_claude_tool_result_diff,
+    };
+
+    // 1) 已有文件删除片段（old=Some("a\n"), new=Some("")）必须是 a/ -> b/，严禁误报 +++ /dev/null。
+    let snippet_del =
+        format_text_diff("src/lib.rs", Some("fn dead() {}\n"), Some("")).expect("删片段 diff");
+    assert!(snippet_del.starts_with("--- a/src/lib.rs\n+++ b/src/lib.rs\n"));
+    assert!(!snippet_del.contains("/dev/null"));
+
+    // 2) 向空已有文件插入内容（old=Some(""), new=Some("x\n")）必须是 a/ -> b/，严禁误报 --- /dev/null。
+    let insert_into_empty =
+        format_text_diff("src/lib.rs", Some(""), Some("let x = 1;\n")).expect("空文件插入 diff");
+    assert!(insert_into_empty.starts_with("--- a/src/lib.rs\n+++ b/src/lib.rs\n"));
+
+    // 3) 真正新建空文件（old=None, new=Some("")）与删除空文件（old=Some(""), new=None）均保留 /dev/null 头。
+    let create_empty = format_text_diff("src/empty.rs", None, Some("")).expect("新建空文件 diff");
+    assert_eq!(
+        create_empty,
+        "--- /dev/null\n+++ b/src/empty.rs\n@@ -0,0 +0,0 @@"
+    );
+    let delete_empty = format_text_diff("src/empty.rs", Some(""), None).expect("删除空文件 diff");
+    assert_eq!(
+        delete_empty,
+        "--- a/src/empty.rs\n+++ /dev/null\n@@ -0,0 +0,0 @@"
+    );
+    assert!(format_text_diff("src/empty.rs", Some(""), Some("")).is_none());
+
+    // 4) Claude Write 无改动（structuredPatch 为空或 originalFile == content）返回 NoChange，禁止回退伪造整文件新建。
+    let no_change_res = serde_json::json!({
+        "type": "update",
+        "filePath": "src/app.rs",
+        "structuredPatch": [],
+        "originalFile": "fn main() {}\n",
+        "content": "fn main() {}\n"
+    });
+    assert_eq!(
+        extract_claude_tool_result_diff(Some(&no_change_res), Some("w1"), Some("src/app.rs")),
+        ClaudeToolResultDiff::NoChange
+    );
+
+    // 5) 多 tool_result 同帧或路径不匹配时返回 Absent，杜绝串包；NotebookEdit 支持 notebook_path。
+    assert_eq!(
+        extract_claude_tool_result_diff(Some(&no_change_res), Some("w1"), Some("src/other.rs")),
+        ClaudeToolResultDiff::Absent
+    );
+    let nb_diff = extract_claude_edit_input_diff(
+        "NotebookEdit",
+        &serde_json::json!({
+            "notebook_path": "analysis.ipynb",
+            "edit_mode": "delete",
+            "old_source": "import os\n"
+        }),
+    )
+    .expect("NotebookEdit delete diff");
+    assert!(nb_diff.starts_with("--- a/analysis.ipynb\n+++ b/analysis.ipynb\n"));
+    assert!(!nb_diff.contains("/dev/null"));
+}

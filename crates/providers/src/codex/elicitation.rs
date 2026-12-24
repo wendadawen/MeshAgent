@@ -130,9 +130,11 @@ pub(crate) fn build_mcp_elicitation_accept_reply(payload: &Value) -> Value {
 
     if let Some(props) = properties {
         for (key, field) in props {
-            if let Some(val) = pick_default_field_value(key, field) {
-                content.insert(key.clone(), val);
-            }
+            // 含任何无默认值用户字段的表单均不可用空或半残对象自动审批，统一回退 cancel。
+            let Some(val) = pick_default_field_value(key, field) else {
+                return mcp_elicitation_cancel_reply();
+            };
+            content.insert(key.clone(), val);
         }
     }
 

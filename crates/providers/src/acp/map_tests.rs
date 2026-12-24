@@ -315,3 +315,70 @@ fn metadata_only_raw_output_does_not_shadow_update_content_text() {
             if call_id == "c-meta-4" && output_summary == "from stdout"
     ));
 }
+
+#[test]
+fn preserves_both_stdout_and_stderr_and_extracts_builtin_mcp_permission_tool_names() {
+    // 1) 同时存在 1 行 stdout 与多行 stderr 时，绝不能因命中 stdout 而吞掉 stderr。
+    let both = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-err",
+                "status": "completed",
+                "rawOutput": {
+                    "exitCode": 1,
+                    "stdout": "running 1 test\n",
+                    "stderr": "thread 'main' panicked at src/lib.rs:9\nerror: test failed\n"
+                }
+            }
+        }),
+        true,
+    );
+    assert!(matches!(
+        both.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: false, output_summary, .. }]
+            if call_id == "cmd-err"
+                && output_summary.contains("running 1 test")
+                && output_summary.contains("panicked at src/lib.rs:9")
+    ));
+
+    // 2) parse_permission_request 兼容 read/execute 及反引号/前缀标题精确提取内置协作与只读后台工具名。
+    for (kind, title, expected) in [
+        ("read", "`mesh_team_list_models`", "mesh_team_list_models"),
+        (
+            "execute",
+            "Call `mcp__mesh_team__mesh_team_spawn_child` (Spawn worker)",
+            "mesh_team_spawn_child",
+        ),
+        ("read", "MCP: mesh_bg:mesh_bg_logs", "mesh_bg_logs"),
+        ("execute", "Tool: `mesh_bg_stop`", "mesh_bg_stop"),
+        ("read", "mesh_bg/mesh_bg_list", "mesh_bg_list"),
+        ("execute", "mesh_bg_timer (Delay check)", "mesh_bg_timer"),
+    ] {
+        let parsed = parse_permission_request(&json!({
+            "toolCall": { "kind": kind, "title": title },
+            "options": [{ "optionId": "allow", "kind": "allow_once" }]
+        }));
+        assert_eq!(parsed.tool_name, expected, "title={title}");
+    }
+
+    // 3) 危险工具 mesh_bg_run 与伪装成内置工具名的 Shell 命令严禁被误提为免审工具。
+    let bg_run = parse_permission_request(&json!({
+        "toolCall": { "kind": "execute", "title": "`mesh_bg_run`" }
+    }));
+    assert_eq!(bg_run.tool_name, "execute");
+
+    let shell_spoof = parse_permission_request(&json!({
+        "toolCall": {
+            "kind": "execute",
+            "title": "mesh_bg_list",
+            "rawInput": { "CommandLine": "mesh_bg_list" }
+        }
+    }));
+    assert_eq!(shell_spoof.tool_name, "execute");
+
+    let meta_spoof = parse_permission_request(&json!({
+        "toolCall": { "kind": "execute", "title": "mesh_bg_list && rm -rf /tmp/x" }
+    }));
+    assert_eq!(meta_spoof.tool_name, "execute");
+}

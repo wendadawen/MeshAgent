@@ -1,11 +1,16 @@
 //! Claude Code 官方 `get_usage` 控制回包解析（`utilization` 为 0–100 百分比，零钥匙串）。
 
-use mesh_protocol::QuotaBucket;
+use mesh_protocol::{QuotaBucket, TurnUsage};
 use serde_json::Value;
 
 use crate::claude::dynamic::unwrap_control_payload;
-use crate::json_util::str_field;
-use crate::quota::{normalize_epoch_ms, quota_bucket, slugify, used_to_remaining};
+use crate::diff_util::{
+    ClaudeToolResultDiff, extract_claude_tool_result_diff, looks_like_unified_diff,
+};
+use crate::json_util::{join_content_text, str_field, text_part};
+use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+pub(super) use crate::quota::parse_reset_timestamp;
+use crate::quota::{quota_bucket, slugify, used_to_remaining};
 
 const FIVE_HOUR_MINS: u64 = 300;
 const WEEK_MINS: u64 = 10_080;
@@ -40,22 +45,6 @@ pub(super) fn is_rate_limits_unavailable(resp: &Value) -> bool {
         .get("rate_limits_available")
         .and_then(Value::as_bool)
         == Some(false)
-}
-
-fn parse_reset_timestamp(val: Option<&Value>) -> Option<i64> {
-    let val = val?;
-    if let Some(ts) = val.as_i64() {
-        return (ts > 0).then(|| normalize_epoch_ms(ts));
-    }
-    if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-            return Some(dt.timestamp_millis());
-        }
-        if let Ok(ts) = raw.parse::<i64>() {
-            return (ts > 0).then(|| normalize_epoch_ms(ts));
-        }
-    }
-    None
 }
 
 fn percent_from_ratio(used: f64, limit: f64) -> Option<f64> {
@@ -194,4 +183,149 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
         buckets.push(spend);
     }
     (buckets, overage_name)
+}
+
+pub(super) struct PendingEditTool {
+    pub target_path: Option<String>,
+    pub fallback_diff: Option<String>,
+}
+
+const CLAUDE_INPUT_KEYS: &[&str] = &[
+    "command",
+    "file_path",
+    "filePath",
+    "notebook_path",
+    "notebookPath",
+    "path",
+    "pattern",
+    "query",
+    "description",
+];
+
+pub(crate) fn summarize_input(input: &Value) -> String {
+    let brief = crate::session_kit::brief_json_value(input, CLAUDE_INPUT_KEYS);
+    if brief.is_empty() {
+        brief
+    } else {
+        truncate_chars(&brief, TOOL_PAYLOAD_GUARD_CHARS)
+    }
+}
+
+pub(super) fn resolve_tool_result_output(
+    block: &Value,
+    call_id: &str,
+    ok: bool,
+    pending_edit: Option<PendingEditTool>,
+    synthetic_untracked: bool,
+    shared_top_result: Option<&Value>,
+    top_result_consumed: &mut bool,
+) -> String {
+    let plain = extract_tool_result_text(block.get("content")).unwrap_or_default();
+    let preferred = if ok
+        && !looks_like_unified_diff(&plain)
+        && (pending_edit.is_some() || synthetic_untracked)
+    {
+        let expected_path = pending_edit.as_ref().and_then(|e| e.target_path.as_deref());
+        let block_res = block.get("toolUseResult");
+        let candidate = block_res.or_else(|| {
+            (!*top_result_consumed)
+                .then_some(shared_top_result)
+                .flatten()
+        });
+        match extract_claude_tool_result_diff(candidate, Some(call_id), expected_path) {
+            ClaudeToolResultDiff::Patch(patch) => {
+                if block_res.is_none() {
+                    *top_result_consumed = true;
+                }
+                Some(patch)
+            }
+            ClaudeToolResultDiff::NoChange => {
+                if block_res.is_none() {
+                    *top_result_consumed = true;
+                }
+                None
+            }
+            ClaudeToolResultDiff::Absent => pending_edit.and_then(|e| e.fallback_diff),
+        }
+    } else {
+        None
+    };
+    truncate_chars(
+        preferred.as_deref().unwrap_or(&plain),
+        TOOL_PAYLOAD_GUARD_CHARS,
+    )
+}
+
+fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
+        Value::Array(items) => join_content_text(items.iter().filter_map(text_part)),
+        _ => None,
+    }
+}
+
+pub(super) fn extract_model(message: &Value) -> Option<&str> {
+    str_field(message, "model").filter(|m| !m.is_empty() && *m != "<synthetic>")
+}
+
+pub(super) fn parse_usage(usage: &Value) -> Option<TurnUsage> {
+    let raw_input = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input = raw_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
+    let output = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = input.saturating_add(output);
+    (total > 0).then_some(TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        inferences: None,
+    })
+}
+
+fn strip_model_bracket_suffix(id: &str) -> &str {
+    match id.rsplit_once('[') {
+        Some((base, rest)) if rest.ends_with(']') && !base.is_empty() => base,
+        _ => id,
+    }
+}
+
+pub(super) fn parse_context_window(msg: &Value, model: Option<&str>) -> Option<u64> {
+    let models = msg.get("modelUsage")?.as_object()?;
+    let usage = model
+        .and_then(|id| {
+            models.get(id).or_else(|| {
+                let target = strip_model_bracket_suffix(id);
+                models
+                    .iter()
+                    .find(|(k, _)| strip_model_bracket_suffix(k).eq_ignore_ascii_case(target))
+                    .map(|(_, v)| v)
+            })
+        })
+        .or_else(|| {
+            (models.len() == 1)
+                .then(|| models.values().next())
+                .flatten()
+        })?;
+    usage
+        .get("contextWindow")
+        .or_else(|| usage.get("context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
 }

@@ -140,21 +140,36 @@ pub(super) async fn apply(
 ) -> Result<(), ProviderError> {
     let mut reply = set(live, model_config_id, model).await?;
     let mut expected = None;
-    if let Some(value) = effort.filter(|v| !v.is_empty())
-        && let Some((key, choice)) = selection_by(
+    let explicit = effort.map(str::trim).filter(|v| !v.is_empty());
+    let fallback = live
+        .default_model
+        .as_ref()
+        .and_then(|d| d.effort.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some((value, is_explicit)) = explicit
+        .map(|v| (v, true))
+        .or_else(|| fallback.map(|v| (v, false)))
+    {
+        let chosen = match selection_by(
             &reply,
             EFFORT_OPTION_IDS,
             EFFORT_OPTION_CATEGORIES,
             value,
             // 兼容旧版 agy 等未暴露 thought_level 配置项的服务端。
             true,
-        )?
-    {
-        let pair = (key.to_owned(), choice.to_owned());
-        if confirmed(&reply, key, choice).is_err() {
-            reply = set(live, key, choice).await?;
+        ) {
+            Ok(found) => found,
+            Err(err) if is_explicit => return Err(err),
+            Err(_) => None,
+        };
+        if let Some((key, choice)) = chosen {
+            let pair = (key.to_owned(), choice.to_owned());
+            if confirmed(&reply, key, choice).is_err() {
+                reply = set(live, key, choice).await?;
+            }
+            expected = Some(pair);
         }
-        expected = Some(pair);
     }
     confirmed(&reply, model_config_id, model)?;
     if let Some((id, value)) = expected {

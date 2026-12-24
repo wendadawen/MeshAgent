@@ -292,7 +292,7 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
     let first_srv = async {
         let req = peer.recv().await;
         assert_eq!(req["method"], "session/set_model");
-        assert_eq!(req["params"]["modelId"], "good-model");
+        assert_eq!(req["params"]["modelId"], "good-model-medium");
         peer.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
             .await;
     };
@@ -304,7 +304,7 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
     let bad_srv = async {
         let req = peer.recv().await;
         assert_eq!(req["method"], "session/set_model");
-        assert_eq!(req["params"]["modelId"], "bad-model");
+        assert_eq!(req["params"]["modelId"], "bad-model-high");
         peer.send(&json!({
             "jsonrpc": "2.0",
             "id": req["id"],
@@ -329,7 +329,7 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
         .expect("send_turn");
     let resync = peer.recv().await;
     assert_eq!(resync["method"], "session/set_model");
-    assert_eq!(resync["params"]["modelId"], "good-model");
+    assert_eq!(resync["params"]["modelId"], "good-model-medium");
     peer.send(&json!({ "jsonrpc": "2.0", "id": resync["id"], "result": {} }))
         .await;
     let prompt = peer.recv().await;

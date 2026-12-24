@@ -1,6 +1,7 @@
 //! Claude Code 轻量零发帖探针：单次启动共享总 deadline 执行 `initialize` 与可选 `get_usage(skipBehaviors=true)`。
 //! 绝不向 Anthropic 发 LLM 请求，绝不触碰系统钥匙串，不维持跨探测的私有 TTL 模型/额度缓存（统一收口至 `ProviderRegistry`）。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 use crate::claude::control::build_control_request;
 use crate::claude::dynamic::{
     InitAccount, extract_init_account, extract_init_version, has_managed_mcp_config,
-    parse_initialize_models,
+    is_official_claude_1m_family, parse_initialize_models_with_1m_map,
 };
 use crate::claude::usage::parse_get_usage_response;
 use crate::json_util::str_field;
@@ -28,6 +29,7 @@ const USAGE_STEP_CAP: Duration = Duration::from_secs(3);
 pub(super) struct ProbeSnapshot {
     pub version: Option<String>,
     pub models: Vec<ModelInfo>,
+    pub suffix_1m_map: HashMap<String, bool>,
     pub account: Option<InitAccount>,
     pub usage_buckets: Vec<QuotaBucket>,
     pub overage_name: Option<String>,
@@ -36,37 +38,71 @@ pub(super) struct ProbeSnapshot {
     pub usage_confirmed_unavailable: bool,
 }
 
-/// 归属于 `ClaudeDriver` 实例的账号切换跟踪器（检测换号/登出以清理旧额度缓存）。
+/// 归属于 `ClaudeDriver` 实例的账号切换与 `[1m]` 变体能力跟踪器。
 #[derive(Default)]
 pub(super) struct ClaudeInitCache {
     last_account_key: Mutex<Option<String>>,
+    suffix_1m_support: Mutex<HashMap<String, bool>>,
 }
 
 impl ClaudeInitCache {
-    /// 记录最新探测或会话握手返回的账号标识；检测到账号切换时返回 `true`。
+    /// 记录最新探测或会话握手返回的账号标识；检测到账号切换或退出为 `None` 时返回 `true`。
     pub(super) fn record_account(&self, account: Option<&InitAccount>) -> bool {
-        let Some(next_key) = account.and_then(InitAccount::identity_key) else {
-            return false;
-        };
+        let next_key = account.and_then(InitAccount::identity_key);
         let Ok(mut guard) = self.last_account_key.lock() else {
             return false;
         };
-        let switched = guard.as_deref().is_some_and(|prev| prev != next_key);
-        *guard = Some(next_key);
+        let switched = match (&*guard, &next_key) {
+            (Some(prev), Some(next)) => prev != next,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        *guard = next_key;
         switched
     }
 
-    /// 在真实会话 `spawn_and_init` 成功握手后核对是否切换了账号。
+    /// 记录 `initialize` 探测到的各模型 `[1m]` 线协议后缀支持表。
+    pub(super) fn record_model_1m_map(&self, map: HashMap<String, bool>) {
+        if map.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.suffix_1m_support.lock() {
+            *guard = map;
+        }
+    }
+
+    /// 判断 `base_id` 是否允许改写 `[1m]` 线协议后缀（以 `initialize` 实探为准，未探测时仅放行官方 Sonnet/Opus 族）。
+    pub(super) fn supports_1m_suffix(&self, base_id: &str) -> bool {
+        let lower = base_id.trim().to_ascii_lowercase();
+        if let Ok(guard) = self.suffix_1m_support.lock()
+            && let Some(&allowed) = guard.get(&lower)
+        {
+            return allowed;
+        }
+        is_official_claude_1m_family(&lower)
+    }
+
+    /// 在真实会话 `spawn_and_init` 成功握手后更新模型 `[1m]` 能力并核对是否切换账号。
     pub(super) fn record_session_init(&self, init: &Value) -> bool {
+        let (_, map) = parse_initialize_models_with_1m_map(init);
+        self.record_model_1m_map(map);
         let account = extract_init_account(init);
         self.record_account(account.as_ref())
     }
 
-    /// 明确登出时清空账号记录。
+    /// 刷新模型缓存时仅清空已探模型能力表（保留 `last_account_key` 供换号检测）。
+    pub(super) fn clear_models(&self) {
+        if let Ok(mut map) = self.suffix_1m_support.lock() {
+            map.clear();
+        }
+    }
+
+    /// 明确登出时清空账号与模型能力记录。
     pub(super) fn clear(&self) {
         if let Ok(mut key) = self.last_account_key.lock() {
             *key = None;
         }
+        self.clear_models();
     }
 }
 
@@ -190,7 +226,7 @@ pub(super) async fn run_lightweight_probe(
     };
 
     let version = extract_init_version(&init);
-    let models = parse_initialize_models(&init);
+    let (models, suffix_1m_map) = parse_initialize_models_with_1m_map(&init);
     let account = extract_init_account(&init);
 
     // 共享同一总 deadline，单独短超时拉取官方限额；`skipBehaviors: true` 防止扫描数 GB 本地记录卡死。
@@ -225,6 +261,7 @@ pub(super) async fn run_lightweight_probe(
     Ok(ProbeSnapshot {
         version,
         models,
+        suffix_1m_map,
         account,
         usage_buckets,
         overage_name,

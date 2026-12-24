@@ -1,4 +1,4 @@
-//! Codex 单轮流式草稿状态机：追踪在途正文/思考与工具去重，精准撤回断流重试前的未落定草稿。
+//! Codex 单轮流式草稿状态机：按 LIFO 写入栈追踪在途正文/思考与工具去重，遵守前端 `rollbackParts` 尾部边界。
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,9 +48,11 @@ impl DraftItem {
 pub(crate) struct CodexTurnStream {
     active_text: Option<DraftItem>,
     active_thinking: Option<DraftItem>,
-    // 已越过工具边界但还未收到完成帧的正文，仅可补尾，不再允许回滚。
+    /// 未落定草稿通道的连续写入栈（严格对应时间线末尾未落定块序列，供 LIFO 回滚）。
+    write_stack: Vec<(StreamChannel, usize)>,
+    /// 已越过通道或工具边界但还未收到完成帧的正文，仅可补尾，不再允许跨界回滚。
     sealed_text: HashMap<Option<String>, Option<String>>,
-    // 正常完成与回滚的条目均已终结，不再接受该编号的任何迟到帧。
+    /// 正常完成与回滚的条目均已终结，不再接受该编号的任何迟到帧。
     closed_text_ids: HashSet<String>,
     closed_thinking_ids: HashSet<String>,
     started_tools: HashSet<String>,
@@ -87,11 +89,81 @@ impl CodexTurnStream {
         }
     }
 
-    fn seal_text(&mut self) {
+    fn seal_all_drafts(&mut self) {
         if let Some(draft) = self.active_text.take()
             && draft.chars > 0
         {
             self.sealed_text.insert(draft.id, draft.prefix);
+        }
+        self.active_thinking = None;
+        self.write_stack.clear();
+    }
+
+    fn record_write(&mut self, channel: StreamChannel, chars: usize) {
+        if chars == 0 {
+            return;
+        }
+        if let Some((last_ch, last_chars)) = self.write_stack.last_mut()
+            && *last_ch == channel
+        {
+            *last_chars = last_chars.saturating_add(chars);
+            return;
+        }
+        self.write_stack.push((channel, chars));
+    }
+
+    /// 判断 `channel` 的全部未落定草稿是否严格位于写入栈顶（没有被其它通道压在下方）。
+    fn is_exclusively_at_top(&self, channel: StreamChannel) -> bool {
+        self.write_stack
+            .last()
+            .is_some_and(|(ch, _)| *ch == channel)
+            && self
+                .write_stack
+                .iter()
+                .filter(|(ch, _)| *ch == channel)
+                .count()
+                == 1
+    }
+
+    /// 将 `channel` 及其下方被压住的所有草稿封口（不再允许越过已封口块跨界回滚）。
+    fn seal_up_through(&mut self, channel: StreamChannel) {
+        let Some(pos) = self.write_stack.iter().rposition(|(ch, _)| *ch == channel) else {
+            match channel {
+                StreamChannel::Text => {
+                    if let Some(draft) = self.active_text.take()
+                        && draft.chars > 0
+                    {
+                        self.sealed_text.insert(draft.id, draft.prefix);
+                    }
+                }
+                StreamChannel::Thinking => {
+                    if let Some(draft) = self.active_thinking.take()
+                        && let Some(id) = draft.id
+                    {
+                        self.closed_thinking_ids.insert(id);
+                    }
+                }
+            }
+            return;
+        };
+        let mut sealed_channels = [false; 2];
+        for (ch, _) in self.write_stack.drain(..=pos) {
+            match ch {
+                StreamChannel::Text => sealed_channels[0] = true,
+                StreamChannel::Thinking => sealed_channels[1] = true,
+            }
+        }
+        if sealed_channels[0]
+            && let Some(draft) = self.active_text.take()
+            && draft.chars > 0
+        {
+            self.sealed_text.insert(draft.id, draft.prefix);
+        }
+        if sealed_channels[1]
+            && let Some(draft) = self.active_thinking.take()
+            && let Some(id) = draft.id
+        {
+            self.closed_thinking_ids.insert(id);
         }
     }
 
@@ -148,9 +220,7 @@ impl CodexTurnStream {
             return (out, false);
         }
         if is_tool_item(kind) {
-            // 工具调用是天然步骤边界：此前草稿视为已提交，避免后续重试越界误撤工具前正文。
-            self.seal_text();
-            self.active_thinking = None;
+            self.seal_all_drafts();
             let allow = match id {
                 Some(call_id) => self.started_tools.insert(call_id.to_owned()),
                 None => true,
@@ -160,7 +230,7 @@ impl CodexTurnStream {
         (Vec::new(), true)
     }
 
-    /// 处理正文或思考流式增量：若前一条未落定草稿被新 `itemId` 替代，先回滚旧草稿再发射新增量。
+    /// 处理正文或思考流式增量：若前一条未落定草稿被新 `itemId` 替代，仅在该通道仍居栈顶时回滚，否则封口。
     pub(crate) fn on_delta(
         &mut self,
         channel: StreamChannel,
@@ -176,11 +246,13 @@ impl CodexTurnStream {
         }
         let mut out = Vec::new();
         if self.is_superseded(channel, item_id) {
-            out.extend(self.rollback_channel(channel));
+            out.extend(self.retire_or_seal_on_supersede(channel));
         }
+        let chars = text.chars().count();
         self.slot_mut(channel)
             .get_or_insert_with(|| DraftItem::new(channel, item_id))
             .append(item_id, &text);
+        self.record_write(channel, chars);
         out.push(match channel {
             StreamChannel::Text => DriverEvent::TextDelta { text },
             StreamChannel::Thinking => DriverEvent::ThinkingDelta { text },
@@ -214,8 +286,7 @@ impl CodexTurnStream {
             .iter()
             .any(|event| matches!(event, DriverEvent::TextDelta { .. }))
         {
-            // 若另一条非流式正文插到了尾部，旧草稿已不可再从尾部撤销。
-            self.seal_text();
+            self.seal_all_drafts();
         }
         events
     }
@@ -231,13 +302,17 @@ impl CodexTurnStream {
             if id.is_some_and(|id| !self.closed_text_ids.insert(id.to_owned())) {
                 return TextCompletion::Skip;
             }
-            if let Some(draft) = self.take_matching(StreamChannel::Text, id)
-                && draft.chars > 0
-            {
-                return TextCompletion::Streamed {
-                    prefix: draft.prefix,
-                    tail_chars: Some(draft.chars),
-                };
+            if !self.is_superseded(StreamChannel::Text, id) {
+                let at_top = self.is_exclusively_at_top(StreamChannel::Text);
+                if let Some(draft) = self.active_text.take() {
+                    self.seal_up_through(StreamChannel::Text);
+                    if draft.chars > 0 {
+                        return TextCompletion::Streamed {
+                            prefix: draft.prefix,
+                            tail_chars: at_top.then_some(draft.chars),
+                        };
+                    }
+                }
             }
             if let Some(prefix) = self.sealed_text.remove(&id.map(str::to_owned)) {
                 return TextCompletion::Streamed {
@@ -248,8 +323,11 @@ impl CodexTurnStream {
             return TextCompletion::Fresh;
         }
         if kind.eq_ignore_ascii_case("reasoning") {
-            if id.is_none_or(|id| self.closed_thinking_ids.insert(id.to_owned())) {
-                self.take_matching(StreamChannel::Thinking, id);
+            if id.is_none_or(|id| self.closed_thinking_ids.insert(id.to_owned()))
+                && !self.is_superseded(StreamChannel::Thinking, id)
+            {
+                let _ = self.active_thinking.take();
+                self.seal_up_through(StreamChannel::Thinking);
             }
         } else if is_tool_item(kind)
             && let Some(call_id) = id
@@ -259,7 +337,7 @@ impl CodexTurnStream {
         TextCompletion::Skip
     }
 
-    /// 处理 Codex `error` 通知：仅当 `willRetry == true` 时撤回尚未落定的草稿（先正文后思考）。
+    /// 处理 Codex `error` 通知：仅当 `willRetry == true` 时严格按 LIFO 栈序撤回尚未落定的草稿。
     pub(crate) fn on_error(&mut self, params: &Value) -> Vec<DriverEvent> {
         let will_retry = params
             .get("willRetry")
@@ -269,9 +347,22 @@ impl CodexTurnStream {
         if !will_retry {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        out.extend(self.rollback_channel(StreamChannel::Text));
-        out.extend(self.rollback_channel(StreamChannel::Thinking));
+        if let Some(draft) = self.active_text.take()
+            && let Some(id) = draft.id
+        {
+            self.closed_text_ids.insert(id);
+        }
+        if let Some(draft) = self.active_thinking.take()
+            && let Some(id) = draft.id
+        {
+            self.closed_thinking_ids.insert(id);
+        }
+        let mut out = Vec::with_capacity(self.write_stack.len());
+        while let Some((channel, chars)) = self.write_stack.pop() {
+            if chars > 0 {
+                out.push(DriverEvent::StreamRollback { channel, chars });
+            }
+        }
         out
     }
 
@@ -284,10 +375,35 @@ impl CodexTurnStream {
             return out;
         }
         if self.slot_ref(channel).is_some() {
-            out.extend(self.rollback_channel(channel));
+            out.extend(self.retire_or_seal_on_supersede(channel));
         }
         *self.slot_mut(channel) = Some(DraftItem::new(channel, id));
         out
+    }
+
+    fn retire_or_seal_on_supersede(&mut self, channel: StreamChannel) -> Option<DriverEvent> {
+        let draft = self.slot_ref(channel)?;
+        if draft.chars == 0 {
+            let taken = self.slot_mut(channel).take()?;
+            if let Some(id) = taken.id {
+                self.closed_ids(channel).insert(id);
+            }
+            return None;
+        }
+        if self.is_exclusively_at_top(channel) {
+            let taken = self.slot_mut(channel).take()?;
+            if let Some(id) = taken.id {
+                self.closed_ids(channel).insert(id);
+            }
+            let _ = self.write_stack.pop();
+            return Some(DriverEvent::StreamRollback {
+                channel,
+                chars: taken.chars,
+            });
+        }
+        // 该通道已被另一通道压在栈下，越界回滚会被前端 rollbackParts 拦截，必须原地封口不发跨界回滚。
+        self.seal_up_through(channel);
+        None
     }
 
     fn is_superseded(&self, channel: StreamChannel, item_id: Option<&str>) -> bool {
@@ -297,24 +413,6 @@ impl CodexTurnStream {
         self.slot_ref(channel)
             .and_then(|draft| draft.id.as_deref())
             .is_some_and(|old_id| old_id != new_id)
-    }
-
-    fn take_matching(&mut self, channel: StreamChannel, id: Option<&str>) -> Option<DraftItem> {
-        if self.is_superseded(channel, id) {
-            return None;
-        }
-        self.slot_mut(channel).take()
-    }
-
-    fn rollback_channel(&mut self, channel: StreamChannel) -> Option<DriverEvent> {
-        let draft = self.slot_mut(channel).take()?;
-        if let Some(id) = draft.id {
-            self.closed_ids(channel).insert(id);
-        }
-        (draft.chars > 0).then_some(DriverEvent::StreamRollback {
-            channel,
-            chars: draft.chars,
-        })
     }
 
     fn slot_ref(&self, channel: StreamChannel) -> Option<&DraftItem> {
@@ -344,242 +442,5 @@ fn is_tool_item(kind: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn will_retry_rolls_back_only_uncommitted_drafts_preserving_committed_text() {
-        let mut stream = CodexTurnStream::default();
-        // 第一段播报正常落定。
-        let _ = stream.on_item_started(&json!({ "item": { "type": "agentMessage", "id": "m1" } }));
-        let _ = stream.on_delta(
-            StreamChannel::Text,
-            &json!({ "itemId": "m1" }),
-            "先查进度。".into(),
-        );
-        assert_eq!(
-            stream.on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m1" } })),
-            TextCompletion::Streamed {
-                prefix: Some("先查进度。".into()),
-                tail_chars: Some(5)
-            }
-        );
-
-        // 第二段正式汇总流式半截后遇到上游断流重试（含 emoji 验证 Unicode 标量值计数）。
-        let _ = stream.on_item_started(&json!({ "item": { "type": "agentMessage", "id": "m2" } }));
-        let _ = stream.on_delta(
-            StreamChannel::Text,
-            &json!({ "itemId": "m2" }),
-            "草稿⭐🚀".into(),
-        );
-        let rollbacks =
-            stream.on_error(&json!({ "willRetry": true, "error": { "message": "eof" } }));
-        assert!(matches!(
-            rollbacks.as_slice(),
-            [DriverEvent::StreamRollback {
-                channel: StreamChannel::Text,
-                chars: 4
-            }]
-        ));
-
-        // 若重试改走非流式 item/completed 回退，不得被已撤回草稿的脏标记吞掉。
-        assert_eq!(
-            stream.on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m3" } })),
-            TextCompletion::Fresh
-        );
-        // 同一 item/completed 重发被精确拦截。
-        assert_eq!(
-            stream.on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m3" } })),
-            TextCompletion::Skip
-        );
-    }
-
-    #[test]
-    fn will_retry_rolls_back_text_before_thinking_and_ignores_fatal_errors() {
-        let mut stream = CodexTurnStream::default();
-        let _ = stream.on_delta(
-            StreamChannel::Thinking,
-            &json!({ "itemId": "r1" }),
-            "思考中".into(),
-        );
-        let _ = stream.on_delta(
-            StreamChannel::Text,
-            &json!({ "itemId": "m1" }),
-            "正文半截".into(),
-        );
-        // 非重试错误不撤回已输出部分内容。
-        assert!(stream.on_error(&json!({ "willRetry": false })).is_empty());
-        // 重试错误先撤正文再撤思考。
-        let rollbacks = stream.on_error(&json!({ "willRetry": true }));
-        assert!(matches!(
-            rollbacks.as_slice(),
-            [
-                DriverEvent::StreamRollback {
-                    channel: StreamChannel::Text,
-                    chars: 4
-                },
-                DriverEvent::StreamRollback {
-                    channel: StreamChannel::Thinking,
-                    chars: 3
-                }
-            ]
-        ));
-    }
-
-    #[test]
-    fn superseded_uncompleted_item_and_duplicate_tool_start_are_handled() {
-        let mut stream = CodexTurnStream::default();
-        let _ = stream.on_delta(
-            StreamChannel::Text,
-            &json!({ "itemId": "m1" }),
-            "旧草稿".into(),
-        );
-        let events = stream.on_delta(
-            StreamChannel::Text,
-            &json!({ "itemId": "m2" }),
-            "新正文".into(),
-        );
-        assert!(matches!(
-            events.as_slice(),
-            [
-                DriverEvent::StreamRollback {
-                    channel: StreamChannel::Text,
-                    chars: 3
-                },
-                DriverEvent::TextDelta { text }
-            ] if text == "新正文"
-        ));
-
-        // 同 call_id 重复 tool item/started 仅首次放行，且工具启动自动提交前序草稿。
-        let (_, first) =
-            stream.on_item_started(&json!({ "item": { "type": "commandExecution", "id": "c1" } }));
-        let (_, second) =
-            stream.on_item_started(&json!({ "item": { "type": "commandExecution", "id": "c1" } }));
-        assert!(first);
-        assert!(!second);
-        assert!(stream.on_error(&json!({ "willRetry": true })).is_empty());
-    }
-
-    #[test]
-    fn late_rolled_back_frames_never_touch_replacement_drafts() {
-        for (channel, kind) in [
-            (StreamChannel::Text, "agentMessage"),
-            (StreamChannel::Thinking, "reasoning"),
-        ] {
-            let mut stream = CodexTurnStream::default();
-            stream.on_delta(channel, &json!({"itemId":"a"}), "旧".into());
-            stream.on_error(&json!({"willRetry":true}));
-            stream.on_delta(channel, &json!({"itemId":"b"}), "新🚀".into());
-            let stale = json!({"item":{"type":kind,"id":"a","text":"旧答案"}});
-            let (changes, allow) = stream.on_item_started(&stale);
-            assert!(changes.is_empty() && !allow);
-            assert!(
-                stream
-                    .on_delta(channel, &json!({"itemId":"a"}), "迟到".into())
-                    .is_empty()
-            );
-            assert!(stream.completion_events(&stale).is_empty());
-            let rollbacks = stream.on_error(&json!({"willRetry":true}));
-            assert!(
-                matches!(rollbacks.as_slice(), [DriverEvent::StreamRollback{channel:c, chars:2}] if *c == channel)
-            );
-            stream.reset();
-            assert_eq!(
-                stream
-                    .on_delta(channel, &json!({"itemId":"a"}), "新轮".into())
-                    .len(),
-                1
-            );
-        }
-    }
-
-    #[test]
-    fn completion_repairs_only_missing_suffix_or_replaces_mismatched_tail() {
-        let mut stream = CodexTurnStream::default();
-        let params = json!({"itemId":"m"});
-        stream.on_delta(StreamChannel::Text, &params, "开".into());
-        stream.on_delta(StreamChannel::Text, &params, "始🚀".into());
-        let done =
-            json!({"item":{"type":"agentMessage", "id":"m", "content":[{"text":"开始🚀结束"}]}});
-        assert!(
-            matches!(stream.completion_events(&done).as_slice(), [DriverEvent::TextDelta{text}] if text == "结束")
-        );
-        assert!(stream.completion_events(&done).is_empty());
-        stream.on_delta(StreamChannel::Text, &json!({"itemId":"n"}), "原稿🚀".into());
-        let done = json!({"item":{"type":"agentMessage", "id":"n", "text":"改稿"}});
-        assert!(
-            matches!(stream.completion_events(&done).as_slice(), [DriverEvent::StreamRollback{channel:StreamChannel::Text,chars:3},DriverEvent::TextDelta{text}] if text == "改稿")
-        );
-        assert!(stream.on_error(&json!({"willRetry":true})).is_empty());
-    }
-
-    #[test]
-    fn mismatched_completed_item_after_tool_never_withdraws_new_text() {
-        let mut stream = CodexTurnStream::default();
-        stream.on_delta(StreamChannel::Text, &json!({"itemId":"old"}), "原稿".into());
-        stream.on_item_started(&json!({"item":{"type":"commandExecution","id":"tool"}}));
-        stream.on_delta(StreamChannel::Text, &json!({"itemId":"new"}), "新".into());
-        let done = json!({"item":{"type":"agentMessage", "id":"old", "text":"另一版"}});
-        assert!(stream.completion_events(&done).is_empty());
-        assert!(matches!(
-            stream.on_error(&json!({"willRetry":true})).as_slice(),
-            [DriverEvent::StreamRollback { chars: 1, .. }]
-        ));
-    }
-
-    #[test]
-    fn oversized_prefix_drops_copy_but_keeps_rollback_count() {
-        let mut stream = CodexTurnStream::default();
-        let size = MAX_PREFIX_BYTES + 1;
-        stream.on_delta(
-            StreamChannel::Text,
-            &json!({"itemId":"x"}),
-            "x".repeat(size),
-        );
-        assert!(
-            stream
-                .active_text
-                .as_ref()
-                .is_some_and(|draft| draft.prefix.is_none())
-        );
-        let done = json!({"item":{"type":"agentMessage", "id":"x", "text":"完整正文"}});
-        assert!(
-            matches!(stream.completion_events(&done).as_slice(), [DriverEvent::StreamRollback{chars,..},DriverEvent::TextDelta{text}] if *chars == size && text == "完整正文")
-        );
-    }
-
-    #[test]
-    fn dispatches_text_and_reasoning_delta_notifications() {
-        let mut stream = CodexTurnStream::default();
-        let text = stream
-            .handle_stream_notification("item/agentMessage/delta", &json!({ "delta": "你好" }))
-            .expect("正文增量");
-        assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
-
-        for method in [
-            "item/reasoning/summaryTextDelta",
-            "item/reasoning/textDelta",
-        ] {
-            let thinking = stream
-                .handle_stream_notification(method, &json!({ "delta": "思路" }))
-                .expect("思考增量");
-            assert!(
-                matches!(thinking.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路")
-            );
-        }
-
-        assert!(
-            stream
-                .handle_stream_notification("item/agentMessage/delta", &json!({ "delta": "" }))
-                .expect("空增量")
-                .is_empty()
-        );
-        assert!(
-            stream
-                .handle_stream_notification("thread/tokenUsage/updated", &json!({}))
-                .is_none()
-        );
-    }
-}
+#[path = "stream_tests.rs"]
+mod tests;

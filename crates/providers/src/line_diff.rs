@@ -41,7 +41,7 @@ fn split_lines(text: &str) -> Vec<&str> {
     text.lines().collect()
 }
 
-/// 将单文件前后文本转为标准多 hunk unified diff（上下文 3 行；内容相同返回 `None`）。
+/// 将单文件前后文本转为标准多 hunk unified diff（上下文 3 行；严格区分 `None` 文件不存在与 `Some("")` 空文本）。
 pub(crate) fn format_text_diff(
     path: &str,
     old_text: Option<&str>,
@@ -51,20 +51,35 @@ pub(crate) fn format_text_diff(
     if clean_path.is_empty() {
         return None;
     }
-    let old = old_text.unwrap_or("");
-    let new = new_text.unwrap_or("");
-    if old == new || (old.is_empty() && new.is_empty()) {
-        return None;
-    }
+    let (old, new) = match (old_text, new_text) {
+        (None, None) => return None,
+        (None, Some(new)) => {
+            let new_lines = split_lines(new);
+            return Some(format_whole_file_diff(clean_path, &new_lines, true, true));
+        }
+        (Some(old), None) => {
+            let old_lines = split_lines(old);
+            return Some(format_whole_file_diff(clean_path, &old_lines, false, true));
+        }
+        (Some(old), Some(new)) => {
+            if old == new {
+                return None;
+            }
+            (old, new)
+        }
+    };
 
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
 
+    if old_lines.is_empty() && new_lines.is_empty() {
+        return None;
+    }
     if old_lines.is_empty() {
-        return Some(format_whole_file_diff(clean_path, &new_lines, true));
+        return Some(format_whole_file_diff(clean_path, &new_lines, true, false));
     }
     if new_lines.is_empty() {
-        return Some(format_whole_file_diff(clean_path, &old_lines, false));
+        return Some(format_whole_file_diff(clean_path, &old_lines, false, false));
     }
 
     let mut prefix = 0usize;
@@ -148,7 +163,7 @@ pub(crate) fn format_text_diff(
     Some(writer.out.trim_end_matches('\n').to_owned())
 }
 
-fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool) -> String {
+fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool, dev_null: bool) -> String {
     let mut body = String::new();
     let mut count = 0usize;
     let prefix_char = if added { '+' } else { '-' };
@@ -161,10 +176,21 @@ fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool) -> Stri
         body.push('\n');
         count += 1;
     }
-    let header = if added {
-        format!("--- /dev/null\n+++ b/{clean_path}\n@@ -0,0 +1,{count} @@\n")
+    let old_file = if added && dev_null {
+        "/dev/null".to_owned()
     } else {
-        format!("--- a/{clean_path}\n+++ /dev/null\n@@ -1,{count} +0,0 @@\n")
+        format!("a/{clean_path}")
+    };
+    let new_file = if !added && dev_null {
+        "/dev/null".to_owned()
+    } else {
+        format!("b/{clean_path}")
+    };
+    let new_start = usize::from(count > 0);
+    let header = if added {
+        format!("--- {old_file}\n+++ {new_file}\n@@ -0,0 +{new_start},{count} @@\n")
+    } else {
+        format!("--- {old_file}\n+++ {new_file}\n@@ -{new_start},{count} +0,0 @@\n")
     };
     let mut out = String::with_capacity(header.len() + body.len());
     out.push_str(&header);

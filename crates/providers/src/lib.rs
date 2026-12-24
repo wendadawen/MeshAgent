@@ -13,6 +13,7 @@ mod agy;
 pub mod auto_compact;
 mod claude;
 mod codex;
+pub(crate) mod conn_slot;
 pub(crate) mod diff_util;
 mod json_util;
 pub(crate) mod line_diff;

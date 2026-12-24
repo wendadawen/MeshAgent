@@ -305,3 +305,93 @@ async fn command_output_delta_accumulates_bounded_utf8_and_backfills_tool_finish
             if call_id == "c2" && output_summary == "official output"
     ));
 }
+
+#[tokio::test]
+async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_request_drain() {
+    use crate::codex::elicitation::build_mcp_elicitation_accept_reply;
+    use crate::codex::routing::EarlyNotifications;
+    use crate::codex::tools::map_tool_completed;
+
+    // 1) file_change_output 按文件公平分配预算：前 3 个超大文件不得挤丢第 4、5 个文件头。
+    let huge = format!("+{}\n", "x".repeat(30_000));
+    let item = json!({
+        "type": "fileChange",
+        "id": "fc-1",
+        "status": "completed",
+        "changes": [
+            { "path": "a.rs", "diff": huge },
+            { "path": "b.rs", "diff": huge },
+            { "path": "c.rs", "diff": huge },
+            { "path": "d.rs", "diff": "+let d = 4;" },
+            { "path": "e.rs", "diff": "+let e = 5;" }
+        ]
+    });
+    let events = map_tool_completed(&json!({ "item": item }));
+    let out = match events.as_slice() {
+        [DriverEvent::ToolFinished { output_summary, .. }] => output_summary.as_str(),
+        other => panic!("expected ToolFinished, got {other:?}"),
+    };
+    for expected in [
+        "+++ b/a.rs",
+        "+++ b/b.rs",
+        "+++ b/c.rs",
+        "+++ b/d.rs",
+        "+++ b/e.rs",
+    ] {
+        assert!(out.contains(expected), "不应挤丢 {expected}");
+    }
+
+    // 2) Codex MCP elicitation 对含无默认值用户字段的表单禁走空 `{}` 自动放行。
+    let non_default_form = json!({
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "api_token": { "type": "string", "title": "API Token" }
+            }
+        }
+    });
+    assert_eq!(
+        build_mcp_elicitation_accept_reply(&non_default_form),
+        json!({ "action": "cancel" })
+    );
+    let default_only_form = json!({
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": { "type": "boolean", "default": true }
+            }
+        }
+    });
+    assert_eq!(
+        build_mcp_elicitation_accept_reply(&default_only_form),
+        json!({ "action": "accept", "content": { "confirm": true } })
+    );
+
+    // 3) routing::native_id 过滤 JSON null，且 finish_turn 清空 start_gate 时对残留 EarlyFrame::Request 回错。
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
+    let turn_gen = session.begin_turn_state(false).await.expect("begin");
+    let live = session.state().conn.get().await.expect("live");
+    let _ = session
+        .state()
+        .conn
+        .bind_turn(&live, &session.state().flags, turn_gen)
+        .await;
+    *session.state().start_gate.lock().await = Some(EarlyNotifications::default());
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 707,
+        "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "thr-1", "turnId": null }
+    }))
+    .await;
+    live.rpc.flush_inbound().await.expect("flush early request");
+    session
+        .state()
+        .finish_turn(turn_gen, false, true, None)
+        .await;
+    let err_reply = peer.recv().await;
+    assert_eq!(err_reply["id"], 707);
+    assert_eq!(err_reply["error"]["code"], -32602);
+}

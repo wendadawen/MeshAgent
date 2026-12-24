@@ -1,7 +1,7 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,20 +11,36 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::{AcpState, DesiredModel, SteerHandle, SyncOutcome};
+use crate::acp::conn::{AcpState, DesiredModel, LiveConn, SteerHandle, SyncOutcome};
 use crate::acp::map::{
     build_prompt_blocks, parse_prompt_usage, permission_outcome, stop_reason_error,
 };
 use crate::acp::models::AcpModel;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{cancel_pending_questions, respond_pending_question};
+use crate::acp::turn_drain::{SteerNext, cancel_and_drain, merge_turn_usage, next_steered_waiter};
 use crate::process::redact_mcp_secrets;
 use crate::session_kit::{
-    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, redacted_error, trim_non_empty,
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, classify_driver_error, redacted_error,
+    trim_non_empty,
 };
+use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
+
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+enum AcpTurnError {
+    Driver(ProviderError),
+    RemoteRpc(ProviderError),
+}
+
+impl From<ProviderError> for AcpTurnError {
+    fn from(err: ProviderError) -> Self {
+        Self::Driver(err)
+    }
+}
 
 /// 对外暴露的 ACP 常驻会话句柄。
 pub(crate) struct AcpSession {
@@ -52,6 +68,7 @@ impl AcpSession {
                 effort: trim_non_empty(spec.effort.as_deref()),
             }),
             known_models: Mutex::new(Vec::new()),
+            probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),
@@ -167,9 +184,11 @@ impl DriverSession for AcpSession {
             if self.state.flags.is_stopped() {
                 rpc.shutdown().await;
             } else if !rpc.is_closed() {
-                let _ = rpc
-                    .notify("session/cancel", json!({ "sessionId": session_id }))
-                    .await;
+                let _ = tokio::time::timeout(
+                    CANCEL_NOTIFY_TIMEOUT,
+                    rpc.notify("session/cancel", json!({ "sessionId": session_id })),
+                )
+                .await;
             }
         }
         if done_tx.send(Some(waiter)).is_err() {
@@ -222,17 +241,22 @@ impl DriverSession for AcpSession {
             }
         }
         self.state.active_steer.lock().await.take();
-        self.state.cancel_pending_approvals(None).await;
-        cancel_pending_questions(&self.state, None).await;
+        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
+            self.state.cancel_pending_approvals(None).await;
+            cancel_pending_questions(&self.state, None).await;
+        })
+        .await;
         if let Some(live) = self.state.conn.get_alive().await
             && self.state.flags.current() == Some(turn_gen)
         {
             let children = live.rpc.turn_children().await;
             if self.state.flags.current() == Some(turn_gen) {
-                let _ = live
-                    .rpc
-                    .notify("session/cancel", json!({ "sessionId": live.session_id }))
-                    .await;
+                let _ = tokio::time::timeout(
+                    CANCEL_NOTIFY_TIMEOUT,
+                    live.rpc
+                        .notify("session/cancel", json!({ "sessionId": live.session_id })),
+                )
+                .await;
             }
             // 本轮 ReapScope::Turn 快照仅含本轮已验证 Identity，快返 cancelled 时也必须无条件回收。
             if let Some(children) = children {
@@ -321,11 +345,15 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
     let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
     state.active_steer.lock().await.take();
     let prompt = state.active_prompt.lock().await.take();
-    state.cancel_pending_approvals(None).await;
-    cancel_pending_questions(&state, None).await;
+    let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
+        state.cancel_pending_approvals(None).await;
+        cancel_pending_questions(&state, None).await;
+    })
+    .await;
 
+    let cancelled = state.flags.was_cancelled(turn_gen);
     let (ok, interrupted, error, usage) = match outcome {
-        Ok((stop_reason, usage)) if stop_reason == "cancelled" || state.flags.is_cancelled() => {
+        Ok((stop_reason, usage)) if stop_reason == "cancelled" || cancelled => {
             (false, true, None, usage)
         }
         Ok((stop_reason, usage)) => {
@@ -337,8 +365,12 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
                 None => (true, false, None, usage),
             }
         }
-        Err(_) if state.flags.is_cancelled() => (false, true, None, None),
-        Err(err) => {
+        Err(_) if cancelled => (false, true, None, None),
+        Err(AcpTurnError::RemoteRpc(err)) => {
+            let error = redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers);
+            (false, false, Some(error), None)
+        }
+        Err(AcpTurnError::Driver(err)) => {
             let conn_closed = match prompt.as_ref() {
                 Some(p) => p.connection_closed(),
                 None => {
@@ -346,12 +378,17 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
                         && state.conn.get_alive().await.is_none()
                 }
             };
-            let code = if conn_closed {
-                ErrorCode::AgentConnection
-            } else {
-                ErrorCode::TurnFailed
+            let stderr = match prompt.as_ref() {
+                Some(p) if conn_closed => p.stderr_snapshot().await,
+                _ => String::new(),
             };
-            let error = redacted_error(code, &err.to_string(), &state.mcp_servers);
+            let error = classify_driver_error(
+                &err,
+                conn_closed,
+                &stderr,
+                ErrorCode::TurnFailed,
+                &state.mcp_servers,
+            );
             (false, false, Some(error), None)
         }
     };
@@ -360,16 +397,17 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
     state.finish_turn(turn_gen, ok, interrupted, error, usage);
 }
 
-async fn execute_turn(
+async fn prepare_live_for_turn(
     state: &Arc<AcpState>,
-    input: &TurnInput,
     turn_gen: u64,
-    cancel_grace: Duration,
-) -> Result<(String, Option<TurnUsage>), ProviderError> {
+) -> Result<Option<Arc<LiveConn>>, ProviderError> {
     state.reset_allow_always_conn().await;
+    if !state.flags.running(turn_gen) {
+        return Ok(None);
+    }
     let mut live = state.ensure_ready().await?;
-    if state.flags.is_cancelled() {
-        return Ok(("cancelled".into(), None));
+    if !state.flags.running(turn_gen) {
+        return Ok(None);
     }
     if matches!(state.sync_model(&live).await?, SyncOutcome::NeedsReconnect) {
         {
@@ -380,22 +418,40 @@ async fn execute_turn(
                 .await;
         }
         live = state.ensure_ready().await?;
-        if state.flags.is_cancelled() {
-            return Ok(("cancelled".into(), None));
+        if !state.flags.running(turn_gen) {
+            return Ok(None);
         }
     }
     // 复用常驻连接开始新一轮前，先排空上一轮迟到或空闲期间的入站帧，防止串入本轮。
     live.rpc.flush_inbound().await?;
     live.rpc.begin_turn().await;
-    if state.flags.is_cancelled() {
-        return Ok(("cancelled".into(), None));
+    if !state.flags.running(turn_gen) {
+        return Ok(None);
     }
+    Ok(Some(live))
+}
+
+async fn execute_turn(
+    state: &Arc<AcpState>,
+    input: &TurnInput,
+    turn_gen: u64,
+    cancel_grace: Duration,
+) -> Result<(String, Option<TurnUsage>), AcpTurnError> {
+    let live = tokio::select! {
+        biased;
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            return Ok(("cancelled".into(), None));
+        }
+        res = prepare_live_for_turn(state, turn_gen) => match res? {
+            Some(live) => live,
+            None => return Ok(("cancelled".into(), None)),
+        },
+    };
     *state.active_prompt.lock().await = Some(ActivePrompt::new(
         Arc::clone(&live.rpc),
         live.session_id.clone(),
         state.events.clone(),
     ));
-
     if !state.flags.running(turn_gen) {
         return Ok(("cancelled".into(), None));
     }
@@ -409,19 +465,30 @@ async fn execute_turn(
         });
     }
     let blocks = build_prompt_blocks(input);
-    let mut current_waiter = live
-        .rpc
-        .start_call(
+    let mut current_waiter = tokio::select! {
+        biased;
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            return Ok(("cancelled".into(), None));
+        }
+        res = live.rpc.start_call(
             "session/prompt",
             json!({ "sessionId": live.session_id, "prompt": blocks }),
+        ) => res?,
+    };
+    if !state.flags.running(turn_gen) && !state.flags.is_stopped() && !live.rpc.is_closed() {
+        let _ = tokio::time::timeout(
+            CANCEL_NOTIFY_TIMEOUT,
+            live.rpc
+                .notify("session/cancel", json!({ "sessionId": live.session_id })),
         )
-        .await?;
+        .await;
+    }
     let mut total_usage: Option<TurnUsage> = None;
     let (reason, usage) = loop {
         // 正常推理不限时；仅打断后等待全部在途 prompt（含已派发插话）在 cancel_grace 内收敛，超时断连重建。
         let mut wait_fut = std::pin::pin!(current_waiter.wait());
         let result = tokio::select! {
-            res = &mut wait_fut => res.map_err(ProviderError::from),
+            res = &mut wait_fut => res,
             _ = state.flags.wait_cancelled(turn_gen) => {
                 cancel_and_drain(
                     state,
@@ -442,13 +509,16 @@ async fn execute_turn(
         }
         let res = match result {
             Ok(v) => v,
-            Err(err) => {
+            Err(failure) => {
                 state.active_steer.lock().await.take();
                 // 若已有并发插话被派发到同一连接，断连重建避免悬挂 prompt 污染下一轮。
                 if steer_rx.try_recv().is_ok() {
                     live.rpc.shutdown().await;
                 }
-                return Err(err);
+                return Err(match failure {
+                    RpcFailure::Remote(err) => AcpTurnError::RemoteRpc(err),
+                    RpcFailure::Local(err) => AcpTurnError::Driver(err),
+                });
             }
         };
         merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
@@ -478,116 +548,6 @@ async fn execute_turn(
         break (reason, total_usage);
     };
     Ok((reason, usage))
-}
-
-fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsage>) {
-    let Some(next) = next else {
-        return;
-    };
-    match acc {
-        Some(total) => {
-            total.input_tokens = total.input_tokens.saturating_add(next.input_tokens);
-            total.output_tokens = total.output_tokens.saturating_add(next.output_tokens);
-            total.total_tokens = total.total_tokens.saturating_add(next.total_tokens);
-            total.cache_read_tokens = total
-                .cache_read_tokens
-                .saturating_add(next.cache_read_tokens);
-            total.cache_creation_tokens = total
-                .cache_creation_tokens
-                .saturating_add(next.cache_creation_tokens);
-            if let Some(more) = next.inferences {
-                let list = total.inferences.get_or_insert_with(Vec::new);
-                let remain = 64usize.saturating_sub(list.len());
-                list.extend(more.into_iter().take(remain));
-            }
-        }
-        None => *acc = Some(next),
-    }
-}
-
-enum SteerNext {
-    Waiter(crate::stdio::jsonrpc::RpcResponseWaiter),
-    None,
-    Cancelled,
-}
-
-type SteerRx =
-    mpsc::UnboundedReceiver<oneshot::Receiver<Option<crate::stdio::jsonrpc::RpcResponseWaiter>>>;
-
-async fn next_steered_waiter(
-    state: &AcpState,
-    rpc: &crate::stdio::jsonrpc::JsonRpcClient,
-    turn_gen: u64,
-    cancel_grace: Duration,
-    steer_rx: &mut SteerRx,
-    total_usage: &mut Option<TurnUsage>,
-) -> SteerNext {
-    loop {
-        let pending_rx = {
-            let mut guard = state.active_steer.lock().await;
-            steer_rx.try_recv().ok().or_else(|| {
-                *guard = None;
-                None
-            })
-        };
-        let Some(mut rx) = pending_rx else {
-            return SteerNext::None;
-        };
-        tokio::select! {
-            res = &mut rx => {
-                if let Ok(Some(waiter)) = res {
-                    return SteerNext::Waiter(waiter);
-                }
-            }
-            _ = state.flags.wait_cancelled(turn_gen) => {
-                let first = async {
-                    match rx.await.ok().flatten() {
-                        Some(w) => w.wait().await.ok(),
-                        None => None,
-                    }
-                };
-                cancel_and_drain(state, rpc, cancel_grace, first, steer_rx, total_usage).await;
-                return SteerNext::Cancelled;
-            }
-        }
-    }
-}
-
-/// 取消态统一摘除插话句柄，并在宽限期内回收当前与全部已派发的 `session/prompt`。
-async fn cancel_and_drain(
-    state: &AcpState,
-    rpc: &crate::stdio::jsonrpc::JsonRpcClient,
-    cancel_grace: Duration,
-    first_wait: impl std::future::Future<Output = Option<Value>>,
-    steer_rx: &mut SteerRx,
-    total_usage: &mut Option<TurnUsage>,
-) {
-    state.active_steer.lock().await.take();
-    let deadline = tokio::time::Instant::now() + cancel_grace;
-    let Ok(first_val) = tokio::time::timeout_at(deadline, first_wait).await else {
-        rpc.shutdown().await;
-        return;
-    };
-    if let Some(val) = first_val {
-        merge_turn_usage(total_usage, parse_prompt_usage(&val));
-    }
-    while let Ok(ready_rx) = steer_rx.try_recv() {
-        let Ok(ready) = tokio::time::timeout_at(deadline, ready_rx).await else {
-            rpc.shutdown().await;
-            return;
-        };
-        let Some(waiter) = ready.ok().flatten() else {
-            continue;
-        };
-        let Ok(res) = tokio::time::timeout_at(deadline, waiter.wait()).await else {
-            rpc.shutdown().await;
-            return;
-        };
-        if let Ok(val) = res {
-            merge_turn_usage(total_usage, parse_prompt_usage(&val));
-        }
-    }
-    let _ = rpc.drain_inbound_on_turn_end().await;
 }
 
 #[cfg(test)]

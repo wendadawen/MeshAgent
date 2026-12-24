@@ -11,6 +11,35 @@ use crate::traits::ProviderError;
 
 const CONTEXT_WINDOW_1M_THRESHOLD: u64 = 1_000_000;
 
+/// 收拢当前目标模型/窗口/强度/快速档/思考模式及存活进程已应用态，避免多把碎片锁并发错位。
+#[derive(Default)]
+pub(super) struct ClaudeModelState {
+    pub model: String,
+    pub context_tier: Option<String>,
+    pub effort: Option<String>,
+    pub fast: bool,
+    pub thinking: bool,
+    pub applied_effort: Option<String>,
+    pub applied_fast: Option<bool>,
+    pub applied_thinking: Option<bool>,
+    pub applied_model: String,
+}
+
+impl ClaudeModelState {
+    pub(super) fn clear_applied(&mut self) {
+        self.applied_effort = None;
+        self.applied_fast = None;
+        self.applied_thinking = None;
+        self.applied_model.clear();
+    }
+}
+
+/// 在线同步模型与控制参数的结果：`NeedsRestart` 表示需回收常驻进程待下轮按启动参数重建。
+pub(super) enum ReconcileOutcome {
+    Applied,
+    NeedsRestart,
+}
+
 /// 从 `initialize` 控制回包提取的账号身份摘要（用于缓存隔离与登出检测，不碰钥匙串）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct InitAccount {
@@ -79,7 +108,7 @@ pub(super) fn extract_init_account(init: &Value) -> Option<InitAccount> {
     Some(account)
 }
 
-fn strip_context_suffix(id: &str) -> (&str, bool) {
+pub(super) fn strip_context_suffix(id: &str) -> (&str, bool) {
     let trimmed = id.trim();
     if let Some((head, tail)) = trimmed.split_once('[') {
         let is_1m = tail.trim_end_matches(']').trim().eq_ignore_ascii_case("1m");
@@ -89,15 +118,41 @@ fn strip_context_suffix(id: &str) -> (&str, bool) {
     }
 }
 
-/// 从 Claude Code `initialize` 控制回包解析真实模型列表与能力（含自定义网关模型）。
-/// 跳过 `value == "default"` 指针项；对同基座模型的 `[1m]` 条目合并为上下文窗口档位。
-pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
+/// 判断基础模型 ID 是否属于明确支持 `[1m]` 线协议后缀的官方 Claude Sonnet/Opus 族（排除自定义网关路径与非 Claude 模型）。
+pub(super) fn is_official_claude_1m_family(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains('/') || lower.contains(':') {
+        return false;
+    }
+    lower == "sonnet"
+        || lower == "opus"
+        || lower.starts_with("claude-sonnet-")
+        || lower.starts_with("claude-opus-")
+}
+
+/// 从 `initialize` 回包同时解析模型目录与各模型的 `[1m]` 线协议后缀支持映射。
+///
+/// 规则：
+/// - 仅当 `initialize` 实际探测到 `[1m]` 变体（或未枚举 `[1m]` 变体时的非 ≥1M 官方 Sonnet/Opus 200k 模型）才暴露 `["200k", "1m"]` 并允许改写 `[1m]` 后缀；
+/// - 自定义网关模型与原生单档 `≥1M` 模型保持单档窗口与原 ID 直传。
+pub(super) fn parse_initialize_models_with_1m_map(
+    init: &Value,
+) -> (Vec<ModelInfo>, HashMap<String, bool>) {
     let payload = unwrap_control_payload(init);
     let Some(items) = payload.get("models").and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     };
-    let mut models: Vec<ModelInfo> = Vec::new();
+    struct Acc {
+        info: ModelInfo,
+        resolved_bases: Vec<String>,
+        saw_1m_variant: bool,
+        saw_base: bool,
+        max_base_ctx: u64,
+    }
+
+    let mut accs: Vec<Acc> = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut any_1m_variant_in_init = false;
 
     for item in items {
         let raw_value = str_field(item, "value").unwrap_or("").trim();
@@ -108,17 +163,17 @@ pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
         if base_id.is_empty() {
             continue;
         }
-        let resolved_is_1m = str_field(item, "resolvedModel")
-            .map(|r| strip_context_suffix(r).1)
-            .unwrap_or(false);
+        let (resolved_base, resolved_is_1m) = str_field(item, "resolvedModel")
+            .map(strip_context_suffix)
+            .unwrap_or(("", false));
+        let has_1m_variant = value_is_1m || resolved_is_1m;
+        any_1m_variant_in_init |= has_1m_variant;
         let ctx_window = item
             .get("contextWindow")
             .or_else(|| item.get("context_window"))
             .or_else(|| item.get("maxContextTokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let has_1m = value_is_1m || resolved_is_1m || ctx_window >= CONTEXT_WINDOW_1M_THRESHOLD;
-        let has_200k = !value_is_1m && !resolved_is_1m && ctx_window < CONTEXT_WINDOW_1M_THRESHOLD;
 
         let reported_efforts: Vec<String> = item
             .get("supportedEffortLevels")
@@ -166,51 +221,98 @@ pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
 
         let key = base_id.to_ascii_lowercase();
         if let Some(&idx) = index_by_id.get(&key) {
-            let existing = &mut models[idx];
-            if has_1m && !existing.context_tiers.iter().any(|t| t == "1m") {
-                if existing.context_tiers.is_empty() {
-                    existing.context_tiers.push("200k".into());
-                }
-                existing.context_tiers.push("1m".into());
-                if existing.default_context_tier.is_none() {
-                    existing.default_context_tier = Some("200k".into());
-                }
+            let acc = &mut accs[idx];
+            acc.saw_1m_variant |= has_1m_variant;
+            if !has_1m_variant {
+                acc.saw_base = true;
+                acc.max_base_ctx = acc.max_base_ctx.max(ctx_window);
             }
-            if existing.efforts.is_empty() && !efforts.is_empty() {
-                existing.efforts = efforts;
-                existing.default_effort = default_effort;
+            if !resolved_base.is_empty() {
+                acc.resolved_bases.push(resolved_base.to_ascii_lowercase());
             }
-            existing.supports_fast |= supports_fast;
-            existing.supports_thinking |= supports_thinking;
+            if acc.info.efforts.is_empty() && !efforts.is_empty() {
+                acc.info.efforts = efforts;
+                acc.info.default_effort = default_effort;
+            }
+            acc.info.supports_fast |= supports_fast;
+            acc.info.supports_thinking |= supports_thinking;
             continue;
         }
 
+        index_by_id.insert(key, accs.len());
+        let mut resolved_bases = Vec::new();
+        if !resolved_base.is_empty() {
+            resolved_bases.push(resolved_base.to_ascii_lowercase());
+        }
+        accs.push(Acc {
+            info: ModelInfo {
+                id: base_id.to_owned(),
+                label,
+                efforts,
+                default_effort,
+                supports_fast,
+                supports_thinking,
+                default_thinking: false,
+                supports_image: true,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
+            },
+            resolved_bases,
+            saw_1m_variant: has_1m_variant,
+            saw_base: !has_1m_variant,
+            max_base_ctx: if has_1m_variant { 0 } else { ctx_window },
+        });
+    }
+
+    let mut suffix_map = HashMap::new();
+    let mut models = Vec::with_capacity(accs.len());
+    for mut acc in accs {
+        let key = acc.info.id.to_ascii_lowercase();
         let is_haiku = super::is_claude_haiku_id(&key);
-        let (context_tiers, default_context_tier) = if !is_haiku && has_1m && has_200k {
-            (vec!["200k".into(), "1m".into()], Some("200k".into()))
-        } else if !is_haiku && has_1m {
-            (vec!["200k".into(), "1m".into()], Some("1m".into()))
-        } else if ctx_window > 0 && ctx_window < CONTEXT_WINDOW_1M_THRESHOLD {
+        let official_dual = !is_haiku
+            && !any_1m_variant_in_init
+            && is_official_claude_1m_family(&key)
+            && acc.max_base_ctx > 0
+            && acc.max_base_ctx < CONTEXT_WINDOW_1M_THRESHOLD;
+        let allow_1m_suffix = !is_haiku && (acc.saw_1m_variant || official_dual);
+
+        let (tiers, default_tier) = if allow_1m_suffix {
+            let def = if acc.saw_base && acc.max_base_ctx < CONTEXT_WINDOW_1M_THRESHOLD {
+                "200k"
+            } else {
+                "1m"
+            };
+            (vec!["200k".into(), "1m".into()], Some(def.into()))
+        } else if acc.max_base_ctx >= CONTEXT_WINDOW_1M_THRESHOLD {
+            (vec!["1m".into()], Some("1m".into()))
+        } else if acc.max_base_ctx > 0 {
             (vec!["200k".into()], Some("200k".into()))
         } else {
             (Vec::new(), None)
         };
+        acc.info.context_tiers = tiers;
+        acc.info.default_context_tier = default_tier;
 
-        index_by_id.insert(key, models.len());
-        models.push(ModelInfo {
-            id: base_id.to_owned(),
-            label,
-            efforts,
-            default_effort,
-            supports_fast,
-            supports_thinking,
-            default_thinking: false,
-            supports_image: true,
-            context_tiers,
-            default_context_tier,
-        });
+        let authoritative = allow_1m_suffix
+            || is_haiku
+            || acc.max_base_ctx >= CONTEXT_WINDOW_1M_THRESHOLD
+            || any_1m_variant_in_init
+            || !is_official_claude_1m_family(&key);
+        if authoritative {
+            suffix_map.insert(key, allow_1m_suffix);
+            for res_base in acc.resolved_bases {
+                suffix_map.entry(res_base).or_insert(allow_1m_suffix);
+            }
+        }
+        models.push(acc.info);
     }
-    models
+    (models, suffix_map)
+}
+
+/// 从 Claude Code `initialize` 控制回包解析真实模型列表与能力（含自定义网关模型）。
+#[cfg(test)]
+pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
+    parse_initialize_models_with_1m_map(init).0
 }
 
 /// 判定是否可以通过 `apply_flag_settings` 原地热切而无需重启常驻进程。
@@ -251,32 +353,25 @@ pub(super) fn is_flag_settings_unsupported(err: &ProviderError) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-/// 构造 `apply_flag_settings` 控制请求体，热更新 `effortLevel` 与 `fastMode`。
+/// 构造 `apply_flag_settings` 控制请求体，显式输出布尔 `fastMode` 以覆盖用户全局配置。
 pub(super) fn build_flag_settings_request(effort: Option<&str>, fast: bool) -> Value {
     let mut settings = serde_json::Map::new();
     if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
         settings.insert("effortLevel".into(), Value::String(eff.to_owned()));
     }
-    settings.insert(
-        "fastMode".into(),
-        if fast { Value::Bool(true) } else { Value::Null },
-    );
+    settings.insert("fastMode".into(), Value::Bool(fast));
     json!({
         "subtype": "apply_flag_settings",
         "settings": settings,
     })
 }
 
-/// 构造启动 `--settings` JSON：默认仅关闭沙箱，按需合并 `fastMode` 与 `alwaysThinkingEnabled`。
+/// 构造启动 `--settings` JSON：关闭沙箱并始终显式输出 `fastMode` 与 `alwaysThinkingEnabled` 布尔值。
 pub(super) fn build_launch_settings_json(fast: bool, thinking: bool) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("sandbox".into(), json!({ "enabled": false }));
-    if fast {
-        obj.insert("fastMode".into(), Value::Bool(true));
-    }
-    if thinking {
-        obj.insert("alwaysThinkingEnabled".into(), Value::Bool(true));
-    }
+    obj.insert("fastMode".into(), Value::Bool(fast));
+    obj.insert("alwaysThinkingEnabled".into(), Value::Bool(thinking));
     Value::Object(obj).to_string()
 }
 

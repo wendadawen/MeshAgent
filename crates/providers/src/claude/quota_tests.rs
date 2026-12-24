@@ -206,6 +206,7 @@ fn probe_failure_without_fresh_buckets_returns_transient_failure_and_filters_inv
         Some(ProbeSnapshot {
             version: None,
             models: Vec::new(),
+            suffix_1m_map: std::collections::HashMap::new(),
             account: None,
             usage_buckets: Vec::new(),
             overage_name: None,
@@ -277,4 +278,89 @@ fn tracks_per_bucket_updated_at_and_evicts_no_reset_after_ttl() {
         "无 resets_at 的桶超过兜底 TTL 必须淘汰"
     );
     assert_eq!(after.len(), 2);
+}
+
+#[test]
+fn fixed_ratio_scale_handles_overage_above_one_rfc3339_reset_and_authoritative_replacement() {
+    let cache = ClaudeQuotaCache::default();
+    let init_cache = ClaudeInitCache::default();
+
+    // 1) rate_limit_info 固定按 0..1 比例量纲解析：1.01 表示已用 101%（剩余 0%），绝不能反转为剩余 99%，且支持 RFC3339 resetsAt。
+    let overage_buckets = parse_claude_rate_limits_with_overage(
+        &json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 1.01,
+                "resetsAt": "2027-05-01T12:00:00Z"
+            }
+        }),
+        None,
+    );
+    assert_eq!(overage_buckets.len(), 1);
+    assert_eq!(overage_buckets[0].remaining_percent, Some(0));
+    assert!(overage_buckets[0].resets_at.is_some());
+
+    // 2) 权威 get_usage 全量替换旧流式桶（清除 get_usage 已不再上报的残留桶）。
+    cache.record_msg(&json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "rateLimitType": "seven_day_opus",
+            "utilization": 0.4,
+            "resetsAt": "2027-05-01T12:00:00Z"
+        }
+    }));
+    let base = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: Some("Max".into()),
+        ..Default::default()
+    };
+    let replaced = finalize_quota_after_probe(
+        base.clone(),
+        &cache,
+        &init_cache,
+        Some(ProbeSnapshot {
+            version: Some("2.1.350".into()),
+            models: Vec::new(),
+            suffix_1m_map: std::collections::HashMap::new(),
+            account: Some(crate::claude::dynamic::InitAccount {
+                email: Some("u1@example.com".into()),
+                workspace_id: Some("w1".into()),
+                subscription_type: Some("Max".into()),
+            }),
+            usage_buckets: vec![crate::quota::quota_bucket(
+                "five_hour",
+                "global",
+                Some(300),
+                "5 小时",
+                Some(80),
+                None,
+                None,
+            )],
+            overage_name: None,
+            usage_ok: true,
+            usage_confirmed_unavailable: false,
+        }),
+    );
+    assert_eq!(replaced.buckets.len(), 1);
+    assert_eq!(replaced.buckets[0].id.as_deref(), Some("five_hour"));
+
+    // 3) 账号变为 None（登出）或 usage_confirmed_unavailable 时必须清空 quota_cache 残留桶。
+    let after_account_none = finalize_quota_after_probe(
+        base,
+        &cache,
+        &init_cache,
+        Some(ProbeSnapshot {
+            version: None,
+            models: Vec::new(),
+            suffix_1m_map: std::collections::HashMap::new(),
+            account: None,
+            usage_buckets: Vec::new(),
+            overage_name: None,
+            usage_ok: false,
+            usage_confirmed_unavailable: false,
+        }),
+    );
+    assert!(after_account_none.buckets.is_empty());
+    assert!(after_account_none.transient_failure);
 }

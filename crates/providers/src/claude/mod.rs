@@ -50,12 +50,15 @@ impl ClaudeDriver {
         let deadline = tokio::time::Instant::now() + PROBE_TOTAL_TIMEOUT;
         let (version, models) = match run_lightweight_probe(bin, PROBE_TOTAL_TIMEOUT).await {
             Ok(snap) => {
+                self.init_cache.record_model_1m_map(snap.suffix_1m_map);
                 if self.init_cache.record_account(snap.account.as_ref()) {
                     self.quota_cache.clear();
                 }
                 if snap.usage_ok {
                     self.quota_cache.set_overage_name(snap.overage_name);
-                    self.quota_cache.record_buckets(snap.usage_buckets);
+                    self.quota_cache.replace_buckets(snap.usage_buckets);
+                } else if snap.usage_confirmed_unavailable {
+                    self.quota_cache.clear();
                 }
                 (snap.version, snap.models)
             }
@@ -115,8 +118,7 @@ impl SessionDriver for ClaudeDriver {
     }
 
     async fn invalidate_probe_caches(&self) {
-        self.quota_cache.clear();
-        self.init_cache.clear();
+        self.init_cache.clear_models();
     }
 
     async fn open(
@@ -145,22 +147,37 @@ pub(super) fn is_claude_haiku_id(id: &str) -> bool {
     lower == "haiku" || lower.contains("claude-haiku")
 }
 
-/// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名（如 `sonnet` / `sonnet[1m]`）。
-pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> String {
+/// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名。
+/// 仅当入参自带 `[1m]`、`init_cache` 实探支持 `[1m]` 变体或未探测时属官方 Sonnet/Opus 族才附加 `[1m]`。
+fn claude_wire_model_with_cache(
+    model: &str,
+    context_tier: Option<&str>,
+    init_cache: Option<&ClaudeInitCache>,
+) -> String {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let base = trimmed
-        .split_once('[')
-        .map(|(head, _)| head.trim())
-        .unwrap_or(trimmed);
+    let (base, raw_had_1m) = dynamic::strip_context_suffix(trimmed);
     let want_1m = context_tier.is_some_and(|t| t.trim().eq_ignore_ascii_case("1m"));
-    if want_1m && !is_claude_haiku_id(base) {
+    if !want_1m || is_claude_haiku_id(base) {
+        return base.to_owned();
+    }
+    let can_append = raw_had_1m
+        || init_cache.map_or_else(
+            || dynamic::is_official_claude_1m_family(base),
+            |cache| cache.supports_1m_suffix(base),
+        );
+    if can_append {
         format!("{base}[1m]")
     } else {
         base.to_owned()
     }
+}
+
+#[cfg(test)]
+pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> String {
+    claude_wire_model_with_cache(model, context_tier, None)
 }
 
 #[cfg(test)]

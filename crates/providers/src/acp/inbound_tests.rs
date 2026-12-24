@@ -325,3 +325,186 @@ async fn inbound_requests_reject_orphan_insert_after_non_cancelled_turn_finish()
     assert!(state.questions.is_empty().await);
     assert!(events.try_recv().is_err(), "已收尾轮次绝不能发出孤儿事件");
 }
+
+struct ProbingLegacyAdapter {
+    calls: std::sync::atomic::AtomicUsize,
+    models: Vec<crate::acp::models::AcpModel>,
+}
+
+#[async_trait::async_trait]
+impl crate::acp::AcpAdapter for ProbingLegacyAdapter {
+    fn kind(&self) -> mesh_protocol::ProviderKind {
+        mesh_protocol::ProviderKind::Agy
+    }
+
+    async fn probe(
+        &self,
+    ) -> (
+        mesh_protocol::ProviderInfo,
+        Vec<crate::acp::models::AcpModel>,
+    ) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (
+            crate::session_kit::unavailable_provider_info(
+                mesh_protocol::ProviderKind::Agy,
+                "Agy",
+                "ACP",
+            ),
+            self.models.clone(),
+        )
+    }
+
+    fn launch_command(
+        &self,
+    ) -> Result<(std::path::PathBuf, Vec<String>), crate::traits::ProviderError> {
+        Err(crate::traits::ProviderError::Unavailable(
+            "missing agy cli".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets_default() {
+    use crate::acp::conn::{DesiredModel, LiveConn};
+    use crate::acp::models::AcpModel;
+    use crate::acp::session::AcpSession;
+    use crate::test_support::recv_event;
+    use crate::traits::{DriverEvent, DriverSession, TurnInput};
+    use mesh_protocol::ErrorCode;
+
+    // 1) 传统模式 available_models 为空时先同步探一次 adapter.probe()，命中目录后拼接对应 -effort。
+    let adapter = Arc::new(ProbingLegacyAdapter {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        models: vec![
+            AcpModel {
+                id: "claude-sonnet-4-5-high".into(),
+                name: "Sonnet High".into(),
+            },
+            AcpModel {
+                id: "gemini-2.5-flash".into(),
+                name: "Flash Single".into(),
+            },
+        ],
+    });
+    let (state, _rx) = AcpState::for_test(
+        Arc::clone(&adapter) as Arc<dyn crate::acp::AcpAdapter>,
+        PermissionMode::Auto,
+        Some("sid-legacy"),
+    );
+    let (rpc, _in, mut peer) = duplex_rpc(4096);
+    let live = Arc::new(LiveConn::for_test(Arc::clone(&rpc), "sid-legacy".into()));
+    let d1 = DesiredModel {
+        model: "claude-sonnet-4-5".into(),
+        effort: Some("high".into()),
+    };
+    let sync1 = state.sync_model_to(&live, &d1);
+    let srv1 = async {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "session/set_model");
+        assert_eq!(req["params"]["modelId"], "claude-sonnet-4-5-high");
+        peer.send(&json!({ "id": req["id"], "result": {} })).await;
+    };
+    let (r1, ()) = tokio::join!(sync1, srv1);
+    r1.expect("sync sonnet-high");
+    assert_eq!(adapter.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 单档模型从探测目录确认无 -effort 变体时保持原 ID，不误拼 -high。
+    let d2 = DesiredModel {
+        model: "gemini-2.5-flash".into(),
+        effort: Some("high".into()),
+    };
+    let sync2 = state.sync_model_to(&live, &d2);
+    let srv2 = async {
+        let req = peer.recv().await;
+        assert_eq!(req["params"]["modelId"], "gemini-2.5-flash");
+        peer.send(&json!({ "id": req["id"], "result": {} })).await;
+    };
+    let (r2, ()) = tokio::join!(sync2, srv2);
+    r2.expect("sync single-tier flash");
+    assert_eq!(adapter.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2) 参数化模式清空 effort (None) 时回退重置为 live.default_model.effort。
+    let (rpc_p, _in_p, mut peer_p) = duplex_rpc(4096);
+    let live_p = Arc::new(
+        LiveConn::for_test(Arc::clone(&rpc_p), "sid-param".into()).with_parameterized_default(
+            "model",
+            "gemini-pro",
+            Some("medium"),
+        ),
+    );
+    let d_clear = DesiredModel {
+        model: "gemini-pro".into(),
+        effort: None,
+    };
+    let clear_eff = state.sync_model_to(&live_p, &d_clear);
+    let srv_p = async {
+        let req_m = peer_p.recv().await;
+        assert_eq!(req_m["method"], "session/set_config_option");
+        assert_eq!(req_m["params"]["configId"], "model");
+        // 模拟服务端当前 thought_level 仍停留在上一次的 high。
+        peer_p
+            .send(&json!({
+                "id": req_m["id"],
+                "result": {
+                    "configOptions": [
+                        { "id": "model", "currentValue": "gemini-pro", "options": [{ "value": "gemini-pro" }] },
+                        { "id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }] }
+                    ]
+                }
+            }))
+            .await;
+        let req_eff = peer_p.recv().await;
+        assert_eq!(req_eff["method"], "session/set_config_option");
+        assert_eq!(req_eff["params"]["configId"], "thought_level");
+        assert_eq!(req_eff["params"]["value"], "medium");
+        peer_p
+            .send(&json!({
+                "id": req_eff["id"],
+                "result": {
+                    "configOptions": [
+                        { "id": "model", "currentValue": "gemini-pro", "options": [{ "value": "gemini-pro" }] },
+                        { "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }] }
+                    ]
+                }
+            }))
+            .await;
+    };
+    let (rp, ()) = tokio::join!(clear_eff, srv_p);
+    rp.expect("清空 effort 必须回退重置 thought_level");
+
+    // 3) 缺失 CLI 二进制返回 ProviderUnavailable；握手期点击停止立即收尾；通道断开返回 AgentExited。
+    let (unavail_state, mut unavail_rx) =
+        AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Auto, None);
+    let mut unavail_session = AcpSession::from_state_for_test(Arc::clone(&unavail_state));
+    unavail_session.set_cancel_grace_for_test(std::time::Duration::from_millis(20));
+    unavail_session
+        .send_turn(TurnInput::text("hi"))
+        .await
+        .expect("send");
+    match recv_event(&mut unavail_rx).await {
+        DriverEvent::TurnFinished {
+            ok: false,
+            error: Some(err),
+            ..
+        } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
+        other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
+    }
+
+    let hold = unavail_state.ready_gate.lock().await;
+    unavail_session
+        .send_turn(TurnInput::text("cancel-in-handshake"))
+        .await
+        .expect("send");
+    tokio::task::yield_now().await;
+    unavail_session.interrupt().await.expect("interrupt");
+    assert!(matches!(
+        recv_event(&mut unavail_rx).await,
+        DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    ));
+    drop(hold);
+}

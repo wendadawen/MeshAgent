@@ -206,6 +206,7 @@ enum EarlyFrame {
         params: Value,
     },
     Request {
+        rpc: Arc<JsonRpcClient>,
         id: Value,
         method: String,
         params: Value,
@@ -244,6 +245,17 @@ pub(super) struct EarlyNotifications {
 impl EarlyNotifications {
     fn is_terminal(frame: &EarlyFrame) -> bool {
         matches!(frame, EarlyFrame::Notification { method, .. } if method == "turn/completed")
+    }
+
+    /// 提取全部残留缓冲的反向请求（供开轮取消或收尾清空 `start_gate` 时逐一回错）。
+    pub(super) fn into_requests(self) -> Vec<(Arc<JsonRpcClient>, Value)> {
+        self.frames
+            .into_iter()
+            .filter_map(|(frame, _)| match frame {
+                EarlyFrame::Request { rpc, id, .. } => Some((rpc, id)),
+                EarlyFrame::Notification { .. } => None,
+            })
+            .collect()
     }
 
     /// 写入早期帧并返回因溢出被驱逐或直接拒收的反向请求 `id` 列表，由调用方锁外回发错误包避免远端挂死。
@@ -371,7 +383,12 @@ pub(super) async fn route_request(
             return;
         }
         if let Some(early) = gate.as_mut() {
-            let evicted = early.push(EarlyFrame::Request { id, method, params });
+            let evicted = early.push(EarlyFrame::Request {
+                rpc: Arc::clone(rpc),
+                id,
+                method,
+                params,
+            });
             drop(gate);
             reply_evicted_requests(rpc, evicted).await;
             return;
@@ -406,12 +423,21 @@ pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_ge
             EarlyFrame::Notification { method, params } => {
                 deliver(state, rpc, method, params, Some(turn_gen)).await;
             }
-            EarlyFrame::Request { id, method, params } => {
-                if owns(state, rpc, &method, &params).await {
-                    super::conn::handle_server_request(state, rpc, id, &method, &params, turn_gen)
-                        .await;
+            EarlyFrame::Request {
+                rpc: req_rpc,
+                id,
+                method,
+                params,
+            } => {
+                if owns(state, &req_rpc, &method, &params).await {
+                    super::conn::handle_server_request(
+                        state, &req_rpc, id, &method, &params, turn_gen,
+                    )
+                    .await;
                 } else {
-                    let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+                    let _ = req_rpc
+                        .reply_error(id, -32602, "请求不属于当前会话轮次")
+                        .await;
                 }
             }
         }
@@ -426,8 +452,8 @@ async fn same_thread(state: &CodexState, rpc: &Arc<JsonRpcClient>, params: &Valu
 }
 
 fn native_id<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
-    let nested = params.pointer("/turn/id");
-    let flat = params.get("turnId");
+    let nested = params.pointer("/turn/id").filter(|v| !v.is_null());
+    let flat = params.get("turnId").filter(|v| !v.is_null());
     let native = match method {
         "turn/started" | "turn/completed" => nested,
         _ => flat,

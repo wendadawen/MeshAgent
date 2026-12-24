@@ -226,8 +226,13 @@ pub(crate) fn spawn_piped(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_command(&mut cmd, extra_env);
-    cmd.spawn()
-        .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))
+    cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound && cwd.is_dir() {
+            ProviderError::Unavailable(format!("未找到可执行文件 {}: {err}", bin.display()))
+        } else {
+            ProviderError::Process(format!("启动 {} 失败: {err}", bin.display()))
+        }
+    })
 }
 
 /// 有界捕获异步字节流并在超限后继续排空到 sink，防止提前关闭管道向健康 CLI 触发 SIGPIPE。
