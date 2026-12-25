@@ -41,12 +41,18 @@ fn sanitize_version(version: &str) -> String {
     }
 }
 
-/// 将更新包字节原子写入缓存目录并记录 SHA-256 摘要，返回落盘句柄。
+/// 将更新包字节原子写入缓存目录并记录 SHA-256 摘要，返回落盘句柄（防御性拒绝空切片）。
 pub(crate) fn write_update_cache(
     cache_dir: &Path,
     version: &str,
     bytes: &[u8],
 ) -> std::io::Result<CachedUpdateFile> {
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "更新包内容为空",
+        ));
+    }
     std::fs::create_dir_all(cache_dir)?;
     let target = cache_dir.join(format!("mesh-update-{}.bin", sanitize_version(version)));
     let sha256: [u8; 32] = Sha256::digest(bytes).into();
@@ -58,6 +64,25 @@ pub(crate) fn write_update_cache(
         path: target,
         sha256,
     })
+}
+
+/// 在阻塞线程池中将已下载的更新包字节写入磁盘缓存并返回原字节与缓存句柄。
+pub(crate) async fn cache_downloaded_bytes(
+    cache_dir: PathBuf,
+    version: String,
+    bytes: Vec<u8>,
+) -> (Vec<u8>, Result<CachedUpdateFile, String>) {
+    let bytes_for_hash = bytes;
+    let res = tokio::task::spawn_blocking(move || {
+        let saved = write_update_cache(&cache_dir, &version, &bytes_for_hash)
+            .map_err(|err| format!("写入更新缓存失败: {err}"));
+        (bytes_for_hash, saved)
+    })
+    .await;
+    match res {
+        Ok(pair) => pair,
+        Err(err) => (Vec::new(), Err(format!("写入更新缓存任务异常: {err}"))),
+    }
 }
 
 /// 读取已落盘缓存并强制核验 SHA-256；文件损坏或摘要不匹配时立即删盘并返回 `None`。
@@ -76,7 +101,8 @@ pub(crate) fn read_verified_update_cache(cached: &CachedUpdateFile) -> Option<Ve
     Some(bytes)
 }
 
-/// 启动时清理历史遗留的缓存更新包：在操作锁保护下仅删除启动前既有且非当前在途缓存文件，避免误删冷启动并发新写入的包。
+/// 启动时异步清理历史遗留的缓存更新包：不抢占更新操作锁，仅删除启动前既有且非当前在途缓存的文件，
+/// 避免冷启动期间阻塞或误拒用户手动检查与安装操作。
 pub(crate) fn cleanup_stale_update_cache(app: &AppHandle) {
     let Some(dir) = update_cache_dir(app) else {
         return;
@@ -84,14 +110,10 @@ pub(crate) fn cleanup_stale_update_cache(app: &AppHandle) {
     let cutoff = SystemTime::now();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let Some(state) = app.try_state::<UpdaterState>() else {
-            return;
-        };
-        let Some(_op_guard) = state.try_lock_operation() else {
-            return;
-        };
-        let keep_path = state.with_pending(|pending| {
-            pending.and_then(|item| item.ready_file.as_ref().map(|c| c.path.clone()))
+        let keep_path = app.try_state::<UpdaterState>().and_then(|state| {
+            state.with_pending(|pending| {
+                pending.and_then(|item| item.ready_file.as_ref().map(|c| c.path.clone()))
+            })
         });
         let _ = tokio::task::spawn_blocking(move || {
             cleanup_stale_files_in_dir(&dir, keep_path.as_deref(), cutoff);
@@ -130,22 +152,30 @@ pub(crate) fn remove_cache_file(cached: Option<CachedUpdateFile>) {
     let _ = std::fs::remove_file(cached.path);
 }
 
-/// 检测当前应用是否位于不可原地更新的只读卷（macOS DMG 只读镜像或 App Translocation）。
-pub(crate) fn check_install_location_writable() -> Result<(), String> {
+/// 异步检测当前应用是否位于不可原地更新的只读卷（macOS DMG 只读镜像或 App Translocation）。
+/// 将同步磁盘探针放入阻塞线程池，避免占用 Tokio 异步工作线程。
+pub(crate) async fn check_install_location_writable() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let Ok(exe) = std::env::current_exe() else {
-            return Ok(());
-        };
-        if let Some(msg) = detect_macos_readonly_bundle(&exe, probe_dir_not_readonly) {
-            return Err(msg);
-        }
-        Ok(())
+        tokio::task::spawn_blocking(check_install_location_writable_blocking)
+            .await
+            .unwrap_or(Ok(()))
     }
     #[cfg(not(target_os = "macos"))]
     {
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn check_install_location_writable_blocking() -> Result<(), String> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(());
+    };
+    if let Some(msg) = detect_macos_readonly_bundle(&exe, probe_dir_not_readonly) {
+        return Err(msg);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -194,6 +224,11 @@ mod tests {
     #[test]
     fn write_cache_verifies_sha256_and_evicts_corrupted_file() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
+        let empty = write_update_cache(dir.path(), "v0.8.0", b"");
+        assert!(matches!(
+            empty,
+            Err(ref err) if err.kind() == std::io::ErrorKind::InvalidInput
+        ));
         let cached = write_update_cache(dir.path(), "v0.8.0/rc+1", b"payload")?;
         assert!(cached.path.starts_with(dir.path()));
         assert_eq!(

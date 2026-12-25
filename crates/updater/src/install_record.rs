@@ -17,7 +17,7 @@ use crate::util::{
 };
 
 /// 安装记录文件名（存放于应用配置目录）。
-pub(crate) const INSTALL_RECORD_FILE_NAME: &str = "updater-install-record.json";
+const INSTALL_RECORD_FILE_NAME: &str = "updater-install-record.json";
 
 /// 同一目标版本触发多少次安装后仍未推进版本，立即抑制后台静默循环。
 pub const MAX_AUTO_INSTALL_ATTEMPTS: u32 = 2;
@@ -120,11 +120,7 @@ pub fn format_suppressed_message(target_version: &str) -> String {
 }
 
 /// 零依赖判断 `InstallRecord` 是否满足抑制条件（纯函数，便于跨端与单测复用）。
-pub(crate) fn is_record_suppressed(
-    record: &InstallRecord,
-    current_version: &str,
-    now_ms: u64,
-) -> bool {
+fn is_record_suppressed(record: &InstallRecord, current_version: &str, now_ms: u64) -> bool {
     let Some(ord) = compare_semver(current_version, &record.target_version) else {
         return false;
     };
@@ -154,7 +150,7 @@ pub async fn load_install_record_in_dir(app_data_dir: Option<&Path>) -> Option<I
 }
 
 /// 读取指定路径的安装记录；损坏或含非法 SemVer 的文件会被删除自愈。
-pub(crate) async fn load_install_record(path: &Path) -> Option<InstallRecord> {
+async fn load_install_record(path: &Path) -> Option<InstallRecord> {
     cleanup_stale_tmps(path).await;
     let bytes = tokio::fs::read(path).await.ok()?;
     match serde_json::from_slice::<InstallRecord>(&bytes) {
@@ -168,19 +164,8 @@ pub(crate) async fn load_install_record(path: &Path) -> Option<InstallRecord> {
     }
 }
 
-/// 在应用配置目录中原子记录一次安装尝试（默认不请求恢复同机 Hub；同版本重试时保留既有 `true`）。
-pub async fn record_install_attempt_in_dir(
-    app_data_dir: Option<&Path>,
-    from_version: &str,
-    target_version: &str,
-    now_ms: u64,
-) -> Result<InstallRecord, String> {
-    InstallRecord::record_attempt_in_dir(app_data_dir, from_version, target_version, now_ms, false)
-        .await
-}
-
 /// 原子写入安装记录；入口严格校验目标版本为合法 SemVer 2.0.0，与现有记录同版本时累加尝试次数并保留 `resume_local_hub`。
-pub(crate) async fn record_install_attempt(
+async fn record_install_attempt(
     path: &Path,
     from_version: &str,
     target_version: &str,
@@ -242,7 +227,7 @@ pub async fn evaluate_install_record_in_dir(
 }
 
 /// 核对指定路径的安装记录并自动清理已成功升级或版本号不可解析的损坏记录，同时一次性消费 `resume_local_hub`。
-pub(crate) async fn evaluate_install_record(
+async fn evaluate_install_record(
     path: &Path,
     current_version: &str,
     now_ms: u64,
@@ -427,9 +412,10 @@ mod tests {
         assert!(first.resume_local_hub);
         assert_eq!(load_install_record_in_dir(Some(&dir)).await, Some(first));
 
-        let retry = record_install_attempt_in_dir(Some(&dir), "0.7.0", "0.8.0", t0 + 1_000)
-            .await
-            .unwrap();
+        let retry =
+            InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "0.8.0", t0 + 1_000, false)
+                .await
+                .unwrap();
         assert_eq!(retry.attempts, 2);
         assert!(retry.resume_local_hub);
 
@@ -460,9 +446,10 @@ mod tests {
         assert!(!pending_twice.resume_local_hub());
 
         // 4. 切换新目标版本且本次未停 Hub 时不继承旧版本的标记；缺省字段旧 JSON 反序列化默认为 false。
-        let switched = record_install_attempt_in_dir(Some(&dir), "0.7.0", "0.9.0", t0 + 900)
-            .await
-            .unwrap();
+        let switched =
+            InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "0.9.0", t0 + 900, false)
+                .await
+                .unwrap();
         assert_eq!(switched.attempts, 1);
         assert!(!switched.resume_local_hub);
         tokio::fs::write(

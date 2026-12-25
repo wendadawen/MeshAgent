@@ -1,42 +1,46 @@
-//! 桌面端后台静默更新调度：启动期同步核对安装记录、每小时轮询、窗口恢复节流与静默预下载落盘。
+//! 桌面端后台静默更新调度：启动期核对安装记录、异步恢复内嵌 Hub、每小时轮询、窗口恢复节流与静默预下载落盘。
 //!
-//! 后台静默任务支持被用户手动检查/安装即时抢占取消，绝不长期持锁吞掉手动操作；
-//! 静默检查失败不推进节流时间戳，静默预下载落盘缓存目录而非堆内存常驻。
+//! 后台静默任务支持被用户手动检查/安装即时抢占取消并配合有界等锁，绝不因后台任务收尾竞态误拒用户操作；
+//! 更新重启后恢复内嵌同机 Hub 改走后台异步任务，避免阻塞主线程导致主窗口假死。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_updater::{
-    InstallRecord, InstallRecordOutcome, UpdateStateDto, evaluate_install_record_in_dir,
-    format_suppressed_message, is_version_suppressed, load_config_in_dir,
+    InstallRecord, InstallRecordOutcome, ProbeOutcome, UpdateStateDto,
+    evaluate_install_record_in_dir, format_suppressed_message, is_version_suppressed,
     load_install_record_in_dir, now_unix_ms, system_proxy_url,
 };
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Notify, watch};
 
-use super::cache::{check_install_location_writable, cleanup_stale_update_cache};
+use super::cache::{
+    cache_downloaded_bytes, check_install_location_writable, cleanup_stale_update_cache,
+};
 use super::{
     PendingUpdate, UpdaterState, check_sources, configured_endpoints, download_update_bytes,
     is_configured, publish,
 };
 use crate::commands::DesktopState;
-use crate::tauri_shared::update_cache_dir;
+use crate::tauri_shared::{
+    MANUAL_UPDATE_LOCK_TIMEOUT, app_version, load_update_config, update_cache_dir,
+};
 
 /// 桌面端启动后延迟多久执行首次后台静默检查（避开首屏渲染与连接初始化峰值）。
-pub const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);
+const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);
 
 /// 后台静默检查周期（1 小时）。
-pub const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// 窗口重新聚焦/休眠唤醒触发检查的最小节流间隔（15 分钟）。
-pub const RESUME_THROTTLE_MS: u64 = 15 * 60 * 1000;
+const RESUME_THROTTLE_MS: u64 = 15 * 60 * 1000;
 
 /// 抢占后台静默任务等待其释放锁的最长超时。
 const PREEMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 后台调度器共享状态句柄。
-pub struct SchedulerHandle {
+pub(crate) struct SchedulerHandle {
     started_ms: u64,
     last_check_ms: AtomicU64,
     resume_notify: Notify,
@@ -134,13 +138,24 @@ pub(crate) fn should_trigger_resume(now_ms: u64, last_check_ms: u64, started_ms:
     last_check_ms == 0 || now_ms.saturating_sub(last_check_ms) >= RESUME_THROTTLE_MS
 }
 
-/// 在桌面端 `setup()` 阶段同步核对启动期 `install_record`、清理旧缓存并启动后台静默更新调度。
+/// 在桌面端 `setup()` 阶段同步核对启动期 `install_record`、异步恢复内嵌 Hub、清理旧缓存并启动后台静默更新调度。
 pub fn start_background_scheduler(app: AppHandle) {
     let handle = Arc::new(SchedulerHandle::new(now_unix_ms()));
     app.manage(Arc::clone(&handle));
 
-    // 在前端首次调用 mesh_update_state / mesh_update_check 前同步核对，消除启动竞态闪烁。
-    tauri::async_runtime::block_on(inspect_install_record_on_startup(&app));
+    // 仅同步核对本地 JSON 安装记录，消除首屏拉取状态的竞态闪烁；
+    // 若记录要求重启后恢复内嵌同机 Hub，必须异步拉起，彻底消除主窗口启动假死 15~17 秒的问题。
+    let resume_local_hub = tauri::async_runtime::block_on(inspect_install_record_on_startup(&app));
+    if resume_local_hub {
+        let hub_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(desktop) = hub_app.try_state::<DesktopState>()
+                && let Err(err) = desktop.local_hub.start().await
+            {
+                tracing::warn!(error = %err, "更新重启后自动恢复内嵌同机 Hub 失败");
+            }
+        });
+    }
     cleanup_stale_update_cache(&app);
 
     tauri::async_runtime::spawn(async move {
@@ -169,11 +184,17 @@ pub fn start_background_scheduler(app: AppHandle) {
     });
 }
 
-/// 手动检查/安装前抢占可能正在运行的后台静默任务。
-pub(crate) async fn preempt_silent_task(app: &AppHandle) {
+/// 手动检查/安装前抢占可能正在运行的后台静默任务，并在有界超时内等待获取操作互斥锁。
+pub(crate) async fn acquire_manual_operation<'a>(
+    app: &AppHandle,
+    state: &'a UpdaterState,
+) -> Option<tokio::sync::MutexGuard<'a, ()>> {
     if let Some(handle) = app.try_state::<Arc<SchedulerHandle>>() {
         handle.preempt_silent().await;
     }
+    state
+        .lock_operation_timeout(MANUAL_UPDATE_LOCK_TIMEOUT)
+        .await
 }
 
 /// 手动或后台检查成功后刷新节流时间戳（失败时不刷新，恢复网络后可立即重试）。
@@ -190,8 +211,8 @@ pub fn notify_window_resumed(app: &AppHandle) {
     }
 }
 
-async fn inspect_install_record_on_startup(app: &AppHandle) {
-    let current = app.package_info().version.to_string();
+async fn inspect_install_record_on_startup(app: &AppHandle) -> bool {
+    let current = app_version(app);
     let dir = app.path().app_data_dir().ok();
     let outcome = evaluate_install_record_in_dir(dir.as_deref(), &current, now_unix_ms()).await;
     let resume_local_hub = outcome.resume_local_hub();
@@ -219,9 +240,7 @@ async fn inspect_install_record_on_startup(app: &AppHandle) {
         }
         InstallRecordOutcome::Pending { .. } | InstallRecordOutcome::None => {}
     }
-    if resume_local_hub && let Err(err) = app.state::<DesktopState>().local_hub.start().await {
-        tracing::warn!(error = %err, "更新重启后自动恢复内嵌同机 Hub 失败");
-    }
+    resume_local_hub
 }
 
 async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle) {
@@ -229,7 +248,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
         return;
     }
     let dir = app.path().app_data_dir().ok();
-    let cfg = load_config_in_dir(dir.as_deref()).await;
+    let cfg = load_update_config(app).await;
     if !cfg.auto_check {
         return;
     }
@@ -252,7 +271,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
         return;
     }
 
-    let current = app.package_info().version.to_string();
+    let current = app_version(app);
     let proxy = system_proxy_url();
     let base_endpoints = configured_endpoints();
     let checked = tokio::select! {
@@ -260,19 +279,32 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
         _ = cancel_rx.changed() => return,
         res = check_sources(app, &base_endpoints, &cfg, proxy.as_ref()) => res,
     };
-    let Ok((Some(mut update), winning_prefix)) = checked else {
-        if let Ok((None, _)) = checked {
+    let (mut update, winning_prefix) = match checked {
+        Ok(ProbeOutcome::Found {
+            release,
+            winning_prefix,
+        }) => {
             handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
-        } else if let Err(err) = checked {
-            tracing::debug!(error = %err, "后台静默检查更新失败，稍后自动重试");
+            (release, winning_prefix)
         }
-        return;
+        Ok(ProbeOutcome::UpToDate { official_error }) => {
+            if official_error.is_none() {
+                handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+            }
+            return;
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "后台静默检查更新失败，稍后自动重试");
+            return;
+        }
     };
-    handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
 
     let version = update.version.clone();
     let notes = super::release_notes(&update);
     let record = load_install_record_in_dir(dir.as_deref()).await;
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return;
+    }
     let already_ready = state.with_pending(|p| p.is_some_and(|item| item.is_ready_for(&version)));
     match decide_silent_action(
         record.as_ref(),
@@ -283,12 +315,25 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
     ) {
         SilentAction::Noop => {}
         SilentAction::Suppress { message } => {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return;
+            }
             tracing::warn!(target = %version, "命中 install_record 防循环抑制，跳过后台静默预下载");
+            super::replace_pending(&state, None);
             publish(app, &state, UpdateStateDto::Error { current, message });
         }
         SilentAction::Prefetch => {
-            if let Err(message) = check_install_location_writable() {
+            let writable = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => return,
+                res = check_install_location_writable() => res,
+            };
+            if let Err(message) = writable {
+                if cancel_rx.has_changed().unwrap_or(false) {
+                    return;
+                }
                 tracing::warn!(target = %version, "当前安装目录不可写，跳过后台静默预下载");
+                super::replace_pending(&state, None);
                 publish(app, &state, UpdateStateDto::Error { current, message });
                 return;
             }
@@ -308,7 +353,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
             };
             let result = match downloaded {
                 Ok(bytes) => {
-                    super::cache_downloaded_bytes(cache_dir, version.clone(), bytes)
+                    cache_downloaded_bytes(cache_dir, version.clone(), bytes)
                         .await
                         .1
                 }
@@ -316,6 +361,10 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
             };
             match result {
                 Ok(cached) => {
+                    if cancel_rx.has_changed().unwrap_or(false) {
+                        super::cache::remove_cache_file(Some(cached));
+                        return;
+                    }
                     super::replace_pending(
                         &state,
                         Some(PendingUpdate {
@@ -345,7 +394,7 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_updater::{INSTALL_GRACE_MS, MAX_AUTO_INSTALL_ATTEMPTS};
+    use mesh_updater::{INSTALL_GRACE_MS, MAX_AUTO_INSTALL_ATTEMPTS, UpdaterCore};
 
     #[test]
     fn silent_action_suppresses_readonly_dmg_loop_and_skips_ready_version() {
@@ -417,20 +466,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preempt_silent_cancels_inflight_watcher_and_waits_guard_drop() {
+    async fn preempt_silent_cancels_inflight_watcher_and_hands_over_bounded_lock() {
         let handle = Arc::new(SchedulerHandle::new(0));
+        let core = Arc::new(UpdaterCore::<()>::default());
         let mut rx = handle.subscribe_cancel();
-        handle.silent_active.store(true, Ordering::Release);
+        let entered = Arc::new(Notify::new());
+        let entered_tx = Arc::clone(&entered);
         let h2 = Arc::clone(&handle);
+        let core2 = Arc::clone(&core);
         let silent = tokio::spawn(async move {
+            h2.silent_active.store(true, Ordering::Release);
+            let op_guard = core2.try_lock_operation();
             let _guard = SilentActiveGuard {
-                op_guard: Some(()),
+                op_guard,
                 handle: &h2,
             };
+            entered_tx.notify_one();
             let _ = rx.changed().await;
         });
+        entered.notified().await;
         handle.preempt_silent().await;
         assert!(!handle.silent_active.load(Ordering::Acquire));
+        assert!(
+            core.lock_operation_timeout(MANUAL_UPDATE_LOCK_TIMEOUT)
+                .await
+                .is_some()
+        );
         let _ = silent.await;
     }
 }

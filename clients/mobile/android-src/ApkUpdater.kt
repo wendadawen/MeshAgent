@@ -1,5 +1,6 @@
 package dev.meshagent.mobile
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -42,10 +43,12 @@ class ApkUpdater(
     @Volatile
     private var destroyed = false
 
+    // 跳转系统未知来源权限页后 Android 可能立即杀掉宿主进程，必须同步 commit() 落盘防丢状态。
+    @SuppressLint("ApplySharedPref")
     private fun savePendingApk(path: String?) {
         prefs.edit().apply {
             if (path.isNullOrEmpty()) remove("pending_apk_path") else putString("pending_apk_path", path)
-        }.apply()
+        }.commit()
     }
 
     private fun loadPendingApk(): String? = prefs.getString("pending_apk_path", null)

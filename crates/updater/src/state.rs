@@ -2,12 +2,11 @@
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::mirror::{
-    MirrorMode, UpdaterConfig, UpdaterConfigDto, load_config, normalize_mirror_prefix, save_config,
-};
+use crate::mirror::{MirrorMode, UpdaterConfig, load_config, normalize_mirror_prefix, save_config};
 use crate::{SetUpdateConfigInput, UpdateStateDto};
 
 const CONFIG_FILE_NAME: &str = "updater.json";
@@ -94,6 +93,16 @@ impl<P> UpdaterCore<P> {
         self.operation.try_lock().ok()
     }
 
+    /// 在有界超时内等待获取操作互斥锁（供手动触发的检查/安装规避后台任务收尾竞态误拒）。
+    pub async fn lock_operation_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(timeout, self.operation.lock())
+            .await
+            .ok()
+    }
+
     pub fn set_pending(&self, pending: Option<P>) {
         *lock_unpoisoned(&self.pending) = pending;
     }
@@ -115,16 +124,11 @@ pub async fn load_config_in_dir(app_data_dir: Option<&Path>) -> UpdaterConfig {
     }
 }
 
-/// 读取应用数据目录中的更新配置快照 DTO（供桌面端与移动端命令直接返回）。
-pub async fn read_config_dto(app_data_dir: Option<&Path>) -> UpdaterConfigDto {
-    UpdaterConfigDto::from_config(&load_config_in_dir(app_data_dir).await)
-}
-
 /// 校验自定义镜像前缀并将更新配置原子落盘。
 pub async fn apply_config_in_dir(
     app_data_dir: Option<&Path>,
     input: SetUpdateConfigInput,
-) -> Result<UpdaterConfigDto, ConfigError> {
+) -> Result<UpdaterConfig, ConfigError> {
     let custom_url = if input.custom_url.trim().is_empty() {
         if input.mode == MirrorMode::Custom {
             return Err(ConfigError::InvalidMirror(
@@ -148,11 +152,13 @@ pub async fn apply_config_in_dir(
     save_config(&path, &cfg)
         .await
         .map_err(ConfigError::Storage)?;
-    Ok(UpdaterConfigDto::from_config(&cfg))
+    Ok(cfg)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::MirrorMode;
 
@@ -164,6 +170,34 @@ mod tests {
         assert!(core.try_lock_operation().is_none());
         drop(guard);
         assert!(core.try_lock_operation().is_some());
+    }
+
+    #[tokio::test]
+    async fn operation_lock_timeout_waits_for_release_and_times_out_when_busy() {
+        let core = Arc::new(UpdaterCore::<String>::default());
+        let holder = core.try_lock_operation().expect("首次获取操作锁");
+
+        // 持锁未释放时，有界等待应在超时后返回 None。
+        assert!(
+            core.lock_operation_timeout(Duration::from_millis(10))
+                .await
+                .is_none()
+        );
+
+        // 另一任务在通知后立即释放锁，等待方应成功接手操作锁（零固定 sleep）。
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let ready_tx = Arc::clone(&ready);
+        let waiter_core = Arc::clone(&core);
+        let waiter = tokio::spawn(async move {
+            ready_tx.notify_one();
+            waiter_core
+                .lock_operation_timeout(Duration::from_secs(2))
+                .await
+                .is_some()
+        });
+        ready.notified().await;
+        drop(holder);
+        assert!(waiter.await.expect("等待任务完成"));
     }
 
     #[test]
@@ -245,7 +279,7 @@ mod tests {
         .unwrap();
         assert_eq!(saved.custom_url, "https://mirror.example.com/");
         assert!(!saved.auto_check);
-        assert_eq!(read_config_dto(Some(&dir)).await, saved);
+        assert_eq!(load_config_in_dir(Some(&dir)).await, saved);
         assert_eq!(
             ConfigError::InvalidMirror("bad").into_coded("invalid", "storage", |c, m| (c, m)),
             ("invalid", "bad".to_owned())

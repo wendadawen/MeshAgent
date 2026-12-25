@@ -116,7 +116,12 @@ impl LocalHub {
     }
 
     pub async fn status(&self) -> LocalHubStatus {
-        let _ = self.reap_exited();
+        let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {
+            let _ = self.reap_exited();
+            self.managed_pid()
+        } else {
+            self.peek_managed_pid()
+        };
         let Ok(dir) = self.data_dir() else {
             return LocalHubStatus {
                 supported: true,
@@ -124,7 +129,7 @@ impl LocalHub {
                 pairing_code: None,
             };
         };
-        let running = self.is_ready(&dir).await;
+        let running = proc::is_ready(&dir, self.options.server_bin.as_deref(), managed_pid).await;
         let pairing_code = if running {
             proc::read_pairing_code(&dir).await
         } else {
@@ -156,13 +161,16 @@ impl LocalHub {
 
         // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出；超时仍未就绪则强制终止再重启。
         let mut poll = tokio::time::interval(POLL_STEP);
+        let mut stopped_managed_pid = None;
         if !self.need_spawn()? {
+            let tracked_pid = self.managed_pid();
             let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
             while tokio::time::Instant::now() < wait_exit_until {
                 if self.is_ready(&dir).await {
                     return Ok(());
                 }
                 if self.reap_exited()?.is_some() {
+                    stopped_managed_pid = tracked_pid;
                     break;
                 }
                 poll.tick().await;
@@ -171,6 +179,7 @@ impl LocalHub {
                 if self.is_ready(&dir).await {
                     return Ok(());
                 }
+                stopped_managed_pid = self.managed_pid().or(tracked_pid);
                 self.stop_managed_async().await;
             }
         }
@@ -184,17 +193,30 @@ impl LocalHub {
             if self.updating.load(Ordering::Acquire) {
                 return Err("正在安装更新，暂不启动同机 Hub".into());
             }
-            // 停旧启新前先确认旧监听端口已彻底释放，避免静默删掉 server.json 后被残留端口顶死。
-            let stale_target = proc::read_server(&dir)
-                .await
-                .map(|meta| proc::tcp_target(&meta))
-                .unwrap_or_default();
-            if !stale_target.is_empty()
-                && !proc::wait_port_released(&stale_target, self.port_release_timeout()).await
-            {
-                return Err(format!(
-                    "同机 Hub 监听端口（{stale_target}）仍被占用，请稍后重试"
-                ));
+            // 仅当 server.json 归属于刚停机的托管进程或仍存活的 mesh-server 时才等待端口释放；
+            // 已死亡或非 Hub 进程遗留的陈旧发现文件直接清理，避免无关进程占旧端口永久阻断启动。
+            if let Some(meta) = proc::read_server(&dir).await {
+                let owns_port = stopped_managed_pid == Some(meta.pid)
+                    || proc::is_server_pid_valid(
+                        meta.pid,
+                        self.options.server_bin.as_deref(),
+                        None,
+                    )
+                    .await;
+                if owns_port {
+                    let stale_target = proc::tcp_target(&meta);
+                    if !stale_target.is_empty()
+                        && !proc::wait_port_released(&stale_target, self.port_release_timeout())
+                            .await
+                    {
+                        return Err(format!(
+                            "同机 Hub 监听端口（{stale_target}）仍被占用，请稍后重试"
+                        ));
+                    }
+                }
+            }
+            if self.updating.load(Ordering::Acquire) {
+                return Err("正在安装更新，暂不启动同机 Hub".into());
             }
             let _ = tokio::fs::remove_file(dir.join("server.json")).await;
             let binary = match &self.options.server_bin {
@@ -263,7 +285,7 @@ impl LocalHub {
         };
         let meta = proc::read_server(&dir).await;
         let target = meta.as_ref().map(proc::tcp_target).unwrap_or_default();
-        let pid = meta.and_then(|meta| meta.pid);
+        let pid = meta.map(|meta| meta.pid);
         let embedded = self.embedded_server_bin();
         let verified_reused = match (pid, embedded) {
             (Some(pid), Some(bin)) => tokio::task::spawn_blocking(move || {
@@ -349,6 +371,11 @@ impl LocalHub {
 
     async fn is_ready(&self, dir: &Path) -> bool {
         proc::is_ready(dir, self.options.server_bin.as_deref(), self.managed_pid()).await
+    }
+
+    /// 仅读取托管子进程 PID，不调用 `try_wait()`，避免未持 `start_lock` 时吞掉 `start()` 的退出状态。
+    fn peek_managed_pid(&self) -> Option<u32> {
+        self.child.lock().ok()?.as_ref().map(Child::id)
     }
 
     fn managed_pid(&self) -> Option<u32> {
@@ -457,32 +484,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_fails_explicitly_when_stale_port_stays_occupied() -> Result<(), String> {
+    async fn stale_server_file_with_dead_or_unrelated_pid_never_blocks_start() -> Result<(), String>
+    {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|err| err.to_string())?;
         let addr = listener.local_addr().map_err(|err| err.to_string())?;
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let stale =
-            format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":99999999}}"#);
-        std::fs::write(dir.path().join("server.json"), stale).map_err(|err| err.to_string())?;
+        for pid in [99_999_999_u32, std::process::id()] {
+            let stale =
+                format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{pid}}}"#);
+            std::fs::write(dir.path().join("server.json"), stale).map_err(|err| err.to_string())?;
 
+            let hub = LocalHub::with_options(LocalHubOptions {
+                data_dir: Some(dir.path().to_owned()),
+                server_bin: Some(dir.path().join("missing-server")),
+                port_release_timeout: Some(Duration::from_millis(80)),
+                ..Default::default()
+            });
+            let err = hub
+                .start()
+                .await
+                .expect_err("应跳过陈旧端口文件并继续尝试拉起缺失的测试二进制");
+            assert!(
+                err.contains("无法启动同机 Hub"),
+                "陈旧发现文件不应以端口占用阻断启动: {err}"
+            );
+            assert!(
+                !dir.path().join("server.json").exists(),
+                "已死亡或无关 PID 的陈旧 server.json 应被清理"
+            );
+        }
+        drop(listener);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_does_not_reap_exited_child_while_start_lock_is_held() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let hub = LocalHub::with_options(LocalHubOptions {
             data_dir: Some(dir.path().to_owned()),
-            server_bin: Some(dir.path().join("missing-server")),
-            port_release_timeout: Some(Duration::from_millis(80)),
             ..Default::default()
         });
-        let err = hub
-            .start()
-            .await
-            .expect_err("旧端口仍被占用时必须返回明确端口占用错误");
-        assert!(err.contains("占用"), "unexpected error: {err}");
-        assert!(
-            dir.path().join("server.json").exists(),
-            "端口未释放前不得误删 server.json"
-        );
-        drop(listener);
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .map_err(|err| err.to_string())?;
+        let pid = child.id();
+        *lock_child(&hub.child)? = Some(child);
+
+        // 等待子进程变为可回收状态，但不要提前收割。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while stop::is_pid_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        let guard = hub.start_lock.lock().await;
+        let status = hub.status().await;
+        assert!(!status.running);
+        assert_eq!(hub.peek_managed_pid(), Some(pid));
+        drop(guard);
+
+        let reaped = hub
+            .reap_exited()?
+            .ok_or("status 不应吞掉已退出子进程状态")?;
+        assert_eq!(reaped.code(), Some(7));
         Ok(())
     }
 }

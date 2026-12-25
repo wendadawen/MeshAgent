@@ -18,7 +18,7 @@ tauri-build = { version = "2", features = [] } # 构建期生成应用配置与�
 base64.workspace = true                                 # 桌面端原生文件下载 Base64 解码
 mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理
 mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
-mesh-updater = { path = "../../../crates/updater", default-features = false } # 共享更新路由与配置引擎
+mesh-updater = { path = "../../../crates/updater", features = ["desktop"] } # 共享更新路由、安装记录与配置引擎
 serde.workspace = true                                  # 序列化支持
 serde_json.workspace = true                             # JSON 读写
 sha2.workspace = true                                   # 预下载更新包 SHA-256 完整性校验
@@ -36,3 +36,6 @@ mac-usernotifications = { version = "0.3.1", default-features = false }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tauri-plugin-notification = "2"                         # Windows / Linux 系统原生通知
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }  # 虚拟时钟（pause/advance）确定性单测

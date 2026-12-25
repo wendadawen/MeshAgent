@@ -1,26 +1,33 @@
-//! 更新清单数据结构、minisign 验签与 semver（含预发布版本）比较。
+//! 更新清单数据结构、minisign 验签、发布包元数据校验与 SHA-256 文件核验。
+
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use url::Url;
 
-pub(crate) use crate::util::{is_newer_version, parse_semver};
+use crate::android::VerifiedAndroidRelease;
+use crate::mirror::{has_unsafe_path_str, is_allowed_release_asset};
+use crate::util::is_newer_version;
 
 /// Android 发布更新清单（由 CI 生成并经 minisign 签名）。
 #[derive(Debug, Clone, Deserialize)]
-pub struct AndroidManifest {
-    pub version: String,
-    pub url: String,
-    pub sha256: String,
+pub(crate) struct AndroidManifest {
+    pub(crate) version: String,
+    pub(crate) url: String,
+    pub(crate) sha256: String,
     #[serde(default)]
-    pub size: u64,
+    pub(crate) size: u64,
     #[serde(default)]
-    pub notes: Option<String>,
+    pub(crate) notes: Option<String>,
 }
 
 /// 校验 minisign 签名：兼容 Tauri `.sig`（Base64 包装）与原始 minisign 多行文本。
-pub fn verify_minisign(
+pub(crate) fn verify_minisign(
     pubkey_base64: &str,
     payload: &[u8],
     signature_raw: &str,
@@ -48,9 +55,71 @@ fn decode_maybe_base64(raw: &str) -> Result<String, String> {
 }
 
 /// 校验 64 位十六进制 SHA-256 摘要格式。
-pub fn is_valid_sha256_hex(value: &str) -> bool {
+pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 对已拉取的 Android 更新清单与签名执行完整验签、仓库路径白名单、SHA-256 格式与版本号比较。
+pub(crate) fn verify_android_manifest(
+    repo: &str,
+    pubkey_base64: &str,
+    current_version: &str,
+    manifest_bytes: &[u8],
+    sig_bytes: Vec<u8>,
+    prefix: Option<&str>,
+) -> Result<Option<VerifiedAndroidRelease>, String> {
+    let sig_text =
+        String::from_utf8(sig_bytes).map_err(|_| "更新签名文件不是有效 UTF-8 文本".to_owned())?;
+    if let Err(err) = verify_minisign(pubkey_base64, manifest_bytes, &sig_text) {
+        tracing::warn!(prefix = ?prefix, error = %err, "更新源签名校验失败，拒绝该源并切换下一个");
+        return Err(err);
+    }
+    let manifest: AndroidManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|err| format!("解析更新清单 JSON 失败: {err}"))?;
+    let raw_asset_url = manifest.url.trim();
+    if has_unsafe_path_str(raw_asset_url) {
+        return Err("更新清单中的安装包地址包含非法路径转义".into());
+    }
+    let asset_url = Url::parse(raw_asset_url).map_err(|err| format!("安装包地址无效: {err}"))?;
+    if !is_allowed_release_asset(repo, &asset_url) {
+        return Err("更新清单中的安装包地址不属于官方发布仓库".into());
+    }
+    if !is_valid_sha256_hex(&manifest.sha256) {
+        return Err("更新清单缺少有效的 SHA-256 校验值".into());
+    }
+    if !is_newer_version(current_version, &manifest.version)? {
+        return Ok(None);
+    }
+    let notes = manifest
+        .notes
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    Ok(Some(VerifiedAndroidRelease {
+        version: manifest.version.trim().to_owned(),
+        url: asset_url,
+        sha256: manifest.sha256.trim().to_ascii_lowercase(),
+        size: manifest.size,
+        notes,
+        winning_prefix: prefix.map(str::to_owned),
+    }))
+}
+
+/// 流式校验本地已落盘文件的 SHA-256（堆上缓冲区避免增大 Android IPC Future 栈帧）。
+pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_hex)
 }
 
 #[cfg(test)]

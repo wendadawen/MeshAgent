@@ -25,7 +25,7 @@ impl crate::tauri_shared::HubShellState for DesktopState {
         &self.client
     }
     fn default_device_name() -> String {
-        crate::device::device_name()
+        device_name()
     }
     fn before_remove_hub(&self, hub_id: &str) {
         self.notify.clear_hub(hub_id);
@@ -47,6 +47,36 @@ impl crate::tauri_shared::HubShellState for DesktopState {
 crate::tauri_shared::define_shared_hub_commands!(DesktopState);
 
 type CommandResult<T> = Result<T, ErrorPayload>;
+
+/// 本机设备名：作为 Link 配对时的默认名称（macOS 取「关于本机」里的电脑名）。
+fn device_name() -> String {
+    computer_name()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "MeshAgent Link".to_owned())
+}
+
+/// GUI 拉起的进程没有 `HOSTNAME` 环境变量，macOS 需向系统查询电脑名。
+#[cfg(target_os = "macos")]
+fn computer_name() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn computer_name() -> Option<String> {
+    std::fs::read_to_string("/etc/hostname").ok()
+}
 
 /// 规范化根目录与可选目标路径，并严格校验根目录为目录且目标位于根目录内部（防符号链接与 `..` 越界）。
 pub(crate) fn canonicalize_within(
@@ -77,8 +107,7 @@ pub(crate) fn canonicalize_within(
 }
 
 /// 剥离 Windows `std::fs::canonicalize` 返回的 verbatim 前缀（先将 `\\?\UNC\` 还原为 `\\`，再剥离 `\\?\`）。
-#[cfg(any(windows, test))]
-fn strip_windows_verbatim_str(raw: &str) -> String {
+pub(crate) fn strip_windows_verbatim_str(raw: &str) -> String {
     if let Some(rest) = raw
         .get(..8)
         .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
@@ -213,7 +242,7 @@ pub async fn mesh_open_local_path(
             Some(Path::new(&clean)),
             ErrorCode::Workspace,
             "无法定位数据目录",
-            ErrorCode::NotFound,
+            ErrorCode::PathNotFound,
             "仅允许打开本机 Hub 数据目录及其内部文件",
         )?;
         let is_file = canon_target.is_file();
@@ -238,9 +267,9 @@ pub async fn mesh_open_local_path(
         let mut c = tokio::process::Command::new("explorer.exe");
         let display_path = strip_windows_verbatim(&canon_target);
         if is_file {
-            c.arg(format!("/select,{}", display_path.to_string_lossy()));
+            c.arg("/select,").arg(&display_path);
         } else {
-            c.arg(display_path);
+            c.arg(&display_path);
         }
         c
     };

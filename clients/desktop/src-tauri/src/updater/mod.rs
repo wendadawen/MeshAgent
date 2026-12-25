@@ -7,31 +7,22 @@ mod schedule;
 
 use std::time::Duration;
 
-use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
-#[cfg(windows)]
-use mesh_updater::load_install_record_in_dir;
 use mesh_updater::{
-    EMBEDDED_PUBKEY, InstallRecord, UpdateStateDto, UpdaterConfig, UpdaterCore,
-    apply_mirror_prefix, build_check_attempts, build_download_attempts, desktop_default_endpoint,
-    download_progress_pct, is_allowed_endpoint_download, is_same_version, load_config_in_dir,
-    now_unix_ms, system_proxy_url,
+    EMBEDDED_PUBKEY, ProbeOutcome, UpdateStateDto, UpdaterConfig, UpdaterCore, apply_mirror_prefix,
+    build_check_attempts, build_download_attempts, desktop_default_endpoint, download_progress_pct,
+    is_allowed_endpoint_download, is_same_version, probe_check_attempts, system_proxy_url,
 };
 pub use schedule::{notify_window_resumed, start_background_scheduler};
-use tauri::{AppHandle, Emitter, Manager, State, Url};
+use tauri::{AppHandle, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::commands::DesktopState;
-use crate::tauri_shared::update_cache_dir;
-use cache::{
-    CachedUpdateFile, check_install_location_writable, read_verified_update_cache,
-    remove_cache_file, write_update_cache,
+use crate::tauri_shared::{
+    app_version, load_update_config, publish_update_error, publish_update_state, updater_busy_error,
 };
-#[cfg(windows)]
-use install::install_on_windows;
-use install::{install_blocking, probe_check_attempts, should_keep_cache_after_install_error};
-#[cfg(windows)]
-use mesh_updater::restore_install_record_in_dir;
+use cache::{CachedUpdateFile, check_install_location_writable, remove_cache_file};
+use install::{DownloadContext, InstallParams, execute_platform_install, load_or_download_bytes};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -43,19 +34,58 @@ pub struct PendingUpdate {
     ready_file: Option<CachedUpdateFile>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSummary {
+    ready: bool,
+    version: String,
+    notes: Option<String>,
+}
+
 impl PendingUpdate {
     pub(crate) fn is_ready_for(&self, version: &str) -> bool {
         is_same_version(&self.update.version, version)
             && self.ready_file.as_ref().is_some_and(|c| c.path.is_file())
     }
 
-    fn ready_summary(&self) -> Option<(String, Option<String>)> {
-        if self.ready_file.as_ref().is_some_and(|c| c.path.is_file()) {
-            Some((self.update.version.clone(), release_notes(&self.update)))
-        } else {
-            None
+    fn summary(&self) -> PendingSummary {
+        PendingSummary {
+            ready: self.ready_file.as_ref().is_some_and(|c| c.path.is_file()),
+            version: self.update.version.clone(),
+            notes: release_notes(&self.update),
         }
     }
+}
+
+/// 仅当发现新版本或官方源明确确认已是最新时才刷新检查时间戳；陈旧镜像回落时不刷新以便尽快重试。
+pub(crate) fn should_record_check_timestamp<T>(outcome: &ProbeOutcome<T>) -> bool {
+    matches!(
+        outcome,
+        ProbeOutcome::Found { .. }
+            | ProbeOutcome::UpToDate {
+                official_error: None
+            }
+    )
+}
+
+/// 在仅镜像报无更新且官方源失败时，按既有 pending 类型还原 `Ready` 或 `Available` 避免陈旧镜像误清空。
+fn restore_state_on_degraded_up_to_date(
+    current: String,
+    existing: Option<PendingSummary>,
+) -> Option<UpdateStateDto> {
+    let prev = existing?;
+    Some(if prev.ready {
+        UpdateStateDto::Ready {
+            current,
+            version: prev.version,
+            notes: prev.notes,
+        }
+    } else {
+        UpdateStateDto::Available {
+            current,
+            version: prev.version,
+            notes: prev.notes,
+        }
+    })
 }
 
 pub(crate) fn release_notes(update: &Update) -> Option<String> {
@@ -74,24 +104,6 @@ pub(crate) fn replace_pending(state: &UpdaterState, next: Option<PendingUpdate>)
     state.set_pending(next);
 }
 
-pub(crate) async fn cache_downloaded_bytes(
-    cache_dir: std::path::PathBuf,
-    version: String,
-    bytes: Vec<u8>,
-) -> (Vec<u8>, Result<CachedUpdateFile, String>) {
-    let bytes_for_hash = bytes;
-    let res = tokio::task::spawn_blocking(move || {
-        let saved = write_update_cache(&cache_dir, &version, &bytes_for_hash)
-            .map_err(|err| format!("写入更新缓存失败: {err}"));
-        (bytes_for_hash, saved)
-    })
-    .await;
-    match res {
-        Ok(pair) => pair,
-        Err(err) => (Vec::new(), Err(format!("写入更新缓存任务异常: {err}"))),
-    }
-}
-
 /// 桌面端更新状态容器（直接别名 `mesh_updater::UpdaterCore`）。
 pub type UpdaterState = UpdaterCore<PendingUpdate>;
 
@@ -100,7 +112,7 @@ pub(crate) fn publish(
     state: &UpdaterState,
     next: UpdateStateDto,
 ) -> UpdateStateDto {
-    crate::tauri_shared::publish_update_state(app, state, next)
+    publish_update_state(app, state, next)
 }
 
 crate::tauri_shared::define_shared_updater_commands!(UpdaterState);
@@ -112,10 +124,7 @@ fn fail(
     code: ErrorCode,
     message: String,
 ) -> ErrorPayload {
-    let message = state.publish_error(current, message, |event| {
-        let _ = app.emit(BRIDGE_EVENT_NAME, event);
-    });
-    ErrorPayload::new(code, message)
+    publish_update_error(app, state, current, code, message)
 }
 
 /// 从 `mesh-updater` 单一真源读取桌面端默认更新清单地址（支持 `MESHAGENT_GITHUB_REPO` 构建期覆盖）。
@@ -132,7 +141,7 @@ pub(crate) async fn check_sources(
     base_endpoints: &[Url],
     cfg: &UpdaterConfig,
     proxy: Option<&Url>,
-) -> Result<(Option<Update>, Option<String>), String> {
+) -> Result<ProbeOutcome<Update>, String> {
     let attempts = build_check_attempts(cfg, proxy.is_some());
     probe_check_attempts(attempts, |prefix, use_proxy| async move {
         let active_proxy = use_proxy.then_some(proxy).flatten();
@@ -172,6 +181,10 @@ pub(crate) async fn download_update_bytes(
             )
             .await
         {
+            Ok(bytes) if bytes.is_empty() => {
+                tracing::warn!("更新包下载返回空内容，切换下一个地址");
+                last_error = Some("下载的更新包内容为空".into());
+            }
             Ok(bytes) => {
                 update.download_url = original_url;
                 return Ok(bytes);
@@ -228,7 +241,7 @@ pub async fn mesh_update_check(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<UpdateStateDto, ErrorPayload> {
-    let current = app.package_info().version.to_string();
+    let current = app_version(&app);
     if !is_configured() {
         return Ok(publish(
             &app,
@@ -239,12 +252,11 @@ pub async fn mesh_update_check(
             },
         ));
     }
-    // 抢占正在后台静默检查/预下载的任务，绝不因后台持锁静默吞掉用户手动点击。
-    schedule::preempt_silent_task(&app).await;
-    let Some(_guard) = state.try_lock_operation() else {
-        return Ok(state.snapshot(&current));
+    // 抢占后台静默任务并有界等待操作锁，超时返回明确忙态错误而不静默吞点击。
+    let Some(_guard) = schedule::acquire_manual_operation(&app, &state).await else {
+        return Err(updater_busy_error());
     };
-    let existing_ready = state.with_pending(|p| p.and_then(PendingUpdate::ready_summary));
+    let existing_pending = state.with_pending(|p| p.map(PendingUpdate::summary));
     publish(
         &app,
         &state,
@@ -253,29 +265,31 @@ pub async fn mesh_update_check(
         },
     );
 
-    let dir = app.path().app_data_dir().ok();
-    let cfg = load_config_in_dir(dir.as_deref()).await;
+    let cfg = load_update_config(&app).await;
     let proxy = system_proxy_url();
     let base_endpoints = configured_endpoints();
-    let checked = check_sources(&app, &base_endpoints, &cfg, proxy.as_ref()).await;
-    let (maybe_update, winning_prefix) = match checked {
+    let outcome = match check_sources(&app, &base_endpoints, &cfg, proxy.as_ref()).await {
         Ok(res) => {
-            schedule::mark_checked(&app);
+            if should_record_check_timestamp(&res) {
+                schedule::mark_checked(&app);
+            }
             res
         }
         Err(raw) => {
             // 离线或网络临时失败时，若磁盘已有就绪安装包，恢复 Ready 态而不破坏可安装状态。
-            if let Some((version, notes)) = existing_ready {
+            if let Some(prev) = existing_pending.filter(|p| p.ready) {
                 return Ok(publish(
                     &app,
                     &state,
                     UpdateStateDto::Ready {
                         current,
-                        version,
-                        notes,
+                        version: prev.version,
+                        notes: prev.notes,
                     },
                 ));
             }
+            // 切入 Error 态前同步清空 pending，保持状态机与待安装句柄严格一致。
+            replace_pending(&state, None);
             let message = if raw.contains("Could not fetch a valid release JSON") {
                 "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into()
             } else {
@@ -288,9 +302,22 @@ pub async fn mesh_update_check(
             ));
         }
     };
-    let Some(update) = maybe_update else {
-        replace_pending(&state, None);
-        return Ok(publish(&app, &state, UpdateStateDto::UpToDate { current }));
+    let (update, winning_prefix) = match outcome {
+        ProbeOutcome::Found {
+            release,
+            winning_prefix,
+        } => (release, winning_prefix),
+        ProbeOutcome::UpToDate { official_error } => {
+            // 若仅镜像返回无更新且官方源探测失败，保留已验证的 Ready 或 Available 避免陈旧镜像误清空。
+            if official_error.is_some()
+                && let Some(restored) =
+                    restore_state_on_degraded_up_to_date(current.clone(), existing_pending)
+            {
+                return Ok(publish(&app, &state, restored));
+            }
+            replace_pending(&state, None);
+            return Ok(publish(&app, &state, UpdateStateDto::UpToDate { current }));
+        }
     };
 
     let version = update.version.clone();
@@ -332,11 +359,10 @@ pub async fn mesh_update_install(
     state: State<'_, UpdaterState>,
     desktop: State<'_, DesktopState>,
 ) -> Result<Option<String>, ErrorPayload> {
-    schedule::preempt_silent_task(&app).await;
-    let Some(_guard) = state.try_lock_operation() else {
-        return Ok(None);
+    let Some(_guard) = schedule::acquire_manual_operation(&app, &state).await else {
+        return Err(updater_busy_error());
     };
-    let current = app.package_info().version.to_string();
+    let current = app_version(&app);
     let Some(PendingUpdate {
         mut update,
         winning_prefix,
@@ -357,7 +383,7 @@ pub async fn mesh_update_install(
             ready_file: cached,
         }));
     };
-    if let Err(msg) = check_install_location_writable() {
+    if let Err(msg) = check_install_location_writable().await {
         restore(update, ready_file);
         return Err(fail(&app, &state, current, ErrorCode::Storage, msg));
     }
@@ -375,7 +401,7 @@ pub async fn mesh_update_install(
 
     let version = update.version.clone();
     let dir = app.path().app_data_dir().ok();
-    let cfg = load_config_in_dir(dir.as_deref()).await;
+    let cfg = load_update_config(&app).await;
     let proxy = system_proxy_url();
     let bytes = match load_or_download_bytes(
         DownloadContext {
@@ -407,139 +433,25 @@ pub async fn mesh_update_install(
             version: version.clone(),
         },
     );
-    // 停机、安装与重启期间持闸门阻止 mesh_start_local_hub 复活旧版 Hub；失败时自动释放回滚。
-    #[cfg(windows)]
-    let mut gate = Some(desktop.local_hub.enter_update_gate());
-    #[cfg(not(windows))]
-    let gate = Some(desktop.local_hub.enter_update_gate());
-    // 非 Windows 在替换磁盘安装包前先预解析内嵌 Hub 二进制与复用态 PID，避免覆盖后路径失效。
-    #[cfg(not(windows))]
-    let stop_plan = desktop.local_hub.prepare_embedded_stop().await;
-
-    #[cfg(windows)]
-    let (restored_update, installed) = {
-        let stopped = desktop.local_hub.stop_embedded_for_update().await;
-        let resume_local_hub = matches!(stopped, Ok(true));
-        let record_dir = dir.clone();
-        let current_ver = current.clone();
-        let target_ver = version.clone();
-        install_on_windows(
-            stopped,
-            update,
-            |u| async move {
-                let prev_record = load_install_record_in_dir(record_dir.as_deref()).await;
-                if let Err(err) = InstallRecord::record_attempt_in_dir(
-                    record_dir.as_deref(),
-                    &current_ver,
-                    &target_ver,
-                    now_unix_ms(),
-                    resume_local_hub,
-                )
-                .await
-                {
-                    tracing::warn!(error = %err, "写入更新安装记录失败，继续执行安装");
-                }
-                let (returned, res) = install_blocking(u, bytes).await;
-                if res.is_err() {
-                    restore_install_record_in_dir(record_dir.as_deref(), prev_record.as_ref())
-                        .await;
-                }
-                (returned, res)
-            },
-            || {
-                gate.take();
-            },
-            || desktop.local_hub.start(),
-        )
-        .await
-    };
-    #[cfg(not(windows))]
-    let (restored_update, installed) = {
-        let (returned, res) = install_blocking(update, bytes).await;
-        (returned, res.map_err(|err| format!("安装更新失败: {err}")))
-    };
-    if let Err(message) = installed {
-        drop(gate);
-        if !should_keep_cache_after_install_error(&message) {
-            remove_cache_file(ready_file.take());
-        }
+    if let Err((restored_update, message)) = execute_platform_install(
+        InstallParams {
+            local_hub: &desktop.local_hub,
+            app_data_dir: dir.as_deref(),
+            current: &current,
+            version: &version,
+        },
+        update,
+        bytes,
+        &mut ready_file,
+    )
+    .await
+    {
         if let Some(u) = restored_update {
-            restore(u, ready_file);
+            restore(*u, ready_file);
         }
         return Err(fail(&app, &state, current, ErrorCode::Storage, message));
     }
-    remove_cache_file(ready_file);
-    #[cfg(not(windows))]
-    {
-        let stopped = desktop.local_hub.stop_embedded_with_plan(stop_plan).await;
-        let resume_local_hub = matches!(stopped, Ok(true));
-        if let Err(err) = stopped {
-            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
-        }
-        if let Err(err) = InstallRecord::record_attempt_in_dir(
-            dir.as_deref(),
-            &current,
-            &version,
-            now_unix_ms(),
-            resume_local_hub,
-        )
-        .await
-        {
-            tracing::warn!(error = %err, "写入更新安装记录失败，继续重启");
-        }
-    }
-    if let Some(g) = gate {
-        g.commit();
-    }
     app.restart();
-}
-
-struct DownloadContext<'a> {
-    app: &'a AppHandle,
-    state: &'a UpdaterState,
-    current: &'a str,
-    version: &'a str,
-    winning_prefix: Option<&'a str>,
-    cfg: &'a UpdaterConfig,
-    proxy: Option<&'a Url>,
-}
-
-async fn load_or_download_bytes(
-    ctx: DownloadContext<'_>,
-    update: &mut Update,
-    ready_file: &mut Option<CachedUpdateFile>,
-) -> Result<Vec<u8>, String> {
-    if let Some(cached) = ready_file.as_ref() {
-        let cached_clone = cached.clone();
-        match tokio::task::spawn_blocking(move || read_verified_update_cache(&cached_clone)).await {
-            Ok(Some(bytes)) => return Ok(bytes),
-            _ => {
-                remove_cache_file(ready_file.take());
-            }
-        }
-    }
-    let current_owned = ctx.current.to_owned();
-    let version_owned = ctx.version.to_owned();
-    let bytes = download_update_bytes(update, ctx.winning_prefix, ctx.cfg, ctx.proxy, |percent| {
-        publish(
-            ctx.app,
-            ctx.state,
-            UpdateStateDto::Downloading {
-                current: current_owned.clone(),
-                version: version_owned.clone(),
-                percent,
-            },
-        );
-    })
-    .await?;
-    let Some(cache_dir) = update_cache_dir(ctx.app) else {
-        return Ok(bytes);
-    };
-    let (bytes, saved) = cache_downloaded_bytes(cache_dir, ctx.version.to_owned(), bytes).await;
-    if let Ok(cached) = saved {
-        *ready_file = Some(cached);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -557,5 +469,49 @@ mod tests {
         assert!(conf["plugins"]["updater"].get("endpoints").is_none());
         assert!(is_configured());
         Ok(())
+    }
+
+    #[test]
+    fn degraded_up_to_date_skips_timestamp_and_preserves_available_or_ready() {
+        assert!(should_record_check_timestamp(&ProbeOutcome::Found {
+            release: (),
+            winning_prefix: None,
+        }));
+        assert!(should_record_check_timestamp::<()>(
+            &ProbeOutcome::UpToDate {
+                official_error: None,
+            }
+        ));
+        assert!(!should_record_check_timestamp::<()>(
+            &ProbeOutcome::UpToDate {
+                official_error: Some("timeout".into()),
+            }
+        ));
+
+        let avail = restore_state_on_degraded_up_to_date(
+            "0.8.0".into(),
+            Some(PendingSummary {
+                ready: false,
+                version: "0.9.0".into(),
+                notes: Some("n".into()),
+            }),
+        );
+        assert!(matches!(
+            avail,
+            Some(UpdateStateDto::Available { ref version, .. }) if version == "0.9.0"
+        ));
+        let ready = restore_state_on_degraded_up_to_date(
+            "0.8.0".into(),
+            Some(PendingSummary {
+                ready: true,
+                version: "0.9.0".into(),
+                notes: None,
+            }),
+        );
+        assert!(matches!(
+            ready,
+            Some(UpdateStateDto::Ready { ref version, .. }) if version == "0.9.0"
+        ));
+        assert!(restore_state_on_degraded_up_to_date("0.8.0".into(), None).is_none());
     }
 }

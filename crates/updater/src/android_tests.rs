@@ -44,20 +44,36 @@ async fn cleanup_compares_apks_without_build_metadata() {
 #[test]
 fn mirror_client_fast_fails_redirect_to_github_host() {
     let same_mirror = Url::parse("https://mirror.example.com/asset.apk").unwrap();
+    let mirror_alt_port = Url::parse("https://mirror.example.com:8443/asset.apk").unwrap();
+    let mirror_user = Url::parse("https://u:p@mirror.example.com/asset.apk").unwrap();
     let gh = Url::parse("https://objects.githubusercontent.com/asset.apk").unwrap();
+    let gh_alt_port = Url::parse("https://objects.githubusercontent.com:8443/asset.apk").unwrap();
+    let gh_user = Url::parse("https://user@objects.githubusercontent.com/asset.apk").unwrap();
+    let gh_pass = Url::parse("https://:pass@objects.githubusercontent.com/asset.apk").unwrap();
     let evil = Url::parse("https://evil.example/asset.apk").unwrap();
     let insecure = Url::parse("http://mirror.example.com/asset.apk").unwrap();
-    assert!(decide_redirect(Some("mirror.example.com"), &same_mirror, 0).is_ok());
-    assert!(decide_redirect(Some("mirror.example.com"), &gh, 0).is_err());
-    assert!(decide_redirect(Some("mirror.example.com"), &evil, 0).is_err());
-    assert!(decide_redirect(Some("mirror.example.com"), &insecure, 0).is_err());
+
+    let default_mirror = Some(("mirror.example.com", Some(443)));
+    let custom_port_mirror = Some(("mirror.example.com", Some(8443)));
+    assert!(decide_redirect(default_mirror, &same_mirror, 0).is_ok());
+    assert!(decide_redirect(default_mirror, &mirror_alt_port, 0).is_err());
+    assert!(decide_redirect(custom_port_mirror, &mirror_alt_port, 0).is_ok());
+    assert!(decide_redirect(custom_port_mirror, &same_mirror, 0).is_err());
+    assert!(decide_redirect(default_mirror, &mirror_user, 0).is_err());
+    assert!(decide_redirect(default_mirror, &gh, 0).is_err());
+    assert!(decide_redirect(default_mirror, &evil, 0).is_err());
+    assert!(decide_redirect(default_mirror, &insecure, 0).is_err());
+
     assert!(decide_redirect(None, &gh, 0).is_ok());
+    assert!(decide_redirect(None, &gh_alt_port, 0).is_err());
+    assert!(decide_redirect(None, &gh_user, 0).is_err());
+    assert!(decide_redirect(None, &gh_pass, 0).is_err());
     assert!(decide_redirect(None, &evil, 0).is_err());
     assert!(decide_redirect(None, &gh, MAX_REDIRECTS).is_err());
 }
 
 #[tokio::test]
-async fn download_emits_100_percent_before_persist_when_size_unknown() {
+async fn download_emits_100_percent_after_persist_when_size_unknown() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -102,12 +118,12 @@ async fn download_emits_100_percent_before_persist_when_size_unknown() {
     .await
     .expect("本机下载超时");
     assert!(result.is_ok());
-    assert_eq!(progress.last().copied(), Some(100));
+    assert_eq!(progress, [0, 100]);
     tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
 }
 
 #[tokio::test]
-async fn failed_rename_removes_verified_part() {
+async fn failed_rename_removes_verified_part_and_never_emits_100() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -141,13 +157,19 @@ async fn failed_rename_removes_verified_part() {
             .expect("返回安装包");
     };
     let cfg = UpdaterConfig::default();
-    let download = download_verified_apk(&release, "1.2.3", &cfg, &dir, |_| {});
+    let mut progress = Vec::new();
+    let download = download_verified_apk(&release, "1.2.3", &cfg, &dir, |pct| progress.push(pct));
     let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(serve, download)
     })
     .await
     .expect("本机下载超时");
     assert!(result.expect_err("应落盘失败").contains("落盘安装包失败"));
+    assert!(
+        !progress.contains(&100),
+        "落盘失败前绝不能提前上报 100% 完成进度: {progress:?}"
+    );
+    assert_eq!(progress, [0, 99]);
     assert!(target.is_dir(), "不能误删原目标");
     let mut entries = tokio::fs::read_dir(&dir).await.expect("列出目录");
     while let Some(entry) = entries.next_entry().await.expect("读取项") {
@@ -191,9 +213,11 @@ async fn apk_download_future_reuses_verified_cache_with_bounded_size() {
 }
 
 #[test]
-fn non_newer_mirror_manifest_continues_probing_while_direct_stops() {
-    assert!(should_probe_next_after_non_newer(Some(
-        "https://mirror.example.com/"
-    )));
-    assert!(!should_probe_next_after_non_newer(None));
+fn shared_rustls_config_is_cached_across_calls() {
+    let first = shared_rustls_config().expect("首次构造共享 TLS 配置");
+    let second = shared_rustls_config().expect("复用共享 TLS 配置");
+    assert!(
+        Arc::ptr_eq(first.crypto_provider(), second.crypto_provider()),
+        "共享 ClientConfig 必须经 OnceLock 缓存复用而非每次重建"
+    );
 }

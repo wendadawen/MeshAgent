@@ -221,11 +221,17 @@ impl WindowStateManager {
         })
     }
 
+    /// 窗口销毁时标记未恢复态，防止重建窗口完成恢复前被中间态事件覆盖几何。
+    pub fn mark_unrestored(&self) {
+        self.restored.store(false, Ordering::SeqCst);
+    }
+
     /// 恢复主窗口几何尺寸与位置（冷启动或窗口重建后调用）：
-    /// 1. 先同步匹配主题的背景色降低首帧闪白；
+    /// 1. 先复位恢复标记并同步匹配主题的背景色降低首帧闪白；
     /// 2. 在隐藏态设置目标位置与尺寸，跨屏触发外框/DPI 变化时以目标屏真实外框复核一次；
     /// 3. 显示窗口后再按需 `maximize()`，避免部分平台隐藏态最大化忽略普通尺寸或提前显窗。
     pub fn restore(&self, window: &WebviewWindow) {
+        self.restored.store(false, Ordering::SeqCst);
         apply_theme_background(window);
         let space = CoordSpace::current();
         let monitors: Vec<WorkArea> = window

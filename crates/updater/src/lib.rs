@@ -1,10 +1,11 @@
 //! 客户端统一更新核心引擎（桌面端与移动端共用）。
 //!
-//! 统一维护更新源路由、配置持久化、minisign 公钥验签、semver 比较与 Android APK 安全下载，
-//! 彻底消除双端更新路由漂移与 Kotlin 手搓校验。
+//! 默认提供跨端共用的更新源路由、探测状态机、状态容器与配置持久化；
+//! 按特性分别启用桌面端安装防循环记录（`desktop`）与 Android 清单验签/安全下载（`android`）。
 
 #[cfg(feature = "android")]
 mod android;
+#[cfg(feature = "desktop")]
 mod install_record;
 mod mirror;
 mod state;
@@ -18,21 +19,17 @@ use serde::{Deserialize, Serialize};
 pub use android::{
     VerifiedAndroidRelease, check_android_update, cleanup_stale_apks, download_verified_apk,
 };
+#[cfg(feature = "desktop")]
 pub use install_record::{
     INSTALL_GRACE_MS, InstallRecord, InstallRecordOutcome, MAX_AUTO_INSTALL_ATTEMPTS,
     evaluate_install_record_in_dir, format_suppressed_message, is_version_suppressed,
-    load_install_record_in_dir, now_unix_ms, record_install_attempt_in_dir,
-    restore_install_record_in_dir,
+    load_install_record_in_dir, now_unix_ms, restore_install_record_in_dir,
 };
 pub use mirror::{
-    MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, is_allowed_endpoint_download, should_probe_next_after_non_newer,
-    system_proxy_url,
+    MirrorMode, ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
+    build_download_attempts, is_allowed_endpoint_download, probe_check_attempts, system_proxy_url,
 };
-pub use state::{
-    ConfigError, UpdateBridgeEvent, UpdaterCore, apply_config_in_dir, load_config_in_dir,
-    read_config_dto,
-};
+pub use state::{UpdaterCore, apply_config_in_dir, load_config_in_dir};
 pub use util::{download_progress_pct, is_same_version};
 
 /// 跨端统一的更新包缓存子目录名（桌面端与移动端共用，避免目录名漂移）。
@@ -47,6 +44,7 @@ pub fn github_repo() -> &'static str {
 }
 
 /// 桌面端默认更新清单地址（与 `github_repo()` 共享单一真源，避免双端仓库配置漂移）。
+#[cfg(feature = "desktop")]
 pub fn desktop_default_endpoint() -> Result<url::Url, String> {
     url::Url::parse(&format!(
         "https://github.com/{}/releases/latest/download/latest.json",

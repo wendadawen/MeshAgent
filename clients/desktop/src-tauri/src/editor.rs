@@ -124,7 +124,7 @@ fn resolve_target(root: Option<&Path>, file_path: Option<&str>) -> Result<PathBu
             .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "当前会话未绑定项目目录"))?;
         if !Path::new(raw)
             .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
         {
             return Err(ErrorPayload::new(
                 ErrorCode::Forbidden,
@@ -266,7 +266,13 @@ mod tests {
                 .unwrap()
                 .is_file()
         );
+        assert!(
+            resolve_target(Some(root), Some("./Cargo.toml"))
+                .unwrap()
+                .is_file()
+        );
         assert!(resolve_target(Some(root), Some("../package.json")).is_err());
+        assert!(resolve_target(Some(root), Some("./../package.json")).is_err());
         assert!(resolve_target(Some(root), Some("missing-file")).is_err());
         assert!(resolve_target(None, None).is_err());
 

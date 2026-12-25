@@ -428,10 +428,7 @@ fn equal_paths(left: &Path, right: &Path, ignore_case: bool) -> bool {
     if !ignore_case {
         return left == right;
     }
-    let normalize = |p: &Path| {
-        let raw = p.to_string_lossy();
-        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
-    };
+    let normalize = |p: &Path| crate::commands::strip_windows_verbatim_str(&p.to_string_lossy());
     normalize(left).eq_ignore_ascii_case(&normalize(right))
 }
 
@@ -545,6 +542,11 @@ mod tests {
         assert!(equal_paths(
             Path::new(r"\\?\C:\Program Files\MeshAgent\MESH-SERVER.EXE"),
             Path::new(r"C:\program files\meshagent\mesh-server.exe"),
+            true
+        ));
+        assert!(equal_paths(
+            Path::new(r"\\?\UNC\fileserver\share\MeshAgent\MESH-SERVER.EXE"),
+            Path::new(r"\\fileserver\share\meshagent\mesh-server.exe"),
             true
         ));
         assert!(!equal_paths(

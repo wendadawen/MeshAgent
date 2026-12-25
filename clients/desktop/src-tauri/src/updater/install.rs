@@ -1,44 +1,186 @@
-//! 桌面端更新安装包落地执行、安装失败缓存/记录回滚与 Windows 停服恢复编排。
+//! 桌面端更新安装包落地执行、安装失败缓存/记录回滚与跨平台内嵌 Hub 停服编排。
 
-use mesh_updater::should_probe_next_after_non_newer;
+use std::path::Path;
+
+use mesh_updater::{InstallRecord, UpdateStateDto, UpdaterConfig, now_unix_ms};
+#[cfg(windows)]
+use mesh_updater::{load_install_record_in_dir, restore_install_record_in_dir};
+use tauri::{AppHandle, Url};
 use tauri_plugin_updater::Update;
 
-/// 逐源探测更新清单：镜像源若返回旧版缓存（`Ok(None)`），按 `should_probe_next_after_non_newer` 继续探测后续源与直连，防止陈旧镜像冻结更新。
-pub(super) async fn probe_check_attempts<T, F, Fut>(
-    attempts: Vec<(Option<String>, bool)>,
-    mut probe: F,
-) -> Result<(Option<T>, Option<String>), String>
-where
-    F: FnMut(Option<String>, bool) -> Fut,
-    Fut: Future<Output = Result<Option<T>, String>>,
-{
-    let mut saw_non_newer = false;
-    let mut last_error: Option<String> = None;
-    for (prefix, use_proxy) in attempts {
-        match probe(prefix.clone(), use_proxy).await {
-            Ok(Some(found)) => return Ok((Some(found), prefix)),
-            Ok(None) => {
-                saw_non_newer = true;
-                if should_probe_next_after_non_newer(prefix.as_deref()) {
-                    tracing::debug!(prefix = ?prefix, "镜像源未返回更新版本，继续探测后续源或直连");
-                    continue;
-                }
-                return Ok((None, prefix));
-            }
-            Err(err) => {
-                tracing::debug!(prefix = ?prefix, error = %err, "检查更新尝试失败");
-                last_error = Some(err);
+use super::cache::{
+    CachedUpdateFile, cache_downloaded_bytes, read_verified_update_cache, remove_cache_file,
+};
+use super::{UpdaterState, download_update_bytes, publish};
+use crate::local_hub::LocalHub;
+use crate::tauri_shared::update_cache_dir;
+
+pub(super) struct DownloadContext<'a> {
+    pub(super) app: &'a AppHandle,
+    pub(super) state: &'a UpdaterState,
+    pub(super) current: &'a str,
+    pub(super) version: &'a str,
+    pub(super) winning_prefix: Option<&'a str>,
+    pub(super) cfg: &'a UpdaterConfig,
+    pub(super) proxy: Option<&'a Url>,
+}
+
+/// 优先读取经 SHA-256 核验的本地预下载缓存，缓存未命中或损坏时流式下载并落盘缓存。
+pub(super) async fn load_or_download_bytes(
+    ctx: DownloadContext<'_>,
+    update: &mut Update,
+    ready_file: &mut Option<CachedUpdateFile>,
+) -> Result<Vec<u8>, String> {
+    if let Some(cached) = ready_file.as_ref() {
+        let cached_clone = cached.clone();
+        match tokio::task::spawn_blocking(move || read_verified_update_cache(&cached_clone)).await {
+            Ok(Some(bytes)) => return Ok(bytes),
+            _ => {
+                remove_cache_file(ready_file.take());
             }
         }
     }
-    if saw_non_newer {
-        return Ok((None, None));
+    let current_owned = ctx.current.to_owned();
+    let version_owned = ctx.version.to_owned();
+    let bytes = download_update_bytes(update, ctx.winning_prefix, ctx.cfg, ctx.proxy, |percent| {
+        publish(
+            ctx.app,
+            ctx.state,
+            UpdateStateDto::Downloading {
+                current: current_owned.clone(),
+                version: version_owned.clone(),
+                percent,
+            },
+        );
+    })
+    .await?;
+    let Some(cache_dir) = update_cache_dir(ctx.app) else {
+        return Ok(bytes);
+    };
+    let (bytes, saved) = cache_downloaded_bytes(cache_dir, ctx.version.to_owned(), bytes).await;
+    finalize_cached_bytes(bytes, saved, ready_file)
+}
+
+/// 校验落盘缓存后的内存字节非空：磁盘写缓存失败且内存完整时降级继续安装；
+/// 若阻塞任务 `JoinError` 返回空 Vec 则立即失败，绝不把空切片交给安装器。
+fn finalize_cached_bytes(
+    bytes: Vec<u8>,
+    saved: Result<CachedUpdateFile, String>,
+    ready_file: &mut Option<CachedUpdateFile>,
+) -> Result<Vec<u8>, String> {
+    match saved {
+        Ok(cached) => *ready_file = Some(cached),
+        Err(err) if bytes.is_empty() => return Err(err),
+        Err(err) => tracing::warn!(error = %err, "写入更新缓存失败，继续使用内存安装包"),
     }
-    Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
+    if bytes.is_empty() {
+        return Err("下载的更新包内容为空".into());
+    }
+    Ok(bytes)
+}
+
+pub(super) struct InstallParams<'a> {
+    pub(super) local_hub: &'a LocalHub,
+    pub(super) app_data_dir: Option<&'a Path>,
+    pub(super) current: &'a str,
+    pub(super) version: &'a str,
+}
+
+/// 在更新闸门保护下执行平台覆盖安装、内嵌 Hub 停服与安装记录落盘；
+/// 成功时保持闸门锁闭直至进程重启，失败时自动释放闸门、按策略清理或保留缓存并返回可恢复的 `Update` 句柄。
+pub(super) async fn execute_platform_install(
+    params: InstallParams<'_>,
+    update: Update,
+    bytes: Vec<u8>,
+    ready_file: &mut Option<CachedUpdateFile>,
+) -> Result<(), (Option<Box<Update>>, String)> {
+    // 停机、安装与重启期间持闸门阻止 mesh_start_local_hub 复活旧版 Hub；失败时自动释放回滚。
+    #[cfg(windows)]
+    let mut gate = Some(params.local_hub.enter_update_gate());
+    #[cfg(not(windows))]
+    let gate = Some(params.local_hub.enter_update_gate());
+    // 非 Windows 在替换磁盘安装包前先预解析内嵌 Hub 二进制与复用态 PID，避免覆盖后路径失效。
+    #[cfg(not(windows))]
+    let stop_plan = params.local_hub.prepare_embedded_stop().await;
+
+    #[cfg(windows)]
+    let (restored_update, installed) = {
+        let stopped = params.local_hub.stop_embedded_for_update().await;
+        let resume_local_hub = matches!(stopped, Ok(true));
+        let record_dir = params.app_data_dir.map(Path::to_path_buf);
+        let current_ver = params.current.to_owned();
+        let target_ver = params.version.to_owned();
+        install_on_windows(
+            stopped,
+            update,
+            |u| async move {
+                let prev_record = load_install_record_in_dir(record_dir.as_deref()).await;
+                if let Err(err) = InstallRecord::record_attempt_in_dir(
+                    record_dir.as_deref(),
+                    &current_ver,
+                    &target_ver,
+                    now_unix_ms(),
+                    resume_local_hub,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "写入更新安装记录失败，继续执行安装");
+                }
+                let (returned, res) = install_blocking(u, bytes).await;
+                if res.is_err() {
+                    restore_install_record_in_dir(record_dir.as_deref(), prev_record.as_ref())
+                        .await;
+                }
+                (returned, res)
+            },
+            || {
+                gate.take();
+            },
+            || params.local_hub.start(),
+        )
+        .await
+    };
+    #[cfg(not(windows))]
+    let (restored_update, installed) = {
+        let (returned, res) = install_blocking(update, bytes).await;
+        (returned, res.map_err(|err| format!("安装更新失败: {err}")))
+    };
+
+    if let Err(message) = installed {
+        drop(gate);
+        if !should_keep_cache_after_install_error(&message) {
+            remove_cache_file(ready_file.take());
+        }
+        return Err((restored_update.map(Box::new), message));
+    }
+    remove_cache_file(ready_file.take());
+    #[cfg(not(windows))]
+    {
+        let stopped = params.local_hub.stop_embedded_with_plan(stop_plan).await;
+        let resume_local_hub = matches!(stopped, Ok(true));
+        if let Err(err) = stopped {
+            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+        }
+        if let Err(err) = InstallRecord::record_attempt_in_dir(
+            params.app_data_dir,
+            params.current,
+            params.version,
+            now_unix_ms(),
+            resume_local_hub,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "写入更新安装记录失败，继续重启");
+        }
+    }
+    if let Some(g) = gate {
+        g.commit();
+    }
+    Ok(())
 }
 
 /// 安装失败时默认清理磁盘缓存以防坏包永久锁死重试；仅对明确与安装包完整性无关的只读卷或用户取消场景保留缓存。
-pub(super) fn should_keep_cache_after_install_error(message: &str) -> bool {
+fn should_keep_cache_after_install_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     message.contains("只读磁盘映像")
         || message.contains("App Translocation")
@@ -48,10 +190,7 @@ pub(super) fn should_keep_cache_after_install_error(message: &str) -> bool {
         || lower.contains("aborted")
 }
 
-pub(super) async fn install_blocking(
-    update: Update,
-    bytes: Vec<u8>,
-) -> (Option<Update>, Result<(), String>) {
+async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Result<(), String>) {
     match tokio::task::spawn_blocking(move || {
         let res = update.install(&bytes).map_err(|err| err.to_string());
         (update, res)
@@ -64,7 +203,7 @@ pub(super) async fn install_blocking(
 }
 
 #[cfg(any(windows, test))]
-pub(super) async fn install_on_windows<T, IFut, RFut>(
+async fn install_on_windows<T, IFut, RFut>(
     stopped: Result<bool, String>,
     update: T,
     install: impl FnOnce(T) -> IFut,
@@ -96,37 +235,33 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{install_on_windows, probe_check_attempts, should_keep_cache_after_install_error};
-    use mesh_updater::{
-        load_install_record_in_dir, record_install_attempt_in_dir, restore_install_record_in_dir,
+    use super::{
+        CachedUpdateFile, finalize_cached_bytes, install_on_windows,
+        should_keep_cache_after_install_error,
     };
+    use mesh_updater::{InstallRecord, load_install_record_in_dir, restore_install_record_in_dir};
 
-    #[tokio::test]
-    async fn stale_mirror_non_newer_probes_next_source_until_direct() -> Result<(), String> {
-        let attempts = vec![
-            (Some("https://mirror-a.example.com/".into()), false),
-            (Some("https://mirror-b.example.com/".into()), false),
-            (None, false),
-        ];
-        let mut visited = Vec::new();
-        let (found, winner) = probe_check_attempts(attempts.clone(), |prefix, _| {
-            visited.push(prefix.clone());
-            async move {
-                if prefix.is_some() {
-                    Ok(None)
-                } else {
-                    Ok(Some("0.9.0"))
-                }
-            }
-        })
-        .await?;
-        assert_eq!(found, Some("0.9.0"));
-        assert_eq!(winner, None);
-        assert_eq!(visited.len(), 3);
+    #[test]
+    fn finalize_cached_bytes_rejects_empty_vec_from_join_error_and_keeps_valid_fallback() {
+        let mut ready = None;
+        let err = finalize_cached_bytes(Vec::new(), Err("写入更新缓存任务异常".into()), &mut ready);
+        assert!(matches!(err, Err(msg) if msg.contains("写入更新缓存任务异常")));
+        assert!(ready.is_none());
 
-        let (none, _) = probe_check_attempts(attempts, |_, _| async { Ok(None::<&str>) }).await?;
-        assert_eq!(none, None);
-        Ok(())
+        let empty_ok = finalize_cached_bytes(
+            Vec::new(),
+            Ok(CachedUpdateFile {
+                path: std::path::PathBuf::from("unused"),
+                sha256: [0; 32],
+            }),
+            &mut ready,
+        );
+        assert!(empty_ok.is_err());
+
+        ready = None;
+        let fallback = finalize_cached_bytes(b"pkg".to_vec(), Err("磁盘已满".into()), &mut ready);
+        assert_eq!(fallback, Ok(b"pkg".to_vec()));
+        assert!(ready.is_none());
     }
 
     #[test]
@@ -149,14 +284,18 @@ mod tests {
     async fn restore_install_record_rolls_back_only_current_attempt() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         // 无历史记录时，失败回滚应清空记录。
-        record_install_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 1_000).await?;
+        InstallRecord::record_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 1_000, false)
+            .await?;
         restore_install_record_in_dir(Some(dir.path()), None).await;
         assert!(load_install_record_in_dir(Some(dir.path())).await.is_none());
 
         // 存在历史 attempts=1 记录时，本轮递增至 2 后失败应回滚回 attempts=1 且保留原时间戳。
-        let prev = record_install_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 1_000).await?;
+        let prev =
+            InstallRecord::record_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 1_000, false)
+                .await?;
         let bumped =
-            record_install_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 2_000).await?;
+            InstallRecord::record_attempt_in_dir(Some(dir.path()), "0.7.0", "0.8.0", 2_000, false)
+                .await?;
         assert_eq!(bumped.attempts, 2);
         restore_install_record_in_dir(Some(dir.path()), Some(&prev)).await;
         let restored = load_install_record_in_dir(Some(dir.path()))

@@ -4,7 +4,9 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -30,6 +32,8 @@ function copyFileIfChanged(srcPath, destPath) {
 
 const SKIP_DUP_RUST_START = "// MESHAGENT_SKIP_DUP_RUST";
 const SKIP_DUP_RUST_END = "// MESHAGENT_SKIP_DUP_RUST_END";
+const SKIP_DUP_RUST_START_RE = /^\/\/ MESHAGENT_SKIP_DUP_RUST\r?$/m;
+const SKIP_DUP_RUST_END_RE = /^\/\/ MESHAGENT_SKIP_DUP_RUST_END\r?$/m;
 const RELEASE_MINIFY_EXPR =
   'providers.environmentVariable("MESH_ANDROID_MINIFY").orNull == "1"';
 
@@ -82,18 +86,19 @@ const FILE_PROVIDER_XML = `        <provider
                 android:resource="@xml/apk_update_paths" />
         </provider>`;
 
-function upsertActivityAttr(tag, attr, value) {
+function upsertTagAttr(tag, tagName, attr, value, indent) {
   const escaped = attr.replace(":", "\\:");
   const pattern = new RegExp(`${escaped}="[^"]*"`);
   if (pattern.test(tag)) {
     return tag.replace(pattern, `${attr}="${value}"`);
   }
-  return tag.replace("<activity", `<activity\n            ${attr}="${value}"`);
+  return tag.replace(`<${tagName}`, `<${tagName}\n${indent}${attr}="${value}"`);
 }
 
 export function patchManifestXml(rawXml) {
   let xml = rawXml;
-  if (!xml.includes("<application") || !xml.includes("</application>")) {
+  const applicationRe = /<application\b[^>]*>/s;
+  if (!applicationRe.test(xml) || !xml.includes("</application>")) {
     throw new Error(
       "patch-android-manifest: AndroidManifest.xml 缺少 <application> 标签",
     );
@@ -103,18 +108,28 @@ export function patchManifestXml(rawXml) {
     const inserted = additions.map((line) => `    ${line}`).join("\n");
     xml = xml.replace("<application", `${inserted}\n    <application`);
   }
-  xml = xml.replace(
-    /<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s,
-    (tag) => {
-      let next = upsertActivityAttr(
-        tag,
-        "android:windowSoftInputMode",
-        "adjustResize",
-      );
-      next = upsertActivityAttr(next, "android:launchMode", "singleTop");
-      return next;
-    },
-  );
+  xml = xml.replace(applicationRe, (tag) => {
+    let next = upsertTagAttr(tag, "application", "android:allowBackup", "false", "        ");
+    next = upsertTagAttr(next, "application", "android:fullBackupContent", "false", "        ");
+    return next;
+  });
+  const mainActivityRe = /<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s;
+  if (!mainActivityRe.test(xml)) {
+    throw new Error(
+      'patch-android-manifest: AndroidManifest.xml 缺少 android:name=".MainActivity" 的 <activity> 标签',
+    );
+  }
+  xml = xml.replace(mainActivityRe, (tag) => {
+    let next = upsertTagAttr(
+      tag,
+      "activity",
+      "android:windowSoftInputMode",
+      "adjustResize",
+      "            ",
+    );
+    next = upsertTagAttr(next, "activity", "android:launchMode", "singleTop", "            ");
+    return next;
+  });
   const appComponents = [];
   if (!xml.includes('android:name=".ApkUpdateFileProvider"')) {
     appComponents.push(FILE_PROVIDER_XML);
@@ -133,20 +148,28 @@ export function patchManifestXml(rawXml) {
 
 export function patchBuildGradleKts(rawSource) {
   // 业务逻辑全部在 Rust 与 WebView 中，默认关闭 R8 全量字节码裁剪（节省约 40-50s），需要时可通过 MESH_ANDROID_MINIFY=1 开启。
-  let source = rawSource.replace(
-    /optimization\s*\{\s*enable\s*=\s*true\s*\}/,
-    `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
-  );
-  const startIdx = source.indexOf(SKIP_DUP_RUST_START);
-  const endIdx = source.indexOf(SKIP_DUP_RUST_END);
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    return (
-      source.slice(0, startIdx) +
-      SKIP_DUP_RUST_BLOCK +
-      source.slice(endIdx + SKIP_DUP_RUST_END.length)
+  const optimizationRe = /optimization\s*\{\s*enable\s*=\s*true\s*\}/;
+  let source = rawSource;
+  if (optimizationRe.test(source)) {
+    source = source.replace(
+      optimizationRe,
+      `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
+    );
+  } else if (!source.includes(RELEASE_MINIFY_EXPR)) {
+    throw new Error(
+      "patch-android-manifest: build.gradle.kts 缺少预期的 optimization { enable = true } 配置块",
     );
   }
-  if (startIdx !== -1 || endIdx !== -1) {
+  const startMatch = SKIP_DUP_RUST_START_RE.exec(source);
+  const endMatch = SKIP_DUP_RUST_END_RE.exec(source);
+  if (startMatch && endMatch && endMatch.index > startMatch.index) {
+    return (
+      source.slice(0, startMatch.index) +
+      SKIP_DUP_RUST_BLOCK +
+      source.slice(endMatch.index + endMatch[0].length)
+    );
+  }
+  if (startMatch || endMatch) {
     throw new Error(
       "patch-android-manifest: build.gradle.kts 跳过重复编译块标记不完整",
     );
@@ -184,25 +207,33 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
 
   const pkgDir = path.join(mainDir, "java", "dev", "meshagent", "mobile");
   mkdirSync(pkgDir, { recursive: true });
-  for (const name of [
-    "MainActivity.kt",
-    "ApkUpdateFileProvider.kt",
-    "AndroidBridgeDispatcher.kt",
-    "AndroidHostBridge.kt",
-    "KeepAliveService.kt",
-    "ApkUpdater.kt",
-  ]) {
+  const kotlinFiles = readdirSync(srcDir)
+    .filter((name) => name.endsWith(".kt"))
+    .sort();
+  if (!kotlinFiles.includes("MainActivity.kt")) {
+    throw new Error(
+      `patch-android-manifest: ${srcDir} 缺少入口文件 MainActivity.kt`,
+    );
+  }
+  const expectedKotlin = new Set(kotlinFiles);
+  for (const existing of readdirSync(pkgDir)) {
+    if (existing.endsWith(".kt") && !expectedKotlin.has(existing)) {
+      unlinkSync(path.join(pkgDir, existing));
+    }
+  }
+  for (const name of kotlinFiles) {
     copyFileIfChanged(path.join(srcDir, name), path.join(pkgDir, name));
   }
   const mainActivityPath = path.join(pkgDir, "MainActivity.kt");
 
   const buildGradlePath = path.join(androidGenRoot, "app", "build.gradle.kts");
-  if (existsSync(buildGradlePath)) {
-    writeTextIfChanged(
-      buildGradlePath,
-      patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")),
-    );
+  if (!existsSync(buildGradlePath)) {
+    throw new Error(`patch-android-manifest: 找不到 ${buildGradlePath}`);
   }
+  writeTextIfChanged(
+    buildGradlePath,
+    patchBuildGradleKts(readFileSync(buildGradlePath, "utf8")),
+  );
   return { manifestPath, mainActivityPath, buildGradlePath, pkgDir, xmlDir };
 }
 

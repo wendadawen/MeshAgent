@@ -1,4 +1,4 @@
-//! 更新下载路由与地址校验：自动模式优先内置加速镜像并回落系统代理/直连，也支持纯直连与自定义 HTTPS 镜像。
+//! 更新下载路由、地址校验与逐源探测状态机：自动模式优先内置加速镜像并回落系统代理/直连，也支持纯直连与自定义 HTTPS 镜像。
 
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use crate::util::{cleanup_stale_tmps, save_json_atomic};
 const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
 
 /// 允许重写加速与重定向的 GitHub 官方主机白名单。
-pub const GITHUB_HOSTS: &[&str] = &[
+const GITHUB_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
@@ -29,8 +29,8 @@ pub enum MirrorMode {
     Custom,
 }
 
-/// 持久化在本地的更新配置。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// 持久化在本地并直接序列化给前端展示的更新配置。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterConfig {
     #[serde(default)]
@@ -55,23 +55,16 @@ impl Default for UpdaterConfig {
     }
 }
 
-/// 推给前端展示的更新配置快照。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdaterConfigDto {
-    pub mode: MirrorMode,
-    pub custom_url: String,
-    pub auto_check: bool,
-}
-
-impl UpdaterConfigDto {
-    pub fn from_config(cfg: &UpdaterConfig) -> Self {
-        Self {
-            mode: cfg.mode,
-            custom_url: cfg.custom_url.clone(),
-            auto_check: cfg.auto_check,
-        }
-    }
+/// 逐源探测更新清单的统一结果（桌面端与移动端共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome<T> {
+    /// 发现经校验的新版本及其优胜源前缀（`None` 表示官方直连或系统代理）。
+    Found {
+        release: T,
+        winning_prefix: Option<String>,
+    },
+    /// 未发现新版本；若仅镜像确认无更新但全部官方源探测失败，通过 `official_error` 保留官方源最后一次失败原因。
+    UpToDate { official_error: Option<String> },
 }
 
 /// 规范化自定义镜像前缀：仅接受干净的 HTTPS 前缀（无账号、查询串与片段）。
@@ -96,7 +89,7 @@ pub(crate) fn normalize_mirror_prefix(raw: &str) -> Option<String> {
 }
 
 /// 判断主机是否属于受信任的 GitHub 官方主机白名单。
-pub fn is_github_host(host: &str) -> bool {
+pub(crate) fn is_github_host(host: &str) -> bool {
     GITHUB_HOSTS.iter().any(|g| g.eq_ignore_ascii_case(host))
 }
 
@@ -186,9 +179,78 @@ pub fn is_allowed_endpoint_download(endpoints: &[Url], download_url: &Url) -> bo
 }
 
 /// 第三方镜像可能缓存旧版有效签名清单：返回非更新版本（`<= current`）时必须继续探测后续源或直连，
-/// 仅当官方直连源（`prefix.is_none()`）也确认无更新或全部源结束后才判定已最新（桌面端与移动端共用）。
-pub fn should_probe_next_after_non_newer(prefix: Option<&str>) -> bool {
+/// 仅当官方直连/代理源（`prefix.is_none()`）也确认无更新或全部源结束后才判定已最新。
+pub(crate) fn should_probe_next_after_non_newer(prefix: Option<&str>) -> bool {
     prefix.is_some()
+}
+
+/// 逐源探测更新清单（桌面端与移动端共用同一探测状态机）：
+/// - 任一源返回经校验的新版本（`Ok(Some(release))`）立即胜出；
+/// - 镜像源返回非更新版本（`Ok(None)`）时继续探测后续镜像与官方直连/代理源，防止陈旧镜像缓存冻结更新；
+/// - 官方源确认无更新时立即返回 `UpToDate { official_error: None }`；
+/// - 若仅镜像返回无更新且所有官方源探测失败，记录告警日志并在 `UpToDate { official_error: Some(err) }` 中显式传递失败原因，绝不静默吞错；
+/// - 若全部源均失败，返回最后一次错误。
+pub async fn probe_check_attempts<T, F, Fut>(
+    attempts: Vec<(Option<String>, bool)>,
+    mut probe: F,
+) -> Result<ProbeOutcome<T>, String>
+where
+    F: FnMut(Option<String>, bool) -> Fut,
+    Fut: Future<Output = Result<Option<T>, String>>,
+{
+    let mut saw_mirror_up_to_date = false;
+    let mut last_error: Option<String> = None;
+    let mut last_official_error: Option<String> = None;
+
+    for (prefix, use_proxy) in attempts {
+        let is_official = !should_probe_next_after_non_newer(prefix.as_deref());
+        match probe(prefix.clone(), use_proxy).await {
+            Ok(Some(release)) => {
+                return Ok(ProbeOutcome::Found {
+                    release,
+                    winning_prefix: prefix,
+                });
+            }
+            Ok(None) => {
+                if is_official {
+                    return Ok(ProbeOutcome::UpToDate {
+                        official_error: None,
+                    });
+                }
+                saw_mirror_up_to_date = true;
+                tracing::debug!(
+                    prefix = ?prefix,
+                    "镜像源未返回更新版本，继续探测后续源或官方直连以防陈旧缓存滞后"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    prefix = ?prefix,
+                    use_proxy,
+                    error = %err,
+                    "检查更新源探测失败"
+                );
+                if is_official {
+                    last_official_error = Some(err.clone());
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+
+    if saw_mirror_up_to_date {
+        if let Some(ref err) = last_official_error {
+            tracing::warn!(
+                error = %err,
+                "镜像源报告已是最新，但官方源探测失败，无法排除镜像缓存滞后"
+            );
+        }
+        return Ok(ProbeOutcome::UpToDate {
+            official_error: last_official_error,
+        });
+    }
+
+    Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
 }
 
 /// 仅对 GitHub 域名拼上加速镜像前缀，其余地址保持不变。
@@ -315,229 +377,5 @@ pub(crate) async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_valid_https_mirror_and_rejects_invalid() {
-        assert_eq!(
-            normalize_mirror_prefix(" https://mirror.example.com "),
-            Some("https://mirror.example.com/".into())
-        );
-        assert_eq!(normalize_mirror_prefix("http://insecure.example.com"), None);
-        assert_eq!(normalize_mirror_prefix("https://user:pw@example.com"), None);
-        assert_eq!(normalize_mirror_prefix("https://example.com?a=1"), None);
-    }
-
-    #[test]
-    fn applies_mirror_only_to_github_hosts() {
-        let gh = Url::parse(
-            "https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
-        )
-        .unwrap();
-        let rewritten = apply_mirror_prefix(Some("https://mirror.example.com"), &gh);
-        assert_eq!(
-            rewritten.as_str(),
-            "https://mirror.example.com/https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json"
-        );
-
-        let other = Url::parse("https://example.com/file.tar.gz").unwrap();
-        assert_eq!(
-            apply_mirror_prefix(Some("https://mirror.example.com"), &other),
-            other
-        );
-    }
-
-    #[test]
-    fn auto_mode_tries_builtin_mirrors_before_proxy_and_direct() {
-        let attempts = build_check_attempts(&UpdaterConfig::default(), true);
-        assert_eq!(
-            attempts,
-            vec![
-                (Some(BUILTIN_MIRRORS[0].into()), false),
-                (Some(BUILTIN_MIRRORS[1].into()), false),
-                (None, true),
-                (None, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
-        let orig = Url::parse(
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
-        )
-        .unwrap();
-        let attempts = build_download_attempts(
-            Some(BUILTIN_MIRRORS[1]),
-            &UpdaterConfig::default(),
-            true,
-            &orig,
-        );
-        assert_eq!(attempts.len(), 4);
-        assert!(attempts[0].0.as_str().starts_with(BUILTIN_MIRRORS[1]));
-        assert!(!attempts[0].2);
-        assert!(attempts[1].0.as_str().starts_with(BUILTIN_MIRRORS[0]));
-        assert!(!attempts[1].2);
-        assert_eq!(attempts[2].0, orig);
-        assert!(attempts[2].2);
-        assert_eq!(attempts[3].0, orig);
-        assert!(!attempts[3].2);
-    }
-
-    #[test]
-    fn previous_custom_mirror_cannot_reenter_after_config_change() {
-        for mode in [MirrorMode::Auto, MirrorMode::Direct, MirrorMode::Custom] {
-            let cfg = UpdaterConfig {
-                mode,
-                custom_url: "https://new.example/".into(),
-                ..Default::default()
-            };
-            assert_eq!(
-                build_route_attempts(Some("https://old.example/"), &cfg, true),
-                build_check_attempts(&cfg, true)
-            );
-        }
-    }
-
-    #[test]
-    fn release_asset_url_must_match_repository() {
-        let good = Url::parse(
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.3.14/MeshAgent.apk",
-        )
-        .unwrap();
-        assert!(is_allowed_release_asset("wendadawen/MeshAgent", &good));
-        let evil = Url::parse("https://github.com/evil/MeshAgent/releases/download/v0.3.14/a.apk")
-            .unwrap();
-        assert!(!is_allowed_release_asset("wendadawen/MeshAgent", &evil));
-    }
-
-    #[test]
-    fn endpoint_download_url_must_match_configured_release_repo() {
-        let endpoints = vec![
-            Url::parse(
-                "https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
-            )
-            .unwrap(),
-        ];
-        let tagged = Url::parse(
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
-        )
-        .unwrap();
-        let latest = Url::parse(
-            "https://github.com/wendadawen/MeshAgent/releases/latest/download/MeshAgent.app.tar.gz",
-        )
-        .unwrap();
-        assert!(is_allowed_endpoint_download(&endpoints, &tagged));
-        assert!(is_allowed_endpoint_download(&endpoints, &latest));
-
-        for rejected in [
-            "http://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
-            "https://github.com:8443/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
-            "http://127.0.0.1:8080/MeshAgent.app.tar.gz",
-            "https://evil.example/MeshAgent.app.tar.gz",
-            "https://github.com/evil/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
-            "https://github.com/wendadawen/MeshAgent/releases/download/../../evil/MeshAgent/a.tar.gz",
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/%2e%2e/a.tar.gz",
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz?next=%2e%2e",
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%2fa.tar.gz",
-            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%5ca.tar.gz",
-            r"https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir\a.tar.gz",
-            "https://user:pass@github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz",
-        ] {
-            let url = Url::parse(rejected).unwrap();
-            assert!(
-                !is_allowed_endpoint_download(&endpoints, &url),
-                "应拒绝非法更新下载地址: {rejected}"
-            );
-            assert!(
-                !is_allowed_release_asset("wendadawen/MeshAgent", &url),
-                "发布资产校验应拒绝非法地址: {rejected}"
-            );
-        }
-        assert!(
-            !is_allowed_release_asset("wendadawen/MeshAgent", &latest),
-            "发布资产接口不应放行 latest/download"
-        );
-        let upper_host = Url::parse(
-            "https://GITHUB.COM/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
-        )
-        .unwrap();
-        assert!(is_allowed_release_asset(
-            "wendadawen/MeshAgent",
-            &upper_host
-        ));
-        assert!(is_allowed_endpoint_download(&endpoints, &upper_host));
-        // 空端点或无效端点必须显式拒绝，绝不静默回落放行默认仓库。
-        assert!(!is_allowed_endpoint_download(&[], &tagged));
-        let non_gh = vec![Url::parse("https://example.com/latest.json").unwrap()];
-        assert!(!is_allowed_endpoint_download(&non_gh, &tagged));
-    }
-
-    #[test]
-    fn custom_mode_never_falls_back_to_builtin_mirrors_and_probe_policy_matches() {
-        let cfg = UpdaterConfig {
-            mode: MirrorMode::Custom,
-            custom_url: "https://my-mirror.example.com".into(),
-            auto_check: true,
-        };
-        assert_eq!(
-            build_check_attempts(&cfg, true),
-            vec![
-                (Some("https://my-mirror.example.com/".into()), false),
-                (None, true),
-                (None, false),
-            ]
-        );
-        assert!(should_probe_next_after_non_newer(Some(
-            "https://my-mirror.example.com/"
-        )));
-        assert!(!should_probe_next_after_non_newer(None));
-        let ep = crate::desktop_default_endpoint().expect("默认端点有效");
-        assert_eq!(
-            github_repo_from_endpoint(&ep).as_deref(),
-            Some(crate::github_repo())
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_save_config_writes_never_race_or_corrupt() {
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-updater-save-race-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let path = dir.join("updater.json");
-        let mut set = tokio::task::JoinSet::new();
-        for idx in 0..16u32 {
-            let p = path.clone();
-            set.spawn(async move {
-                let cfg = UpdaterConfig {
-                    mode: if idx % 2 == 0 {
-                        MirrorMode::Direct
-                    } else {
-                        MirrorMode::Custom
-                    },
-                    custom_url: format!("https://mirror-{idx}.example.com/"),
-                    auto_check: idx % 2 == 0,
-                };
-                save_config(&p, &cfg).await
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            res.unwrap().unwrap();
-        }
-        let raw = tokio::fs::read(&path).await.unwrap();
-        let parsed: UpdaterConfig = serde_json::from_slice(&raw).unwrap();
-        assert!(parsed.custom_url.starts_with("https://mirror-"));
-        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
-        let mut names = Vec::new();
-        while let Some(entry) = entries.next_entry().await.unwrap() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-        assert_eq!(names, vec!["updater.json"]);
-    }
-}
+#[path = "mirror_tests.rs"]
+mod tests;

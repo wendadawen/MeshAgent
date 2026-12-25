@@ -1,13 +1,12 @@
 //! MeshAgent 桌面原生壳（macOS / Windows / Linux）：极薄平台层，聚焦窗口管理、本地 Hub、外部编辑器与桌面通知/更新。
 
 pub mod commands;
-pub mod device;
 mod editor;
 mod file_saves;
 pub mod local_hub;
 pub mod notify;
 #[path = "../../../tauri_shared.rs"]
-mod tauri_shared;
+pub mod tauri_shared;
 pub mod updater;
 mod window_state;
 
@@ -28,7 +27,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands::DesktopState;
 use crate::local_hub::{LocalHub, LocalHubOptions};
 use crate::notify::{DesktopNotifier, NotificationRelay};
-use crate::tauri_shared::{build_html_preview_response, init_tracing};
+use crate::tauri_shared::{
+    app_version, build_html_preview_response, init_tracing, is_allowed_main_navigation,
+    navigation_guard_plugin,
+};
 use crate::updater::UpdaterState;
 
 const MAIN_WINDOW: &str = "main";
@@ -54,6 +56,7 @@ pub fn run() {
     let protocol_preview = Arc::clone(&html_preview);
 
     let builder = tauri::Builder::default()
+        .plugin(navigation_guard_plugin())
         .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
             build_html_preview_response(&protocol_preview, &request)
         });
@@ -80,7 +83,7 @@ pub fn run() {
             app.manage(DesktopState {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 local_hub: LocalHub::with_options(LocalHubOptions {
-                    app_version: Some(app.package_info().version.to_string()),
+                    app_version: Some(app_version(app.handle())),
                     ..Default::default()
                 }),
                 notify,
@@ -112,19 +115,25 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == MAIN_WINDOW {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
+                    if let Some(ws) = window
+                        .app_handle()
+                        .try_state::<Arc<window_state::WindowStateManager>>()
+                    {
+                        ws.mark_unrestored();
+                    }
                     reset_main_window_session(window.app_handle());
                 }
-                if matches!(event, tauri::WindowEvent::Focused(true)) {
+                #[cfg(target_os = "macos")]
+                let hide_in_flight = HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst);
+                #[cfg(not(target_os = "macos"))]
+                let hide_in_flight = false;
+                if matches!(event, tauri::WindowEvent::Focused(true)) && !hide_in_flight {
                     updater::notify_window_resumed(window.app_handle());
                     if let Some(state) = window.app_handle().try_state::<DesktopState>() {
                         state.notifier.dismiss_informational();
                     }
                 }
-                #[cfg(target_os = "macos")]
-                let skip_window_state = HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst);
-                #[cfg(not(target_os = "macos"))]
-                let skip_window_state = false;
-                if !skip_window_state
+                if !hide_in_flight
                     && let Some(ws) = window
                         .app_handle()
                         .try_state::<Arc<window_state::WindowStateManager>>()
@@ -177,18 +186,29 @@ pub fn run() {
 
     match app {
         Ok(app) => app.run(|handle, event| match event {
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } => {
                 if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
                     ws.flush_now();
                 }
             }
+            tauri::RunEvent::Exit => {
+                if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
+                    ws.flush_now();
+                }
+                if let Some(saves) = handle.try_state::<file_saves::FileSaves>() {
+                    saves.abort_all_blocking();
+                }
+            }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                updater::notify_window_resumed(handle);
-                let _ = reveal_main_window(handle);
+                let cancelled_hide = cancel_pending_fullscreen_hide();
+                if !has_visible_windows || cancelled_hide {
+                    updater::notify_window_resumed(handle);
+                    let _ = reveal_main_window(handle);
+                }
             }
             _ => {}
         }),
@@ -213,13 +233,12 @@ fn monotonic_millis() -> u64 {
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// 取消尚未执行的退出全屏后延迟隐藏任务并推进世代号，防止旧任务在主窗口重新打开后再将其藏掉。
+/// 取消尚未执行的退出全屏后延迟隐藏任务并推进世代号，防止旧任务在主窗口重新打开后再将其藏掉；返回此前是否存在挂起的延迟隐藏。
 #[cfg(target_os = "macos")]
-fn cancel_pending_fullscreen_hide() -> u64 {
-    HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
-    HIDE_GENERATION
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1)
+fn cancel_pending_fullscreen_hide() -> bool {
+    let was_pending = HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst);
+    HIDE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    was_pending
 }
 
 #[cfg(target_os = "macos")]
@@ -323,7 +342,9 @@ pub(crate) fn reveal_main_window(handle: &AppHandle) -> bool {
     else {
         return false;
     };
-    match tauri::WebviewWindowBuilder::from_config(handle, &config).and_then(|b| b.build()) {
+    match tauri::WebviewWindowBuilder::from_config(handle, &config)
+        .and_then(|b| b.on_navigation(is_allowed_main_navigation).build())
+    {
         Ok(window) => {
             if let Some(ws) = handle.try_state::<Arc<window_state::WindowStateManager>>() {
                 ws.restore(&window);

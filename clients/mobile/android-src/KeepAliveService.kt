@@ -8,11 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -52,8 +49,8 @@ class KeepAliveService : Service() {
         @Volatile private var stateGeneration = 0L
         @Volatile private var desiredRunning = false
         @Volatile private var running = false
-        // 仅在主线程读写：标记 startForegroundService 已发出但尚未进入 onStartCommand。
-        private var startInFlight = false
+        // 仅在主线程读写：记录在途 startForegroundService 的代次，防止旧实例 onDestroy 误清更新代次的在途标记。
+        private var inFlightGeneration: Long? = null
         @Volatile private var activeInstance: KeepAliveService? = null
         @Volatile private var appContext: Context? = null
         @Volatile private var latestTitle = DEFAULT_TITLE
@@ -173,7 +170,7 @@ class KeepAliveService : Service() {
         ) {
             latestTitle = title
             latestText = text
-            if (startInFlight) {
+            if (inFlightGeneration != null) {
                 return
             }
             val intent = Intent(appCtx, KeepAliveService::class.java).apply {
@@ -184,7 +181,7 @@ class KeepAliveService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
-                startInFlight = true
+                inFlightGeneration = generation
             } catch (_: Exception) {
                 // Android 12+ 后台冷启动受限时保留 desiredRunning，回到前台由 refreshNotification 自动补拉
             }
@@ -200,7 +197,7 @@ class KeepAliveService : Service() {
                 latestText = DEFAULT_TEXT
                 activeInstance?.stopForegroundAndSelf(null)
                 cancelNotification(appCtx)
-                if (!startInFlight) {
+                if (inFlightGeneration == null) {
                     try {
                         appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
                     } catch (_: Exception) {
@@ -275,25 +272,36 @@ class KeepAliveService : Service() {
     }
 
     private var networkMonitorHeld = false
+    private var instanceGeneration = 0L
 
     override fun onCreate() {
         super.onCreate()
+        instanceGeneration = inFlightGeneration ?: stateGeneration
         if (!networkMonitorHeld) {
-            networkMonitorHeld = true
-            DefaultNetworkMonitor.acquire(this)
+            networkMonitorHeld = DefaultNetworkMonitor.acquire(this)
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startInFlight = false
         if (intent == null) {
+            val currentInFlight = inFlightGeneration
+            if (currentInFlight != null && instanceGeneration >= currentInFlight) {
+                inFlightGeneration = null
+            }
             stopForegroundAndSelf(startId)
             return START_NOT_STICKY
         }
-
         val intentGen = intent.getLongExtra(EXTRA_GENERATION, -1L)
+        if (intentGen > instanceGeneration) {
+            instanceGeneration = intentGen
+        }
+        val currentInFlight = inFlightGeneration
+        if (currentInFlight != null && intentGen >= currentInFlight) {
+            inFlightGeneration = null
+        }
+
         val isCurrentIntent = intentGen == -1L || intentGen == stateGeneration
         val title: String
         val text: String
@@ -355,7 +363,11 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        startInFlight = false
+        // 旧实例销毁时绝不清除更新代次的在途 startForegroundService 标记，防 Android 12+ 误调 stopService 崩溃。
+        val currentInFlight = inFlightGeneration
+        if (currentInFlight != null && instanceGeneration >= currentInFlight) {
+            inFlightGeneration = null
+        }
         if (networkMonitorHeld) {
             networkMonitorHeld = false
             DefaultNetworkMonitor.release()
@@ -373,119 +385,5 @@ class KeepAliveService : Service() {
             cancelNotification(applicationContext)
         }
         super.onDestroy()
-    }
-}
-
-/**
- * 进程级单实例引用计数的默认网络切换监听器（Android N+）：
- * 确保宿主 Activity 与前台保活服务同时存活时仅注册一个 `ConnectivityManager` 回调，
- * 保活启停既不重复派发也不提前注销；直接转发到 `KeepAliveService.notifyNetworkChanged()`，避免持有宿主引用。
- */
-internal object DefaultNetworkMonitor {
-    private val lock = Any()
-    private var refCount = 0
-    private var appCtx: Context? = null
-    private var callback: ConnectivityManager.NetworkCallback? = null
-    private var lastNetworkHandle: Long? = null
-    private var lastTransportMask = 0
-
-    fun acquire(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        val ctx = context.applicationContext
-        KeepAliveService.rememberAppContext(ctx)
-        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        synchronized(lock) {
-            refCount += 1
-            appCtx = ctx
-            if (callback != null) return
-            val cb = createCallback()
-            try {
-                // 注册时就固定基线：null 表示离线，随后首次来网也必须触发恢复。
-                val active = cm.activeNetwork
-                lastNetworkHandle = active?.networkHandle
-                lastTransportMask = active?.let { readTransportMask(cm, it) } ?: 0
-                cm.registerDefaultNetworkCallback(cb)
-                callback = cb
-            } catch (_: Exception) {
-                callback = null
-                lastNetworkHandle = null
-                lastTransportMask = 0
-            }
-        }
-    }
-
-    fun release() {
-        val (ctx, cb) = synchronized(lock) {
-            if (refCount > 0) refCount -= 1
-            if (refCount > 0) return
-            val current = callback ?: run {
-                appCtx = null
-                return
-            }
-            val savedCtx = appCtx
-            callback = null
-            appCtx = null
-            lastNetworkHandle = null
-            lastTransportMask = 0
-            savedCtx to current
-        }
-        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        try {
-            cm.unregisterNetworkCallback(cb)
-        } catch (_: Exception) {
-            // 忽略系统侧已自动解绑异常
-        }
-    }
-
-    private fun createCallback(): ConnectivityManager.NetworkCallback =
-        object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                synchronized(lock) {
-                    if (callback !== this || lastNetworkHandle == network.networkHandle) return
-                    lastNetworkHandle = network.networkHandle
-                    lastTransportMask = 0
-                    KeepAliveService.notifyNetworkChanged(appCtx)
-                }
-            }
-
-            override fun onLost(network: Network) {
-                synchronized(lock) {
-                    if (callback !== this || lastNetworkHandle != network.networkHandle) return
-                    lastNetworkHandle = null
-                    lastTransportMask = 0
-                    KeepAliveService.notifyNetworkChanged(appCtx)
-                }
-            }
-
-            override fun onCapabilitiesChanged(
-                network: Network,
-                networkCapabilities: NetworkCapabilities,
-            ) {
-                synchronized(lock) {
-                    // 上一代监听、已丢失网络的迟到回调均不得覆盖当前默认网络。
-                    if (callback !== this || lastNetworkHandle != network.networkHandle) return
-                    val mask = transportMask(networkCapabilities)
-                    if (mask == 0 || mask == lastTransportMask) return
-                    if (lastTransportMask != 0) KeepAliveService.notifyNetworkChanged(appCtx)
-                    lastTransportMask = mask
-                }
-            }
-        }
-
-    private fun readTransportMask(cm: ConnectivityManager, network: Network): Int {
-        return try {
-            cm.getNetworkCapabilities(network)?.let { transportMask(it) } ?: 0
-        } catch (_: Exception) {
-            0
-        }
-    }
-
-    private fun transportMask(caps: NetworkCapabilities): Int {
-        var mask = 0
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask = mask or 1
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask = mask or 2
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask = mask or 4
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask = mask or 8
-        return mask
     }
 }

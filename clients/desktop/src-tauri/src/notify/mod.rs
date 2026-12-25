@@ -1,35 +1,34 @@
 //! 桌面端系统通知适配层：
 //! - macOS：直接使用事件驱动 `UNUserNotificationCenter`（经 `mac-usernotifications`）+ 有界槽位池，
 //!   彻底杜绝旧版 `NSUserNotificationCenter` 的 `NSTimer` 轮询风暴、主线程同步 XPC 阻塞与通知线程泄漏；
-//! - Windows / Linux：沿用 `tauri-plugin-notification` 展示与动作点击桥接。
+//! - Windows / Linux：经 `tauri-plugin-notification` 复用同一有界槽位池，补齐 `hubs.has_hub` 校验、5 槽封顶与事件撤回。
 //! - 点击校验与单槽状态机统一复用 `mesh-connector`。
 
-#[cfg(any(target_os = "macos", test))]
 mod slots;
 
-use std::sync::Arc;
-
-#[cfg(target_os = "macos")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
+use mesh_connector::FileHubStore;
 #[cfg(not(target_os = "macos"))]
 use mesh_connector::notify::{EXTRA_TARGET_KEY, TAP_ACTION_ID};
 pub use mesh_connector::notify::{NotificationRelay, NotifyTarget};
-use mesh_connector::{BRIDGE_EVENT_NAME, BridgeEventDto, FileHubStore};
-#[cfg(target_os = "macos")]
-use mesh_protocol::Event;
 use mesh_protocol::EventEnvelope;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::{ActionPerformed, NotificationExt};
 #[cfg(target_os = "macos")]
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::tauri_shared::emit_notification_click;
+
 /// macOS 单条通知最长跟踪时间：显式传入超时以走纯事件驱动分支（绝不触发 `poll_until_dismissed` 轮询）。
 #[cfg(target_os = "macos")]
 const MAC_NOTIFICATION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// 窗口聚焦触发 `dismiss_informational` 后等待 macOS 投递在途点击回调的宽限时长。
+#[cfg(target_os = "macos")]
+const INFORMATIONAL_DISMISS_GRACE: Duration = Duration::from_millis(500);
 
 /// 将已确认的通知点击路由到前端：在后台线程完成已配对 Hub 白名单核验，主线程仅唤窗与转发事件。
 fn dispatch_tap(
@@ -48,16 +47,10 @@ fn dispatch_tap(
             let Some(target) = valid_target else {
                 return;
             };
-            if let Some(target) = ui_relay.route(target, window_existed)
-                && let Err(err) = ui_handle.emit(
-                    BRIDGE_EVENT_NAME,
-                    BridgeEventDto::NotificationClicked {
-                        target: target.clone(),
-                    },
-                )
-            {
-                tracing::warn!("转发通知点击事件失败，暂存待取: {err}");
-                ui_relay.stash_failed_emit(target);
+            if let Some(target) = ui_relay.route(target, window_existed) {
+                emit_notification_click(&ui_handle, target, |stale| {
+                    ui_relay.stash_failed_emit(stale);
+                });
             }
         }) {
             tracing::warn!("调度通知点击主线程处理失败: {err}");
@@ -111,7 +104,7 @@ impl DesktopNotifier {
             return;
         }
         let clean_target = target.and_then(NotifyTarget::sanitize);
-        let mut allocation = self.slots().allocate(clean_target.as_ref());
+        let (mut allocation, _) = self.slots().allocate(clean_target.as_ref());
         let notifier = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let id = allocation.notification_id();
@@ -153,7 +146,11 @@ impl DesktopNotifier {
                 mac_usernotifications::cancel_pending(&id).await;
                 mac_usernotifications::close_delivered(&id).await;
             };
-            let response = allocation.deliver(authorize, send, close).await;
+            let response = allocation
+                .deliver(authorize, send, close, || {
+                    tokio::time::sleep(INFORMATIONAL_DISMISS_GRACE)
+                })
+                .await;
             if !notifier.slots().complete(&allocation) {
                 return;
             }
@@ -174,44 +171,22 @@ impl DesktopNotifier {
     }
 
     pub fn clear_hub(&self, hub_id: &str) {
-        self.slots().clear_hub(hub_id);
+        let _ = self.slots().clear_hub(hub_id);
     }
 
     /// 打开或聚焦指定会话时撤回该会话在通知中心里的未消提醒。
     pub fn dismiss_session(&self, hub_id: &str, session_id: &str) {
-        self.slots().dismiss_session(hub_id, session_id);
+        let _ = self.slots().dismiss_session(hub_id, session_id);
     }
 
     /// 主窗口回到前台时清理历史普通完成/失败提醒，保留其他会话尚未处理的审批与提问。
     pub fn dismiss_informational(&self) {
-        self.slots().dismiss_informational();
+        let _ = self.slots().dismiss_informational();
     }
 
-    /// 收到实时事件流时自动撤回已解决的审批/提问、归档会话与结束回合的过期通知。
+    /// 收到实时事件流时自动撤回已解决的审批/提问、归档/已读会话与结束回合的过期通知。
     pub fn handle_events(&self, hub_id: &str, events: &[EventEnvelope]) {
-        let mut slots = self.slots();
-        for env in events {
-            let sid = env.session_id.as_deref().filter(|s| !s.trim().is_empty());
-            match &env.event {
-                Event::ApprovalResolved { approval_id, .. } => {
-                    slots.dismiss_request(hub_id, sid, approval_id);
-                }
-                Event::QuestionResolved { question_id, .. } => {
-                    slots.dismiss_request(hub_id, sid, question_id);
-                }
-                Event::SessionUpdated { session } if session.archived => {
-                    slots.dismiss_session(hub_id, &session.id);
-                }
-                Event::TurnFinished {
-                    ok, interrupted, ..
-                } => {
-                    if let Some(session_id) = sid {
-                        slots.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let _ = self.slots().handle_events(hub_id, events);
     }
 
     /// 首次请求互斥；不永久记住临时错误或授权状态，用户可在系统设置中随时改权。
@@ -244,48 +219,165 @@ async fn authorization<E>(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn cancel_ids(app: &AppHandle, mut ids: Vec<i32>) {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = app.notification().remove_active(ids) {
+                tracing::debug!("撤回桌面系统通知失败: {err}");
+            }
+        })
+        .await;
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
 pub struct DesktopNotifier {
     app: AppHandle,
+    hubs: Arc<FileHubStore>,
+    slots: Mutex<slots::NotificationSlots>,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl DesktopNotifier {
-    /// 初始化 Windows / Linux 系统通知监听。
+    /// 初始化 Windows / Linux 系统通知监听，点击后释放对应槽位并校验白名单路由。
     pub fn init(
         app: &AppHandle,
         hubs: Arc<FileHubStore>,
         relay: Arc<NotificationRelay>,
     ) -> Arc<Self> {
+        let notifier = Arc::new(Self {
+            app: app.clone(),
+            hubs: Arc::clone(&hubs),
+            slots: Mutex::new(slots::NotificationSlots::default()),
+        });
         let handle = app.clone();
+        let weak_notifier = Arc::downgrade(&notifier);
         if let Err(err) = app.notification().on_action(move |action| {
             let Some(target) = parse_tap(action) else {
                 return;
             };
+            let Some(id) = action.notification().map(|n| n.id()) else {
+                return;
+            };
+            let Some(active) = weak_notifier.upgrade() else {
+                return;
+            };
+            if !active.slots().remove_by_plugin_id(id) {
+                return;
+            }
             dispatch_tap(&handle, &hubs, &relay, target);
         }) {
             tracing::warn!("注册系统通知点击监听失败: {err}");
         }
-        Arc::new(Self { app: app.clone() })
+        notifier
     }
 
-    /// 以 MeshAgent 身份发送桌面系统通知；可选携带已清洗的白名单定位目标，非法目标自动退化为普通通知。
+    fn slots(&self) -> std::sync::MutexGuard<'_, slots::NotificationSlots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 同步预占槽位并校验已配对 Hub 白名单、执行 5 槽位封顶与同会话覆盖后再调用系统通知插件展示。
     pub fn show(self: &Arc<Self>, title: String, body: String, target: Option<NotifyTarget>) {
-        let mut builder = self.app.notification().builder().title(title).body(body);
-        if let Some(value) = target.and_then(NotifyTarget::into_extra_value) {
-            builder = builder.extra(EXTRA_TARGET_KEY, value);
+        let clean_target = target.and_then(NotifyTarget::sanitize);
+        let (allocation, displaced_id, clear_gen) = {
+            let mut slots = self.slots();
+            let (allocation, displaced_id) = slots.allocate(clean_target.as_ref());
+            let clear_gen = slots.clear_generation();
+            (allocation, displaced_id, clear_gen)
+        };
+        if let Some(old_id) = displaced_id {
+            cancel_ids(&self.app, vec![old_id]);
         }
-        if let Err(err) = builder.show() {
-            tracing::warn!("系统通知发送失败: {err}");
-        }
+        let notifier = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            if let Some(ref target) = clean_target {
+                let hubs = Arc::clone(&notifier.hubs);
+                let hub_id = target.hub_id.clone();
+                if !tauri::async_runtime::spawn_blocking(move || hubs.has_hub(&hub_id))
+                    .await
+                    .unwrap_or(false)
+                {
+                    notifier.slots().complete(&allocation);
+                    return;
+                }
+            }
+            {
+                let slots = notifier.slots();
+                if !slots.is_allocation_active(&allocation) {
+                    return;
+                }
+                if clean_target.is_some() && slots.clear_generation() != clear_gen {
+                    drop(slots);
+                    let hubs = Arc::clone(&notifier.hubs);
+                    let Some(hub_id) = clean_target.as_ref().map(|t| t.hub_id.clone()) else {
+                        return;
+                    };
+                    if !tauri::async_runtime::spawn_blocking(move || hubs.has_hub(&hub_id))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        notifier.slots().complete(&allocation);
+                        return;
+                    }
+                    if !notifier.slots().is_allocation_active(&allocation) {
+                        return;
+                    }
+                }
+            }
+            let mut builder = notifier
+                .app
+                .notification()
+                .builder()
+                .id(allocation.plugin_id())
+                .title(title)
+                .body(body);
+            if let Some(value) = clean_target.and_then(NotifyTarget::into_extra_value) {
+                builder = builder.extra(EXTRA_TARGET_KEY, value);
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let (slot_idx, slot_gen) = allocation.slot_key();
+                let close_notifier = Arc::downgrade(&notifier);
+                builder = builder.on_close(move || {
+                    if let Some(active) = close_notifier.upgrade() {
+                        active.slots().complete_by_key(slot_idx, slot_gen);
+                    }
+                });
+            }
+            if let Err(err) = builder.show() {
+                notifier.slots().complete(&allocation);
+                tracing::warn!("系统通知发送失败: {err}");
+            }
+        });
     }
 
-    pub fn clear_hub(self: &Arc<Self>, _hub_id: &str) {}
+    pub fn clear_hub(&self, hub_id: &str) {
+        let ids = self.slots().clear_hub(hub_id);
+        cancel_ids(&self.app, ids);
+    }
 
-    pub fn dismiss_session(&self, _hub_id: &str, _session_id: &str) {}
+    pub fn dismiss_session(&self, hub_id: &str, session_id: &str) {
+        let ids = self.slots().dismiss_session(hub_id, session_id);
+        cancel_ids(&self.app, ids);
+    }
 
-    pub fn dismiss_informational(&self) {}
+    pub fn dismiss_informational(&self) {
+        let ids = self.slots().dismiss_informational();
+        cancel_ids(&self.app, ids);
+    }
 
-    pub fn handle_events(&self, _hub_id: &str, _events: &[EventEnvelope]) {}
+    pub fn handle_events(&self, hub_id: &str, events: &[EventEnvelope]) {
+        let ids = self.slots().handle_events(hub_id, events);
+        cancel_ids(&self.app, ids);
+    }
 }
 
 /// 解析插件点击动作：仅放行 `"tap"`，且只读 `extra[EXTRA_TARGET_KEY]` 白名单字段。

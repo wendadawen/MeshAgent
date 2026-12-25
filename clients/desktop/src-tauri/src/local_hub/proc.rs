@@ -15,13 +15,12 @@ const PORT_POLL_STEP: Duration = Duration::from_millis(50);
 /// 与 Hub 约定的首次配对码文件名（Hub 还没有任何 Link 时写入）。
 const PAIRING_FILE: &str = "pairing.code";
 
-/// Hub 写出的服务发现文件 `server.json`（包含探活地址与可选进程号）。
+/// Hub 写出的服务发现文件 `server.json`（包含探活地址与必填进程号）。
 #[derive(Debug, Deserialize)]
 pub(super) struct ServerFile {
     ws_url: String,
     listen_addr: String,
-    #[serde(default)]
-    pub(super) pid: Option<u32>,
+    pub(super) pid: u32,
 }
 
 pub(super) fn default_data_dir() -> Result<PathBuf, String> {
@@ -43,6 +42,27 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
     Err("未找到 HOME 或 USERPROFILE，无法定位数据目录".into())
 }
 
+/// 核验记录的 PID 是否仍存活且确为本进程托管子进程或目标 `mesh-server`。
+pub(super) async fn is_server_pid_valid(
+    pid: u32,
+    expected_server_bin: Option<&Path>,
+    managed_pid: Option<u32>,
+) -> bool {
+    let expected = expected_server_bin.map(Path::to_path_buf);
+    let is_managed = managed_pid == Some(pid);
+    tokio::task::spawn_blocking(move || {
+        super::stop::is_pid_alive(pid)
+            && (is_managed
+                || super::stop::process_matches_server(
+                    pid,
+                    expected.as_deref(),
+                    server_file_name(),
+                ))
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// 服务发现文件存在、记录的 PID 仍存活且确为本进程托管子进程或目标 `mesh-server`、并且监听端口可连通，才算 Hub 正在运行。
 pub(super) async fn is_ready(
     dir: &Path,
@@ -52,23 +72,8 @@ pub(super) async fn is_ready(
     let Some(meta) = read_server(dir).await else {
         return false;
     };
-    if let Some(pid) = meta.pid {
-        let expected = expected_server_bin.map(Path::to_path_buf);
-        let is_managed = managed_pid == Some(pid);
-        let valid_proc = tokio::task::spawn_blocking(move || {
-            super::stop::is_pid_alive(pid)
-                && (is_managed
-                    || super::stop::process_matches_server(
-                        pid,
-                        expected.as_deref(),
-                        server_file_name(),
-                    ))
-        })
-        .await
-        .unwrap_or(false);
-        if !valid_proc {
-            return false;
-        }
+    if !is_server_pid_valid(meta.pid, expected_server_bin, managed_pid).await {
+        return false;
     }
     probe_tcp(&tcp_target(&meta)).await
 }
@@ -244,17 +249,17 @@ mod tests {
     }
 
     #[test]
-    fn server_file_parses_optional_pid() -> Result<(), String> {
-        let without_pid: ServerFile =
-            serde_json::from_str(r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9"}"#)
-                .map_err(|e| e.to_string())?;
-        assert_eq!(without_pid.pid, None);
+    fn server_file_requires_pid() -> Result<(), String> {
+        let without_pid = serde_json::from_str::<ServerFile>(
+            r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9"}"#,
+        );
+        assert!(without_pid.is_err());
 
         let with_pid: ServerFile = serde_json::from_str(
             r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9","pid":4242}"#,
         )
         .map_err(|e| e.to_string())?;
-        assert_eq!(with_pid.pid, Some(4242));
+        assert_eq!(with_pid.pid, 4242);
         Ok(())
     }
 

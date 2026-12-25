@@ -4,28 +4,30 @@
 // Android IPC 线程的栈空间有限，禁止内嵌过大的异步状态机。
 #![deny(clippy::large_futures)]
 
-use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, UpdateStateDto, UpdaterCore, VerifiedAndroidRelease, check_android_update,
-    cleanup_stale_apks, download_verified_apk, github_repo, load_config_in_dir,
+    EMBEDDED_PUBKEY, ProbeOutcome, UpdateStateDto, UpdaterCore, VerifiedAndroidRelease,
+    check_android_update, cleanup_stale_apks, download_verified_apk, github_repo,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, State};
 
-use crate::tauri_shared::update_cache_dir;
+use crate::tauri_shared::{
+    MANUAL_UPDATE_LOCK_TIMEOUT, app_version, load_update_config, publish_update_error,
+    publish_update_state, update_cache_dir, updater_busy_error,
+};
 
 /// 移动端更新状态容器（直接别名 `mesh_updater::UpdaterCore`）。
 pub type UpdaterState = UpdaterCore<VerifiedAndroidRelease>;
 
 fn publish(app: &AppHandle, state: &UpdaterState, next: UpdateStateDto) -> UpdateStateDto {
-    crate::tauri_shared::publish_update_state(app, state, next)
+    publish_update_state(app, state, next)
 }
 
 crate::tauri_shared::define_shared_updater_commands!(UpdaterState);
 
 /// 启动时异步清理过期的 `.part` 与旧版 APK 缓存。
 pub fn spawn_startup_cleanup(app: AppHandle) {
-    let current = app.package_info().version.to_string();
+    let current = app_version(&app);
     let Some(dir) = update_cache_dir(&app) else {
         return;
     };
@@ -39,10 +41,15 @@ pub async fn mesh_update_check(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<UpdateStateDto, ErrorPayload> {
-    let current = app.package_info().version.to_string();
-    let Some(_guard) = state.try_lock_operation() else {
-        return Ok(state.snapshot(&current));
+    let current = app_version(&app);
+    let Some(_guard) = state
+        .lock_operation_timeout(MANUAL_UPDATE_LOCK_TIMEOUT)
+        .await
+    else {
+        return Err(updater_busy_error());
     };
+    let existing_available =
+        state.with_pending(|p| p.map(|item| (item.version.clone(), item.notes.clone())));
     publish(
         &app,
         &state,
@@ -51,10 +58,9 @@ pub async fn mesh_update_check(
         },
     );
 
-    let dir = app.path().app_data_dir().ok();
-    let cfg = load_config_in_dir(dir.as_deref()).await;
+    let cfg = load_update_config(&app).await;
     match check_android_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await {
-        Ok(Some(release)) => {
+        Ok(ProbeOutcome::Found { release, .. }) => {
             let (version, notes) = (release.version.clone(), release.notes.clone());
             state.set_pending(Some(release));
             Ok(publish(
@@ -67,15 +73,33 @@ pub async fn mesh_update_check(
                 },
             ))
         }
-        Ok(None) => {
+        Ok(ProbeOutcome::UpToDate { official_error }) => {
+            // 若仅镜像返回无更新且官方源探测失败，保留已验签的待安装版本避免陈旧镜像误清空更新提示。
+            if official_error.is_some()
+                && let Some((version, notes)) = existing_available
+            {
+                return Ok(publish(
+                    &app,
+                    &state,
+                    UpdateStateDto::Available {
+                        current,
+                        version,
+                        notes,
+                    },
+                ));
+            }
             state.set_pending(None);
             Ok(publish(&app, &state, UpdateStateDto::UpToDate { current }))
         }
-        Err(message) => Ok(publish(
-            &app,
-            &state,
-            UpdateStateDto::Error { current, message },
-        )),
+        Err(message) => {
+            // 检查报错切入 Error 态前同步清空 pending，保持状态机与待安装版本严格一致。
+            state.set_pending(None);
+            Ok(publish(
+                &app,
+                &state,
+                UpdateStateDto::Error { current, message },
+            ))
+        }
     }
 }
 
@@ -85,10 +109,13 @@ pub async fn mesh_update_install(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<Option<String>, ErrorPayload> {
-    let Some(_guard) = state.try_lock_operation() else {
-        return Ok(None);
+    let Some(_guard) = state
+        .lock_operation_timeout(MANUAL_UPDATE_LOCK_TIMEOUT)
+        .await
+    else {
+        return Err(updater_busy_error());
     };
-    let current = app.package_info().version.to_string();
+    let current = app_version(&app);
     let Some(release) = state.take_pending() else {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
@@ -97,15 +124,17 @@ pub async fn mesh_update_install(
     };
     let Some(dest_dir) = update_cache_dir(&app) else {
         state.set_pending(Some(release));
-        return Err(ErrorPayload::new(
+        return Err(publish_update_error(
+            &app,
+            &state,
+            current,
             ErrorCode::Storage,
-            "无法定位更新缓存目录",
+            "无法定位更新缓存目录".into(),
         ));
     };
 
     let version = release.version.clone();
-    let dir = app.path().app_data_dir().ok();
-    let cfg = load_config_in_dir(dir.as_deref()).await;
+    let cfg = load_update_config(&app).await;
     let downloaded = download_verified_apk(&release, &current, &cfg, &dest_dir, |percent| {
         publish(
             &app,
@@ -123,11 +152,30 @@ pub async fn mesh_update_install(
         Ok(path) => path,
         Err(message) => {
             state.set_pending(Some(release));
-            let message = state.publish_error(current, message, |event| {
-                let _ = app.emit(BRIDGE_EVENT_NAME, event);
-            });
-            return Err(ErrorPayload::new(ErrorCode::Transport, message));
+            return Err(publish_update_error(
+                &app,
+                &state,
+                current,
+                ErrorCode::Transport,
+                message,
+            ));
         }
+    };
+
+    let Some(path_str) = path
+        .to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        state.set_pending(Some(release));
+        return Err(publish_update_error(
+            &app,
+            &state,
+            current,
+            ErrorCode::Storage,
+            "下载的安装包路径无效".into(),
+        ));
     };
 
     // 保留 pending 句柄并回到 Available 状态：若用户在 Android 系统安装器里取消或去开未知来源权限，返回后可直接重试。
@@ -142,5 +190,5 @@ pub async fn mesh_update_install(
             notes,
         },
     );
-    Ok(Some(path.to_string_lossy().into_owned()))
+    Ok(Some(path_str))
 }

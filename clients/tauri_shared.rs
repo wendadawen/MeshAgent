@@ -58,6 +58,117 @@ pub fn build_html_preview_response(
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+/// 返回当前客户端应用版本号字符串。
+pub fn app_version(app: &tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+/// 手动更新检查/安装等待操作锁释放的有界超时（桌面端与移动端统一）。
+pub const MANUAL_UPDATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 手动检查或安装等待操作锁超时时返回的明确忙态错误（绝不静默吞掉用户点击）。
+pub fn updater_busy_error() -> mesh_protocol::ErrorPayload {
+    mesh_protocol::ErrorPayload::new(
+        mesh_protocol::ErrorCode::RateLimited,
+        "正在执行其他更新操作，请稍候重试",
+    )
+}
+
+/// 读取当前更新状态快照（默认回落为带当前版本号的 `Idle`）。
+pub fn update_state_snapshot<T>(
+    app: &tauri::AppHandle,
+    state: &mesh_updater::UpdaterCore<T>,
+) -> mesh_updater::UpdateStateDto {
+    state.snapshot(&app_version(app))
+}
+
+/// 读取应用数据目录中的更新配置（目录或文件缺失时回落默认值）。
+pub async fn load_update_config(app: &tauri::AppHandle) -> mesh_updater::UpdaterConfig {
+    use tauri::Manager;
+    let dir = app.path().app_data_dir().ok();
+    mesh_updater::load_config_in_dir(dir.as_deref()).await
+}
+
+/// 校验并持久化更新配置，映射为统一协议错误载荷。
+pub async fn apply_update_config(
+    app: &tauri::AppHandle,
+    input: mesh_updater::SetUpdateConfigInput,
+) -> Result<mesh_updater::UpdaterConfig, mesh_protocol::ErrorPayload> {
+    use tauri::Manager;
+    let dir = app.path().app_data_dir().ok();
+    mesh_updater::apply_config_in_dir(dir.as_deref(), input)
+        .await
+        .map_err(|err| {
+            err.into_coded(
+                mesh_protocol::ErrorCode::InvalidInput,
+                mesh_protocol::ErrorCode::Storage,
+                mesh_protocol::ErrorPayload::new,
+            )
+        })
+}
+
+/// 校验单个 URL 是否属于本应用源、受控预览源或开发态本机服务（严格拒绝凭据与非默认端口）。
+fn is_allowed_origin(url: &tauri::Url, allow_dev_localhost: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme = url.scheme();
+    let host = url.host_str();
+    let is_app_origin = url.port().is_none()
+        && ((scheme == "tauri" && host == Some("localhost"))
+            || (matches!(scheme, "http" | "https") && host == Some("tauri.localhost")));
+    let is_preview_origin = url.port().is_none()
+        && ((scheme == mesh_connector::HTML_PREVIEW_SCHEME && host == Some("localhost"))
+            || (matches!(scheme, "http" | "https")
+                && host.and_then(|h| h.strip_suffix(".localhost"))
+                    == Some(mesh_connector::HTML_PREVIEW_SCHEME)));
+    let is_dev_origin =
+        allow_dev_localhost && scheme == "http" && matches!(host, Some("localhost" | "127.0.0.1"));
+    is_app_origin || is_preview_origin || is_dev_origin
+}
+
+/// 校验主窗口与受控预览帧的导航目标是否属于本应用源，阻止任意外链（如内联 SVG `<a>`）劫持主窗口跳离应用。
+pub fn is_allowed_webview_navigation(url: &tauri::Url, allow_dev_localhost: bool) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if url.scheme() == "blob" {
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Ok(inner) = tauri::Url::parse(url.path()) else {
+            return false;
+        };
+        if inner.scheme() == "blob" {
+            return false;
+        }
+        return is_allowed_origin(&inner, allow_dev_localhost);
+    }
+    is_allowed_origin(url, allow_dev_localhost)
+}
+
+/// 按当前构建模式校验主窗口导航目标（仅开发态放行 `http://localhost:*`）。
+pub fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
+    is_allowed_webview_navigation(url, cfg!(dev))
+}
+
+/// 注册全局 WebView 导航守卫插件：覆盖启动期按配置创建的主窗口与后续重建窗口。
+pub fn navigation_guard_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("mesh-nav-guard")
+        .on_navigation(|webview, url| {
+            let allowed = is_allowed_main_navigation(url);
+            if !allowed {
+                tracing::warn!(
+                    label = webview.label(),
+                    url = %url,
+                    "已拦截跳离本应用源的主窗口导航请求"
+                );
+            }
+            allowed
+        })
+        .build()
+}
+
 /// 向桥接事件通道推送最新更新状态并返回规范化快照。
 pub fn publish_update_state<T>(
     app: &tauri::AppHandle,
@@ -67,6 +178,38 @@ pub fn publish_update_state<T>(
     state.publish(next, |event| {
         let _ = tauri::Emitter::emit(app, mesh_connector::BRIDGE_EVENT_NAME, event);
     })
+}
+
+/// 向桥接事件通道推送更新错误状态并返回构造好的协议错误载荷。
+pub fn publish_update_error<T>(
+    app: &tauri::AppHandle,
+    state: &mesh_updater::UpdaterCore<T>,
+    current: String,
+    code: mesh_protocol::ErrorCode,
+    message: String,
+) -> mesh_protocol::ErrorPayload {
+    let message = state.publish_error(current, message, |event| {
+        let _ = tauri::Emitter::emit(app, mesh_connector::BRIDGE_EVENT_NAME, event);
+    });
+    mesh_protocol::ErrorPayload::new(code, message)
+}
+
+/// 向前端转发已校验的通知点击事件；若 `emit` 失败则回存单槽供下次重载认领。
+pub fn emit_notification_click(
+    app: &tauri::AppHandle,
+    target: mesh_connector::notify::NotifyTarget,
+    on_emit_failed: impl FnOnce(mesh_connector::notify::NotifyTarget),
+) {
+    if let Err(err) = tauri::Emitter::emit(
+        app,
+        mesh_connector::BRIDGE_EVENT_NAME,
+        mesh_connector::BridgeEventDto::NotificationClicked {
+            target: target.clone(),
+        },
+    ) {
+        tracing::warn!("转发通知点击事件失败，暂存待取: {err}");
+        on_emit_failed(target);
+    }
 }
 
 /// 在调用模块生成双端同名的 Hub 连接与 HTML 预览 Tauri 指令。
@@ -208,7 +351,7 @@ macro_rules! define_shared_hub_commands {
     };
 }
 
-/// 在调用模块生成双端同名的更新状态与配置读写 Tauri 指令。
+/// 在调用模块生成双端同名的更新状态与配置读取/保存 Tauri 指令。
 macro_rules! define_shared_updater_commands {
     ($state:ty) => {
         #[tauri::command]
@@ -216,34 +359,91 @@ macro_rules! define_shared_updater_commands {
             app: tauri::AppHandle,
             state: tauri::State<'_, $state>,
         ) -> mesh_updater::UpdateStateDto {
-            state.snapshot(&app.package_info().version.to_string())
+            crate::tauri_shared::update_state_snapshot(&app, &state)
         }
 
         #[tauri::command]
-        pub async fn mesh_update_config(app: tauri::AppHandle) -> mesh_updater::UpdaterConfigDto {
-            use tauri::Manager;
-            let dir = app.path().app_data_dir().ok();
-            mesh_updater::read_config_dto(dir.as_deref()).await
+        pub async fn mesh_update_config(app: tauri::AppHandle) -> mesh_updater::UpdaterConfig {
+            crate::tauri_shared::load_update_config(&app).await
         }
 
         #[tauri::command]
         pub async fn mesh_set_update_config(
             app: tauri::AppHandle,
             input: mesh_updater::SetUpdateConfigInput,
-        ) -> Result<mesh_updater::UpdaterConfigDto, mesh_protocol::ErrorPayload> {
-            use tauri::Manager;
-            let dir = app.path().app_data_dir().ok();
-            mesh_updater::apply_config_in_dir(dir.as_deref(), input)
-                .await
-                .map_err(|err| {
-                    err.into_coded(
-                        mesh_protocol::ErrorCode::InvalidInput,
-                        mesh_protocol::ErrorCode::Storage,
-                        mesh_protocol::ErrorPayload::new,
-                    )
-                })
+        ) -> Result<mesh_updater::UpdaterConfig, mesh_protocol::ErrorPayload> {
+            crate::tauri_shared::apply_update_config(&app, input).await
         }
     };
 }
 
-pub(crate) use {define_shared_hub_commands, define_shared_updater_commands};
+pub(crate) use define_shared_hub_commands;
+pub(crate) use define_shared_updater_commands;
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_webview_navigation;
+
+    #[test]
+    fn navigation_guard_locks_main_window_to_app_and_preview_origins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for allowed in [
+            "about:blank",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/settings",
+            "meshpreview://localhost/doc-1",
+            "http://meshpreview.localhost/doc-1",
+            "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000",
+            "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000#page=2",
+            "blob:http://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
+            "blob:https://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let url = tauri::Url::parse(allowed)?;
+            assert!(is_allowed_webview_navigation(&url, false), "{allowed}");
+            assert!(is_allowed_webview_navigation(&url, true), "{allowed}");
+        }
+
+        for dev_only in [
+            "http://localhost:1420/",
+            "http://127.0.0.1:1420/app",
+            "blob:http://localhost:1420/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://127.0.0.1:1420/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let url = tauri::Url::parse(dev_only)?;
+            assert!(!is_allowed_webview_navigation(&url, false), "{dev_only}");
+            assert!(is_allowed_webview_navigation(&url, true), "{dev_only}");
+        }
+
+        for blocked in [
+            "https://evil.example/",
+            "http://evil.example/phish",
+            "https://localhost:1420/",
+            "http://tauri.localhost:8080/",
+            "https://tauri.localhost:8443/",
+            "tauri://localhost:1420/",
+            "http://meshpreview.localhost:9000/doc-1",
+            "meshpreview://localhost:9000/doc-1",
+            "http://tauri.localhost@evil.example/",
+            "http://user@tauri.localhost/",
+            "https://tauri.localhost.evil.example/",
+            "blob:https://evil.example/550e8400",
+            "blob:null/550e8400",
+            "blob:blob:tauri://localhost/550e8400",
+            "blob:http://user@tauri.localhost/550e8400",
+            "blob:http://tauri.localhost:8080/550e8400",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "about:srcdoc",
+            "about:blank?foo=1",
+            "about:blank#x",
+            "about:settings",
+        ] {
+            let url = tauri::Url::parse(blocked)?;
+            assert!(!is_allowed_webview_navigation(&url, false), "{blocked}");
+            assert!(!is_allowed_webview_navigation(&url, true), "{blocked}");
+        }
+        Ok(())
+    }
+}

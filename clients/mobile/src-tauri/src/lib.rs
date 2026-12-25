@@ -3,23 +3,27 @@
 pub mod commands;
 pub mod notify;
 #[path = "../../../tauri_shared.rs"]
-mod tauri_shared;
+pub mod tauri_shared;
 pub mod updater;
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "android", test)))]
 use std::path::Path;
 use std::sync::Arc;
 
 use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME,
-    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME, HtmlPreviewStore,
+    HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::commands::MobileState;
-use crate::tauri_shared::{build_html_preview_response, init_tracing};
+#[cfg(target_os = "android")]
+use crate::tauri_shared::is_allowed_main_navigation;
+use crate::tauri_shared::{
+    build_html_preview_response, emit_notification_click, init_tracing, navigation_guard_plugin,
+};
 use crate::updater::{UpdaterState, spawn_startup_cleanup};
 
 /// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
@@ -38,14 +42,10 @@ fn register_notification_action_listener(
         tauri::async_runtime::spawn_blocking(move || {
             if let Some(target) = notify::handle_action_performed(&notifier, &performed, |hub_id| {
                 hubs.has_hub(hub_id)
-            }) && let Err(emit_err) = emit_app.emit(
-                BRIDGE_EVENT_NAME,
-                BridgeEventDto::NotificationClicked {
-                    target: target.clone(),
-                },
-            ) {
-                tracing::warn!("转发移动端通知点击事件失败，已回存待认领槽: {emit_err}");
-                notifier.stash_failed_emit(target);
+            }) {
+                emit_notification_click(&emit_app, target, |stale| {
+                    notifier.stash_failed_emit(stale);
+                });
             }
         });
     }) {
@@ -53,10 +53,11 @@ fn register_notification_action_listener(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "android", test)))]
 const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "android", test)))]
 const NET_WAKE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(any(target_os = "android", test))]
 const MAIN_WINDOW: &str = "main";
 
 /// 判断移动端 `ExitRequested` 是否应被拦截：仅拦截窗口销毁触发的 `code == None`，放行显式退出或重启。
@@ -65,7 +66,7 @@ const fn should_prevent_mobile_exit(code: Option<i32>) -> bool {
 }
 
 /// 从应用窗口配置列表中选取主窗口配置（优先 `"main"`，缺失时回退首项）。
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", test))]
 fn select_main_window_config(
     windows: &[tauri::utils::config::WindowConfig],
 ) -> Option<&tauri::utils::config::WindowConfig> {
@@ -89,15 +90,17 @@ fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
         );
         return;
     };
-    if let Err(err) = tauri::WebviewWindowBuilder::from_config(handle, cfg)
-        .and_then(|b| b.activity_id(activity_id).build())
-    {
+    if let Err(err) = tauri::WebviewWindowBuilder::from_config(handle, cfg).and_then(|b| {
+        b.activity_id(activity_id)
+            .on_navigation(is_allowed_main_navigation)
+            .build()
+    }) {
         tracing::error!(activity_id, "为新 MainActivity 挂载 WebView 失败: {err}");
     }
 }
 
 /// 判断 Unix `accept()` 报错是否属于不可恢复的监听描述符致命错误。
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "android", test)))]
 fn is_fatal_accept_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -109,8 +112,7 @@ fn is_fatal_accept_error(err: &std::io::Error) -> bool {
 
 /// 在应用私有缓存目录建立仅本进程可访问的 Unix 域唤醒套接字：
 /// Android 后台/息屏或 Activity 销毁导致 WebView JS 冻结时，原生网络监听仍可直接唤醒 `HubPool`。
-#[cfg(unix)]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(all(unix, any(target_os = "android", test)))]
 fn spawn_network_wake_listener(
     cache_dir: &Path,
     pool: Arc<HubPool>,
@@ -163,6 +165,7 @@ pub fn run() {
     let protocol_preview = Arc::clone(&html_preview);
 
     let app = tauri::Builder::default()
+        .plugin(navigation_guard_plugin())
         .register_uri_scheme_protocol(HTML_PREVIEW_SCHEME, move |_ctx, request| {
             build_html_preview_response(&protocol_preview, &request)
         })
