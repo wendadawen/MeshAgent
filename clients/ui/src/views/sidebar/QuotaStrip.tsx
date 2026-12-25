@@ -1,4 +1,4 @@
-// 官方额度三厂商总览卡：始终并排展示 Codex / Antigravity / Claude 剩余百分比与迷你进度条，点击展开完整明细。
+// 官方额度三厂商总览卡：主页并排展示 Codex / Antigravity / Claude 的周额度剩余百分比与迷你进度条，点击展开含 5 小时窗口的完整明细。
 
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
@@ -7,13 +7,44 @@ import { Popover } from "../../components/overlays";
 import { VENDOR_NAME } from "../../state/format";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { ProviderKind, ProviderQuota } from "../../state/types";
+import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { useDismiss } from "../hooks";
 import { QuotaPopover } from "./QuotaPopover";
 import { useQuotaLoader } from "./useQuotaLoader";
 import styles from "./QuotaStrip.module.css";
 
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
+const WEEK_DURATION_MINS = 10_080;
+const FIVE_HOUR_DURATION_MINS = 300;
+const WEEKLY_ID_RE = /(?:^|[_-])(?:7d|seven_day|weekly)(?:$|[_-])/i;
+const WEEKLY_LABEL_RE = /(?:7\s*天|周额度|每周|weekly|\b7d\b)/i;
+const FIVE_HOUR_ID_RE = /(?:^|[_-])(?:5h|five_hour)(?:$|[_-])/i;
+const FIVE_HOUR_LABEL_RE = /(?:5\s*小时|five\s*hour|\b5h\b)/i;
+
+function isWeeklyBucket(b: QuotaBucket): boolean {
+  if (b.window_duration_mins != null) return b.window_duration_mins === WEEK_DURATION_MINS;
+  if (b.id && WEEKLY_ID_RE.test(b.id)) return true;
+  return WEEKLY_LABEL_RE.test(b.label);
+}
+
+function isFiveHourBucket(b: QuotaBucket): boolean {
+  if (b.window_duration_mins != null) return b.window_duration_mins === FIVE_HOUR_DURATION_MINS;
+  if (b.id && FIVE_HOUR_ID_RE.test(b.id)) return true;
+  return FIVE_HOUR_LABEL_RE.test(b.label);
+}
+
+function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket[] {
+  const weekly = buckets.filter((b) => b.remaining_percent !== null && isWeeklyBucket(b));
+  if (weekly.length > 0) return weekly;
+  // 仅当账号本身无周额度（如纯月度套餐）时兜底展示长周期桶，绝不用 5 小时短期窗口或额外付费桶顶替。
+  return buckets.filter(
+    (b) =>
+      b.remaining_percent !== null &&
+      !isFiveHourBucket(b) &&
+      b.id !== "monthly_spend" &&
+      (b.window_duration_mins == null || b.window_duration_mins > FIVE_HOUR_DURATION_MINS),
+  );
+}
 
 export interface StripEntry {
   provider: ProviderKind;
@@ -21,7 +52,7 @@ export interface StripEntry {
   label: string;
 }
 
-/** 提炼三家主厂商（Codex / Antigravity / Claude）的最小剩余额度；无快照或未登录的厂商仍占位保持三栏整齐。 */
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度最小剩余百分比（排除 5 小时窗口）；无周额度或未登录仍占位保持三栏整齐。 */
 export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
   const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
   const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
@@ -32,7 +63,7 @@ export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntr
     const q = byProvider.get(provider);
     let minPct: number | null = null;
     if (q && (q.logged_in || q.stale)) {
-      for (const b of q.buckets) {
+      for (const b of pickStripBuckets(q.buckets)) {
         if (b.remaining_percent === null) continue;
         if (minPct === null || b.remaining_percent < minPct) minPct = b.remaining_percent;
       }
@@ -97,8 +128,8 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
                   className={styles.cell}
                   title={
                     entry.remaining !== null
-                      ? `${entry.label} 剩余 ${entry.remaining}%`
-                      : `${entry.label} 暂无官方额度`
+                      ? `${entry.label} 周额度剩余 ${entry.remaining}%`
+                      : `${entry.label} 暂无周额度`
                   }
                 >
                   <span className={styles.cellTop}>

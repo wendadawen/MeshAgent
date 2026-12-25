@@ -8,6 +8,7 @@ import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaPopover";
+import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 
 const connected = testConnectedState("h1", "Hub", {
@@ -160,5 +161,97 @@ describe("额度补拉与告警阈值", () => {
     expect(screen.getByText(/上次/)).toBeTruthy();
     expect(screen.getByText("同步失败，暂未获取")).toBeTruthy();
     expect(screen.queryByText("未登录")).toBeNull();
+  });
+
+  it("侧栏额度总览仅统计周额度并忽略 5 小时窗口，纯月度套餐平滑兜底", () => {
+    const quotas: ProviderQuota[] = [
+      {
+        provider: "claude",
+        logged_in: true,
+        plan_label: "Max",
+        checked_at: 1000,
+        buckets: [
+          {
+            id: "five_hour",
+            window_duration_mins: 300,
+            label: "5 小时",
+            remaining_percent: 8,
+            resets_at: null,
+          },
+          {
+            id: "monthly_spend",
+            label: "月度额外消费",
+            remaining_percent: 50,
+            resets_at: null,
+          },
+        ],
+      },
+      {
+        provider: "agy",
+        logged_in: true,
+        plan_label: "Antigravity",
+        checked_at: 1000,
+        buckets: [
+          {
+            id: "gemini_5h",
+            scope: "gemini",
+            window_duration_mins: 300,
+            label: "Gemini · 5 小时",
+            remaining_percent: 14,
+            resets_at: null,
+          },
+          {
+            id: "gemini_7d",
+            scope: "gemini",
+            window_duration_mins: 10_080,
+            label: "Gemini · 7 天",
+            remaining_percent: 93,
+            resets_at: null,
+          },
+          {
+            id: "claude_gpt_7d",
+            scope: "claude_gpt",
+            window_duration_mins: 10_080,
+            label: "Claude / GPT · 7 天",
+            remaining_percent: 99,
+            resets_at: null,
+          },
+        ],
+      },
+      {
+        provider: "codex",
+        logged_in: true,
+        plan_label: "Plus",
+        checked_at: 1000,
+        buckets: [
+          { label: "5 小时窗口", remaining_percent: 12, resets_at: null },
+          { label: "周额度", remaining_percent: 68, resets_at: null },
+        ],
+      },
+    ];
+    const items = summarizeQuotaStrip(quotas);
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ provider: "codex", remaining: 68 });
+    expect(items[1]).toMatchObject({ provider: "agy", remaining: 93 });
+    expect(items[2]).toMatchObject({ provider: "claude", remaining: null });
+
+    const monthlyOnly = summarizeQuotaStrip([
+      {
+        provider: "codex",
+        logged_in: true,
+        plan_label: "Free",
+        checked_at: 1000,
+        buckets: [
+          {
+            id: "monthly",
+            window_duration_mins: 43_200,
+            label: "30 天",
+            remaining_percent: 72,
+            resets_at: null,
+          },
+        ],
+      },
+    ]);
+    expect(monthlyOnly[0]).toMatchObject({ provider: "codex", remaining: 72 });
   });
 });

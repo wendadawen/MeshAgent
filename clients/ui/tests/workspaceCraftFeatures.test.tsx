@@ -12,7 +12,7 @@ import {
   svgElementToDataUrl,
 } from "../src/components/mermaidContrast";
 import { ToolCard } from "../src/components/ToolCard";
-import type { Command, ProviderQuota, Reply, SessionProcessEntry } from "../src/protocol";
+import type { Command, Reply, SessionProcessEntry } from "../src/protocol";
 import { send } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { setQueueHeld } from "../src/state/queueMeta";
@@ -28,7 +28,6 @@ import { collectTurnFileChanges, TurnChangesBar } from "../src/views/chat/TurnCh
 import { compressImageIfNeeded, computeScaledSize } from "../src/views/composer/imageCompress";
 import { QueueTray } from "../src/views/composer/QueueTray";
 import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
-import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
@@ -46,33 +45,6 @@ afterEach(() => {
 });
 
 describe("核心交互与工作区能力回归", () => {
-  it("侧栏额度摘要始终并排输出三家主厂商并挑出最紧缺桶", () => {
-    const quotas: ProviderQuota[] = [
-      {
-        provider: "claude",
-        logged_in: true,
-        plan_label: "Max",
-        checked_at: 1000,
-        buckets: [{ label: "5 小时窗口", remaining_percent: 8, resets_at: null }],
-      },
-      {
-        provider: "codex",
-        logged_in: true,
-        plan_label: "Plus",
-        checked_at: 1000,
-        buckets: [
-          { label: "5 小时窗口", remaining_percent: 62, resets_at: null },
-          { label: "周额度", remaining_percent: 18, resets_at: null },
-        ],
-      },
-    ];
-    const items = summarizeQuotaStrip(quotas);
-    expect(items).toHaveLength(3);
-    expect(items[0]).toMatchObject({ provider: "codex", remaining: 18 });
-    expect(items[1]).toMatchObject({ provider: "agy", remaining: null });
-    expect(items[2]).toMatchObject({ provider: "claude", remaining: 8 });
-  });
-
   it("ToolCard 展开编辑类 unified diff 渲染结构化双栏 Diff，TurnChangesBar 完整汇总三文件并点击直达 Diff 审阅", () => {
     const diff = [
       "diff --git a/src/app.ts b/src/app.ts",
