@@ -31,6 +31,22 @@ pub struct ProcessSnapshot {
     pub command: String,
 }
 
+/// 单条轻量进程记录（仅含 PID、PPID、PGID、僵尸标记与归一化 UTC 启动时间，供进程树与安全强杀共用）。
+#[cfg(any(unix, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessRecord {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub zombie: bool,
+    pub started: String,
+}
+
+/// 校验目标 PID 是否属于合法用户态进程范围（拒绝 0/1 与超出有符号 `pid_t` 上限的值）。
+pub(crate) fn is_valid_user_pid(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32
+}
+
 /// 同步向独立进程组发送 SIGKILL，供 `Drop` 等同步路径无 `.await` 兜底回收。
 pub fn kill_process_group_now(pid: u32) {
     let _ = kill_group(pid, ProcessSignal::Kill);
@@ -136,6 +152,29 @@ pub async fn snapshot_processes() -> Option<Vec<ProcessSnapshot>> {
     }
 }
 
+/// 获取轻量全机进程记录（含 `stat=` 以识别僵尸状态，固定 `LC_ALL=C` + `TZ=UTC`）。
+#[cfg(unix)]
+pub(crate) async fn snapshot_process_records() -> Option<Vec<ProcessRecord>> {
+    let text = query_ps(&["-eo", "pid=,ppid=,pgid=,stat=,lstart="]).await?;
+    Some(parse_process_records_with_stat(&text))
+}
+
+/// 解析 `ps -eo pid=,ppid=,pgid=,stat=,lstart=` 输出。
+#[cfg(any(unix, test))]
+pub(crate) fn parse_process_records_with_stat(raw: &str) -> Vec<ProcessRecord> {
+    raw.lines()
+        .filter_map(|line| parse_record_line(line, true))
+        .collect()
+}
+
+/// 解析 `ps -eo pid=,ppid=,pgid=,lstart=`（不含 `stat` 列）输出。
+#[cfg(test)]
+pub(crate) fn parse_process_records(raw: &str) -> Vec<ProcessRecord> {
+    raw.lines()
+        .filter_map(|line| parse_record_line(line, false))
+        .collect()
+}
+
 /// 收集指定进程及其全部祖先 PID（含自身），用于防御异常快照中的父链闭环误伤宿主进程。
 pub fn collect_ancestors(start_pid: u32, parent_of: impl Fn(u32) -> Option<u32>) -> HashSet<u32> {
     let mut protected = HashSet::from([start_pid]);
@@ -149,8 +188,27 @@ pub fn collect_ancestors(start_pid: u32, parent_of: impl Fn(u32) -> Option<u32>)
     protected
 }
 
+/// 计算指定进程在当前快照中的祖先深度（带环保护），供进程树回收与定点强杀自顶向下排序共用。
+#[cfg(any(unix, test))]
+pub(crate) fn process_depth(pid: u32, parent_of: impl Fn(u32) -> Option<u32>) -> usize {
+    let mut depth = 0;
+    let mut cur = pid;
+    let mut seen = HashSet::new();
+    while seen.insert(cur) {
+        let Some(ppid) = parent_of(cur) else {
+            break;
+        };
+        if ppid <= 1 {
+            break;
+        }
+        depth += 1;
+        cur = ppid;
+    }
+    depth
+}
+
 fn validate_pid(pid: u32) -> io::Result<i32> {
-    if pid <= 1 || pid > i32::MAX as u32 {
+    if !is_valid_user_pid(pid) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("非法的目标 PID: {pid}"),
@@ -167,14 +225,53 @@ fn to_nix_signal(signal: ProcessSignal) -> nix::sys::signal::Signal {
     }
 }
 
+/// 统一归一化 `ps` `lstart` 空白分隔词为单空格字符串（单一真源，避免跨模块漂移）。
+pub(crate) fn normalize_lstart<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut out = String::new();
+    for token in tokens {
+        if token.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(any(unix, test))]
+fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
+    let mut fields = line.split_ascii_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
+    if !is_valid_user_pid(pid) {
+        return None;
+    }
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let pgid: u32 = fields.next()?.parse().ok()?;
+    let zombie = if has_stat {
+        fields.next()?.starts_with('Z')
+    } else {
+        false
+    };
+    let started = normalize_lstart(fields)?;
+    Some(ProcessRecord {
+        pid,
+        ppid,
+        pgid,
+        zombie,
+        started,
+    })
+}
+
 /// 解析 `ps -o pgid=,lstart=` 单行输出为 `(pgid, normalized_lstart)`。
 #[cfg(any(unix, test))]
 fn parse_single_identity(text: &str) -> Option<(u32, String)> {
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     let mut parts = line.split_ascii_whitespace();
     let pgid: u32 = parts.next()?.parse().ok()?;
-    let started = parts.collect::<Vec<_>>().join(" ");
-    (!started.is_empty()).then_some((pgid, started))
+    let started = normalize_lstart(parts)?;
+    Some((pgid, started))
 }
 
 /// 解析 `ps -ww -eo pid=,ppid=,pgid=,%cpu=,rss=,etime=,lstart=,command=` 输出。
@@ -210,10 +307,9 @@ pub fn parse_process_snapshot(stdout: &str) -> Vec<ProcessSnapshot> {
             .unwrap_or(0);
         let rss_kib = fields[4].parse::<u64>().unwrap_or(0);
         let elapsed = fields[5].to_owned();
-        let started = fields[6..11].join(" ");
-        if started.is_empty() {
+        let Some(started) = normalize_lstart(fields[6..11].iter().copied()) else {
             continue;
-        }
+        };
         let command = fields[11].to_owned();
         out.push(ProcessSnapshot {
             pid,
@@ -304,6 +400,17 @@ mod tests {
     fn single_and_full_snapshots_share_identity() {
         let raw = "4242 42 4242 1.0 4096 01:00 Mon Dec  5 19:32:17 2026 tool";
         let all = parse_process_snapshot(raw);
+        let records = parse_process_records_with_stat(
+            "  1     0    1 Ss  Mon Dec  5 19:30:00 2026\n\
+              4242   42 4242 S+  Mon Dec  5 19:32:17 2026\n\
+              4243 4242 4242 Z+  Mon Dec  5 19:32:18 2026\n",
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].pid, 4242);
+        assert!(!records[0].zombie);
+        assert_eq!(records[0].started, all[0].started);
+        assert_eq!(records[1].pid, 4243);
+        assert!(records[1].zombie);
         assert_eq!(
             parse_single_identity("4242 Mon Dec 5 19:32:17 2026"),
             Some((all[0].pgid, all[0].started.clone()))
@@ -311,6 +418,15 @@ mod tests {
         assert_eq!(
             collect_ancestors(4, |pid| Some(if pid == 4 { 3 } else { 4 })),
             HashSet::from([3, 4])
+        );
+        assert_eq!(
+            process_depth(4, |pid| match pid {
+                4 => Some(3),
+                3 => Some(2),
+                2 => Some(1),
+                _ => None,
+            }),
+            2
         );
     }
 }

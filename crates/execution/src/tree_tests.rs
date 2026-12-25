@@ -60,7 +60,10 @@ fn ancestry_includes_detached_tools_not_peer_jobs_or_reused_pids() {
     );
     assert!(Children::from_snapshot(101, 10, &all).is_none());
     let recycled = parse("102 1 102 other-start");
-    assert!(!got.members.contains(&recycled[&102].1));
+    assert!(
+        !got.members
+            .contains(&Identity::from_record(&recycled[&102]))
+    );
 }
 
 #[test]
@@ -234,4 +237,150 @@ fn same_group_orphans_are_captured_and_reaped_even_after_leader_exits_on_sigterm
         "10 1 10 hub\n102 1 100 orphan_worker\n103 1 103 reused\n105 10 105 peer\n106 102 100 late",
     );
     assert_eq!(captured.reap_plan(10, &after_leader_exited), vec![102, 106]);
+}
+
+#[test]
+fn fast_exit_window_same_group_descendants_and_detached_grandchildren_are_reaped() {
+    // 停机前快照仅见根进程 100（members 为空），随后 100 在 SIGTERM 窗口期派生 101(同组) 与 102(换组孙进程) 并快退。
+    let before_term = parse("5 1 5 init_anc\n10 5 10 hub\n100 10 100 cli\n105 10 105 peer");
+    let captured = Children::shutdown_snapshot(100, 10, &before_term, None).expect("停机前快照");
+    assert!(captured.is_empty());
+
+    let after_fast_exit = parse(
+        "5 1 5 init_anc\n10 5 10 hub\n101 1 100 late_child\n102 101 102 detached_grand\n105 10 105 peer",
+    );
+    assert_eq!(captured.reap_plan(10, &after_fast_exit), vec![101, 102]);
+
+    // 若 100 已被内核复用为无关进程，绝不可按 pgid=100 误杀新进程组后代。
+    let reused_root = parse(
+        "5 1 5 init_anc\n10 5 10 hub\n100 10 100 new_cli\n101 100 100 new_child\n105 10 105 peer",
+    );
+    assert!(captured.reap_plan(10, &reused_root).is_empty());
+}
+
+#[test]
+fn reap_plan_skips_zombie_entries_while_keeping_live_descendants() {
+    let start = index_records(crate::proc_ops::parse_process_records_with_stat(
+        "10 1 10 Ss Mon Dec 5 10:00:00 2026\n\
+         100 10 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 100 S Mon Dec 5 10:00:02 2026\n",
+    ));
+    let captured = Children::shutdown_snapshot(100, 10, &start, None).expect("停机快照");
+    let now = index_records(crate::proc_ops::parse_process_records_with_stat(
+        "10 1 10 Ss Mon Dec 5 10:00:00 2026\n\
+         101 1 100 Z Mon Dec 5 10:00:02 2026\n\
+         102 1 100 S Mon Dec 5 10:00:03 2026\n",
+    ));
+    assert_eq!(captured.reap_plan(10, &now), vec![102]);
+}
+
+#[tokio::test]
+async fn terminate_sends_sigterm_to_non_group_leader_child() -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    // 刻意不设 `.process_group(0)`，验证 `children.is_none()` 时回退 `kill_pid(pid, Term)`。
+    let script = r#"
+        trap 'echo GOT_TERM; exit 0' TERM
+        echo READY
+        read dummy
+    "#;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("启动非独立组子进程失败: {e}"))?;
+    let _stdin_keepalive = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("缺少 stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let first = timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "等待 READY 超时".to_owned())?
+        .map_err(|e| e.to_string())?;
+    assert_eq!(first.as_deref(), Some("READY"));
+
+    terminate(&mut child).await;
+
+    let second = timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "等待 GOT_TERM 超时".to_owned())?
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        second.as_deref(),
+        Some("GOT_TERM"),
+        "非独立进程组子进程必须收到 SIGTERM 而非盲调 killpg 失效"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminate_reaps_same_group_grandchild_spawned_before_fast_root_exit() -> Result<(), String>
+{
+    use std::path::Path;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // 根进程启动时无任何子进程（停机前 `children.is_empty() == true`）；
+    // 收到 SIGTERM 后在 trap 中派生同组常驻孙进程（通过 fd 3 继承管道保活，零 sleep），输出 PID 后立刻退出（400ms 内 exited == true）。
+    let script = r#"
+        exec 3<&0
+        trap '
+            /bin/cat <&3 >/dev/null &
+            grand_pid=$!
+            echo "GRAND $grand_pid"
+            exit 0
+        ' TERM
+        echo READY
+        read dummy
+    "#;
+    let mut cmd = crate::agent_command(Path::new("/bin/sh"), Path::new("."));
+    cmd.args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动独立组根进程失败: {e}"))?;
+    let _stdin_keepalive = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("缺少 stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let ready = timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "等待 READY 超时".to_owned())?
+        .map_err(|e| e.to_string())?;
+    assert_eq!(ready.as_deref(), Some("READY"));
+
+    terminate(&mut child).await;
+
+    // 根进程在 exit 0 前已同步输出 `GRAND <pid>`，此处强断言必须读到并确认该孙进程已被 SIGKILL 彻底回收。
+    let grand_line = timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "读取 GRAND PID 超时".to_owned())?
+        .map_err(|e| e.to_string())?
+        .ok_or("stdout 提前结束，未输出 GRAND PID")?;
+    let grand_pid: u32 = grand_line
+        .strip_prefix("GRAND ")
+        .ok_or_else(|| format!("非预期的孙进程输出: {grand_line}"))?
+        .trim()
+        .parse()
+        .map_err(|_| format!("解析 GRAND PID 失败: {grand_line}"))?;
+    assert!(grand_pid > 1);
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if crate::process_identity(grand_pid).await.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("根进程快退窗口派生的同组孙进程 {grand_pid} 发生逃逸未回收"))?;
+    Ok(())
 }

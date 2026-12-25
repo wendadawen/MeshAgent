@@ -4,6 +4,7 @@ mod proc_ops;
 mod search_path;
 #[cfg(unix)]
 mod tree;
+mod verified_kill;
 
 #[cfg(not(unix))]
 mod tree {
@@ -48,8 +49,11 @@ pub use proc_ops::{
     kill_process_group_now, parse_process_snapshot, process_identity, snapshot_processes,
     start_identity,
 };
-pub use search_path::{agent_search_path, tool_search_path};
+pub use search_path::{
+    agent_search_path, find_binary, find_binary_in_path, is_executable, tool_search_path,
+};
 pub use tree::{Children, terminate, terminate_with_turn};
+pub use verified_kill::kill_process_tree_verified;
 
 /// 提升进程可打开文件描述符软上限，避免 macOS GUI 启动默认 256 限制导致多会话或并发测试报 EMFILE。
 pub fn raise_nofile_limit() {

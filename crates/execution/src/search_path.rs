@@ -1,10 +1,14 @@
-//! 仅为当前子进程补齐桌面 Hub 常缺少的工具目录。不读取登录脚本，不修改父进程的环境。
+//! 仅为当前子进程补齐桌面 Hub 常缺少的工具目录，并统一提供跨平台可执行文件查找。不读取登录脚本，不修改父进程环境。
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SEARCH_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+#[cfg(any(windows, test))]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+/// `CreateProcessW` 可直接执行的 Windows 扩展名白名单（拒绝 `.js`/`.vbs` 等脚本宿主关联后缀）。
+const DIRECT_WINDOWS_PATHEXT: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 
 struct CachedPath {
     key: (
@@ -26,6 +30,181 @@ pub fn agent_search_path() -> Option<OsString> {
 /// 后台命令和外部工具保留原有 PATH 的优先级，补充缺少的安装目录。
 pub fn tool_search_path() -> Option<OsString> {
     search_path(false)
+}
+
+/// 判断给定路径是否为当前平台可直接执行的普通文件（允许穿透指向可执行文件的符号链接）。
+///
+/// - Unix：要求普通文件且至少具备一个可执行权限位（`0o111`）；
+/// - Windows：要求普通文件且扩展名命中 `CreateProcessW` 直接可执行白名单（`.COM`/`.EXE`/`.BAT`/`.CMD`，大小写不敏感）。
+pub fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        has_windows_executable_ext(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+/// 在补齐后的默认搜索路径（`tool_search_path()`）中查找可执行文件。
+///
+/// 若 `name` 本身包含路径分隔符或盘符前缀，则直接按显式路径解析而不拼接 `PATH` 目录；
+/// Windows 下自动应用 `PATHEXT`（跳过无扩展名 POSIX shim），Unix 下严格校验可执行权限位。
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let path = Path::new(name);
+    if has_path_components(name, path) {
+        return resolve_executable_path(path);
+    }
+    let search = tool_search_path()?;
+    find_binary_in_path(name, &search)
+}
+
+/// 在调用方指定的搜索路径（如 `agent_search_path()` 或 `tool_search_path()`）中查找单个可执行文件。
+///
+/// 若 `name` 本身包含路径分隔符或盘符前缀，则直接按显式路径解析。
+pub fn find_binary_in_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let pathext = Some(current_pathext());
+    #[cfg(not(windows))]
+    let pathext: Option<Vec<String>> = None;
+    find_in_path_with_exts(name, search_path, pathext.as_deref(), is_platform_exec_file)
+}
+
+/// 路径包含目录分隔符、根或盘符等非纯文件名成分时，视为显式路径而非待拼接的命令名。
+fn has_path_components(name: &str, path: &Path) -> bool {
+    if name.chars().any(std::path::is_separator) {
+        return true;
+    }
+    let mut comps = path.components();
+    !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// 单个候选路径的文件本体检查（Windows 下扩展名已由 `resolve_candidate_with_exts` 校验，免重复读环境变量）。
+fn is_platform_exec_file(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        is_executable(path)
+    }
+}
+
+fn resolve_executable_path(candidate: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let pathext = Some(current_pathext());
+    #[cfg(not(windows))]
+    let pathext: Option<Vec<String>> = None;
+    resolve_candidate_with_exts(candidate, pathext.as_deref(), is_platform_exec_file)
+}
+
+#[cfg(windows)]
+fn current_pathext() -> Vec<String> {
+    parse_pathext(std::env::var("PATHEXT").ok().as_deref())
+}
+
+#[cfg(any(windows, test))]
+fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    let source = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let mut exts = Vec::new();
+    for ext in source.split(';').map(str::trim) {
+        if DIRECT_WINDOWS_PATHEXT
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+            && !exts.iter().any(|e: &String| e.eq_ignore_ascii_case(ext))
+        {
+            exts.push(ext.to_owned());
+        }
+    }
+    if exts.is_empty() {
+        DEFAULT_PATHEXT.split(';').map(str::to_owned).collect()
+    } else {
+        exts
+    }
+}
+
+fn has_windows_executable_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    DIRECT_WINDOWS_PATHEXT.iter().any(|allowed| {
+        allowed
+            .strip_prefix('.')
+            .is_some_and(|trimmed| trimmed.eq_ignore_ascii_case(ext))
+    })
+}
+
+fn resolve_candidate_with_exts(
+    candidate: &Path,
+    pathext: Option<&[String]>,
+    check_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let Some(exts) = pathext else {
+        return check_file(candidate).then(|| candidate.to_path_buf());
+    };
+    // Windows 下若候选路径已带 CreateProcessW 直接可执行扩展名，仅核验其本身；
+    // 文件不存在时直接返回 None，绝不二次拼接双后缀（如 `foo.exe.cmd`）。
+    if has_windows_executable_ext(candidate) {
+        return check_file(candidate).then(|| candidate.to_path_buf());
+    }
+    for ext in exts {
+        let lower = ext.to_ascii_lowercase();
+        let mut with_lower = candidate.as_os_str().to_os_string();
+        with_lower.push(&lower);
+        let path_lower = PathBuf::from(with_lower);
+        if check_file(&path_lower) {
+            return Some(path_lower);
+        }
+        if lower != *ext {
+            let mut with_orig = candidate.as_os_str().to_os_string();
+            with_orig.push(ext);
+            let path_orig = PathBuf::from(with_orig);
+            if check_file(&path_orig) {
+                return Some(path_orig);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path_with_exts(
+    name: &str,
+    search_path: &OsStr,
+    pathext: Option<&[String]>,
+    check_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(name);
+    if has_path_components(name, candidate) {
+        return resolve_candidate_with_exts(candidate, pathext, &check_file);
+    }
+    std::env::split_paths(search_path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| resolve_candidate_with_exts(&dir.join(name), pathext, &check_file))
 }
 
 fn current_home() -> Option<OsString> {
@@ -228,168 +407,5 @@ fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_priority_and_deduplication() -> std::io::Result<()> {
-        let home = std::env::temp_dir();
-        let local = home.join(".local/bin");
-        let pinned = home.join("pinned");
-        let base =
-            std::env::join_paths([&pinned, &local, &pinned]).map_err(std::io::Error::other)?;
-        for (prefer, first) in [(true, &local), (false, &pinned)] {
-            let path = augment_path(Some(&base), Some(&home), prefer)
-                .ok_or_else(|| std::io::Error::other("缺少 PATH"))?;
-            let dirs: Vec<_> = std::env::split_paths(&path).collect();
-            assert_eq!(dirs.first(), Some(first));
-            assert_eq!(dirs.iter().filter(|dir| *dir == &pinned).count(), 1);
-            assert_eq!(dirs.iter().filter(|dir| *dir == &local).count(), 1);
-            assert!(dirs.iter().all(|p| !p.as_os_str().is_empty()));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn collect_extra_bin_dirs_picks_newest_nvm_version() {
-        let dir = std::env::temp_dir().join(format!("mesh-path-test-{}", std::process::id()));
-        assert!(std::fs::create_dir(&dir).is_ok());
-        let old_bin = dir.join(".nvm/versions/node/v18.20.0/bin");
-        let new_bin = dir.join(".nvm/versions/node/v22.14.0/bin");
-        let cargo_bin = dir.join(".cargo/bin");
-        assert!(std::fs::create_dir_all(&old_bin).is_ok());
-        assert!(std::fs::create_dir_all(&new_bin).is_ok());
-        assert!(std::fs::create_dir_all(&cargo_bin).is_ok());
-
-        let found = collect_extra_bin_dirs(&dir);
-        assert!(found.contains(&cargo_bin));
-        assert!(found.contains(&new_bin));
-        assert!(!found.contains(&old_bin));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_home_falls_back_to_userprofile_when_home_empty_or_missing() {
-        assert_eq!(
-            resolve_home_env(None, Some(OsString::from("C:\\Users\\demo"))),
-            Some(OsString::from("C:\\Users\\demo"))
-        );
-        assert_eq!(
-            resolve_home_env(
-                Some(OsString::new()),
-                Some(OsString::from("C:\\Users\\demo"))
-            ),
-            Some(OsString::from("C:\\Users\\demo"))
-        );
-        assert_eq!(
-            resolve_home_env(
-                Some(OsString::from("/Users/demo")),
-                Some(OsString::from("C:\\Users\\demo"))
-            ),
-            Some(OsString::from("/Users/demo"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn empty_or_colon_only_path_falls_back_to_unix_system_dirs() {
-        for raw in ["", ":::"] {
-            let path =
-                augment_path(Some(OsStr::new(raw)), None, false).expect("空 PATH 应兜底系统目录");
-            let dirs: Vec<_> = std::env::split_paths(&path).collect();
-            assert!(dirs.contains(&PathBuf::from("/usr/bin")));
-            assert!(dirs.contains(&PathBuf::from("/bin")));
-        }
-    }
-
-    #[test]
-    fn collect_extra_bin_dirs_includes_default_mise_and_asdf_shims_before_nvm_fallback() {
-        let dir =
-            std::env::temp_dir().join(format!("mesh-path-shims-default-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mise_shims = dir.join(".local/share/mise/shims");
-        let asdf_shims = dir.join(".asdf/shims");
-        let nvm_bin = dir.join(".nvm/versions/node/v22.14.0/bin");
-        assert!(std::fs::create_dir_all(&mise_shims).is_ok());
-        assert!(std::fs::create_dir_all(&asdf_shims).is_ok());
-        assert!(std::fs::create_dir_all(&nvm_bin).is_ok());
-
-        let found = collect_extra_bin_dirs(&dir);
-        let mise_pos = found.iter().position(|p| p == &mise_shims);
-        let asdf_pos = found.iter().position(|p| p == &asdf_shims);
-        let nvm_pos = found.iter().position(|p| p == &nvm_bin);
-        assert!(mise_pos.is_some());
-        assert!(asdf_pos.is_some());
-        assert!(nvm_pos.is_some());
-        assert!(mise_pos < asdf_pos && asdf_pos < nvm_pos);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mise_and_asdf_data_dir_env_override_defaults_and_deduplicate() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("mesh-path-shims-env-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("home");
-        let default_mise = home.join(".local/share/mise/shims");
-        let default_asdf = home.join(".asdf/shims");
-        let custom_mise = root.join("custom-mise");
-        let custom_mise_shims = custom_mise.join("shims");
-        let custom_asdf = root.join("custom-asdf");
-        let custom_asdf_shims = custom_asdf.join("shims");
-        for p in [
-            &default_mise,
-            &default_asdf,
-            &custom_mise_shims,
-            &custom_asdf_shims,
-        ] {
-            std::fs::create_dir_all(p)?;
-        }
-
-        // 自定义绝对路径覆盖默认目录，且相对路径/空值回退默认目录。
-        let found = collect_extra_bin_dirs_with_env(
-            Some(&home),
-            Some(custom_mise.as_os_str()),
-            Some(custom_asdf.as_os_str()),
-        );
-        assert!(found.contains(&custom_mise_shims));
-        assert!(found.contains(&custom_asdf_shims));
-        assert!(!found.contains(&default_mise));
-        assert!(!found.contains(&default_asdf));
-
-        let fallback = collect_extra_bin_dirs_with_env(
-            Some(&home),
-            Some(OsStr::new("relative/mise")),
-            Some(OsStr::new("")),
-        );
-        assert!(fallback.contains(&default_mise));
-        assert!(fallback.contains(&default_asdf));
-
-        // 已在 PATH 中存在的 shims 保持原优先级且不重复追加。
-        let pinned = root.join("pinned");
-        let base = std::env::join_paths([&custom_mise_shims, &pinned, &custom_mise_shims])
-            .map_err(std::io::Error::other)?;
-        let merged = augment_path_with_env(
-            Some(&base),
-            Some(&home),
-            Some(custom_mise.as_os_str()),
-            Some(custom_asdf.as_os_str()),
-            false,
-        )
-        .ok_or_else(|| std::io::Error::other("缺少合并后 PATH"))?;
-        let dirs: Vec<_> = std::env::split_paths(&merged).collect();
-        assert_eq!(dirs.first(), Some(&custom_mise_shims));
-        assert_eq!(dirs.iter().filter(|d| *d == &custom_mise_shims).count(), 1);
-        assert_eq!(dirs.iter().filter(|d| *d == &custom_asdf_shims).count(), 1);
-
-        // 无 HOME 时仍可通过绝对路径 MISE_DATA_DIR/ASDF_DATA_DIR 补齐。
-        let no_home = collect_extra_bin_dirs_with_env(
-            None,
-            Some(custom_mise.as_os_str()),
-            Some(custom_asdf.as_os_str()),
-        );
-        assert_eq!(no_home, vec![custom_mise_shims, custom_asdf_shims]);
-
-        let _ = std::fs::remove_dir_all(&root);
-        Ok(())
-    }
-}
+#[path = "search_path_tests.rs"]
+mod tests;
