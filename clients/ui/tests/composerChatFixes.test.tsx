@@ -142,6 +142,7 @@ describe("输入舱、对话流与同步状态缺陷回归", () => {
         session_id: "s1",
         active: true,
         desktop: true,
+        stream: { mode: "session", session_id: "s1" },
       });
 
       // 相同 connGen 的延迟更新不触发重复上报。
@@ -167,9 +168,103 @@ describe("输入舱、对话流与同步状态缺陷回归", () => {
         session_id: "s1",
         active: true,
         desktop: true,
+        stream: { mode: "session", session_id: "s1" },
       });
     } finally {
       unbind();
+    }
+  });
+
+  it("移动端退回列表或切到其他会话时上报省流 StreamFilter，并在后台活跃后将旧时间线标为待刷新", () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia;
+    const invoke = vi.fn().mockResolvedValue({ type: "ok" as const });
+    const { bridge: baseBridge } = createTestBridge({ invoke });
+    const bridge = {
+      ...baseBridge,
+      capabilities: { ...baseBridge.capabilities, nativeBackgroundNotify: true },
+    };
+    const busySession = makeSession({
+      id: "s1",
+      title: "运行中",
+      provider: "codex",
+      model: "mock",
+      status: "running",
+    });
+    const idleSession = makeSession({
+      id: "s2",
+      title: "后台会话",
+      provider: "codex",
+      model: "mock",
+      status: "idle",
+    });
+    useMesh.setState({
+      hubId: "hub-m",
+      activeId: "s1",
+      mode: "chat",
+      narrowView: "chat",
+      sessions: [busySession, idleSession],
+      timelines: {
+        s1: { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1 },
+        s2: { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1 },
+      },
+      connection: { ...testConnectedState("hub-m", "Hub M"), connGen: 1 },
+    });
+
+    const unbind = bindHubFocusSync(bridge);
+    try {
+      expect(invoke).toHaveBeenLastCalledWith("hub-m", {
+        type: "set_focus",
+        session_id: "s1",
+        active: true,
+        desktop: false,
+        stream: { mode: "session", session_id: "s1" },
+      });
+
+      // 非关注会话 s2 收到轻量回合结束事件时，自动标记其缓存时间线为 loaded=false（下次切回按需补齐）。
+      act(() => {
+        ingest([
+          {
+            seq: 9,
+            ts: Date.now(),
+            session_id: "s2",
+            event: {
+              type: "turn_finished",
+              turn_id: "t-bg",
+              ok: true,
+              interrupted: false,
+              error: null,
+              duration_ms: 1000,
+              wait_ms: 0,
+              model: null,
+              provider: null,
+              usage: null,
+            },
+          },
+        ]);
+      });
+      expect(useMesh.getState().timelines.s2?.loaded).toBe(false);
+      expect(useMesh.getState().timelines.s1?.loaded).toBe(true);
+
+      // 移动端退回侧栏列表页：立刻上报 stream.mode="none" 停掉后台正文流，同时将忙碌中的 s1 标为待刷新。
+      act(() => {
+        useMesh.setState({ narrowView: "list" });
+      });
+      expect(invoke).toHaveBeenLastCalledWith("hub-m", {
+        type: "set_focus",
+        session_id: null,
+        active: true,
+        desktop: false,
+        stream: { mode: "none" },
+      });
+      expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
+    } finally {
+      unbind();
+      window.matchMedia = origMatchMedia;
     }
   });
 

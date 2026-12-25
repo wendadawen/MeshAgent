@@ -241,6 +241,7 @@ async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas
             session_id: None,
             active: false,
             desktop: true,
+            stream: mesh_protocol::StreamFilter::All,
         },
     };
     in_tx
@@ -251,7 +252,7 @@ async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas
         ServerFrame::Response { id: 42, .. }
     ));
 
-    // 在客户端处于非聚焦态时发起真实会话回合：必须收到完整 TextDelta 与 TurnFinished，绝不静默丢弃。
+    // 默认 StreamFilter::All 下即使窗口非聚焦仍完整接收 TextDelta 与 TurnFinished。
     state
         .sessions
         .send_message(&session.id, "核实回复完整性", Vec::new(), false)
@@ -276,7 +277,58 @@ async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas
     assert!(finished, "应收到回合结束事件");
     assert!(
         !received_text.is_empty(),
-        "非聚焦或切窗状态下仍必须完整接收 TextDelta 正文"
+        "StreamFilter::All 下必须完整接收 TextDelta 正文"
+    );
+
+    // 切到 StreamFilter::Session("other") 后：跳过非关注会话的 TextDelta，仍保留 TurnFinished 完成通知。
+    let filter_other = ClientFrame::Request {
+        id: 43,
+        command: Command::SetFocus {
+            session_id: Some("other".into()),
+            active: true,
+            desktop: false,
+            stream: mesh_protocol::StreamFilter::Session {
+                session_id: "other".into(),
+            },
+        },
+    };
+    in_tx
+        .send(serde_json::to_vec(&filter_other).unwrap())
+        .unwrap();
+    loop {
+        if matches!(
+            next_frame(&mut out_rx).await,
+            ServerFrame::Response { id: 43, .. }
+        ) {
+            break;
+        }
+    }
+
+    state
+        .sessions
+        .send_message(&session.id, "后台会话省流验证", Vec::new(), false)
+        .await
+        .unwrap();
+
+    let mut skipped_text = String::new();
+    let mut skipped_finished = false;
+    for _ in 0..64 {
+        let ServerFrame::Event { envelope } = next_frame(&mut out_rx).await else {
+            continue;
+        };
+        match envelope.event {
+            Event::TextDelta { text } => skipped_text.push_str(&text),
+            Event::TurnFinished { ok: true, .. } => {
+                skipped_finished = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(skipped_finished, "非关注会话仍必须收到 TurnFinished 通知");
+    assert!(
+        skipped_text.is_empty(),
+        "非关注会话的 TextDelta 应被 StreamFilter 过滤，实际收到: {skipped_text}"
     );
 
     drop(in_tx);

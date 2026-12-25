@@ -6,7 +6,10 @@ use futures_util::future::BoxFuture;
 use mesh_protocol::{EventEnvelope, ServerFrame};
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::{AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, serialized_len};
+use super::{
+    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, is_stream_body_event,
+    serialized_len,
+};
 use crate::storage::StoreError;
 
 /// 单次断线补齐允许逐条回放的最大事件数，超出后发送显式 `StreamResync`。
@@ -89,7 +92,8 @@ impl<'a> CatchupPage<'a> {
         child_cache: &mut ChildSessionCache,
         cursor: u64,
     ) -> (u64, bool, bool) {
-        self.step_to(writer, state, child_cache, cursor, None).await
+        self.step_to(writer, state, child_cache, None, cursor, None)
+            .await
     }
 
     pub(in crate::gateway) async fn step_to(
@@ -97,6 +101,7 @@ impl<'a> CatchupPage<'a> {
         writer: &OutboundWriter,
         state: &'a AppState,
         child_cache: &mut ChildSessionCache,
+        conn_id: Option<uuid::Uuid>,
         mut cursor: u64,
         target_seq: Option<u64>,
     ) -> (u64, bool, bool) {
@@ -125,6 +130,15 @@ impl<'a> CatchupPage<'a> {
         }
         for (env, skip) in &mut self.rows {
             if skip.is_none() {
+                if conn_id.is_some_and(|id| {
+                    is_stream_body_event(&env.event)
+                        && state
+                            .focus
+                            .should_skip_body_stream(id, env.session_id.as_deref())
+                }) {
+                    *skip = Some(true);
+                    continue;
+                }
                 match child_cache.should_skip_for_link(state, env).await {
                     Ok(val) => *skip = Some(val),
                     Err(err) => {
@@ -352,7 +366,7 @@ mod tests {
             ..Default::default()
         };
         let (next, alive, done) = page
-            .step_to(&writer, &state, &mut cache, cursor, Some(target))
+            .step_to(&writer, &state, &mut cache, None, cursor, Some(target))
             .await;
         assert!(alive && done);
         assert_eq!(next, target);

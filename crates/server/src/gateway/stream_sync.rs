@@ -92,8 +92,9 @@ impl ChildSessionCache {
     }
 }
 
-/// 属于子会话高吞吐正文/工具流水，仅在按需展开子轮次时从数据库回放，不占全局实时通道。
-pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
+/// 高频正文与工具流水（非聚焦会话按 `StreamFilter` 跳过，切回后由 `get_session` 一次补齐）。
+/// 保留 `UserMessage` / `UserSteered` 等低频控制事件，保证队列消费与缓存失效信号零遗漏。
+pub(super) fn is_stream_body_event(event: &Event) -> bool {
     matches!(
         event,
         Event::TextDelta { .. }
@@ -101,9 +102,13 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
             | Event::StreamRollback { .. }
             | Event::ToolStarted { .. }
             | Event::ToolFinished { .. }
-            | Event::UserMessage { .. }
-            | Event::UserSteered { .. }
     )
+}
+
+/// 属于子会话高吞吐正文/工具流水，仅在按需展开子轮次时从数据库回放，不占全局实时通道。
+pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
+    is_stream_body_event(event)
+        || matches!(event, Event::UserMessage { .. } | Event::UserSteered { .. })
 }
 
 /// 大帧只走连接私有槽。失败通知只取快照，待出站队列接收后确认；广播滞后时补齐。

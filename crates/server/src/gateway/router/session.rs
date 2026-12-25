@@ -18,8 +18,11 @@ pub(super) async fn try_dispatch(
             session_id,
             active,
             desktop,
+            stream,
         } => {
-            state.focus.set(conn_id, session_id, active, desktop);
+            state
+                .focus
+                .set(conn_id, session_id, active, desktop, stream);
             Ok(Ok(Reply::Ok))
         }
         Command::SearchSessions {

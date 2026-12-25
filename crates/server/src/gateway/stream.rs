@@ -15,7 +15,7 @@ use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
     CatchupPage, ChildSessionCache, OutboundWriter, SendState, VisibleLatest, control_events,
-    read_hello, reject, request_id, visible_latest_seq, wait_revoked,
+    is_stream_body_event, read_hello, reject, request_id, visible_latest_seq, wait_revoked,
 };
 
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
@@ -416,6 +416,7 @@ async fn run_loop(
                 writer,
                 state,
                 &mut child_cache,
+                Some(conn.conn_id),
                 sync.last_sent,
                 sync.catchup_until,
             ),
@@ -452,6 +453,14 @@ async fn run_loop(
                                 sync.catchup_until = Some(seq);
                                 continue;
                             }
+                        }
+                        if is_stream_body_event(&envelope.event)
+                            && state
+                                .focus
+                                .should_skip_body_stream(conn.conn_id, envelope.session_id.as_deref())
+                        {
+                            sync.last_sent = seq;
+                            continue;
                         }
                         if let mesh_protocol::Event::TurnFinished {
                             ok: true,
@@ -493,6 +502,23 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
         ClientFrame::Request { id, command } => {
+            // SetFocus 立即同步生效，确保严格早于同连接后续 GetSession 与下一条实时广播，消除切会话丢帧竞态。
+            if conn.principal.is_some()
+                && let Command::SetFocus {
+                    ref session_id,
+                    active,
+                    desktop,
+                    ref stream,
+                } = command
+            {
+                conn.state.focus.set(
+                    conn.conn_id,
+                    session_id.clone(),
+                    active,
+                    desktop,
+                    stream.clone(),
+                );
+            }
             let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
                     ErrorCode::RateLimited,

@@ -25,6 +25,20 @@ where
     Empty::deserialize(deserializer).map(|_| ())
 }
 
+/// 单条连接的高频正文与工具事件流过滤模式（不影响状态、回合、审批、提问等轻量控制事件）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum StreamFilter {
+    /// 推送全部父会话事件（默认）。
+    #[default]
+    All,
+    /// 仅推送指定会话的正文与工具流（其余会话仅保留状态、回合与通知等轻量事件）。
+    Session { session_id: String },
+    /// 暂停全部会话的高频正文与工具流（如移动端退回列表或切入后台）。
+    None,
+}
+
 /// RPC 调用结果（纯 Rust 线协议载荷，不向前端单独导出）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
@@ -114,13 +128,15 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// 同步本连接当前聚焦的会话与前台/桌面端身份，仅用于多端防重通知（绝不丢弃任何正文流事件）。
+    /// 同步本连接当前聚焦的会话、前台/桌面端身份与高频流过滤模式（兼顾多端防重通知与省流过滤）。
     SetFocus {
         #[serde(default)]
         session_id: Option<String>,
         active: bool,
         #[serde(default)]
         desktop: bool,
+        #[serde(default)]
+        stream: StreamFilter,
     },
     /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
     CreateSession {

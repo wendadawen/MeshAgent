@@ -25,6 +25,7 @@ import {
   isFreshQueueSeq,
   recordQueueSeq,
 } from "./queueMeta";
+import { shouldMarkUnwatchedStale } from "./streamWatch";
 import {
   applyTimelineBatch,
   forgetTimelines,
@@ -529,6 +530,11 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
     for (const [id, events] of bySession) {
       const tl = timelines[id];
       if (!tl) continue;
+      if (shouldMarkUnwatchedStale(id, events)) {
+        if (timelines === s.timelines) timelines = { ...timelines };
+        timelines[id] = { ...tl, loaded: false };
+        continue;
+      }
       const next = applyTimelineBatch(id, tl, events, isViewingSession(s, id));
       if (next === tl) continue;
       if (timelines === s.timelines) timelines = { ...timelines };

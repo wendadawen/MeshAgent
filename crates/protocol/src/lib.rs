@@ -18,7 +18,7 @@ mod wire;
 mod workspace;
 
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
-pub use command::{Command, Reply, RpcResult};
+pub use command::{Command, Reply, RpcResult, StreamFilter};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};
 pub use model::{
@@ -53,9 +53,9 @@ mod ts_export {
         ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
         ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
         Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit,
-        SessionStats, SessionStatus, StreamChannel, TurnInference, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDialogKind, WebFileChooserMode,
-        WebPointerAction, WebSelectOption,
+        SessionStats, SessionStatus, StreamChannel, StreamFilter, TurnInference, TurnKind,
+        TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDialogKind,
+        WebFileChooserMode, WebPointerAction, WebSelectOption,
     };
 
     #[test]
@@ -129,6 +129,7 @@ mod ts_export {
             HubScope,
             TurnKind,
             StreamChannel,
+            StreamFilter,
             Event,
             FileEntry,
             FileChunk,
