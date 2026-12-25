@@ -246,7 +246,11 @@
 
   .strip {
     min-height: 30px;
-    gap: 7px;
+    gap: 6px;
+  }
+
+  .tokenPair {
+    gap: 4px;
   }
 
   .stepsCard {

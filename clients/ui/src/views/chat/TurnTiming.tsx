@@ -52,10 +52,8 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
         data-turn-time=""
       >
         {props.tone === "error" ? <Icon name="alert" size={12} /> : null}
-        <span className={styles.desktopOnly}>
-          {props.relativeTime}
-          {" · "}
-        </span>
+        {props.relativeTime}
+        {" · "}
         {props.statusText ? `${props.statusText} · ` : null}
         {props.durationText}
       </span>
