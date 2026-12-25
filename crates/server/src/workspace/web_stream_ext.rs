@@ -1,10 +1,13 @@
 //! `CdpStreamLoop<S>` 扩展方法：视口初始化/重排、控制指令分发、无头弹窗/选区/文件选择与帧发布。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
 use chrono::Utc;
 use futures_util::Sink;
 use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -32,13 +35,61 @@ pub(super) struct SelectProbeEntry {
     pub(super) y: i32,
 }
 
+/// 同一 `target_id` 上活跃/待附着实况流的引用计数租约，防止旧流退出时打断同页新流或其他端流。
+pub(in crate::workspace) struct TargetStreamLease {
+    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    target_id: String,
+    released: bool,
+}
+
+impl TargetStreamLease {
+    pub(in crate::workspace) fn acquire(
+        counts: &Arc<StdMutex<HashMap<String, usize>>>,
+        target_id: &str,
+    ) -> Self {
+        let mut map = crate::util::lock_unpoisoned(counts);
+        *map.entry(target_id.to_owned()).or_insert(0) += 1;
+        Self {
+            counts: Arc::clone(counts),
+            target_id: target_id.to_owned(),
+            released: false,
+        }
+    }
+
+    /// 释放当前流租约并返回是否已无同 `target_id` 的其他活跃/待附着流。
+    pub(super) fn release_and_is_last(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        self.released = true;
+        let mut map = crate::util::lock_unpoisoned(&self.counts);
+        match map.get_mut(&self.target_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                map.remove(&self.target_id);
+                true
+            }
+        }
+    }
+}
+
+impl Drop for TargetStreamLease {
+    fn drop(&mut self) {
+        let _ = self.release_and_is_last();
+    }
+}
+
 /// 实况推流循环上下文参数（避免超长参数列表）。
 pub(in crate::workspace) struct CdpLoopCtx {
     pub(in crate::workspace) generation: u64,
     pub(in crate::workspace) session_id: String,
     pub(in crate::workspace) tab_id: String,
     pub(in crate::workspace) viewport: CdpViewport,
-    pub(in crate::workspace) ephemeral_tx: Option<broadcast::Sender<EventEnvelope>>,
+    pub(in crate::workspace) interactive: bool,
+    pub(in crate::workspace) target_stream_lease: Option<TargetStreamLease>,
 }
 
 pub(super) struct PendingShot {
@@ -134,8 +185,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             "Page.startScreencast",
             screencast_params_with_quality(self.vp, self.stream_state.applied_quality),
         ));
-        cmds.push(("Page.captureScreenshot", capture_screenshot_hi_res_params()));
-        if init && self.ctx.ephemeral_tx.is_some() {
+        // JS 弹窗打开期间禁止下发 Page.captureScreenshot，避免 Resize 触发阻塞截屏。
+        if !self.dialog_open {
+            cmds.push(("Page.captureScreenshot", capture_screenshot_hi_res_params()));
+        }
+        if init && self.ctx.interactive {
             cmds.push(("DOM.enable", json!({})));
             cmds.push((
                 "Page.setInterceptFileChooserDialog",
@@ -154,7 +208,8 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 shot_id = id;
             }
         }
-        self.pending_shot = Some(PendingShot::new(shot_id, self.motion_seq, self.nav_seq));
+        self.pending_shot =
+            (shot_id != 0).then(|| PendingShot::new(shot_id, self.motion_seq, self.nav_seq));
         Ok(())
     }
 
@@ -279,7 +334,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     self.last_front_at = Some(now);
                     self.send_ok("Page.bringToFront", json!({})).await?;
                 }
-                let probe_xy = self.ctx.ephemeral_tx.as_ref().and_then(|_| click_xy(&ev));
+                let probe_xy = self.ctx.interactive.then(|| click_xy(&ev)).flatten();
                 for (method, params) in cdp_input_messages(ev) {
                     if ctrl_rx.is_closed() {
                         return Err(CdpLoopExit::Normal);
@@ -399,9 +454,9 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
     }
 
     pub(super) fn handle_ext_event(&mut self, val: &Value) -> bool {
-        let Some(ref tx) = self.ctx.ephemeral_tx else {
+        if !self.ctx.interactive {
             return false;
-        };
+        }
         let event = if let Some(id) = val.get("id").and_then(Value::as_u64)
             && let Some(entry) = self.pending_selects.remove(&id)
         {
@@ -418,12 +473,16 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             }
         };
         if let Some(ev) = event {
-            let _ = tx.send(EventEnvelope {
-                seq: 0,
-                ts: Utc::now().timestamp_millis(),
-                session_id: Some(self.ctx.session_id.clone()),
-                event: ev,
-            });
+            // 网页交互事件直接写入本连接私有的 WebFrames 控制队列，彻底杜绝经全局 ephemeral_tx 跨连接串推与 Lagged 丢失。
+            self.frames.push_control(
+                self.ctx.generation,
+                EventEnvelope {
+                    seq: 0,
+                    ts: Utc::now().timestamp_millis(),
+                    session_id: Some(self.ctx.session_id.clone()),
+                    event: ev,
+                },
+            );
             return true;
         }
         false
@@ -431,10 +490,18 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
 
     pub(super) async fn shutdown(mut self) {
         self.pending_evals.clear();
-        let _ = self.send_cmd("Page.stopScreencast", json!({})).await;
-        let _ = self
-            .send_cmd("Emulation.clearDeviceMetricsOverride", json!({}))
-            .await;
+        // 仅当同 target_id 已无其他活跃/待附着流时才显式停止推流与清视口，避免打断双端或重连新流。
+        let is_last = self
+            .ctx
+            .target_stream_lease
+            .as_mut()
+            .is_none_or(TargetStreamLease::release_and_is_last);
+        if is_last {
+            let _ = self.send_cmd("Page.stopScreencast", json!({})).await;
+            let _ = self
+                .send_cmd("Emulation.clearDeviceMetricsOverride", json!({}))
+                .await;
+        }
     }
 }
 

@@ -1,57 +1,413 @@
-//! 会话辅助 RPC 路由（聚焦态、全文搜索、队列编辑与恢复），避免污染网页路由边界。
+//! 会话与协作 RPC 路由：全部写操作统一走脱钩执行与幂等保护，断连不打断落盘与广播。
 
 use std::sync::Arc;
 
-use mesh_protocol::{Command, ErrorPayload, Reply};
+use mesh_protocol::{
+    ApprovalDecision, ErrorPayload, HubScope, ImageAttachment, ModelPref, ModelSelection,
+    PermissionMode, ProviderKind, Reply, Session,
+};
 
-use crate::gateway::AppState;
-use crate::gateway::idempotency::run_detached;
+use super::notify_hub;
+use crate::gateway::idempotency::{
+    idem_fingerprint, idem_key, join_detached, run_detached, run_detached_idempotent,
+};
+use crate::gateway::{AppState, workspace};
+use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
-/// 分发会话辅助指令；非本模块负责的指令原样返还，交由后续路由继续匹配。
-pub(super) async fn try_dispatch(
+const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
+/// 严格小于会话层单页上限（500），保证 `page_limit + 1` 探针能准确计算 `has_more`。
+const MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT: u32 = 499;
+
+pub(super) type CreateExtras = (
+    Option<String>,
+    Option<String>,
+    Option<PermissionMode>,
+    Option<String>,
+);
+pub(super) type ModelOpts = (Option<String>, Option<bool>, Option<bool>, Option<String>);
+
+/// 单会话脱钩写操作，统一收口为 `run_detached`，断连不中断落盘与广播。
+pub(super) enum SessionOp {
+    PromoteQueue(String),
+    CancelQueue(String),
+    UpdateQueue(String, String),
+    ResumeQueue,
+    Interrupt(bool),
+    RespondApproval(String, ApprovalDecision, Option<String>),
+    RespondQuestion(String, String),
+    SetPermission(PermissionMode),
+    Rename(String),
+    Pin(bool),
+    MarkRead,
+    Compact,
+    Wake,
+    Sleep,
+}
+
+pub(super) async fn list_sessions(
+    state: &AppState,
+    include_archived: bool,
+    query: Option<String>,
+) -> Result<Reply, ErrorPayload> {
+    let sessions = state
+        .sessions
+        .list_sessions(include_archived, query.as_deref())
+        .await?;
+    Ok(Reply::Sessions { sessions })
+}
+
+pub(super) async fn search_sessions(
+    state: &AppState,
+    query: String,
+    include_archived: bool,
+    limit: Option<u32>,
+) -> Result<Reply, ErrorPayload> {
+    let hits = state
+        .sessions
+        .search_sessions(&query, include_archived, limit)
+        .await?;
+    Ok(Reply::SearchSessions { hits })
+}
+
+pub(super) async fn create_session(
     state: &Arc<AppState>,
-    conn_id: uuid::Uuid,
-    command: Command,
-) -> Result<Result<Reply, Command>, ErrorPayload> {
-    match command {
-        Command::SetFocus {
-            session_id,
-            active,
-            desktop,
-            stream,
-        } => {
-            state
-                .focus
-                .set(conn_id, session_id, active, desktop, stream);
-            Ok(Ok(Reply::Ok))
+    link_id: &str,
+    provider: ProviderKind,
+    selection: ModelSelection,
+    extras: CreateExtras,
+) -> Result<Reply, ErrorPayload> {
+    let (cwd, title, permission, idempotency_key) = extras;
+    let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"))?;
+    let fp = if key.is_some() {
+        idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission))
+    } else {
+        String::new()
+    };
+    run_detached_idempotent(state, key, fp, |s| async move {
+        let session = s
+            .sessions
+            .create_session(CreateSessionParams {
+                provider,
+                model: selection.model,
+                effort: selection.effort,
+                fast: selection.fast,
+                thinking: selection.thinking,
+                context_tier: selection.context_tier,
+                cwd,
+                title,
+                permission,
+            })
+            .await?;
+        remember_session_model(&s, &session).await;
+        Ok(Reply::Session(Box::new(session)))
+    })
+    .await
+}
+
+pub(super) async fn switch_session_agent(
+    state: &Arc<AppState>,
+    session_id: String,
+    provider: ProviderKind,
+    selection: ModelSelection,
+) -> Result<Reply, ErrorPayload> {
+    run_detached(state, |s| async move {
+        let session = s
+            .sessions
+            .switch_session_agent(SwitchAgentParams {
+                session_id,
+                provider,
+                model: selection.model,
+                effort: selection.effort,
+                fast: selection.fast,
+                thinking: selection.thinking,
+                context_tier: selection.context_tier,
+            })
+            .await?;
+        remember_session_model(&s, &session).await;
+        Ok(Reply::Session(Box::new(session)))
+    })
+    .await
+}
+
+pub(super) async fn list_pending(state: &AppState) -> Result<Reply, ErrorPayload> {
+    let (approvals, questions) = state.sessions.list_pending().await;
+    Ok(Reply::Pending {
+        approvals,
+        questions,
+    })
+}
+
+pub(super) async fn get_collab_snapshot(
+    state: &AppState,
+    parent_id: String,
+) -> Result<Reply, ErrorPayload> {
+    Ok(Reply::CollabSnapshot {
+        collab: state.sessions.list_collab_children(&parent_id).await?,
+    })
+}
+
+pub(super) async fn get_session(
+    state: &AppState,
+    session_id: String,
+    limit: Option<u32>,
+) -> Result<Reply, ErrorPayload> {
+    let detail = state
+        .sessions
+        .get_session_detail(&session_id, limit)
+        .await?;
+    let collab = if detail.session.parent_id.is_none() {
+        state.sessions.list_collab_children(&session_id).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Reply::SessionDetail {
+        session: Box::new(detail.session),
+        events: detail.events,
+        has_more: detail.has_more,
+        queue: detail.queue,
+        queue_held: detail.queue_held,
+        pending_approvals: detail.pending_approvals,
+        pending_questions: detail.pending_questions,
+        stats: detail.stats,
+        collab,
+    })
+}
+
+pub(super) async fn get_session_history(
+    state: &AppState,
+    session_id: String,
+    before_seq: u64,
+    limit: Option<u32>,
+) -> Result<Reply, ErrorPayload> {
+    let (events, has_more) = state
+        .sessions
+        .get_session_history(&session_id, before_seq, limit)
+        .await?;
+    Ok(Reply::SessionHistoryPage { events, has_more })
+}
+
+pub(super) async fn send_message(
+    state: &Arc<AppState>,
+    link_id: &str,
+    session_id: String,
+    text: String,
+    images: Vec<ImageAttachment>,
+    opts: (bool, Option<String>),
+) -> Result<Reply, ErrorPayload> {
+    let (steer, idempotency_key) = opts;
+    let key = idem_key(
+        idempotency_key.as_deref(),
+        &format!("send:{link_id}:{session_id}"),
+    )?;
+    let fp = if key.is_some() {
+        idem_fingerprint(&("send", &session_id, &text, &images, steer))
+    } else {
+        String::new()
+    };
+    run_detached_idempotent(state, key, fp, |s| async move {
+        let (queued, queue_id) = s
+            .sessions
+            .send_message(&session_id, &text, images, steer)
+            .await?;
+        Ok(Reply::MessageAccepted { queued, queue_id })
+    })
+    .await
+}
+
+pub(super) async fn run_op(
+    state: &Arc<AppState>,
+    session_id: String,
+    op: SessionOp,
+) -> Result<Reply, ErrorPayload> {
+    run_detached(state, |s| async move {
+        let reply = match op {
+            SessionOp::PromoteQueue(qid) => {
+                let (queued, queue_id) =
+                    s.sessions.promote_queued_message(&session_id, &qid).await?;
+                Reply::MessageAccepted { queued, queue_id }
+            }
+            SessionOp::CancelQueue(qid) => {
+                let msg = s.sessions.cancel_queued_message(&session_id, &qid).await?;
+                Reply::QueuedMessage {
+                    message: Box::new(msg),
+                }
+            }
+            SessionOp::UpdateQueue(qid, text) => {
+                s.sessions
+                    .update_queued_message(&session_id, &qid, &text)
+                    .await?;
+                Reply::Ok
+            }
+            SessionOp::ResumeQueue => {
+                s.sessions.resume_queue(&session_id).await?;
+                Reply::Ok
+            }
+            SessionOp::Interrupt(false) => {
+                s.sessions.interrupt_session(&session_id).await?;
+                Reply::Ok
+            }
+            SessionOp::Interrupt(true) => {
+                s.sessions.interrupt_session_all(&session_id).await?;
+                Reply::Ok
+            }
+            SessionOp::RespondApproval(aid, decision, reason) => {
+                s.sessions
+                    .respond_approval(&session_id, &aid, decision, reason)
+                    .await?;
+                Reply::Ok
+            }
+            SessionOp::RespondQuestion(qid, answer) => {
+                s.sessions
+                    .respond_question(&session_id, &qid, &answer)
+                    .await?;
+                Reply::Ok
+            }
+            SessionOp::SetPermission(p) => {
+                Reply::Session(Box::new(s.sessions.set_permission(&session_id, p).await?))
+            }
+            SessionOp::Rename(title) => Reply::Session(Box::new(
+                s.sessions.rename_session(&session_id, &title).await?,
+            )),
+            SessionOp::Pin(pinned) => {
+                Reply::Session(Box::new(s.sessions.pin_session(&session_id, pinned).await?))
+            }
+            SessionOp::MarkRead => {
+                Reply::Session(Box::new(s.sessions.mark_session_read(&session_id).await?))
+            }
+            SessionOp::Compact => {
+                s.sessions.compact_session(&session_id).await?;
+                Reply::Ok
+            }
+            SessionOp::Wake => {
+                Reply::Session(Box::new(s.sessions.wake_session(&session_id).await?))
+            }
+            SessionOp::Sleep => {
+                Reply::Session(Box::new(s.sessions.sleep_session(&session_id).await?))
+            }
+        };
+        Ok(reply)
+    })
+    .await
+}
+
+pub(super) async fn get_collab_turn_events(
+    state: &AppState,
+    parent_id: String,
+    child_id: String,
+    turn_id: String,
+    after_seq: Option<u64>,
+    limit: Option<u32>,
+) -> Result<Reply, ErrorPayload> {
+    let page_limit = limit
+        .unwrap_or(DEFAULT_COLLAB_TURN_EVENTS_LIMIT)
+        .clamp(1, MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT);
+    let mut events = state
+        .sessions
+        .list_collab_turn_events(
+            &parent_id,
+            &child_id,
+            &turn_id,
+            after_seq,
+            page_limit.saturating_add(1),
+        )
+        .await?;
+    let has_more = events.len() > page_limit as usize;
+    if has_more {
+        events.truncate(page_limit as usize);
+    }
+    Ok(Reply::CollabTurnEvents { events, has_more })
+}
+
+pub(super) async fn set_session_model(
+    state: &Arc<AppState>,
+    session_id: String,
+    model: String,
+    opts: ModelOpts,
+) -> Result<Reply, ErrorPayload> {
+    let (effort, fast, thinking, context_tier) = opts;
+    run_detached(state, |s| async move {
+        let session = s
+            .sessions
+            .set_model(&session_id, &model, effort, fast, thinking, context_tier)
+            .await?;
+        remember_session_model(&s, &session).await;
+        Ok(Reply::Session(Box::new(session)))
+    })
+    .await
+}
+
+pub(super) async fn archive_session(
+    state: &Arc<AppState>,
+    session_id: String,
+    archived: bool,
+) -> Result<Reply, ErrorPayload> {
+    join_detached(spawn_archive(Arc::clone(state), session_id, archived)).await
+}
+
+pub(super) async fn reorder_pinned_sessions(
+    state: &Arc<AppState>,
+    session_ids: Vec<String>,
+) -> Result<Reply, ErrorPayload> {
+    run_detached(state, |s| async move {
+        let sessions = s.sessions.reorder_pinned_sessions(&session_ids).await?;
+        Ok(Reply::Sessions { sessions })
+    })
+    .await
+}
+
+pub(super) async fn list_processes(state: &AppState) -> Result<Reply, ErrorPayload> {
+    Ok(Reply::Processes {
+        processes: state.sessions.list_processes().await,
+    })
+}
+
+/// 独立任务一经启动即负责提交和清理；按会话串行化归档提交与资源收尾/重开，防止并发交错。
+pub(in crate::gateway) fn spawn_archive(
+    state: Arc<AppState>,
+    session_id: String,
+    archived: bool,
+) -> tokio::task::JoinHandle<Result<Reply, ErrorPayload>> {
+    let permit = state.detached_tasks.track();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let lock = state.archive_locks.get_or_create(&session_id);
+        let result = {
+            let _guard = lock.lock().await;
+            let res = state.sessions.archive_session(&session_id, archived).await;
+            if archived {
+                workspace::cleanup_if_archived(&state, &session_id).await;
+            } else {
+                workspace::reopen_if_active(&state, &session_id).await;
+            }
+            res
+        };
+        drop(lock);
+        state.archive_locks.prune(&session_id);
+        Ok(Reply::Session(Box::new(result?)))
+    })
+}
+
+/// 仅在用户显式操作成功后落盘规范化模型偏好并广播设置变更，写失败绝不影响主业务结果。
+pub(in crate::gateway) async fn remember_session_model(state: &AppState, session: &Session) {
+    let pref = ModelPref {
+        model: session.model.clone(),
+        effort: session.effort.clone(),
+        fast: session.fast,
+        thinking: session.thinking,
+        context_tier: session.context_tier.clone(),
+    };
+    match state
+        .settings
+        .record_model_pref(session.provider, pref)
+        .await
+    {
+        Ok(true) => notify_hub(state, HubScope::Settings).await,
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(
+                provider = session.provider.as_str(),
+                "保存模型偏好失败，已忽略以保持主业务结果: {err}"
+            );
         }
-        Command::SearchSessions {
-            query,
-            include_archived,
-            limit,
-        } => {
-            let hits = state
-                .sessions
-                .search_sessions(&query, include_archived, limit)
-                .await?;
-            Ok(Ok(Reply::SearchSessions { hits }))
-        }
-        Command::UpdateQueuedMessage {
-            session_id,
-            queue_id,
-            text,
-        } => Ok(Ok(run_detached(state, |s| async move {
-            s.sessions
-                .update_queued_message(&session_id, &queue_id, &text)
-                .await?;
-            Ok(Reply::Ok)
-        })
-        .await?)),
-        Command::ResumeQueue { session_id } => Ok(Ok(run_detached(state, |s| async move {
-            s.sessions.resume_queue(&session_id).await?;
-            Ok(Reply::Ok)
-        })
-        .await?)),
-        other => Ok(Err(other)),
     }
 }

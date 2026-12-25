@@ -1,20 +1,77 @@
 //! `WebPreviewManager` 的归属隔离、AI 光标与选中文本提取扩展方法。
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CdpTargetInfo, Event, WebBrowserInfo, WebPointerAction};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{WebPreviewManager, now_millis};
+use super::{WebPreviewManager, detach_matching, now_millis};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::cdp_close_tab;
 use crate::workspace::web_http::{cdp_list_targets, validate_target_id};
 use crate::workspace::web_stream::CdpControl;
 
+/// 在独立任务中完成带副作用的浏览器生命周期操作，防止 Link 断连取消 RPC Future 时泄漏进程组或留半初始化状态。
+pub(super) async fn run_cancel_safe<T, Fut>(fut: Fut) -> Result<T, WorkspaceError>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, WorkspaceError>> + Send + 'static,
+{
+    tokio::spawn(fut)
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("浏览器生命周期任务异常终止: {err}")))?
+}
+
+pub(super) async fn run_cancel_safe_unit<Fut>(fut: Fut)
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let _ = tokio::spawn(fut).await;
+}
+
 impl WebPreviewManager {
     pub(in crate::workspace) fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// 登记本机 `WebCdpProxy` 监听端口，纳入浏览器导航与 `Fetch.continueRequest` SSRF 禁访集合。
+    pub(in crate::workspace) fn set_proxy_port(&self, port: u16) {
+        self.proxy_port.store(port, Ordering::Relaxed);
+    }
+
+    /// 汇总当前已知禁止浏览器页面访问的 Hub 内部回环端口（上游 Chrome CDP 端口与 `WebCdpProxy` 端口）。
+    pub(in crate::workspace) fn blocked_loopback_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::with_capacity(2);
+        let chrome = self.last_port.load(Ordering::Relaxed);
+        if chrome > 0 {
+            ports.push(chrome);
+        }
+        let proxy = self.proxy_port.load(Ordering::Relaxed);
+        if proxy > 0 && !ports.contains(&proxy) {
+            ports.push(proxy);
+        }
+        ports
+    }
+
+    /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。
+    pub async fn detach_for_conn(&self, conn_id: Uuid) {
+        let mut map = self.cdp_tabs.lock().await;
+        self.pending
+            .lock()
+            .await
+            .retain(|_, req| req.conn_id != conn_id);
+        detach_matching(&mut map, |handle| handle.conn_id == conn_id);
+        self.frames.lock().await.remove(&conn_id);
+    }
+
+    pub async fn cdp_detach_for_conn(&self, conn_id: Uuid, tab_id: &str) {
+        let key = (conn_id, tab_id.to_owned());
+        let mut map = self.cdp_tabs.lock().await;
+        self.pending.lock().await.remove(&key);
+        map.remove(&key);
     }
 
     pub(in crate::workspace) fn current_browser_ws_path(&self) -> Option<String> {
@@ -35,28 +92,55 @@ impl WebPreviewManager {
         crate::util::lock_unpoisoned(&self.quota).owner_of(target_id) == Some(owner_id)
     }
 
-    /// 若 `opener_id` 归属 `owner_id` 且 `target_id` 尚未归属其他会话，则继承登记归属（用于弹窗/`window.open`）。
+    /// 登记 `browserContextId -> owner_id` 归属关系。
+    pub(in crate::workspace) fn record_browser_context_owner(
+        &self,
+        context_id: &str,
+        owner_id: &str,
+    ) {
+        crate::util::lock_unpoisoned(&self.quota).record_browser_context(context_id, owner_id);
+    }
+
+    /// 校验 `browserContextId` 是否严格归属指定根会话。
+    pub(in crate::workspace) fn is_browser_context_owned_by(
+        &self,
+        context_id: &str,
+        owner_id: &str,
+    ) -> bool {
+        crate::util::lock_unpoisoned(&self.quota).is_browser_context_owned_by(context_id, owner_id)
+    }
+
+    /// 销毁成功后移除 `browserContextId` 归属记录。
+    pub(in crate::workspace) fn remove_browser_context(&self, context_id: &str) {
+        crate::util::lock_unpoisoned(&self.quota).remove_browser_context(context_id);
+    }
+
+    /// 若 `opener_id` 归属 `owner_id` 且 `target_id` 尚未归属其他会话，则继承登记归属（复用单一真源 `try_inherit_owner`）。
     pub(in crate::workspace) fn try_inherit_tab_owner(
         &self,
         target_id: &str,
         opener_id: &str,
         owner_id: &str,
     ) -> bool {
-        if target_id.is_empty() || opener_id.is_empty() || owner_id.is_empty() {
-            return false;
-        }
-        let mut quota = crate::util::lock_unpoisoned(&self.quota);
-        if quota.owner_of(opener_id) != Some(owner_id) {
-            return false;
-        }
-        match quota.owner_of(target_id) {
-            Some(existing) if existing == owner_id => true,
-            Some(existing) if !existing.is_empty() => false,
-            _ => {
-                quota.record_tab(target_id, owner_id, now_millis());
-                true
-            }
-        }
+        !owner_id.is_empty()
+            && crate::util::lock_unpoisoned(&self.quota)
+                .try_inherit_owner(target_id, opener_id, now_millis())
+                .as_deref()
+                == Some(owner_id)
+    }
+
+    /// 若 `context_id` 归属 `owner_id` 且 `target_id` 尚未归属其他会话，则按隔离上下文继承归属（兼容 `noopener` 弹窗）。
+    pub(in crate::workspace) fn try_inherit_tab_owner_by_context(
+        &self,
+        target_id: &str,
+        context_id: &str,
+        owner_id: &str,
+    ) -> bool {
+        !owner_id.is_empty()
+            && crate::util::lock_unpoisoned(&self.quota)
+                .try_inherit_owner_by_context(target_id, context_id, now_millis())
+                .as_deref()
+                == Some(owner_id)
     }
 
     /// 精确核实标签严格归属指定根会话（冷启动占位页、探活页或他会话标签一律拒绝）。
@@ -122,45 +206,49 @@ impl WebPreviewManager {
         Ok(info)
     }
 
-    /// 会话侧一键清空并按需关闭托管浏览器：存在其他会话存活标签时仅关闭当前会话的全部标签，否则优雅退出整个浏览器。
+    /// 会话侧一键清空并按需关闭托管浏览器（RPC 取消安全，持 `self.browser` 锁完成优雅关停）。
     pub async fn close_browser_for_owner(&self, owner_id: &str) -> Result<(), WorkspaceError> {
         if owner_id.is_empty() {
             return Err(WorkspaceError::InvalidPath("缺少关联会话".into()));
         }
-        let managed = {
-            let mut guard = self.browser.lock().await;
-            if let Some(browser) = guard.as_ref() {
-                let port = browser.port;
-                let live_opt = cdp_list_targets(port).await.ok();
-                let (other_has_tabs, own_tabs) = {
-                    let mut quota = crate::util::lock_unpoisoned(&self.quota);
-                    if let Some(live) = live_opt {
-                        quota.prune_missing(&live);
-                    }
-                    let other = quota.has_other_owner_tabs(owner_id);
-                    let own = if other {
-                        quota.take_session_tabs(owner_id)
-                    } else {
-                        Vec::new()
-                    };
-                    (other, own)
-                };
-                // 其他活跃会话仍持有标签时，仅关闭当前会话自己的全部标签并保留共享浏览器。
-                if other_has_tabs {
-                    self.detach_streams_for_session(owner_id).await;
-                    for tid in own_tabs {
-                        let _ = cdp_close_tab(port, &tid).await;
-                    }
-                    self.notify_targets_changed_for_owner(owner_id, None);
-                    return Ok(());
+        let mgr = self.clone();
+        let owner = owner_id.to_owned();
+        run_cancel_safe(async move { mgr.close_browser_for_owner_inner(&owner).await }).await
+    }
+
+    async fn close_browser_for_owner_inner(&self, owner_id: &str) -> Result<(), WorkspaceError> {
+        let mut guard = self.browser.lock().await;
+        if let Some(browser) = guard.as_ref() {
+            let port = browser.port;
+            let live_opt = cdp_list_targets(port).await.ok();
+            let (other_has_tabs, own_tabs) = {
+                let mut quota = crate::util::lock_unpoisoned(&self.quota);
+                if let Some(live) = live_opt {
+                    quota.prune_missing(&live);
                 }
+                let other = quota.has_other_owner_tabs(owner_id);
+                let own = if other {
+                    quota.session_tab_ids(owner_id)
+                } else {
+                    Vec::new()
+                };
+                (other, own)
+            };
+            // 其他活跃会话仍持有标签时，仅关闭当前会话自己的全部标签并保留共享浏览器；仅确认关闭成功后再清理账本。
+            if other_has_tabs {
+                for tid in own_tabs {
+                    if cdp_close_tab(port, &tid).await.is_ok() {
+                        self.detach_target_streams(&tid).await;
+                        crate::util::lock_unpoisoned(&self.quota).remove_tab(&tid);
+                    }
+                }
+                crate::util::lock_unpoisoned(&self.quota).remove_session_contexts(owner_id);
+                self.notify_targets_changed_for_owner(owner_id, None);
+                return Ok(());
             }
-            self.take_managed_for_shutdown(&mut guard).await
-        };
-        self.clear_all_streams().await;
-        if let Some(mut b) = managed {
-            b.shutdown().await;
         }
+        self.shutdown_browser_locked(&mut guard, true).await;
+        drop(guard);
         self.notify_targets_changed(None);
         Ok(())
     }
@@ -178,14 +266,29 @@ impl WebPreviewManager {
             .collect())
     }
 
-    /// 关闭严格归属指定根会话的标签页（仅在 HTTP 关页成功后摘除实况流与账本）。
+    /// 关闭严格归属指定根会话的标签页（RPC 取消安全，确认页面从 `/json/list` 消失后再清理账本与实况流）。
     pub async fn cdp_close_tab_for_owner(
         &self,
         port: u16,
         target_id: &str,
         owner_id: &str,
     ) -> Result<(), WorkspaceError> {
-        let safe_id = validate_target_id(target_id)?;
+        let safe_id = validate_target_id(target_id)?.to_owned();
+        let mgr = self.clone();
+        let owner = owner_id.to_owned();
+        run_cancel_safe(async move {
+            mgr.cdp_close_tab_for_owner_inner(port, &safe_id, &owner)
+                .await
+        })
+        .await
+    }
+
+    async fn cdp_close_tab_for_owner_inner(
+        &self,
+        port: u16,
+        safe_id: &str,
+        owner_id: &str,
+    ) -> Result<(), WorkspaceError> {
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
         if !self.is_target_strictly_owned_by(safe_id, owner_id) {
@@ -194,18 +297,19 @@ impl WebPreviewManager {
             ));
         }
         cdp_close_tab(port, safe_id).await?;
-        self.detach_target_streams(safe_id).await;
-        crate::util::lock_unpoisoned(&self.quota).remove_tab(safe_id);
         // Chrome `/json/close` 会先返回 "Target is closing" 再异步销毁页面；
-        // 短暂等到目标真正从 `/json/list` 消失再广播，避免前端立刻拉列表把刚关的标签复活。
+        // 先确认目标真正从 `/json/list` 消失再清理账本与实况流，防止被 beforeunload 弹窗阻拦时遗失账本。
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        let mut confirmed_gone = false;
         let mut remaining_empty = false;
         loop {
             match cdp_list_targets(port).await {
                 Ok(live) => {
                     if !live.iter().any(|t| t.id == safe_id) {
-                        remaining_empty =
-                            !crate::util::lock_unpoisoned(&self.quota).has_real_tabs(&live);
+                        confirmed_gone = true;
+                        let mut quota = crate::util::lock_unpoisoned(&self.quota);
+                        quota.remove_tab(safe_id);
+                        remaining_empty = !quota.has_real_tabs(&live);
                         break;
                     }
                 }
@@ -219,6 +323,12 @@ impl WebPreviewManager {
             }
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
+        if !confirmed_gone {
+            return Err(WorkspaceError::Io(
+                "标签页未能关闭，请确认页面弹窗后重试".into(),
+            ));
+        }
+        self.detach_target_streams(safe_id).await;
         self.notify_targets_changed_for_owner(owner_id, None);
         if remaining_empty {
             self.arm_zero_tab_timer();
@@ -226,24 +336,40 @@ impl WebPreviewManager {
         Ok(())
     }
 
-    /// 会话归档时关闭其持有的全部真实标签页并回收推流，杜绝归档后遗留无主标签或阻塞浏览器自动退出。
+    /// 会话归档时关闭其持有的全部真实标签页并回收推流（独立任务执行，确认关闭后再清理账本）。
     pub async fn detach_for_session(&self, session_id: &str) {
-        let owned_tabs = crate::util::lock_unpoisoned(&self.quota).take_session_tabs(session_id);
+        let mgr = self.clone();
+        let sid = session_id.to_owned();
+        run_cancel_safe_unit(async move { mgr.detach_for_session_inner(&sid).await }).await;
+    }
+
+    async fn detach_for_session_inner(&self, session_id: &str) {
         self.detach_streams_for_session(session_id).await;
+        let guard = self.browser.lock().await;
+        let owned_tabs = {
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            quota.remove_session_contexts(session_id);
+            quota.session_tab_ids(session_id)
+        };
         if owned_tabs.is_empty() {
             return;
         }
-        let guard = self.browser.lock().await;
         let Some(port) = guard.as_ref().map(|b| b.port) else {
+            let _ = crate::util::lock_unpoisoned(&self.quota).take_session_tabs(session_id);
             return;
         };
         for tid in &owned_tabs {
-            let _ = cdp_close_tab(port, tid).await;
+            if cdp_close_tab(port, tid).await.is_ok() {
+                crate::util::lock_unpoisoned(&self.quota).remove_tab(tid);
+            }
         }
-        if let Ok(live) = cdp_list_targets(port).await
-            && !crate::util::lock_unpoisoned(&self.quota).has_real_tabs(&live)
-        {
-            self.arm_zero_tab_timer();
+        if let Ok(live) = cdp_list_targets(port).await {
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            quota.prune_missing(&live);
+            if !quota.has_real_tabs(&live) {
+                drop(quota);
+                self.arm_zero_tab_timer();
+            }
         }
     }
 

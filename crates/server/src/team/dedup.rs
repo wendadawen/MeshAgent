@@ -26,8 +26,9 @@ pub(super) struct SpawnDedupGuard {
 impl SpawnDedupGuard {
     /// 写入成功结果并唤醒同键并发等待者；若所属会话在途期间已被吊销，直接丢弃陈旧回写。
     pub(super) fn complete(self, payload: Value) {
-        let payload_bytes = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
-        self.inner.complete(payload, self.key_bytes + payload_bytes);
+        let payload_bytes = crate::util::json_serialized_len(&payload);
+        self.inner
+            .complete(payload, self.key_bytes.saturating_add(payload_bytes));
     }
 }
 

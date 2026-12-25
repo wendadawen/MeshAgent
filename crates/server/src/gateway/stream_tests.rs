@@ -1,9 +1,10 @@
 //! 网关连接握手、异常帧与并发撤权单元测试。
 
-use super::{handle_connection, request_id};
+use super::handle_connection;
+use crate::gateway::stream_sync::request_id;
 use crate::gateway::tests::{
     SendGate, TestChannel, connect, encode_hello, new_test_child, new_test_session, next_frame,
-    pair_link, pub_hub, send_hb, test_app_state, within, yield_turns,
+    pair_link, pub_hub, send_hb, test_app_state, within,
 };
 use mesh_protocol::{ErrorCode, Event, HubScope, ServerFrame};
 use std::sync::Arc;
@@ -88,8 +89,9 @@ async fn inflight_limit_rejects_with_rate_limited_instead_of_session_busy()
     let channel: Arc<dyn mesh_transport::Channel> = Arc::from(ch);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
+    let conn_id = uuid::Uuid::new_v4();
     let conn = Connection {
-        conn_id: uuid::Uuid::new_v4(),
+        conn_id,
         channel: &channel,
         writer: &writer,
         peer: "127.0.0.1:0",
@@ -99,13 +101,16 @@ async fn inflight_limit_rejects_with_rate_limited_instead_of_session_busy()
         inflight: Arc::new(Semaphore::new(0)),
     };
 
-    assert!(handle_client(
-        &conn,
-        ClientFrame::Request {
-            id: 99,
-            command: Command::ListPending,
-        },
-    ));
+    assert!(
+        handle_client(
+            &conn,
+            ClientFrame::Request {
+                id: 99,
+                command: Command::ListPending,
+            },
+        )
+        .await
+    );
     let frame = next_frame(&mut out).await;
     assert!(matches!(
         frame,
@@ -114,6 +119,37 @@ async fn inflight_limit_rejects_with_rate_limited_instead_of_session_busy()
             result: RpcResult::Err(err)
         } if err.code == ErrorCode::RateLimited
     ));
+
+    // 限流触发时 SetFocus 也必须返回 RateLimited 且绝不预污染 FocusRegistry。
+    assert!(
+        handle_client(
+            &conn,
+            ClientFrame::Request {
+                id: 100,
+                command: Command::SetFocus {
+                    session_id: Some("s1".into()),
+                    active: true,
+                    desktop: true,
+                    stream: mesh_protocol::StreamFilter::None,
+                },
+            },
+        )
+        .await
+    );
+    let focus_frame = next_frame(&mut out).await;
+    assert!(matches!(
+        focus_frame,
+        ServerFrame::Response {
+            id: 100,
+            result: RpcResult::Err(err)
+        } if err.code == ErrorCode::RateLimited
+    ));
+    assert!(!state.focus.should_skip_body_stream(conn_id, Some("s1")));
+    assert!(
+        !state
+            .focus
+            .has_other_desktop_viewing(uuid::Uuid::new_v4(), Some("s1"))
+    );
     let _ = cancel_tx.send(true);
     writer.abort();
     drop(conn);
@@ -152,7 +188,7 @@ async fn control_preempts_data_and_revocation_never_poisons_inflight_send() {
     within(gate.entered.notified()).await;
     pub_hub(&state, HubScope::Providers).await;
     assert!(state.auth.revoke_link(&admin.id, &victim.id).await.unwrap());
-    yield_turns().await;
+    in_tx.wait_revocation_queued(&state.auth).await;
     assert!(!gate.poisoned.load(Ordering::SeqCst));
     gate.release.notify_one();
     assert!(matches!(
@@ -333,4 +369,190 @@ async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas
 
     drop(in_tx);
     within(conn).await.unwrap();
+}
+
+#[tokio::test]
+async fn revoked_set_focus_never_pollutes_and_unattached_link_skips_web_interactive_events()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::{Connection, handle_client};
+    use crate::gateway::auth::Principal;
+    use crate::gateway::stream_sync::OutboundWriter;
+    use mesh_protocol::{
+        ClientFrame, Command, EventEnvelope, RpcResult, StreamFilter, WebDialogKind,
+    };
+    use tokio::sync::{Semaphore, watch};
+
+    let (_dir, state) = test_app_state().await?;
+    let (admin, _) = pair_link(&state, "主端").await;
+    let (revoked, _) = pair_link(&state, "已撤端").await;
+    state.auth.revoke_link(&admin.id, &revoked.id).await?;
+
+    // 1. 已撤销 Link 发起 SetFocus 必须返回 Unauthorized 且绝不污染 FocusRegistry。
+    let (ch, _in_tx, mut out) = TestChannel::pair(None, None);
+    let channel: Arc<dyn mesh_transport::Channel> = Arc::from(ch);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
+    let conn_id = uuid::Uuid::new_v4();
+    let conn = Connection {
+        conn_id,
+        channel: &channel,
+        writer: &writer,
+        peer: "127.0.0.1:0",
+        state: &state,
+        principal: Some(Principal {
+            link_id: revoked.id,
+        }),
+        cancel_rx,
+        inflight: Arc::new(Semaphore::new(8)),
+    };
+    assert!(
+        handle_client(
+            &conn,
+            ClientFrame::Request {
+                id: 7,
+                command: Command::SetFocus {
+                    session_id: Some("s1".into()),
+                    active: true,
+                    desktop: true,
+                    stream: StreamFilter::None,
+                },
+            },
+        )
+        .await
+    );
+    assert!(matches!(
+        next_frame(&mut out).await,
+        ServerFrame::Response {
+            id: 7,
+            result: RpcResult::Err(err)
+        } if err.code == ErrorCode::Unauthorized
+    ));
+    assert!(!state.focus.should_skip_body_stream(conn_id, Some("s1")));
+    let _ = cancel_tx.send(true);
+    writer.abort();
+    drop(conn);
+    drop(writer);
+    let _ = writer_task.await;
+
+    // 2. 未附着该 tab_id 的 Link 绝不接收 WebDialogOpening，但正常接收全局 BgTasksChanged。
+    let (_, active_token) = pair_link(&state, "旁观端").await;
+    let (task, in_tx, mut out_rx, _) = connect(&state, None, active_token, None).await;
+    let _ = state.ephemeral_tx.send(EventEnvelope {
+        seq: 0,
+        ts: 1,
+        session_id: Some("s1".into()),
+        event: Event::WebDialogOpening {
+            tab_id: "tab-other".into(),
+            dialog_type: WebDialogKind::Alert,
+            message: "仅附着端可见".into(),
+            default_prompt: None,
+            url: "https://example.com".into(),
+        },
+    });
+    let marker = EventEnvelope {
+        seq: 0,
+        ts: 2,
+        session_id: Some("s1".into()),
+        event: Event::BgTasksChanged,
+    };
+    let _ = state.ephemeral_tx.send(marker.clone());
+    assert_eq!(
+        next_frame(&mut out_rx).await,
+        ServerFrame::Event { envelope: marker }
+    );
+    drop(in_tx);
+    within(task).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn force_resync_survives_full_data_queue_and_emits_stream_resync_once_free()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settle_catchup_step;
+    use crate::gateway::stream_handshake::SyncCursor;
+    use crate::gateway::stream_sync::{CatchupPage, ChildSessionCache, OutboundWriter, SendState};
+    use mesh_protocol::EventEnvelope;
+
+    let (_dir, state) = test_app_state().await?;
+    let gate = Arc::new(SendGate::default());
+    gate.arm_next_event.store(true, Ordering::SeqCst);
+    let (ch, _in_tx, mut out_rx) = TestChannel::pair(Some(Arc::clone(&gate)), None);
+    let (writer, writer_task) = OutboundWriter::spawn(Arc::from(ch));
+
+    // 先卡住写任务发送第一帧，再用事件填满 data_tx 队列（全确定性，无任何 sleep）。
+    let dummy = |seq: u64| ServerFrame::Event {
+        envelope: EventEnvelope {
+            seq,
+            ts: 1,
+            session_id: None,
+            event: Event::BgTasksChanged,
+        },
+    };
+    assert!(matches!(writer.try_send_data(dummy(1)), SendState::Sent));
+    within(gate.entered.notified()).await;
+    let mut seq = 2u64;
+    while matches!(writer.try_send_data(dummy(seq)), SendState::Sent) {
+        seq += 1;
+        assert!(seq < 1024, "data_tx 应在有界容量内进入满槽");
+    }
+
+    let mut sync = SyncCursor {
+        last_sent: 10,
+        catchup_until: Some(10),
+        initial_raw_seq: None,
+        force_resync: true,
+    };
+    let mut catchup = CatchupPage::default();
+    catchup.schedule_resync(sync.catchup_until.unwrap_or(sync.last_sent));
+    sync.force_resync = false;
+
+    // 1. data_tx 满槽时 drain_resync 返回 done=false；即使 last_sent >= catchup_until 也绝不能清空 pending_resync。
+    let mut cache = ChildSessionCache::default();
+    let (cursor, alive, done) = catchup
+        .step_to(
+            &writer,
+            &state,
+            &mut cache,
+            None,
+            sync.last_sent,
+            sync.catchup_until,
+        )
+        .await;
+    assert_eq!((cursor, alive, done), (10, true, false));
+    settle_catchup_step(&mut catchup, &mut sync, cursor, done);
+    assert!(
+        catchup.has_pending_resync(),
+        "data_tx 满槽时不得吞掉待发 StreamResync"
+    );
+    assert_eq!(sync.catchup_until, Some(10));
+
+    // 2. 放行写任务腾出槽位后，下一轮补齐准确发出 StreamResync 并收敛补齐状态。
+    gate.release.notify_one();
+    assert!(within(writer.wait_data_capacity()).await);
+    let (cursor, alive, done) = catchup
+        .step_to(
+            &writer,
+            &state,
+            &mut cache,
+            None,
+            sync.last_sent,
+            sync.catchup_until,
+        )
+        .await;
+    assert_eq!((cursor, alive, done), (10, true, true));
+    settle_catchup_step(&mut catchup, &mut sync, cursor, done);
+    assert!(!catchup.has_pending_resync());
+    assert_eq!(sync.catchup_until, None);
+
+    drop(writer);
+    within(writer_task).await?;
+    let mut last_frame = None;
+    while let Ok(frame) = out_rx.try_recv() {
+        last_frame = Some(frame);
+    }
+    assert_eq!(
+        last_frame,
+        Some(ServerFrame::StreamResync { latest_seq: 10 })
+    );
+    Ok(())
 }

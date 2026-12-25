@@ -13,7 +13,7 @@ use tokio::time::{Duration, Instant};
 use super::{Running, is_turn_finished, is_user, next_relevant, rpc, server_config, session_from};
 
 impl Running {
-    /// 同一数据目录重启并沿用已配对的凭证。若数据库句柄尚未释放，按短节拍退让重试直到超时。
+    /// 同一数据目录重启并沿用已配对的凭证。若独占锁或数据库句柄尚未释放，按短节拍退让重试直到超时。
     pub async fn restart(data_dir: &Path, token: String) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -28,10 +28,6 @@ impl Running {
                 Err(_) => {}
             }
         }
-    }
-
-    pub fn shutdown(&mut self) {
-        self._server.shutdown();
     }
 
     pub async fn stop_requested(&self) {
@@ -57,11 +53,6 @@ impl Running {
         )
         .await
     }
-}
-
-pub struct EventPage {
-    pub events: Vec<EventEnvelope>,
-    pub latest_seq: u64,
 }
 
 pub async fn current_link(pool: &HubPool, hub_id: &str) -> Result<LinkInfo, String> {

@@ -12,10 +12,11 @@ use uuid::Uuid;
 use super::{LaunchError, fail_committed_launch};
 use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabDispatch, publish_collab_turn_locked};
-use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::live::{LiveSession, is_busy};
+use crate::sessions::engine::{self, Engine};
+use crate::sessions::live::{LiveSession, is_busy, spawn_stop_driver};
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
+use crate::util::now_ms;
 
 /// 占位并落盘一轮的参数（尚未向驱动投递）。
 pub(super) struct ReserveSpec<'a> {
@@ -75,10 +76,15 @@ pub(super) async fn reserve_turn(
         if is_busy(state.session.status) {
             return Err(SessionError::Busy.into());
         }
-        let driver = state.driver.clone();
-        if require_driver && driver.is_none() {
-            return Err(SessionError::Provider("会话驱动未就绪".into()).into());
-        }
+        let driver = if require_driver {
+            let Some(driver) = state.driver.clone() else {
+                return Err(SessionError::Provider("会话驱动未就绪".into()).into());
+            };
+            Some(driver)
+        } else {
+            None
+        };
+        let has_stale_driver = !require_driver && state.driver.is_some();
         let auto_title = if kind == TurnKind::Chat
             && let Some((text, images)) = &user_payload
             && state.session.title.is_empty()
@@ -110,6 +116,9 @@ pub(super) async fn reserve_turn(
         if let Some(title) = &auto_title {
             session.title = title.clone();
         }
+        if has_stale_driver {
+            session.process_alive = false;
+        }
         session.status = SessionStatus::Running;
         session.unread = false;
         session.updated_at = updated_at;
@@ -125,10 +134,12 @@ pub(super) async fn reserve_turn(
         )
     };
 
+    let mut enriched = session.clone();
+    engine.enrich_session(&mut enriched).await;
     let session_id = session.id.clone();
     let mut events = Vec::with_capacity(if user_payload.is_some() { 4 } else { 3 });
     events.push(Event::SessionUpdated {
-        session: Box::new(session.clone()),
+        session: Box::new(enriched),
     });
     if let Some(queue) = queue_after_open {
         events.push(Event::QueueUpdated { queue, held: false });
@@ -153,8 +164,14 @@ pub(super) async fn reserve_turn(
             .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
             .await
             .map_err(engine::map_store)?;
-        {
+        let stale_driver = {
             let mut state = live.inner.lock().await;
+            // 冷启动事务提交时同步摘除旧脏驱动并递增 driver_gen，令旧事件泵立即失效，绝不误杀新冷启动轮次。
+            let stale_driver = if !require_driver && state.driver.is_some() {
+                state.take_driver().0
+            } else {
+                None
+            };
             if let Some(title) = auto_title
                 && state.session.title.is_empty()
             {
@@ -168,8 +185,12 @@ pub(super) async fn reserve_turn(
             state.session.unread = false;
             state.session.updated_at = updated_at;
             *gate = state.advance_rev();
-        }
+            stale_driver
+        };
         drop(gate);
+        if let Some(stale) = stale_driver {
+            spawn_stop_driver(stale);
+        }
         let user_msg_seq = envelopes
             .iter()
             .find(|env| matches!(env.event, Event::UserMessage { .. }))
@@ -222,7 +243,10 @@ pub(super) async fn reserve_turn(
                 drop(guard);
                 let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
                 fail_committed_launch(engine, live, None, error, true).await;
-                return Err(LaunchError::Committed(err));
+                return Err(LaunchError::Committed {
+                    err,
+                    driver_unavailable: false,
+                });
             }
         }
     };

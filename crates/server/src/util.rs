@@ -1,7 +1,8 @@
 //! crate 根级零业务基础工具函数，供各层共享以消除重复微型轮子。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -24,6 +25,40 @@ pub(crate) fn random_token() -> String {
 /// 计算字节切片的 SHA-256 小写十六进制摘要。
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// 零堆分配字节计数写入器，供 JSON 序列化体量统计与历史分页预算共用。
+pub(crate) struct CountingWriter(pub(crate) usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 统计紧凑 JSON 序列化后的字节数（零堆分配；序列化失败返回 0）。
+pub(crate) fn json_serialized_len<T: serde::Serialize>(val: &T) -> usize {
+    let mut writer = CountingWriter(0);
+    if serde_json::to_writer(&mut writer, val).is_ok() {
+        writer.0
+    } else {
+        0
+    }
+}
+
+/// 统计带缩进格式化 JSON 序列化后的字节数（零堆分配；序列化失败返回 0）。
+pub(crate) fn pretty_json_len<T: serde::Serialize>(val: &T) -> usize {
+    let mut writer = CountingWriter(0);
+    if serde_json::to_writer_pretty(&mut writer, val).is_ok() {
+        writer.0
+    } else {
+        0
+    }
 }
 
 /// 去除首尾空白并按 Unicode 字符上限截断，超出时末尾附加 `…`。
@@ -52,8 +87,26 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+/// 按完整 UTF-8 字符边界截取前缀，返回 `(子串, 是否发生截断)`。
+pub fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
+    let prefix = truncate_utf8(text, max_bytes);
+    (prefix, prefix.len() < text.len())
+}
+
+/// 按完整 UTF-8 字符边界截取末尾，返回 `(子串, 是否发生截断)`。
+pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (&text[start..], true)
+}
+
 /// 读取当前用户主目录（依次检查 `HOME` 与 `USERPROFILE`，忽略空字符串）。
-pub(crate) fn home_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     for key in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(key)
             && !home.trim().is_empty()
@@ -62,4 +115,87 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 按字符串键隔离的弱引用异步互斥锁表：所有持有者释放后自动回收，不留永久墓碑。
+#[derive(Default)]
+pub struct KeyedLocks {
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl KeyedLocks {
+    /// 获取或新建指定键对应的异步互斥锁，并清理已无强引用的陈旧表项。
+    pub fn get_or_create(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock_unpoisoned(&self.locks);
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// 仅在指定键当前存在活跃锁时返回该锁（不创建新表项）。
+    pub fn get_existing(&self, key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        lock_unpoisoned(&self.locks)
+            .get(key)
+            .and_then(Weak::upgrade)
+    }
+
+    /// 若指定键已无活跃强引用则立即移除其弱引用槽位。
+    pub fn prune(&self, key: &str) {
+        let mut locks = lock_unpoisoned(&self.locks);
+        if locks.get(key).is_some_and(|weak| weak.strong_count() == 0) {
+            locks.remove(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_prefix_and_tail_respect_char_boundaries() {
+        let sample = "你好世界🚀测试";
+        assert_eq!(truncate_utf8_prefix(sample, 10), ("你好世", true));
+        assert_eq!(truncate_utf8_prefix(sample, 22), (sample, false));
+        assert_eq!(truncate_utf8_tail(sample, 8), ("测试", true));
+        assert_eq!(truncate_utf8_tail(sample, 10), ("🚀测试", true));
+        assert_eq!(truncate_utf8_tail(sample, 100), (sample, false));
+        assert_eq!(truncate_utf8_tail(sample, 0), ("", true));
+    }
+
+    #[test]
+    fn keyed_locks_reuses_live_lock_and_reclaims_released_entries() {
+        let locks = KeyedLocks::default();
+        assert!(locks.get_existing("s1").is_none());
+        let first = locks.get_or_create("s1");
+        let second = locks.get_or_create("s1");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(locks.get_existing("s1").is_some());
+        drop(first);
+        drop(second);
+        assert!(locks.get_existing("s1").is_none());
+        locks.prune("s1");
+        assert!(lock_unpoisoned(&locks.locks).is_empty());
+    }
+
+    #[test]
+    fn json_len_helpers_match_serialized_bytes() {
+        let val = serde_json::json!({
+            "name": "中文测试",
+            "items": [1, 2, 3],
+            "nested": { "ok": true }
+        });
+        assert_eq!(
+            json_serialized_len(&val),
+            serde_json::to_vec(&val).unwrap().len()
+        );
+        assert_eq!(
+            pretty_json_len(&val),
+            serde_json::to_vec_pretty(&val).unwrap().len()
+        );
+    }
 }

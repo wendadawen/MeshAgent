@@ -17,13 +17,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::fs_util::{remove_verified_file, write_private_atomic};
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
+const WRITE_RESP_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIENT_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 
 /// 桥接子进程发往 Hub 环回服务的单次工具调用请求。
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +42,15 @@ pub struct BridgeResponse {
     pub text: String,
 }
 
+impl BridgeResponse {
+    fn err(text: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            text: text.into(),
+        }
+    }
+}
+
 /// stdio MCP 桥接进程静态元信息配置。
 pub struct StdioBridgeConfig {
     pub server_name: &'static str,
@@ -51,7 +61,7 @@ pub struct StdioBridgeConfig {
 }
 
 /// 常量时间令牌比对，拒绝空令牌并消除按字节短路的时序侧信道。
-pub fn constant_time_token_eq(expected: &str, actual: &str) -> bool {
+fn constant_time_token_eq(expected: &str, actual: &str) -> bool {
     let (a, b) = (expected.as_bytes(), actual.as_bytes());
     !a.is_empty() && bool::from(a.ct_eq(b))
 }
@@ -85,10 +95,6 @@ impl<Meta> Default for TokenBook<Meta> {
 }
 
 impl<Meta> TokenBook<Meta> {
-    fn new_token() -> String {
-        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-    }
-
     fn upsert_entry(
         &mut self,
         key: &str,
@@ -106,7 +112,7 @@ impl<Meta> TokenBook<Meta> {
             }
             return self.entries.get(key);
         }
-        let value = Self::new_token();
+        let value = crate::util::random_token();
         if let Some(path) = &file {
             write_private_atomic(path, value.as_bytes()).ok()?;
         }
@@ -145,19 +151,9 @@ impl<Meta> TokenBook<Meta> {
 
     /// 为 `key` 签发或复用纯内存令牌（不落盘）；仅首次创建时调用 `make_meta` 生成绑定元数据。
     pub fn ensure_in_memory_with(&mut self, key: &str, make_meta: impl FnOnce() -> Meta) -> String {
-        if let Some(entry) = self.entries.get(key) {
-            return entry.value.clone();
-        }
-        let value = Self::new_token();
-        self.entries.insert(
-            key.to_owned(),
-            TokenEntry {
-                value: value.clone(),
-                file: None,
-                meta: make_meta(),
-            },
-        );
-        value
+        self.upsert_entry(key, None, false, make_meta)
+            .map(|e| e.value.clone())
+            .unwrap_or_default()
     }
 
     /// 常量时间比对并反查令牌绑定的键与元数据（遍历全部条目，不按命中位置短路）。
@@ -202,7 +198,8 @@ impl<Meta> TokenBook<Meta> {
         let _ = self.revoke_all_returning_meta();
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -292,72 +289,93 @@ pub async fn serve_loopback_rpc<F, Fut>(
         |(stream, _), permit| {
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
-                let _permit = permit;
-                handle_conn(stream, conn_timeout, handler).await;
+                handle_conn(stream, conn_timeout, handler, permit).await;
             });
         },
     )
     .await;
 }
 
-async fn handle_conn<F, Fut>(stream: TcpStream, conn_timeout: Duration, handler: Arc<F>)
-where
+enum BoundedLineError {
+    Eof,
+    TooLarge,
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
+/// 按字节上限读入单行：先判定长度超限再执行 UTF-8 解码，防止多字节字符跨上限截断被误报为编码错误。
+async fn read_bounded_utf8_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<String, BoundedLineError> {
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut buf = Vec::new();
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(BoundedLineError::Io)?;
+    if n == 0 {
+        return Err(BoundedLineError::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Err(BoundedLineError::TooLarge);
+    }
+    String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)
+}
+
+async fn handle_conn<F, Fut>(
+    stream: TcpStream,
+    conn_timeout: Duration,
+    handler: Arc<F>,
+    permit: OwnedSemaphorePermit,
+) where
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + conn_timeout;
     let (reader, mut writer) = stream.into_split();
-    // 先套用字节上限再读行，彻底杜绝无换行大数据流在检查前触发 OOM。
-    let mut limited = BufReader::new(reader.take((MAX_REQ_BYTES + 1) as u64));
-    let mut line = String::new();
-    let Ok(read) = tokio::time::timeout_at(deadline, limited.read_line(&mut line)).await else {
+    let Ok(read_res) =
+        tokio::time::timeout_at(deadline, read_bounded_utf8_line(reader, MAX_REQ_BYTES)).await
+    else {
         return;
     };
-    match read {
-        Ok(0) | Err(_) => return,
-        Ok(n) if n > MAX_REQ_BYTES => {
-            let _ = write_resp(
-                &mut writer,
-                BridgeResponse {
-                    ok: false,
-                    text: "请求载荷超出上限".into(),
-                },
-            )
-            .await;
-            return;
+    let line = match read_res {
+        Ok(line) => line,
+        Err(BoundedLineError::TooLarge) => {
+            return write_resp(&mut writer, BridgeResponse::err("请求载荷超出上限")).await;
         }
-        Ok(_) => {}
-    }
+        Err(BoundedLineError::InvalidUtf8) => {
+            let err = BridgeResponse::err("请求格式无效: 非法 UTF-8 编码");
+            return write_resp(&mut writer, err).await;
+        }
+        Err(BoundedLineError::Eof | BoundedLineError::Io(_)) => return,
+    };
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        // 工具执行放入独立任务：等待超时只放弃回包，绝不 drop 正在执行的工具（避免副作用执行到一半被强杀）。
+        // 工具执行放入独立任务并转移并发 permit：超时仅放弃回包不强杀工具，同时守住 MAX_CONCURRENT_CONNS 上限。
         Ok(req) => {
-            let mut exec = tokio::spawn(handler(req));
+            let mut exec = tokio::spawn(async move {
+                let _permit = permit;
+                handler(req).await
+            });
             match tokio::time::timeout_at(deadline, &mut exec).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     warn!("环回 MCP 工具执行异常中断: {err}");
-                    BridgeResponse {
-                        ok: false,
-                        text: "工具执行异常中断".into(),
-                    }
+                    BridgeResponse::err("工具执行异常中断")
                 }
-                Err(_) => BridgeResponse {
-                    ok: false,
-                    text: "等待工具结果超时；工具仍在 Hub 后台继续执行，请先查询状态再决定是否重试"
-                        .into(),
-                },
+                Err(_) => BridgeResponse::err(
+                    "等待工具结果超时；工具仍在 Hub 后台继续执行，请先查询状态再决定是否重试",
+                ),
             }
         }
         Err(err) => {
             debug!("解析环回 MCP 请求失败: {err}");
-            BridgeResponse {
-                ok: false,
-                text: format!("请求格式无效: {err}"),
-            }
+            BridgeResponse::err(format!("请求格式无效: {err}"))
         }
     };
-    let _ = tokio::time::timeout_at(deadline, write_resp(&mut writer, resp)).await;
+    // 写响应使用独立短超时，防止 exec 刚触及 deadline 时超时提示被已过期 deadline 立即中断。
+    write_resp(&mut writer, resp).await;
 }
 
 async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: BridgeResponse) {
@@ -365,8 +383,16 @@ async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: BridgeRe
         return;
     };
     payload.push('\n');
-    let _ = writer.write_all(payload.as_bytes()).await;
-    let _ = writer.flush().await;
+    let _ = tokio::time::timeout(WRITE_RESP_TIMEOUT, async {
+        let _ = writer.write_all(payload.as_bytes()).await;
+        let _ = writer.flush().await;
+    })
+    .await;
+}
+
+/// 桥接客户端等待超时（`conn_timeout + 5s`），确保客户端晚于服务端超时并收到明确回包。
+fn client_rpc_timeout(conn_timeout: Duration) -> Duration {
+    conn_timeout.saturating_add(CLIENT_TIMEOUT_SLACK)
 }
 
 /// 构造 MCP `initialize` 标准响应载荷。
@@ -454,7 +480,7 @@ pub async fn run_stdio_mcp_bridge(
                 .unwrap_or_else(|| json!({}));
             let tx = out_tx.clone();
             let tok = Arc::clone(&token);
-            let timeout = config.timeout;
+            let timeout = client_rpc_timeout(config.timeout);
             let label = config.service_label;
             tokio::spawn(async move {
                 let resp = forward_tool_call(loopback, &tok, tool, arguments, timeout, label).await;
@@ -522,25 +548,22 @@ pub async fn forward_tool_call(
             .flush()
             .await
             .map_err(|err| format!("刷新{label}请求失败: {err}"))?;
-        let mut reader = BufReader::new(stream.take((MAX_RESP_BYTES + 1) as u64));
-        let mut resp_line = String::new();
-        let n = reader
-            .read_line(&mut resp_line)
-            .await
-            .map_err(|err| format!("读取{label}响应失败: {err}"))?;
-        if n > MAX_RESP_BYTES {
-            return Err(format!("{label}响应体积超出上限"));
-        }
+        let resp_line = match read_bounded_utf8_line(stream, MAX_RESP_BYTES).await {
+            Ok(line) => line,
+            Err(BoundedLineError::TooLarge) => return Err(format!("{label}响应体积超出上限")),
+            Err(BoundedLineError::Eof) => return Err(format!("读取{label}响应失败: 连接提前关闭")),
+            Err(BoundedLineError::InvalidUtf8) => {
+                return Err(format!("读取{label}响应失败: 非法 UTF-8 编码"));
+            }
+            Err(BoundedLineError::Io(err)) => return Err(format!("读取{label}响应失败: {err}")),
+        };
         serde_json::from_str::<BridgeResponse>(&resp_line)
             .map_err(|err| format!("解析{label}响应失败: {err}"))
     };
     match tokio::time::timeout(timeout, task).await {
         Ok(Ok(resp)) => resp,
-        Ok(Err(text)) => BridgeResponse { ok: false, text },
-        Err(_) => BridgeResponse {
-            ok: false,
-            text: format!("调用 Hub {label}服务超时"),
-        },
+        Ok(Err(text)) => BridgeResponse::err(text),
+        Err(_) => BridgeResponse::err(format!("调用 Hub {label}服务超时")),
     }
 }
 

@@ -437,7 +437,7 @@ async fn verify_pairing(
         Command::RevokeLink {
             link_id: first_info.id,
         },
-        ErrorCode::InvalidInput,
+        ErrorCode::Forbidden,
     )
     .await?;
     Ok(())
@@ -474,10 +474,10 @@ async fn verify_lifecycle(data_dir: &Path, running: &Running, cwd: &Path) -> Res
 
 #[tokio::test]
 async fn full_session_lifecycle() -> Result<(), String> {
-    let temp = TempDir::create()?;
-    let work = TempDir::create()?;
+    let temp = temp_dir()?;
+    let work = temp_dir()?;
     let mut running = Running::boot(temp.path()).await?;
     let result = verify_lifecycle(temp.path(), &running, work.path()).await;
-    running.shutdown();
+    running.shutdown_async().await;
     result
 }

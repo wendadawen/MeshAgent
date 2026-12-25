@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use crate::fs_util::ensure_runtime_subdir;
+use crate::util::truncate_utf8_tail;
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
-    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, ReserveOutcome, truncate_utf8_tail,
-    validate_request_id, with_next_hint,
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, ReserveOutcome, validate_request_id,
+    with_next_hint,
 };
 use crate::workspace::loopback_mcp::{
     BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
@@ -63,12 +64,15 @@ impl BgMcpServer {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| format!("读取后台任务环回端口失败: {err}"))?;
-        // 令牌只存在于内存：启动时清掉上次崩溃遗留的凭据文件，再预注册停机通知。
-        if let Ok(dir) = ensure_runtime_subdir(&data_dir, Some("bg-tokens")) {
-            tokio::task::spawn_blocking(move || sweep_orphan_tokens(&dir, ""))
-                .await
-                .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
-        }
+        // 令牌只存在于内存：启动时卸载到阻塞池准备目录并清扫上次崩溃遗留的凭据文件。
+        let sweep_dir = data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(dir) = ensure_runtime_subdir(&sweep_dir, Some("bg-tokens")) {
+                sweep_orphan_tokens(&dir, "");
+            }
+        })
+        .await
+        .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
         let mut stopping = bg.subscribe_shutdown();
         let stop = async move {
             let _ = stopping.wait_for(|&stopped| stopped).await;
@@ -141,8 +145,10 @@ impl BgMcpServer {
         if session_id.trim().is_empty() {
             return None;
         }
-        let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
-        crate::util::lock_unpoisoned(&self.tokens).ensure(session_id, &dir, "", cwd)
+        run_blocking_io(|| {
+            let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
+            crate::util::lock_unpoisoned(&self.tokens).ensure(session_id, &dir, "", cwd)
+        })
     }
 
     fn resolve_session(&self, token: &str) -> Option<(String, PathBuf)> {
@@ -156,6 +162,7 @@ impl BgMcpServer {
         sid: &str,
         args: &Value,
         fingerprint: &str,
+        attach_wake_hint: bool,
         exec: F,
     ) -> Result<String, String>
     where
@@ -173,7 +180,12 @@ impl BgMcpServer {
             None => None,
         };
         let info = exec().await?;
-        let payload = with_next_hint(serde_json::to_value(&info).map_err(|e| e.to_string())?);
+        let raw = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+        let payload = if attach_wake_hint {
+            with_next_hint(raw)
+        } else {
+            raw
+        };
         if let Some(g) = guard {
             g.complete(payload.clone());
         }
@@ -207,7 +219,7 @@ impl BgMcpServer {
                         notify,
                     ]),
                 );
-                self.run_idempotent(sid, args, &fp, || async move {
+                self.run_idempotent(sid, args, &fp, notify, || async move {
                     self.bg
                         .spawn_command(sid, cwd, name, cmd, notify)
                         .await
@@ -230,7 +242,7 @@ impl BgMcpServer {
                         name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     ]),
                 );
-                self.run_idempotent(sid, args, &fp, || async move {
+                self.run_idempotent(sid, args, &fp, true, || async move {
                     self.bg
                         .schedule_timer(sid, name, delay_secs, prompt)
                         .await
@@ -301,6 +313,17 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
         },
     )
     .await
+}
+
+/// 多线程 Tokio 运行时下使用 `block_in_place` 隔离同步文件落盘，避免阻塞异步工作线程。
+fn run_blocking_io<T>(op: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(op)
+    } else {
+        op()
+    }
 }
 
 fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {

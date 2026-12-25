@@ -44,11 +44,25 @@ async fn lightweight_routes_are_authenticated_and_read_only()
     );
     let snapshot = |id| Command::GetCollabSnapshot { parent_id: id };
     assert!(
-        matches!(call(Some(&principal), snapshot(parent.id)).await, RpcResult::Ok(r) if matches!(r.as_ref(), Reply::CollabSnapshot { collab } if collab.len() == 1 && collab[0].child_id == child.id))
+        matches!(call(Some(&principal), snapshot(parent.id.clone())).await, RpcResult::Ok(r) if matches!(r.as_ref(), Reply::CollabSnapshot { collab } if collab.len() == 1 && collab[0].child_id == child.id))
     );
     assert!(matches!(
         call(Some(&principal), snapshot(child.id)).await,
         RpcResult::Err(_)
+    ));
+    // SetFocus 仅允许由连接主循环按序处理，误调 router::dispatch 必须显式返回 Unsupported。
+    assert!(matches!(
+        call(
+            Some(&principal),
+            Command::SetFocus {
+                session_id: Some(parent.id.clone()),
+                active: true,
+                desktop: false,
+                stream: mesh_protocol::StreamFilter::All,
+            }
+        )
+        .await,
+        RpcResult::Err(e) if e.code == ErrorCode::Unsupported
     ));
     assert_eq!(before, state.store.latest_seq().await?);
     Ok(())
@@ -117,4 +131,133 @@ async fn record_failure_is_isolated_and_team_dispatch_does_not_overwrite_prefs()
         expected
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() -> Result<(), String>
+{
+    use std::path::PathBuf;
+
+    let (dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+
+    // 1. UpdateHubSettings 同步 delegated_models 内存缓存与 browser_mcp_enabled 开关。
+    let updated = dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::UpdateHubSettings {
+            name: None,
+            idle_minutes: None,
+            delegated_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-fast".into()],
+            )])),
+            relay_url: None,
+            auto_compact: None,
+            browser_mcp_enabled: Some(false),
+            hidden_models: None,
+            pinned_models: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        updated,
+        RpcResult::Ok(ref r) if matches!(r.as_ref(), Reply::HubSettings(s) if !s.browser_mcp_enabled)
+    ));
+    let delegated = state
+        .sessions
+        .delegated_models()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(delegated.contains_key(&ProviderKind::Mock));
+
+    // 2. 归档根会话时同步吊销父/子会话的 bg-tokens 私有凭据文件。
+    let parent = new_test_session(&state).await;
+    let child = new_test_child(&state, &parent.id).await;
+
+    let token_path = |sid: &str| -> Result<PathBuf, String> {
+        let server = state
+            .bg_mcp
+            .mcp_for_session(sid, dir.path.clone())
+            .ok_or("签发 bg_mcp 令牌失败")?;
+        let pair = server
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--token-file")
+            .ok_or("缺少 --token-file")?;
+        Ok(PathBuf::from(&pair[1]))
+    };
+    let parent_token = token_path(&parent.id)?;
+    let child_token = token_path(&child.id)?;
+    assert!(parent_token.exists() && child_token.exists());
+
+    let archived = dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::ArchiveSession {
+            session_id: parent.id.clone(),
+            archived: true,
+        },
+    )
+    .await;
+    assert!(matches!(archived, RpcResult::Ok(_)));
+    assert!(!parent_token.exists(), "归档后父会话 bg 令牌文件必须被回收");
+    assert!(!child_token.exists(), "归档后子会话 bg 令牌文件必须被回收");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
+    use std::time::Duration;
+
+    let (_dir, state) = test_app_state().await.unwrap();
+    let session = new_test_session(&state).await;
+    let sid = &session.id;
+    let schedule = || {
+        state
+            .bg_tasks
+            .schedule_timer(sid, None, 3600, "稍后通知".into())
+    };
+    schedule().await.unwrap();
+    crate::gateway::workspace::cleanup_if_archived(&state, sid).await;
+    assert_eq!(
+        state.bg_tasks.list(sid).await.len(),
+        1,
+        "未提交时不能误清理"
+    );
+    let mut events = state.ephemeral_tx.subscribe();
+    // 模拟连接的取消分支丢弃正在等待的归档任务句柄。
+    drop(super::spawn_archive(state.clone(), sid.clone(), true));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let env = events.recv().await.unwrap();
+            if env.session_id.as_ref() == Some(sid) && matches!(env.event, Event::BgTasksChanged) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        state
+            .store
+            .get_session(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .archived
+    );
+    assert!(state.bg_tasks.list(sid).await.is_empty());
+    // 已归档会话必须拒绝晚到后台任务；重复清理无害。
+    assert!(schedule().await.is_err());
+    state.bg_tasks.reopen_session(sid);
+    schedule().await.unwrap();
+    crate::gateway::workspace::cleanup_if_archived(&state, sid).await;
+    crate::gateway::workspace::cleanup_if_archived(&state, sid).await;
+    assert!(state.bg_tasks.list(sid).await.is_empty());
 }

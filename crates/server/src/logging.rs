@@ -3,14 +3,22 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::fs_util::{
+    apply_no_follow, ensure_private_dir, open_regular_readonly, remove_verified_file,
+    tighten_open_file, verify_regular_file_or_missing,
+};
+
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
+static LOG_SINK: OnceLock<Arc<Mutex<Option<FileSink>>>> = OnceLock::new();
+
 struct FileSink {
+    dir: PathBuf,
     path: PathBuf,
     backup: PathBuf,
     file: Option<File>,
@@ -19,11 +27,13 @@ struct FileSink {
 
 impl FileSink {
     fn open(dir: &Path) -> Self {
-        let _ = crate::fs_util::ensure_private_dir(dir);
         let path = dir.join("server.log");
         let backup = dir.join("server.log.1");
-        let (file, written) = open_append(&path).unwrap_or_default();
+        let (file, written) = ensure_private_dir(dir)
+            .and_then(|()| open_append(&path))
+            .unwrap_or_default();
         Self {
+            dir: dir.to_path_buf(),
             path,
             backup,
             file,
@@ -46,6 +56,7 @@ impl FileSink {
         };
         let len = (body.len() + suffix.len()) as u64;
         if self.file.is_none() {
+            ensure_private_dir(&self.dir)?;
             (self.file, self.written) = open_append(&self.path)?;
         }
         if self.written.saturating_add(len) > MAX_LOG_BYTES {
@@ -69,39 +80,46 @@ impl FileSink {
 
     fn rotate(&mut self) -> io::Result<()> {
         self.file = None;
-        if let Err(err) = fs::remove_file(&self.backup)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            return Err(err);
+        ensure_private_dir(&self.dir)?;
+        remove_verified_file(&self.backup)?;
+        if verify_regular_file_or_missing(&self.path)? {
+            fs::rename(&self.path, &self.backup)?;
         }
-        fs::rename(&self.path, &self.backup)?;
         (self.file, self.written) = open_append(&self.path)?;
         Ok(())
     }
 }
 
 fn open_append(path: &Path) -> io::Result<(Option<File>, u64)> {
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let size = file.metadata()?.len();
-    Ok((Some(file), size))
+    verify_regular_file_or_missing(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    apply_no_follow(&mut options);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "日志路径不是普通文件",
+        ));
+    }
+    tighten_open_file(&file)?;
+    Ok((Some(file), meta.len()))
 }
 
-/// 同时写入轮转日志文件与标准错误流的 `MakeWriter`。
+/// 同时写入轮转日志文件（可选挂载）与标准错误流的 `MakeWriter`。
 #[derive(Clone)]
 struct RotatingLogMakeWriter {
-    sink: Arc<Mutex<FileSink>>,
+    sink: Arc<Mutex<Option<FileSink>>>,
 }
 
 struct RotatingLogGuard {
-    sink: Arc<Mutex<FileSink>>,
-}
-
-impl RotatingLogMakeWriter {
-    fn new(data_dir: &Path) -> Self {
-        Self {
-            sink: Arc::new(Mutex::new(FileSink::open(data_dir))),
-        }
-    }
+    sink: Arc<Mutex<Option<FileSink>>>,
 }
 
 impl<'a> MakeWriter<'a> for RotatingLogMakeWriter {
@@ -116,25 +134,30 @@ impl<'a> MakeWriter<'a> for RotatingLogMakeWriter {
 
 impl Write for RotatingLogGuard {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Ok(mut sink) = self.sink.lock() {
+        let mut guard = crate::util::lock_unpoisoned(&self.sink);
+        if let Some(sink) = guard.as_mut() {
             let _ = sink.write_bytes(buf);
         }
+        drop(guard);
         let _ = io::stderr().write_all(buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Ok(mut sink) = self.sink.lock() {
+        let mut guard = crate::util::lock_unpoisoned(&self.sink);
+        if let Some(sink) = guard.as_mut() {
             sink.flush();
         }
+        drop(guard);
         let _ = io::stderr().flush();
         Ok(())
     }
 }
 
-/// 初始化全局结构化日志（落盘至 `<data_dir>/server.log` 并输出到 stderr）。
-pub fn init_server_logging(data_dir: &Path) {
-    let writer = RotatingLogMakeWriter::new(data_dir);
+/// 仅初始化 stderr 结构化日志，待获取数据目录独占锁后再调用 [`attach_log_file`] 挂载落盘文件。
+pub fn init_stderr_logging() {
+    let sink = Arc::clone(LOG_SINK.get_or_init(|| Arc::new(Mutex::new(None))));
+    let writer = RotatingLogMakeWriter { sink };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -144,9 +167,45 @@ pub fn init_server_logging(data_dir: &Path) {
         .try_init();
 }
 
+/// 将 `<data_dir>/server.log` 挂载到已初始化的全局日志写入器（未调用 `init_stderr_logging` 时为空操作）。
+pub fn attach_log_file(data_dir: &Path) {
+    if let Some(sink) = LOG_SINK.get() {
+        *crate::util::lock_unpoisoned(sink) = Some(FileSink::open(data_dir));
+    }
+}
+
+fn detach_sink_if_matching(slot: &Mutex<Option<FileSink>>, expected_dir: &Path) -> bool {
+    let mut guard = crate::util::lock_unpoisoned(slot);
+    if guard
+        .as_ref()
+        .is_some_and(|file_sink| file_sink.dir == expected_dir)
+        && let Some(mut file_sink) = guard.take()
+    {
+        file_sink.flush();
+        return true;
+    }
+    false
+}
+
+/// 停机或启动回滚释放数据目录独占锁前，仅在当前挂接目录匹配 `expected_dir` 时冲刷并摘除日志文件句柄。
+pub(crate) fn detach_log_file(expected_dir: &Path) {
+    if let Some(sink) = LOG_SINK.get() {
+        detach_sink_if_matching(sink, expected_dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_log_attached_for(expected_dir: &Path) -> bool {
+    LOG_SINK.get().is_some_and(|sink| {
+        crate::util::lock_unpoisoned(sink)
+            .as_ref()
+            .is_some_and(|s| s.dir == expected_dir)
+    })
+}
+
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-/// 只读读取 `<data_dir>/server.log` 末尾若干行（有界字节上限，供桌面与手机端直接排障）。
+/// 只读读取 `<data_dir>/server.log` 末尾若干行（有界字节上限，拒绝跟随目录或文件软链）。
 pub fn read_server_log_tail(
     data_dir: &Path,
     tail_lines: u32,
@@ -156,12 +215,15 @@ pub fn read_server_log_tail(
     let path = data_dir.join("server.log");
     let path_str = path.display().to_string();
     let read_err = |err: io::Error| format!("读取日志文件失败: {err}");
-    let mut file = match fs::metadata(&path).and_then(|meta| {
-        if !meta.is_file() {
-            return Err(io::Error::other("日志路径不是普通文件"));
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => return Err("日志目录为符号链接或非目录".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((path_str, String::new(), false, 0));
         }
-        File::open(&path)
-    }) {
+        Err(err) => return Err(read_err(err)),
+    }
+    let mut file = match open_regular_readonly(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok((path_str, String::new(), false, 0));
@@ -169,9 +231,6 @@ pub fn read_server_log_tail(
         Err(err) => return Err(read_err(err)),
     };
     let meta = file.metadata().map_err(read_err)?;
-    if !meta.is_file() {
-        return Err("日志路径不是普通文件".into());
-    }
     let size_bytes = meta.len();
     let mut truncated = size_bytes > MAX_LOG_TAIL_BYTES;
     if truncated {
@@ -237,5 +296,62 @@ mod tests {
         }
         assert_eq!(fs::metadata(&sink.path).unwrap().len(), text.len() as u64);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_0600_and_rejects_symlinks_across_read_append_and_rotate() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!("mesh-log-sec-{}", uuid::Uuid::new_v4()));
+        let mut sink = FileSink::open(&dir);
+        sink.write_bytes(b"hello\n").unwrap();
+        let mode = fs::symlink_metadata(&sink.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 备份为软链时拒绝轮转删除。
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"secret").unwrap();
+        symlink(&victim, &sink.backup).unwrap();
+        sink.written = MAX_LOG_BYTES;
+        assert!(sink.write_bytes(b"trigger rotate\n").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"secret");
+        fs::remove_file(&sink.backup).unwrap();
+
+        // 日志本身为软链时拒绝读尾、追加与轮转。
+        fs::remove_file(&sink.path).unwrap();
+        symlink(&victim, &sink.path).unwrap();
+        assert!(read_server_log_tail(&dir, 20).is_err());
+        assert!(open_append(&sink.path).is_err());
+        assert!(sink.rotate().is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"secret");
+
+        // 数据目录本身为软链时拒绝读取日志。
+        let dir_link =
+            std::env::temp_dir().join(format!("mesh-log-dirlink-{}", uuid::Uuid::new_v4()));
+        symlink(&dir, &dir_link).unwrap();
+        assert!(read_server_log_tail(&dir_link, 20).is_err());
+        let _ = fs::remove_file(&dir_link);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detach_only_removes_matching_data_dir_sink() {
+        let dir_a = std::env::temp_dir().join(format!("mesh-log-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("mesh-log-b-{}", uuid::Uuid::new_v4()));
+        let slot = Mutex::new(Some(FileSink::open(&dir_a)));
+
+        assert!(!detach_sink_if_matching(&slot, &dir_b));
+        assert!(slot.lock().unwrap().is_some());
+
+        assert!(detach_sink_if_matching(&slot, &dir_a));
+        assert!(slot.lock().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

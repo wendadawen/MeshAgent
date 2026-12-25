@@ -16,6 +16,30 @@ use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_proxy::WebCdpProxy;
 use crate::workspace::web_test_support::{mock_cdp_server, write_json};
 
+async fn http_get_text(port: u16, path: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    sock.write_all(req.as_bytes()).await.expect("write");
+    let mut resp = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read_to_string(&mut resp)).await;
+    resp
+}
+
+async fn recv_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
+    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout")
+        .expect("msg")
+        .expect("ok");
+    serde_json::from_str(&msg.into_text().expect("txt")).expect("json")
+}
+
 async fn mock_cdp_port(
     page_id: &str,
 ) -> (
@@ -170,13 +194,7 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
     ))
     .await
     .expect("send dom");
-    let r20 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v20: serde_json::Value =
-        serde_json::from_str(&r20.into_text().expect("txt")).expect("json");
+    let v20 = recv_ws_json(&mut ws_a).await;
     assert!(v20.get("result").is_some(), "DOM.getDocument 应放行: {v20}");
 
     // 3) 浏览器级 WS：未知 sessionId fail-closed、跨会话 Target.attachToTarget 被拒、全局危险方法 Browser.close 被拒、非 http(s) URL 被拒。
@@ -210,49 +228,34 @@ async fn cdp_proxy_enforces_isolation_url_filter_and_bounds() {
         ws_b.send(Message::Text(payload.to_string().into()))
             .await
             .expect("send b");
-        let resp = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
-            .await
-            .expect("timeout")
-            .expect("msg")
-            .expect("ok");
-        let val: serde_json::Value =
-            serde_json::from_str(&resp.into_text().expect("txt")).expect("json");
+        let val = recv_ws_json(&mut ws_b).await;
         assert_eq!(
             val["error"]["data"]["reason"], expected_reason,
             "case {id} got {val}"
         );
     }
 
-    // 代理层放行 file:/// 本地页面导航，同时继续拒绝 chrome:// 等内部协议。
-    ws_a.send(Message::Text(
-        json!({"id": 7, "method": "Page.navigate", "params": {"url": "file:///Users/demo/page.html"}})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .expect("send nav");
-    let r7 = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v7: serde_json::Value = serde_json::from_str(&r7.into_text().expect("txt")).expect("json");
-    assert!(v7.get("result").is_some(), "file:// 导航应放行: {v7}");
-
-    ws_b.send(Message::Text(
-        json!({"id": 8, "method": "Target.createTarget", "params": {"url": "chrome://settings"}})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .expect("send create");
-    let r8 = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
-        .await
-        .expect("timeout")
-        .expect("msg")
-        .expect("ok");
-    let v8: serde_json::Value = serde_json::from_str(&r8.into_text().expect("txt")).expect("json");
-    assert_eq!(v8["error"]["data"]["reason"], "invalid_navigate_url");
+    // 代理层彻底禁绝 file:// 与 chrome:// 等非 http(s) 协议。
+    for (id, payload) in [
+        (
+            7,
+            json!({"id": 7, "method": "Page.navigate", "params": {"url": "file:///Users/demo/page.html"}}),
+        ),
+        (
+            8,
+            json!({"id": 8, "method": "Target.createTarget", "params": {"url": "chrome://settings"}}),
+        ),
+    ] {
+        let ws = if id == 7 { &mut ws_a } else { &mut ws_b };
+        ws.send(Message::Text(payload.to_string().into()))
+            .await
+            .expect("send denied url");
+        let v = recv_ws_json(ws).await;
+        assert_eq!(
+            v["error"]["data"]["reason"], "invalid_navigate_url",
+            "case {id}: {v}"
+        );
+    }
 
     // 5) 错误的 devtools/browser/<id> 路径必须被拒绝。
     let bad_browser = tokio_tungstenite::connect_async(format!(
@@ -313,41 +316,19 @@ async fn cdp_proxy_enforces_token_and_rewrites_loopback_ws_url() {
     let token_other = parsed_other.path().trim_matches('/');
 
     // 非法令牌必须返回 403。
-    let mut bad = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("connect");
-    bad.write_all(b"GET /wrong-token/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        .await
-        .expect("write");
-    let mut resp = String::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), bad.read_to_string(&mut resp)).await;
+    let resp = http_get_text(proxy_port, "/wrong-token/json/list").await;
     assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
 
     // 合法令牌仅返回归属本会话的页面清单，绝不泄露真实 Chrome 端口或他会话页面。
-    let mut ok = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("connect");
-    let req = format!("GET /{token}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-    ok.write_all(req.as_bytes()).await.expect("write");
-    let mut ok_resp = String::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), ok.read_to_string(&mut ok_resp)).await;
+    let list_path = format!("/{token}/json/list");
+    let ok_resp = http_get_text(proxy_port, &list_path).await;
     assert!(ok_resp.starts_with("HTTP/1.1 200"), "got: {ok_resp}");
     assert!(ok_resp.contains(&format!(
         "ws://127.0.0.1:{proxy_port}/{token}/devtools/page/t-p1"
     )));
 
     // 另一会话的 /json/list 必须过滤掉不属于自己的 t-p1。
-    let mut other = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("connect");
-    let other_req = format!("GET /{token_other}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-    other.write_all(other_req.as_bytes()).await.expect("write");
-    let mut other_resp = String::new();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        other.read_to_string(&mut other_resp),
-    )
-    .await;
+    let other_resp = http_get_text(proxy_port, &format!("/{token_other}/json/list")).await;
     assert!(other_resp.starts_with("HTTP/1.1 200"), "got: {other_resp}");
     assert!(
         !other_resp.contains("t-p1"),
@@ -366,25 +347,224 @@ async fn cdp_proxy_enforces_token_and_rewrites_loopback_ws_url() {
             .iter()
             .any(|(k, v)| k == "MESH_BROWSER_CDP_TOKEN_FILE" && std::path::Path::new(v).is_file())
     );
+    assert!(
+        mcp.env
+            .iter()
+            .any(|(k, v)| k == "MESH_BROWSER_OWNER_ID" && v == "root-1")
+    );
 
     // 吊销令牌后立即可拒绝。
-    let (done_tx, done_rx) = oneshot::channel();
     proxy.revoke_owner("root-1");
-    let mut revoked = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("connect");
-    revoked.write_all(req.as_bytes()).await.expect("write");
-    let mut rev_resp = String::new();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        revoked.read_to_string(&mut rev_resp),
-    )
-    .await;
-    let _ = done_tx.send(rev_resp.starts_with("HTTP/1.1 403"));
-    assert!(done_rx.await.expect("done"));
+    let rev_resp = http_get_text(proxy_port, &list_path).await;
+    assert!(rev_resp.starts_with("HTTP/1.1 403"), "got: {rev_resp}");
 
     proxy.cleanup_all_tokens();
     proxy.shutdown_handle().notify_waiters();
     mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cdp_close_tab_checks_ws_success_and_request_close_is_bounded() {
+    use crate::workspace::web_browser::{cdp_close_tab, request_browser_close};
+
+    // 1) HTTP /json/close 返回 500 时回落 WS Target.closeTarget，严格校验 result.success。
+    let (mut browser, port) = mock_cdp_server(
+        move |mut ws, _port| async move {
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                if v.get("method").and_then(|x| x.as_str()) == Some("Browser.close") {
+                    // 故意保持连接打开且不回复关闭握手，验证 request_browser_close 发完即返不苦等。
+                    std::future::pending::<()>().await;
+                }
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(1);
+                let tid = v
+                    .pointer("/params/targetId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let ok = tid == "t-ok";
+                let _ = ws
+                    .send(Message::Text(
+                        json!({"id": id, "result": {"success": ok}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+            }
+        },
+        move |mut socket, first, port| async move {
+            if first.contains("/json/version") {
+                let body = json!({
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b-close")
+                })
+                .to_string();
+                write_json(&mut socket, &body).await;
+            } else {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        },
+    )
+    .await;
+
+    assert!(cdp_close_tab(port, "t-fail").await.is_err());
+    assert!(cdp_close_tab(port, "t-ok").await.is_ok());
+
+    // 2) request_browser_close 收到不回复 WS Close 握手的服务器也必须立刻返回（远小于旧 30s 超时）。
+    let started = tokio::time::Instant::now();
+    request_browser_close(port).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    browser.shutdown().await;
+}
+
+#[tokio::test]
+async fn evict_tabs_notifies_evicted_owner_and_stuck_close_preserves_ledger() {
+    let dir = std::env::temp_dir().join(format!("mesh-web-evict-{}", uuid::Uuid::new_v4()));
+    let (tx, mut rx) = broadcast::channel(32);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+    let pages = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let pages_http = std::sync::Arc::clone(&pages);
+    let (browser, port) = mock_cdp_server(
+        move |mut ws, _port| async move {
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(1);
+                let _ = ws
+                    .send(Message::Text(json!({"id": id, "result": {}}).to_string().into()))
+                    .await;
+            }
+        },
+        move |mut socket, first, port| {
+            let pages_conn = std::sync::Arc::clone(&pages_http);
+            async move {
+                if first.contains("/json/version") {
+                    let body = json!({
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/b-ev")
+                    })
+                    .to_string();
+                    write_json(&mut socket, &body).await;
+                } else if first.contains("/json/list") {
+                    let body = serde_json::Value::Array(pages_conn.lock().await.clone()).to_string();
+                    write_json(&mut socket, &body).await;
+                } else if let Some(tid) = first
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|p| p.strip_prefix("/json/close/"))
+                {
+                    // t-stuck 模拟 beforeunload 拦截关页：HTTP 返回 200 但仍留在 /json/list。
+                    if tid != "t-stuck" {
+                        pages_conn
+                            .lock()
+                            .await
+                            .retain(|p| p.get("id").and_then(|x| x.as_str()) != Some(tid));
+                    }
+                    write_json(&mut socket, "\"Target is closing\"").await;
+                }
+            }
+        },
+    )
+    .await;
+    {
+        let mut list = pages.lock().await;
+        for i in 0..crate::workspace::web_control::MAX_TABS_PER_SESSION {
+            let id = format!("t-{i}");
+            list.push(json!({
+                "id": id,
+                "type": "page",
+                "title": id,
+                "url": "https://example.com",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-{i}")
+            }));
+        }
+        list.push(json!({
+            "id": "t-stuck",
+            "type": "page",
+            "title": "Stuck",
+            "url": "https://stuck.example",
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-stuck")
+        }));
+    }
+    mgr.attach_managed_for_test(browser).await;
+    mgr.ensure_browser().await.expect("ensure");
+    for i in 0..crate::workspace::web_control::MAX_TABS_PER_SESSION {
+        mgr.record_ai_tab_owner(&format!("t-{i}"), "sess-ev");
+    }
+    mgr.record_ai_tab_owner("t-stuck", "sess-stuck");
+    while rx.try_recv().is_ok() {}
+
+    // 1) 触发配额驱逐后，被驱逐页所属会话必须收到 WebTargetsChanged。
+    mgr.enforce_ai_tab_quota("sess-ev").await;
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("evict notify timeout")
+        .expect("recv");
+    assert!(matches!(
+        ev.event,
+        mesh_protocol::Event::WebTargetsChanged { ref owner_id, active_target_id: None }
+            if owner_id == "sess-ev"
+    ));
+
+    // 2) 页面未实际从 /json/list 消失时，cdp_close_tab_for_owner 报错且保留归属账本。
+    assert!(
+        mgr.cdp_close_tab_for_owner(port, "t-stuck", "sess-stuck")
+            .await
+            .is_err()
+    );
+    assert!(mgr.is_target_strictly_owned_by("t-stuck", "sess-stuck"));
+
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cancelled_cdp_attach_releases_stream_lease_and_unprotects_target() {
+    let dir = std::env::temp_dir().join(format!("mesh-web-cancel-{}", uuid::Uuid::new_v4()));
+    let (tx, _) = broadcast::channel(8);
+    let mgr = WebPreviewManager::new(dir.clone(), tx);
+
+    // 绑定一个只接受 TCP 连接但不回复 WS 握手的端口，模拟 cdp_attach 在握手中途被取消。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (accepted_tx, accepted_rx) = oneshot::channel();
+    let stall_srv = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            let _ = accepted_tx.send(());
+            std::future::pending::<()>().await;
+        }
+    });
+
+    mgr.last_port
+        .store(port, std::sync::atomic::Ordering::Relaxed);
+    mgr.record_ai_tab_owner("t-cancel", "s1");
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/t-cancel");
+    let vp = CdpViewport::from_request(800, 600, Some(2), Some(false));
+    let conn = uuid::Uuid::new_v4();
+
+    let attach_task = tokio::spawn({
+        let mgr = mgr.clone();
+        async move {
+            let _ = mgr.cdp_attach(conn, "s1", "s1", "tab-c", &ws_url, vp).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("accept timeout")
+        .expect("accepted");
+    attach_task.abort();
+    let _ = attach_task.await;
+
+    assert!(
+        crate::util::lock_unpoisoned(&mgr.target_streams).is_empty(),
+        "cdp_attach 取消后必须立即释放 TargetStreamLease"
+    );
+    assert!(
+        !mgr.protected_target_ids().await.contains("t-cancel"),
+        "已取消的 PendingAttach 不得继续保护目标标签"
+    );
+
+    stall_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

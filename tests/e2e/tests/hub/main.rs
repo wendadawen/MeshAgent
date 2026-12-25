@@ -1,6 +1,6 @@
 //! 共享一次编译和启动；每个用例仍使用独立的临时 Hub、数据库和回环端口。
 
-#[path = "../common/hub_common.rs"]
+#[path = "../common/mod.rs"]
 mod common;
 
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::MockOnly;

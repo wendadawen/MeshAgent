@@ -1,18 +1,14 @@
 //! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，按需拉起 Hub 托管隔离 Chrome，
-//! 支持按会话即时踢断吊销连接、严格人机控制权锁拦截、AI 光标精确归属与新建标签配额纳管。
+//! 支持按会话即时踢断吊销连接、受控白名单与路径策略鉴权、AI 光标精确归属与新建标签配额纳管。
 
-use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::{Sink, StreamExt};
+use futures_util::StreamExt;
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
@@ -24,21 +20,29 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use crate::fs_util::ensure_runtime_subdir;
-use crate::workspace::browser_mcp::{BROWSER_TOKEN_FILE_ENV, sweep_orphan_configs};
+use crate::workspace::browser_mcp::{
+    BROWSER_OWNER_ID_ENV, BROWSER_TOKEN_FILE_ENV, sweep_orphan_configs,
+};
 use crate::workspace::loopback_mcp::{
     TokenBook, arm_shutdown, run_bounded_accept, sweep_orphan_tokens,
 };
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_control::extract_agent_pointer;
+use crate::workspace::web_control::{cdp_error_response, extract_agent_pointer};
 use crate::workspace::web_http::{read_http_head, validate_target_id};
 use crate::workspace::web_stream::send_ws_timed;
 
 #[path = "web_proxy_guard.rs"]
 mod guard;
+#[path = "web_proxy_io.rs"]
+mod io_util;
 use guard::{
-    ProxyGuardState, ResolvedTarget, UpstreamAction, cdp_proxy_error, filter_upstream_cdp_message,
+    ProxyGuardState, ResolvedTarget, UpstreamAction, filter_upstream_cdp_message,
     inspect_client_cdp_command, resolve_cdp_target_id,
+};
+use io_util::{
+    PrefixedStream, extract_ws_path, is_upgrade, send_all_json, split_token_path, wait_revoked,
+    write_http_json, ws_err,
 };
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,6 +74,7 @@ impl WebCdpProxy {
         let addr = listener
             .local_addr()
             .map_err(|e| WorkspaceError::Io(format!("读取浏览器 CDP 代理端口失败: {e}")))?;
+        web.set_proxy_port(addr.port());
         let shutdown = Arc::new(Notify::new());
         let proxy = Arc::new(Self {
             addr,
@@ -148,10 +153,13 @@ impl WebCdpProxy {
             name: "browser".into(),
             command,
             args,
-            env: vec![(
-                BROWSER_TOKEN_FILE_ENV.to_owned(),
-                token_file.to_string_lossy().into_owned(),
-            )],
+            env: vec![
+                (
+                    BROWSER_TOKEN_FILE_ENV.to_owned(),
+                    token_file.to_string_lossy().into_owned(),
+                ),
+                (BROWSER_OWNER_ID_ENV.to_owned(), owner_id.to_owned()),
+            ],
         })
     }
 
@@ -304,7 +312,8 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
     let mut last_pointer_at: Option<tokio::time::Instant> = None;
-    let mut guard = ProxyGuardState::new();
+    let mut guard =
+        ProxyGuardState::for_connection(&page_target_id, &[info.port, proxy.addr.port()]);
     loop {
         tokio::select! {
             biased;
@@ -403,7 +412,7 @@ async fn prepare_client_ws_msg(
             let mut val = match serde_json::from_str::<Value>(txt) {
                 Ok(v) if v.is_object() => v,
                 _ => {
-                    return Err(cdp_proxy_error(
+                    return Err(cdp_error_response(
                         None,
                         None,
                         "安全限制：仅允许合法的 CDP JSON 对象指令帧",
@@ -412,7 +421,7 @@ async fn prepare_client_ws_msg(
                 }
             };
             let Some(method) = val.get("method").and_then(Value::as_str).map(str::to_owned) else {
-                return Err(cdp_proxy_error(
+                return Err(cdp_error_response(
                     val.get("id"),
                     val.get("sessionId"),
                     "安全限制：CDP 请求帧缺少合法 method 字段",
@@ -450,7 +459,7 @@ async fn prepare_client_ws_msg(
             // 一律重序列化校验/改写后的 JSON 对象，杜绝原始文本解析器差异绕过。
             Ok(Message::Text(val.to_string().into()))
         }
-        Message::Binary(_) => Err(cdp_proxy_error(
+        Message::Binary(_) => Err(cdp_error_response(
             None,
             None,
             "安全限制：禁止向 CDP 代理发送二进制帧",
@@ -471,108 +480,6 @@ async fn handle_conn(proxy: Arc<WebCdpProxy>, mut stream: TcpStream) {
     } else {
         handle_http(proxy, stream, &head).await;
     }
-}
-
-fn is_upgrade(head: &str) -> bool {
-    head.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("upgrade")
-                && value
-                    .split(',')
-                    .any(|v| v.trim().eq_ignore_ascii_case("websocket"))
-        })
-    })
-}
-
-struct PrefixedStream {
-    prefix: io::Cursor<Vec<u8>>,
-    stream: TcpStream,
-}
-
-impl PrefixedStream {
-    fn new(raw: Vec<u8>, stream: TcpStream) -> Self {
-        Self {
-            prefix: io::Cursor::new(raw),
-            stream,
-        }
-    }
-}
-
-impl AsyncRead for PrefixedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.prefix.position() < self.prefix.get_ref().len() as u64 {
-            Pin::new(&mut self.prefix).poll_read(cx, buf)
-        } else {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
-    }
-}
-
-impl AsyncWrite for PrefixedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-async fn send_all_json(sink: &mut (impl Sink<Message> + Unpin), frames: Vec<Value>) -> bool {
-    for frame in frames {
-        if !send_ws_timed(sink, Message::Text(frame.to_string().into())).await {
-            return false;
-        }
-    }
-    true
-}
-
-async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&revoked| revoked).await;
-}
-
-fn ws_err(status: StatusCode, msg: &str) -> ErrorResponse {
-    let mut resp = ErrorResponse::new(Some(msg.to_owned()));
-    *resp.status_mut() = status;
-    resp
-}
-
-fn split_token_path(path: &str) -> Option<(&str, &str)> {
-    let trimmed = path.split('?').next()?.trim_start_matches('/');
-    let (token, rest) = trimmed.split_once('/')?;
-    (!token.is_empty() && !rest.is_empty()).then_some((token, rest))
-}
-
-fn extract_ws_path(ws_url: &str) -> Option<&str> {
-    let idx = ws_url.find("/devtools/")?;
-    Some(&ws_url[idx..])
-}
-
-async fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        403 => "Forbidden",
-        404 => "Not Found",
-        _ => "Bad Gateway",
-    };
-    let json = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        json.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&json).await?;
-    stream.shutdown().await
 }
 
 #[cfg(test)]

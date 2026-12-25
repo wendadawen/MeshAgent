@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage::SqliteStore;
-use crate::storage::sqlite::test_support::sample_session;
+use crate::storage::sqlite::test_support::{TempDir, sample_session, turn_finished_event};
 use mesh_protocol::TurnKind;
 
 #[test]
@@ -14,6 +14,12 @@ fn builds_safe_mixed_cjk_and_ascii_fts_queries() {
         Some("\"foo\"* AND \"bar\"* AND \"baz\"* AND \"quote\"*".to_owned())
     );
     assert_eq!(build_fts_query("   !!!  "), None);
+    assert_eq!(
+        build_fts_query("cafe\u{0301}s"),
+        Some("\"cafe\u{0301}s\"*".to_owned())
+    );
+    assert_eq!(tokenize_for_fts("cafe\u{0301}s"), "cafe\u{0301}s");
+    assert_eq!(build_fts_query("\u{0301}"), None);
 }
 
 #[tokio::test]
@@ -219,5 +225,297 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
         .join(" ");
     let _ = store.search_sessions(&long_query, true, Some(5)).await?;
     store.wait_search_backfill().await;
+    Ok(())
+}
+
+#[test]
+fn extract_snippet_handles_unicode_lowercase_expansion_without_panic() {
+    // 'İ' (U+0130) 转小写会膨胀为两个字符（'i' + U+0307），旧实现会因下标越界 panic。
+    let raw = format!("{} TARGET_WORD {}", "İ".repeat(220), "尾部内容".repeat(20));
+    let snippet = extract_snippet(&raw, "target_word");
+    assert!(snippet.contains("TARGET_WORD"));
+
+    let tail_raw = format!("{} ENDTOKEN", "İ".repeat(260));
+    let tail_snippet = extract_snippet(&tail_raw, "endtoken");
+    assert!(tail_snippet.contains("ENDTOKEN"));
+
+    // 带前导标点/引号的查询应提取首个有效词元定位摘要，希腊终尾西格玛大小写规则与原文一致。
+    let quoted_raw = format!("{} \"alpha\" trailing {}", "填充词 ".repeat(40), "结束");
+    assert!(extract_snippet(&quoted_raw, "!!! \"ALPHA\"").contains("alpha"));
+    let greek_raw = format!("{} ΟΔΥΣΣΕΥΣ {}", "前缀 ".repeat(40), "后缀");
+    assert!(extract_snippet(&greek_raw, "ΟΔΥΣΣΕΥΣ").contains("ΟΔΥΣΣΕΥΣ"));
+}
+
+#[test]
+fn bounded_text_tracks_char_count_and_overflow_across_push_cap_and_rollback() {
+    let mut text = BoundedText::default();
+    text.push_capped("你好世界🚀", 4);
+    assert_eq!((text.char_count, text.overflow_chars), (4, 1));
+    text.push_capped("超出部分", 4);
+    assert_eq!((text.char_count, text.overflow_chars), (4, 5));
+
+    // 非 Text 通道回滚应被忽略。
+    text.rollback(StreamChannel::Thinking, 3);
+    assert_eq!((text.char_count, text.overflow_chars), (4, 5));
+
+    // 1. 超上限后部分回滚：仅抵扣 overflow_chars，绝不误删已落定正文。
+    text.rollback(StreamChannel::Text, 3);
+    assert_eq!((text.char_count, text.overflow_chars), (4, 2));
+    assert_eq!(text.buf, "你好世界");
+
+    // 2. 跨上限边界回滚：先扣完剩余 2 个溢出字符，再精准裁切 buf 末尾 2 个多字节字符。
+    text.rollback(StreamChannel::Text, 4);
+    assert_eq!((text.char_count, text.overflow_chars), (2, 0));
+    assert_eq!(text.buf, "你好");
+
+    // 3. 回滚后再追加至上限并溢出，char_count 与 overflow_chars 均准确。
+    text.push_capped("AB!?", 4);
+    assert_eq!((text.char_count, text.overflow_chars), (4, 2));
+    assert_eq!(text.into_string(), "你好AB");
+
+    // 4. 超大回滚直接清空 buf 与溢出计数。
+    let mut cleared = BoundedText::default();
+    cleared.push_capped("草稿溢出", 2);
+    cleared.rollback(StreamChannel::Text, u64::MAX);
+    assert_eq!((cleared.char_count, cleared.overflow_chars), (0, 0));
+    assert!(cleared.into_string().is_empty());
+}
+
+#[tokio::test]
+async fn sql_dedup_prevents_heavy_session_from_shadowing_others_and_clears_empty_meta()
+-> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let mut s1 = sample_session("heavy", "高频会话", "", 100, false);
+    s1.cwd = None;
+    let mut s2 = sample_session("other", "普通会话", "", 200, false);
+    s2.cwd = None;
+    store.save_session(&s1).await?;
+    store.save_session(&s2).await?;
+
+    // 在 heavy 会话写入 210 条命中（超过旧 LIMIT 200），other 仅写入 1 条命中。
+    for i in 0..210 {
+        store
+            .append_event(
+                Some("heavy"),
+                Event::UserMessage {
+                    text: format!("SHARED_RECALL_TOKEN SHARED_RECALL_TOKEN #{i}"),
+                    images: Vec::new(),
+                },
+            )
+            .await?;
+    }
+    store
+        .append_event(
+            Some("other"),
+            Event::UserMessage {
+                text: "SHARED_RECALL_TOKEN single hit".into(),
+                images: Vec::new(),
+            },
+        )
+        .await?;
+
+    let hits = store
+        .search_sessions("SHARED_RECALL_TOKEN", false, Some(2))
+        .await?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.session_id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"heavy") && ids.contains(&"other"));
+
+    // 清空标题和目录后，旧标题索引必须被删除，不再返回幽灵命中。
+    assert_eq!(
+        store
+            .search_sessions("普通会话", false, Some(5))
+            .await?
+            .len(),
+        1
+    );
+    s2.title.clear();
+    s2.cwd = None;
+    store.save_session(&s2).await?;
+    assert!(
+        store
+            .search_sessions("普通会话", false, Some(5))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_chunk_backfill_recovers_turn_split_across_cursor_restart() -> Result<(), StoreError>
+{
+    let dir = TempDir::new("search-backfill-resume")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    store
+        .save_session(&sample_session("s1", "跨分片回填", "/work", 10, false))
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::TurnStarted {
+                turn_id: "t1".into(),
+                kind: TurnKind::Chat,
+            },
+        )
+        .await?;
+    let mid = store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "CROSS_CHUNK_PART_ONE ".into(),
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "CROSS_CHUNK_PART_TWO".into(),
+            },
+        )
+        .await?;
+    store
+        .append_event(Some("s1"), turn_finished_event("t1", None))
+        .await?;
+    store.flush_search().await;
+
+    // 模拟上次在回合中途（mid.seq 处）保存游标后重启，清空 FTS 校验断点续传重建完整回合。
+    sqlx::query("DELETE FROM session_search_fts")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DELETE FROM session_search_docs")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DELETE FROM meta WHERE key = ?1")
+        .bind(BACKFILL_DONE_KEY)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    store
+        .set_meta(BACKFILL_CURSOR_KEY, &mid.seq.to_string())
+        .await?;
+    drop(store);
+
+    let reopened = SqliteStore::open(dir.path()).await?;
+    reopened.wait_search_backfill().await;
+    let hits = reopened
+        .search_sessions("CROSS_CHUNK_PART_ONE CROSS_CHUNK_PART_TWO", false, Some(5))
+        .await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "s1");
+
+    // 断点续传（cursor > 0）后，顶层会话标题 meta 也必须被幂等补建，不因跳过 cursor==0 丢失。
+    let title_hits = reopened
+        .search_sessions("跨分片回填", false, Some(5))
+        .await?;
+    assert_eq!(title_hits.len(), 1);
+    assert_eq!(title_hits[0].session_id, "s1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn combining_diacritics_match_across_nfc_and_nfd() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    store
+        .save_session(&sample_session(
+            "s-nfd",
+            "Cafe\u{0301}s Notes",
+            "/tmp",
+            10,
+            false,
+        ))
+        .await?;
+    let hits = store.search_sessions("cafés", false, Some(5)).await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "s-nfd");
+
+    let nfd_hits = store
+        .search_sessions("cafe\u{0301}s", false, Some(5))
+        .await?;
+    assert_eq!(nfd_hits.len(), 1);
+    assert_eq!(nfd_hits[0].session_id, "s-nfd");
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_worker_bounds_flush_aborts_stuck_shutdown_and_resets_backfill_on_overflow()
+-> Result<(), StoreError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::super::search_worker::SearchIndexer;
+
+    // 1. 满队列 + 卡死工作器：flush 限时返回，shutdown 超时强制 abort 释放任务。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::clone(&dropped);
+    let stuck_handle = tokio::spawn(async move {
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _guard = DropGuard(dropped_flag);
+        // 故意持有 rx 不消费，模拟写库阻塞卡死。
+        let _keep_rx = &mut rx;
+        std::future::pending::<()>().await;
+    });
+    let indexer = SearchIndexer::from_test_parts(tx, stuck_handle);
+    indexer.enqueue_event(
+        Some("s1"),
+        1,
+        &Event::UserMessage {
+            text: "fill-slot".into(),
+            images: Vec::new(),
+        },
+    );
+    // 队列已满，flush 不得卡死在 tx.send().await。
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        indexer.flush_with_timeout(false, Duration::from_millis(40)),
+    )
+    .await
+    .map_err(|_| StoreError::Query("满队列 flush 超时未返回".into()))?;
+    // shutdown 超时必须 abort 卡死工作器。
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        indexer.shutdown_with_timeout(Duration::from_millis(40)),
+    )
+    .await
+    .map_err(|_| StoreError::Query("shutdown 未按时中止卡死工作器".into()))?;
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "超时后必须 abort 工作器任务"
+    );
+
+    // 2. 满队列丢弃实时事件时必须清除回填完成标记，以便下次重启补建。
+    let store = SqliteStore::open_in_memory().await?;
+    store.wait_search_backfill().await;
+    assert_eq!(
+        store.get_meta(BACKFILL_DONE_KEY).await?.as_deref(),
+        Some("1")
+    );
+    let tiny = SearchIndexer::spawn_with_cap(store.pool.clone(), 1);
+    for seq in 1..=64u64 {
+        tiny.enqueue_event(
+            Some("s-overflow"),
+            seq,
+            &Event::UserMessage {
+                text: format!("overflow-{seq}"),
+                images: Vec::new(),
+            },
+        );
+    }
+    tiny.flush(false).await;
+    tiny.shutdown().await;
+    assert_eq!(
+        store.get_meta(BACKFILL_DONE_KEY).await?,
+        None,
+        "队列溢出丢弃后必须重置回填完成标记"
+    );
     Ok(())
 }

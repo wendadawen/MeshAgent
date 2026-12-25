@@ -1,10 +1,8 @@
 //! 一次性配对码（含首次配对码）、Link 凭证签发与配对校验。所有 Link 一律平等，没有本机特权身份。
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use mesh_protocol::LinkInfo;
 use mesh_transport::{NoiseKeypair, PairingPayload, sanitize_relay_url_for_pairing};
@@ -12,6 +10,12 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use uuid::Uuid;
+
+#[path = "auth_cache.rs"]
+mod cache;
+#[cfg(test)]
+use cache::AUTH_FAIL_LIMIT;
+use cache::{FailureLimiter, TokenHashIndex, rate_limit_bucket};
 
 use crate::ServerError;
 use crate::fs_util::{ensure_private_dir, tighten_private_file, write_private_atomic_mkdir};
@@ -21,10 +25,6 @@ use crate::util::{now_ms, random_token, sha256_hex};
 const PAIRING_TTL_SECS: i64 = 600;
 const PAIRING_LIMIT: usize = 16;
 const LINK_NAME_MAX_CHARS: usize = 32;
-/// 单来源 60 秒滑窗内允许的鉴权/配对码失败上限，按来源隔离防单个异常端连坐正常设备。
-const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
-const AUTH_FAIL_LIMIT: usize = 24;
-const AUTH_FAIL_MAX_BUCKETS: usize = 256;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
@@ -50,7 +50,7 @@ pub enum AuthError {
     Invalid(String),
     #[error("凭证无效或已被撤销")]
     Unauthorized,
-    #[error("不能踢掉当前正在使用的 Link")]
+    #[error("不能撤销当前正在使用的 Link")]
     SelfRevoke,
     #[error("{0}")]
     Storage(String),
@@ -74,8 +74,8 @@ pub struct AuthService {
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
-    auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
-    valid_token_hashes: RwLock<(u64, HashSet<String>)>,
+    auth_failures: Mutex<FailureLimiter>,
+    valid_token_hashes: RwLock<TokenHashIndex>,
     /// 已配对 Link 内存缓存与失活代次，避免每条 RPC 回表查 SQLite 并防并发撤销/改名回填脏数据。
     links_cache: RwLock<(u64, HashMap<String, LinkInfo>)>,
     write_lock: Mutex<()>,
@@ -96,6 +96,18 @@ impl AuthService {
         };
         let key_path = data_dir.join(NOISE_KEY_REL_PATH);
         let keypair = load_or_create_keypair(&key_path)?;
+        let existing_links: HashMap<String, LinkInfo> = store
+            .list_links()
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .map(|info| (info.id.clone(), info))
+            .collect();
+        // 冷启一次性预热全部已配对设备哈希，确保重启后即便中继限流桶被打满，旧配对设备仍永远直通。
+        let mut valid_token_hashes = TokenHashIndex::default();
+        for (link_id, hash) in store.list_link_token_hashes().await.map_err(store_err)? {
+            valid_token_hashes.insert(link_id, hash);
+        }
         let (revoked_tx, _) = broadcast::channel(64);
         Ok(Self {
             store,
@@ -103,9 +115,9 @@ impl AuthService {
             keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
-            auth_failures: Mutex::new(HashMap::new()),
-            valid_token_hashes: RwLock::new((0, HashSet::new())),
-            links_cache: RwLock::new((0, HashMap::new())),
+            auth_failures: Mutex::new(FailureLimiter::default()),
+            valid_token_hashes: RwLock::new(valid_token_hashes),
+            links_cache: RwLock::new((0, existing_links)),
             write_lock: Mutex::new(()),
             revoked_tx,
         })
@@ -251,6 +263,8 @@ impl AuthService {
             last_seen_at: seen,
         };
         let hash = token_hash(&token);
+        // 落盘与回填缓存受 `write_lock` 串行保护，杜绝并发 `revoke_link` 后把已撤销设备写回缓存幽灵项。
+        let _write_guard = self.write_lock.lock().await;
         if let Err(err) = self
             .store
             .save_link(&StoredLink {
@@ -260,16 +274,21 @@ impl AuthService {
             })
             .await
         {
+            drop(_write_guard);
             // 落盘失败时回滚待用配对码，避免一次性配对码被静默消耗。
             self.pending.lock().await.push_front(consumed);
             return Err(err.into());
         }
-        self.valid_token_hashes.write().await.1.insert(hash);
+        self.valid_token_hashes
+            .write()
+            .await
+            .insert(info.id.clone(), hash);
         self.links_cache
             .write()
             .await
             .1
             .insert(info.id.clone(), info.clone());
+        drop(_write_guard);
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
@@ -293,7 +312,7 @@ impl AuthService {
         let hash = token_hash(token);
         let (epoch, in_cache) = {
             let guard = self.valid_token_hashes.read().await;
-            (guard.0, guard.1.contains(&hash))
+            (guard.epoch, guard.contains_hash(&hash))
         };
         if !in_cache && self.check_rate_limit(&bucket).await.is_err() {
             return Err(AuthError::RateLimited);
@@ -301,8 +320,8 @@ impl AuthService {
         if let Some(link) = self.store.find_link_by_token_hash(&hash).await? {
             if !in_cache {
                 let mut guard = self.valid_token_hashes.write().await;
-                if guard.0 == epoch {
-                    guard.1.insert(hash);
+                if guard.epoch == epoch {
+                    guard.insert(link.info.id.clone(), hash);
                 }
             }
             // 最近在线时间属于审计元信息，写盘瞬时失败仅告警，不得拒绝合法认证。
@@ -317,49 +336,21 @@ impl AuthService {
             });
         }
         if in_cache {
-            self.valid_token_hashes.write().await.1.remove(&hash);
+            self.valid_token_hashes.write().await.remove_by_hash(&hash);
         }
         self.record_auth_failure(&bucket).await;
         Err(AuthError::Unauthorized)
     }
 
     async fn check_rate_limit(&self, bucket: &str) -> Result<(), AuthError> {
-        let mut guard = self.auth_failures.lock().await;
-        let now = Instant::now();
-        prune_auth_failures(&mut guard, now);
-        if guard
-            .get(bucket)
-            .is_some_and(|queue| queue.len() >= AUTH_FAIL_LIMIT)
-        {
+        if self.auth_failures.lock().await.is_limited(bucket) {
             return Err(AuthError::RateLimited);
         }
         Ok(())
     }
 
     async fn record_auth_failure(&self, bucket: &str) {
-        let mut guard = self.auth_failures.lock().await;
-        let now = Instant::now();
-        prune_auth_failures(&mut guard, now);
-        if !guard.contains_key(bucket) && guard.len() >= AUTH_FAIL_MAX_BUCKETS {
-            // 优先驱逐未达限流阈值的低频试探桶，绝不让伪造源把正在被限流的活跃攻击桶挤出。
-            let victim = guard
-                .iter()
-                .filter(|(_, q)| q.len() < AUTH_FAIL_LIMIT)
-                .min_by_key(|(_, q)| (q.len(), q.back().copied().unwrap_or(now)))
-                .or_else(|| {
-                    guard
-                        .iter()
-                        .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                })
-                .map(|(k, _)| k.clone());
-            if let Some(key) = victim {
-                guard.remove(&key);
-            }
-        }
-        let q = guard.entry(bucket.to_owned()).or_default();
-        if q.len() < AUTH_FAIL_LIMIT {
-            q.push_back(now);
-        }
+        self.auth_failures.lock().await.record(bucket);
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, AuthError> {
@@ -398,8 +389,11 @@ impl AuthService {
 
     pub async fn rename_link(&self, link_id: &str, name: &str) -> Result<LinkInfo, AuthError> {
         let name = valid_name(name)?;
-        self.store.rename_link(link_id, &name).await?;
-        self.invalidate_link_cache(link_id).await;
+        {
+            let _guard = self.write_lock.lock().await;
+            self.store.rename_link(link_id, &name).await?;
+            self.invalidate_link_cache(link_id).await;
+        }
         self.link(link_id).await
     }
 
@@ -416,9 +410,10 @@ impl AuthService {
         self.link(caller_link_id).await?;
         let removed = self.store.delete_link(link_id).await?;
         if removed {
-            let mut guard = self.valid_token_hashes.write().await;
-            guard.0 = guard.0.wrapping_add(1);
-            guard.1.clear();
+            self.valid_token_hashes
+                .write()
+                .await
+                .remove_by_link(link_id);
             self.invalidate_link_cache(link_id).await;
             let _ = self.revoked_tx.send(link_id.to_owned());
         }
@@ -428,6 +423,11 @@ impl AuthService {
     /// 订阅被撤销的 Link ID。
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
         self.revoked_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revocation_subscribers(&self) -> usize {
+        self.revoked_tx.receiver_count()
     }
 }
 
@@ -459,34 +459,6 @@ fn token_hash(token: &str) -> String {
 
 fn ct_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
-}
-
-fn rate_limit_bucket(peer: &str) -> String {
-    let trimmed = peer.trim();
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return sock.ip().to_string();
-    }
-    // 中继每次建连都会分配新的 `relay:<uuid>`，必须归一到固定中继桶防止无限换桶绕过限流。
-    if trimmed.starts_with("relay:") {
-        return "relay".to_owned();
-    }
-    if trimmed.is_empty() {
-        "unknown".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn prune_auth_failures(buckets: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
-    buckets.retain(|_, queue| {
-        while queue
-            .front()
-            .is_some_and(|ts| now.duration_since(*ts) >= AUTH_FAIL_WINDOW)
-        {
-            queue.pop_front();
-        }
-        !queue.is_empty()
-    });
 }
 
 /// 从 `secrets/noise.key` (`0o600`) 读取或首次生成静态 Noise 私钥。

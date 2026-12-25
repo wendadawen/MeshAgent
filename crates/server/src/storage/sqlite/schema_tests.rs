@@ -215,6 +215,70 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
             "全表扫描: {explain} -> {summary}"
         );
     }
+
+    // 核验外置附件部分索引与 collab_turns 主键直查生效。
+    let blob_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT payload_json FROM events \
+         WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
+           AND instr(payload_json, 'mesh-blob:sha256:') > 0",
+    )
+    .fetch_all(&reopened.pool)
+    .await
+    .map_err(query_err)?;
+    let blob_summary = blob_plan
+        .into_iter()
+        .map(|r| r.3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        blob_summary.contains("USING INDEX idx_events_blob_refs"),
+        "附件引用查询未命中部分索引: {blob_summary}"
+    );
+
+    let pk_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT turn_id FROM collab_turns \
+         WHERE turn_id = 't-v4' AND parent_id = 'p1' AND child_id = 'c1'",
+    )
+    .fetch_all(&reopened.pool)
+    .await
+    .map_err(query_err)?;
+    let pk_summary = pk_plan
+        .into_iter()
+        .map(|r| r.3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        pk_summary.contains("SEARCH collab_turns USING INDEX")
+            && !pk_summary.contains("USE TEMP B-TREE"),
+        "按 turn_id 直查应命中主键且无排序开销: {pk_summary}"
+    );
+
+    // 核验多 event_type 覆盖索引 UNION ALL 分支全部命中 idx_events_session_type_seq 且外层按主键回表。
+    let multi_type_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::pages::build_covering_union_sql(3, "DESC")
+    );
+    let multi_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&multi_type_sql)
+        .bind("c1")
+        .bind(0i64)
+        .bind(100i64)
+        .bind(20i64)
+        .bind("text_delta")
+        .bind("stream_rollback")
+        .bind("turn_finished")
+        .fetch_all(&reopened.pool)
+        .await
+        .map_err(query_err)?;
+    let multi_summary = multi_plan
+        .into_iter()
+        .map(|r| r.3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        multi_summary.contains("USING INTEGER PRIMARY KEY")
+            && multi_summary.contains("COVERING INDEX idx_events_session_type_seq"),
+        "多 event_type 分页应走覆盖索引 UNION ALL + 主键回表: {multi_summary}"
+    );
     Ok(())
 }
 

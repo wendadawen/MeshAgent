@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurnStatus, Event, EventEnvelope, HubScope, Session, SessionStatus};
-use tokio::sync::broadcast;
+use tokio::sync::{MutexGuard, broadcast};
 use tracing::{debug, warn};
 
 use crate::sessions::{PendingCollabQuestion, SessionError};
 use crate::team::TeamCoordinator;
-pub(super) use crate::team::prompts::{format_collab_continue_batch, format_question_wake_prompt};
+use crate::team::prompts::{format_collab_continue_batch, format_question_wake_prompt};
 use crate::workspace::loopback_mcp::arm_shutdown;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,32 +134,41 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
 /// 先刷新全局派工授权，裁剪过期提问去重键，补唤醒待决提问，吊销滞后期间已归档父会话残留磁盘令牌，再补扫终态未处理协作轮次。
 pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
     coord.lag_recovery_pending.store(true, Ordering::SeqCst);
-    if coord
-        .lag_recovery_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    struct ResetRunning<'a>(&'a std::sync::atomic::AtomicBool);
-    impl Drop for ResetRunning<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+    loop {
+        if coord
+            .lag_recovery_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
         }
-    }
-    let _guard = ResetRunning(&coord.lag_recovery_running);
-    while coord.lag_recovery_pending.swap(false, Ordering::SeqCst) {
-        recover_after_lag_once(coord).await;
+        struct ResetRunning<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetRunning<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let guard = ResetRunning(&coord.lag_recovery_running);
+        while coord.lag_recovery_pending.swap(false, Ordering::SeqCst) {
+            recover_after_lag_once(coord).await;
+        }
+        drop(guard);
+        // 释放运行标记后复查 dirty 标志，消除收尾退出与并发滞后写入之间的 lost-wakeup 窗口。
+        if !coord.lag_recovery_pending.load(Ordering::SeqCst) {
+            return;
+        }
     }
 }
 
 async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
     let issued_parents = coord.issued_token_parents();
     if !coord.refresh_delegation().await {
-        coord.retain_notified_questions(&HashSet::new()).await;
+        coord.clear_all_question_keys().await;
         escalate_pending_questions(coord, None).await;
         return;
     }
+    // 查真源前先快照当前已记录的去重键，仅剔除 `prev_keys \ active_keys`，绝不误删查询期间并发新写入的提问。
+    let prev_keys = coord.snapshot_question_keys().await;
     let pending = coord.sessions.list_collab_pending_questions(None).await;
     let active_keys: HashSet<_> = pending
         .iter()
@@ -171,7 +180,9 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
             )
         })
         .collect();
-    coord.retain_notified_questions(&active_keys).await;
+    coord
+        .retain_notified_questions(&prev_keys, &active_keys)
+        .await;
     for item in pending {
         try_wake_question(coord, &item).await;
     }
@@ -194,6 +205,12 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
             }
         }
         for parent in active_parents {
+            if parent.status == SessionStatus::Error
+                || coord.sessions.is_auto_continue_paused(&parent.id).await
+            {
+                escalate_pending_questions(coord, Some(&parent.id)).await;
+                continue;
+            }
             if let Ok(turns) = coord
                 .sessions
                 .list_collab_turns(&parent.id, None, true)
@@ -288,6 +305,23 @@ async fn try_wake_question(
     coord: &Arc<TeamCoordinator>,
     item: &PendingCollabQuestion,
 ) -> WakeOutcome {
+    let lock = coord.parent_wake_locks.get_or_create(&item.parent_id);
+    let outcome = {
+        let guard = lock.lock().await;
+        try_wake_question_locked(coord, item, &guard).await
+    };
+    drop(lock);
+    coord.parent_wake_locks.prune(&item.parent_id);
+    outcome
+}
+
+/// 持有同 `parent_id` 串行唤醒锁时执行：先预插入 `notified_questions`，使唤醒期间并发到达的
+/// 解决/上报/打断事件能直接摘除该键；非 `Ok(true)` 时回滚；仅当该键仍在集合内时才挂载兜底定时器。
+async fn try_wake_question_locked(
+    coord: &Arc<TeamCoordinator>,
+    item: &PendingCollabQuestion,
+    _wake_guard: &MutexGuard<'_, ()>,
+) -> WakeOutcome {
     let key = (
         item.child_id.clone(),
         item.request_id.clone(),
@@ -304,12 +338,15 @@ async fn try_wake_question(
         .await
     {
         Ok(true) => {
-            arm_escalation_timer(coord, item).await;
+            if coord.notified_questions.lock().await.contains(&key) {
+                arm_escalation_timer(coord, item).await;
+            }
             WakeOutcome::Notified
         }
         Err(SessionError::Busy) => {
-            coord.notified_questions.lock().await.remove(&key);
-            arm_escalation_timer(coord, item).await;
+            if coord.notified_questions.lock().await.remove(&key) {
+                arm_escalation_timer(coord, item).await;
+            }
             WakeOutcome::Busy
         }
         Ok(false) => {
@@ -329,6 +366,21 @@ async fn try_wake_pending_question_for_parent(
     coord: &Arc<TeamCoordinator>,
     parent_id: &str,
 ) -> bool {
+    let lock = coord.parent_wake_locks.get_or_create(parent_id);
+    let woken = {
+        let guard = lock.lock().await;
+        try_wake_pending_question_for_parent_locked(coord, parent_id, &guard).await
+    };
+    drop(lock);
+    coord.parent_wake_locks.prune(parent_id);
+    woken
+}
+
+async fn try_wake_pending_question_for_parent_locked(
+    coord: &Arc<TeamCoordinator>,
+    parent_id: &str,
+    wake_guard: &MutexGuard<'_, ()>,
+) -> bool {
     if !coord.delegation_enabled.load(Ordering::SeqCst) {
         escalate_pending_questions(coord, Some(parent_id)).await;
         return false;
@@ -338,7 +390,7 @@ async fn try_wake_pending_question_for_parent(
         .list_collab_pending_questions(Some(parent_id))
         .await;
     for item in pending {
-        match try_wake_question(coord, &item).await {
+        match try_wake_question_locked(coord, &item, wake_guard).await {
             WakeOutcome::Notified => return true,
             WakeOutcome::Busy => return false,
             WakeOutcome::AlreadyNotified | WakeOutcome::Ended => continue,
@@ -396,9 +448,7 @@ pub(super) async fn on_turn_finished(
         escalate_pending_questions(coord, Some(session_id)).await;
         return;
     }
-    if !try_wake_pending_question_for_parent(coord, session_id).await {
-        try_continue_parent(coord, session_id).await;
-    }
+    try_continue_parent(coord, session_id).await;
 }
 
 async fn on_turn_interrupted(coord: &Arc<TeamCoordinator>, session_id: &str) {
@@ -415,13 +465,23 @@ async fn on_turn_interrupted(coord: &Arc<TeamCoordinator>, session_id: &str) {
 
 async fn try_continue_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) {
     if !coord.delegation_enabled.load(Ordering::SeqCst) {
+        escalate_pending_questions(coord, Some(parent_id)).await;
         return;
     }
-    if let Err(err) = coord
-        .sessions
-        .try_collab_continue_batch(parent_id, format_collab_continue_batch)
-        .await
+    let lock = coord.parent_wake_locks.get_or_create(parent_id);
     {
-        debug!(parent_id, "协作自动继续跳过或失败: {err}");
+        let guard = lock.lock().await;
+        // 同父会话锁内优先唤醒待决子提问，彻底杜绝并发 `try_continue_parent` 抢跑导致子提问干等超时。
+        if !try_wake_pending_question_for_parent_locked(coord, parent_id, &guard).await
+            && coord.delegation_enabled.load(Ordering::SeqCst)
+            && let Err(err) = coord
+                .sessions
+                .try_collab_continue_batch(parent_id, format_collab_continue_batch)
+                .await
+        {
+            debug!(parent_id, "协作自动继续跳过或失败: {err}");
+        }
     }
+    drop(lock);
+    coord.parent_wake_locks.prune(parent_id);
 }

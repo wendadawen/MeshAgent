@@ -136,24 +136,11 @@ pub(super) fn format_question_wake_prompt(
     timeout_secs: u64,
 ) -> String {
     let title = compact_inline(&item.child_title, TITLE_PREVIEW_CHARS);
-    let prompt = truncate_multiline(&item.prompt, QUESTION_PROMPT_MAX_CHARS);
+    let prompt = crate::util::truncate_chars(&item.prompt, QUESTION_PROMPT_MAX_CHARS);
     format!(
         "[协作提问待处理] 子会话「{title}」（child_id: {}）发起普通提问（request_id: {}）：\n{prompt}\n请调用 `mesh_team_decide_request` 回答（action=\"answer\"）或上报给人处理（action=\"escalate\"）；{timeout_secs} 秒内未处理将自动上报给人。",
         item.child_id, item.request_id,
     )
-}
-
-fn truncate_multiline(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn batch_footer(remaining_turns: usize) -> String {

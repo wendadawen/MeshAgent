@@ -1,11 +1,13 @@
-//! 跨 Agent 切换增量交接摘要：
-//! 依据 `AgentProfile.last_seq`，仅在新切入 Agent 发起下一轮时提取该 Agent 上次离开后
-//! 产生的关键对话与工具结果，以有界 UTF-8 摘要注入驱动输入，绝不修改落盘的用户原文；
+//! 跨 Agent 切换与单 Agent 原生线程重置的增量交接摘要：
+//! 依据 `AgentProfile.last_seq` 与 `ContextUpdated { reset: Switch }` 边界，
+//! 仅在新切入或重置后的下一轮提取关键对话与工具结果，以尾部优先、有界 UTF-8 摘要注入驱动输入；
 //! 交接游标仅在 `driver.send_turn()` 投递成功后才落盘推进，防止首轮失败或断流永久丢失上下文。
 
-use mesh_protocol::{Event, EventEnvelope, ProviderKind};
+use mesh_protocol::{ContextResetKind, Event, EventEnvelope, ProviderKind};
 
-use crate::sessions::continuity::{SummaryRenderOptions, render_event_summary};
+use crate::sessions::continuity::{
+    SUMMARY_EVENT_TYPES, SummaryRenderOptions, render_event_summary,
+};
 use crate::sessions::engine::Engine;
 use crate::storage::AgentProfile;
 
@@ -14,11 +16,17 @@ const MAX_HANDOFF_BYTES: usize = 24 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 256;
 const MAX_TOOL_OUTPUT_BYTES: usize = 1024;
 
-/// 跨 Agent 交接延迟提交句柄：仅在 `driver.send_turn()` 返回 `Ok(())` 后推进 `last_seq`。
+enum HandoffMode {
+    CrossAgentInitial,
+    CrossAgentReturn,
+    SingleAgentReset,
+}
+
+/// 跨 Agent 或重置交接延迟提交句柄：仅在 `driver.send_turn()` 返回 `Ok(())` 后推进 `last_seq`。
 pub(super) struct HandoffCommit {
     session_id: String,
     provider: ProviderKind,
-    before_seq: u64,
+    commit_seq: u64,
 }
 
 impl HandoffCommit {
@@ -38,7 +46,7 @@ impl HandoffCommit {
             &self.session_id,
             self.provider,
             &mut profiles,
-            self.before_seq,
+            self.commit_seq,
         )
         .await
         {
@@ -50,10 +58,10 @@ impl HandoffCommit {
     }
 }
 
-/// 准备跨 Agent 交接摘要段落与待提交游标，绝不在 `send_turn` 成功前提前推进 `last_seq`。
-/// - 若存在未提交的切入边界：扫描 `(after_seq, upper_seq)`（与断流续聊共存时截断至 `switch_seq`，避免重复）并返回提交句柄；
-/// - 若尚未建立原生线程（`!has_native_thread`）且切换后首轮断流（`switch_boundary` 指向当前 `provider`），
-///   即便此前 `send_turn` 已推进过 `last_seq`，仍重新提取切换前摘要以与断流尾部组合交付。
+/// 准备跨 Agent 或单 Agent 原生线程重置的交接摘要段落与待提交游标，绝不在 `send_turn` 成功前推进 `last_seq`。
+/// - 存在未提交的跨 Agent 切入边界：扫描 `(after_seq, upper_seq)`（与断流续聊共存时截断至 `switch_seq`）；
+/// - 尚未建立原生线程且切换后首轮断流：重新提取切换前摘要以与断流尾部组合交付；
+/// - 单 Agent 发生 `SessionReset`（`ContextUpdated { reset: Switch }` 且无原生线程）：按尾部优先补入此前有界历史。
 pub(super) async fn prepare_cross_agent_handoff(
     engine: &Engine,
     session_id: &str,
@@ -61,6 +69,7 @@ pub(super) async fn prepare_cross_agent_handoff(
     before_seq: u64,
     has_native_thread: bool,
     switch_boundary: Option<(u64, ProviderKind)>,
+    disconnected_start_seq: Option<u64>,
 ) -> (Option<String>, Option<HandoffCommit>) {
     let profiles = match engine.store.get_agent_profiles(session_id).await {
         Ok(profiles) => profiles,
@@ -74,7 +83,14 @@ pub(super) async fn prepare_cross_agent_handoff(
         .find(|p| p.provider == provider)
         .map_or(0, |p| p.last_seq);
 
-    let mut pending_commit = false;
+    let reset_seq = if !has_native_thread {
+        latest_session_reset_seq(engine, session_id, after_seq).await
+    } else {
+        None
+    };
+
+    let mut mode: Option<HandoffMode> = None;
+    let mut commit_seq: Option<u64> = None;
     let mut delta_start = after_seq;
     let mut delta_end = before_seq;
 
@@ -105,7 +121,12 @@ pub(super) async fn prepare_cross_agent_handoff(
             )
         });
         if switched_to_me {
-            pending_commit = true;
+            mode = Some(if delta_start == 0 {
+                HandoffMode::CrossAgentInitial
+            } else {
+                HandoffMode::CrossAgentReturn
+            });
+            commit_seq = Some(reset_seq.map_or(before_seq, |seq| before_seq.max(seq)));
             if let Some((switch_seq, to_provider)) = switch_boundary
                 && to_provider == provider
                 && switch_seq < before_seq
@@ -115,52 +136,106 @@ pub(super) async fn prepare_cross_agent_handoff(
         }
     }
 
-    if !pending_commit {
-        let Some((switch_seq, to_provider)) = switch_boundary else {
-            return (None, None);
-        };
-        if has_native_thread || to_provider != provider || switch_seq <= 1 {
-            return (None, None);
-        }
+    if mode.is_none()
+        && let Some((switch_seq, to_provider)) = switch_boundary
+        && !has_native_thread
+        && to_provider == provider
+        && switch_seq > 1
+    {
+        mode = Some(HandoffMode::CrossAgentInitial);
         delta_start = 0;
         delta_end = switch_seq;
     }
 
-    let commit = pending_commit.then(|| HandoffCommit {
+    if mode.is_none()
+        && let Some(rseq) = reset_seq
+    {
+        mode = Some(HandoffMode::SingleAgentReset);
+        delta_start = 0;
+        delta_end = disconnected_start_seq.map_or(before_seq, |start| before_seq.min(start));
+        commit_seq = Some(before_seq.max(rseq));
+    }
+
+    let Some(mode) = mode else {
+        return (None, None);
+    };
+    let commit = commit_seq.map(|seq| HandoffCommit {
         session_id: session_id.to_owned(),
         provider,
-        before_seq,
+        commit_seq: seq,
     });
     if delta_end <= delta_start.saturating_add(1) {
         return (None, commit);
     }
 
-    let recent = match engine
+    let mut delta = match engine
         .store
-        .history_candidates(session_id, Some(delta_end), MAX_SCAN_EVENTS)
+        .list_session_events_range_by_types_desc(
+            session_id,
+            Some(delta_start.saturating_add(1)),
+            Some(delta_end.saturating_sub(1)),
+            SUMMARY_EVENT_TYPES,
+            MAX_SCAN_EVENTS,
+        )
         .await
     {
         Ok(events) => events,
         Err(err) => {
-            tracing::warn!(session_id, "读取跨 Agent 增量历史失败，跳过交接摘要: {err}");
+            tracing::warn!(session_id, "读取交接增量历史失败，跳过交接摘要: {err}");
             return (None, commit);
         }
     };
-    let delta: Vec<&EventEnvelope> = recent
-        .iter()
-        .filter(|env| env.seq > delta_start && env.seq < delta_end)
-        .collect();
-    let body = render_handoff_delta(&delta);
+    delta.reverse();
+    let refs: Vec<&EventEnvelope> = delta.iter().collect();
+    let body = render_handoff_delta(&refs);
     if body.is_empty() {
         return (None, commit);
     }
 
-    let header = if delta_start == 0 {
-        "[本会话已切换至当前 Agent，以下为此前已完成的关键对话与工具结果摘要；已完成操作请勿重复执行]"
-    } else {
-        "[本会话已切回当前 Agent，以下为上次离开期间其他 Agent 产生的新增对话与工具结果摘要；已完成操作请勿重复执行]"
+    let header = match mode {
+        HandoffMode::CrossAgentInitial => {
+            "[本会话已切换至当前 Agent，以下为此前已完成的关键对话与工具结果摘要；已完成操作请勿重复执行]"
+        }
+        HandoffMode::CrossAgentReturn => {
+            "[本会话已切回当前 Agent，以下为上次离开期间其他 Agent 产生的新增对话与工具结果摘要；已完成操作请勿重复执行]"
+        }
+        HandoffMode::SingleAgentReset => {
+            "[本会话底层原生线程已重置，以下为此前已完成的关键对话与工具结果摘要；已完成操作请勿重复执行]"
+        }
     };
     (Some(format!("{header}\n{body}")), commit)
+}
+
+/// 查询在 `after_seq` 之后由 `SessionReset` 写入的最新 `ContextUpdated { reset: Switch }` 序号。
+async fn latest_session_reset_seq(
+    engine: &Engine,
+    session_id: &str,
+    after_seq: u64,
+) -> Option<u64> {
+    let rows = match engine
+        .store
+        .list_session_events_range_by_types_desc(
+            session_id,
+            Some(after_seq.saturating_add(1)),
+            None,
+            &["context_updated"],
+            16,
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(session_id, "扫描原生线程重置边界失败: {err}");
+            return None;
+        }
+    };
+    rows.into_iter().find_map(|env| match env.event {
+        Event::ContextUpdated {
+            reset: Some(ContextResetKind::Switch),
+            ..
+        } => Some(env.seq),
+        _ => None,
+    })
 }
 
 async fn advance_profile_last_seq(
@@ -189,7 +264,7 @@ async fn advance_profile_last_seq(
     engine.store.save_agent_profiles(session_id, profiles).await
 }
 
-/// 将跨 Agent 增量事件区间渲染为有界 UTF-8 简洁摘要（复用 `continuity::render_event_summary`）。
+/// 将交接增量事件区间渲染为尾部优先的有界 UTF-8 简洁摘要（复用 `continuity::render_event_summary`）。
 pub(super) fn render_handoff_delta(events: &[&EventEnvelope]) -> String {
     render_event_summary(
         events.iter().copied(),

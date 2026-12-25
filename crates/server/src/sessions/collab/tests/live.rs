@@ -360,3 +360,135 @@ async fn collab_turn_updated_never_enters_chat_user_messages_or_rewakes() -> Tes
     assert_eq!(user_msgs, vec!["hello-parent"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn() -> TestResult {
+    let (ctx, child_id) = LiveCtx::new("读取边界子").await?;
+    let child = ctx.h.manager.get_session(&child_id).await?;
+
+    // 1) 回滚草稿字数超过 char_limit 时，倒序过滤先消掉草稿，不得挤出已提交前缀。
+    let saved = ctx
+        .h
+        .store
+        .save_session_events(
+            &child,
+            vec![
+                Event::TurnStarted {
+                    turn_id: "t-rb".into(),
+                    kind: TurnKind::Chat,
+                },
+                Event::TextDelta {
+                    text: "COMMITTED.".into(),
+                },
+                Event::TextDelta {
+                    text: "DRAFT_1234567890".into(),
+                },
+                Event::StreamRollback {
+                    channel: mesh_protocol::StreamChannel::Text,
+                    chars: 16,
+                },
+                Event::TextDelta {
+                    text: "END_DROP".into(),
+                },
+                Event::StreamRollback {
+                    channel: mesh_protocol::StreamChannel::Text,
+                    chars: 5,
+                },
+                Event::TurnFinished {
+                    turn_id: "t-rb".into(),
+                    ok: true,
+                    interrupted: false,
+                    error: None,
+                    duration_ms: 10,
+                    wait_ms: 0,
+                    model: None,
+                    provider: None,
+                    usage: None,
+                    suppress_notify: false,
+                    git_base_sha: None,
+                    git_head_sha: None,
+                },
+            ],
+        )
+        .await?;
+    let rb_turn = CollabTurn {
+        turn_id: "t-rb".into(),
+        parent_id: ctx.parent.clone(),
+        child_id: child_id.clone(),
+        round: 1,
+        status: Done,
+        start_seq: Some(saved[0].seq),
+        end_seq: saved.last().map(|e| e.seq),
+        summary: None,
+        error: None,
+        handled_at: None,
+        created_at: 1,
+        finished_at: Some(2),
+    };
+    ctx.h.store.upsert_collab_turn(&rb_turn).await?;
+    let out = ctx
+        .h
+        .manager
+        .read_collab_turn(&ctx.parent, &child_id, Some("t-rb"), Some(15))
+        .await?;
+    assert_eq!(out.text, "COMMITTED.END");
+    assert!(!out.truncated);
+
+    // 2) end_seq 未知时并发开启的下一轮写出超过 256 事件：提前 break 前须核对区间边界，绝不串入下轮正文。
+    let mut race_events = vec![
+        Event::TurnStarted {
+            turn_id: "t-run".into(),
+            kind: TurnKind::Chat,
+        },
+        Event::TextDelta {
+            text: "T1-ONLY-BODY".into(),
+        },
+        Event::TurnFinished {
+            turn_id: "t-run".into(),
+            ok: true,
+            interrupted: false,
+            error: None,
+            duration_ms: 10,
+            wait_ms: 0,
+            model: None,
+            provider: None,
+            usage: None,
+            suppress_notify: false,
+            git_base_sha: None,
+            git_head_sha: None,
+        },
+        Event::TurnStarted {
+            turn_id: "t-next".into(),
+            kind: TurnKind::Chat,
+        },
+    ];
+    for i in 0..270 {
+        race_events.push(Event::TextDelta {
+            text: format!("NEXT-NOISE-{i}|"),
+        });
+    }
+    let saved_race = ctx.h.store.save_session_events(&child, race_events).await?;
+    let run_start = saved_race[0].seq;
+    let running_turn = CollabTurn {
+        turn_id: "t-run".into(),
+        parent_id: ctx.parent.clone(),
+        child_id: child_id.clone(),
+        round: 2,
+        status: Running,
+        start_seq: Some(run_start),
+        end_seq: None,
+        summary: None,
+        error: None,
+        handled_at: None,
+        created_at: 3,
+        finished_at: None,
+    };
+    let (text, truncated, _) = ctx
+        .h
+        .manager
+        .collect_bounded_turn_text(&running_turn, run_start, None, 16)
+        .await?;
+    assert_eq!(text, "T1-ONLY-BODY");
+    assert!(!truncated);
+    Ok(())
+}

@@ -3,11 +3,11 @@
 use super::*;
 use mesh_protocol::Reply;
 use mesh_transport::TransportError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 
 pub(super) struct TempDir {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     bg_tasks: Option<Arc<BackgroundTaskManager>>,
     _shutdown_tx: watch::Sender<bool>,
 }
@@ -96,7 +96,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             shutdown_rx,
             idempotency: Arc::new(IdempotencyCache::new()),
             detached_tasks: Arc::new(DetachedTasks::default()),
-            archive_locks: ArchiveLocks::default(),
+            archive_locks: crate::util::KeyedLocks::default(),
             focus: crate::gateway::focus::FocusRegistry::default(),
         }),
     ))
@@ -115,86 +115,6 @@ fn discovery_cleanup_only_removes_owned_pid() -> Result<(), String> {
     remove_discovery_if_owned(&path, 999999);
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
-}
-
-#[tokio::test]
-async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() -> Result<(), String>
-{
-    use std::collections::BTreeMap;
-
-    use mesh_protocol::{Command, ProviderKind, RpcResult};
-
-    let (dir, state) = test_app_state().await?;
-    let (link, _) = pair_link(&state, "测试端").await;
-    let principal = auth::Principal { link_id: link.id };
-
-    // 1. UpdateHubSettings 同步 delegated_models 内存缓存与 browser_mcp_enabled 开关。
-    let updated = router::dispatch(
-        &state,
-        uuid::Uuid::nil(),
-        Some(&principal),
-        "local",
-        Command::UpdateHubSettings {
-            name: None,
-            idle_minutes: None,
-            delegated_models: Some(BTreeMap::from([(
-                ProviderKind::Mock,
-                vec!["mock-fast".into()],
-            )])),
-            relay_url: None,
-            auto_compact: None,
-            browser_mcp_enabled: Some(false),
-            hidden_models: None,
-            pinned_models: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        updated,
-        RpcResult::Ok(ref r) if matches!(r.as_ref(), Reply::HubSettings(s) if !s.browser_mcp_enabled)
-    ));
-    let delegated = state
-        .sessions
-        .delegated_models()
-        .await
-        .map_err(|e| e.to_string())?;
-    assert!(delegated.contains_key(&ProviderKind::Mock));
-
-    // 2. 归档根会话时同步吊销父/子会话的 bg-tokens 私有凭据文件。
-    let parent = new_test_session(&state).await;
-    let child = new_test_child(&state, &parent.id).await;
-
-    let token_path = |sid: &str| -> Result<PathBuf, String> {
-        let server = state
-            .bg_mcp
-            .mcp_for_session(sid, dir.path.clone())
-            .ok_or("签发 bg_mcp 令牌失败")?;
-        let pair = server
-            .args
-            .windows(2)
-            .find(|w| w[0] == "--token-file")
-            .ok_or("缺少 --token-file")?;
-        Ok(PathBuf::from(&pair[1]))
-    };
-    let parent_token = token_path(&parent.id)?;
-    let child_token = token_path(&child.id)?;
-    assert!(parent_token.exists() && child_token.exists());
-
-    let archived = router::dispatch(
-        &state,
-        uuid::Uuid::nil(),
-        Some(&principal),
-        "local",
-        Command::ArchiveSession {
-            session_id: parent.id.clone(),
-            archived: true,
-        },
-    )
-    .await;
-    assert!(matches!(archived, RpcResult::Ok(_)));
-    assert!(!parent_token.exists(), "归档后父会话 bg 令牌文件必须被回收");
-    assert!(!child_token.exists(), "归档后子会话 bg 令牌文件必须被回收");
     Ok(())
 }
 
@@ -237,59 +157,7 @@ pub(super) async fn new_test_child(state: &AppState, parent_id: &str) -> mesh_pr
 }
 
 #[tokio::test]
-async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
-    let (_dir, state) = test_app_state().await.unwrap();
-    let session = new_test_session(&state).await;
-    let sid = &session.id;
-    let schedule = || {
-        state
-            .bg_tasks
-            .schedule_timer(sid, None, 3600, "稍后通知".into())
-    };
-    schedule().await.unwrap();
-    workspace::cleanup_if_archived(&state, sid).await;
-    assert_eq!(
-        state.bg_tasks.list(sid).await.len(),
-        1,
-        "未提交时不能误清理"
-    );
-    let mut events = state.ephemeral_tx.subscribe();
-    // 模拟连接的取消分支丢弃正在等待的归档任务句柄。
-    drop(router::spawn_archive(state.clone(), sid.clone(), true));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let env = events.recv().await.unwrap();
-            if env.session_id.as_ref() == Some(sid)
-                && matches!(env.event, mesh_protocol::Event::BgTasksChanged)
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        state
-            .store
-            .get_session(sid)
-            .await
-            .unwrap()
-            .unwrap()
-            .archived
-    );
-    assert!(state.bg_tasks.list(sid).await.is_empty());
-    // 已归档会话必须拒绝晚到后台任务；重复清理无害。
-    assert!(schedule().await.is_err());
-    state.bg_tasks.reopen_session(sid);
-    schedule().await.unwrap();
-    workspace::cleanup_if_archived(&state, sid).await;
-    workspace::cleanup_if_archived(&state, sid).await;
-    assert!(state.bg_tasks.list(sid).await.is_empty());
-}
-
-#[tokio::test]
 async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
-    use mesh_protocol::Command;
     let (_dir, state) = test_app_state().await.unwrap();
     let sid = new_test_session(&state).await.id;
     let root = state.sessions.session_working_dir(&sid).await.unwrap();
@@ -299,21 +167,11 @@ async fn workspace_file_and_chunk_keep_leading_and_trailing_spaces() {
     tokio::fs::write(root.join(path.trim()), "错误")
         .await
         .unwrap();
-    let read = Command::WorkspaceReadFile {
-        session_id: sid.clone(),
-        path: path.into(),
-    };
-    let chunk = Command::WorkspaceReadFileChunk {
-        session_id: sid,
-        path: path.into(),
-        offset: 0,
-        revision: None,
-    };
     assert!(
-        matches!(workspace::dispatch(&state, read).await, Ok(Reply::WorkspaceFile(file)) if file.path == path && file.content == "正确")
+        matches!(workspace::read_file(&state, &sid, path).await, Ok(Reply::WorkspaceFile(file)) if file.path == path && file.content == "正确")
     );
     assert!(
-        matches!(workspace::dispatch(&state, chunk).await, Ok(Reply::FileChunk(file)) if file.file_name == path)
+        matches!(workspace::read_file_chunk(&state, &sid, path, 0, None).await, Ok(Reply::FileChunk(file)) if file.file_name == path)
     );
 }
 
@@ -366,29 +224,101 @@ impl Drop for PoisonGuard<'_> {
 }
 
 type FrameRx = tokio::sync::mpsc::UnboundedReceiver<mesh_protocol::ServerFrame>;
-type BytesTx = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+
+#[derive(Default)]
+struct ChannelSpy {
+    delivered: AtomicUsize,
+    reentered_after: AtomicUsize,
+    recv_active: AtomicBool,
+    changed: Notify,
+}
+
+impl ChannelSpy {
+    async fn wait_until(&self, mut pred: impl FnMut() -> bool) {
+        within(async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if pred() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+struct RecvGuard<'a>(&'a ChannelSpy);
+impl Drop for RecvGuard<'_> {
+    fn drop(&mut self) {
+        self.0.recv_active.store(false, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
+}
+
+pub(super) struct TestInput {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    sent: AtomicUsize,
+    spy: Arc<ChannelSpy>,
+}
+
+impl TestInput {
+    pub(super) fn send(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<u8>>> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.tx.send(bytes)
+    }
+
+    pub(super) async fn send_and_wait_processed(&self, bytes: Vec<u8>) {
+        let target = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tx.send(bytes).unwrap();
+        self.spy
+            .wait_until(|| self.spy.reentered_after.load(Ordering::SeqCst) >= target)
+            .await;
+    }
+
+    pub(super) async fn wait_revocation_queued(&self, auth: &AuthService) {
+        self.spy
+            .wait_until(|| {
+                !self.spy.recv_active.load(Ordering::SeqCst) && auth.revocation_subscribers() == 0
+            })
+            .await;
+    }
+}
 
 pub(super) struct TestChannel {
     incoming: Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     sent_tx: tokio::sync::mpsc::UnboundedSender<mesh_protocol::ServerFrame>,
     gate: Option<Arc<SendGate>>,
     on_unlock: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    spy: Arc<ChannelSpy>,
 }
 
 impl TestChannel {
     pub(super) fn pair(
         gate: Option<Arc<SendGate>>,
         on_unlock: Option<Box<dyn FnOnce() + Send>>,
-    ) -> (Box<dyn mesh_transport::Channel>, BytesTx, FrameRx) {
+    ) -> (Box<dyn mesh_transport::Channel>, TestInput, FrameRx) {
         let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let spy = Arc::new(ChannelSpy::default());
         let ch = Self {
             incoming: Mutex::new(in_rx),
             sent_tx: out_tx,
             gate,
             on_unlock: std::sync::Mutex::new(on_unlock),
+            spy: Arc::clone(&spy),
         };
-        (Box::new(ch), in_tx, out_rx)
+        let input = TestInput {
+            tx: in_tx,
+            sent: AtomicUsize::new(0),
+            spy,
+        };
+        (Box::new(ch), input, out_rx)
     }
 }
 
@@ -414,7 +344,17 @@ impl mesh_transport::Channel for TestChannel {
         Ok(())
     }
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-        Ok(self.incoming.lock().await.recv().await)
+        let mut rx = self.incoming.lock().await;
+        let done = self.spy.delivered.load(Ordering::SeqCst);
+        self.spy.reentered_after.store(done, Ordering::SeqCst);
+        self.spy.recv_active.store(true, Ordering::SeqCst);
+        self.spy.changed.notify_waiters();
+        let _guard = RecvGuard(&self.spy);
+        let item = rx.recv().await;
+        if item.is_some() {
+            self.spy.delivered.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(item)
     }
     async fn close(&self) -> Result<(), TransportError> {
         Ok(())
@@ -510,7 +450,7 @@ pub(super) async fn connect(
     gate: Option<Arc<SendGate>>,
     token: String,
     since_seq: Option<u64>,
-) -> (tokio::task::JoinHandle<()>, BytesTx, FrameRx, u64) {
+) -> (tokio::task::JoinHandle<()>, TestInput, FrameRx, u64) {
     let (ch, tx, mut rx) = TestChannel::pair(gate, None);
     let task = tokio::spawn(stream::handle_connection(ch, Arc::clone(state)));
     tx.send(encode_hello(Some(token), since_seq)).unwrap();
@@ -526,14 +466,8 @@ pub(super) async fn pub_hub(state: &AppState, scope: mesh_protocol::HubScope) ->
     state.store.latest_seq().await.unwrap()
 }
 
-pub(super) async fn yield_turns() {
-    for _ in 0..6 {
-        tokio::task::yield_now().await;
-    }
-}
-
-pub(super) async fn send_hb(tx: &BytesTx, ts: i64) {
+pub(super) async fn send_hb(tx: &TestInput, ts: i64) {
     let frame = mesh_protocol::ClientFrame::Heartbeat { ts };
-    tx.send(serde_json::to_vec(&frame).unwrap()).unwrap();
-    yield_turns().await;
+    tx.send_and_wait_processed(serde_json::to_vec(&frame).unwrap())
+        .await;
 }

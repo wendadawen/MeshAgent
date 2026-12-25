@@ -38,7 +38,9 @@ async fn main() {
         eprintln!("{err}，请运行 mesh-server --help");
         std::process::exit(2);
     });
-    logging::init_server_logging(&config.data_dir);
+    // 先仅挂 stderr 日志，待 `start_server` 成功抢占数据目录独占锁后再挂载 `server.log`，
+    // 防止双实例启动失败时踩坏在运 Hub 的日志文件与轮转备份。
+    logging::init_stderr_logging();
 
     match start_server(config).await {
         Ok(handle) => {
@@ -108,15 +110,8 @@ fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(home);
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(mesh_protocol::DEFAULT_HUB_SUBDIR);
-    }
-    if let Ok(home) = std::env::var("USERPROFILE")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(mesh_protocol::DEFAULT_HUB_SUBDIR);
+    if let Some(home) = mesh_server::util::home_dir() {
+        return home.join(mesh_protocol::DEFAULT_HUB_SUBDIR);
     }
     PathBuf::from(mesh_protocol::DEFAULT_HUB_SUBDIR)
 }

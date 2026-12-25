@@ -107,7 +107,7 @@ async fn snapshots_stay_in_protected_runtime_dir_and_isolate_sessions() -> Resul
     assert!(log.contains("isolated_secret_s1"));
     assert!(matches!(
         h2.mgr.read_log("s2", &done.id, 4096).await,
-        Err(WorkspaceError::NotFound(_))
+        Err(WorkspaceError::TaskNotFound(_))
     ));
     Ok(())
 }
@@ -117,7 +117,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
 {
     let data = TestDir::new("reconcile");
     let marker = data.path().join("no-rerun.txt");
-    let now = Utc::now().timestamp_millis();
+    let now = crate::util::now_ms();
 
     // s1 同时包含：遗留运行中命令（旧 PID 为本进程）、逾期定时器、未来定时器、已取消定时器；s-arch 为归档会话。
     let h1 = RecoveryHarness::open(data.path());
@@ -350,7 +350,7 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
     {
         use std::os::unix::fs::PermissionsExt;
         let ro = TestDir::new("ro-restore");
-        let now = Utc::now().timestamp_millis();
+        let now = crate::util::now_ms();
         write_snapshot(
             ro.path(),
             "s1",
@@ -482,7 +482,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
     std::fs::write(&stale_tmp, b"partial").map_err(|e| e.to_string())?;
     std::fs::write(dir.join("corrupt.json"), b"{bad").map_err(|e| e.to_string())?;
 
-    let now = Utc::now().timestamp_millis();
+    let now = crate::util::now_ms();
     let big_log = "中文日志行\n".repeat(12_000);
     assert!(big_log.len() > MAX_PERSISTED_LOG_BYTES);
     let tasks = (0..(MAX_FINISHED_PER_SESSION + 5))

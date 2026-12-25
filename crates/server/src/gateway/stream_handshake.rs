@@ -1,0 +1,356 @@
+//! 连接握手、协议版本核验、鉴权与断线补齐游标初始化。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_protocol::{
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, ServerFrame, ServerInfo,
+};
+use mesh_transport::Channel;
+use tokio::sync::{OwnedSemaphorePermit, broadcast};
+
+use crate::gateway::AppState;
+use crate::gateway::auth::Principal;
+use crate::gateway::stream_sync::{ChildSessionCache, VisibleLatest, visible_latest_seq};
+
+/// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
+const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
+const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
+
+/// 未认证连接的帧数、请求数与存活截止守卫（仅允许单次配对兑换与建连探活）。
+pub(super) struct UnauthGuard {
+    deadline: Option<tokio::time::Instant>,
+    frames: u8,
+    requests: u8,
+}
+
+impl UnauthGuard {
+    pub(super) fn new(authenticated: bool) -> Self {
+        Self {
+            deadline: (!authenticated).then(|| tokio::time::Instant::now() + UNAUTH_CONN_TTL),
+            frames: 0,
+            requests: 0,
+        }
+    }
+
+    pub(super) async fn wait_deadline(&self) {
+        match self.deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// 解析入站客户端帧并执行未认证帧数/体积/请求上限校验。
+    /// 返回 `Ok(Some(frame))` 继续处理，`Ok(None)` 跳过当前帧，`Err(())` 立即断开。
+    pub(super) async fn decode_frame(
+        &mut self,
+        bytes: &[u8],
+        writer: &crate::gateway::stream_sync::OutboundWriter,
+    ) -> Result<Option<ClientFrame>, ()> {
+        use crate::gateway::stream_sync::{SendState, request_id};
+        use mesh_protocol::RpcResult;
+
+        let authenticated = self.deadline.is_none();
+        if !authenticated {
+            if bytes.len() > UNAUTH_MAX_FRAME_BYTES {
+                tracing::warn!("未认证连接发送超大帧，已断开");
+                return Err(());
+            }
+            self.frames = self.frames.saturating_add(1);
+            if self.frames > 3 {
+                writer
+                    .reject_and_close(ErrorCode::Unauthorized.into())
+                    .await;
+                return Err(());
+            }
+        }
+        let frame = match serde_json::from_slice::<ClientFrame>(bytes) {
+            Ok(frame) => frame,
+            Err(err) => {
+                if authenticated && let Some(id) = request_id(bytes) {
+                    tracing::warn!("不支持的指令: {err}");
+                    let result = RpcResult::Err(ErrorPayload::new(
+                        ErrorCode::Unsupported,
+                        "不支持的指令格式",
+                    ));
+                    if matches!(
+                        writer.try_send_control(ServerFrame::Response { id, result }),
+                        SendState::Sent
+                    ) {
+                        return Ok(None);
+                    }
+                } else {
+                    tracing::warn!("无法解析的帧，断开连接: {err}");
+                }
+                return Err(());
+            }
+        };
+        if !authenticated {
+            match frame {
+                ClientFrame::Request { .. } => {
+                    self.requests = self.requests.saturating_add(1);
+                    if self.requests > 1 {
+                        writer
+                            .reject_and_close(ErrorCode::Unauthorized.into())
+                            .await;
+                        return Err(());
+                    }
+                }
+                ClientFrame::Hello { .. } => return Err(()),
+                ClientFrame::Heartbeat { .. } => {}
+            }
+        }
+        Ok(Some(frame))
+    }
+}
+
+/// 断线补齐与实时推流共享的游标状态。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SyncCursor {
+    pub(super) last_sent: u64,
+    pub(super) catchup_until: Option<u64>,
+    pub(super) initial_raw_seq: Option<u64>,
+    pub(super) force_resync: bool,
+}
+
+pub(super) struct Handshake {
+    pub(super) principal: Option<Principal>,
+    pub(super) unauth_permit: Option<OwnedSemaphorePermit>,
+    pub(super) revocations: broadcast::Receiver<String>,
+    pub(super) events: Option<broadcast::Receiver<EventEnvelope>>,
+    pub(super) ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
+    pub(super) welcome: ServerFrame,
+    pub(super) sync: SyncCursor,
+    pub(super) child_cache: ChildSessionCache,
+}
+
+pub(super) async fn handshake(
+    channel: &dyn Channel,
+    peer: &str,
+    state: &Arc<AppState>,
+) -> Result<Handshake, Option<ErrorPayload>> {
+    // 预握手槽仅覆盖 read_hello 读帧阶段，读完即释放，绝不在鉴权或查库期间阻塞正常 Link 登录。
+    let (protocol_version, hello_token, since_seq) = {
+        let _pre_hello_permit = Arc::clone(&state.pre_hello_conns)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Some(ErrorPayload::new(
+                    ErrorCode::RateLimited,
+                    "握手并发连接已达上限，请稍后重试",
+                ))
+            })?;
+        read_hello(channel).await.map_err(Some)?
+    };
+    if protocol_version != PROTOCOL_VERSION {
+        let detail = format!("Hub {PROTOCOL_VERSION}，Link {protocol_version}");
+        return Err(Some(ErrorPayload::new(ErrorCode::ProtocolMismatch, detail)));
+    }
+
+    // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
+    let revocations = state.auth.subscribe_revocations();
+    let mut unauth_permit = None;
+    let principal = if let Some(token) = hello_token.as_deref() {
+        let principal = state
+            .auth
+            .authenticate(peer, token)
+            .await
+            .map_err(|err| Some(err.into()))?;
+        if let Err(err) = channel.unlock_large_frames().await {
+            tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
+            return Err(None);
+        }
+        Some(principal)
+    } else {
+        let permit = Arc::clone(&state.unauth_conns)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Some(ErrorPayload::new(
+                    ErrorCode::RateLimited,
+                    "未认证配对连接数已达上限，请稍后重试",
+                ))
+            })?;
+        unauth_permit = Some(permit);
+        None
+    };
+
+    let events = principal.as_ref().map(|_| state.sessions.subscribe());
+    let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
+    let mut child_cache = ChildSessionCache::default();
+    let (server, raw_seq, visible, link) = if let Some(auth_principal) = principal.as_ref() {
+        let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
+        let visible = visible_latest_seq(state, &mut child_cache, raw_seq)
+            .await
+            .map_err(|e| Some(e.into()))?;
+        let link = state
+            .auth
+            .link(&auth_principal.link_id)
+            .await
+            .map_err(|e| Some(e.into()))?;
+        (state.server_info().await, raw_seq, visible, Some(link))
+    } else {
+        // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
+        (
+            ServerInfo {
+                node_id: String::new(),
+                name: String::new(),
+                version: state.meta.version.clone(),
+                platform: String::new(),
+                data_dir: String::new(),
+                log_path: String::new(),
+            },
+            0,
+            VisibleLatest::Seq(0),
+            None,
+        )
+    };
+    let (welcome_seq, sync) = build_sync_cursor(principal.is_some(), since_seq, raw_seq, visible);
+    Ok(Handshake {
+        principal,
+        unauth_permit,
+        revocations,
+        events,
+        ephemeral,
+        welcome: ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server,
+            latest_seq: welcome_seq,
+            link,
+        },
+        sync,
+        child_cache,
+    })
+}
+
+/// 根据认证态、客户端断线游标与尾部可见性计算 `Welcome.latest_seq` 和补齐游标。
+pub(super) fn build_sync_cursor(
+    authenticated: bool,
+    since_seq: Option<u64>,
+    raw_seq: u64,
+    visible: VisibleLatest,
+) -> (u64, SyncCursor) {
+    if !authenticated {
+        return (0, SyncCursor::default());
+    }
+    match visible {
+        VisibleLatest::Seq(visible_seq) => {
+            let sync = match since_seq {
+                Some(since) if since < visible_seq => SyncCursor {
+                    last_sent: since,
+                    catchup_until: Some(visible_seq),
+                    initial_raw_seq: Some(raw_seq),
+                    force_resync: false,
+                },
+                Some(since) if since > raw_seq => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: Some(visible_seq),
+                    initial_raw_seq: Some(raw_seq),
+                    force_resync: true,
+                },
+                _ => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: None,
+                    initial_raw_seq: None,
+                    force_resync: false,
+                },
+            };
+            (visible_seq, sync)
+        }
+        VisibleLatest::Oversized(oversized_seq) => {
+            // 尾部存在超过单帧上限的可见父事件：游标早于该事件或超前于服务端时，
+            // 显式下发 `StreamResync { latest_seq: raw_seq }`，绝不静默跳过尾部大事件。
+            let sync = match since_seq {
+                Some(since) if since < oversized_seq || since > raw_seq => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: Some(raw_seq),
+                    initial_raw_seq: Some(raw_seq),
+                    force_resync: true,
+                },
+                _ => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: None,
+                    initial_raw_seq: None,
+                    force_resync: false,
+                },
+            };
+            (raw_seq, sync)
+        }
+        VisibleLatest::Exhausted => {
+            let sync = match since_seq {
+                Some(_) => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: Some(raw_seq),
+                    initial_raw_seq: Some(raw_seq),
+                    force_resync: true,
+                },
+                None => SyncCursor {
+                    last_sent: raw_seq,
+                    catchup_until: None,
+                    initial_raw_seq: None,
+                    force_resync: false,
+                },
+            };
+            (raw_seq, sync)
+        }
+    }
+}
+
+async fn read_hello(
+    channel: &dyn Channel,
+) -> Result<(u16, Option<String>, Option<u64>), ErrorPayload> {
+    let bytes = match tokio::time::timeout(Duration::from_secs(5), channel.recv()).await {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) | Ok(Err(_)) => return Err(ErrorCode::Disconnected.into()),
+        Err(_) => return Err(ErrorCode::Timeout.into()),
+    };
+    if bytes.len() > 16 * 1024 {
+        return Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            "Hello 帧超出大小上限",
+        ));
+    }
+    match serde_json::from_slice::<ClientFrame>(&bytes) {
+        Ok(ClientFrame::Hello {
+            protocol_version,
+            token,
+            since_seq,
+        }) => Ok((protocol_version, token.filter(|v| !v.is_empty()), since_seq)),
+        Ok(_) => Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            "首帧不是 Hello",
+        )),
+        Err(err) => {
+            tracing::warn!("握手帧解析失败: {err}");
+            Err(ErrorPayload::new(
+                ErrorCode::ProtocolMismatch,
+                "握手帧格式无效",
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_tail_forces_resync_only_when_cursor_missed_it_or_is_ahead() {
+        let (welcome, sync) = build_sync_cursor(true, Some(10), 19, VisibleLatest::Oversized(16));
+        assert_eq!(welcome, 19);
+        assert!(sync.force_resync);
+        assert_eq!(sync.catchup_until, Some(19));
+
+        // 游标已越过超大父事件（尾部仅剩不可见子事件）时不再循环触发重同步。
+        let (welcome_done, sync_done) =
+            build_sync_cursor(true, Some(16), 19, VisibleLatest::Oversized(16));
+        assert_eq!(welcome_done, 19);
+        assert!(!sync_done.force_resync);
+        assert_eq!(sync_done.catchup_until, None);
+        assert_eq!(sync_done.last_sent, 19);
+
+        let (welcome_ahead, sync_ahead) =
+            build_sync_cursor(true, Some(25), 19, VisibleLatest::Oversized(16));
+        assert_eq!(welcome_ahead, 19);
+        assert!(sync_ahead.force_resync);
+        assert_eq!(sync_ahead.catchup_until, Some(19));
+    }
+}

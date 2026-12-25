@@ -5,6 +5,7 @@
 //! - bearer 令牌绝不通过进程命令行 `argv` 传递，强制读取 `0600` 令牌文件并写入 `0600` 临时配置。
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
@@ -15,12 +16,15 @@ use tokio::process::Command;
 use tokio_tungstenite::tungstenite::http::Uri;
 
 use crate::fs_util::{
-    ensure_real_dir, ensure_runtime_subdir, remove_verified_file, write_private_atomic,
+    ensure_runtime_subdir, open_regular_readonly, remove_verified_file, write_private_atomic,
 };
+use crate::workspace::external_files::strip_verbatim_prefix;
+use crate::workspace::web_dialog::owner_download_subdir;
 
 const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
+pub(crate) const BROWSER_OWNER_ID_ENV: &str = "MESH_BROWSER_OWNER_ID";
 
 /// 启动时清理上次异常退出遗留的 `runtime/browser-mcp/pw-*.json` 普通文件（跳过软链）。
 pub(crate) fn sweep_orphan_configs(cfg_dir: &Path) {
@@ -36,20 +40,20 @@ impl Drop for TempConfigGuard {
 }
 
 fn build_playwright_config_json(full_endpoint: &str, output_dir: &Path) -> serde_json::Value {
+    let clean_output = strip_verbatim_prefix(&output_dir.to_string_lossy());
     json!({
         "browser": { "cdpEndpoint": full_endpoint },
-        "outputDir": output_dir.to_string_lossy(),
-        "allowUnrestrictedFileAccess": true,
+        "outputDir": clean_output,
     })
 }
 
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
 pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), String> {
     let full_endpoint = resolve_cdp_endpoint(cdp_endpoint)?;
+    let owner_id = read_owner_id_from_env()?;
     let enriched_path = mesh_execution::tool_search_path().unwrap_or_default();
-    ensure_real_dir(data_dir, false).map_err(|err| format!("校验数据目录失败: {err}"))?;
-    let output_dir = data_dir.join("browser-output");
-    ensure_real_dir(&output_dir, true).map_err(|err| format!("准备浏览器输出目录失败: {err}"))?;
+    let output_dir = owner_download_subdir(data_dir, &owner_id)
+        .map_err(|err| format!("准备会话浏览器输出目录失败: {err}"))?;
 
     let cfg_dir = ensure_runtime_subdir(data_dir, Some("browser-mcp"))
         .map_err(|err| format!("准备浏览器配置目录失败: {err}"))?;
@@ -63,6 +67,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     let mut cmd = build_playwright_command(&enriched_path, &cfg_path)?;
     cmd.env("PATH", &enriched_path)
         .env_remove(BROWSER_TOKEN_FILE_ENV)
+        .env_remove(BROWSER_OWNER_ID_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -111,14 +116,14 @@ fn build_playwright_command(
     enriched_path: &OsString,
     config_path: &Path,
 ) -> Result<Command, String> {
-    if let Some(node) = find_binary(enriched_path, &["node.exe", "node"])
+    if let Some(node) = mesh_execution::find_binary_in_path("node", enriched_path)
         && let Some(cli_js) = find_cached_playwright_cli()
     {
         let mut cmd = Command::new(node);
         cmd.arg(cli_js).arg("--config").arg(config_path);
         return Ok(cmd);
     }
-    let npx = find_binary(enriched_path, &["npx.cmd", "npx.exe", "npx"])
+    let npx = mesh_execution::find_binary_in_path("npx", enriched_path)
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
     let package = format!("@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}");
     let mut cmd = Command::new(npx);
@@ -142,18 +147,20 @@ fn is_real_non_symlink_file(path: &Path) -> bool {
 }
 
 fn matches_playwright_mcp_version(pkg_dir: &Path) -> bool {
-    const MAX_PKG_JSON_BYTES: u64 = 64 * 1024;
-    let pkg_json = pkg_dir.join("package.json");
-    let Ok(meta) = std::fs::symlink_metadata(&pkg_json) else {
+    const MAX_PKG_JSON_BYTES: usize = 64 * 1024;
+    let Ok(file) = open_regular_readonly(&pkg_dir.join("package.json")) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PKG_JSON_BYTES {
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_PKG_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_PKG_JSON_BYTES
+    {
         return false;
     }
-    let Ok(raw) = std::fs::read_to_string(&pkg_json) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw)
+    serde_json::from_slice::<serde_json::Value>(&buf)
         .ok()
         .and_then(|v| {
             v.get("version")
@@ -198,7 +205,6 @@ fn find_cached_playwright_cli_in(npx_root: &Path) -> Option<PathBuf> {
 async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     std::thread::Builder::new().spawn(move || {
-        use std::io::Read;
         let mut input = std::io::stdin().lock();
         let mut buf = [0; 16 * 1024];
         loop {
@@ -229,10 +235,17 @@ fn validate_token_str(raw: &str, err_msg: &str) -> Result<String, String> {
 }
 
 fn read_token_from_file(path: &Path) -> Result<String, String> {
-    if !is_real_non_symlink_file(path) {
-        return Err("浏览器令牌文件无效或为符号链接".into());
+    const MAX_TOKEN_FILE_BYTES: usize = 4096;
+    let file = open_regular_readonly(path)
+        .map_err(|err| format!("浏览器令牌文件无效或无法打开: {err}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("读取令牌文件失败: {err}"))?;
+    if buf.len() > MAX_TOKEN_FILE_BYTES {
+        return Err("浏览器令牌文件内容过长".into());
     }
-    let raw = std::fs::read_to_string(path).map_err(|err| format!("读取令牌文件失败: {err}"))?;
+    let raw = String::from_utf8(buf).map_err(|_| "浏览器令牌文件内容无效".to_owned())?;
     validate_token_str(&raw, "浏览器令牌文件内容无效")
 }
 
@@ -269,25 +282,17 @@ fn resolve_cdp_endpoint_with_token(cdp_endpoint: &str, token: &str) -> Result<St
     Ok(format!("http://{authority}/{clean}"))
 }
 
+fn read_owner_id_from_env() -> Result<String, String> {
+    std::env::var(BROWSER_OWNER_ID_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少浏览器会话归属标识（需通过 MESH_BROWSER_OWNER_ID 传递）".to_owned())
+}
+
 fn resolve_cdp_endpoint(cdp_endpoint: &str) -> Result<String, String> {
     let token = read_token_from_env()?;
     resolve_cdp_endpoint_with_token(cdp_endpoint, &token)
-}
-
-fn find_binary(enriched_path: &OsString, names: &[&str]) -> Option<PathBuf> {
-    for dir in std::env::split_paths(enriched_path) {
-        for name in names {
-            #[cfg(not(windows))]
-            if name.ends_with(".exe") || name.ends_with(".cmd") {
-                continue;
-            }
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -295,12 +300,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn playwright_config_enables_unrestricted_file_access() {
-        let cfg =
-            build_playwright_config_json("http://127.0.0.1:41234/tok", Path::new("/tmp/mesh-out"));
+    fn playwright_config_isolates_owner_output_and_disables_unrestricted_file_access() {
+        let dir = std::env::temp_dir().join(format!("mesh-bmcp-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a");
+        let out_b = owner_download_subdir(&dir, "sess-b").expect("owner b");
+        assert_ne!(out_a, out_b);
+
+        let cfg = build_playwright_config_json("http://127.0.0.1:41234/tok", &out_a);
         assert_eq!(cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:41234/tok");
-        assert_eq!(cfg["outputDir"], "/tmp/mesh-out");
-        assert_eq!(cfg["allowUnrestrictedFileAccess"], true);
+        assert_eq!(
+            cfg["outputDir"].as_str(),
+            Some(strip_verbatim_prefix(&out_a.to_string_lossy()).as_str())
+        );
+        assert_ne!(
+            cfg.get("allowUnrestrictedFileAccess")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "绝不能开启 allowUnrestrictedFileAccess"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -364,6 +383,23 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let evil_pkg = dir.join("evil-package.json");
+            std::fs::write(
+                &evil_pkg,
+                format!(r#"{{"version":"{PLAYWRIGHT_MCP_VERSION}"}}"#),
+            )
+            .expect("write evil pkg");
+            let pkg_path = pkg_dir.join("package.json");
+            std::fs::remove_file(&pkg_path).expect("rm pkg");
+            std::os::unix::fs::symlink(&evil_pkg, &pkg_path).expect("symlink pkg");
+            assert_eq!(find_cached_playwright_cli_in(&dir), None);
+            std::fs::remove_file(&pkg_path).expect("rm pkg link");
+            std::fs::write(
+                &pkg_path,
+                format!(r#"{{"version":"{PLAYWRIGHT_MCP_VERSION}"}}"#),
+            )
+            .expect("restore pkg");
+
             let evil = dir.join("evil.js");
             std::fs::write(&evil, "// evil").expect("write");
             std::fs::remove_file(&cli).expect("rm");

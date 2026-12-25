@@ -21,10 +21,11 @@ use crate::workspace::web_browser::{ManagedBrowser, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_control::SessionTabQuota;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
+    HTTP_TIMEOUT, normalize_loopback_ws_url, parse_cdp_navigate_url, validate_target_id,
 };
-pub(crate) use crate::workspace::web_stream::WebFrames;
-use crate::workspace::web_stream::{CdpControl, CdpLoopCtx, CdpLoopExit, run_cdp_loop_with_ctx};
+use crate::workspace::web_stream::{
+    CdpControl, CdpLoopCtx, CdpLoopExit, TargetStreamLease, WebFrames, run_cdp_loop_with_ctx,
+};
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
@@ -124,8 +125,10 @@ pub struct WebPreviewManager {
     monitor: Arc<Mutex<Option<BrowserMonitor>>>,
     browser_endpoint: Arc<StdMutex<Option<String>>>,
     last_port: Arc<AtomicU16>,
+    proxy_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<TabKey, CdpSessionHandle>>>,
     pending: Arc<Mutex<HashMap<TabKey, PendingAttach>>>,
+    target_streams: Arc<StdMutex<HashMap<String, usize>>>,
     frames: Arc<Mutex<HashMap<uuid::Uuid, Arc<WebFrames>>>>,
     next_gen: Arc<AtomicU64>,
     last_recover_ms: Arc<AtomicU64>,
@@ -146,8 +149,10 @@ impl WebPreviewManager {
             monitor: Arc::new(Mutex::new(None)),
             browser_endpoint: Arc::new(StdMutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
+            proxy_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::default(),
+            target_streams: Arc::default(),
             frames: Arc::default(),
             next_gen: Arc::new(AtomicU64::new(1)),
             last_recover_ms: Arc::new(AtomicU64::new(0)),
@@ -187,14 +192,29 @@ impl WebPreviewManager {
         );
     }
 
-    /// 持有 `browser` 锁期间原子清空元数据、监控器并取出待关停浏览器句柄。
-    pub(super) async fn take_managed_for_shutdown(
+    /// 持有 `self.browser` 锁期间原子清空推流、等待托管浏览器完整退出后再按需摘除监控器，杜绝 `exit 21` 与状态踩踏。
+    pub(super) async fn shutdown_browser_locked(
         &self,
         guard: &mut Option<ManagedBrowser>,
-    ) -> Option<ManagedBrowser> {
+        drop_monitor: bool,
+    ) -> bool {
+        self.clear_all_streams().await;
+        let Some(mut b) = guard.take() else {
+            if drop_monitor {
+                let _ = self.monitor.lock().await.take();
+            }
+            self.reset_browser_meta();
+            return true;
+        };
+        if !b.shutdown().await {
+            *guard = Some(b);
+            return false;
+        }
+        if drop_monitor {
+            let _ = self.monitor.lock().await.take();
+        }
         self.reset_browser_meta();
-        let _ = self.monitor.lock().await.take();
-        guard.take()
+        true
     }
 
     pub(super) async fn has_attached_streams(&self) -> bool {
@@ -244,17 +264,16 @@ impl WebPreviewManager {
         *self.browser.lock().await = Some(browser);
     }
 
-    /// 一键优雅退出托管浏览器（仅内部停机或测试调用；落盘 Cookie、释放全部内存与监控任务）。
+    /// 一键优雅退出托管浏览器（独立任务执行以保取消安全，全程持 `self.browser` 锁完成退出并释放全部资源）。
     pub async fn close_browser(&self) {
-        self.clear_all_streams().await;
-        let managed = {
-            let mut guard = self.browser.lock().await;
-            self.take_managed_for_shutdown(&mut guard).await
-        };
-        if let Some(mut b) = managed {
-            b.shutdown().await;
-        }
-        self.notify_targets_changed(None);
+        let mgr = self.clone();
+        ops::run_cancel_safe_unit(async move {
+            let mut guard = mgr.browser.lock().await;
+            mgr.shutdown_browser_locked(&mut guard, true).await;
+            drop(guard);
+            mgr.notify_targets_changed(None);
+        })
+        .await;
     }
 
     /// Hub 退出时优雅关闭托管浏览器并清空所有连接帧槽。
@@ -353,6 +372,8 @@ impl WebPreviewManager {
         self.verify_target_owner(&req_target_id, owner_id)?;
         let tab_key = (conn_id, tab_id.to_owned());
         let (cancel, mut cancelled) = oneshot::channel();
+        // 租约留在当前异步帧栈上：一旦 cdp_attach 在握手期间被取消/报错，Drop 立即释放计数绝不泄漏。
+        let lease = TargetStreamLease::acquire(&self.target_streams, &req_target_id);
         let generation = {
             let map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
@@ -387,7 +408,9 @@ impl WebPreviewManager {
             {
                 return Err(superseded());
             }
-            pending.remove(&tab_key);
+            let Some(_pending_req) = pending.remove(&tab_key) else {
+                return Err(superseded());
+            };
             let (ws_stream, port, target_id) = result?;
             self.verify_port(port)?;
             self.verify_target_owner(&target_id, owner_id)?;
@@ -416,7 +439,6 @@ impl WebPreviewManager {
         let tid = tab_id.to_owned();
         let drop_key = tab_key;
 
-        let tx = self.ephemeral_tx.clone();
         tokio::spawn(async move {
             let exit = run_cdp_loop_with_ctx(
                 ws_stream,
@@ -427,7 +449,8 @@ impl WebPreviewManager {
                     session_id: sid.clone(),
                     tab_id: tid.clone(),
                     viewport,
-                    ephemeral_tx: Some(tx),
+                    interactive: true,
+                    target_stream_lease: Some(lease),
                 },
             )
             .await;
@@ -509,7 +532,7 @@ impl WebPreviewManager {
     ) -> Result<(), WorkspaceError> {
         if let CdpControl::Navigate(mesh_protocol::WebCdpNavAction::Goto { ref mut url }) = control
         {
-            *url = validate_cdp_navigate_url(url)?;
+            *url = parse_cdp_navigate_url(url, &self.blocked_loopback_ports())?;
         }
         self.touch_activity();
         let target_id = {
@@ -530,24 +553,6 @@ impl WebPreviewManager {
 
     pub(crate) async fn web_frames(&self, conn_id: uuid::Uuid) -> Arc<WebFrames> {
         self.frames.lock().await.entry(conn_id).or_default().clone()
-    }
-
-    /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。
-    pub async fn detach_for_conn(&self, conn_id: uuid::Uuid) {
-        let mut map = self.cdp_tabs.lock().await;
-        self.pending
-            .lock()
-            .await
-            .retain(|_, req| req.conn_id != conn_id);
-        detach_matching(&mut map, |handle| handle.conn_id == conn_id);
-        self.frames.lock().await.remove(&conn_id);
-    }
-
-    pub async fn cdp_detach_for_conn(&self, conn_id: uuid::Uuid, tab_id: &str) {
-        let key = (conn_id, tab_id.to_owned());
-        let mut map = self.cdp_tabs.lock().await;
-        self.pending.lock().await.remove(&key);
-        map.remove(&key);
     }
 }
 

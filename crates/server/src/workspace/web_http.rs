@@ -7,6 +7,10 @@ use tokio::net::TcpStream;
 
 use crate::workspace::traits::WorkspaceError;
 
+#[path = "web_http_url.rs"]
+mod url_guard;
+pub(super) use url_guard::parse_cdp_navigate_url;
+
 pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -37,82 +41,6 @@ pub(super) fn normalize_loopback_ws_url(raw: &str) -> Result<String, WorkspaceEr
         connect_host
     };
     Ok(format!("ws://{host_part}:{port}{path}"))
-}
-
-/// 校验并规范化浏览器导航网址（放行 `http://`、`https://`、`file://`、`about:blank`、本机绝对路径与裸域名自动补全）。
-pub(super) fn validate_cdp_navigate_url(raw: &str) -> Result<String, WorkspaceError> {
-    use tokio_tungstenite::tungstenite::http::Uri;
-
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err(WorkspaceError::InvalidPath("导航地址无效".into()));
-    }
-    if trimmed.eq_ignore_ascii_case("about:blank") {
-        return Ok("about:blank".to_owned());
-    }
-    if trimmed.starts_with('/') {
-        return Ok(format!("file://{}", trimmed.replace(' ', "%20")));
-    }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let rest = &trimmed[7..];
-        if rest.is_empty() {
-            return Err(WorkspaceError::InvalidPath("本地文件地址缺少路径".into()));
-        }
-        return Ok(format!("file://{}", rest.replace(' ', "%20")));
-    }
-    if has_forbidden_ctrl_or_ws(trimmed) {
-        return Err(WorkspaceError::InvalidPath("导航地址无效".into()));
-    }
-    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-    let has_explicit_scheme = if let Some((scheme, rest)) = before_delim.split_once(':') {
-        let valid_scheme = !scheme.is_empty()
-            && scheme.as_bytes()[0].is_ascii_alphabetic()
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-        let is_port = !rest.is_empty()
-            && rest.parse::<u16>().is_ok()
-            && !matches!(
-                scheme.to_ascii_lowercase().as_str(),
-                "javascript" | "data" | "file" | "chrome" | "about" | "blob" | "vbscript"
-            );
-        valid_scheme && !is_port
-    } else {
-        false
-    };
-    if has_explicit_scheme {
-        let uri = trimmed
-            .parse::<Uri>()
-            .map_err(|_| WorkspaceError::InvalidPath("导航地址格式无效".into()))?;
-        let scheme = uri.scheme_str().unwrap_or("");
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return Err(WorkspaceError::InvalidPath(
-                "仅支持访问 http://、https://、file:// 或 about:blank 网址".into(),
-            ));
-        }
-        if uri.host().is_none_or(str::is_empty) {
-            return Err(WorkspaceError::InvalidPath("导航地址缺少有效主机名".into()));
-        }
-        return Ok(trimmed.to_owned());
-    }
-    let probe = format!("https://{trimmed}");
-    let uri = probe
-        .parse::<Uri>()
-        .map_err(|_| WorkspaceError::InvalidPath("导航地址格式无效".into()))?;
-    let host = uri
-        .host()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| WorkspaceError::InvalidPath("导航地址缺少有效主机名".into()))?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1";
-    if is_loopback {
-        Ok(format!("http://{trimmed}"))
-    } else {
-        Ok(probe)
-    }
 }
 
 /// 校验 CDP 标签页 target_id（仅允许 ASCII 字母、数字、`-`、`_`，防路径穿越与 CRLF）。
@@ -277,24 +205,17 @@ pub(super) async fn cdp_http_request(
     Ok((status, body))
 }
 
-/// 统一百分比编码：保留 RFC 3986 非保留字符及调用方指定的额外安全字节（如路径 `/`、` :`）。
-pub(super) fn percent_encode(raw: &str, extra_safe: &[u8]) -> String {
+/// RFC 3986 查询参数百分比编码（仅保留非保留字符）。
+pub(super) fn percent_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
-        if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~')
-            || extra_safe.contains(&b)
-        {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
     out
-}
-
-pub(super) fn percent_encode_query(raw: &str) -> String {
-    percent_encode(raw, &[])
 }
 
 /// 查询指定回环 CDP 端口的 `/json/version` 元数据。
@@ -356,7 +277,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_loopback_ws_and_browser_urls() {
+    fn validates_loopback_ws_and_target_ids() {
         assert!(normalize_loopback_ws_url("ws://127.0.0.1:80@169.254.169.254/devtools").is_err());
         assert!(normalize_loopback_ws_url("ws://127.0.0.1:9222/a\r\nX: 1").is_err());
         assert_eq!(
@@ -368,37 +289,11 @@ mod tests {
             Some("ws://[::1]:9222/devtools/page/1".to_owned())
         );
         assert_eq!(
-            validate_cdp_navigate_url("github.com/example").ok(),
-            Some("https://github.com/example".to_owned())
-        );
-        assert_eq!(
-            validate_cdp_navigate_url("localhost:5173").ok(),
+            parse_cdp_navigate_url("localhost:5173", &[9222]).ok(),
             Some("http://localhost:5173".to_owned())
         );
-        assert_eq!(
-            validate_cdp_navigate_url("localhost.attacker.com/login").ok(),
-            Some("https://localhost.attacker.com/login".to_owned())
-        );
-        assert_eq!(
-            validate_cdp_navigate_url("example.com/?next=https://foo.test").ok(),
-            Some("https://example.com/?next=https://foo.test".to_owned())
-        );
-        assert_eq!(
-            validate_cdp_navigate_url("file:///Users/alice/my doc/index.html#sec").ok(),
-            Some("file:///Users/alice/my%20doc/index.html#sec".to_owned())
-        );
-        assert_eq!(
-            validate_cdp_navigate_url("/Users/alice/demo.html").ok(),
-            Some("file:///Users/alice/demo.html".to_owned())
-        );
-        assert_eq!(
-            validate_cdp_navigate_url("about:blank").ok(),
-            Some("about:blank".to_owned())
-        );
-        assert!(validate_cdp_navigate_url("file://").is_err());
-        assert!(validate_cdp_navigate_url("javascript:alert(1)").is_err());
-        assert!(validate_cdp_navigate_url("javascript:123").is_err());
-        assert!(validate_cdp_navigate_url("chrome://settings").is_err());
+        assert!(parse_cdp_navigate_url("file:///Users/alice/demo.html", &[]).is_err());
+        assert!(parse_cdp_navigate_url("http://127.0.0.1:9222/json/list", &[9222]).is_err());
         assert!(validate_target_id("ABC-123_def").is_ok());
         assert!(validate_target_id("../bad").is_err());
     }

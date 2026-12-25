@@ -2,55 +2,12 @@
 
 use futures_util::TryStreamExt;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
-use sqlx::SqlitePool;
 
-use super::attachments::{
-    BlobTracker, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
-};
+use super::SqliteStore;
+use super::attachments::{PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage};
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session};
 use super::collab::close_running_turns;
 use crate::storage::{AgentProfile, StoreError};
-
-/// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
-pub(super) async fn get_agent_profiles(
-    pool: &SqlitePool,
-    session_id: &str,
-) -> Result<Vec<AgentProfile>, StoreError> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT agent_profiles_json FROM sessions WHERE id = ?")
-            .bind(session_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(query_err)?;
-    let Some((profiles_json,)) = row else {
-        return Ok(Vec::new());
-    };
-    Ok(profiles_json
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(codec_err)?
-        .unwrap_or_default())
-}
-
-/// 仅更新会话的 `agent_profiles_json` 字段（用于跨 Agent 交接后推进 `last_seq` 而不覆盖并发会话状态）。
-pub(super) async fn save_agent_profiles(
-    pool: &SqlitePool,
-    session_id: &str,
-    profiles: &[AgentProfile],
-) -> Result<(), StoreError> {
-    let profiles_json = (!profiles.is_empty())
-        .then(|| serde_json::to_string(profiles))
-        .transpose()
-        .map_err(codec_err)?;
-    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
-        .bind(profiles_json)
-        .bind(session_id)
-        .execute(pool)
-        .await
-        .map_err(query_err)?;
-    Ok(())
-}
 
 enum SessionTxExtra {
     None,
@@ -58,227 +15,299 @@ enum SessionTxExtra {
     ClearAutoContinuePaused,
 }
 
-/// 统一「事务前预编码附件 -> BEGIN IMMEDIATE -> 纯 SQL 写入会话/扩展列/事件 -> commit」骨架；
-/// 若预编码中断或事务回滚，立即回收本次新建且未被数据库引用的附件文件。
-async fn write_session_and_events(
-    pool: &SqlitePool,
-    tracker: &BlobTracker,
-    attachments_dir: Option<&std::path::Path>,
-    session: &Session,
-    events: Vec<Event>,
-    extra: SessionTxExtra,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
-    let mut created_blobs = Vec::new();
-    let mut blob_guards = Vec::new();
-    for event in events {
-        match encode_for_storage(pool, tracker, attachments_dir, event).await {
-            Ok(mut prepared) => {
-                created_blobs.extend(prepared.created_blobs.iter().cloned());
-                blob_guards.append(&mut prepared.blob_guards);
-                prepared_events.push(prepared);
-            }
-            Err(err) => {
-                drop(blob_guards);
-                drop(prepared_events);
-                cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
-                return Err(err);
-            }
-        }
+impl SqliteStore {
+    /// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
+    pub async fn get_agent_profiles(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AgentProfile>, StoreError> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT agent_profiles_json FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(query_err)?;
+        let Some((profiles_json,)) = row else {
+            return Ok(Vec::new());
+        };
+        Ok(profiles_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(codec_err)?
+            .unwrap_or_default())
     }
 
-    let tx_res: Result<Vec<EventEnvelope>, StoreError> = async {
-        let mut tx = pool
-            .begin_with("BEGIN IMMEDIATE")
+    /// 仅更新会话的 `agent_profiles_json` 字段（用于跨 Agent 交接后推进 `last_seq` 而不覆盖并发会话状态）。
+    pub async fn save_agent_profiles(
+        &self,
+        session_id: &str,
+        profiles: &[AgentProfile],
+    ) -> Result<(), StoreError> {
+        let profiles_json = (!profiles.is_empty())
+            .then(|| serde_json::to_string(profiles))
+            .transpose()
+            .map_err(codec_err)?;
+        sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+            .bind(profiles_json)
+            .bind(session_id)
+            .execute(&self.pool)
             .await
             .map_err(query_err)?;
-        write_session(&mut *tx, session).await?;
-        match extra {
-            SessionTxExtra::None => {}
-            SessionTxExtra::AgentProfiles(profiles_json) => {
-                sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
-                    .bind(profiles_json)
+        Ok(())
+    }
+
+    /// 统一「事务前预编码附件 -> BEGIN IMMEDIATE -> 纯 SQL 写入会话/扩展列/事件 -> commit」骨架；
+    /// 若预编码中断或事务回滚，立即回收本次新建且未被数据库引用的附件文件。
+    async fn write_session_and_events(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        extra: SessionTxExtra,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
+        let mut created_blobs = Vec::new();
+        let mut blob_guards = Vec::new();
+        for event in events {
+            match encode_for_storage(
+                &self.pool,
+                &self.blob_tracker,
+                self.attachments_dir.as_deref(),
+                event,
+            )
+            .await
+            {
+                Ok(mut prepared) => {
+                    created_blobs.append(&mut prepared.created_blobs);
+                    blob_guards.append(&mut prepared.blob_guards);
+                    prepared_events.push(prepared);
+                }
+                Err(err) => {
+                    drop(blob_guards);
+                    drop(prepared_events);
+                    cleanup_unreferenced_blobs(
+                        &self.pool,
+                        &self.blob_tracker,
+                        self.attachments_dir.as_deref(),
+                        &created_blobs,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let tx_res: Result<Vec<EventEnvelope>, StoreError> = async {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(query_err)?;
+            write_session(&mut *tx, session).await?;
+            match extra {
+                SessionTxExtra::None => {}
+                SessionTxExtra::AgentProfiles(profiles_json) => {
+                    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+                        .bind(profiles_json)
+                        .bind(&session.id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(query_err)?;
+                }
+                SessionTxExtra::ClearAutoContinuePaused => {
+                    sqlx::query(
+                        "UPDATE sessions SET auto_continue_paused = 0 \
+                         WHERE id = ? AND auto_continue_paused != 0",
+                    )
                     .bind(&session.id)
                     .execute(&mut *tx)
                     .await
                     .map_err(query_err)?;
+                }
             }
-            SessionTxExtra::ClearAutoContinuePaused => {
-                sqlx::query(
-                    "UPDATE sessions SET auto_continue_paused = 0 \
-                     WHERE id = ? AND auto_continue_paused != 0",
-                )
-                .bind(&session.id)
-                .execute(&mut *tx)
-                .await
-                .map_err(query_err)?;
+            let mut envelopes = Vec::with_capacity(prepared_events.len());
+            for prepared in prepared_events {
+                envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
             }
+            tx.commit().await.map_err(query_err)?;
+            Ok(envelopes)
         }
-        let mut envelopes = Vec::with_capacity(prepared_events.len());
-        for prepared in prepared_events {
-            envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
+        .await;
+
+        // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
+        drop(blob_guards);
+        if tx_res.is_err() {
+            cleanup_unreferenced_blobs(
+                &self.pool,
+                &self.blob_tracker,
+                self.attachments_dir.as_deref(),
+                &created_blobs,
+            )
+            .await;
         }
-        tx.commit().await.map_err(query_err)?;
+        tx_res
+    }
+
+    /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
+    pub async fn save_session_switch_events(
+        &self,
+        session: &Session,
+        profiles: &[AgentProfile],
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let profiles_json = (!profiles.is_empty())
+            .then(|| serde_json::to_string(profiles))
+            .transpose()
+            .map_err(codec_err)?;
+        let envelopes = self
+            .write_session_and_events(
+                session,
+                events,
+                SessionTxExtra::AgentProfiles(profiles_json),
+            )
+            .await?;
+        self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)
     }
-    .await;
 
-    // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
-    drop(blob_guards);
-    if tx_res.is_err() {
-        cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
-    }
-    tx_res
-}
-
-/// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
-pub(super) async fn save_session_switch_events(
-    pool: &SqlitePool,
-    tracker: &BlobTracker,
-    attachments_dir: Option<&std::path::Path>,
-    session: &Session,
-    profiles: &[AgentProfile],
-    events: Vec<Event>,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    let profiles_json = (!profiles.is_empty())
-        .then(|| serde_json::to_string(profiles))
-        .transpose()
-        .map_err(codec_err)?;
-    write_session_and_events(
-        pool,
-        tracker,
-        attachments_dir,
-        session,
-        events,
-        SessionTxExtra::AgentProfiles(profiles_json),
-    )
-    .await
-}
-
-/// 只排序覆盖索引中的序号，再按主键取正文，逐行交给统计草稿，避免冷缓存时持有全量历史。
-pub(super) async fn scan_session_telemetry_events(
-    pool: &SqlitePool,
-    session_id: &str,
-    after_seq: u64,
-    through_seq: u64,
-    visit: &mut (dyn FnMut(EventEnvelope) + Send),
-) -> Result<(), StoreError> {
-    let mut rows = sqlx::query_as::<_, EventRow>(
-        "SELECT seq, ts, session_id, payload_json FROM events WHERE seq IN (\
-         SELECT seq FROM events WHERE session_id = ?1 \
-         AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched')\
-         ) ORDER BY seq ASC",
-    )
-    .bind(session_id)
-    .bind(super::codec::as_i64(after_seq, "after_seq")?)
-    .bind(super::codec::as_i64(through_seq, "through_seq")?)
-    .fetch(pool);
-    while let Some(row) = rows.try_next().await.map_err(query_err)? {
-        if let Some(event) = row.decode() {
-            visit(event);
+    /// 只排序覆盖索引中的序号，再按主键取正文，逐行交给统计草稿，避免冷缓存时持有全量历史。
+    pub async fn scan_session_telemetry_events(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+        through_seq: u64,
+        visit: &mut (dyn FnMut(EventEnvelope) + Send),
+    ) -> Result<(), StoreError> {
+        let mut rows = sqlx::query_as::<_, EventRow>(
+            "SELECT seq, ts, session_id, payload_json FROM events WHERE seq IN (\
+             SELECT seq FROM events WHERE session_id = ?1 \
+             AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched')\
+             ) ORDER BY seq ASC",
+        )
+        .bind(session_id)
+        .bind(super::codec::as_i64(after_seq, "after_seq")?)
+        .bind(super::codec::as_i64(through_seq, "through_seq")?)
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(query_err)? {
+            if let Some(event) = row.decode() {
+                visit(event);
+            }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、可选解除自动继续暂停标记并追加多条会话事件。
-pub(super) async fn save_session_events_and_resume(
-    pool: &SqlitePool,
-    tracker: &BlobTracker,
-    attachments_dir: Option<&std::path::Path>,
-    session: &Session,
-    events: Vec<Event>,
-    clear_auto_continue_paused: bool,
-) -> Result<Vec<EventEnvelope>, StoreError> {
-    let extra = if clear_auto_continue_paused {
-        SessionTxExtra::ClearAutoContinuePaused
-    } else {
-        SessionTxExtra::None
-    };
-    write_session_and_events(pool, tracker, attachments_dir, session, events, extra).await
-}
+    /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、可选解除自动继续暂停标记并追加多条会话事件。
+    pub async fn save_session_events_and_resume(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        clear_auto_continue_paused: bool,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let extra = if clear_auto_continue_paused {
+            SessionTxExtra::ClearAutoContinuePaused
+        } else {
+            SessionTxExtra::None
+        };
+        let envelopes = self
+            .write_session_and_events(session, events, extra)
+            .await?;
+        self.enqueue_search_batch(session, &envelopes);
+        Ok(envelopes)
+    }
 
-/// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。
-/// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
-pub(super) async fn reset_busy_sessions(
-    pool: &SqlitePool,
-    tracker: &BlobTracker,
-    now: i64,
-) -> Result<Vec<String>, StoreError> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
+    /// 原子写入会话快照和对应事件（不触碰协作自动继续暂停标记）。
+    pub async fn save_session_events(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.save_session_events_and_resume(session, events, false)
+            .await
+    }
+
+    /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。
+    /// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
+    pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE sessions SET status = 'idle', updated_at = ? \
+             WHERE status IN ('running', 'waiting_approval') RETURNING id",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
         .await
         .map_err(query_err)?;
-    let ids: Vec<String> = sqlx::query_scalar(
-        "UPDATE sessions SET status = 'idle', updated_at = ? \
-         WHERE status IN ('running', 'waiting_approval') RETURNING id",
-    )
-    .bind(now)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(query_err)?;
-    // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；TurnFinished 无附件，纯内存编码。
-    for id in &ids {
-        let event = Event::TurnFinished {
-            turn_id: format!("recovered-{now}"),
-            ok: false,
-            interrupted: true,
-            error: Some(ErrorPayload::new(
-                ErrorCode::AgentExited,
-                "Hub 重启，上轮运行已中断",
-            )),
-            duration_ms: 0,
-            wait_ms: 0,
-            model: None,
-            provider: None,
-            usage: None,
-            suppress_notify: false,
-            git_base_sha: None,
-            git_head_sha: None,
-        };
-        let prepared = encode_for_storage(pool, tracker, None, event).await?;
-        insert_prepared_event(&mut *tx, Some(id), prepared).await?;
+        // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；TurnFinished 无附件，纯内存编码。
+        let mut envelopes = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let event = Event::TurnFinished {
+                turn_id: format!("recovered-{now}"),
+                ok: false,
+                interrupted: true,
+                error: Some(ErrorPayload::new(
+                    ErrorCode::AgentExited,
+                    "Hub 重启，上轮运行已中断",
+                )),
+                duration_ms: 0,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
+            };
+            let prepared = encode_for_storage(&self.pool, &self.blob_tracker, None, event).await?;
+            let envelope = insert_prepared_event(&mut *tx, Some(id), prepared).await?;
+            envelopes.push((id.as_str(), envelope));
+        }
+        close_running_turns(&mut tx, None, now).await?;
+        tx.commit().await.map_err(query_err)?;
+        for (id, env) in envelopes {
+            self.search.enqueue_event(Some(id), env.seq, &env.event);
+        }
+        Ok(ids)
     }
-    close_running_turns(&mut tx, None, now).await?;
-    tx.commit().await.map_err(query_err)?;
-    Ok(ids)
-}
 
-/// 直接在 SQL 层跳过子会话高吞吐正文/工具流水，按倒序分页返回可能对 Link 可见的候选事件序号。
-pub(super) async fn recent_visible_event_seqs(
-    pool: &SqlitePool,
-    through: u64,
-    limit: u32,
-) -> Result<Vec<u64>, StoreError> {
-    let rows: Vec<(i64,)> = sqlx::query_as(
-        "SELECT e.seq \
-         FROM events e \
-         LEFT JOIN sessions s ON s.id = e.session_id \
-         WHERE e.seq <= ?1 \
-           AND NOT ( \
-             s.parent_id IS NOT NULL \
-             AND e.event_type IN ( \
-               'text_delta', 'thinking_delta', 'stream_rollback', \
-               'tool_started', 'tool_finished', 'user_message', 'user_steered' \
-             ) \
-           ) \
-         ORDER BY e.seq DESC \
-         LIMIT ?2",
-    )
-    .bind(super::codec::as_i64(through, "through")?)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-    rows.into_iter()
-        .map(|(seq,)| super::codec::as_u64(seq, "seq"))
-        .collect()
+    /// 直接在 SQL 层跳过子会话高吞吐正文/工具流水，按倒序分页返回可能对 Link 可见的候选事件序号。
+    pub async fn recent_visible_event_seqs(
+        &self,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, StoreError> {
+        let rows: Vec<(i64,)> = sqlx::query_as(
+            "SELECT e.seq \
+             FROM events e \
+             LEFT JOIN sessions s ON s.id = e.session_id \
+             WHERE e.seq <= ?1 \
+               AND NOT ( \
+                 s.parent_id IS NOT NULL \
+                 AND e.event_type IN ( \
+                   'text_delta', 'thinking_delta', 'stream_rollback', \
+                   'tool_started', 'tool_finished', 'user_message', 'user_steered' \
+                 ) \
+               ) \
+             ORDER BY e.seq DESC \
+             LIMIT ?2",
+        )
+        .bind(super::codec::as_i64(through, "through")?)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)?;
+        rows.into_iter()
+            .map(|(seq,)| super::codec::as_u64(seq, "seq"))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::SqliteStore;
 
     #[tokio::test]
     async fn telemetry_scan_respects_bounds_and_skips_broken_rows_in_order()

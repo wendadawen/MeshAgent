@@ -311,6 +311,7 @@ mod agent_switch;
 mod controls;
 mod extra;
 mod launch;
+mod lifecycle;
 mod queue;
 mod unread;
 

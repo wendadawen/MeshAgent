@@ -20,6 +20,10 @@ impl RepoPaths {
         }
     }
 
+    pub(super) fn overlaps_data_dir(&self) -> bool {
+        self.policy.overlaps_data_dir(&self.root)
+    }
+
     // 先查逻辑名再查真实目标，二者任一命中即拦截。
     pub(super) fn sensitive(&self, rel: &str) -> bool {
         if rel.is_empty() || rel == "/dev/null" {
@@ -413,15 +417,10 @@ pub(in crate::workspace) fn parse_commit_files(
 
 /// 从脏文件清单聚合祖先目录集合（升序去重）；会话根目录位于仓库子目录时自动映射为相对路径。
 pub(super) fn collect_session_dirty_dirs(
-    canon_repo: &Path,
-    dir: &Path,
+    repo_prefix: Option<&str>,
     dirty_files: &[GitStatusFile],
 ) -> Vec<String> {
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let prefix = canon_dir
-        .strip_prefix(canon_repo)
-        .ok()
-        .and_then(super::files::to_slash_path)
+    let prefix = repo_prefix
         .filter(|p| !p.is_empty())
         .map(|p| format!("{p}/"));
     let mut dirs = BTreeSet::new();

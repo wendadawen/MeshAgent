@@ -67,7 +67,7 @@ pub enum CdpControl {
 mod ext;
 #[path = "web_frames.rs"]
 mod frames;
-pub(in crate::workspace) use ext::CdpLoopCtx;
+pub(in crate::workspace) use ext::{CdpLoopCtx, TargetStreamLease};
 use ext::{FramePayload, FrameStreamState, PendingShot, SelectProbeEntry};
 pub(crate) use frames::WebFrames;
 
@@ -112,7 +112,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
     fn new(sink: S, frames: Arc<WebFrames>, ctx: CdpLoopCtx) -> Self {
         let now = Instant::now();
         let vp = ctx.viewport;
-        let stream_state = FrameStreamState::new(ctx.ephemeral_tx.is_some());
+        let stream_state = FrameStreamState::new(ctx.interactive);
         Self {
             sink,
             frames,
@@ -259,6 +259,36 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
         }
     }
 
+    fn handle_unusable_shot(&mut self, reason: &str, bytes: usize) -> Option<CdpLoopExit> {
+        if self.dialog_open {
+            self.refine_deadline = None;
+            return None;
+        }
+        self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
+        let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
+        if self.consecutive_shot_errors >= 3 {
+            tracing::warn!(
+                tab_id = %self.ctx.tab_id,
+                consecutive = self.consecutive_shot_errors,
+                bytes,
+                "{reason}"
+            );
+            if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT {
+                return Some(CdpLoopExit::FrameUnavailable);
+            }
+            if self.last_frame_at.is_some() {
+                self.has_hi_res = true;
+                self.hi_res_motion_seq = self.motion_seq;
+                self.consecutive_shot_errors = 0;
+                self.first_shot_error_at = None;
+                return None;
+            }
+        }
+        self.refine_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+        None
+    }
+
     async fn handle_shot_reply(
         &mut self,
         shot: PendingShot,
@@ -296,31 +326,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             return None;
         }
         let Some(Value::String(data)) = val.pointer_mut("/result/data").map(Value::take) else {
-            if self.dialog_open {
-                self.refine_deadline = None;
-                return None;
-            }
-            self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
-            let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
-            if self.consecutive_shot_errors >= 3 {
-                tracing::warn!(
-                    tab_id = %self.ctx.tab_id,
-                    consecutive = self.consecutive_shot_errors,
-                    "CDP Page.captureScreenshot 连续返回空数据，停止补帧重试"
-                );
-                if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
-                {
-                    return Some(CdpLoopExit::FrameUnavailable);
-                }
-                if self.last_frame_at.is_some() {
-                    self.has_hi_res = true;
-                    self.hi_res_motion_seq = self.motion_seq;
-                    return None;
-                }
-            }
-            self.refine_deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
-            return None;
+            return self.handle_unusable_shot(
+                "CDP Page.captureScreenshot 连续返回空数据，停止补帧重试",
+                0,
+            );
         };
         if shot.hi_res && data.len() > MAX_HI_RES_WEBP_B64_BYTES {
             let Some(shot_id) = self
@@ -355,33 +364,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     height,
                 },
             );
+            None
         } else {
-            if self.dialog_open {
-                self.refine_deadline = None;
-                return None;
-            }
-            self.consecutive_shot_errors = self.consecutive_shot_errors.saturating_add(1);
-            let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
-            if self.consecutive_shot_errors >= 3 {
-                tracing::warn!(
-                    tab_id = %self.ctx.tab_id,
-                    bytes = data.len(),
-                    "CDP 补帧截图持续超出 4 MiB 上限，停止补帧重试"
-                );
-                if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
-                {
-                    return Some(CdpLoopExit::FrameUnavailable);
-                }
-                if self.last_frame_at.is_some() {
-                    self.has_hi_res = true;
-                    self.hi_res_motion_seq = self.motion_seq;
-                    return None;
-                }
-            }
-            self.refine_deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+            self.handle_unusable_shot("CDP 补帧截图持续超出 4 MiB 上限，停止补帧重试", data.len())
         }
-        None
     }
 
     async fn handle_screencast_frame(&mut self, val: &mut Value) -> Option<CdpLoopExit> {
@@ -423,7 +409,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
         }) {
             return None;
         }
-        if self.ctx.ephemeral_tx.is_some() {
+        if self.ctx.interactive {
             let allowed = self.stream_state.window.can_send(now);
             if !self.sync_quality_if_needed().await {
                 return Some(CdpLoopExit::Disconnected);
@@ -438,6 +424,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             let (width, height) = ext::parse_screencast_dims(params, self.vp.width, self.vp.height);
             self.last_frame_at = Some(now);
             self.consecutive_shot_errors = 0;
+            self.first_shot_error_at = None;
             if self.publish_frame(
                 now,
                 FramePayload {

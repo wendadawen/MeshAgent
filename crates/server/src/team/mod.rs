@@ -5,6 +5,7 @@
 
 mod dedup;
 mod events;
+mod payload_cap;
 mod prompts;
 mod schema;
 mod tools;
@@ -31,9 +32,9 @@ use crate::workspace::loopback_mcp::{
 };
 
 /// 内置协作 MCP 保留名称（复用会话层唯一真源，禁止外部 MCP 冲突）。
-pub use crate::sessions::TEAM_MCP_NAME;
+use crate::sessions::TEAM_MCP_NAME;
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
-pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const TITLE_PREVIEW_CHARS: usize = 32;
@@ -70,10 +71,12 @@ pub struct TeamCoordinator {
     lag_recovery_running: AtomicBool,
     lag_recovery_pending: AtomicBool,
     escalation_timeout: Duration,
-    /// 仅记录已成功唤醒或正在尝试唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
+    /// 仅记录已成功唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
     notified_questions: Mutex<HashSet<QuestionKey>>,
     /// 按提问去重记录已挂载 `escalation_timeout` 兜底定时器的提问键（含父忙碌暂缓唤醒期）。
     armed_escalations: Mutex<HashSet<QuestionKey>>,
+    /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
+    parent_wake_locks: crate::util::KeyedLocks,
     /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
@@ -160,6 +163,7 @@ impl TeamCoordinator {
             escalation_timeout,
             notified_questions: Mutex::new(HashSet::new()),
             armed_escalations: Mutex::new(HashSet::new()),
+            parent_wake_locks: crate::util::KeyedLocks::default(),
             inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
@@ -328,7 +332,7 @@ impl TeamCoordinator {
 
     /// 为指定顶层父会话签发或复用独立令牌，并原子落盘至 `<data_dir>/runtime/`（`0o600`）。
     fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
-        let mut tokens = self.tokens.lock().ok()?;
+        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         if !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
@@ -343,7 +347,7 @@ impl TeamCoordinator {
         if candidate.is_empty() || !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
-        let tokens = self.tokens.lock().ok()?;
+        let tokens = crate::util::lock_unpoisoned(&self.tokens);
         tokens
             .book
             .resolve(candidate)
@@ -362,10 +366,9 @@ impl TeamCoordinator {
     /// 父会话归档时立即吊销其独立令牌、清理去重缓存并删除磁盘凭据文件。
     pub(super) fn revoke_session_token(&self, parent_id: &str) {
         self.dedup.remove_session(parent_id);
-        if let Ok(mut tokens) = self.tokens.lock() {
-            tokens.book.revoke(parent_id);
-            tokens.issued_parents.remove(parent_id);
-        }
+        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
+        tokens.book.revoke(parent_id);
+        tokens.issued_parents.remove(parent_id);
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件。
@@ -443,16 +446,34 @@ impl TeamCoordinator {
             .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
     }
 
-    /// 广播滞后恢复时对照当前活跃待决提问裁剪已结束的过期键，避免只增不减。
-    pub(super) async fn retain_notified_questions(&self, active: &HashSet<QuestionKey>) {
+    /// 快照当前已记录的提问去重键集合（供滞后恢复在查询真源前取快照，避免误删并发新写入键）。
+    pub(super) async fn snapshot_question_keys(&self) -> HashSet<QuestionKey> {
+        let mut keys = self.notified_questions.lock().await.clone();
+        keys.extend(self.armed_escalations.lock().await.iter().cloned());
+        keys
+    }
+
+    /// 清空全部提问去重键（全局派工授权关闭时调用）。
+    pub(super) async fn clear_all_question_keys(&self) {
+        self.notified_questions.lock().await.clear();
+        self.armed_escalations.lock().await.clear();
+    }
+
+    /// 广播滞后恢复时仅剔除「查询前已存在但当前不再活跃」的过期键（`prev_keys \ active`），
+    /// 绝不误删查询期间并发新写入的提问键。
+    pub(super) async fn retain_notified_questions(
+        &self,
+        prev_keys: &HashSet<QuestionKey>,
+        active: &HashSet<QuestionKey>,
+    ) {
         self.notified_questions
             .lock()
             .await
-            .retain(|key| active.contains(key));
+            .retain(|key| !prev_keys.contains(key) || active.contains(key));
         self.armed_escalations
             .lock()
             .await
-            .retain(|key| active.contains(key));
+            .retain(|key| !prev_keys.contains(key) || active.contains(key));
     }
 
     /// 供内部测试或协作桥接直接调用工具入口。

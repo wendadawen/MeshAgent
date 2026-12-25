@@ -401,13 +401,17 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_syst
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
     m.wake_session(&sid).await?;
     let live = m.live_for(&sid).await?;
-    // 先安装驱动，再用预热闸门卡住后台投递，精确复现句柄已存在、send_turn 尚未调用的窗口。
+    // 先预热驱动并在冷启动占位后再放回，同时用预热闸门卡住后台投递，
+    // 精确复现「新驱动已安装但 send_turn 尚未获取 action 锁投递」的窗口。
     let init = live.driver_init.lock().await;
     {
         let _action = live.action.lock().await;
+        let installed = live.inner.lock().await.driver.take();
         let spec = TurnSpec::chat("不应投递", Vec::new(), true);
         launch_turn_as(&m.engine, &live, spec, LaunchMode::Cold).await?;
-        let state = live.inner.lock().await;
+        let mut state = live.inner.lock().await;
+        assert!(state.driver.is_none() && state.cold_launching());
+        state.driver = installed;
         assert!(state.driver.is_some() && state.cold_launching());
     }
     let held = queue_user(m, &sid, "待处理", false).await?;

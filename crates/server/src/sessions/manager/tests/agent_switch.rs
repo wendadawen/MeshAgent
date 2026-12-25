@@ -125,7 +125,7 @@ async fn restores_model_and_native_thread_directly_across_restart() -> Result<()
 }
 
 #[tokio::test]
-async fn lost_native_thread_resets_cleanly_without_handoff_injection() -> Result<(), String> {
+async fn lost_native_thread_resets_and_injects_bounded_handoff_once() -> Result<(), String> {
     let mut h = harness().await?;
     let mut events = h.manager.subscribe();
     let session = h
@@ -165,8 +165,24 @@ async fn lost_native_thread_resets_cleanly_without_handoff_injection() -> Result
         matches!(event, Event::TurnFinished { ok: true, .. })
     })
     .await?;
+    {
+        let log = h.log.lock().await;
+        let prompt = log.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            prompt.contains("首轮消息") && prompt.ends_with("[用户最新消息]\n换回后继续"),
+            "单 Agent 原生线程重置后首轮必须注入有界历史交接，实际收到: {prompt}"
+        );
+    }
+    manager
+        .send_message(id, "恢复后正常继续", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut events, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
     let log = h.log.lock().await;
-    assert_eq!(log.last().map(String::as_str), Some("换回后继续"));
+    assert_eq!(log.last().map(String::as_str), Some("恢复后正常继续"));
     drop(log);
     manager.shutdown_all().await;
     Ok(())

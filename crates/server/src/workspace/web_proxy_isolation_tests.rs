@@ -44,7 +44,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     let log_srv = Arc::clone(&upstream_log);
 
     // 模拟上游浏览器：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
-    let (browser, _port) = mock_cdp_server(
+    let (browser, chrome_port) = mock_cdp_server(
         move |mut ws, _port| {
             let log_conn = Arc::clone(&log_srv);
             async move {
@@ -105,6 +105,24 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
                                     })
                                     .to_string()
                                     .into(),
+                                ))
+                                .await;
+                        }
+                        Some("Target.createBrowserContext") => {
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"id": id, "result": {"browserContextId": "ctx-a"}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                        }
+                        Some("Target.getBrowserContexts") => {
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"id": id, "result": {"browserContextIds": ["ctx-a", "ctx-b"]}})
+                                        .to_string()
+                                        .into(),
                                 ))
                                 .await;
                         }
@@ -220,13 +238,49 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     assert_eq!(popup_attached["params"]["sessionId"], "sid-popup");
     assert!(mgr.is_target_strictly_owned_by("t-popup", "sess-a"));
 
-    // 2. Browser.setDownloadBehavior 未传 downloadPath 时自动补齐按 owner_id 派生的默认子目录。
+    // 2. 先建隔离上下文 ctx-a，再验证省略 browserContextId（默认上下文）与自有 ctx-a 均放行并补齐私有目录，显式空串被拒。
+    let ctx_resp = send_and_recv(
+        &mut ws_a,
+        json!({"id": 11, "method": "Target.createBrowserContext", "params": {}}),
+    )
+    .await;
+    assert_eq!(ctx_resp["result"]["browserContextId"], "ctx-a");
+
+    let dl_blank_ctx = send_and_recv(
+        &mut ws_a,
+        json!({
+            "id": 1001,
+            "method": "Browser.setDownloadBehavior",
+            "params": {"behavior": "allowAndName", "browserContextId": "   "}
+        }),
+    )
+    .await;
+    assert_eq!(
+        dl_blank_ctx["error"]["data"]["reason"], "invalid_cdp_message",
+        "显式空白 browserContextId 必须被拒: {dl_blank_ctx}"
+    );
+
+    let dl_default_resp = send_and_recv(
+        &mut ws_a,
+        json!({
+            "id": 1002,
+            "method": "Browser.setDownloadBehavior",
+            "params": {"behavior": "allowAndName"}
+        }),
+    )
+    .await;
+    assert_eq!(dl_default_resp["id"], 1002);
+    assert!(
+        dl_default_resp.get("result").is_some(),
+        "省略 browserContextId（@playwright/mcp connectOverCDP）应放行: {dl_default_resp}"
+    );
+
     let dl_resp = send_and_recv(
         &mut ws_a,
         json!({
             "id": 101,
             "method": "Browser.setDownloadBehavior",
-            "params": {"behavior": "allowAndName"}
+            "params": {"behavior": "allowAndName", "browserContextId": "ctx-a"}
         }),
     )
     .await;
@@ -239,10 +293,9 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         std::fs::canonicalize(dir.join("browser-output")).expect("canonical browser-output");
     let expected_owner_dir = {
         let digest = crate::util::sha256_hex(b"sess-a");
-        canonical_out
-            .join(&digest[..16])
-            .to_string_lossy()
-            .into_owned()
+        crate::workspace::external_files::strip_verbatim_prefix(
+            &canonical_out.join(&digest[..16]).to_string_lossy(),
+        )
     };
     {
         let log = upstream_log.lock().expect("log");
@@ -273,7 +326,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         assert_eq!(dl_fwd["params"]["downloadPath"], expected_owner_dir);
     }
 
-    // 3. 浏览器级 WS 仅阻断会破坏共享进程或绕过隔离的方法；常规调试/Cookie/Storage/Fetch/权限接口全部放行。
+    // 3. 浏览器级 WS 实施严格受控白名单；页内常规调试接口（Fetch/Network）须经已附着页会话调用。
     for (id, method, params) in [
         (
             1,
@@ -293,7 +346,16 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         (5, "Browser.close", json!({})),
         (6, "Browser.crash", json!({})),
         (7, "Browser.crashGpuProcess", json!({})),
+        (9, "Fetch.enable", json!({})),
         (12, "Target.attachToBrowserTarget", json!({})),
+        (
+            13,
+            "Network.getCookies",
+            json!({"urls": ["https://a.example"]}),
+        ),
+        (14, "SystemInfo.getProcessInfo", json!({})),
+        (15, "Tracing.start", json!({})),
+        (16, "Browser.getBrowserCommandLine", json!({})),
     ] {
         let val = send_and_recv(
             &mut ws_a,
@@ -306,14 +368,15 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         );
     }
     for (id, method, params) in [
-        (8, "Storage.getCookies", json!({})),
-        (9, "Fetch.enable", json!({})),
-        (10, "Browser.grantPermissions", json!({"permissions": []})),
-        (11, "Target.createBrowserContext", json!({})),
         (
-            13,
-            "Network.getCookies",
-            json!({"urls": ["https://a.example"]}),
+            8,
+            "Storage.getCookies",
+            json!({"browserContextId": "ctx-a"}),
+        ),
+        (
+            10,
+            "Browser.grantPermissions",
+            json!({"permissions": [], "browserContextId": "ctx-a"}),
         ),
     ] {
         let val = send_and_recv(
@@ -321,8 +384,94 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
             json!({"id": id, "method": method, "params": params}),
         )
         .await;
-        assert!(val.get("result").is_some(), "应放行 {method}: {val}");
+        assert!(
+            val.get("result").is_some(),
+            "白名单携带自有上下文应放行 {method}: {val}"
+        );
     }
+    // 省略 browserContextId（共享默认上下文）放行，显式空串拒绝。
+    for (id, method, params) in [
+        (801, "Storage.getCookies", json!({})),
+        (802, "Browser.grantPermissions", json!({"permissions": []})),
+    ] {
+        let ok = send_and_recv(
+            &mut ws_a,
+            json!({"id": id, "method": method, "params": params}),
+        )
+        .await;
+        assert!(
+            ok.get("result").is_some(),
+            "{method} 默认上下文应放行: {ok}"
+        );
+    }
+    let bad_ctx = send_and_recv(
+        &mut ws_a,
+        json!({"id": 803, "method": "Storage.getCookies", "params": {"browserContextId": ""}}),
+    )
+    .await;
+    assert_eq!(
+        bad_ctx["error"]["data"]["reason"], "invalid_cdp_message",
+        "显式空串 browserContextId 必须被拒: {bad_ctx}"
+    );
+    // flattened 页会话放行 Fetch.enable 与 Network.getCookies。
+    for (id, method, params) in [
+        (17, "Fetch.enable", json!({})),
+        (
+            18,
+            "Network.getCookies",
+            json!({"urls": ["https://a.example"]}),
+        ),
+    ] {
+        let val = send_and_recv(
+            &mut ws_a,
+            json!({"id": id, "sessionId": "sid-popup", "method": method, "params": params}),
+        )
+        .await;
+        assert!(
+            val.get("result").is_some(),
+            "页级会话应放行 {method}: {val}"
+        );
+    }
+    // browserContextId 归属隔离：getBrowserContexts 仅返回本会话上下文，跨会话 createTarget/disposeBrowserContext 被拒。
+    mgr.record_browser_context_owner("ctx-b", "sess-b");
+    let ctxs = send_and_recv(
+        &mut ws_a,
+        json!({"id": 19, "method": "Target.getBrowserContexts", "params": {}}),
+    )
+    .await;
+    assert_eq!(ctxs["result"]["browserContextIds"], json!(["ctx-a"]));
+    for (id, method, params) in [
+        (
+            21,
+            "Target.disposeBrowserContext",
+            json!({"browserContextId": "ctx-b"}),
+        ),
+        (
+            22,
+            "Target.createTarget",
+            json!({"url": "https://example.com", "browserContextId": "ctx-b"}),
+        ),
+    ] {
+        let err = send_and_recv(
+            &mut ws_a,
+            json!({"id": id, "method": method, "params": params}),
+        )
+        .await;
+        assert_eq!(
+            err["error"]["data"]["reason"], "cross_session_denied",
+            "{method}: {err}"
+        );
+    }
+    let disposed = send_and_recv(
+        &mut ws_a,
+        json!({"id": 23, "method": "Target.disposeBrowserContext", "params": {"browserContextId": "ctx-a"}}),
+    )
+    .await;
+    assert!(
+        disposed.get("result").is_some(),
+        "应允许销毁自有上下文: {disposed}"
+    );
+    assert!(!mgr.is_browser_context_owned_by("ctx-a", "sess-a"));
     ws_a.send(Message::Text("not-json".into()))
         .await
         .expect("send bad json");
@@ -384,8 +533,20 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
             "unauthorized_cdp_session",
         ),
         (
+            json!({"id": 36, "method": "Storage.getCookies", "params": {}}),
+            "browser_method_denied",
+        ),
+        (
             json!({"id": 37, "method": "Browser.crash", "params": {}}),
             "browser_method_denied",
+        ),
+        (
+            json!({"id": 38, "method": "Page.navigate", "params": {"url": format!("http://127.0.0.1:{chrome_port}/json/list")}}),
+            "invalid_navigate_url",
+        ),
+        (
+            json!({"id": 39, "method": "Fetch.continueRequest", "params": {"requestId": "r1", "url": format!("http://127.0.0.1:{pport}/{tok_a}/json/list")}}),
+            "invalid_navigate_url",
         ),
     ] {
         let resp = send_and_recv(&mut ws_page, payload.clone()).await;
@@ -397,7 +558,6 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     for payload in [
         json!({"id": 34, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": "/tmp"}}),
         json!({"id": 35, "method": "Network.getCookies", "params": {"urls": ["https://a.example"]}}),
-        json!({"id": 36, "method": "Storage.getCookies", "params": {}}),
     ] {
         let resp = send_and_recv(&mut ws_page, payload.clone()).await;
         assert!(
@@ -410,63 +570,4 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     proxy.shutdown_handle().notify_waiters();
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn fragmented_long_upgrade_and_header_limit() {
-    use super::{HTTP_READ_TIMEOUT, MAX_HTTP_REQ_BYTES, is_upgrade, read_http_head};
-    use tokio::io::AsyncWriteExt;
-    let (mut r, mut w) = tokio::io::duplex(37);
-    let req = format!(
-        "GET /token/ HTTP/1.1\r\nX-Long: {}\r\nuPgRaDe:\t WeBsOcKeT\r\n\r\n",
-        "a".repeat(3000)
-    );
-    let (read, write) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(
-            read_http_head(&mut r, MAX_HTTP_REQ_BYTES, HTTP_READ_TIMEOUT),
-            w.write_all(req.as_bytes())
-        )
-    })
-    .await
-    .unwrap();
-    write.unwrap();
-    let (raw, end) = read.unwrap();
-    assert_eq!(&raw[..end], req.as_bytes());
-    assert!(is_upgrade(&req));
-    assert!(!is_upgrade(
-        "GET / HTTP/1.1\r\nX-Upgrade: websocket\r\n\r\n"
-    ));
-    assert!(
-        read_http_head(
-            &mut vec![b'x'; MAX_HTTP_REQ_BYTES + 1].as_slice(),
-            MAX_HTTP_REQ_BYTES,
-            HTTP_READ_TIMEOUT,
-        )
-        .await
-        .is_err()
-    );
-}
-
-#[tokio::test]
-async fn prefixed_stream_replays_long_request_to_websocket_handshake() {
-    use super::{HTTP_READ_TIMEOUT, MAX_HTTP_REQ_BYTES, TcpStream, read_http_head};
-    use tokio::io::AsyncWriteExt;
-    let (tx, _) = tokio::sync::broadcast::channel(8);
-    let web = WebPreviewManager::new(std::env::temp_dir(), tx);
-    let proxy = WebCdpProxy::start(web).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
-        let req = format!(
-            "GET /invalid/devtools/browser/x HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nUpgrade:\twebsocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            "x".repeat(3000)
-        );
-        client.write_all(req.as_bytes()).await.unwrap();
-        let (raw, _) = read_http_head(&mut client, MAX_HTTP_REQ_BYTES, HTTP_READ_TIMEOUT)
-            .await
-            .unwrap();
-        assert!(raw.starts_with(b"HTTP/1.1 403"));
-    })
-    .await
-    .unwrap();
-    proxy.shutdown_handle().notify_waiters();
 }

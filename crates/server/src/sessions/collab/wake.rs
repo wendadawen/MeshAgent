@@ -7,11 +7,12 @@ use std::sync::atomic::Ordering;
 use mesh_protocol::{CollabTurn, CollabTurnStatus, SessionStatus};
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{PendingCollabTurn, live, truncate_chars};
-use crate::sessions::engine::{self, now_ms};
+use crate::sessions::collab::{PendingCollabTurn, live};
+use crate::sessions::engine;
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
+use crate::util::{now_ms, truncate_chars};
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
@@ -130,6 +131,12 @@ impl SessionManager {
             return Ok(false);
         }
         live.ensure_driver(&self.engine).await?;
+        if !self
+            .is_child_question_awaiting_parent(parent_id, child_id, request_id)
+            .await
+        {
+            return Ok(false);
+        }
         launch_turn_as(
             &self.engine,
             &live,
@@ -235,6 +242,17 @@ impl SessionManager {
         }
     }
 
+    /// 查询指定顶层会话是否处于协作自动继续暂停态（读取失败时记录告警并保守返回 `false`）。
+    pub async fn is_auto_continue_paused(&self, session_id: &str) -> bool {
+        match self.collab_auto_continue_paused(session_id).await {
+            Ok(paused) => paused,
+            Err(err) => {
+                tracing::warn!(session_id, "查询协作自动继续暂停状态失败: {err}");
+                false
+            }
+        }
+    }
+
     /// 恢复协作只认用户的实际暂停状态，不能从近期对话反推。
     async fn collab_auto_continue_paused(&self, parent_id: &str) -> Result<bool, SessionError> {
         self.engine
@@ -275,25 +293,18 @@ impl SessionManager {
         if unhandled.is_empty() {
             return Ok(Vec::new());
         }
-        let attached = self
+        let mut attached = self
             .engine
             .store
             .list_child_sessions(parent_id, false)
             .await
             .map_err(engine::map_store)?;
-        let live_refs: Vec<_> = {
-            let lives = self.lives.lock().await;
-            attached.iter().map(|c| lives.get(&c.id).cloned()).collect()
-        };
-        let mut valid_children: HashMap<String, String> = HashMap::with_capacity(attached.len());
-        for (mut child, live) in attached.into_iter().zip(live_refs) {
-            if let Some(live) = live {
-                child = live.inner.lock().await.session.clone();
-            }
-            if !child.archived {
-                valid_children.insert(child.id, child.title);
-            }
-        }
+        self.overlay_live_sessions(&mut attached).await;
+        let valid_children: HashMap<String, String> = attached
+            .into_iter()
+            .filter(|child| !child.archived)
+            .map(|child| (child.id, child.title))
+            .collect();
         let mut pending = Vec::new();
         for turn in unhandled {
             if turn.handled_at.is_some()

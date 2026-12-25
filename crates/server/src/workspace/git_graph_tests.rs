@@ -194,3 +194,72 @@ async fn git_graph_excludes_stash_commits_and_tolerates_deleted_branch_bad_revis
     assert!(!deleted_branch_graph.branches.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensitive()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-trunc-fallback", Some("main"));
+    let root = dir.path();
+    let separate_data = crate::workspace::test_support::TestDir::new("git-trunc-data");
+    std::fs::create_dir_all(separate_data.join("secrets"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(separate_data.join("secrets/hub.key"), "HUB_KEY=1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("a.txt"), "alpha\n").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("tail.rs"), "pub fn tail_ok() {}\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        separate_data.join("secrets/hub.key"),
+        root.join("leak.link"),
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "seed files");
+    let sha = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha = sha.trim();
+
+    let truncated_status = || GitOut {
+        ok: true,
+        truncated: true,
+        stdout: "A\0a.txt\0".to_owned(),
+        stderr: String::new(),
+    };
+    // 1) 仓库不与 data_dir 重叠：回退无 -M 单路径 diff 正常返回，同时仍拦截指向 Hub secrets 的软链。
+    let res = load_commit_single_file_diff_from_status(
+        root,
+        separate_data.path(),
+        sha,
+        truncated_status(),
+        vec!["tail.rs".to_owned()],
+    )
+    .await?
+    .ok_or_else(|| WorkspaceError::Git("回退单路径 diff 应命中 tail.rs".into()))?;
+    assert!(res.0.contains("+pub fn tail_ok() {}"));
+
+    #[cfg(unix)]
+    assert!(matches!(
+        load_commit_single_file_diff_from_status(
+            root,
+            separate_data.path(),
+            sha,
+            truncated_status(),
+            vec!["leak.link".to_owned()],
+        )
+        .await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    // 2) 仓库与 data_dir 重叠且 --name-status 截断未命中前缀：必须 fail-closed 拒绝，防止尾部敏感重命名漏过。
+    assert!(matches!(
+        load_commit_single_file_diff_from_status(
+            root,
+            root,
+            sha,
+            truncated_status(),
+            vec!["tail.rs".to_owned()],
+        )
+        .await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    Ok(())
+}

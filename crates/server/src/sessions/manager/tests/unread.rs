@@ -269,11 +269,13 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
         }
     });
     tokio::time::timeout(Duration::from_secs(2), async {
-        while live.persist_gate.try_lock().is_ok() {
+        while !send_task.is_finished() && live.persist_gate.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await
+    .map_err(|_| "等待 reserve_turn 获取 persist_gate 超时")?;
+    assert!(!send_task.is_finished(), "send_task 在放行前意外提前结束");
     // 清除内存故障字段使并发 mark_session_read 构造出合法快照，并在 persist_gate 上排队。
     live.inner.lock().await.session.context_used = None;
     let read_task = tokio::spawn({
@@ -281,11 +283,17 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
         async move { m.mark_session_read(&sid).await }
     });
     tokio::time::timeout(Duration::from_secs(2), async {
-        while live.inner.lock().await.session.unread {
+        while !read_task.is_finished() {
+            if let Ok(state) = live.inner.try_lock()
+                && !state.session.unread
+            {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await
+    .map_err(|_| "等待 mark_session_read 更新内存未读态超时")?;
 
     // 放行 publish_lock：reserve_turn 写库失败返回 Err，mark_session_read 随即落盘 unread=false。
     drop(pub_guard);

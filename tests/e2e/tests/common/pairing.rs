@@ -313,7 +313,7 @@ pub async fn revoke_and_verify_kicked(
         Command::RevokeLink {
             link_id: check.target_id.to_owned(),
         },
-        ErrorCode::InvalidInput,
+        ErrorCode::Forbidden,
     )
     .await?;
     rpc(

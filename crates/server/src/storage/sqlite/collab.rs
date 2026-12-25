@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Session};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, Transaction};
 
+use super::SqliteStore;
 use super::codec::{
     COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, decode_session_rows, enum_token, opt_i64,
     opt_u64, parse_enum, query_err,
@@ -69,320 +70,357 @@ fn check_terminal_replay(existing: &CollabTurn, incoming: &CollabTurn) -> Result
     Ok(())
 }
 
-pub(super) async fn list_child_sessions(
-    pool: &SqlitePool,
-    parent_id: &str,
-    include_archived: bool,
-) -> Result<Vec<Session>, StoreError> {
-    let archived_filter = if include_archived {
-        ""
-    } else {
-        " AND archived = 0"
-    };
-    let sql = format!(
-        "SELECT {SESSION_COLS} FROM sessions WHERE parent_id = ?{archived_filter} \
-         ORDER BY created_at ASC, id ASC"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(parent_id)
-        .fetch_all(pool)
-        .await
-        .map_err(query_err)?;
-    Ok(decode_session_rows(rows))
-}
-
-pub(super) async fn is_auto_continue_paused(
-    pool: &SqlitePool,
-    session_id: &str,
-) -> Result<bool, StoreError> {
-    let paused: Option<i64> =
-        sqlx::query_scalar("SELECT auto_continue_paused FROM sessions WHERE id = ?")
-            .bind(session_id)
-            .fetch_optional(pool)
+impl SqliteStore {
+    pub async fn list_child_sessions(
+        &self,
+        parent_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<Session>, StoreError> {
+        let archived_filter = if include_archived {
+            ""
+        } else {
+            " AND archived = 0"
+        };
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE parent_id = ?{archived_filter} \
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(parent_id)
+            .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-    Ok(paused.is_some_and(|flag| flag != 0))
-}
+        Ok(decode_session_rows(rows))
+    }
 
-pub(super) async fn set_auto_continue_paused(
-    pool: &SqlitePool,
-    session_id: &str,
-    paused: bool,
-) -> Result<bool, StoreError> {
-    let res = sqlx::query("UPDATE sessions SET auto_continue_paused = ? WHERE id = ?")
-        .bind(i64::from(paused))
+    pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
+        let paused: Option<i64> =
+            sqlx::query_scalar("SELECT auto_continue_paused FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(query_err)?;
+        Ok(paused.is_some_and(|flag| flag != 0))
+    }
+
+    pub async fn set_auto_continue_paused(
+        &self,
+        session_id: &str,
+        paused: bool,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query("UPDATE sessions SET auto_continue_paused = ? WHERE id = ?")
+            .bind(i64::from(paused))
+            .bind(session_id)
+            .execute(&self.pool)
+            .await
+            .map_err(query_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn try_pause_auto_continue(&self, session_id: &str) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "UPDATE sessions SET auto_continue_paused = 1 \
+             WHERE id = ? AND auto_continue_paused = 0",
+        )
         .bind(session_id)
-        .execute(pool)
+        .execute(&self.pool)
         .await
         .map_err(query_err)?;
-    Ok(res.rows_affected() > 0)
-}
+        Ok(res.rows_affected() > 0)
+    }
 
-pub(super) async fn try_pause_auto_continue(
-    pool: &SqlitePool,
-    session_id: &str,
-) -> Result<bool, StoreError> {
-    let res = sqlx::query(
-        "UPDATE sessions SET auto_continue_paused = 1 \
-         WHERE id = ? AND auto_continue_paused = 0",
-    )
-    .bind(session_id)
-    .execute(pool)
-    .await
-    .map_err(query_err)?;
-    Ok(res.rows_affected() > 0)
-}
-
-pub(super) async fn upsert_turn(
-    pool: &SqlitePool,
-    turn: &CollabTurn,
-) -> Result<CollabTurn, StoreError> {
-    validate_turn_input(turn)?;
-    let status_token = enum_token(&turn.status)?;
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    let select_sql = format!("SELECT {COLLAB_TURN_COLS} FROM collab_turns WHERE turn_id = ?");
-    let existing: Option<CollabTurnRow> = sqlx::query_as(&select_sql)
-        .bind(&turn.turn_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(query_err)?;
-
-    let saved = match existing {
-        None => {
-            let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
-                "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
-                 FROM sessions p JOIN sessions c ON c.id = ?2 WHERE p.id = ?1",
-            )
-            .bind(&turn.parent_id)
-            .bind(&turn.child_id)
+    pub async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
+        validate_turn_input(turn)?;
+        let status_token = enum_token(&turn.status)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        let select_sql = format!("SELECT {COLLAB_TURN_COLS} FROM collab_turns WHERE turn_id = ?");
+        let existing: Option<CollabTurnRow> = sqlx::query_as(&select_sql)
+            .bind(&turn.turn_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(query_err)?;
-            let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
-                return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
-            };
-            if p_parent.is_some() || p_archived != 0 {
-                return Err(StoreError::Conflict(
-                    "协作轮次的父会话必须为未归档顶层会话".into(),
-                ));
-            }
-            if c_parent.as_deref() != Some(turn.parent_id.as_str()) || c_archived != 0 {
-                return Err(StoreError::Conflict(
-                    "协作轮次的子会话不属于该父会话或已归档".into(),
-                ));
-            }
-            sqlx::query(
-                "INSERT INTO collab_turns (
-                    turn_id, parent_id, child_id, round, status, start_seq, end_seq,
-                    error, handled_at, created_at, finished_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&turn.turn_id)
-            .bind(&turn.parent_id)
-            .bind(&turn.child_id)
-            .bind(i64::from(turn.round))
-            .bind(&status_token)
-            .bind(opt_i64(turn.start_seq, "start_seq")?)
-            .bind(opt_i64(turn.end_seq, "end_seq")?)
-            .bind(&turn.error)
-            .bind(turn.handled_at)
-            .bind(turn.created_at)
-            .bind(turn.finished_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-            CollabTurn {
-                summary: None,
-                ..turn.clone()
-            }
-        }
-        Some(row) => {
-            let existing = row.into_turn()?;
-            if existing.parent_id != turn.parent_id
-                || existing.child_id != turn.child_id
-                || existing.round != turn.round
-            {
-                return Err(StoreError::Conflict(
-                    "协作轮次的父子归属或轮号与既有记录冲突".into(),
-                ));
-            }
-            if existing.status != CollabTurnStatus::Running {
-                check_terminal_replay(&existing, turn)?;
-                tx.commit().await.map_err(query_err)?;
-                return Ok(existing);
-            }
-            if let (Some(prev), Some(next)) = (existing.start_seq, turn.start_seq)
-                && prev != next
-            {
-                return Err(StoreError::Conflict(
-                    "进行中协作轮次不可篡改既有 start_seq".into(),
-                ));
-            }
-            if let (Some(prev), Some(next)) = (existing.end_seq, turn.end_seq)
-                && prev != next
-            {
-                return Err(StoreError::Conflict(
-                    "进行中协作轮次不可篡改既有 end_seq".into(),
-                ));
-            }
-            let start_seq = existing.start_seq.or(turn.start_seq);
-            let end_seq = existing.end_seq.or(turn.end_seq);
-            if let (Some(start), Some(end)) = (start_seq, end_seq)
-                && end < start
-            {
-                return Err(StoreError::Codec("end_seq 不能小于 start_seq".into()));
-            }
-            let handled_at = existing.handled_at.or(turn.handled_at);
-            let finished_at = if turn.status == CollabTurnStatus::Running {
-                existing.finished_at
-            } else {
-                existing.finished_at.or(turn.finished_at)
-            };
-            sqlx::query(
-                "UPDATE collab_turns
-                 SET status = ?, start_seq = ?, end_seq = ?, error = ?, handled_at = ?, finished_at = ?
-                 WHERE turn_id = ?",
-            )
-            .bind(&status_token)
-            .bind(opt_i64(start_seq, "start_seq")?)
-            .bind(opt_i64(end_seq, "end_seq")?)
-            .bind(&turn.error)
-            .bind(handled_at)
-            .bind(finished_at)
-            .bind(&turn.turn_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-            CollabTurn {
-                turn_id: existing.turn_id,
-                parent_id: existing.parent_id,
-                child_id: existing.child_id,
-                round: existing.round,
-                status: turn.status,
-                start_seq,
-                end_seq,
-                summary: None,
-                error: turn.error.clone(),
-                handled_at,
-                created_at: existing.created_at,
-                finished_at,
-            }
-        }
-    };
-    tx.commit().await.map_err(query_err)?;
-    Ok(saved)
-}
 
-/// 指定 `turn_id` 时精确取该轮（`turn_id` 为主键，至多一行）；否则取该父子对最近一轮。
-pub(super) async fn get_turn(
-    pool: &SqlitePool,
-    parent_id: &str,
-    child_id: &str,
-    turn_id: Option<&str>,
-) -> Result<Option<CollabTurn>, StoreError> {
-    let sql = format!(
-        "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-         WHERE parent_id = ?1 AND child_id = ?2 AND (?3 IS NULL OR turn_id = ?3) \
-         ORDER BY created_at DESC, round DESC, turn_id DESC LIMIT 1"
-    );
-    let row: Option<CollabTurnRow> = sqlx::query_as(&sql)
+        let saved = match existing {
+            None => {
+                let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
+                         FROM sessions p JOIN sessions c ON c.id = ?2 WHERE p.id = ?1",
+                )
+                .bind(&turn.parent_id)
+                .bind(&turn.child_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(query_err)?;
+                let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
+                    return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
+                };
+                if p_parent.is_some() || p_archived != 0 {
+                    return Err(StoreError::Conflict(
+                        "协作轮次的父会话必须为未归档顶层会话".into(),
+                    ));
+                }
+                if c_parent.as_deref() != Some(turn.parent_id.as_str()) || c_archived != 0 {
+                    return Err(StoreError::Conflict(
+                        "协作轮次的子会话不属于该父会话或已归档".into(),
+                    ));
+                }
+                sqlx::query(
+                    "INSERT INTO collab_turns (
+                        turn_id, parent_id, child_id, round, status, start_seq, end_seq,
+                        error, handled_at, created_at, finished_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&turn.turn_id)
+                .bind(&turn.parent_id)
+                .bind(&turn.child_id)
+                .bind(i64::from(turn.round))
+                .bind(status_token)
+                .bind(opt_i64(turn.start_seq, "start_seq")?)
+                .bind(opt_i64(turn.end_seq, "end_seq")?)
+                .bind(&turn.error)
+                .bind(turn.handled_at)
+                .bind(turn.created_at)
+                .bind(turn.finished_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(query_err)?;
+                CollabTurn {
+                    summary: None,
+                    ..turn.clone()
+                }
+            }
+            Some(row) => {
+                let existing = row.into_turn()?;
+                if existing.parent_id != turn.parent_id
+                    || existing.child_id != turn.child_id
+                    || existing.round != turn.round
+                {
+                    return Err(StoreError::Conflict(
+                        "协作轮次的父子归属或轮号与既有记录冲突".into(),
+                    ));
+                }
+                if existing.status != CollabTurnStatus::Running {
+                    check_terminal_replay(&existing, turn)?;
+                    tx.commit().await.map_err(query_err)?;
+                    return Ok(existing);
+                }
+                if let (Some(prev), Some(next)) = (existing.start_seq, turn.start_seq)
+                    && prev != next
+                {
+                    return Err(StoreError::Conflict(
+                        "进行中协作轮次不可篡改既有 start_seq".into(),
+                    ));
+                }
+                if let (Some(prev), Some(next)) = (existing.end_seq, turn.end_seq)
+                    && prev != next
+                {
+                    return Err(StoreError::Conflict(
+                        "进行中协作轮次不可篡改既有 end_seq".into(),
+                    ));
+                }
+                let start_seq = existing.start_seq.or(turn.start_seq);
+                let end_seq = existing.end_seq.or(turn.end_seq);
+                if let (Some(start), Some(end)) = (start_seq, end_seq)
+                    && end < start
+                {
+                    return Err(StoreError::Codec("end_seq 不能小于 start_seq".into()));
+                }
+                let handled_at = existing.handled_at.or(turn.handled_at);
+                let finished_at = if turn.status == CollabTurnStatus::Running {
+                    existing.finished_at
+                } else {
+                    existing.finished_at.or(turn.finished_at)
+                };
+                sqlx::query(
+                    "UPDATE collab_turns
+                     SET status = ?, start_seq = ?, end_seq = ?, error = ?, handled_at = ?, finished_at = ?
+                     WHERE turn_id = ?",
+                )
+                .bind(status_token)
+                .bind(opt_i64(start_seq, "start_seq")?)
+                .bind(opt_i64(end_seq, "end_seq")?)
+                .bind(&turn.error)
+                .bind(handled_at)
+                .bind(finished_at)
+                .bind(&turn.turn_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(query_err)?;
+                CollabTurn {
+                    turn_id: existing.turn_id,
+                    parent_id: existing.parent_id,
+                    child_id: existing.child_id,
+                    round: existing.round,
+                    status: turn.status,
+                    start_seq,
+                    end_seq,
+                    summary: None,
+                    error: turn.error.clone(),
+                    handled_at,
+                    created_at: existing.created_at,
+                    finished_at,
+                }
+            }
+        };
+        tx.commit().await.map_err(query_err)?;
+        Ok(saved)
+    }
+
+    /// 指定 `turn_id` 时走主键直查精确取该轮；否则取该父子对最近一轮。
+    pub async fn get_collab_turn(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<Option<CollabTurn>, StoreError> {
+        let row: Option<CollabTurnRow> = match turn_id {
+            Some(turn_id) => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE turn_id = ?1 AND parent_id = ?2 AND child_id = ?3"
+                );
+                sqlx::query_as(&sql)
+                    .bind(turn_id)
+                    .bind(parent_id)
+                    .bind(child_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE parent_id = ?1 AND child_id = ?2 \
+                     ORDER BY created_at DESC, round DESC, turn_id DESC LIMIT 1"
+                );
+                sqlx::query_as(&sql)
+                    .bind(parent_id)
+                    .bind(child_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+        };
+        row.map(CollabTurnRow::into_turn).transpose()
+    }
+
+    pub async fn next_collab_round(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<u32>, StoreError> {
+        let (max_round, exists): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(MAX(round), 0), \
+                    EXISTS(SELECT 1 FROM collab_turns WHERE turn_id = ?3) \
+             FROM collab_turns WHERE parent_id = ?1 AND child_id = ?2",
+        )
         .bind(parent_id)
         .bind(child_id)
         .bind(turn_id)
-        .fetch_optional(pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(query_err)?;
-    row.map(CollabTurnRow::into_turn).transpose()
-}
-
-pub(super) async fn next_round(
-    pool: &SqlitePool,
-    parent_id: &str,
-    child_id: &str,
-    turn_id: &str,
-) -> Result<Option<u32>, StoreError> {
-    let (max_round, exists): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(MAX(round), 0), \
-                EXISTS(SELECT 1 FROM collab_turns WHERE turn_id = ?3) \
-         FROM collab_turns WHERE parent_id = ?1 AND child_id = ?2",
-    )
-    .bind(parent_id)
-    .bind(child_id)
-    .bind(turn_id)
-    .fetch_one(pool)
-    .await
-    .map_err(query_err)?;
-    if exists != 0 {
-        return Ok(None);
-    }
-    let round = u32::try_from(max_round)
-        .map_err(|_| StoreError::Codec("round数值无效".into()))?
-        .saturating_add(1);
-    Ok(Some(round))
-}
-
-pub(super) async fn list_turns(
-    pool: &SqlitePool,
-    parent_id: &str,
-    child_id: Option<&str>,
-    unhandled_only: bool,
-) -> Result<Vec<CollabTurn>, StoreError> {
-    let sql = format!(
-        "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-         WHERE parent_id = ?1 AND (?2 IS NULL OR child_id = ?2) \
-           AND (?3 = 0 OR handled_at IS NULL) \
-         ORDER BY created_at ASC, round ASC, turn_id ASC"
-    );
-    let rows: Vec<CollabTurnRow> = sqlx::query_as(&sql)
-        .bind(parent_id)
-        .bind(child_id)
-        .bind(i64::from(unhandled_only))
-        .fetch_all(pool)
-        .await
-        .map_err(query_err)?;
-    rows.into_iter().map(CollabTurnRow::into_turn).collect()
-}
-
-pub(super) async fn mark_turns_handled(
-    pool: &SqlitePool,
-    parent_id: &str,
-    turn_ids: &[String],
-    now: i64,
-) -> Result<Vec<CollabTurn>, StoreError> {
-    if turn_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut seen = HashSet::with_capacity(turn_ids.len());
-    let sql = format!(
-        "UPDATE collab_turns SET handled_at = ?1 \
-         WHERE turn_id = ?2 AND parent_id = ?3 AND handled_at IS NULL AND status <> 'running' \
-         RETURNING {COLLAB_TURN_COLS}"
-    );
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    let mut updated = Vec::new();
-    for turn_id in turn_ids {
-        if turn_id.trim().is_empty() || !seen.insert(turn_id.as_str()) {
-            continue;
+        if exists != 0 {
+            return Ok(None);
         }
-        let row: Option<CollabTurnRow> = sqlx::query_as(&sql)
-            .bind(now)
-            .bind(turn_id)
+        let round = u32::try_from(max_round)
+            .map_err(|_| StoreError::Codec("round数值无效".into()))?
+            .saturating_add(1);
+        Ok(Some(round))
+    }
+
+    pub async fn list_collab_turns(
+        &self,
+        parent_id: &str,
+        child_id: Option<&str>,
+        unhandled_only: bool,
+    ) -> Result<Vec<CollabTurn>, StoreError> {
+        let sql = format!(
+            "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+             WHERE parent_id = ?1 AND (?2 IS NULL OR child_id = ?2) \
+               AND (?3 = 0 OR handled_at IS NULL) \
+             ORDER BY created_at ASC, round ASC, turn_id ASC"
+        );
+        let rows: Vec<CollabTurnRow> = sqlx::query_as(&sql)
             .bind(parent_id)
-            .fetch_optional(&mut *tx)
+            .bind(child_id)
+            .bind(i64::from(unhandled_only))
+            .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        if let Some(row) = row {
-            updated.push(row.into_turn()?);
-        }
+        rows.into_iter().map(CollabTurnRow::into_turn).collect()
     }
-    tx.commit().await.map_err(query_err)?;
-    Ok(updated)
+
+    pub async fn mark_collab_turns_handled(
+        &self,
+        parent_id: &str,
+        turn_ids: &[String],
+        now: i64,
+    ) -> Result<Vec<CollabTurn>, StoreError> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = HashSet::with_capacity(turn_ids.len());
+        let sql = format!(
+            "UPDATE collab_turns SET handled_at = ?1 \
+             WHERE turn_id = ?2 AND parent_id = ?3 AND handled_at IS NULL AND status <> 'running' \
+             RETURNING {COLLAB_TURN_COLS}"
+        );
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        let mut updated = Vec::new();
+        for turn_id in turn_ids {
+            if turn_id.trim().is_empty() || !seen.insert(turn_id.as_str()) {
+                continue;
+            }
+            let row: Option<CollabTurnRow> = sqlx::query_as(&sql)
+                .bind(now)
+                .bind(turn_id)
+                .bind(parent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(query_err)?;
+            if let Some(row) = row {
+                updated.push(row.into_turn()?);
+            }
+        }
+        tx.commit().await.map_err(query_err)?;
+        Ok(updated)
+    }
+
+    /// 归档顶层父会话：单事务闭合其全部遗留 `Running` 轮次并标记该父会话全部未处理轮次为已处理。
+    pub async fn close_and_handle_parent_collab_turns(
+        &self,
+        parent_id: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        close_running_turns(&mut tx, Some(parent_id), now).await?;
+        sqlx::query(
+            "UPDATE collab_turns
+             SET handled_at = ?1
+             WHERE parent_id = ?2 AND handled_at IS NULL",
+        )
+        .bind(now)
+        .bind(parent_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(query_err)?;
+        tx.commit().await.map_err(query_err)?;
+        Ok(())
+    }
 }
 
 /// 闭合遗留 `Running` 轮次为 `interrupted` 并标记已处理；既有终态不变。
@@ -418,30 +456,5 @@ pub(super) async fn close_running_turns(
     .execute(&mut **tx)
     .await
     .map_err(query_err)?;
-    Ok(())
-}
-
-/// 归档顶层父会话：单事务闭合其全部遗留 `Running` 轮次并标记该父会话全部未处理轮次为已处理。
-pub(super) async fn close_and_handle_parent_turns(
-    pool: &SqlitePool,
-    parent_id: &str,
-    now: i64,
-) -> Result<(), StoreError> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    close_running_turns(&mut tx, Some(parent_id), now).await?;
-    sqlx::query(
-        "UPDATE collab_turns
-         SET handled_at = ?1
-         WHERE parent_id = ?2 AND handled_at IS NULL",
-    )
-    .bind(now)
-    .bind(parent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(query_err)?;
-    tx.commit().await.map_err(query_err)?;
     Ok(())
 }

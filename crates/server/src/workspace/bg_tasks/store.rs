@@ -62,6 +62,8 @@ pub(super) fn is_valid_session_id(session_id: &str) -> bool {
 struct WriteBarrier {
     state: Mutex<WriteState>,
     drained: Condvar,
+    #[cfg(test)]
+    closed_notify: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +87,8 @@ impl WriteBarrier {
     fn close(&self) {
         let mut state = crate::util::lock_unpoisoned(&self.state);
         state.closed = true;
+        #[cfg(test)]
+        self.closed_notify.notify_waiters();
         while state.active > 0 {
             state = self.drained.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -237,11 +241,11 @@ impl SnapshotStore {
                     if let Some(p) = rec.wake_pending.as_mut()
                         && p.len() > 1024
                     {
-                        let (tail, _) = super::guard::truncate_utf8_tail(p, 1024);
+                        let (tail, _) = crate::util::truncate_utf8_tail(p, 1024);
                         *p = tail.to_owned();
                     }
                     if rec.command.len() > 1024 {
-                        let (tail, _) = super::guard::truncate_utf8_tail(&rec.command, 1024);
+                        let (tail, _) = crate::util::truncate_utf8_tail(&rec.command, 1024);
                         rec.command = tail.to_owned();
                     }
                 }
@@ -355,7 +359,7 @@ fn encode_snapshot(snapshot: &SessionSnapshot) -> io::Result<Vec<u8>> {
         while used > budget {
             start += (original.len() - start).div_ceil(2);
             let (slice, _) =
-                super::guard::truncate_utf8_tail(original, original.len().saturating_sub(start));
+                crate::util::truncate_utf8_tail(original, original.len().saturating_sub(start));
             tail = slice;
             start = original.len() - tail.len();
             used = serde_json::to_vec(tail).map_err(io::Error::other)?.len() - 2;
@@ -386,12 +390,13 @@ mod tests {
     async fn shutdown_blocks_new_writes_and_waits_for_owned_permit() {
         let writes = Arc::new(WriteBarrier::default());
         let permit = writes.enter().unwrap();
+        let mut closed = std::pin::pin!(writes.closed_notify.notified());
+        closed.as_mut().enable();
         let closing = Arc::clone(&writes);
         let waiter = tokio::task::spawn_blocking(move || closing.close());
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while !writes.state.lock().unwrap().closed {
-                tokio::task::yield_now().await;
-            }
+            closed.await;
+            assert!(writes.state.lock().unwrap().closed);
             assert!(!waiter.is_finished());
             assert!(writes.enter().is_err());
             drop(permit);

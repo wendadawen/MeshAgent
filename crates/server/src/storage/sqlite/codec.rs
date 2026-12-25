@@ -31,6 +31,10 @@ fn schema_table_columns<'a>(stmts: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
         .collect()
 }
 
+pub(super) const CREATE_BLOB_REFS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_blob_refs ON events(seq) \
+     WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
+       AND instr(payload_json, 'mesh-blob:sha256:') > 0";
+
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE meta (\
         key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -60,6 +64,7 @@ pub(super) const SCHEMA: &[&str] = &[
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
     "CREATE INDEX idx_events_session_seq ON events(session_id, seq)",
     "CREATE INDEX idx_events_session_type_seq ON events(session_id, event_type, seq)",
+    CREATE_BLOB_REFS_INDEX_SQL,
     "CREATE TABLE links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
@@ -123,15 +128,107 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
     })
 }
 
-pub(super) fn enum_token<T: Serialize>(value: &T) -> Result<String, StoreError> {
-    match serde_json::to_value(value).map_err(codec_err)? {
-        serde_json::Value::String(text) => Ok(text),
-        _ => Err(StoreError::Codec("枚举编码结果不是字符串".into())),
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct VariantErr(String);
+
+impl serde::ser::Error for VariantErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
     }
 }
 
+/// 零堆分配提取 unit 枚举变体的 serde 名称，消除 `serde_json::Value::String` 中间分配。
+struct UnitVariantSer;
+
+macro_rules! reject_ser {
+    ($($name:ident($($arg:ty),*) -> $ret:ty),* $(,)?) => {
+        $(
+            fn $name(self, $(_: $arg),*) -> Result<$ret, Self::Error> {
+                Err(VariantErr("枚举编码结果不是字符串".into()))
+            }
+        )*
+    };
+}
+
+impl serde::Serializer for UnitVariantSer {
+    type Ok = &'static str;
+    type Error = VariantErr;
+    type SerializeSeq = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeTuple = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeMap = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeStruct = serde::ser::Impossible<&'static str, VariantErr>;
+    type SerializeStructVariant = serde::ser::Impossible<&'static str, VariantErr>;
+
+    reject_ser!(
+        serialize_bool(bool) -> Self::Ok,
+        serialize_i8(i8) -> Self::Ok,
+        serialize_i16(i16) -> Self::Ok,
+        serialize_i32(i32) -> Self::Ok,
+        serialize_i64(i64) -> Self::Ok,
+        serialize_u8(u8) -> Self::Ok,
+        serialize_u16(u16) -> Self::Ok,
+        serialize_u32(u32) -> Self::Ok,
+        serialize_u64(u64) -> Self::Ok,
+        serialize_f32(f32) -> Self::Ok,
+        serialize_f64(f64) -> Self::Ok,
+        serialize_char(char) -> Self::Ok,
+        serialize_str(&str) -> Self::Ok,
+        serialize_bytes(&[u8]) -> Self::Ok,
+        serialize_none() -> Self::Ok,
+        serialize_unit() -> Self::Ok,
+        serialize_unit_struct(&'static str) -> Self::Ok,
+        serialize_seq(Option<usize>) -> Self::SerializeSeq,
+        serialize_tuple(usize) -> Self::SerializeTuple,
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct,
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant,
+        serialize_map(Option<usize>) -> Self::SerializeMap,
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct,
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant,
+    );
+
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        Ok(variant)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+        Err(VariantErr("枚举编码结果不是字符串".into()))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(VariantErr("枚举编码结果不是字符串".into()))
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        Err(VariantErr("枚举编码结果不是字符串".into()))
+    }
+}
+
+pub(super) fn enum_token<T: Serialize>(value: &T) -> Result<&'static str, StoreError> {
+    value
+        .serialize(UnitVariantSer)
+        .map_err(|err| StoreError::Codec(err.0))
+}
+
 pub(super) fn parse_enum<T: DeserializeOwned>(text: &str) -> Result<T, StoreError> {
-    serde_json::from_value(serde_json::Value::String(text.to_owned())).map_err(codec_err)
+    use serde::de::IntoDeserializer as _;
+    let de: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        text.into_deserializer();
+    T::deserialize(de).map_err(|err| StoreError::Codec(err.to_string()))
 }
 
 pub(super) fn as_i64(value: u64, label: &str) -> Result<i64, StoreError> {
@@ -317,6 +414,15 @@ pub(super) async fn init_or_verify_schema(conn: &mut SqliteConnection) -> Result
     init_schema_with(conn, SCHEMA).await
 }
 
+/// 为既有 v4 库补齐增量无损索引（如外置附件引用部分索引）。
+pub(super) async fn ensure_indexes(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
+    sqlx::query(CREATE_BLOB_REFS_INDEX_SQL)
+        .execute(pool)
+        .await
+        .map_err(|err| StoreError::Init(format!("初始化附件引用索引失败: {err}")))?;
+    Ok(())
+}
+
 pub(super) async fn init_schema_with(
     conn: &mut SqliteConnection,
     stmts: &[&str],
@@ -398,7 +504,7 @@ pub(super) async fn insert_prepared_event<'a>(
     session_id: Option<&'a str>,
     prepared: super::attachments::PreparedEvent,
 ) -> Result<EventEnvelope, StoreError> {
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = crate::util::now_ms();
     let result = sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
     )
@@ -428,14 +534,20 @@ pub(super) async fn write_event(
 ) -> Result<EventEnvelope, StoreError> {
     let mut prepared =
         super::attachments::encode_for_storage(pool, tracker, attachments_dir, event).await?;
-    let created_blobs = prepared.created_blobs.clone();
+    let created_blobs = std::mem::take(&mut prepared.created_blobs);
     let blob_guards = std::mem::take(&mut prepared.blob_guards);
     let res = insert_prepared_event(pool, session_id, prepared).await;
     drop(blob_guards);
     match res {
         Ok(env) => Ok(env),
         Err(err) => {
-            super::attachments::cleanup_unreferenced_blobs(pool, tracker, &created_blobs).await;
+            super::attachments::cleanup_unreferenced_blobs(
+                pool,
+                tracker,
+                attachments_dir,
+                &created_blobs,
+            )
+            .await;
             Err(err)
         }
     }

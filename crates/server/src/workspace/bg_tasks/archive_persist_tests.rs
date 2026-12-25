@@ -45,7 +45,7 @@ async fn stop_for_session_cleans_concurrent_persist_and_allows_subsequent_create
     );
     assert!(matches!(
         h.mgr.stop("s1", &created.id).await,
-        Err(WorkspaceError::NotFound(_))
+        Err(WorkspaceError::TaskNotFound(_))
     ));
     tokio::time::advance(Duration::from_millis(120)).await;
     tokio::task::yield_now().await;

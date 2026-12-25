@@ -80,6 +80,44 @@ async fn reset_busy_sessions_persists_recovery_event_in_same_transaction() -> Re
 }
 
 #[tokio::test]
+async fn reset_busy_sessions_enqueues_recovered_turn_for_fts_search() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    save_busy(&store, "s-rec", None, SessionStatus::Running).await?;
+    store
+        .append_event(
+            Some("s-rec"),
+            Event::TurnStarted {
+                turn_id: "t-rec".into(),
+                kind: mesh_protocol::TurnKind::Chat,
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s-rec"),
+            Event::TextDelta {
+                text: "CRASH_RECOVERY_INDEXED_TOKEN 异常中断前已输出正文".into(),
+            },
+        )
+        .await?;
+    // 尚未收到 TurnFinished 前无法搜到未封口回合正文。
+    assert!(
+        store
+            .search_sessions("CRASH_RECOVERY_INDEXED_TOKEN", false, Some(5))
+            .await?
+            .is_empty()
+    );
+
+    assert_eq!(store.reset_busy_sessions(777).await?, vec!["s-rec"]);
+    let hits = store
+        .search_sessions("CRASH_RECOVERY_INDEXED_TOKEN", false, Some(5))
+        .await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "s-rec");
+    Ok(())
+}
+
+#[tokio::test]
 async fn reset_busy_sessions_rolls_back_everything_when_event_write_fails() -> Result<(), StoreError>
 {
     let store = SqliteStore::open_in_memory().await?;
@@ -321,5 +359,118 @@ async fn list_session_events_range_by_types_desc_finds_latest_past_64_switches()
             ..
         }
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_session_events_range_by_types_desc_hydrates_externalized_images()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("desc-hydrate")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let (ev, expected_b64) = user_image_event(
+        "倒序查图",
+        "pic.png",
+        &[0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6],
+    );
+    let saved = store.append_event(Some("s1"), ev).await?;
+    let desc = store
+        .list_session_events_range_by_types_desc(
+            "s1",
+            Some(saved.seq),
+            Some(saved.seq),
+            &["user_message"],
+            1,
+        )
+        .await?;
+    assert_eq!(desc.len(), 1);
+    super::test_support::assert_user_image_b64(&desc[0].event, &expected_b64);
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_session_events_range_by_types_desc_union_dedups_and_skips_corrupt_rows()
+-> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let first = store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "first".into(),
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s1"),
+            Event::ThinkingDelta {
+                text: "ignored".into(),
+            },
+        )
+        .await?;
+    let mid = store
+        .append_event(Some("s1"), turn_finished_event("t1", None))
+        .await?;
+    // 在倒序多类型窗口中间插入损坏 JSON，校验 UNION ALL 去重并自动向更早序号补足页长。
+    sqlx::query(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) \
+         VALUES (1, 's1', 'text_delta', '{corrupt')",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+    let last = store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "last".into(),
+            },
+        )
+        .await?;
+
+    let types = &["text_delta", "turn_finished", "text_delta"];
+    let page1 = store
+        .list_session_events_range_by_types_desc("s1", Some(1), None, types, 2)
+        .await?;
+    assert_eq!(
+        page1.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![last.seq, mid.seq]
+    );
+    let page2 = store
+        .list_session_events_range_by_types_desc("s1", Some(1), Some(mid.seq - 1), types, 2)
+        .await?;
+    assert_eq!(
+        page2.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![first.seq]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_rejects_symlink_db_and_data_dir_before_connecting()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("open-symlink")?;
+    let victim = dir.path().join("victim.db");
+    std::fs::write(&victim, b"do-not-touch")?;
+    symlink(&victim, dir.path().join("mesh.db"))?;
+    assert!(SqliteStore::open(dir.path()).await.is_err());
+    assert_eq!(std::fs::read(&victim)?, b"do-not-touch");
+
+    let link_dir =
+        std::env::temp_dir().join(format!("mesh-sqlite-dirlink-{}", uuid::Uuid::new_v4()));
+    symlink(dir.path(), &link_dir)?;
+    let res = SqliteStore::open(&link_dir).await;
+    let _ = std::fs::remove_file(&link_dir);
+    assert!(res.is_err());
+
+    // mesh.db-journal 为软链时同样必须在建连前拒绝。
+    let journal_dir = TempDir::new("open-journal-symlink")?;
+    let journal_victim = journal_dir.path().join("victim.journal");
+    std::fs::write(&journal_victim, b"keep")?;
+    symlink(&journal_victim, journal_dir.path().join("mesh.db-journal"))?;
+    assert!(SqliteStore::open(journal_dir.path()).await.is_err());
+    assert_eq!(std::fs::read(&journal_victim)?, b"keep");
     Ok(())
 }

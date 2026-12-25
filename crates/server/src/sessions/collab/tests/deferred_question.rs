@@ -107,7 +107,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
 
     // 3. 驱动重建失败时不得提前丢弃待回答提问；恢复后父代答完成可被按轮读取与合并续跑承接。
     if let Some(live) = h.manager.lives.lock().await.get(&child_id).cloned() {
-        let _ = live.force_stop().await;
+        live.force_stop().await;
     }
     h.fail_open.store(true, Ordering::SeqCst);
     assert!(
@@ -465,7 +465,7 @@ async fn cold_launch_failure_preserves_deferred_question_and_refreshes_pending_s
 
     // 3. 卸载驱动触发冷启动，模拟后台拉起失败：绝不提前广播 QuestionResolved，且恢复后保留 pending_summary。
     if let Some(live) = h.manager.lives.lock().await.get(&s.id).cloned() {
-        let _ = live.force_stop().await;
+        live.force_stop().await;
     }
     h.fail_open.store(true, Ordering::SeqCst);
     let (queued, _) = h

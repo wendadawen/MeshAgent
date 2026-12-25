@@ -19,7 +19,7 @@ async fn queue(h: &CollabHarness, sid: &str, text: &str) -> TestResult<String> {
 }
 
 #[tokio::test]
-async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() -> TestResult {
+async fn committed_promotion_failure_holds_remaining_queues_until_resumed() -> TestResult {
     let h = setup().await?;
     let (sid, _) = create_parent_and_child(&h, "子会话").await?;
     let mut rx = block(&h, &sid).await?;
@@ -31,13 +31,25 @@ async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() ->
             .await?
     );
     h.manager.promote_queued_message(&sid, &id).await?;
-    for (expected_ok, expected_stop) in
-        [(false, true), (false, false), (true, false), (true, false)]
-    {
+    for (expected_ok, expected_stop) in [(false, true), (false, false)] {
         let env = wait_turn_finished(&mut rx, &sid, None).await?;
         assert!(
             matches!(env.event, Event::TurnFinished {ok, interrupted, ..} if (ok, interrupted) == (expected_ok, expected_stop))
         );
+    }
+    // 驱动不可用类启动失败必须立即搁置剩余用户与系统队列、摘除死驱动，绝不连环烧光队列。
+    let held = h.manager.get_session_detail(&sid, None).await?;
+    assert!(held.queue_held);
+    assert_eq!(held.queue.len(), 1);
+    assert_eq!(held.queue[0].text, "普通排队");
+    assert!(h.manager.driver_of(&sid).await.is_none());
+    assert_eq!(*h.sent.lock().await, ["[BLOCK]", "[LAUNCH_ERR]"]);
+
+    // 用户显式恢复队列后，不重放已提交的 [LAUNCH_ERR]，顺序执行剩余普通排队（带断流恢复）与系统提醒。
+    h.manager.resume_queue(&sid).await?;
+    for _ in 0..2 {
+        let env = wait_turn_finished(&mut rx, &sid, None).await?;
+        assert!(matches!(env.event, Event::TurnFinished { ok: true, .. }));
     }
     let sent = h.sent.lock().await;
     assert_eq!(sent.len(), 4);
@@ -52,7 +64,15 @@ async fn committed_promotion_failure_is_not_replayed_and_drains_both_queues() ->
     drop(sent);
     let page = h.manager.get_session_detail(&sid, None).await?;
     assert!(page.queue.is_empty());
-    assert_eq!(page.events.iter().filter(|env| matches!(&env.event, Event::UserMessage { text, .. } if text == "[LAUNCH_ERR]")).count(), 1);
+    assert_eq!(
+        page.events
+            .iter()
+            .filter(
+                |env| matches!(&env.event, Event::UserMessage { text, .. } if text == "[LAUNCH_ERR]")
+            )
+            .count(),
+        1
+    );
     Ok(())
 }
 
@@ -382,6 +402,10 @@ async fn restore_parent_skips_zero_turn_orphan_child_and_archive_owned_child_han
         .await?
         .ok_or("缺少中断轮次")?;
     assert_eq!(run_row.status, CollabTurnStatus::Interrupted);
+    assert!(
+        run_row.end_seq.is_some(),
+        "闭合运行中协作轮次必须回填 end_seq"
+    );
     assert!(run_row.handled_at.is_some());
     assert!(
         h.store

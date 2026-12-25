@@ -12,6 +12,112 @@ use uuid::Uuid;
 /// 数据目录单实例独占锁文件名（禁止多个 Hub 实例并发读写同一数据库与会话状态）。
 pub const HUB_LOCK_FILE: &str = "hub.lock";
 
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: Option<i32> = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        Some(0o400_000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0o100_000)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        )
+    )))]
+    {
+        None
+    }
+};
+
+/// 在 Unix 上为 `OpenOptions` 附加 `O_NOFOLLOW`，从内核打开阶段阻断末级符号链接跟随。
+pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    if let Some(flag) = O_NOFOLLOW_FLAG {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(flag);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+/// 直接基于已打开文件句柄收紧权限至 `0o600`（Unix `fchmod`），避免按路径 `chmod` 的竞态窗口。
+pub(crate) fn tighten_open_file(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// 以只读且禁止跟随末级符号链接的方式打开普通文件，并复核已打开句柄确为普通文件。
+pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
+    verify_regular_file_or_missing(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_no_follow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("路径不是普通文件: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// 数据目录单实例独占文件锁句柄；释放时显式解锁并关闭句柄，不删除锁文件以避免 Unix `flock` inode 竞态。
 pub(crate) struct DataDirLock {
     file: File,
@@ -27,7 +133,7 @@ impl Drop for DataDirLock {
 pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
     ensure_private_dir(data_dir).map_err(|err| format!("创建私有数据目录失败: {err}"))?;
     let lock_path = data_dir.join(HUB_LOCK_FILE);
-    verify_not_symlink_if_exists(&lock_path)
+    verify_regular_file_or_missing(&lock_path)
         .map_err(|err| format!("校验数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -36,12 +142,25 @@ pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, Stri
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    apply_no_follow(&mut options);
     let mut file = options
         .open(&lock_path)
         .map_err(|err| format!("打开数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "读取数据目录实例锁元数据失败（{}）: {err}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "数据目录实例锁不是普通文件（{}）",
+            lock_path.display()
+        ));
+    }
     match file.try_lock() {
         Ok(()) => {
-            let _ = tighten_private_file(&lock_path);
+            let _ = tighten_open_file(&file);
             let _ = file.set_len(0);
             let _ = file.seek(SeekFrom::Start(0));
             let _ = writeln!(file, "{}", std::process::id());
@@ -143,7 +262,7 @@ pub fn precreate_private_file(path: &Path) -> io::Result<()> {
         return tighten_private_file(path);
     }
     match open_private_new(path) {
-        Ok(_) => tighten_private_file(path),
+        Ok(file) => tighten_open_file(&file),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => tighten_private_file(path),
         Err(err) => Err(err),
     }
@@ -151,7 +270,7 @@ pub fn precreate_private_file(path: &Path) -> io::Result<()> {
 
 /// 以 `0600` 唯一临时文件写入并原子 `rename` 覆盖目标文件（绝不覆盖软链或非普通文件）。
 pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
-    verify_not_symlink_if_exists(target)?;
+    verify_regular_file_or_missing(target)?;
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标文件缺少父目录"))?;
@@ -162,11 +281,7 @@ pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
     let tmp_path = parent.join(format!(".{stem}.{}.tmp", Uuid::new_v4().simple()));
     let write_res = (|| -> io::Result<()> {
         let mut file = open_private_new(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+        tighten_open_file(&file)?;
         file.write_all(payload)?;
         file.flush()?;
         file.sync_all()?;
@@ -204,16 +319,17 @@ pub fn remove_verified_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn verify_not_symlink_if_exists(target: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(io::Error::new(
+/// 校验目标路径若存在则必须为非软链的普通文件；存在返回 `Ok(true)`，不存在返回 `Ok(false)`。
+pub fn verify_regular_file_or_missing(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "写入目标为符号链接或非普通文件",
-        ));
+            format!("路径为符号链接或非普通文件: {}", path.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
-    Ok(())
 }
 
 fn sync_parent_dir(dir: &Path) {
@@ -226,14 +342,15 @@ fn sync_parent_dir(dir: &Path) {
 }
 
 fn create_dir_atomic(dir: &Path, private: bool) -> io::Result<()> {
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    #[cfg(not(unix))]
-    let _ = private;
     match builder.create(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -243,6 +360,9 @@ fn create_dir_atomic(dir: &Path, private: bool) -> io::Result<()> {
                     io::ErrorKind::InvalidData,
                     format!("路径为符号链接或非目录: {}", dir.display()),
                 ));
+            }
+            if private {
+                restrict_verified_dir_mode(dir)?;
             }
             Ok(())
         }
@@ -275,11 +395,10 @@ fn restrict_verified_dir_mode(_dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn open_private_new(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    apply_no_follow(&mut options);
+    options.open(path)
 }
 
 #[cfg(not(unix))]
@@ -327,7 +446,22 @@ mod tests {
         assert!(write_private_atomic(&link, b"bad").is_err());
         assert!(tighten_private_file(&link).is_err());
         assert!(remove_verified_file(&link).is_err());
+        assert!(open_regular_readonly(&link).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"orig");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_atomic_tightens_preexisting_loose_private_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("mesh-fsutil-mode-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        create_dir_atomic(&dir, true).unwrap();
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,177 +1,27 @@
-//! 单条连接的握手、心跳、并发指令分发、实时踢下线与按序号补齐的事件推送。
+//! 单条连接的主循环：心跳、并发指令分发、实时踢下线与按序号补齐的事件推送（握手见 `stream_handshake.rs`）。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, Reply,
-    RpcResult, ServerFrame, ServerInfo,
+    ClientFrame, Command, ErrorCode, ErrorPayload, EventEnvelope, Reply, RpcResult, ServerFrame,
 };
 use mesh_transport::Channel;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
+use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake};
 use crate::gateway::stream_sync::{
-    CatchupPage, ChildSessionCache, OutboundWriter, SendState, VisibleLatest, control_events,
-    is_stream_body_event, read_hello, reject, request_id, visible_latest_seq, wait_revoked,
+    CatchupPage, ChildSessionCache, OutboundWriter, SendState, control_events,
+    is_stream_body_event, reject, wait_revoked,
 };
 
-/// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
-const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
-const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
 const MAX_INFLIGHT_RPCS: usize = 64;
-
-struct Handshake {
-    principal: Option<Principal>,
-    unauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    revocations: broadcast::Receiver<String>,
-    events: Option<broadcast::Receiver<EventEnvelope>>,
-    ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
-    welcome: ServerFrame,
-    sync: SyncCursor,
-    child_cache: ChildSessionCache,
-}
-
-async fn handshake(
-    channel: &dyn Channel,
-    peer: &str,
-    state: &Arc<AppState>,
-) -> Result<Handshake, Option<ErrorPayload>> {
-    // 预握手槽仅覆盖 read_hello 读帧阶段，读完即释放，绝不在鉴权或查库期间阻塞正常 Link 登录。
-    let (protocol_version, hello_token, since_seq) = {
-        let _pre_hello_permit = Arc::clone(&state.pre_hello_conns)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Some(ErrorPayload::new(
-                    ErrorCode::RateLimited,
-                    "握手并发连接已达上限，请稍后重试",
-                ))
-            })?;
-        read_hello(channel).await.map_err(Some)?
-    };
-    if protocol_version != PROTOCOL_VERSION {
-        let detail = format!("Hub {PROTOCOL_VERSION}，Link {protocol_version}");
-        return Err(Some(ErrorPayload::new(ErrorCode::ProtocolMismatch, detail)));
-    }
-
-    // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
-    let revocations = state.auth.subscribe_revocations();
-    let mut unauth_permit = None;
-    let principal = if let Some(token) = hello_token.as_deref() {
-        let principal = state
-            .auth
-            .authenticate(peer, token)
-            .await
-            .map_err(|err| Some(err.into()))?;
-        if let Err(err) = channel.unlock_large_frames().await {
-            tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
-            return Err(None);
-        }
-        Some(principal)
-    } else {
-        let permit = Arc::clone(&state.unauth_conns)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Some(ErrorPayload::new(
-                    ErrorCode::RateLimited,
-                    "未认证配对连接数已达上限，请稍后重试",
-                ))
-            })?;
-        unauth_permit = Some(permit);
-        None
-    };
-
-    let events = principal.as_ref().map(|_| state.sessions.subscribe());
-    let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
-    let mut child_cache = ChildSessionCache::default();
-    let (server, raw_seq, visible_seq, visible_exhausted, link) =
-        if let Some(auth_principal) = principal.as_ref() {
-            let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
-            let (visible_seq, visible_exhausted) =
-                match visible_latest_seq(state, &mut child_cache, raw_seq)
-                    .await
-                    .map_err(|e| Some(e.into()))?
-                {
-                    VisibleLatest::Seq(seq) => (seq, false),
-                    VisibleLatest::Exhausted => (raw_seq, true),
-                };
-            let link = state
-                .auth
-                .link(&auth_principal.link_id)
-                .await
-                .map_err(|e| Some(e.into()))?;
-            (
-                state.server_info().await,
-                raw_seq,
-                visible_seq,
-                visible_exhausted,
-                Some(link),
-            )
-        } else {
-            // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
-            (
-                ServerInfo {
-                    node_id: String::new(),
-                    name: String::new(),
-                    version: state.meta.version.clone(),
-                    platform: String::new(),
-                    data_dir: String::new(),
-                    log_path: String::new(),
-                },
-                0,
-                0,
-                false,
-                None,
-            )
-        };
-    let sync = match (principal.is_some(), since_seq) {
-        (true, Some(_)) if visible_exhausted => SyncCursor {
-            last_sent: raw_seq,
-            catchup_until: Some(raw_seq),
-            initial_raw_seq: Some(raw_seq),
-            force_resync: true,
-        },
-        (true, Some(since)) if since < visible_seq => SyncCursor {
-            last_sent: since,
-            catchup_until: Some(visible_seq),
-            initial_raw_seq: Some(raw_seq),
-            force_resync: false,
-        },
-        (true, Some(since)) if since > raw_seq => SyncCursor {
-            last_sent: raw_seq,
-            catchup_until: Some(visible_seq),
-            initial_raw_seq: Some(raw_seq),
-            force_resync: true,
-        },
-        (true, _) => SyncCursor {
-            last_sent: raw_seq,
-            catchup_until: None,
-            initial_raw_seq: None,
-            force_resync: false,
-        },
-        (false, _) => SyncCursor::default(),
-    };
-    Ok(Handshake {
-        principal,
-        unauth_permit,
-        revocations,
-        events,
-        ephemeral,
-        welcome: ServerFrame::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            server,
-            latest_seq: visible_seq,
-            link,
-        },
-        sync,
-        child_cache,
-    })
-}
 
 /// 处理一条传输通道的完整生命周期。
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
@@ -235,14 +85,6 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let _ = channel.close().await;
 }
 
-#[derive(Default)]
-struct SyncCursor {
-    last_sent: u64,
-    catchup_until: Option<u64>,
-    initial_raw_seq: Option<u64>,
-    force_resync: bool,
-}
-
 struct Connection<'a> {
     conn_id: uuid::Uuid,
     channel: &'a Arc<dyn Channel>,
@@ -274,13 +116,9 @@ async fn run_loop(
     // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
-    let unauth_deadline = principal
-        .is_none()
-        .then(|| tokio::time::Instant::now() + UNAUTH_CONN_TTL);
+    let mut unauth = UnauthGuard::new(principal.is_some());
     // 显式读空闲截止时刻：仅收到对端入站帧时顺延，防止高频出站事件掩盖半开僵尸连接。
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
-    let mut unauth_frames: u8 = 0;
-    let mut unauth_requests: u8 = 0;
     let mut controls = std::collections::VecDeque::new();
     let mut prefer_sync = false;
     let mut frames_enabled = false;
@@ -323,7 +161,7 @@ async fn run_loop(
                 break;
             }
             _ = writer.closed() => break,
-            _ = wait_unauth_deadline(unauth_deadline) => {
+            _ = unauth.wait_deadline() => {
                 writer.reject_and_close(ErrorCode::Timeout.into()).await;
                 break;
             }
@@ -340,56 +178,14 @@ async fn run_loop(
                     }
                     Ok(None) | Err(_) => break,
                 };
-                if principal.is_none() {
-                    if bytes.len() > UNAUTH_MAX_FRAME_BYTES {
-                        tracing::warn!("未认证连接发送超大帧，已断开");
-                        break;
-                    }
-                    // 未认证连接全生命周期至多允许 3 帧（覆盖单次配对请求与建连首探心跳），杜绝刷帧滥用。
-                    unauth_frames = unauth_frames.saturating_add(1);
-                    if unauth_frames > 3 {
-                        writer.reject_and_close(ErrorCode::Unauthorized.into()).await;
-                        break;
-                    }
-                }
-                let frame = match serde_json::from_slice::<ClientFrame>(&bytes) {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        if principal.is_some()
-                            && let Some(id) = request_id(&bytes)
-                        {
-                            tracing::warn!("不支持的指令: {err}");
-                            let result = RpcResult::Err(ErrorPayload::new(
-                                ErrorCode::Unsupported,
-                                err.to_string(),
-                            ));
-                            if matches!(
-                                writer.try_send_control(ServerFrame::Response { id, result }),
-                                SendState::Sent
-                            ) {
-                                continue;
-                            }
-                        } else {
-                            tracing::warn!("无法解析的帧，断开连接: {err}");
+                match unauth.decode_frame(&bytes, writer).await {
+                    Ok(Some(frame)) => {
+                        if !handle_client(&conn, frame).await {
+                            break;
                         }
-                        break;
                     }
-                };
-                if principal.is_none() {
-                    match frame {
-                        ClientFrame::Request { .. } => {
-                            unauth_requests = unauth_requests.saturating_add(1);
-                            if unauth_requests > 1 {
-                                writer.reject_and_close(ErrorCode::Unauthorized.into()).await;
-                                break;
-                            }
-                        }
-                        ClientFrame::Hello { .. } => break,
-                        ClientFrame::Heartbeat { .. } => {}
-                    }
-                }
-                if !handle_client(&conn, frame) {
-                    break;
+                    Ok(None) => continue,
+                    Err(()) => break,
                 }
             }
             alive = writer.wait_data_capacity(), if !can_send_data => {
@@ -425,14 +221,7 @@ async fn run_loop(
                 if !alive {
                     break;
                 }
-                sync.last_sent = cursor;
-                if done || sync.catchup_until.is_some_and(|target| sync.last_sent >= target) {
-                    if let Some(raw) = sync.initial_raw_seq.take() {
-                        sync.last_sent = sync.last_sent.max(raw);
-                    }
-                    catchup = CatchupPage::default();
-                    sync.catchup_until = None;
-                }
+                settle_catchup_step(&mut catchup, &mut sync, cursor, done);
             }
             event = next_broadcast(&mut events), if !catching_up && can_send_data => {
                 prefer_sync = false;
@@ -462,18 +251,7 @@ async fn run_loop(
                             sync.last_sent = seq;
                             continue;
                         }
-                        if let mesh_protocol::Event::TurnFinished {
-                            ok: true,
-                            interrupted: false,
-                            ref mut suppress_notify,
-                            ..
-                        } = envelope.event
-                            && state
-                                .focus
-                                .has_other_desktop_viewing(conn.conn_id, envelope.session_id.as_deref())
-                        {
-                            *suppress_notify = true;
-                        }
+                        state.focus.apply_suppress_notify(conn.conn_id, &mut envelope);
                         match writer.try_send_data(ServerFrame::Event { envelope }) {
                             SendState::Sent => sync.last_sent = seq,
                             SendState::Full => sync.catchup_until = Some(seq),
@@ -481,7 +259,9 @@ async fn run_loop(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "客户端事件通道滞后，转为数据库交错补齐");
+                        tracing::debug!(skipped, "客户端事件通道滞后，重置订阅并转为数据库交错补齐");
+                        // 先重置广播游标再查 latest_seq，避免补齐结束后再次 Lagged 或拷贝过期事件。
+                        events = Some(state.sessions.subscribe());
                         match state.store.latest_seq().await {
                             Ok(latest) => sync.catchup_until = Some(latest),
                             Err(err) => {
@@ -498,27 +278,10 @@ async fn run_loop(
     }
 }
 
-fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
+async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
         ClientFrame::Request { id, command } => {
-            // SetFocus 立即同步生效，确保严格早于同连接后续 GetSession 与下一条实时广播，消除切会话丢帧竞态。
-            if conn.principal.is_some()
-                && let Command::SetFocus {
-                    ref session_id,
-                    active,
-                    desktop,
-                    ref stream,
-                } = command
-            {
-                conn.state.focus.set(
-                    conn.conn_id,
-                    session_id.clone(),
-                    active,
-                    desktop,
-                    stream.clone(),
-                );
-            }
             let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
                     ErrorCode::RateLimited,
@@ -530,6 +293,29 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
                     SendState::Sent
                 );
             };
+            // `SetFocus` 仅在限流与未撤销校验通过后，由连接主循环按序生效并回包，
+            // 彻底消除异步并发乱序覆写与限流/撤销请求的预污染。
+            if let Command::SetFocus {
+                session_id,
+                active,
+                desktop,
+                stream,
+            } = command
+            {
+                let result = match conn.principal.as_ref() {
+                    Some(principal) => match conn.state.auth.link(&principal.link_id).await {
+                        Ok(_) => {
+                            conn.state
+                                .focus
+                                .set(conn.conn_id, session_id, active, desktop, stream);
+                            router::ok(Reply::Ok)
+                        }
+                        Err(err) => router::fail(err),
+                    },
+                    None => router::fail(ErrorCode::Unauthorized),
+                };
+                return send_inline_reply(conn, id, result, permit);
+            }
             let writer = conn.writer.clone();
             let conn_id = conn.conn_id;
             let peer = conn.peer.to_owned();
@@ -568,10 +354,57 @@ fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     }
 }
 
-async fn wait_unauth_deadline(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
+/// 同步生效的指令优先无阻塞回包；数据队列满时转交独立任务等待，绝不卡死主循环。
+fn send_inline_reply(
+    conn: &Connection<'_>,
+    id: u64,
+    result: RpcResult,
+    permit: OwnedSemaphorePermit,
+) -> bool {
+    let frame = ServerFrame::Response { id, result };
+    match conn.writer.try_send_data(frame.clone()) {
+        SendState::Sent => true,
+        SendState::Closed => false,
+        SendState::Full => {
+            let writer = conn.writer.clone();
+            let mut cancel = conn.cancel_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let sent = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return,
+                    sent = writer.send_data(frame) => sent,
+                };
+                if !sent {
+                    tracing::warn!(id, "发送请求响应失败，关闭连接");
+                    writer.abort();
+                }
+            });
+            true
+        }
+    }
+}
+
+/// 结算单步补齐结果：仅在真正完成且无待下发 `StreamResync` 时重置补齐页，
+/// 避免 `force_resync` 遇到 `data_tx` 满槽返回 `done = false` 时被 `last_sent >= target` 误清空。
+fn settle_catchup_step(
+    catchup: &mut CatchupPage<'_>,
+    sync: &mut SyncCursor,
+    cursor: u64,
+    done: bool,
+) {
+    sync.last_sent = cursor;
+    if done
+        || (!catchup.has_pending_resync()
+            && sync
+                .catchup_until
+                .is_some_and(|target| sync.last_sent >= target))
+    {
+        if let Some(raw) = sync.initial_raw_seq.take() {
+            sync.last_sent = sync.last_sent.max(raw);
+        }
+        *catchup = CatchupPage::default();
+        sync.catchup_until = None;
     }
 }
 

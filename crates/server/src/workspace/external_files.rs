@@ -1,6 +1,6 @@
 //! 全机只读文件预览路径工具：已配对用户可自由浏览宿主机任意用户文件，仅屏蔽 Hub 自身内部运行态与密钥目录。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::workspace::traits::WorkspaceError;
 
@@ -61,14 +61,79 @@ fn join_slash_segments(base: &Path, rel: &str) -> PathBuf {
         .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
 }
 
-fn to_slash_string(path: &Path) -> String {
-    normalize_display_path(path)
+/// 词法归一化路径：剥离扩展长度前缀并折叠 `.`、多余分隔符与 `..`（绝不触碰文件系统）；
+/// Windows 模式下额外剥离每段 NTFS ADS（如 `::$DATA`）以及尾随 `.` 与 ASCII 空格（如 `browser-profile.`、`.. `）。
+fn lexical_normalize_for_policy(path: &Path, strip_win_trailing: bool) -> PathBuf {
+    let stripped = strip_verbatim_prefix(&path.to_string_lossy());
+    let source = if strip_win_trailing {
+        stripped.replace('\\', "/")
+    } else {
+        stripped
+    };
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    let pop_parent = |out: &mut PathBuf, normal_depth: &mut usize, has_root: bool| {
+        if *normal_depth > 0 {
+            out.pop();
+            *normal_depth -= 1;
+        } else if !has_root {
+            out.push("..");
+        }
+    };
+    for comp in Path::new(&source).components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => pop_parent(&mut out, &mut normal_depth, has_root),
+            Component::Normal(seg) => {
+                if strip_win_trailing && let Some(s) = seg.to_str() {
+                    let is_drive = out.as_os_str().is_empty()
+                        && s.len() == 2
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':';
+                    if !is_drive {
+                        let base = s.split(':').next().unwrap_or(s);
+                        let no_space = base.trim_end_matches(' ');
+                        if no_space == "." {
+                            continue;
+                        }
+                        if no_space == ".." {
+                            pop_parent(&mut out, &mut normal_depth, has_root);
+                            continue;
+                        }
+                        let trimmed = no_space.trim_end_matches(['.', ' ']);
+                        if !trimmed.is_empty() {
+                            out.push(trimmed);
+                            normal_depth += 1;
+                            continue;
+                        }
+                    }
+                }
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub(in crate::workspace) fn lexical_normalize(path: &Path) -> PathBuf {
+    lexical_normalize_for_policy(path, cfg!(windows))
 }
 
 /// 跨大小写不敏感文件系统（macOS/Windows）安全的路径前缀判断。
-fn path_starts_with_safe(path: &Path, prefix: &Path) -> bool {
-    let p = to_slash_string(path);
-    let pre = to_slash_string(prefix);
+pub(in crate::workspace) fn path_starts_with_safe(path: &Path, prefix: &Path) -> bool {
+    let p = normalize_display_path(path);
+    let pre = normalize_display_path(prefix);
     let pre = pre.trim_end_matches('/');
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         let pl = p.to_ascii_lowercase();
@@ -106,9 +171,9 @@ impl PathPolicy {
         let mut data_roots = Vec::new();
         if !data_dir.as_os_str().is_empty() {
             if let Ok(canon) = std::fs::canonicalize(data_dir) {
-                data_roots.push(canon);
+                data_roots.push(lexical_normalize(&canon));
             }
-            let raw = data_dir.to_owned();
+            let raw = lexical_normalize(data_dir);
             if !data_roots.iter().any(|existing| existing == &raw) {
                 data_roots.push(raw);
             }
@@ -116,26 +181,43 @@ impl PathPolicy {
         Self { data_roots }
     }
 
-    pub fn is_sensitive_before_canonicalize(&self, requested_path: &Path) -> bool {
-        self.is_sensitive(requested_path)
+    /// 判断给定目录是否与 Hub `data_dir` 重叠（互为前缀或相同目录）。
+    pub(in crate::workspace) fn overlaps_data_dir(&self, dir: &Path) -> bool {
+        if self.data_roots.is_empty() {
+            return false;
+        }
+        let mut candidates = vec![lexical_normalize(dir)];
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            let norm = lexical_normalize(&canon);
+            if !candidates.iter().any(|existing| existing == &norm) {
+                candidates.push(norm);
+            }
+        }
+        self.data_roots.iter().any(|data_root| {
+            candidates.iter().any(|dir_norm| {
+                path_starts_with_safe(dir_norm, data_root)
+                    || path_starts_with_safe(data_root, dir_norm)
+            })
+        })
     }
 
     pub fn is_sensitive(&self, target_path: &Path) -> bool {
         if target_path.to_str().is_none() {
             return true;
         }
+        let normalized = lexical_normalize(target_path);
         self.data_roots
             .iter()
-            .any(|root| is_hub_internal_under(target_path, root))
+            .any(|root| is_hub_internal_under(&normalized, root))
     }
 }
 
 fn is_hub_internal_under(target_path: &Path, data_root: &Path) -> bool {
     for sub in [
         "secrets",
-        "bg-tokens",
         "runtime",
         "browser-profile",
+        "browser-output",
         "attachments",
     ] {
         if path_starts_with_safe(target_path, &data_root.join(sub)) {
@@ -149,11 +231,24 @@ fn is_hub_internal_under(target_path: &Path, data_root: &Path) -> bool {
         && let Some(name) = target_path.file_name().and_then(|n| n.to_str())
     {
         let lower = name.to_ascii_lowercase();
+        let is_top_level = target_path.components().count() == data_root.components().count() + 1;
+        if is_top_level
+            && lower.starts_with('.')
+            && (lower.ends_with(".tmp")
+                || lower.starts_with(".server.")
+                || lower.starts_with(".pairing.")
+                || lower.starts_with(".hub.")
+                || lower.starts_with(".mesh."))
+        {
+            return true;
+        }
         return lower.ends_with(".db")
             || lower.ends_with(".db-wal")
             || lower.ends_with(".db-shm")
             || lower.ends_with(".db-journal")
             || lower.ends_with(".key")
+            || lower.ends_with(".token")
+            || lower == crate::fs_util::HUB_LOCK_FILE
             || lower == "server.json"
             || lower == "pairing.code"
             || lower == "server.log"

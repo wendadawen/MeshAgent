@@ -1,5 +1,7 @@
 //! 冷启动窗口与续跑失败回归：切模型不误杀刚发的消息、入库前失败不卡死队列与驱动回收、忙态入队先清暂停。
 
+use std::sync::atomic::AtomicBool;
+
 use tokio::sync::Notify;
 
 use super::extra::mock_params;
@@ -201,5 +203,115 @@ async fn launch_obsolete_retries_on_mcp_dirty_cwd_external_id_and_fails_fast_on_
     assert!(m.driver_of(&sid).await.is_none());
     assert!(log.lock().await.is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_dirty_driver_exit_during_cold_launch_never_kills_new_turn() -> TestResult {
+    let (hub, (entered, release), opens, log) = gated_open_hub("cold-stale").await?;
+    let m = &hub.manager;
+    let sid = m
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?
+        .id;
+    let mut rx = m.subscribe();
+
+    m.send_message(&sid, "首轮热启", Vec::new(), false).await?;
+    entered.notified().await;
+    release.notify_one();
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    let live = m.live_for(&sid).await?;
+    let gen_before = {
+        let mut st = live.inner.lock().await;
+        st.mcp_dirty = true;
+        assert!(st.driver.is_some());
+        st.driver_gen
+    };
+
+    // 标脏后发新消息进入冷启动：reserve_turn 提交时即原子摘除旧驱动并递增 driver_gen。
+    m.send_message(&sid, "冷启动新消息", Vec::new(), false)
+        .await?;
+    entered.notified().await;
+    let gen_cold = {
+        let st = live.inner.lock().await;
+        assert!(st.cold_launching());
+        assert!(st.driver.is_none(), "冷启动占位提交时必须同步摘除旧脏驱动");
+        assert!(!st.session.process_alive);
+        assert!(st.driver_gen > gen_before);
+        st.driver_gen
+    };
+
+    // 1) 旧代次事件泵退出：被 driver_gen 拦截，绝不误杀新冷启动轮次。
+    let (tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
+    drop(tx1);
+    crate::sessions::pump::run_pump(rx1, m.engine.clone(), Arc::clone(&live), gen_before, None)
+        .await;
+    // 2) 即使同代次发生关闭回调：on_driver_closed 的 !cold_launching() 兜底同样绝不误杀。
+    let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+    drop(tx2);
+    crate::sessions::pump::run_pump(rx2, m.engine.clone(), Arc::clone(&live), gen_cold, None).await;
+    assert_eq!(m.get_session(&sid).await?.status, SessionStatus::Running);
+
+    release.notify_one();
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert_eq!(opens.lock().await.len(), 2);
+    assert_eq!(*log.lock().await, ["首轮热启", "冷启动新消息"]);
+    assert_eq!(m.get_session(&sid).await?.status, SessionStatus::Idle);
+    m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fail_committed_launch_detaches_stuck_alive_driver_on_process_error() -> TestResult {
+    let fail_send = Arc::new(AtomicBool::new(false));
+    let drv = Arc::new(FakeDriver::from_config(FakeDriverConfig {
+        delegate_mock: true,
+        fail_send: Arc::clone(&fail_send),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    }));
+    let hub = TestHub::with_drivers("stuck-drv", vec![drv]).await?;
+    let m = &hub.manager;
+    let sid = m
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?
+        .id;
+    let mut rx = m.subscribe();
+
+    m.send_message(&sid, "ok-1", Vec::new(), false).await?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let alive_driver = m.driver_of(&sid).await.ok_or("缺少存活驱动")?;
+    assert!(alive_driver.process_status().await.alive);
+
+    // 模拟驱动进程仍存活但 send_turn 报 Process/Unavailable：必须立即分离卡死驱动，下轮可重建恢复。
+    fail_send.store(true, Ordering::SeqCst);
+    assert!(
+        m.send_message(&sid, "stuck-send", Vec::new(), false)
+            .await
+            .is_err()
+    );
+    assert!(
+        m.driver_of(&sid).await.is_none(),
+        "Process/Unavailable 启动失败必须分离卡死驱动"
+    );
+    assert!(!m.get_session(&sid).await?.process_alive);
+
+    fail_send.store(false, Ordering::SeqCst);
+    m.send_message(&sid, "ok-2", Vec::new(), false).await?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert_eq!(m.get_session(&sid).await?.status, SessionStatus::Idle);
+    m.shutdown_all().await;
     Ok(())
 }

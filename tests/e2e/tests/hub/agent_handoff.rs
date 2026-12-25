@@ -1,15 +1,15 @@
 //! 第 3 阶段端到端测试：会话中途切换 Agent（不注入复杂历史转录正文）+ 厂商额度来源。
 
 use crate::common::{
-    EVENT_TIMEOUT, Running, TempDir, rpc_expect, send_text, session_cmd, wait_for_event,
+    EVENT_TIMEOUT, Running, rpc_expect, send_text, session_cmd, temp_dir, wait_for_event,
     wait_turn_ok,
 };
 use mesh_protocol::{Command, Event, ModelSelection, ProviderKind, Reply};
 
 #[tokio::test]
 async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
-    let data = TempDir::create()?;
-    let running = Running::boot(data.path()).await?;
+    let data = temp_dir()?;
+    let mut running = Running::boot(data.path()).await?;
 
     let (pool, mut events) = running.connect("e2e-p3").await?;
 
@@ -85,5 +85,6 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
     assert!(qm.buckets.is_empty(), "缺少厂商额度时不应拼接本机统计");
 
     let _ = pool.disconnect("e2e-p3").await;
+    running.shutdown_async().await;
     Ok(())
 }

@@ -9,9 +9,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
+use crate::team::payload_cap::{
+    MAX_TOOL_JSON_BYTES, bound_list_children_payload, bound_read_child_payload,
+};
 use crate::team::{TeamCoordinator, compact_inline};
+use crate::util::truncate_utf8_tail;
 use crate::workspace::bg_tasks::guard::{
-    DEFAULT_MCP_OUTPUT_MAX_BYTES, truncate_utf8_tail, validate_request_id, with_next_hint,
+    DEFAULT_MCP_OUTPUT_MAX_BYTES, validate_request_id, with_next_hint,
 };
 
 const DEFAULT_TITLE_CHARS: usize = 24;
@@ -165,7 +169,7 @@ async fn handle_list_children(
             })
         })
         .collect();
-    Ok(json!({ "children": items }))
+    Ok(bound_list_children_payload(items, MAX_TOOL_JSON_BYTES))
 }
 
 async fn handle_spawn_child(
@@ -224,7 +228,7 @@ async fn handle_spawn_child(
         args.get("fast").and_then(Value::as_bool).unwrap_or(false),
         args.get("thinking")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(model_info.default_thinking),
         optional_str(args, "context_tier").map(str::to_owned),
         true,
     );
@@ -384,17 +388,20 @@ async fn handle_read_child(
         })
         .collect();
 
-    Ok(json!({
-        "child_id": output.turn.child_id,
-        "turn_id": output.turn.turn_id,
-        "round": output.turn.round,
-        "status": output.turn.status,
-        "handled": handled,
-        "text": bounded_text,
-        "truncated": output.truncated || byte_truncated,
-        "error": output.error,
-        "pending_questions": pending_questions,
-    }))
+    Ok(bound_read_child_payload(
+        json!({
+            "child_id": output.turn.child_id,
+            "turn_id": output.turn.turn_id,
+            "round": output.turn.round,
+            "status": output.turn.status,
+            "handled": handled,
+            "text": bounded_text,
+            "truncated": output.truncated || byte_truncated,
+            "error": output.error,
+            "pending_questions": pending_questions,
+        }),
+        MAX_TOOL_JSON_BYTES,
+    ))
 }
 
 async fn handle_stop_child(

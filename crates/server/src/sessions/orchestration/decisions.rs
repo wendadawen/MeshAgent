@@ -1,0 +1,354 @@
+//! 审批与提问裁决及升级：支持人工审批纠偏、父代答异步提问锁外探测与待父请求升级。
+
+use mesh_protocol::{
+    ApprovalDecision, DecisionActor, Event, ProviderKind, SessionStatus, TurnKind,
+};
+use uuid::Uuid;
+
+use crate::sessions::SessionError;
+use crate::sessions::live::{is_busy, provider_err};
+use crate::sessions::manager::SessionManager;
+use crate::sessions::turn::{
+    LaunchMode, TurnSpec, enqueue, launch_turn, launch_turn_as, try_steer,
+};
+use crate::util::now_ms;
+
+impl SessionManager {
+    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决）；拒绝时若附带简短说明，原子转为纠偏指令。
+    pub async fn respond_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> Result<(), SessionError> {
+        let live = self.live_for(session_id).await?;
+        live.touch().await;
+        let _action = live.action.lock().await;
+        let driver = {
+            let state = live.inner.lock().await;
+            if !state.pending.iter().any(|item| item.id == approval_id) {
+                return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
+            }
+            state.driver.clone()
+        };
+        let Some(driver) = driver else {
+            return Err(SessionError::Provider("会话驱动未就绪".into()));
+        };
+        driver
+            .respond_approval(approval_id, decision)
+            .await
+            .map_err(provider_err)?;
+        let (rev, session) = {
+            let mut state = live.inner.lock().await;
+            state.pending.retain(|item| item.id != approval_id);
+            state.flush_wait_if_clear();
+            if state.pending.is_empty() && !state.has_blocking_questions() {
+                state.session.status = if state.current_turn.is_some() {
+                    SessionStatus::Running
+                } else {
+                    SessionStatus::Idle
+                };
+            }
+            crate::sessions::pump::sync_pending_summary(&mut state);
+            state.session.updated_at = now_ms();
+            state.snapshot()
+        };
+        live.persist_snapshot(
+            &self.engine,
+            rev,
+            &session,
+            Some(Event::ApprovalResolved {
+                approval_id: approval_id.to_owned(),
+                decision,
+            }),
+        )
+        .await?;
+        if decision == ApprovalDecision::Deny
+            && let Some(note) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let steered = try_steer(&self.engine, &live, note, &[]).await?;
+            if !steered {
+                let _ = enqueue(&self.engine, &live, note.to_owned(), Vec::new()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 由用户直接回答待处理提问请求。
+    pub async fn respond_question(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answer: &str,
+    ) -> Result<(), SessionError> {
+        self.respond_question_inner(session_id, question_id, answer, None)
+            .await
+    }
+
+    /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后代答子会话提问（不持双锁）。
+    pub async fn respond_owned_child_question(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        question_id: &str,
+        answer: &str,
+    ) -> Result<(), SessionError> {
+        self.respond_question_inner(child_id, question_id, answer, Some(parent_id))
+            .await
+    }
+
+    async fn respond_question_inner(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answer: &str,
+        expected_parent: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err(SessionError::InvalidInput("回答不能为空".into()));
+        }
+        let actor = if expected_parent.is_some() {
+            DecisionActor::ParentSession
+        } else {
+            DecisionActor::Human
+        };
+        let live = if let Some(parent_id) = expected_parent {
+            let Some(live) = self
+                .existing_owned_child_live(parent_id, session_id)
+                .await?
+            else {
+                return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+            };
+            live
+        } else {
+            self.live_for(session_id).await?
+        };
+        live.touch().await;
+        // 父代答异步提问涉及 CLI 模型授权探测，必须在获取 `child.action` 前完成，避免阻塞打断与归档。
+        let mut checked_delegated: Option<(ProviderKind, String)> =
+            if let Some(parent_id) = expected_parent {
+                let pre = {
+                    let state = live.inner.lock().await;
+                    Self::check_owned_child(&state.session, parent_id)?;
+                    state
+                        .pending_questions
+                        .iter()
+                        .any(|item| item.id == question_id && item.deferred && item.awaiting_parent)
+                        .then(|| (state.session.provider, state.session.model.clone()))
+                };
+                if let Some((provider, model)) = pre {
+                    if !self.is_model_delegated(provider, &model).await? {
+                        return Err(SessionError::InvalidInput(format!(
+                            "模型 {}:{} 未获全局派工授权或当前不可用",
+                            provider.as_str(),
+                            model
+                        )));
+                    }
+                    Some((provider, model))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let (_action, driver, is_deferred, is_top_level) = loop {
+            let action = live.action.lock().await;
+            let inspect = {
+                let state = live.inner.lock().await;
+                if let Some(parent_id) = expected_parent {
+                    Self::check_owned_child(&state.session, parent_id)?;
+                } else if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+                let Some(item) = state
+                    .pending_questions
+                    .iter()
+                    .find(|item| item.id == question_id)
+                else {
+                    return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+                };
+                if expected_parent.is_some() && !item.awaiting_parent {
+                    return Err(SessionError::InvalidInput(
+                        "该提问已升级给人处理，父会话无权再裁决".into(),
+                    ));
+                }
+                if item.deferred && expected_parent.is_some() && is_busy(state.session.status) {
+                    return Err(SessionError::Busy);
+                }
+                let need_probe = item.deferred
+                    && expected_parent.is_some()
+                    && checked_delegated.as_ref().is_none_or(|(p, m)| {
+                        *p != state.session.provider || m != &state.session.model
+                    });
+                if need_probe {
+                    Err((state.session.provider, state.session.model.clone()))
+                } else {
+                    Ok((
+                        state.driver.clone(),
+                        item.deferred,
+                        state.session.parent_id.is_none(),
+                    ))
+                }
+            };
+            match inspect {
+                Ok((driver, is_deferred, is_top_level)) => {
+                    break (action, driver, is_deferred, is_top_level);
+                }
+                Err((provider, model)) => {
+                    drop(action);
+                    if !self.is_model_delegated(provider, &model).await? {
+                        return Err(SessionError::InvalidInput(format!(
+                            "模型 {}:{} 未获全局派工授权或当前不可用",
+                            provider.as_str(),
+                            model
+                        )));
+                    }
+                    checked_delegated = Some((provider, model));
+                }
+            }
+        };
+        if let Some(parent_id) = expected_parent {
+            self.ensure_active_top_parent(parent_id).await?;
+        }
+        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先校验派工权限/并发上限并确保驱动就绪，失败时不提前丢弃待回答提问。
+        let deferred_dispatch = if is_deferred && let Some(parent_id) = expected_parent {
+            let child_snapshot = live.inner.lock().await.session.clone();
+            self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot)
+                .await?;
+            let dispatch = self
+                .next_collab_dispatch(parent_id, session_id, Uuid::new_v4())
+                .await?;
+            live.ensure_driver(&self.engine).await?;
+            Some(dispatch)
+        } else {
+            None
+        };
+        if is_deferred {
+            if let Some(dispatch) = deferred_dispatch {
+                let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch);
+                launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
+            } else if is_busy(live.inner.lock().await.session.status) {
+                // 顶层会话人工回复异步提问同步解除协作自动继续暂停标记；提问清除绑定到 deliver() 成功后。
+                self.clear_auto_continue_paused(session_id, is_top_level)
+                    .await?;
+                enqueue(&self.engine, &live, answer.to_owned(), Vec::new()).await?;
+            } else {
+                let spec = TurnSpec::chat(answer, Vec::new(), is_top_level);
+                launch_turn(&self.engine, &live, spec).await?;
+            }
+            return Ok(());
+        }
+        let Some(driver) = driver else {
+            return Err(SessionError::Provider("会话驱动未就绪".into()));
+        };
+        driver
+            .respond_question(question_id, answer)
+            .await
+            .map_err(provider_err)?;
+        let (rev, session) = {
+            let mut state = live.inner.lock().await;
+            state
+                .pending_questions
+                .retain(|item| item.id != question_id);
+            state.flush_wait_if_clear();
+            if state.pending.is_empty() && !state.has_blocking_questions() {
+                state.session.status = if state.current_turn.is_some() {
+                    SessionStatus::Running
+                } else {
+                    SessionStatus::Idle
+                };
+            }
+            crate::sessions::pump::sync_pending_summary(&mut state);
+            state.session.updated_at = now_ms();
+            state.snapshot()
+        };
+        live.persist_snapshot(
+            &self.engine,
+            rev,
+            &session,
+            Some(Event::QuestionResolved {
+                question_id: question_id.to_owned(),
+                answer: answer.to_owned(),
+                resolved_by: actor,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 将子会话待父会话裁决的提问升级上报给人（幂等：已处理或已上报返回 `Ok(false)`）。
+    pub async fn escalate_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool, SessionError> {
+        self.escalate_request_inner(session_id, request_id, None)
+            .await
+    }
+
+    /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后再上报待父裁决请求（不持双锁）。
+    pub async fn escalate_owned_child_request(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        request_id: &str,
+    ) -> Result<bool, SessionError> {
+        self.escalate_request_inner(child_id, request_id, Some(parent_id))
+            .await
+    }
+
+    async fn escalate_request_inner(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        expected_parent: Option<&str>,
+    ) -> Result<bool, SessionError> {
+        let live = if let Some(parent_id) = expected_parent {
+            let Some(live) = self
+                .existing_owned_child_live(parent_id, session_id)
+                .await?
+            else {
+                return Ok(false);
+            };
+            live
+        } else {
+            self.live_for(session_id).await?
+        };
+        let _action = live.action.lock().await;
+        if let Some(parent_id) = expected_parent {
+            Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
+            self.ensure_active_top_parent(parent_id).await?;
+        }
+        let updated_snapshot = {
+            let mut state = live.inner.lock().await;
+            let mut hit = false;
+            for item in &mut state.pending_questions {
+                if item.id == request_id && item.awaiting_parent {
+                    item.awaiting_parent = false;
+                    hit = true;
+                }
+            }
+            if hit {
+                crate::sessions::pump::sync_pending_summary(&mut state);
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some((rev, session)) = updated_snapshot {
+            live.persist_snapshot(
+                &self.engine,
+                rev,
+                &session,
+                Some(Event::RequestEscalated {
+                    request_id: request_id.to_owned(),
+                }),
+            )
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

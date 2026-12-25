@@ -10,7 +10,7 @@ use super::{
     wait_question_request, wait_session_ev, wait_turn_done, wait_turn_ok, with_gated_parent,
 };
 use crate::sessions::PendingCollabTurn;
-use crate::team::events::format_collab_continue_batch;
+use crate::team::prompts::format_collab_continue_batch;
 
 async fn run_four_children_eight_rounds(
     h: &TeamHarness,

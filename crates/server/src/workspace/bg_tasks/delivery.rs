@@ -10,6 +10,25 @@ pub(super) struct TaskCtx<'a> {
     pub(super) wake_gate: &'a Arc<Mutex<()>>,
 }
 
+/// 驱动退出时释放取消订阅；只在释放会话锁后等待，整批共享同一个时限。
+pub(super) async fn wait_commands(tasks: &[Arc<ManagedTask>]) {
+    let wait = async {
+        for task in tasks {
+            if task.kind == BgTaskKind::Command
+                && crate::util::lock_unpoisoned(&task.state).pid.is_some()
+            {
+                task.cancel.closed().await;
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .is_err()
+    {
+        tracing::warn!("等待后台命令退出超时，驱动将继续回收");
+    }
+}
+
 impl BackgroundTaskManager {
     pub(super) async fn finish_and_notify(self: &Arc<Self>, ctx: TaskCtx<'_>, end: TaskEnd) {
         let TaskCtx {

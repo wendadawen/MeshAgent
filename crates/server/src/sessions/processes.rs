@@ -6,9 +6,9 @@ use mesh_execution::{ProcessSnapshot, snapshot_processes};
 use mesh_protocol::{Session, SessionProcessInfo};
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::now_ms;
-use crate::sessions::live::{is_busy, provider_err};
+use crate::sessions::live::is_busy;
 use crate::sessions::manager::SessionManager;
+use crate::util::now_ms;
 
 impl SessionManager {
     /// 列出当前 Hub 下所有存活的后台常驻 CLI 子进程快照。
@@ -81,25 +81,30 @@ impl SessionManager {
         if live.inner.lock().await.session.archived {
             return Err(SessionError::Archived);
         }
-        live.ensure_driver(&self.engine).await?;
-        let need_warm = live.inner.lock().await.session.external_id.is_none();
+        live.ensure_driver_warm(&self.engine).await?;
         let driver = live.inner.lock().await.driver.clone();
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };
-        if need_warm {
-            driver.warm_up().await.map_err(provider_err)?;
-        }
+        let alive = driver.process_status().await.alive;
         let now = now_ms();
-        let (rev, session) = {
+        let (rev, session, changed) = {
             let mut state = live.inner.lock().await;
-            state.session.process_alive = true;
+            let changed = state.session.process_alive != alive;
+            state.session.process_alive = alive;
             state.mark_active(now);
-            state.driver_started_at.get_or_insert(now);
-            state.snapshot()
+            if alive {
+                state.driver_started_at.get_or_insert(now);
+            } else {
+                state.driver_started_at = None;
+            }
+            let (rev, snap) = state.snapshot();
+            (rev, snap, changed)
         };
-        live.persist_snapshot(&self.engine, rev, &session, None)
-            .await?;
+        if changed {
+            live.persist_snapshot(&self.engine, rev, &session, None)
+                .await?;
+        }
         Ok(self.engine.enrich(session).await)
     }
 

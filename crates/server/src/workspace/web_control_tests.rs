@@ -12,8 +12,9 @@ use super::{
     MIN_FRAMES_IN_FLIGHT, SessionTabQuota, extract_agent_pointer,
 };
 use crate::workspace::web_dialog::{
-    build_apply_select_expr, handle_js_dialog_params, parse_file_chooser_intercepted,
-    parse_js_dialog_opening, parse_select_probe_result, validate_file_input_paths_async,
+    build_apply_select_expr, handle_js_dialog_params, owner_download_subdir,
+    parse_file_chooser_intercepted, parse_js_dialog_opening, parse_select_probe_result,
+    validate_file_input_paths_async,
 };
 
 fn target(id: &str, url: &str) -> CdpTargetInfo {
@@ -264,14 +265,15 @@ async fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths(
         vec![".env".into()],
         vec![".git/config".into()],
     ] {
-        let validated = validate_file_input_paths_async(root.clone(), hub_data.clone(), allowed)
-            .await
-            .expect("用户文件应放行");
+        let validated =
+            validate_file_input_paths_async(root.clone(), hub_data.clone(), allowed, None)
+                .await
+                .expect("用户文件应放行");
         assert_eq!(validated.len(), 1);
     }
     for invalid in [vec!["docs".into()], vec!["missing.txt".into()], vec![]] {
         assert!(
-            validate_file_input_paths_async(root.clone(), hub_data.clone(), invalid)
+            validate_file_input_paths_async(root.clone(), hub_data.clone(), invalid, None)
                 .await
                 .is_err()
         );
@@ -283,7 +285,7 @@ async fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths(
 }
 
 #[tokio::test]
-async fn validate_file_input_paths_async_blocks_data_dir_secrets() {
+async fn validate_file_input_paths_async_blocks_data_dir_secrets_and_isolates_owner_output() {
     let root = std::env::temp_dir().join(format!("mesh-web-upload-async-{}", uuid::Uuid::new_v4()));
     let secrets = root.join("secrets");
     std::fs::create_dir_all(&secrets).unwrap();
@@ -292,20 +294,157 @@ async fn validate_file_input_paths_async_blocks_data_dir_secrets() {
     std::fs::write(&tok, "secret").unwrap();
     std::fs::write(&ok, "ok").unwrap();
 
-    // 当工作区与 data_dir 重合时，异步校验必须接入 PathPolicy 拦截 secrets 目录。
+    let out_a = owner_download_subdir(&root, "sess-a").expect("owner a dir");
+    let out_b = owner_download_subdir(&root, "sess-b").expect("owner b dir");
+    let file_a = out_a.join("report.txt");
+    let file_b = out_b.join("other.txt");
+    std::fs::write(&file_a, "mine").unwrap();
+    std::fs::write(&file_b, "theirs").unwrap();
+
+    // 当工作区与 data_dir 重合时，异步校验必须拦截 secrets 与他会话 browser-output，但放行本会话输出。
     assert!(
         validate_file_input_paths_async(
             root.clone(),
             root.clone(),
             vec!["secrets/hub.token".into()],
+            Some("sess-a".into()),
         )
         .await
         .is_err()
     );
     assert!(
-        validate_file_input_paths_async(root.clone(), root.clone(), vec!["ok.txt".into()])
+        validate_file_input_paths_async(
+            root.clone(),
+            root.clone(),
+            vec![file_b.to_string_lossy().into_owned()],
+            Some("sess-a".into()),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        validate_file_input_paths_async(
+            root.clone(),
+            root.clone(),
+            vec![file_a.to_string_lossy().into_owned()],
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        validate_file_input_paths_async(
+            root.clone(),
+            root.clone(),
+            vec![file_a.to_string_lossy().into_owned()],
+            Some("sess-a".into()),
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        validate_file_input_paths_async(root.clone(), root.clone(), vec!["ok.txt".into()], None)
             .await
             .is_ok()
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_path_allowed_rejects_dangling_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    use crate::workspace::web_dialog::check_path_allowed_for_owner;
+
+    let data_dir =
+        std::env::temp_dir().join(format!("mesh-web-dangling-test-{}", uuid::Uuid::new_v4()));
+    let user_dir =
+        std::env::temp_dir().join(format!("mesh-web-user-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let out_a = owner_download_subdir(&data_dir, "sess-a").expect("owner a");
+    let out_b = owner_download_subdir(&data_dir, "sess-b").expect("owner b");
+
+    let link_secrets = user_dir.join("to-secrets");
+    let link_other = out_a.join("to-other-session");
+    symlink(data_dir.join("secrets/newsub"), &link_secrets).unwrap();
+    symlink(out_b.join("newsub"), &link_other).unwrap();
+
+    for bad in [
+        link_secrets.clone(),
+        link_secrets.join("child"),
+        link_other.clone(),
+        link_other.join("child"),
+    ] {
+        assert!(
+            check_path_allowed_for_owner(&bad, &data_dir, Some("sess-a"), true).is_err(),
+            "悬空符号链接必须被拒绝: {}",
+            bad.display()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn global_eviction_never_kills_untracked_new_tabs_and_tracks_browser_contexts() {
+    use super::MAX_TABS_GLOBAL;
+
+    let mut quota = SessionTabQuota::default();
+    let mut live = Vec::new();
+    // 填满全局上限：1 个冷启动占位页 + 30 个已入账页 + 1 个刚打开尚未入账的新页（无记录，绝不能按 ts=0 误杀）。
+    let boot = target("boot-0", "about:blank");
+    live.push(boot.clone());
+    quota.mark_boot_blank_id(&boot.id);
+    for i in 0..(MAX_TABS_GLOBAL - 2) {
+        let id = format!("owned-{i}");
+        let owner = format!("sess-{}", i / 4);
+        live.push(target(&id, "https://example.com"));
+        quota.record_tab(&id, &owner, (i as u64 + 1) * 100);
+    }
+    live.push(target("inflight-brand-new", "https://new.example"));
+
+    // 新增 2 个槽位：必须先驱逐 boot-0，再驱逐最旧的 owned-0，绝不误杀 inflight-brand-new。
+    let evict = quota.eviction_candidates_for_add("sess-fresh", &live, &HashSet::new(), 2);
+    assert_eq!(evict, vec!["boot-0".to_owned(), "owned-0".to_owned()]);
+    assert!(!evict.iter().any(|id| id == "inflight-brand-new"));
+
+    // try_inherit_owner：继承父页归属且不覆盖已有他会话归属。
+    assert_eq!(
+        quota
+            .try_inherit_owner("popup-1", "owned-0", 999)
+            .as_deref(),
+        Some("sess-0")
+    );
+    assert_eq!(
+        quota
+            .try_inherit_owner("owned-4", "owned-0", 999)
+            .as_deref(),
+        Some("sess-1")
+    );
+
+    // browserContextId 归属隔离、noopener 上下文继承与清理。
+    quota.record_browser_context("ctx-1", "sess-0");
+    assert!(quota.is_browser_context_owned_by("ctx-1", "sess-0"));
+    assert!(!quota.is_browser_context_owned_by("ctx-1", "sess-1"));
+    assert_eq!(
+        quota
+            .try_inherit_owner_by_context("noopener-1", "ctx-1", 1000)
+            .as_deref(),
+        Some("sess-0")
+    );
+    assert_eq!(
+        quota
+            .try_inherit_owner_by_context("owned-4", "ctx-1", 1000)
+            .as_deref(),
+        Some("sess-1")
+    );
+    assert!(
+        quota
+            .try_inherit_owner_by_context("noopener-2", "ctx-unknown", 1000)
+            .is_none()
+    );
+    quota.remove_session_contexts("sess-0");
+    assert!(!quota.is_browser_context_owned_by("ctx-1", "sess-0"));
 }

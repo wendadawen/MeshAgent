@@ -4,9 +4,12 @@ use std::path::Path;
 
 use mesh_protocol::GitDiffCommitRef;
 
-use crate::workspace::git::{run_git, run_git_bounded, run_git_stdout};
+use crate::workspace::git::run_git;
 use crate::workspace::git_diff_filter::{SingleFilePathspec, resolve_single_file_pathspec};
-use crate::workspace::git_graph::{filtered_diff, validate_sha};
+use crate::workspace::git_graph::{
+    ensure_truncated_fallback_safe, filtered_diff, load_commit_single_file_diff,
+    push_single_file_args, validate_sha,
+};
 use crate::workspace::traits::WorkspaceError;
 
 async fn read_commit_meta(
@@ -75,59 +78,57 @@ pub(super) async fn load_turn_commit_diff(
     let Some(meta) = read_commit_meta(repo_root, head, base).await else {
         return Ok(None);
     };
-    let status_z = if let Some(b) = base {
-        run_git_stdout(repo_root, &["diff", "-M", "--name-status", "-z", b, head]).await?
-    } else {
-        run_git_stdout(
+    let Some(b) = base else {
+        let diff_res = match load_commit_single_file_diff(
             repo_root,
-            &[
-                "show",
-                "-m",
-                "--first-parent",
-                "-M",
-                "--name-status",
-                "-z",
-                "--format=",
-                head,
-            ],
+            data_dir,
+            head,
+            vec![repo_rel.to_owned()],
         )
-        .await?
+        .await
+        {
+            Ok(res) => res,
+            Err(WorkspaceError::FileAccessDenied(msg)) => {
+                return Err(WorkspaceError::FileAccessDenied(msg));
+            }
+            Err(WorkspaceError::Git(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some((diff, truncated)) = diff_res else {
+            return Ok(None);
+        };
+        return if !diff.trim().is_empty() || truncated {
+            Ok(Some((diff, truncated, meta)))
+        } else {
+            Ok(None)
+        };
     };
-    let spec =
-        resolve_single_file_pathspec(repo_root, data_dir, status_z, vec![repo_rel.to_owned()])
-            .await?;
-    if matches!(spec, SingleFilePathspec::Untouched) {
+    // 过期或已改写的 base_sha 会导致 git diff 返回非零，此时静默返回 None 以回退到最近提交 Diff。
+    let status_out = run_git(repo_root, &["diff", "-M", "--name-status", "-z", b, head]).await?;
+    if !status_out.ok {
         return Ok(None);
     }
-    let mut args = vec!["--literal-pathspecs"];
-    if let Some(b) = base {
-        args.extend(["diff", "--no-ext-diff", "--no-textconv"]);
-        if matches!(spec, SingleFilePathspec::Renamed { .. }) {
-            args.push("-M");
-        }
-        args.extend([b, head, "--"]);
+    let parsed_spec = resolve_single_file_pathspec(
+        repo_root,
+        data_dir,
+        status_out.stdout,
+        vec![repo_rel.to_owned()],
+    )
+    .await?;
+    let spec = if matches!(parsed_spec, SingleFilePathspec::Untouched) && status_out.truncated {
+        ensure_truncated_fallback_safe(repo_root, data_dir, &[repo_rel.to_owned()]).await?;
+        SingleFilePathspec::Single(repo_rel.to_owned())
     } else {
-        args.extend([
-            "show",
-            "-m",
-            "--first-parent",
-            "--format=",
-            "--patch",
-            "--no-ext-diff",
-            "--no-textconv",
-        ]);
-        if matches!(spec, SingleFilePathspec::Renamed { .. }) {
-            args.push("-M");
-        }
-        args.extend([head, "--"]);
-    }
-    match &spec {
-        SingleFilePathspec::Single(target) => args.push(target.as_str()),
-        SingleFilePathspec::Renamed { old_path, new_path } => {
-            args.push(old_path.as_str());
-            args.push(new_path.as_str());
-        }
-        SingleFilePathspec::Untouched => return Ok(None),
+        parsed_spec
+    };
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    if !push_single_file_args(&mut args, &spec, &[b, head]) {
+        return Ok(None);
     }
     let out = run_git(repo_root, &args).await?;
     if !out.ok {
@@ -173,53 +174,14 @@ pub(super) async fn load_last_commit_diff(
     if sha.is_empty() {
         return Ok(None);
     }
-    let status_z = run_git_stdout(
-        repo_root,
-        &[
-            "show",
-            "-m",
-            "--first-parent",
-            "-M",
-            "--name-status",
-            "-z",
-            "--format=",
-            sha.as_str(),
-        ],
-    )
-    .await?;
-    let spec =
-        resolve_single_file_pathspec(repo_root, data_dir, status_z, vec![repo_rel.to_owned()])
-            .await?;
-    let mut args = vec![
-        "--literal-pathspecs",
-        "show",
-        "-m",
-        "--first-parent",
-        "--format=",
-        "--patch",
-        "--no-ext-diff",
-        "--no-textconv",
-    ];
-    match &spec {
-        SingleFilePathspec::Untouched => return Ok(None),
-        SingleFilePathspec::Single(target) => {
-            args.extend([sha.as_str(), "--", target.as_str()]);
-        }
-        SingleFilePathspec::Renamed { old_path, new_path } => {
-            args.extend([
-                "-M",
-                sha.as_str(),
-                "--",
-                old_path.as_str(),
-                new_path.as_str(),
-            ]);
-        }
-    }
-    let (raw, capped) = run_git_bounded(repo_root, &args).await?;
-    let (diff, truncated) = filtered_diff(repo_root, data_dir, raw).await?;
+    let Some((diff, truncated)) =
+        load_commit_single_file_diff(repo_root, data_dir, &sha, vec![repo_rel.to_owned()]).await?
+    else {
+        return Ok(None);
+    };
     Ok(Some((
         diff,
-        capped || truncated,
+        truncated,
         GitDiffCommitRef {
             sha,
             short_sha,

@@ -3,17 +3,17 @@
 use std::collections::BTreeMap;
 
 use crate::common::{
-    EVENT_TIMEOUT, Running, TempDir, pairing, rpc_expect, send_text, wait_invalidated,
-    wait_process_exited, wait_text_delta, wait_turn_ok,
+    EVENT_TIMEOUT, Running, pairing, rpc_expect, send_text, temp_dir, wait_for_event,
+    wait_invalidated, wait_process_exited, wait_text_delta, wait_turn_ok,
 };
 use mesh_protocol::{
-    Command, ErrorCode, ExternalMcpServer, HubScope, ModelSelection, PermissionMode, ProviderKind,
-    Reply,
+    Command, ErrorCode, Event, ExternalMcpServer, HubScope, ModelSelection, PermissionMode,
+    ProviderKind, Reply,
 };
 
 #[tokio::test]
 async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let mut running = Running::boot(data.path()).await?;
     let admin_token = running.token().to_owned();
 
@@ -245,9 +245,40 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     );
     assert_eq!(after_idle.idle_minutes, 45);
     assert_eq!(after_idle.delegated_models, expected_delegated);
-    wait_invalidated(&mut admin_events, HubScope::Settings, EVENT_TIMEOUT).await?;
-    // 等待空闲热进程因 mark_all_mcp_dirty 卸载，确保下一轮按新授权重建。
-    wait_process_exited(&mut admin_events, &session.id, EVENT_TIMEOUT).await?;
+    // 设置广播与空闲热进程卸载来自不同异步源，单循环同步收集以消除先后顺序耦合。
+    let (mut saw_invalidated, mut saw_exited) = (false, false);
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    while !saw_invalidated || !saw_exited {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "等待设置广播与热进程卸载超时: invalidated={saw_invalidated}, exited={saw_exited}"
+            ));
+        }
+        let env = wait_for_event(&mut admin_events, remaining, |e| {
+            (!saw_invalidated
+                && matches!(
+                    e.event,
+                    Event::HubInvalidated {
+                        scope: HubScope::Settings
+                    }
+                ))
+                || (!saw_exited
+                    && e.session_id.as_deref() == Some(session.id.as_str())
+                    && matches!(&e.event, Event::SessionUpdated { session } if !session.process_alive))
+        })
+        .await?;
+        if matches!(
+            env.event,
+            Event::HubInvalidated {
+                scope: HubScope::Settings
+            }
+        ) {
+            saw_invalidated = true;
+        } else {
+            saw_exited = true;
+        }
+    }
 
     send_text(&admin_pool, "e2e-p4-admin", &session.id, "[mcps]", false).await?;
     let after_mcps =
@@ -260,7 +291,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
 
     // 重启 Hub 验证 delegated_models / hidden_models / idle_minutes 持久化，再以显式 {} 清空并确认热进程无死锁卸载。
     let _ = admin_pool.disconnect("e2e-p4-admin").await;
-    running.shutdown();
+    running.shutdown_async().await;
 
     let mut restarted = Running::restart(data.path(), admin_token).await?;
     let (admin_pool2, mut admin_events2) = restarted.connect("e2e-p4-admin").await?;
@@ -304,6 +335,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     wait_process_exited(&mut admin_events2, &session.id, EVENT_TIMEOUT).await?;
 
     let _ = admin_pool2.disconnect("e2e-p4-admin").await;
-    restarted.shutdown();
+    restarted.shutdown_async().await;
     Ok(())
 }

@@ -25,7 +25,7 @@ fn find_status<'a>(
 
 #[tokio::test]
 async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), String> {
-    let tmp = TempDir::create()?;
+    let tmp = temp_dir()?;
     let hub_dir = tmp.path().join("hub");
     let repo_root = tmp.path().join("中文 仓库");
     let subdir_rel = "子目录 app";
@@ -100,7 +100,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             .map_err(|err| format!("创建敏感软链接失败: {err}"))?;
     }
 
-    let running = Running::boot(&hub_dir).await?;
+    let mut running = Running::boot(&hub_dir).await?;
     let (pool, _events) = running.connect("gitview").await?;
     let sid = create_session(&pool, "gitview", &project_dir).await?;
 
@@ -376,5 +376,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     );
     assert!(non_git_diff.is_empty() && !truncated);
 
+    let _ = pool.disconnect("gitview").await;
+    running.shutdown_async().await;
     Ok(())
 }

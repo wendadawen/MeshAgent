@@ -4,9 +4,14 @@ use std::path::Path;
 
 use crate::common::*;
 use mesh_connector::{HubEvent, HubPool};
-use mesh_protocol::{Command, Reply, ServerFrame};
+use mesh_protocol::{Command, EventEnvelope, Reply, ServerFrame};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
+
+struct EventPage {
+    events: Vec<EventEnvelope>,
+    latest_seq: u64,
+}
 
 async fn catchup_since(running: &Running, since_seq: u64) -> Result<EventPage, String> {
     let frames = pairing::raw_hello_since_seq(
@@ -110,12 +115,13 @@ async fn verify_turn2(
 
 #[tokio::test]
 async fn admin_link_can_stop_hub() -> Result<(), String> {
-    let temp = TempDir::create()?;
+    let temp = temp_dir()?;
     let mut running = Running::boot(temp.path()).await?;
     let (pool, _events) = running.connect("e2e-stop").await?;
     let reply = rpc(&pool, "e2e-stop", Command::StopHub).await?;
     let stopped = timeout(EVENT_TIMEOUT, running.stop_requested()).await;
-    running.shutdown();
+    let _ = pool.disconnect("e2e-stop").await;
+    running.shutdown_async().await;
     match (reply, stopped) {
         (Reply::Ok, Ok(())) => Ok(()),
         (Reply::Ok, Err(_)) => Err("Hub 未收到停止请求".into()),
@@ -125,8 +131,8 @@ async fn admin_link_can_stop_hub() -> Result<(), String> {
 
 #[tokio::test]
 async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
-    let temp = TempDir::create()?;
-    let work = TempDir::create()?;
+    let temp = temp_dir()?;
+    let work = temp_dir()?;
     let mut running = Running::boot(temp.path()).await?;
     let turn1 = {
         let (pool, mut events) = running.connect("e2e-admin").await?;
@@ -142,12 +148,11 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
         }
     }?;
     let (session_id, external_id, seq_after_turn1) = turn1;
-    running.shutdown();
-    tokio::task::yield_now().await;
     let token = running.token().to_owned();
+    running.shutdown_async().await;
     running = Running::restart(temp.path(), token).await?;
     let result = verify_turn2(&running, &session_id, &external_id, seq_after_turn1).await;
-    running.shutdown();
+    running.shutdown_async().await;
     result
 }
 
@@ -195,16 +200,16 @@ async fn assert_running_untouched(
 
 #[tokio::test]
 async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Result<(), String> {
-    let (data, work) = (TempDir::create()?, TempDir::create()?);
+    let (data, work) = (temp_dir()?, temp_dir()?);
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = running.connect("e2e-bind").await?;
     let id = create_session(&pool, "e2e-bind", work.path()).await?;
     pool.disconnect("e2e-bind")
         .await
         .map_err(|err| format!("断开连接失败: {err}"))?;
-    running.shutdown();
+    running.shutdown_async().await;
 
-    // 先释放原 Hub 实例锁，再用独立 TcpListener 占住目标端口，验证端口冲突时绝不复位忙碌会话。
+    // 确认原 Hub 停机并释放独占锁后，再用独立 TcpListener 占住目标端口，验证端口冲突时绝不复位忙碌会话。
     let occupied =
         std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| format!("占位监听失败: {err}"))?;
     let bind = occupied
@@ -225,7 +230,7 @@ async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Re
 #[tokio::test]
 async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_sessions()
 -> Result<(), String> {
-    let (data, work) = (TempDir::create()?, TempDir::create()?);
+    let (data, work) = (temp_dir()?, temp_dir()?);
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = running.connect("e2e-lock").await?;
     let id = create_session(&pool, "e2e-lock", work.path()).await?;
@@ -245,13 +250,14 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
         .await
         .map_err(|err| format!("断开连接失败: {err}"))?;
     let token = running.token().to_owned();
-    running.shutdown();
+    running.shutdown_async().await;
     // 停机清理完成后独占锁立即释放，紧接重启零竞态。
     let mut restarted = Running::restart(data.path(), token).await?;
-    restarted.shutdown();
+    restarted.shutdown_async().await;
     Ok(())
 }
 
+#[cfg(unix)]
 fn rewind_timer_fire_at(
     data_dir: &Path,
     session_id: &str,
@@ -283,6 +289,7 @@ fn rewind_timer_fire_at(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn bg_list(
     pool: &HubPool,
     hub_id: &str,
@@ -298,6 +305,7 @@ async fn bg_list(
     ))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_once()
 -> Result<(), String> {
@@ -306,8 +314,8 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     use tokio::sync::mpsc;
     use tokio::time::Instant;
 
-    let data = TempDir::create()?;
-    let work = TempDir::create()?;
+    let data = temp_dir()?;
+    let work = temp_dir()?;
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = running.connect("e2e-bg-seed").await?;
     let s_active = create_session(&pool, "e2e-bg-seed", work.path()).await?;
@@ -325,8 +333,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
         .await
         .map_err(|e| format!("断开初始连接失败: {e}"))?;
     let token = running.token().to_owned();
-    running.shutdown();
-    tokio::task::yield_now().await;
+    running.shutdown_async().await;
 
     // 模拟停机前落盘：已完成命令、运行中命令、已取消/未来/逾期定时器及已归档会话逾期定时器。
     let run_marker = work.path().join("once.txt");
@@ -338,59 +345,70 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
         Box::pin(async { Ok(()) })
     }));
 
-    let done_cmd = pre
-        .spawn_command(
-            &s_active,
-            work.path().to_path_buf(),
-            Some("已完成命令".into()),
-            "echo bg_done_output".into(),
-            true,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = timeout(EVENT_TIMEOUT, wake_rx.recv())
-        .await
-        .map_err(|_| "等待已完成命令超时")?;
+    let pre_res = async {
+        let done_cmd = pre
+            .spawn_command(
+                &s_active,
+                work.path().to_path_buf(),
+                Some("已完成命令".into()),
+                "echo bg_done_output".into(),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = timeout(EVENT_TIMEOUT, wake_rx.recv())
+            .await
+            .map_err(|_| "等待已完成命令超时")?;
 
-    let running_cmd = pre
-        .spawn_command(
-            &s_active,
-            work.path().to_path_buf(),
-            Some("长跑命令".into()),
-            format!("echo ran >> '{}'; sleep 30", run_marker.display()),
-            false,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let wait_marker = Instant::now() + EVENT_TIMEOUT;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    while !run_marker.is_file() {
-        if Instant::now() >= wait_marker {
-            return Err("等待长跑命令写入标记超时".into());
+        let running_cmd = pre
+            .spawn_command(
+                &s_active,
+                work.path().to_path_buf(),
+                Some("长跑命令".into()),
+                format!("echo ran >> '{}'; sleep 30", run_marker.display()),
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let wait_marker = Instant::now() + EVENT_TIMEOUT;
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while !std::fs::read_to_string(&run_marker).is_ok_and(|content| content.contains("ran")) {
+            if Instant::now() >= wait_marker {
+                return Err("等待长跑命令写入标记超时".into());
+            }
+            tick.tick().await;
         }
-        tick.tick().await;
+
+        let cancelled_tmr = pre
+            .schedule_timer(&s_active, Some("取消".into()), 600, "取消后不唤醒".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = pre.stop(&s_active, &cancelled_tmr.id).await;
+        let future_tmr = pre
+            .schedule_timer(&s_active, Some("未来".into()), 600, "未来唤醒".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let overdue_tmr = pre
+            .schedule_timer(&s_active, Some("逾期".into()), 30, "补发巡检提醒".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let archived_tmr = pre
+            .schedule_timer(&s_archived, Some("归档".into()), 30, "归档绝不唤醒".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((
+            done_cmd,
+            running_cmd,
+            cancelled_tmr,
+            future_tmr,
+            overdue_tmr,
+            archived_tmr,
+        ))
     }
-
-    let cancelled_tmr = pre
-        .schedule_timer(&s_active, Some("取消".into()), 600, "取消后不唤醒".into())
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = pre.stop(&s_active, &cancelled_tmr.id).await;
-    let future_tmr = pre
-        .schedule_timer(&s_active, Some("未来".into()), 600, "未来唤醒".into())
-        .await
-        .map_err(|e| e.to_string())?;
-    let overdue_tmr = pre
-        .schedule_timer(&s_active, Some("逾期".into()), 30, "补发巡检提醒".into())
-        .await
-        .map_err(|e| e.to_string())?;
-    let archived_tmr = pre
-        .schedule_timer(&s_archived, Some("归档".into()), 30, "归档绝不唤醒".into())
-        .await
-        .map_err(|e| e.to_string())?;
-
+    .await;
     pre.shutdown().await;
+    let (done_cmd, running_cmd, cancelled_tmr, future_tmr, overdue_tmr, archived_tmr) = pre_res?;
 
     let snap_dir = data.path().join("runtime").join("bg-tasks");
     let canon_snap = std::fs::canonicalize(snap_dir.join(format!("{s_active}.json")))
@@ -494,8 +512,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     pool.disconnect("e2e-bg-r1")
         .await
         .map_err(|e| format!("断开第 1 次重启连接失败: {e}"))?;
-    running.shutdown();
-    tokio::task::yield_now().await;
+    running.shutdown_async().await;
 
     // 第二次重启：逾期不重放，已取消未来定时器不复活。
     let mut running2 = Running::restart(data.path(), token).await?;
@@ -519,6 +536,6 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
         .disconnect("e2e-bg-r2")
         .await
         .map_err(|e| format!("断开第 2 次重启连接失败: {e}"))?;
-    running2.shutdown();
+    running2.shutdown_async().await;
     Ok(())
 }

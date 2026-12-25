@@ -7,17 +7,18 @@ mod engine;
 mod error;
 mod handoff;
 mod live;
-pub mod manager;
+mod manager;
 mod orchestration;
 mod processes;
 mod prompt;
 mod pump;
-mod pump_decisions;
 mod queue_state;
 mod records;
 mod telemetry;
 mod turn;
 
+#[cfg(test)]
+mod flow_recovery_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]

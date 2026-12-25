@@ -14,11 +14,12 @@ use mesh_protocol::{
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{LaunchMode, TurnOutcome, TurnSpec, launch_turn_as};
 use crate::storage::StoreError;
+use crate::util::{now_ms, truncate_chars};
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
 pub use read::CollabTurnOutput;
@@ -113,8 +114,6 @@ async fn load_raw_delegated_models(
     }
 }
 
-pub(super) use crate::util::truncate_chars;
-
 /// 在单把 `publish_lock` 内落盘 `TurnFinished`、先回写协作终态再广播事件，杜绝订阅方先看到完成事件却读到 `Running`。
 pub(super) async fn publish_turn_finished(
     engine: &Engine,
@@ -161,37 +160,34 @@ pub(super) async fn publish_turn_finished(
         .append_event(Some(session_id), event)
         .await
         .map_err(engine::map_store)?;
-    let mut finalized_turn = None;
-    if let Some(meta) = collab {
-        let end = TurnEnd {
-            status,
-            end_seq: Some(envelope.seq),
-            err_detail: err_detail.as_deref(),
-            child_archived: finished.session.archived,
-            force_handled: meta.force_handled,
-        };
-        match finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
-        {
-            Ok(saved) => finalized_turn = saved,
-            Err(err) => {
-                tracing::warn!(
-                    parent_id = meta.parent_id,
-                    child_id = session_id,
-                    turn_id = %finished.turn_id,
-                    "回写协作轮次终态失败: {err}"
-                );
-            }
+    let collab_res = match collab {
+        Some(meta) => {
+            let end = TurnEnd {
+                status,
+                end_seq: Some(envelope.seq),
+                err_detail: err_detail.as_deref(),
+                child_archived: finished.session.archived,
+                force_handled: meta.force_handled,
+            };
+            finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
         }
-    }
+        None => Ok(None),
+    };
+    // `TurnFinished` 已落盘，无论协作终态是否成功都必须先按序号广播，再处理协作通知或上报错误。
     let _ = engine.events.send(envelope.clone());
-    if let Some(turn) = finalized_turn
-        && let Err(err) = publish_collab_turn_locked(engine, &guard, turn).await
-    {
-        tracing::warn!(
-            child_id = session_id,
-            turn_id = %finished.turn_id,
-            "广播协作终态事件失败: {err}"
-        );
+    match collab_res {
+        Ok(Some(turn)) => {
+            publish_collab_turn_locked(engine, &guard, turn).await?;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                child_id = session_id,
+                turn_id = %finished.turn_id,
+                "回写协作轮次终态失败: {err}"
+            );
+            return Err(err);
+        }
     }
     Ok(envelope)
 }
@@ -361,29 +357,26 @@ impl SessionManager {
         if text.is_empty() {
             return Err(SessionError::InvalidInput("派发内容不能为空".into()));
         }
-        let live = self.live_for(child_id).await?;
-        let child_provider_model = {
-            let state = live.inner.lock().await;
-            (state.session.provider, state.session.model.clone())
-        };
+        // 先校验子会话归属与归档状态，避免非归属/无效请求污染 `lives` 或触发多余 CLI 探测。
+        let preview = self.get_session(child_id).await?;
+        Self::check_owned_child(&preview, parent_id)?;
         // 在获取 child.action 锁前先探测模型授权，避免慢 CLI 探测阻塞打断/归档子会话。
         if !self
-            .is_model_delegated(child_provider_model.0, &child_provider_model.1)
+            .is_model_delegated(preview.provider, &preview.model)
             .await?
         {
             return Err(SessionError::InvalidInput(format!(
                 "模型 {}:{} 未获全局派工授权或当前不可用",
-                child_provider_model.0.as_str(),
-                child_provider_model.1
+                preview.provider.as_str(),
+                preview.model
             )));
         }
+        let live = self.live_for(child_id).await?;
         let _action = live.action.lock().await;
         let child_snapshot = {
             let state = live.inner.lock().await;
             Self::check_owned_child(&state.session, parent_id)?;
-            if state.session.provider != child_provider_model.0
-                || state.session.model != child_provider_model.1
-            {
+            if state.session.provider != preview.provider || state.session.model != preview.model {
                 return Err(SessionError::Busy);
             }
             if is_busy(state.session.status) {
@@ -396,7 +389,7 @@ impl SessionManager {
             }
             state.session.clone()
         };
-        self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot, false)
+        self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot)
             .await?;
         let dispatch = self
             .next_collab_dispatch(parent_id, child_id, turn_id)
@@ -411,12 +404,11 @@ impl SessionManager {
             .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
     }
 
-    /// 校验父子派工权限、授权模型（可选实时探测）与并发子会话上限（派工与父代答共用）。
+    /// 校验父子派工权限与并发子会话上限（派工与父代答共用；模型授权探测必须在锁外提前完成）。
     pub(super) async fn ensure_collab_dispatch_allowed(
         &self,
         parent_id: &str,
         child_snapshot: &Session,
-        check_model: bool,
     ) -> Result<(), SessionError> {
         let parent = self.ensure_active_top_parent(parent_id).await?;
         if parent.permission != PermissionMode::Auto
@@ -425,17 +417,6 @@ impl SessionManager {
             return Err(SessionError::InvalidInput(
                 "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
             ));
-        }
-        if check_model
-            && !self
-                .is_model_delegated(child_snapshot.provider, &child_snapshot.model)
-                .await?
-        {
-            return Err(SessionError::InvalidInput(format!(
-                "模型 {}:{} 未获全局派工授权或当前不可用",
-                child_snapshot.provider.as_str(),
-                child_snapshot.model
-            )));
         }
         if self.running_child_ids(parent_id).await?.len() >= Self::MAX_RUNNING_CHILDREN {
             return Err(SessionError::InvalidInput(format!(

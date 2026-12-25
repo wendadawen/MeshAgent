@@ -11,6 +11,8 @@ use thiserror::Error;
 pub enum WorkspaceError {
     #[error("目录或文件不存在: {0}")]
     NotFound(String),
+    #[error("任务不存在: {0}")]
+    TaskNotFound(String),
     #[error("路径无效或无权访问: {0}")]
     InvalidPath(String),
     #[error("禁止访问文件: {0}")]

@@ -1,6 +1,6 @@
-//! 内置 MCP 通用防呆原语：UTF-8 字节边界截断与短期幂等去重缓存。
+//! 内置 MCP 通用防呆原语：短期幂等去重缓存、`client_request_id` 校验与防轮询提示。
 //!
-//! 供 `mesh_bg` 与 `mesh_team` 复用，避免大段中文输出触发 CLI 落盘，并防止模型重试重复派发任务。
+//! 供 `mesh_bg` 与 `mesh_team` 复用，防止模型重试重复派发任务。
 
 use std::time::Duration;
 
@@ -19,11 +19,11 @@ pub const DEFAULT_IDEMPOTENCY_MAX_ENTRIES: usize = 128;
 /// 幂等去重缓存默认总字节上限（2 MiB）。
 pub const DEFAULT_IDEMPOTENCY_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// 幂等键 `client_request_id` 最大字节长度。
-pub const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
+const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
 /// 并发在途占位上限，防止异常重试堆积内存。
 const MAX_INFLIGHT_RESERVATIONS: usize = 128;
 /// 异步派发/调度类工具返回 JSON 中附带的防轮询指令。
-pub const ASYNC_WAKE_NEXT_HINT: &str = "Completion wakes this session automatically. Do not poll or sleep; continue other work or end your turn now.";
+const ASYNC_WAKE_NEXT_HINT: &str = "Completion wakes this session automatically. Do not poll or sleep; continue other work or end your turn now.";
 
 /// 校验并提取可选的 `client_request_id`，超长直接拒绝以防内存放大。
 pub fn validate_request_id(raw: Option<&str>) -> Result<Option<&str>, String> {
@@ -36,24 +36,6 @@ pub fn validate_request_id(raw: Option<&str>) -> Result<Option<&str>, String> {
         ));
     }
     Ok(Some(trimmed))
-}
-
-/// 按完整 UTF-8 字符边界截取前缀，返回 `(子串, 是否发生截断)`。
-pub fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
-    let prefix = crate::util::truncate_utf8(text, max_bytes);
-    (prefix, prefix.len() < text.len())
-}
-
-/// 按完整 UTF-8 字符边界截取末尾，返回 `(子串, 是否发生截断)`。
-pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut start = text.len().saturating_sub(max_bytes);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    (&text[start..], true)
 }
 
 /// 在 JSON 对象上附加 `next` 防轮询指令。
@@ -112,7 +94,7 @@ impl Default for IdempotencyCache {
 }
 
 impl IdempotencyCache {
-    pub fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Self {
+    fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Self {
         Self {
             inner: CoreCache::new(IdempotencyConfig {
                 ttl,
@@ -168,17 +150,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn utf8_truncation_and_request_id_validation() {
-        let sample = "你好世界🚀测试";
-        let (prefix, cut) = truncate_utf8_prefix(sample, 10);
-        assert!(cut);
-        assert_eq!(prefix, "你好世");
-        assert_eq!(truncate_utf8_prefix(sample, 22), (sample, false));
-
-        assert_eq!(truncate_utf8_tail(sample, 8), ("测试", true));
-        assert_eq!(truncate_utf8_tail(sample, 10), ("🚀测试", true));
-        assert_eq!(truncate_utf8_tail(sample, 100), (sample, false));
-
+    fn request_id_validation() {
         let too_long = "a".repeat(MAX_CLIENT_REQUEST_ID_BYTES + 1);
         assert!(validate_request_id(Some(&too_long)).is_err());
         assert_eq!(validate_request_id(Some("  req-1  ")), Ok(Some("req-1")));

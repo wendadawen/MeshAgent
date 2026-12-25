@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, rpc, rpc_expect, wait_invalidated};
+use crate::common::{EVENT_TIMEOUT, Running, rpc, rpc_expect, temp_dir, wait_invalidated};
 use mesh_protocol::{
     Command, HubScope, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderKind, Reply,
     Session,
@@ -77,8 +77,8 @@ fn create_cmd(
 
 #[tokio::test]
 async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), String> {
-    let data1 = TempDir::create()?;
-    let project_dir = TempDir::create()?;
+    let data1 = temp_dir()?;
+    let project_dir = temp_dir()?;
     let mut hub1 = Running::boot(data1.path()).await?;
     let (pool_a, _) = hub1.connect("a").await?;
 
@@ -312,9 +312,9 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     let _ = pool_a.disconnect("a").await;
     let _ = pool_b.disconnect("b").await;
     drop(inspect_store);
-    hub1.shutdown();
+    hub1.shutdown_async().await;
 
-    let hub1_r = Running::restart(data1.path(), token_a).await?;
+    let mut hub1_r = Running::restart(data1.path(), token_a).await?;
     let (pool_r, _) = hub1_r.connect("r").await?;
     assert_eq!(
         prefs(&pool_r, "r").await?,
@@ -326,11 +326,13 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         }
     );
     let _ = pool_r.disconnect("r").await;
+    hub1_r.shutdown_async().await;
 
-    let data2 = TempDir::create()?;
-    let hub2 = Running::boot(data2.path()).await?;
+    let data2 = temp_dir()?;
+    let mut hub2 = Running::boot(data2.path()).await?;
     let (pool_2, _) = hub2.connect("h2").await?;
     assert_eq!(prefs(&pool_2, "h2").await?, ModelPrefs::default());
     let _ = pool_2.disconnect("h2").await;
+    hub2.shutdown_async().await;
     Ok(())
 }

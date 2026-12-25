@@ -13,10 +13,10 @@ use tokio::task::JoinHandle;
 use crate::util::lock_unpoisoned;
 
 /// 活跃计数归零后的默认释放宽限期（60 秒）。
-pub const DEFAULT_RELEASE_GRACE: Duration = Duration::from_secs(60);
+const DEFAULT_RELEASE_GRACE: Duration = Duration::from_secs(60);
 
 /// 单个底层系统防休眠句柄（释放时必须同步回收，避免僵尸进程）。
-pub trait AwakeHandle: Send {
+trait AwakeHandle: Send {
     /// 非阻塞探测底层防休眠进程是否仍然存活；已提前退出时返回 `false` 以便回收重建。
     fn is_alive(&mut self) -> bool {
         true
@@ -26,7 +26,7 @@ pub trait AwakeHandle: Send {
 }
 
 /// 可注入的防休眠启动器（生产 macOS 使用 `/usr/bin/caffeinate`，单测注入 mock）。
-pub type AwakeSpawner = Arc<dyn Fn() -> Option<Box<dyn AwakeHandle>> + Send + Sync>;
+type AwakeSpawner = Arc<dyn Fn() -> Option<Box<dyn AwakeHandle>> + Send + Sync>;
 
 struct Inner {
     active: usize,
@@ -51,6 +51,8 @@ pub struct KeepAwake {
     inner: Arc<Mutex<Inner>>,
     spawner: AwakeSpawner,
     grace: Duration,
+    #[cfg(test)]
+    spawn_settled: Arc<tokio::sync::Notify>,
 }
 
 /// 单项活跃工作（运行中会话或后台任务/定时器）持有的 RAII 租约守卫。
@@ -66,13 +68,15 @@ impl Drop for KeepAwakeGuard {
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        self.reclaim(true);
+        if let Some(h) = self.take_handle(true) {
+            h.release();
+        }
     }
 }
 
 impl KeepAwake {
     /// 构造带自定义启动器与释放宽限期的守卫实例（便于单测确定性验证）。
-    pub fn with_spawner(spawner: AwakeSpawner, grace: Duration) -> Arc<Self> {
+    fn with_spawner(spawner: AwakeSpawner, grace: Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(Mutex::new(Inner {
                 active: 0,
@@ -83,6 +87,8 @@ impl KeepAwake {
             })),
             spawner,
             grace,
+            #[cfg(test)]
+            spawn_settled: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -112,11 +118,19 @@ impl KeepAwake {
         }
         if need_spawn {
             let guard = SpawningResetGuard::new(Arc::clone(&self.inner));
+            #[cfg(test)]
+            let settled = Arc::clone(&self.spawn_settled);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let spawner = Arc::clone(&self.spawner);
-                rt.spawn_blocking(move || complete_spawn(guard, &spawner));
+                rt.spawn_blocking(move || {
+                    complete_spawn(guard, &spawner);
+                    #[cfg(test)]
+                    settled.notify_waiters();
+                });
             } else {
                 complete_spawn(guard, &self.spawner);
+                #[cfg(test)]
+                settled.notify_waiters();
             }
         }
         KeepAwakeGuard {
@@ -124,23 +138,20 @@ impl KeepAwake {
         }
     }
 
-    /// 若当前无活跃租约，立即取消宽限期并释放底层防休眠句柄（供 Hub 停机收尾调用）。
+    /// 若当前无活跃租约，立即取消宽限期并释放底层防休眠句柄（异步线程下卸载到阻塞池，避免阻塞 Tokio 工作线程）。
     pub fn flush_if_idle(&self) {
-        self.reclaim(false);
+        if let Some(h) = self.take_handle(false) {
+            release_off_runtime(h);
+        }
     }
 
-    fn reclaim(&self, force: bool) {
-        let handle = {
-            let mut state = lock_unpoisoned(&self.inner);
-            if !force && state.active > 0 {
-                return;
-            }
-            state.cancel_release();
-            state.held.take()
-        };
-        if let Some(h) = handle {
-            h.release();
+    fn take_handle(&self, force: bool) -> Option<Box<dyn AwakeHandle>> {
+        let mut state = lock_unpoisoned(&self.inner);
+        if !force && state.active > 0 {
+            return None;
         }
+        state.cancel_release();
+        state.held.take()
     }
 
     /// 当前活跃计数（用于诊断与单测断言）。
@@ -353,7 +364,6 @@ mod tests {
         spawns: Arc<AtomicUsize>,
         releases: Arc<AtomicUsize>,
         alive: Arc<AtomicBool>,
-        spawned_rx: mpsc::UnboundedReceiver<()>,
         released_rx: mpsc::UnboundedReceiver<()>,
     }
 
@@ -361,7 +371,6 @@ mod tests {
         let spawns = Arc::new(AtomicUsize::new(0));
         let releases = Arc::new(AtomicUsize::new(0));
         let alive = Arc::new(AtomicBool::new(true));
-        let (stx, spawned_rx) = mpsc::unbounded_channel();
         let (rtx, released_rx) = mpsc::unbounded_channel();
         let sp = Arc::clone(&spawns);
         let rl = Arc::clone(&releases);
@@ -370,7 +379,6 @@ mod tests {
             Arc::new(move || {
                 al.store(true, Ordering::SeqCst);
                 sp.fetch_add(1, Ordering::SeqCst);
-                let _ = stx.send(());
                 Some(Box::new(MockHandle {
                     alive: Arc::clone(&al),
                     releases: Arc::clone(&rl),
@@ -384,15 +392,23 @@ mod tests {
             spawns,
             releases,
             alive,
-            spawned_rx,
             released_rx,
         }
     }
 
-    async fn wait_holding(kit: &mut MockKit) {
-        let _ = kit.spawned_rx.recv().await;
-        while !kit.ka.is_holding() {
-            tokio::task::yield_now().await;
+    async fn wait_holding(kit: &MockKit) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut settled = std::pin::pin!(kit.ka.spawn_settled.notified());
+            settled.as_mut().enable();
+            if kit.ka.is_holding() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等待防休眠句柄生效超时"
+            );
+            settled.await;
         }
     }
 
@@ -401,7 +417,7 @@ mod tests {
         let mut kit = mock_keep_awake(Duration::from_secs(60));
         let g1 = kit.ka.acquire();
         let g2 = kit.ka.acquire();
-        wait_holding(&mut kit).await;
+        wait_holding(&kit).await;
         assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
         assert_eq!(kit.ka.active_count(), 2);
@@ -432,7 +448,7 @@ mod tests {
     async fn reacquire_within_grace_cancels_release_without_respawn() {
         let mut kit = mock_keep_awake(Duration::from_secs(60));
         let g1 = kit.ka.acquire();
-        wait_holding(&mut kit).await;
+        wait_holding(&kit).await;
         assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
         drop(g1);
 
@@ -461,20 +477,21 @@ mod tests {
     async fn dead_handle_is_reclaimed_and_respawned_on_next_acquire() {
         let mut kit = mock_keep_awake(Duration::from_secs(60));
         let g1 = kit.ka.acquire();
-        wait_holding(&mut kit).await;
+        wait_holding(&kit).await;
         assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
 
         // 模拟底层 caffeinate 子进程被外部杀死。
         kit.alive.store(false, Ordering::SeqCst);
         let g2 = kit.ka.acquire();
         assert!(kit.released_rx.recv().await.is_some());
-        wait_holding(&mut kit).await;
+        wait_holding(&kit).await;
         assert_eq!(kit.spawns.load(Ordering::SeqCst), 2);
         assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
 
         drop(g1);
         drop(g2);
         kit.ka.flush_if_idle();
+        assert!(kit.released_rx.recv().await.is_some());
         assert_eq!(kit.releases.load(Ordering::SeqCst), 2);
     }
 
@@ -482,21 +499,21 @@ mod tests {
     async fn flush_if_idle_and_drop_reclaim_immediately() {
         let mut kit = mock_keep_awake(Duration::from_secs(60));
         let g = kit.ka.acquire();
-        wait_holding(&mut kit).await;
+        wait_holding(&kit).await;
         kit.ka.flush_if_idle();
         assert!(kit.ka.is_holding());
         assert_eq!(kit.releases.load(Ordering::SeqCst), 0);
 
         drop(g);
         kit.ka.flush_if_idle();
-        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
         assert!(!kit.ka.is_holding());
-        assert!(kit.released_rx.try_recv().is_ok());
+        assert!(kit.released_rx.recv().await.is_some());
+        assert_eq!(kit.releases.load(Ordering::SeqCst), 1);
 
         // Drop 即使在宽限中也会立刻回收底层句柄。
         let mut kit2 = mock_keep_awake(Duration::from_secs(60));
         let g2 = kit2.ka.acquire();
-        wait_holding(&mut kit2).await;
+        wait_holding(&kit2).await;
         drop(g2);
         assert_eq!(kit2.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(kit2.releases.load(Ordering::SeqCst), 0);

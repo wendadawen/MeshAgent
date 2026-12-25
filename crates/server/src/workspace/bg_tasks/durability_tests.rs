@@ -1,4 +1,4 @@
-use super::recovery_tests::{RecoveryHarness, snapshot_file};
+use super::recovery_tests::{RecoveryHarness, snapshot_file, write_snapshot};
 use super::store::{MAX_PERSISTED_LOG_BYTES, MAX_SNAPSHOT_BYTES};
 use super::task::TaskEnd;
 use super::tests::TestDir;
@@ -30,7 +30,11 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
     let timer_task = h.mgr.find_task("s1", &timer.id).await.unwrap();
     // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
     let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
-    let (_, gate) = h.mgr.persist_and_insert("s1", cmd.clone()).await.unwrap();
+    let (_, gate) = h
+        .mgr
+        .persist_and_insert_with_slot("s1", cmd.clone(), None)
+        .await
+        .unwrap();
     h.mgr.begin_shutdown();
     timeout(Duration::from_secs(2), timer_task.cancel.closed())
         .await
@@ -101,8 +105,8 @@ async fn failed_wake_is_durable_and_only_acknowledgement_clears_it() {
     let mut next = RecoveryHarness::open(data.path());
     next.mgr.restore(&["s1".into()]).await;
     assert_eq!(next.recv_wake().await.unwrap().message, message);
-    assert!(snapshot(&data).tasks[0].wake_pending.is_none());
     shutdown(&next.mgr).await;
+    assert!(snapshot(&data).tasks[0].wake_pending.is_none());
     let mut last = RecoveryHarness::open(data.path());
     last.mgr.restore(&["s1".into()]).await;
     assert!(last.wake_rx.try_recv().is_err());
@@ -159,7 +163,10 @@ async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
     for _ in 0..12 {
         let (task, rx) =
             ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None, None);
-        h.mgr.persist_and_insert("s1", task.clone()).await.unwrap();
+        h.mgr
+            .persist_and_insert_with_slot("s1", task.clone(), None)
+            .await
+            .unwrap();
         running.push((task, rx));
     }
     for (task, _) in &running {
@@ -234,7 +241,7 @@ async fn stop_waits_for_driver_outside_snapshot_lock() {
             None,
         );
         h.mgr
-            .persist_and_insert("s1", command.clone())
+            .persist_and_insert_with_slot("s1", command.clone(), None)
             .await
             .unwrap();
         let stopping = async {
@@ -264,4 +271,111 @@ async fn stop_waits_for_driver_outside_snapshot_lock() {
         .await
         .expect("等待驱动时不能占用快照锁");
     }
+}
+
+#[tokio::test]
+async fn restore_delivers_overdue_in_background_and_skips_closed_or_stopping() -> Result<(), String>
+{
+    let data = TestDir::new("restore-async-closed");
+    let now = crate::util::now_ms();
+    let overdue_rec = |id: &str| PersistedTask {
+        id: id.into(),
+        name: id.into(),
+        kind: BgTaskKind::Timer,
+        command: "延迟检查".into(),
+        status: BgTaskStatus::Running,
+        pid: None,
+        pid_start: None,
+        exit_code: None,
+        started_at: now - 60_000,
+        finished_at: None,
+        fire_at: Some(now - 10_000),
+        log: String::new(),
+        log_truncated: false,
+        wake_pending: None,
+    };
+    write_snapshot(data.path(), "s-slow", vec![overdue_rec("tmr-slow")]);
+    write_snapshot(data.path(), "s-closed", vec![overdue_rec("tmr-closed")]);
+
+    let h = RecoveryHarness::open(data.path());
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
+    let done_tx = Arc::new(StdMutex::new(Some(done_tx)));
+    h.mgr.set_wake_callback(Arc::new(move |n| {
+        let gate_rx = Arc::clone(&gate_rx);
+        let done_tx = Arc::clone(&done_tx);
+        Box::pin(async move {
+            let rx = gate_rx.lock().await.take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            if let Some(tx) = crate::util::lock_unpoisoned(&done_tx).take() {
+                let _ = tx.send(n.session_id);
+            }
+            Ok(())
+        })
+    }));
+
+    // 预先封禁 s-closed，验证 restore_session 在 io_lock 内跳过已关闭会话。
+    h.mgr.stop_for_session("s-closed").await;
+    write_snapshot(data.path(), "s-closed", vec![overdue_rec("tmr-closed")]);
+
+    // 即使唤醒回调阻塞在 gate_rx 上，restore 也必须立即返回，不阻塞 Hub 启动。
+    timeout(
+        Duration::from_secs(2),
+        h.mgr.restore(&["s-slow".into(), "s-closed".into()]),
+    )
+    .await
+    .map_err(|_| "restore 不应被慢速逾期唤醒回调阻塞".to_owned())?;
+    assert!(h.mgr.list("s-closed").await.is_empty());
+    assert_eq!(h.mgr.list("s-slow").await.len(), 1);
+
+    let _ = gate_tx.send(());
+    let woken = timeout(Duration::from_secs(2), done_rx)
+        .await
+        .map_err(|_| "等待后台逾期唤醒完成超时".to_owned())?
+        .map_err(|_| "后台唤醒通知通道关闭".to_owned())?;
+    assert_eq!(woken, "s-slow");
+    shutdown(&h.mgr).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_slot_reservation_blocks_over_limit_before_shell_and_releases_on_drop()
+-> Result<(), String> {
+    let data = TestDir::new("spawn-reserve");
+    let h = RecoveryHarness::open(data.path());
+    let mut slots = Vec::new();
+    for _ in 0..super::task::MAX_RUNNING_PER_SESSION {
+        slots.push(
+            h.mgr
+                .reserve_spawn_slot("s1")
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    assert!(h.mgr.reserve_spawn_slot("s1").await.is_err());
+    assert!(
+        h.mgr
+            .spawn_command(
+                "s1",
+                data.path().to_path_buf(),
+                None,
+                "echo no".into(),
+                false
+            )
+            .await
+            .is_err()
+    );
+    let _ = slots.pop();
+    let extra = h
+        .mgr
+        .reserve_spawn_slot("s1")
+        .await
+        .map_err(|e| e.to_string())?;
+    extra.release();
+    drop(slots);
+    assert_eq!(h.mgr.reserved_spawns.count("s1"), 0);
+    Ok(())
 }

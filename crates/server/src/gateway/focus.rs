@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 
-use mesh_protocol::StreamFilter;
+use mesh_protocol::{Event, EventEnvelope, StreamFilter};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +84,20 @@ impl FocusRegistry {
                 && state.active
                 && state.session_id.as_deref() == Some(sid)
         })
+    }
+
+    /// 仅在非打断成功回合且存在另一台前台直视同会话的桌面端时置位 `suppress_notify`，实时与补齐路径共用。
+    pub(crate) fn apply_suppress_notify(&self, conn_id: Uuid, envelope: &mut EventEnvelope) {
+        if let Event::TurnFinished {
+            ok: true,
+            interrupted: false,
+            ref mut suppress_notify,
+            ..
+        } = envelope.event
+            && self.has_other_desktop_viewing(conn_id, envelope.session_id.as_deref())
+        {
+            *suppress_notify = true;
+        }
     }
 
     /// 按连接声明的 `StreamFilter` 判断是否应跳过该会话的高频正文与工具事件。
@@ -164,5 +178,72 @@ mod tests {
 
         reg.set(conn, None, false, true, StreamFilter::All);
         assert!(!reg.should_skip_body_stream(conn, Some("s1")));
+    }
+
+    #[test]
+    fn apply_suppress_notify_marks_only_successful_non_interrupted_turns_with_other_desktop() {
+        let reg = FocusRegistry::default();
+        let desktop = Uuid::new_v4();
+        let mobile = Uuid::new_v4();
+        reg.set(desktop, Some("s1".into()), true, true, StreamFilter::All);
+
+        let mk = |ok: bool, interrupted: bool| EventEnvelope {
+            seq: 1,
+            ts: 0,
+            session_id: Some("s1".into()),
+            event: Event::TurnFinished {
+                turn_id: "t1".into(),
+                ok,
+                interrupted,
+                error: None,
+                duration_ms: 1,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
+            },
+        };
+
+        let mut env_ok = mk(true, false);
+        reg.apply_suppress_notify(mobile, &mut env_ok);
+        assert!(matches!(
+            env_ok.event,
+            Event::TurnFinished {
+                suppress_notify: true,
+                ..
+            }
+        ));
+
+        let mut env_self = mk(true, false);
+        reg.apply_suppress_notify(desktop, &mut env_self);
+        assert!(matches!(
+            env_self.event,
+            Event::TurnFinished {
+                suppress_notify: false,
+                ..
+            }
+        ));
+
+        let mut env_err = mk(false, false);
+        reg.apply_suppress_notify(mobile, &mut env_err);
+        let mut env_int = mk(true, true);
+        reg.apply_suppress_notify(mobile, &mut env_int);
+        assert!(matches!(
+            env_err.event,
+            Event::TurnFinished {
+                suppress_notify: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            env_int.event,
+            Event::TurnFinished {
+                suppress_notify: false,
+                ..
+            }
+        ));
     }
 }

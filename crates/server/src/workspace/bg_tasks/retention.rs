@@ -1,14 +1,116 @@
 //! 后台任务保留策略与快照裁剪辅助。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::BgTaskStatus;
 
 use super::store::{PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
 use super::task::{
-    MAX_FINISHED_PER_SESSION, MAX_PENDING_WAKE_PER_SESSION, ManagedTask, SessionTasks,
+    MAX_FINISHED_PER_SESSION, MAX_PENDING_WAKE_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask,
+    SessionTasks,
 };
+use crate::workspace::traits::WorkspaceError;
+
+/// 单条命令/定时唤醒 JSON 转义后的字节上限（64 KiB 正文 + 2 字节引号），确保单会话满配额元数据恒低于 4 MiB。
+const MAX_TASK_TEXT_JSON_BYTES: usize = 64 * 1024 + 2;
+
+pub(super) fn check_text_limit(text: &str) -> Result<(), WorkspaceError> {
+    let encoded_len = serde_json::to_vec(text)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len > MAX_TASK_TEXT_JSON_BYTES {
+        return Err(WorkspaceError::InvalidPath(
+            "后台命令或定时唤醒内容（含 JSON 转义）不得超过 64 KiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 按会话追踪在途 `spawn_command` 预留名额，防止并发突破上限前多起外部 Shell。
+#[derive(Default)]
+pub(super) struct SpawnReservations {
+    counts: Arc<StdMutex<HashMap<String, usize>>>,
+}
+
+impl SpawnReservations {
+    pub(super) fn count(&self, session_id: &str) -> usize {
+        crate::util::lock_unpoisoned(&self.counts)
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn reserve(&self, session_id: &str) -> SpawnSlotGuard {
+        let mut map = crate::util::lock_unpoisoned(&self.counts);
+        *map.entry(session_id.to_owned()).or_insert(0) += 1;
+        SpawnSlotGuard {
+            counts: Arc::clone(&self.counts),
+            session_id: session_id.to_owned(),
+            active: true,
+        }
+    }
+}
+
+/// 在途启动名额 RAII 守卫：成功入表时显式释放，失败或取消时 Drop 自动归还。
+pub(super) struct SpawnSlotGuard {
+    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    session_id: String,
+    active: bool,
+}
+
+impl SpawnSlotGuard {
+    pub(super) fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut map = crate::util::lock_unpoisoned(&self.counts);
+        if let Some(slot) = map.get_mut(&self.session_id) {
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+impl Drop for SpawnSlotGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+pub(super) fn check_capacity_locked(
+    tasks: &HashMap<String, SessionTasks>,
+    session_id: &str,
+    reserved_running: usize,
+) -> Result<(), WorkspaceError> {
+    let running = tasks
+        .get(session_id)
+        .map_or(0, |b| b.items.iter().filter(|t| t.is_running()).count());
+    if running.saturating_add(reserved_running) >= MAX_RUNNING_PER_SESSION {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
+        )));
+    }
+    let pending_wake = tasks.get(session_id).map_or(0, |b| {
+        b.items
+            .iter()
+            .filter(|t| !t.is_running() && t.pending().is_some())
+            .count()
+    });
+    if pending_wake >= MAX_PENDING_WAKE_PER_SESSION {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "单会话待投递唤醒积压已达上限（{MAX_PENDING_WAKE_PER_SESSION}）"
+        )));
+    }
+    Ok(())
+}
 
 pub(super) enum Retention {
     Running(i64),

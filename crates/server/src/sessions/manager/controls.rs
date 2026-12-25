@@ -1,5 +1,6 @@
 //! 会话控制原语：排队提升、普通停止、停止全部与协作自动继续暂停/恢复。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use mesh_protocol::Session;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
-use crate::sessions::live::{LiveSession, is_busy, provider_err};
+use crate::sessions::live::{LiveSession, LiveState, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
 use crate::sessions::queue_state::QueueGate;
@@ -17,6 +18,8 @@ use crate::sessions::turn::launch_promoted_message;
 pub(super) struct PreparedInterruptAll {
     first_err: Option<SessionError>,
     busy_children: Vec<Arc<LiveSession>>,
+    /// 父会话原本空闲或打断父会话失败（不触发父 `TurnFinished(interrupted)`）却确立了暂停时，阶段二须及时上报待父子提问。
+    escalate_parent_id: Option<String>,
 }
 
 impl SessionManager {
@@ -173,6 +176,7 @@ impl SessionManager {
             return Ok(PreparedInterruptAll {
                 first_err: None,
                 busy_children: Vec::new(),
+                escalate_parent_id: None,
             });
         }
         let mut busy_children = self.live_busy_attached_children(session_id).await;
@@ -213,29 +217,55 @@ impl SessionManager {
                 }
             }
         }
+        let escalate_parent_id = (!busy || first_err.is_some()).then(|| session_id.to_owned());
         Ok(PreparedInterruptAll {
             first_err,
             busy_children,
+            escalate_parent_id,
         })
     }
 
-    /// 停止全部阶段二：释放父锁后逐一打断已确认忙碌的直属子会话；不再改写父暂停标记。
+    /// 停止全部阶段二：释放父锁后并发打断全部已确认忙碌的直属子会话；父空闲确立暂停时及时上报 `awaiting_parent` 子提问。
     pub(super) async fn finish_interrupt_all(
         &self,
         prepared: PreparedInterruptAll,
     ) -> Result<(), SessionError> {
         let mut first_err = prepared.first_err;
+        let escalate_parent = prepared.escalate_parent_id;
+        if let Some(parent_id) = escalate_parent.as_deref() {
+            let busy_ids: HashSet<String> = prepared
+                .busy_children
+                .iter()
+                .map(|child| child.id.clone())
+                .collect();
+            // 先立即上报空闲子会话的待父提问，避免等待慢子进程打断。
+            self.escalate_paused_parent_questions(parent_id, &busy_ids)
+                .await;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
         for child_live in prepared.busy_children {
-            child_live.touch().await;
-            let _child_action = child_live.action.lock().await;
-            match control_locked(&self.engine, &child_live, Control::Stop { pause: false }).await {
-                Ok(()) | Err(SessionError::Idle | SessionError::Archived) => {}
-                Err(err) => {
+            let engine = self.engine.clone();
+            tasks.spawn(async move {
+                child_live.touch().await;
+                let _child_action = child_live.action.lock().await;
+                control_locked(&engine, &child_live, Control::Stop { pause: false }).await
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(()) | Err(SessionError::Idle | SessionError::Archived)) => {}
+                Ok(Err(err)) => {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
                 }
+                Err(err) => tracing::warn!("并发打断子会话任务异常退出: {err}"),
             }
+        }
+        if let Some(parent_id) = escalate_parent.as_deref() {
+            // 兜底上报未能被打断或仍留有异步提问的子会话待父提问。
+            self.escalate_paused_parent_questions(parent_id, &HashSet::new())
+                .await;
         }
         match first_err {
             Some(err) => Err(err),
@@ -243,8 +273,35 @@ impl SessionManager {
         }
     }
 
+    async fn escalate_paused_parent_questions(
+        &self,
+        parent_id: &str,
+        skip_children: &HashSet<String>,
+    ) {
+        if !self.is_auto_continue_paused(parent_id).await {
+            return;
+        }
+        for q in self.list_collab_pending_questions(Some(parent_id)).await {
+            if skip_children.contains(&q.child_id) {
+                continue;
+            }
+            // 逐项上报前复核父会话暂停态，若期间用户已恢复自动继续则中止上报。
+            if !self.is_auto_continue_paused(parent_id).await {
+                return;
+            }
+            if let Err(err) = self.escalate_request(&q.child_id, &q.request_id).await {
+                tracing::warn!(
+                    parent_id,
+                    child_id = %q.child_id,
+                    request_id = %q.request_id,
+                    "父会话暂停后上报待父子提问失败: {err}"
+                );
+            }
+        }
+    }
+
     /// 用户主动发消息或提升排队消息后，解除顶层会话的协作自动继续暂停标记（调用方持有 `live.action`）。
-    pub(super) async fn clear_auto_continue_paused(
+    pub(in crate::sessions) async fn clear_auto_continue_paused(
         &self,
         session_id: &str,
         is_top_level: bool,
@@ -330,22 +387,24 @@ async fn control_locked(
             .map_err(engine::map_store)?,
         _ => false,
     };
-    // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，先短超时停旧驱动再后台兜底，并强制收尾解锁会话。
-    if matches!(ctl, Control::Stop { .. }) && already_interrupting {
-        let broadcast_held = {
-            let mut state = live.inner.lock().await;
-            let changed = state.gate != QueueGate::Held
-                && (!state.queue.is_empty() || !state.system_queue.is_empty());
-            if changed {
-                state.gate = QueueGate::Held;
+    // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，先短超时停旧驱动再后台兜底，并强制收尾解锁会话；
+    // 若用户此时触发 Promote，同样强制收尾挂死驱动并由 `settle_after_turn` 立刻拉起队首消息，避免卡死在 `Promoting`。
+    if already_interrupting {
+        match ctl {
+            Control::Stop { .. } => {
+                if live.inner.lock().await.hold_if_nonempty() {
+                    live.broadcast_queue_state(engine, "二段 Force Stop").await;
+                }
             }
-            changed && !state.queue.is_empty()
-        };
-        if broadcast_held {
-            super::queue_ops::broadcast_queue_state(engine, live, &session_id, "二段 Force Stop")
-                .await;
+            Control::Promote(queue_id) => {
+                live.edit_queue(engine, |state| {
+                    let _ = promote_in_queue(state, queue_id)?;
+                    Ok(())
+                })
+                .await?;
+            }
         }
-        let _ = live.detach_driver_bounded(FORCE_STOP_WAIT_TIMEOUT).await;
+        live.detach_driver_bounded(FORCE_STOP_WAIT_TIMEOUT).await;
         tracing::warn!(
             session_id,
             ?turn_id,
@@ -358,36 +417,22 @@ async fn control_locked(
         Control::Stop { .. } => {
             let held_user_queue = {
                 let mut state = live.inner.lock().await;
-                if !state.queue.is_empty() || !state.system_queue.is_empty() {
-                    state.gate = QueueGate::Held;
-                }
+                let broadcast = state.hold_if_nonempty();
                 if cold_launching && state.driver.is_none() {
                     state.driver_gen = state.driver_gen.saturating_add(1);
                 }
                 if let Some(turn) = state.current_turn.as_mut() {
                     turn.interrupting = true;
                 }
-                !state.queue.is_empty()
+                broadcast
             };
             if held_user_queue {
-                super::queue_ops::broadcast_queue_state(engine, live, &session_id, "停止打断")
-                    .await;
+                live.broadcast_queue_state(engine, "停止打断").await;
             }
         }
         Control::Promote(queue_id) => {
             live.edit_queue(engine, |state| {
-                let pos = state
-                    .queue
-                    .iter()
-                    .position(|item| item.id == queue_id)
-                    .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
-                if let Some(item) = state.queue.remove(pos) {
-                    state.queue.push_front(item);
-                }
-                state.gate = QueueGate::Promoting;
-                if let Some(turn) = state.current_turn.as_mut() {
-                    turn.interrupting = true;
-                }
+                let pos = promote_in_queue(state, queue_id)?;
                 promoted_from = Some((queue_id.to_owned(), pos));
                 Ok(())
             })
@@ -405,7 +450,7 @@ async fn control_locked(
         )),
     };
     if let Err(err) = interrupt_res {
-        // 保留 `turn.interrupting = true` 不回滚，使下一次停止可直接升级为二段 Force Stop。
+        // 保留 `turn.interrupting = true` 不回滚，使下一次停止或提升可直接升级为二段 Force Stop。
         let restored_held_change = {
             let mut state = live.inner.lock().await;
             if state.turn_id() == turn_id.as_deref() {
@@ -426,8 +471,7 @@ async fn control_locked(
             )
             .await;
         } else if restored_held_change {
-            super::queue_ops::broadcast_queue_state(engine, live, &session_id, "打断失败恢复")
-                .await;
+            live.broadcast_queue_state(engine, "打断失败恢复").await;
         }
         if newly_paused
             && let Err(e) = engine
@@ -440,4 +484,22 @@ async fn control_locked(
         return Err(err);
     }
     Ok(())
+}
+
+fn promote_in_queue(state: &mut LiveState, queue_id: &str) -> Result<usize, SessionError> {
+    let pos = state
+        .queue
+        .iter()
+        .position(|item| item.id == queue_id)
+        .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+    if pos > 0
+        && let Some(item) = state.queue.remove(pos)
+    {
+        state.queue.push_front(item);
+    }
+    state.gate = QueueGate::Promoting;
+    if let Some(turn) = state.current_turn.as_mut() {
+        turn.interrupting = true;
+    }
+    Ok(pos)
 }

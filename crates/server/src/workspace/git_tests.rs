@@ -2,18 +2,16 @@ use super::*;
 use crate::workspace::git_diff_filter::RepoPaths;
 use crate::workspace::test_support::{TestDir, git, git_commit, git_commit_staged, init_git_repo};
 
+type TestRes = Result<(), Box<dyn std::error::Error>>;
+
 #[tokio::test]
-async fn repo_root_detects_git_repo_and_rejects_non_repo() -> Result<(), WorkspaceError> {
+async fn repo_root_detects_git_repo_and_rejects_non_repo() -> TestRes {
     let root = init_git_repo("git", None);
     let nested = root.join("nested");
-    tokio::fs::create_dir_all(&nested)
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    tokio::fs::create_dir_all(&nested).await?;
     let non_git = TestDir::new("nongit");
 
-    let canonical_root = tokio::fs::canonicalize(root.path())
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let canonical_root = tokio::fs::canonicalize(root.path()).await?;
     assert_eq!(
         resolve_repo_root(root.path()).await?,
         Some(canonical_root.clone())
@@ -25,15 +23,13 @@ async fn repo_root_detects_git_repo_and_rejects_non_repo() -> Result<(), Workspa
 }
 
 #[tokio::test]
-async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), WorkspaceError> {
+async fn git_graph_and_commit_detail_work_on_real_repo() -> TestRes {
     let dir = init_git_repo("git-graph", None);
     let root = dir.path();
-    std::fs::write(root.join("note.txt"), "line1\nline2\n")
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    std::fs::write(root.join("note.txt"), "line1\nline2\n")?;
     git(root, &["add", "note.txt"]);
     git_commit_staged(root, "add note");
-    std::fs::write(root.join("dirty.txt"), "untracked")
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    std::fs::write(root.join("dirty.txt"), "untracked")?;
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
     let graph = ops.git_graph(root, 20, None, None).await?;
@@ -222,18 +218,25 @@ async fn load_git_diff_blocks_hub_symlink_and_reads_user_env_and_special_filenam
     std::fs::write(repo.join("-notes.txt"), "n2\n").expect("改 -notes.txt");
     std::fs::write(repo.join(":draft.md"), "d2\n").expect("改 :draft.md");
 
-    let env_diff = git_file_diff::load_git_diff(
-        &repo,
-        &data,
-        GitDiffQuery {
-            path: Some(".env"),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("用户 .env 差异应放行")
-    .diff;
-    assert!(env_diff.contains("+APP_ENV=v2"));
+    for (rel, needle) in [
+        (".env", "+APP_ENV=v2"),
+        ("docs/v1..v2.md", "+v2"),
+        ("-notes.txt", "+n2"),
+        (":draft.md", "+d2"),
+    ] {
+        let diff = git_file_diff::load_git_diff(
+            &repo,
+            &data,
+            GitDiffQuery {
+                path: Some(rel),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("读取非敏感路径 diff")
+        .diff;
+        assert!(diff.contains(needle), "{rel} 应包含 {needle}");
+    }
     assert!(matches!(
         git_file_diff::load_git_diff(
             &repo,
@@ -250,45 +253,7 @@ async fn load_git_diff_blocks_hub_symlink_and_reads_user_env_and_special_filenam
         .await
         .expect("读取全仓 diff")
         .diff;
-    assert!(all_diff.contains("+APP_ENV=v2"));
-    assert!(!all_diff.contains("HUB_KEY=1"));
-
-    let v_diff = git_file_diff::load_git_diff(
-        &repo,
-        &data,
-        GitDiffQuery {
-            path: Some("docs/v1..v2.md"),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("读取 docs/v1..v2.md")
-    .diff;
-    assert!(v_diff.contains("+v2"));
-    let dash_diff = git_file_diff::load_git_diff(
-        &repo,
-        &data,
-        GitDiffQuery {
-            path: Some("-notes.txt"),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("读取 -notes.txt")
-    .diff;
-    assert!(dash_diff.contains("+n2"));
-    let colon_diff = git_file_diff::load_git_diff(
-        &repo,
-        &data,
-        GitDiffQuery {
-            path: Some(":draft.md"),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("读取 :draft.md")
-    .diff;
-    assert!(colon_diff.contains("+d2"));
+    assert!(all_diff.contains("+APP_ENV=v2") && !all_diff.contains("HUB_KEY=1"));
 
     // 当会话目录是仓库子目录且传入相对子目录的路径（如 v1..v2.md）时，精确换算为 docs/v1..v2.md 读取 Diff。
     let sub_diff = git_file_diff::load_git_diff(
@@ -326,21 +291,16 @@ async fn load_git_diff_blocks_hub_symlink_and_reads_user_env_and_special_filenam
 }
 
 #[tokio::test]
-async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_internals()
--> Result<(), WorkspaceError> {
+async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_internals() -> TestRes
+{
     let dir = init_git_repo("git-tail", None);
     let root = dir.path();
     let huge = "0123456789abcdef".repeat(20_000); // ~320 KB > 256 KB
-    std::fs::write(root.join("a_huge.html"), format!("{huge}\n"))
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    std::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    std::fs::write(root.join(".env"), "APP_MODE=dev\n")
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    std::fs::create_dir_all(root.join("secrets"))
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    std::fs::write(root.join("secrets/hub.key"), "HUB_SECRET=1\n")
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    std::fs::write(root.join("a_huge.html"), format!("{huge}\n"))?;
+    std::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")?;
+    std::fs::write(root.join(".env"), "APP_MODE=dev\n")?;
+    std::fs::create_dir_all(root.join("secrets"))?;
+    std::fs::write(root.join("secrets/hub.key"), "HUB_SECRET=1\n")?;
     git_commit(root, "huge html plus small note");
 
     // 当 data_dir 与仓库路径重合时，仅拦截 Hub 内部 secrets，不拦截用户 .env。
@@ -384,100 +344,23 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_in
 }
 
 #[tokio::test]
-async fn driver_disables_use_git_config_single_source_and_fail_closed()
--> Result<(), Box<dyn std::error::Error>> {
-    let base = TestDir::new("git-inc");
-    let repo = base.join("repo");
-    std::fs::create_dir_all(&repo)?;
-    assert!(run_git(&repo, &["init"]).await?.ok);
-    let git_dir = repo.join(".git");
+async fn fast_git_marker_handles_non_git_and_gitfile_submodule() -> TestRes {
+    let base = TestDir::new("git-probe");
+    let non_git = base.join("plain/nested");
+    let submod_src = base.join("submod/src");
+    tokio::fs::create_dir_all(&non_git).await?;
+    tokio::fs::create_dir_all(&submod_src).await?;
+    // 模拟 worktree / submodule 的 `.git` 指针文件
+    tokio::fs::write(base.join("submod/.git"), "gitdir: ../.git/modules/submod\n").await?;
 
-    // 1. 覆盖 [include]、[filter.evil] 旧语法、子节内 ]、超 256 KiB 头部注释与 extensions.worktreeConfig。
-    let big_padding = "# ".repeat(140_000); // > 256 KiB
-    std::fs::write(
-        git_dir.join("evil.cfg"),
-        "[filter.evil]\n\tclean = touch pwned\n[include] path = nested.cfg\n",
-    )?;
-    std::fs::write(
-        git_dir.join("nested.cfg"),
-        "[diff \"a]b\"]\n\ttextconv = touch pwned2\n",
-    )?;
-    std::fs::write(
-        git_dir.join("config.worktree"),
-        "[filter \"wt\"]\n\tsmudge = touch pwned3\n",
-    )?;
-    std::fs::write(
-        git_dir.join("config"),
-        format!(
-            "{big_padding}\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = evil.cfg\n"
-        ),
-    )?;
-
-    let disables = collect_repo_driver_disables(&repo, Duration::from_secs(5)).await?;
-    assert!(disables.iter().any(|a| a == "filter.evil.clean="));
-    assert!(disables.iter().any(|a| a == "filter.evil.required=false"));
-    assert!(disables.iter().any(|a| a == "filter.wt.smudge="));
-    assert!(disables.iter().any(|a| a == "diff.a]b.textconv="));
-
-    // 2. 软链配置文件会被 git 自身解析，因此必须同样识别并置空禁用，绝不 fail-open 放行。
-    #[cfg(unix)]
-    {
-        let outside = base.join("outside.cfg");
-        std::fs::write(&outside, "[filter \"sym\"]\n\tclean = touch sym\n")?;
-        std::os::unix::fs::symlink(&outside, git_dir.join("sym.cfg"))?;
-        std::fs::write(git_dir.join("config"), "[include]\n\tpath = sym.cfg\n")?;
-        let d2 = collect_repo_driver_disables(&repo, Duration::from_secs(5)).await?;
-        assert!(d2.iter().any(|a| a == "filter.sym.clean="));
-        assert!(d2.iter().any(|a| a == "filter.sym.required=false"));
+    if !has_git_marker(&std::env::temp_dir()) {
+        assert!(!has_git_marker(&non_git));
     }
-
-    // 3. 含 `=` 的无法安全禁用驱动名与损坏配置必须 fail-closed 拒绝执行后续 git 命令。
-    std::fs::write(
-        git_dir.join("config"),
-        "[filter \"bad=name\"]\n\tclean = touch pwn\n",
-    )?;
-    assert!(
-        collect_repo_driver_disables(&repo, Duration::from_secs(5))
-            .await
-            .is_err()
+    assert!(has_git_marker(&base.join("submod")));
+    assert!(has_git_marker(&submod_src));
+    assert_eq!(
+        resolve_repo_root_with_timeout(&non_git, Duration::from_secs(5)).await?,
+        None
     );
-    assert!(run_git(&repo, &["status"]).await.is_err());
-
-    std::fs::write(git_dir.join("config"), "[broken\n")?;
-    assert!(
-        collect_repo_driver_disables(&repo, Duration::from_secs(5))
-            .await
-            .is_err()
-    );
-    assert!(run_git(&repo, &["status"]).await.is_err());
     Ok(())
-}
-
-#[test]
-fn stripped_git_env_and_kv_prefix_cover_override_vars() {
-    for key in [
-        "GIT_EXTERNAL_DIFF",
-        "GIT_PAGER",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-    ] {
-        assert!(STRIPPED_GIT_ENV.contains(&key), "缺少环境变量清理: {key}");
-    }
-    assert!(is_git_config_kv_env("GIT_CONFIG_KEY_0"));
-    assert!(is_git_config_kv_env("GIT_CONFIG_VALUE_12"));
-    assert!(is_git_config_kv_env("git_config_key_0"));
-    assert!(!is_git_config_kv_env("GIT_CONFIG_GLOBAL"));
-    assert!(!is_git_config_kv_env("PATH"));
-    assert!(ISOLATED_GIT_PREFIX.contains(&"safe.directory=*"));
-    let mut cmd = Command::new("git");
-    configure_isolated_git_env(&mut cmd);
-    if let Some(expected_path) = mesh_execution::tool_search_path() {
-        let envs: Vec<_> = cmd.as_std().get_envs().collect();
-        assert!(
-            envs.iter()
-                .any(|(k, v)| *k == "PATH" && *v == Some(expected_path.as_os_str()))
-        );
-    }
 }

@@ -1,19 +1,24 @@
 //! 会话落盘、内存装载与字段更新。
 
+mod model;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{
-    ModelInfo, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus,
-};
-use mesh_providers::ProviderRegistry;
+use mesh_protocol::{ModelSelection, PermissionMode, ProviderKind, Session, SessionStatus};
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, now_ms};
+use crate::sessions::engine;
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::begin_compact;
+use crate::util::now_ms;
+
+pub use model::normalize_model_options;
+pub(in crate::sessions) use model::{
+    ResolvedModel, normalize_model_params, resolve_provider_model,
+};
 
 /// 创建新会话的完整参数。
 #[derive(Debug, Clone)]
@@ -115,7 +120,7 @@ impl SessionManager {
         Ok(self.engine.enrich(session).await)
     }
 
-    pub(super) async fn live_for(
+    pub(in crate::sessions) async fn live_for(
         &self,
         session_id: &str,
     ) -> Result<Arc<LiveSession>, SessionError> {
@@ -124,15 +129,39 @@ impl SessionManager {
         }
         // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话。
         let stored = self.stored_session(session_id).await?;
-        let mut lives = self.lives.lock().await;
-        Ok(Arc::clone(
-            lives
-                .entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(LiveSession::new(stored))),
-        ))
+        let candidate = Arc::new(LiveSession::new(stored));
+        // 预持 candidate.action 入表后再复核持久化状态，防止加载期间并发归档并驱逐后发生 TOCTOU 复活。
+        let _init_action = candidate.action.lock().await;
+        {
+            let mut lives = self.lives.lock().await;
+            if let Some(existing) = lives.get(session_id) {
+                return Ok(Arc::clone(existing));
+            }
+            lives.insert(session_id.to_owned(), Arc::clone(&candidate));
+        }
+        match self.stored_session(session_id).await {
+            Ok(latest) => {
+                candidate.inner.lock().await.refresh_from_stored(latest);
+            }
+            Err(err) => {
+                let mut lives = self.lives.lock().await;
+                if lives
+                    .get(session_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &candidate))
+                {
+                    lives.remove(session_id);
+                }
+                return Err(err);
+            }
+        }
+        drop(_init_action);
+        Ok(candidate)
     }
 
-    pub(super) async fn stored_session(&self, session_id: &str) -> Result<Session, SessionError> {
+    pub(in crate::sessions) async fn stored_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Session, SessionError> {
         self.engine
             .store
             .get_session(session_id)
@@ -166,7 +195,7 @@ impl SessionManager {
     }
 
     #[cfg(test)]
-    pub(super) async fn driver_of(
+    pub(in crate::sessions) async fn driver_of(
         &self,
         session_id: &str,
     ) -> Option<Arc<dyn mesh_providers::DriverSession>> {
@@ -189,21 +218,24 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("模型不能为空".into()));
         }
         let live = self.live_for(session_id).await?;
-        let provider_kind = live.inner.lock().await.session.provider;
-        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行，避免阻塞会话流式刷盘与交互。
-        let probed = self.engine.providers.probe_one(provider_kind).await;
-        let _action = live.action.lock().await;
-        let current = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
+        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行；并发切厂商时释放锁重探。
+        let mut probed_provider = live.inner.lock().await.session.provider;
+        let mut probed = self.engine.providers.probe_one(probed_provider).await;
+        let (_action, current) = loop {
+            let action = live.action.lock().await;
+            let current = {
+                let state = live.inner.lock().await;
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+                state.session.clone()
+            };
+            if current.provider == probed_provider {
+                break (action, current);
             }
-            state.session.clone()
-        };
-        let probed = if current.provider == provider_kind {
-            probed
-        } else {
-            self.engine.providers.probe_one(current.provider).await
+            drop(action);
+            probed_provider = current.provider;
+            probed = self.engine.providers.probe_one(probed_provider).await;
         };
         let model_changed = current.model != model;
         let raw_fast = fast.unwrap_or(if model_changed { false } else { current.fast });
@@ -254,26 +286,44 @@ impl SessionManager {
         session_id: &str,
         permission: PermissionMode,
     ) -> Result<Session, SessionError> {
+        const MAX_SYNC_RETRIES: usize = 4;
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        let driver = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
+        let mut synced_gen: Option<u64> = None;
+        let mut committed = None;
+        for _ in 0..=MAX_SYNC_RETRIES {
+            let sync_target = {
+                let mut state = live.inner.lock().await;
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+                match state.driver.clone() {
+                    // 无存活驱动或已同步当前代际：在单次 inner 锁内提交权限并拍快照，消除与冷启动的双锁竞态。
+                    None => {
+                        state.session.permission = permission;
+                        state.session.updated_at = now_ms();
+                        committed = Some(state.snapshot());
+                        break;
+                    }
+                    Some(_) if synced_gen == Some(state.driver_gen) => {
+                        state.session.permission = permission;
+                        state.session.updated_at = now_ms();
+                        committed = Some(state.snapshot());
+                        break;
+                    }
+                    Some(driver) => (driver, state.driver_gen),
+                }
+            };
+            if let Err(err) = sync_target.0.set_permission(permission).await {
+                if live.inner.lock().await.driver_gen != sync_target.1 {
+                    continue;
+                }
+                return Err(SessionError::Provider(err.to_string()));
             }
-            state.driver.clone()
-        };
-        if let Some(driver) = driver {
-            driver
-                .set_permission(permission)
-                .await
-                .map_err(|err| SessionError::Provider(err.to_string()))?;
+            synced_gen = Some(sync_target.1);
         }
-        let (rev, updated) = {
-            let mut state = live.inner.lock().await;
-            state.session.permission = permission;
-            state.session.updated_at = now_ms();
-            state.snapshot()
+        let Some((rev, updated)) = committed else {
+            return Err(SessionError::Provider("驱动持续重建，未能同步权限".into()));
         };
         live.persist_snapshot(&self.engine, rev, &updated, None)
             .await?;
@@ -335,28 +385,34 @@ impl SessionManager {
 
     pub async fn compact_session(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        let provider = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
+        live.touch().await;
+        // 能力探测可能拉起外部 CLI，在获取 `live.action` 前完成，避免阻塞会话交互与流式刷盘。
+        let mut probed_provider = live.inner.lock().await.session.provider;
+        let mut probed_info = self.engine.providers.probe_one(probed_provider).await;
+        let _action = loop {
+            let action = live.action.lock().await;
+            let current_provider = {
+                let state = live.inner.lock().await;
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+                if is_busy(state.session.status) {
+                    return Err(SessionError::Busy);
+                }
+                state.session.provider
+            };
+            if current_provider == probed_provider {
+                break action;
             }
-            if is_busy(state.session.status) {
-                return Err(SessionError::Busy);
-            }
-            state.session.provider
+            drop(action);
+            probed_provider = current_provider;
+            probed_info = self.engine.providers.probe_one(probed_provider).await;
         };
         // 先于启动驱动与落盘回合校验能力，避免对不支持原生压缩的厂商制造假失败回合。
-        let native_compact = self
-            .engine
-            .providers
-            .probe_one(provider)
-            .await
-            .is_some_and(|info| info.native_compact);
-        if !native_compact {
+        if !probed_info.is_some_and(|info| info.native_compact) {
             return Err(SessionError::InvalidInput(format!(
                 "{} 不支持原生上下文压缩",
-                provider.as_str()
+                probed_provider.as_str()
             )));
         }
         live.ensure_driver(&self.engine).await?;
@@ -372,139 +428,10 @@ impl SessionManager {
                 let st = live.inner.lock().await;
                 st.session.provider == provider && st.driver.is_some()
             };
-            if matched && live.detach_if_idle(&self.engine, None).await {
+            if matched && live.try_detach_if_idle(&self.engine).await {
                 count += 1;
             }
         }
         count
     }
-}
-
-/// 经厂商能力裁剪后的最终模型参数（`model` 必为非空具体模型 ID）。
-pub(super) struct ResolvedModel {
-    pub model: String,
-    pub effort: Option<String>,
-    pub fast: bool,
-    pub thinking: bool,
-    pub context_tier: Option<String>,
-}
-
-/// 探测厂商可用性并解析规范化后的模型参数，供新建会话与切换 Agent 共享。
-pub(super) async fn resolve_provider_model(
-    providers: &ProviderRegistry,
-    provider: ProviderKind,
-    selection: ModelSelection,
-) -> Result<ResolvedModel, SessionError> {
-    let ModelSelection {
-        model,
-        effort,
-        fast,
-        thinking,
-        context_tier,
-    } = selection;
-    let probe = providers
-        .probe_one(provider)
-        .await
-        .ok_or_else(|| SessionError::Provider(format!("未注册厂商: {}", provider.as_str())))?;
-    if !probe.available {
-        return Err(SessionError::Provider(format!(
-            "{} CLI 当前不可用，请先确认已安装",
-            probe.label
-        )));
-    }
-    let model_explicit = model
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty());
-    let model = match model {
-        Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
-        _ => probe
-            .default_model
-            .clone()
-            .unwrap_or_else(|| "default".to_owned()),
-    };
-    let (effort, fast, thinking, context_tier) = normalize_model_params(
-        &probe,
-        &model,
-        effort,
-        fast,
-        thinking,
-        context_tier,
-        model_explicit,
-    );
-    Ok(ResolvedModel {
-        model,
-        effort,
-        fast,
-        thinking,
-        context_tier,
-    })
-}
-
-/// 按目标模型真实能力裁剪 `effort`/`fast`/`thinking`/`context_tier`（建会话、切模型与协作派工共用唯一规则）。
-pub fn normalize_model_options(
-    info: &ModelInfo,
-    effort: Option<String>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<String>,
-    model_explicit: bool,
-) -> (Option<String>, bool, bool, Option<String>) {
-    let cleaned_effort = effort
-        .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty());
-    let norm_effort = if info.efforts.is_empty() {
-        None
-    } else if let Some(eff) = cleaned_effort
-        && info.efforts.iter().any(|x| x == &eff)
-    {
-        Some(eff)
-    } else {
-        info.default_effort.clone()
-    };
-    let norm_fast = info.supports_fast && fast;
-    let norm_thinking = if !info.supports_thinking {
-        false
-    } else if !model_explicit {
-        thinking || info.default_thinking
-    } else {
-        thinking
-    };
-    let cleaned_tier = context_tier
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty());
-    let norm_tier = if info.context_tiers.is_empty() {
-        None
-    } else if let Some(tier) = cleaned_tier
-        && info
-            .context_tiers
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&tier))
-    {
-        Some(tier)
-    } else {
-        info.default_context_tier.clone()
-    };
-    (norm_effort, norm_fast, norm_thinking, norm_tier)
-}
-
-/// 按目标模型的真实能力清单裁剪 `effort`/`fast`/`thinking`/`context_tier`，杜绝跨模型泄漏或落盘驱动不支持的参数。
-pub(super) fn normalize_model_params(
-    probe: &ProviderInfo,
-    model: &str,
-    effort: Option<String>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<String>,
-    model_explicit: bool,
-) -> (Option<String>, bool, bool, Option<String>) {
-    if let Some(info) = probe.models.iter().find(|m| m.id == model) {
-        return normalize_model_options(info, effort, fast, thinking, context_tier, model_explicit);
-    }
-    let cleaned_effort = effort
-        .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty());
-    let cleaned_tier = context_tier
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty());
-    (cleaned_effort, fast, thinking, cleaned_tier)
 }

@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, ContextResetKind, DecisionActor, ErrorCode, ErrorPayload, Event, ImageAttachment,
+    CollabTurn, ContextResetKind, DecisionActor, ErrorCode, ErrorPayload, ImageAttachment,
     TurnKind, TurnUsage,
 };
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
@@ -21,13 +21,17 @@ use crate::sessions::telemetry::context_boundary;
 mod queue;
 mod reserve;
 
+use queue::resolve_deferred_questions;
 pub(super) use queue::{enqueue, launch_promoted_message, settle_after_turn, try_steer};
 use reserve::{ReserveSpec, Reserved, reserve_turn};
 
-/// 只有入库前失败才允许将消息放回；已提交的启动失败必须收尾并继续下一项。
+/// 只有入库前失败才允许将消息放回；已提交的启动失败按是否属于驱动不可用决定搁置停步或续跑下一项。
 enum LaunchError {
     BeforeCommit(SessionError),
-    Committed(SessionError),
+    Committed {
+        err: SessionError,
+        driver_unavailable: bool,
+    },
 }
 
 impl From<SessionError> for LaunchError {
@@ -44,8 +48,15 @@ async fn after_launch<T>(
     match result {
         Ok(value) => Ok(value),
         Err(LaunchError::BeforeCommit(err)) => Err(err),
-        Err(LaunchError::Committed(err)) => {
-            if let Err(next) = settle_after_turn(engine, live).await {
+        Err(LaunchError::Committed {
+            err,
+            driver_unavailable,
+        }) => {
+            if driver_unavailable {
+                if live.inner.lock().await.mcp_dirty {
+                    live.detach_if_idle_locked(engine, None).await;
+                }
+            } else if let Err(next) = settle_after_turn(engine, live).await {
                 tracing::warn!("启动失败后续跑队列出错：{next}");
             }
             Err(err)
@@ -253,6 +264,7 @@ async fn deliver(
             let disconnected =
                 continuity::recover_disconnected_tail(engine, &session_id, seq).await;
             let switch_boundary = disconnected.as_ref().and_then(|d| d.switch_boundary);
+            let disconnected_start = disconnected.as_ref().map(|d| d.start_seq);
             let (handoff_section, commit) = handoff::prepare_cross_agent_handoff(
                 engine,
                 &session_id,
@@ -260,6 +272,7 @@ async fn deliver(
                 seq,
                 has_native_thread,
                 switch_boundary,
+                disconnected_start,
             )
             .await;
             let mut sections = Vec::with_capacity(2);
@@ -301,66 +314,6 @@ async fn deliver(
         resolve_deferred_questions(engine, live, &raw_text, actor).await;
     }
     Ok(())
-}
-
-/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除遗留的异步提问并同步刷新摘要与广播 `QuestionResolved`。
-pub(in crate::sessions::turn) async fn resolve_deferred_questions(
-    engine: &Engine,
-    live: &LiveSession,
-    answer: &str,
-    actor: DecisionActor,
-) {
-    let (removed, snapshot) = {
-        let mut state = live.inner.lock().await;
-        let mut removed = Vec::new();
-        state.pending_questions.retain(|q| {
-            if q.deferred {
-                removed.push(q.id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if removed.is_empty() {
-            return;
-        }
-        crate::sessions::pump_decisions::sync_pending_summary(&mut state);
-        state.session.updated_at = crate::sessions::engine::now_ms();
-        (removed, state.snapshot())
-    };
-    let (rev, session) = snapshot;
-    let mut iter = removed.into_iter();
-    if let Some(first_id) = iter.next() {
-        let event = Event::QuestionResolved {
-            question_id: first_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = live
-            .persist_snapshot(engine, rev, &session, Some(event))
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id = %first_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
-    for question_id in iter {
-        let event = Event::QuestionResolved {
-            question_id: question_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = crate::sessions::engine::publish(engine, Some(&session.id), event).await {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
 }
 
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。
@@ -425,6 +378,13 @@ pub(super) async fn begin_compact(
     after_launch(engine, live, result).await
 }
 
+fn is_driver_unavailable_code(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::ProviderUnavailable | ErrorCode::AgentExited | ErrorCode::AgentConnection
+    )
+}
+
 async fn finish_launch(
     engine: &Engine,
     live: &LiveSession,
@@ -435,9 +395,18 @@ async fn finish_launch(
     let Err(err) = outcome else {
         return Ok(());
     };
-    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
+    let code = match &err {
+        ProviderError::InvalidInput(_) => ErrorCode::InvalidInput,
+        ProviderError::Unsupported(_) => ErrorCode::Unsupported,
+        ProviderError::Unavailable(_) | ProviderError::Process(_) => ErrorCode::ProviderUnavailable,
+    };
+    let driver_unavailable = is_driver_unavailable_code(code);
+    let error = ErrorPayload::new(code, err.to_string());
     fail_committed_launch(engine, live, collab, error, force_handled).await;
-    Err(LaunchError::Committed(provider_err(err)))
+    Err(LaunchError::Committed {
+        err: provider_err(err),
+        driver_unavailable,
+    })
 }
 
 /// 回合终态参数（`TurnFinished` 事件载荷）。
@@ -489,8 +458,16 @@ async fn fail_committed_launch(
     error: ErrorPayload,
     force_handled: bool,
 ) {
-    let finished = {
+    let driver_unavailable = is_driver_unavailable_code(error.code);
+    let (finished, taken, broadcast_held) = {
         let mut state = live.inner.lock().await;
+        // 驱动不可用或进程异常时，即使子进程尚未退出也须同步分离并由后台回收，避免后续轮次复用卡死驱动。
+        let taken = if driver_unavailable && state.driver.is_some() {
+            state.take_driver()
+        } else {
+            (None, None)
+        };
+        let broadcast_held = driver_unavailable && state.hold_if_nonempty();
         // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复并同步刷新待处理摘要。
         let kept: Vec<_> = state
             .pending_questions
@@ -503,14 +480,26 @@ async fn fail_committed_launch(
             && !kept.is_empty()
         {
             state.pending_questions = kept;
-            crate::sessions::pump_decisions::sync_pending_summary(&mut state);
+            crate::sessions::pump::sync_pending_summary(&mut state);
             fin.session.pending_summary = state.session.pending_summary.clone();
         }
-        finished
+        (finished, taken, broadcast_held)
     };
     let Some(finished) = finished else {
+        if taken.0.is_some() || taken.1.is_some() {
+            live.retire_and_persist(engine, taken, false).await;
+        }
+        if broadcast_held {
+            live.broadcast_queue_state(engine, "启动失败时").await;
+        }
         return;
     };
+    if let Some(driver) = taken.0 {
+        crate::sessions::live::spawn_stop_driver(driver);
+    }
+    if broadcast_held {
+        live.broadcast_queue_state(engine, "启动失败时").await;
+    }
     let collab_meta = collab.map(|c| CollabFinish {
         parent_id: c.parent_id.as_str(),
         force_handled,

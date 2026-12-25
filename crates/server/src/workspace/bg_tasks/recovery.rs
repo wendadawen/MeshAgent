@@ -93,6 +93,9 @@ async fn restore_session(
 
     let io_lock = mgr.io_locks.get_or_create(session_id);
     let _io_guard = io_lock.lock().await;
+    if *mgr.stopping.borrow() || mgr.is_session_closed(session_id) {
+        return;
+    }
 
     let (prospective, has_new) = {
         let guard = mgr.tasks.lock().await;
@@ -134,6 +137,11 @@ async fn restore_session(
         return;
     }
 
+    // 写盘期间若 Hub 进入停机或会话已关闭，保留已落盘核实结果，不再提交内存或派发唤醒。
+    if *mgr.stopping.borrow() || mgr.is_session_closed(session_id) {
+        return;
+    }
+
     let mut timers_to_spawn = Vec::new();
     let mut pending = Vec::new();
     let (wake_gate, inserted_any) = {
@@ -148,6 +156,7 @@ async fn restore_session(
                 continue;
             }
             if let Some(cancel_rx) = item.future_timer {
+                item.task.arm_keep_awake();
                 timers_to_spawn.push((Arc::clone(&item.task), cancel_rx, mgr.subscribe_shutdown()));
             }
             if item.task.pending().is_some() {
@@ -179,9 +188,23 @@ async fn restore_session(
         );
     }
 
+    // 逾期任务的补发唤醒移交后台协程异步投递，不阻塞 Hub 启动；持有停机订阅确保优雅停机能等待回写落盘。
     for task in pending {
-        let _wake = wake_gate.lock().await;
-        mgr.deliver_pending(session_id, &task, &wake_gate).await;
+        let mgr = Arc::clone(mgr);
+        let sid = session_id.to_owned();
+        let gate = Arc::clone(&wake_gate);
+        let stop = mgr.subscribe_shutdown();
+        tokio::spawn(async move {
+            let _stop = stop;
+            if *mgr.stopping.borrow() || mgr.is_session_closed(&sid) {
+                return;
+            }
+            let _wake = gate.lock().await;
+            if *mgr.stopping.borrow() || mgr.is_session_closed(&sid) {
+                return;
+            }
+            mgr.deliver_pending(&sid, &task, &gate).await;
+        });
     }
 }
 

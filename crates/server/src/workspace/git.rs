@@ -1,45 +1,24 @@
 //! 本机 Git 只读查询实现：提供仓库根目录探测、提交图、未提交差异与提交详情查询。
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use mesh_protocol::GitCommitDetail;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
 use crate::workspace::{git_file_diff, git_graph};
 
-const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
-const STDERR_LIMIT: usize = 64 * 1024;
+#[path = "git_exec.rs"]
+mod exec;
+
+#[cfg(test)]
+use exec::{
+    ISOLATED_GIT_PREFIX, STDERR_LIMIT, STDOUT_LIMIT, STRIPPED_GIT_ENV, configure_isolated_git_env,
+    is_git_config_kv_env, read_pipes,
+};
+use exec::{collect_repo_driver_disables, exec_isolated_git, inject_submodule_guard};
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// 需要清理的 Git 仓库与外部命令覆写环境变量，防止宿主机环境劫持 `-C <dir>` 目标仓库或绕过 `-c` 禁用项。
-const STRIPPED_GIT_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_PAGER",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-];
-
-fn is_git_config_kv_env(name: &str) -> bool {
-    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
-        .iter()
-        .any(|prefix| {
-            name.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        })
-}
 
 /// 基于本机 `git` CLI 的只读查询实现。
 #[derive(Debug, Clone)]
@@ -88,13 +67,31 @@ pub(super) struct GitOut {
 }
 
 impl GitOut {
-    fn message(&self) -> String {
+    pub(super) fn message(&self) -> String {
         let err = self.stderr.trim();
         if !err.is_empty() {
             return err.to_owned();
         }
         self.stdout.trim().to_owned()
     }
+}
+
+/// 异步规范化仓库根与目标路径，返回 `(规范化仓库根, 相对仓库根的 `/` 路径)`。
+pub(super) async fn repo_relative_prefix_async(
+    repo_root: &Path,
+    target: &Path,
+) -> Option<(PathBuf, String)> {
+    let canon_repo = tokio::fs::canonicalize(repo_root)
+        .await
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_target = tokio::fs::canonicalize(target)
+        .await
+        .unwrap_or_else(|_| target.to_path_buf());
+    let rel = canon_target
+        .strip_prefix(&canon_repo)
+        .ok()
+        .and_then(crate::workspace::files::to_slash_path)?;
+    Some((canon_repo, rel))
 }
 
 pub(super) fn parse_repo_root_output(stdout: &str) -> Option<PathBuf> {
@@ -188,258 +185,6 @@ pub(super) async fn run_git_bounded(
     Ok((out.stdout, out.truncated))
 }
 
-// 各管道额外探测一字节；只有确实超限才提前回收，不把恰好达到上限的输出误判为截断。
-async fn read_pipes(
-    mut stdout: impl AsyncRead + Unpin,
-    mut stderr: impl AsyncRead + Unpin,
-) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (mut out_buf, mut err_buf) = (vec![0u8; 8192], vec![0u8; 4096]);
-    let (mut out_done, mut err_done) = (false, false);
-    while !out_done || !err_done {
-        let out_cap = out_buf.len().min(STDOUT_LIMIT + 1 - out.len());
-        let err_cap = err_buf.len().min(STDERR_LIMIT + 1 - err.len());
-        tokio::select! {
-            n = stdout.read(&mut out_buf[..out_cap]), if !out_done => {
-                let n = n?;
-                out_done = n == 0;
-                out.extend_from_slice(&out_buf[..n]);
-            }
-            n = stderr.read(&mut err_buf[..err_cap]), if !err_done => {
-                let n = n?;
-                err_done = n == 0;
-                err.extend_from_slice(&err_buf[..n]);
-            }
-        }
-        if err.len() > STDERR_LIMIT {
-            return Err(std::io::Error::other("Git 标准错误输出超过读取上限"));
-        }
-        if out.len() > STDOUT_LIMIT {
-            out.truncate(STDOUT_LIMIT);
-            return Ok((out, err, true));
-        }
-    }
-    Ok((out, err, false))
-}
-
-fn null_device() -> &'static str {
-    if cfg!(windows) { "NUL" } else { "/dev/null" }
-}
-
-/// 只读隔离 Git 命令固定安全前缀：在已禁用 hooks/fsmonitor/textconv/ext-diff/filter 的前提下放开 `safe.directory=*`，
-/// 避免清空全局配置后跨 UID / 容器挂载目录报 `dubious ownership`。
-const ISOLATED_GIT_PREFIX: &[&str] = &[
-    "--no-pager",
-    "-c",
-    "safe.directory=*",
-    "-c",
-    "core.pager=cat",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    "diff.mnemonicPrefix=false",
-    "-c",
-    "diff.noprefix=false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "core.sshCommand=false",
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "filter.lfs.clean=",
-    "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.process=",
-];
-
-fn configure_isolated_git_env(cmd: &mut Command) {
-    for key in STRIPPED_GIT_ENV {
-        cmd.env_remove(key);
-    }
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(is_git_config_kv_env) {
-            cmd.env_remove(&key);
-        }
-    }
-    if let Some(path) = mesh_execution::tool_search_path() {
-        cmd.env("PATH", path);
-    }
-    let null_dev = null_device();
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null_dev)
-        .env("LC_ALL", "C");
-}
-
-const DRIVER_DISABLE_RULES: &[(&str, &str, &[&str], bool)] = &[
-    ("filter.", "filter", &["clean", "smudge", "process"], true),
-    ("diff.", "diff", &["textconv", "command"], false),
-];
-
-fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
-    let mut seen = std::collections::HashSet::new();
-    let mut args = Vec::new();
-    for record in raw.split(|&b| b == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let key_bytes = record.split(|&b| b == b'\n').next().unwrap_or(record);
-        let key = std::str::from_utf8(key_bytes).map_err(|_| {
-            WorkspaceError::Git("仓库包含非 UTF-8 的 Git 驱动配置，已拒绝执行".into())
-        })?;
-        for &(prefix, label, sub_keys, clear_required) in DRIVER_DISABLE_RULES {
-            if let Some(rest) = key.strip_prefix(prefix) {
-                if let Some((sub, _)) = rest.rsplit_once('.')
-                    && !sub.is_empty()
-                {
-                    if sub.contains(['=', '\n', '\r', '\0']) {
-                        return Err(WorkspaceError::Git(format!(
-                            "仓库包含无法安全禁用的 Git {label} 驱动名，已拒绝执行"
-                        )));
-                    }
-                    if seen.insert(format!("{label}:{sub}")) {
-                        for k in sub_keys {
-                            args.push("-c".to_owned());
-                            args.push(format!("{prefix}{sub}.{k}="));
-                        }
-                        if clear_required {
-                            args.push("-c".to_owned());
-                            args.push(format!("{prefix}{sub}.required=false"));
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-    Ok(args)
-}
-
-async fn exec_isolated_git(
-    dir: &Path,
-    extra_pre_args: &[String],
-    args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    label: &str,
-) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
-    let null_dev = null_device();
-    let mut cmd = Command::new("git");
-    configure_isolated_git_env(&mut cmd);
-    cmd.stdin(if stdin_bytes.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .args(ISOLATED_GIT_PREFIX)
-    .args([
-        "-c",
-        &format!("core.attributesFile={null_dev}"),
-        "-c",
-        &format!("core.hooksPath={null_dev}"),
-    ])
-    .args(extra_pre_args)
-    .arg("-C")
-    .arg(dir)
-    .args(args)
-    .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WorkspaceError::Git(format!("启动 {label} 失败: {err}")))?;
-    let result = tokio::time::timeout(timeout, async {
-        let mut stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("缺少标准输出管道"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
-        let write_fut = async {
-            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
-                let _ = pipe.write_all(bytes).await;
-                let _ = pipe.shutdown().await;
-            }
-        };
-        let read = read_pipes(stdout, stderr);
-        tokio::pin!(read);
-        let (out, err, truncated) = tokio::select! {
-            result = &mut read => result?,
-            () = write_fut => read.await?,
-        };
-        let status = if truncated {
-            None
-        } else {
-            Some(child.wait().await?)
-        };
-        Ok::<_, std::io::Error>((out, err, truncated, status))
-    })
-    .await;
-    if !matches!(result, Ok(Ok((_, _, false, Some(_))))) {
-        mesh_execution::terminate(&mut child).await;
-    }
-    result
-        .map_err(|_| WorkspaceError::Git(format!("{label} 超时")))?
-        .map_err(|err| WorkspaceError::Git(format!("执行 {label} 失败: {err}")))
-}
-
-/// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*` 驱动并置空禁用；
-/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
-async fn collect_repo_driver_disables(
-    dir: &Path,
-    timeout: Duration,
-) -> Result<Vec<String>, WorkspaceError> {
-    let (out, err, truncated, status) = exec_isolated_git(
-        dir,
-        &[],
-        &[
-            "config",
-            "--includes",
-            "--null",
-            "--get-regexp",
-            r"^(filter|diff)\.",
-        ],
-        None,
-        timeout,
-        "git config 驱动安全探测",
-    )
-    .await?;
-    if truncated {
-        return Err(WorkspaceError::Git(
-            "仓库 Git 驱动配置输出超过安全上限，已拒绝执行".into(),
-        ));
-    }
-    match status.and_then(|s| s.code()) {
-        Some(0) => parse_driver_disables(&out),
-        Some(1) if out.is_empty() && err.iter().all(u8::is_ascii_whitespace) => Ok(Vec::new()),
-        code => {
-            let detail = String::from_utf8_lossy(&err).trim().to_owned();
-            let reason = if detail.is_empty() {
-                format!("退出码 {code:?}")
-            } else {
-                detail
-            };
-            Err(WorkspaceError::Git(format!(
-                "仓库 Git 配置安全检查失败（已拒绝执行）: {reason}"
-            )))
-        }
-    }
-}
-
 pub(super) async fn run_git_io(
     dir: &Path,
     args: &[&str],
@@ -447,9 +192,17 @@ pub(super) async fn run_git_io(
     timeout: Duration,
 ) -> Result<GitOut, WorkspaceError> {
     let driver_disables = collect_repo_driver_disables(dir, timeout).await?;
-    let label = format!("git {}", args.join(" "));
-    let (out, err, truncated, status) =
-        exec_isolated_git(dir, &driver_disables, args, stdin_bytes, timeout, &label).await?;
+    let guarded_args = inject_submodule_guard(args);
+    let label = format!("git {}", guarded_args.join(" "));
+    let (out, err, truncated, status) = exec_isolated_git(
+        dir,
+        &driver_disables,
+        &guarded_args,
+        stdin_bytes,
+        timeout,
+        &label,
+    )
+    .await?;
     let ok = truncated || status.is_some_and(|s| s.success());
     // 路径输出不可用替代字符再次寻址；正文则允许展示非 UTF-8 文本的可读部分。
     let stdout = if args.contains(&"-z")
@@ -485,36 +238,5 @@ pub(super) async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, Workspa
 mod tests;
 
 #[cfg(test)]
-mod fast_probe_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn fast_git_marker_handles_non_git_and_gitfile_submodule() -> Result<(), WorkspaceError> {
-        let base = std::env::temp_dir().join(format!("mesh-git-probe-{}", uuid::Uuid::new_v4()));
-        let non_git = base.join("plain/nested");
-        let submod_src = base.join("submod/src");
-        tokio::fs::create_dir_all(&non_git)
-            .await
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        tokio::fs::create_dir_all(&submod_src)
-            .await
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        // 模拟 worktree / submodule 的 `.git` 指针文件
-        tokio::fs::write(base.join("submod/.git"), "gitdir: ../.git/modules/submod\n")
-            .await
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-
-        if !has_git_marker(&std::env::temp_dir()) {
-            assert!(!has_git_marker(&non_git));
-        }
-        assert!(has_git_marker(&base.join("submod")));
-        assert!(has_git_marker(&submod_src));
-        assert_eq!(
-            resolve_repo_root_with_timeout(&non_git, Duration::from_secs(5)).await?,
-            None
-        );
-
-        let _ = tokio::fs::remove_dir_all(&base).await;
-        Ok(())
-    }
-}
+#[path = "git_security_tests.rs"]
+mod security_tests;

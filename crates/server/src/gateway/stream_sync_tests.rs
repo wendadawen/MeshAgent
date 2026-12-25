@@ -1,7 +1,7 @@
 //! 断线补齐、子会话正文过滤与瞬态失败恢复单元测试。
 
 use super::*;
-use mesh_protocol::{EventEnvelope, ImageAttachment, QueuedMessage, RpcResult};
+use mesh_protocol::{ErrorCode, EventEnvelope, ImageAttachment, QueuedMessage, RpcResult};
 
 fn mk_env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
     EventEnvelope {
@@ -129,12 +129,75 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
     // 即使尾部存在超过旧 2048 条上限的海量子会话正文，SQL 层直接过滤，仍精确返回顶层可见水位。
     let hidden = vec![delta(&"h".repeat(128)); 2100];
     s.save_session_events(&child, hidden).await.unwrap();
+    let tail_child_seq = s.latest_seq().await.unwrap();
+    assert_eq!(
+        visible_latest_seq_with_budget(&state, &mut cache, tail_child_seq, 256)
+            .await
+            .unwrap(),
+        VisibleLatest::Seq(vis.seq)
+    );
+
+    // 尾部存在超单帧预算的可见父事件（即使其后仍有不可见子事件）时，
+    // 必须显式返回 `Oversized(huge.seq)`，绝不静默跳回 `vis.seq` 吞帧。
     let big = delta(&"x".repeat(512));
     let huge = s.append_event(Some(&parent.id), big).await.unwrap();
-    let got = visible_latest_seq_with_budget(&state, &mut cache, huge.seq, 256)
+    let after_child = s
+        .append_event(Some(&child.id), delta("tail-child"))
         .await
         .unwrap();
-    assert_eq!(got, VisibleLatest::Seq(vis.seq));
+    let got = visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
+        .await
+        .unwrap();
+    assert_eq!(got, VisibleLatest::Oversized(huge.seq));
+}
+
+#[test]
+fn web_interactive_events_are_dropped_from_global_ephemeral_broadcast() {
+    use mesh_protocol::{WebDialogKind, WebFileChooserMode};
+
+    let frames = WebFrames::default();
+    let events = [
+        mk_env(
+            0,
+            Some("s1"),
+            Event::WebDialogOpening {
+                tab_id: "tab-1".into(),
+                dialog_type: WebDialogKind::Alert,
+                message: "secret".into(),
+                default_prompt: None,
+                url: "https://example.com".into(),
+            },
+        ),
+        mk_env(
+            0,
+            Some("s1"),
+            Event::WebSelectMenu {
+                tab_id: "tab-1".into(),
+                selector_id: "sel-1".into(),
+                x: 1,
+                y: 2,
+                multiple: false,
+                options: Vec::new(),
+            },
+        ),
+        mk_env(
+            0,
+            Some("s1"),
+            Event::WebFileChooser {
+                tab_id: "tab-1".into(),
+                backend_node_id: 7,
+                mode: WebFileChooserMode::Single,
+                accept: Vec::new(),
+            },
+        ),
+    ];
+    for ev in events {
+        let out = control_events(&frames, Ok(ev));
+        assert!(out.is_empty(), "全局瞬态通道绝不得广播网页交互事件");
+    }
+    let bg = mk_env(0, Some("s1"), Event::BgTasksChanged);
+    let kept = control_events(&frames, Ok(bg));
+    assert_eq!(kept.len(), 1);
 }
 
 #[tokio::test]

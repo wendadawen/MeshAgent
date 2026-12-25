@@ -1,7 +1,7 @@
 // `hub` 与 `sessions` 集成测试套件共用的精简真实链路辅助。
 // 等待全部走事件通道与 `tokio::time::timeout`，不使用固定延时。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use mesh_connector::{ConnectionState, HubConfig, HubEvent, HubPool};
@@ -14,27 +14,23 @@ use mesh_transport::{Dialer, MeshDialer};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, timeout};
 
+#[allow(dead_code)]
+mod hub_ext;
+#[allow(dead_code)]
+pub mod pairing;
+
+#[allow(unused_imports)]
+pub use hub_ext::*;
+
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn create() -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("meshagent-e2e-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).map_err(|err| format!("创建临时目录失败: {err}"))?;
-        Ok(Self(path))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// 创建自动清理的隔离临时目录（基于 `tempfile::TempDir`）。
+pub fn temp_dir() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("meshagent-e2e-")
+        .tempdir()
+        .map_err(|err| format!("创建临时目录失败: {err}"))
 }
 
 pub(crate) struct ServerGuard {
@@ -53,11 +49,49 @@ impl ServerGuard {
             handle.shutdown();
         }
     }
+
+    pub(crate) async fn shutdown_async(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown_async().await;
+        }
+    }
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// 离开作用域时自动中止托管的后台任务，避免测试提前 `?` 失败导致任务与监听端口泄漏。
+#[allow(dead_code)]
+pub struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+#[allow(dead_code)]
+impl AbortOnDrop {
+    pub fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(vec![handle])
+    }
+
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.0.retain(|h| !h.is_finished());
+        self.0.push(handle);
+    }
+
+    pub fn abort_all(&mut self) {
+        for handle in self.0.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_all();
     }
 }
 
@@ -74,6 +108,9 @@ impl Running {
         let handle = start_server(server_config(data_dir))
             .await
             .map_err(|err| format!("启动服务失败: {err}"))?;
+        let ws_url = handle.ws_url.clone();
+        let pub_key = handle.pub_key.clone();
+        let server = ServerGuard::new(handle);
         let code = std::fs::read_to_string(data_dir.join(FIRST_PAIRING_FILE))
             .map_err(|err| format!("读取首次配对码失败: {err}"))?;
         let hub = HubPool::new(Arc::new(MeshDialer))
@@ -81,7 +118,12 @@ impl Running {
             .await
             .map_err(|err| format!("首次配对失败: {err}"))?;
         let token = hub.token.ok_or("首次配对未返回凭证")?;
-        Ok(Self::new(handle, token))
+        Ok(Self {
+            ws_url,
+            pub_key,
+            token,
+            _server: server,
+        })
     }
 
     pub fn new(handle: ServerHandle, token: String) -> Self {
@@ -113,6 +155,11 @@ impl Running {
         hub_id: &str,
     ) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
         connect(&self.ws_url, &self.pub_key, Some(&self.token), hub_id).await
+    }
+
+    /// 异步等待 Hub 优雅停机、搜索收尾与数据目录独占锁释放完成。
+    pub async fn shutdown_async(&mut self) {
+        self._server.shutdown_async().await;
     }
 }
 
@@ -304,7 +351,6 @@ pub async fn wait_process_exited(
     .map(|_| ())
 }
 
-#[allow(dead_code)]
 pub async fn wait_text_delta(
     rx: &mut broadcast::Receiver<HubEvent>,
     session_id: &str,

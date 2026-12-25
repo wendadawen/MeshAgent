@@ -231,3 +231,50 @@ async fn timer_returns_next_hint_deduplicates_rejects_conflict_and_aborts_on_rev
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn bg_run_attaches_next_hint_only_when_notify_on_finish_is_true() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("mesh-bg-hint-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (tx, _) = broadcast::channel(8);
+    let bg = BackgroundTaskManager::new(tx, dir.clone());
+    let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
+
+    let silent: Value = serde_json::from_str(
+        &srv.call_tool(
+            "sess-hint",
+            dir.clone(),
+            "mesh_bg_run",
+            &json!({ "command": "echo ok", "notify_on_finish": false }),
+        )
+        .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        silent.get("next").is_none(),
+        "notify_on_finish=false 不应附带自动唤醒 next 提示"
+    );
+
+    let waking: Value = serde_json::from_str(
+        &srv.call_tool(
+            "sess-hint",
+            dir.clone(),
+            "mesh_bg_run",
+            &json!({ "command": "echo ok", "notify_on_finish": true }),
+        )
+        .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        waking["next"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do not poll")),
+        "notify_on_finish=true 应附带自动唤醒 next 提示"
+    );
+
+    bg.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

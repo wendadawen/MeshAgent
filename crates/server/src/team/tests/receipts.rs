@@ -14,7 +14,7 @@ use super::{
     wait_question_request, wait_session_ev, wait_turn_done, wait_turn_ok, with_gated_parent,
 };
 use crate::sessions::{CreateChildParams, PendingCollabTurn, SessionManager};
-use crate::team::events::format_collab_continue_batch;
+use crate::team::prompts::format_collab_continue_batch;
 
 async fn unhandled_len(
     sessions: &SessionManager,

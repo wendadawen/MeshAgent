@@ -3,12 +3,13 @@
 pub mod auth;
 mod discovery;
 mod errors;
-pub(crate) mod focus;
+mod focus;
 mod idempotency;
 mod mcp;
-pub mod router;
-pub(crate) mod settings;
-pub mod stream;
+mod router;
+mod settings;
+mod stream;
+mod stream_handshake;
 mod stream_sync;
 mod supervisor;
 pub(crate) mod workspace;
@@ -16,9 +17,8 @@ pub(crate) mod workspace;
 pub(crate) use self::discovery::{Discovery, DiscoveryFile, remove_discovery_if_owned};
 use self::idempotency::IdempotencyCache;
 use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{EventEnvelope, ServerInfo};
@@ -111,35 +111,6 @@ impl DetachedTasks {
     }
 }
 
-/// 按 `session_id` 串行化归档/解档提交与工作区资源收尾/重开，杜绝并发交错误封活跃会话。
-#[derive(Default)]
-pub(crate) struct ArchiveLocks {
-    locks: tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-}
-
-impl ArchiveLocks {
-    pub(crate) async fn acquire(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.locks.lock().await;
-        if let Some(existing) = map.get(session_id).and_then(Weak::upgrade) {
-            return existing;
-        }
-        map.retain(|_, weak| weak.strong_count() > 0);
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(session_id.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-
-    pub(crate) async fn prune(&self, session_id: &str) {
-        let mut map = self.locks.lock().await;
-        if map
-            .get(session_id)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
-            map.remove(session_id);
-        }
-    }
-}
-
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<LocalFileSystem>,
@@ -169,7 +140,7 @@ pub(crate) struct AppState {
     /// 脱钩写任务计数器，停机时有界等待收敛。
     pub detached_tasks: Arc<DetachedTasks>,
     /// 按会话粒度串行化归档/解档与其资源清理/重开。
-    pub archive_locks: ArchiveLocks,
+    pub archive_locks: crate::util::KeyedLocks,
     /// 在线连接聚焦会话与桌面端存在感注册表。
     pub focus: focus::FocusRegistry,
 }
@@ -208,7 +179,7 @@ pub(crate) async fn prepare_sessions(
     sessions: &SessionManager,
     node_name: String,
 ) -> Result<SettingsService, ServerError> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::util::now_ms();
     let reset_ids = store
         .reset_busy_sessions(now)
         .await
@@ -326,7 +297,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         shutdown_rx: stop_rx.clone(),
         idempotency: Arc::new(IdempotencyCache::new()),
         detached_tasks: Arc::new(DetachedTasks::default()),
-        archive_locks: ArchiveLocks::default(),
+        archive_locks: crate::util::KeyedLocks::default(),
         focus: focus::FocusRegistry::default(),
     });
     let handle_discovery = discovery_path.clone();
@@ -377,7 +348,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         discovery_path: Some(handle_discovery),
         discovery_done,
         pid,
-        data_lock: None,
     })
 }
 

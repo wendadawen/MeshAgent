@@ -1,15 +1,18 @@
-//! SQLite 持久化：会话、事件序号、Link 凭证哈希与节点元数据。
+//! SQLite 持久化核心：连接池生命周期、元数据与会话基础读写，其余领域查询下沉至子模块 `impl SqliteStore`。
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use mesh_protocol::{CollabTurn, Event, EventEnvelope, Session, SessionSearchHit};
+use mesh_protocol::{Event, EventEnvelope, Session, SessionSearchHit};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
-use crate::fs_util::{ensure_private_dir, precreate_private_file, tighten_private_file};
-use crate::storage::{AgentProfile, StoreError};
+use crate::fs_util::{
+    ensure_private_dir, precreate_private_file, tighten_private_file,
+    verify_regular_file_or_missing,
+};
+use crate::storage::StoreError;
 
 fn fs_err(err: impl std::fmt::Display) -> StoreError {
     StoreError::Query(format!("私有文件读写失败: {err}"))
@@ -24,11 +27,8 @@ mod queries;
 mod rows;
 mod search;
 mod search_worker;
-use pages::ReadOrder;
 
-use codec::{
-    SESSION_COLS, SessionRow, as_i64, as_u64, decode_session_rows, like_pattern, query_err,
-};
+use codec::{SESSION_COLS, SessionRow, decode_session_rows, like_pattern, query_err};
 
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
@@ -43,12 +43,19 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 打开数据目录下的 `mesh.db`，核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
+    /// 打开数据目录下的 `mesh.db`，建连前无条件校验私有目录与数据库非软链，
+    /// 核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        ensure_private_dir(data_dir).map_err(fs_err)?;
         let db_path = data_dir.join("mesh.db");
-        let existed = db_path.exists();
+        let wal_path = data_dir.join("mesh.db-wal");
+        let shm_path = data_dir.join("mesh.db-shm");
+        let journal_path = data_dir.join("mesh.db-journal");
+        let existed = verify_regular_file_or_missing(&db_path).map_err(fs_err)?;
+        verify_regular_file_or_missing(&wal_path).map_err(fs_err)?;
+        verify_regular_file_or_missing(&shm_path).map_err(fs_err)?;
+        verify_regular_file_or_missing(&journal_path).map_err(fs_err)?;
         if !existed {
-            ensure_private_dir(data_dir).map_err(fs_err)?;
             precreate_private_file(&db_path).map_err(fs_err)?;
         }
         let options = SqliteConnectOptions::new()
@@ -63,8 +70,9 @@ impl SqliteStore {
         let store = Self::connect(options, false, Some(attachments_dir)).await?;
         ensure_private_dir(data_dir).map_err(fs_err)?;
         tighten_private_file(&db_path).map_err(fs_err)?;
-        tighten_private_file(&data_dir.join("mesh.db-wal")).map_err(fs_err)?;
-        tighten_private_file(&data_dir.join("mesh.db-shm")).map_err(fs_err)?;
+        tighten_private_file(&wal_path).map_err(fs_err)?;
+        tighten_private_file(&shm_path).map_err(fs_err)?;
+        tighten_private_file(&journal_path).map_err(fs_err)?;
         // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
         if let Err(err) = store.prune_orphan_attachments().await {
             tracing::warn!("启动清理孤儿图片附件失败: {err}");
@@ -151,12 +159,21 @@ impl SqliteStore {
             }
         }
         drop(conn);
+        codec::ensure_indexes(pool).await?;
         search::ensure_search_fts(pool).await?;
         Ok(())
     }
-}
 
-impl SqliteStore {
+    /// 有界等待当前已入队的实时搜索索引落库。
+    pub async fn flush_search(&self) {
+        self.search.flush(false).await;
+    }
+
+    /// 停机收尾：暂停后续历史回填分片并冲刷在途实时索引，避免释放独占锁前丢尾部索引。
+    pub(crate) async fn shutdown_search(&self) {
+        self.search.shutdown().await;
+    }
+
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
             .bind(key)
@@ -212,75 +229,12 @@ impl SqliteStore {
         self.search.flush(true).await;
     }
 
-    pub async fn get_agent_profiles(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<AgentProfile>, StoreError> {
-        queries::get_agent_profiles(&self.pool, session_id).await
-    }
-
-    pub async fn save_agent_profiles(
-        &self,
-        session_id: &str,
-        profiles: &[AgentProfile],
-    ) -> Result<(), StoreError> {
-        queries::save_agent_profiles(&self.pool, session_id, profiles).await
-    }
-
-    pub async fn save_session_switch_events(
-        &self,
-        session: &Session,
-        profiles: &[AgentProfile],
-        events: Vec<Event>,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let envelopes = queries::save_session_switch_events(
-            &self.pool,
-            &self.blob_tracker,
-            self.attachments_dir.as_deref(),
-            session,
-            profiles,
-            events,
-        )
-        .await?;
-        self.enqueue_search_batch(session, &envelopes);
-        Ok(envelopes)
-    }
-
-    pub async fn save_session_events_and_resume(
-        &self,
-        session: &Session,
-        events: Vec<Event>,
-        clear_auto_continue_paused: bool,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let envelopes = queries::save_session_events_and_resume(
-            &self.pool,
-            &self.blob_tracker,
-            self.attachments_dir.as_deref(),
-            session,
-            events,
-            clear_auto_continue_paused,
-        )
-        .await?;
-        self.enqueue_search_batch(session, &envelopes);
-        Ok(envelopes)
-    }
-
-    fn enqueue_search_batch(&self, session: &Session, envelopes: &[EventEnvelope]) {
+    pub(super) fn enqueue_search_batch(&self, session: &Session, envelopes: &[EventEnvelope]) {
         self.search.enqueue_meta(session);
         for env in envelopes {
             self.search
                 .enqueue_event(env.session_id.as_deref(), env.seq, &env.event);
         }
-    }
-
-    /// 原子写入会话快照和对应事件（不触碰协作自动继续暂停标记）。
-    pub async fn save_session_events(
-        &self,
-        session: &Session,
-        events: Vec<Event>,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.save_session_events_and_resume(session, events, false)
-            .await
     }
 
     pub async fn session_exists(&self, session_id: &str) -> Result<bool, StoreError> {
@@ -325,82 +279,6 @@ impl SqliteStore {
         Ok(decode_session_rows(rows))
     }
 
-    pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        queries::reset_busy_sessions(&self.pool, &self.blob_tracker, now).await
-    }
-
-    pub async fn list_child_sessions(
-        &self,
-        parent_id: &str,
-        include_archived: bool,
-    ) -> Result<Vec<Session>, StoreError> {
-        collab::list_child_sessions(&self.pool, parent_id, include_archived).await
-    }
-
-    pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
-        collab::is_auto_continue_paused(&self.pool, session_id).await
-    }
-
-    pub async fn set_auto_continue_paused(
-        &self,
-        session_id: &str,
-        paused: bool,
-    ) -> Result<bool, StoreError> {
-        collab::set_auto_continue_paused(&self.pool, session_id, paused).await
-    }
-
-    pub async fn try_pause_auto_continue(&self, session_id: &str) -> Result<bool, StoreError> {
-        collab::try_pause_auto_continue(&self.pool, session_id).await
-    }
-
-    pub async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
-        collab::upsert_turn(&self.pool, turn).await
-    }
-
-    pub async fn get_collab_turn(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        turn_id: Option<&str>,
-    ) -> Result<Option<CollabTurn>, StoreError> {
-        collab::get_turn(&self.pool, parent_id, child_id, turn_id).await
-    }
-
-    pub async fn next_collab_round(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        turn_id: &str,
-    ) -> Result<Option<u32>, StoreError> {
-        collab::next_round(&self.pool, parent_id, child_id, turn_id).await
-    }
-
-    pub async fn list_collab_turns(
-        &self,
-        parent_id: &str,
-        child_id: Option<&str>,
-        unhandled_only: bool,
-    ) -> Result<Vec<CollabTurn>, StoreError> {
-        collab::list_turns(&self.pool, parent_id, child_id, unhandled_only).await
-    }
-
-    pub async fn mark_collab_turns_handled(
-        &self,
-        parent_id: &str,
-        turn_ids: &[String],
-        now: i64,
-    ) -> Result<Vec<CollabTurn>, StoreError> {
-        collab::mark_turns_handled(&self.pool, parent_id, turn_ids, now).await
-    }
-
-    pub async fn close_and_handle_parent_collab_turns(
-        &self,
-        parent_id: &str,
-        now: i64,
-    ) -> Result<(), StoreError> {
-        collab::close_and_handle_parent_turns(&self.pool, parent_id, now).await
-    }
-
     pub async fn append_event(
         &self,
         session_id: Option<&str>,
@@ -424,164 +302,6 @@ impl SqliteStore {
         self.search
             .enqueue_event(session_id, envelope.seq, &envelope.event);
         Ok(envelope)
-    }
-
-    pub async fn list_events_since(
-        &self,
-        since_seq: u64,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let Some(start) = as_i64(since_seq, "since_seq")?.checked_add(1) else {
-            return Ok(Vec::new());
-        };
-        self.event_page(None, start, i64::MAX, ReadOrder::Asc, None, limit)
-            .await
-    }
-
-    pub async fn list_recent_events(
-        &self,
-        before_seq: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = match before_seq {
-            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
-            None => i64::MAX,
-        };
-        self.event_page(None, 0, end, ReadOrder::Desc, None, limit)
-            .await
-    }
-
-    pub async fn recent_visible_event_seqs(
-        &self,
-        through: u64,
-        limit: u32,
-    ) -> Result<Vec<u64>, StoreError> {
-        queries::recent_visible_event_seqs(&self.pool, through, limit).await
-    }
-
-    pub async fn history_candidates(
-        &self,
-        session_id: &str,
-        before_seq: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = codec::opt_i64(before_seq, "before_seq")?.map_or(i64::MAX, |seq| seq - 1);
-        let mut page = self
-            .event_page(
-                Some(session_id),
-                0,
-                end,
-                ReadOrder::HistoryCandidates,
-                None,
-                limit,
-            )
-            .await?;
-        page.reverse();
-        Ok(page)
-    }
-
-    pub async fn finish_history_page(
-        &self,
-        events: Vec<EventEnvelope>,
-        budget: usize,
-    ) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
-        let dir = self.attachments_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            attachments::finish_history(dir.as_deref(), events, budget)
-        })
-        .await
-        .map_err(|e| StoreError::Query(format!("恢复历史图片失败：{e}")))?
-    }
-
-    pub async fn list_session_events_before(
-        &self,
-        session_id: &str,
-        before_seq: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = match before_seq {
-            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
-            None => i64::MAX,
-        };
-        let mut page = self
-            .event_page(Some(session_id), 0, end, ReadOrder::Desc, None, limit)
-            .await?;
-        page.reverse();
-        Ok(page)
-    }
-
-    pub async fn list_session_events_range(
-        &self,
-        session_id: &str,
-        start_seq: Option<u64>,
-        end_seq: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.session_events_range(session_id, start_seq, end_seq, None, ReadOrder::Asc, limit)
-            .await
-    }
-
-    pub async fn list_session_events_range_by_types(
-        &self,
-        session_id: &str,
-        start_seq: Option<u64>,
-        end_seq: Option<u64>,
-        event_types: &[&str],
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.session_events_range(
-            session_id,
-            start_seq,
-            end_seq,
-            Some(event_types),
-            ReadOrder::Asc,
-            limit,
-        )
-        .await
-    }
-
-    pub async fn list_session_events_range_by_types_desc(
-        &self,
-        session_id: &str,
-        start_seq: Option<u64>,
-        end_seq: Option<u64>,
-        event_types: &[&str],
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.session_events_range(
-            session_id,
-            start_seq,
-            end_seq,
-            Some(event_types),
-            ReadOrder::HistoryCandidates,
-            limit,
-        )
-        .await
-    }
-
-    pub async fn latest_seq(&self) -> Result<u64, StoreError> {
-        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(query_err)?;
-        as_u64(row.0, "seq")
-    }
-
-    pub async fn scan_session_telemetry_events(
-        &self,
-        session_id: &str,
-        after_seq: u64,
-        through_seq: u64,
-        visit: &mut (dyn FnMut(EventEnvelope) + Send),
-    ) -> Result<(), StoreError> {
-        queries::scan_session_telemetry_events(
-            &self.pool,
-            session_id,
-            after_seq,
-            through_seq,
-            visit,
-        )
-        .await
     }
 }
 

@@ -1,6 +1,6 @@
 //! 从桌面应用的精简 PATH 启动 Hub；真实后台 shell 应能找到 NVM 与 Cargo，且尊重显式 PATH。
 #![cfg(unix)]
-use crate::common::TempDir;
+use crate::common::temp_dir;
 use mesh_server::workspace::BackgroundTaskManager;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +23,7 @@ fn tool(root: &Path, name: &str, marker: &str) -> Result {
 #[tokio::test]
 async fn gui_hub_recovers_build_tools_without_loading_shell_profiles() -> Result {
     if std::env::var_os("MESH_PATH_WORKER").is_none() {
-        let tmp = TempDir::create()?;
+        let tmp = temp_dir()?;
         let home = tmp.path().join("含空格的 home");
         tool(
             &home,
@@ -51,7 +51,7 @@ async fn gui_hub_recovers_build_tools_without_loading_shell_profiles() -> Result
         )
         .await;
     }
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let (tx, _) = broadcast::channel(8);
     let tasks = BackgroundTaskManager::new(tx, data.path().to_owned());
     let (tx, mut notices) = mpsc::unbounded_channel();
@@ -59,19 +59,24 @@ async fn gui_hub_recovers_build_tools_without_loading_shell_profiles() -> Result
         let _ = tx.send(notice);
         Box::pin(async { Ok(()) })
     }));
-    let task = tasks
-        .spawn_command(
-            "owner",
-            data.path().to_owned(),
-            None,
-            "set -e; mesh-nvm-probe; mesh-cargo-probe; mesh-priority-probe".into(),
-            true,
-        )
-        .await?;
-    timeout(Duration::from_secs(8), notices.recv())
-        .await?
-        .ok_or("后台任务没有完成")?;
-    let (log, _) = tasks.read_log("owner", &task.id, 2048).await?;
-    assert_eq!(log.trim(), "新版\n工具链\n显式路径");
-    Ok(())
+    let res: Result = async {
+        let task = tasks
+            .spawn_command(
+                "owner",
+                data.path().to_owned(),
+                None,
+                "set -e; mesh-nvm-probe; mesh-cargo-probe; mesh-priority-probe".into(),
+                true,
+            )
+            .await?;
+        timeout(Duration::from_secs(8), notices.recv())
+            .await?
+            .ok_or("后台任务没有完成")?;
+        let (log, _) = tasks.read_log("owner", &task.id, 2048).await?;
+        assert_eq!(log.trim(), "新版\n工具链\n显式路径");
+        Ok(())
+    }
+    .await;
+    tasks.shutdown().await;
+    res
 }

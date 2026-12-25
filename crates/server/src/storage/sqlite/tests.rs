@@ -1,6 +1,6 @@
 use super::test_support::{TempDir, sample_session, turn_finished_event};
 use super::*;
-use crate::storage::StoredLink;
+use crate::storage::{AgentProfile, StoredLink};
 use mesh_protocol::{ExternalMcpServer, LinkInfo, PermissionMode, ProviderKind, SessionStatus};
 
 #[tokio::test]
@@ -194,9 +194,14 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     let by_id = store.get_link("link-1").await?;
     assert_eq!(by_id.as_ref().map(|l| l.name.as_str()), Some("工作手机"));
     assert_eq!(store.list_links().await?.len(), 1);
+    assert_eq!(
+        store.list_link_token_hashes().await?,
+        vec![("link-1".to_owned(), "hash-1".to_owned())]
+    );
     assert!(store.delete_link("link-1").await?);
     assert!(!store.delete_link("link-1").await?);
     assert!(store.find_link_by_token_hash("hash-1").await?.is_none());
+    assert!(store.list_link_token_hashes().await?.is_empty());
 
     store
         .set_meta_batch(&[("node_id", "node-1"), ("k2", "v2")])

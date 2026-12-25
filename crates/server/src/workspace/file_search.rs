@@ -8,7 +8,7 @@ use mesh_protocol::FileSearchMatch;
 use super::external_files;
 use super::file_content::is_probably_binary;
 use super::files::to_slash_path;
-use super::git::{resolve_repo_root_with_timeout, run_git_io};
+use super::git::{repo_relative_prefix_async, resolve_repo_root_with_timeout, run_git_io};
 
 pub(super) const MAX_SEARCH_MATCHES: usize = 120;
 pub(super) const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
@@ -275,13 +275,7 @@ async fn list_git_files(canon_root: &Path) -> Option<Vec<String>> {
         .await
         .ok()
         .flatten()?;
-    let canon_repo = tokio::fs::canonicalize(&repo_root)
-        .await
-        .unwrap_or(repo_root);
-    let prefix = canon_root
-        .strip_prefix(&canon_repo)
-        .ok()
-        .and_then(to_slash_path)?;
+    let (canon_repo, prefix) = repo_relative_prefix_async(&repo_root, canon_root).await?;
     let mut args = vec![
         "--literal-pathspecs",
         "ls-files",

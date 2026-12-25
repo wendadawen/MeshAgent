@@ -239,3 +239,206 @@ async fn dirty_driver_is_kept_by_prepare_and_retired_with_offline_snapshot_by_en
     manager.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn deferred_question_allows_driver_detach_and_rebuild_without_evicting_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions::test_support::TestHub;
+    use mesh_protocol::{QuestionItem, QuestionRequest};
+
+    let hub = TestHub::with_mock("deferred-q").await?;
+    let mut s = sample_session();
+    s.cwd = None;
+    hub.store.save_session(&s).await?;
+    let manager = &hub.manager;
+    manager.wake_session(&s.id).await?;
+    let live = manager.live_for(&s.id).await?;
+
+    let make_question = |id: &str, deferred: bool| QuestionRequest {
+        id: id.into(),
+        session_id: s.id.clone(),
+        items: vec![QuestionItem {
+            id: "i1".into(),
+            prompt: "请确认".into(),
+            options: Vec::new(),
+            multi_select: false,
+        }],
+        deferred,
+        awaiting_parent: false,
+        created_at: 1_000,
+    };
+
+    // 1) 仅存在 deferred: true 异步提问：可卸载/重建脏驱动，但绝不驱逐内存会话。
+    let gen_before = {
+        let mut st = live.inner.lock().await;
+        st.pending_questions.push(make_question("q-def", true));
+        st.mcp_dirty = true;
+        assert!(st.can_detach_driver());
+        assert!(!st.is_evictable());
+        st.driver_gen
+    };
+    live.ensure_driver(&manager.engine).await?;
+    {
+        let st = live.inner.lock().await;
+        assert!(
+            st.driver_gen > gen_before,
+            "仅挂异步提问时脏驱动必须允许重建"
+        );
+        assert_eq!(st.pending_questions.len(), 1);
+    }
+
+    // 2) 存在 deferred: false 阻塞提问：既不可卸载也不可重建在用驱动，且不可驱逐。
+    let gen_blocking = {
+        let mut st = live.inner.lock().await;
+        st.pending_questions.push(make_question("q-blk", false));
+        st.mcp_dirty = true;
+        assert!(!st.can_detach_driver());
+        assert!(!st.is_evictable());
+        st.driver_gen
+    };
+    live.ensure_driver(&manager.engine).await?;
+    assert_eq!(
+        live.inner.lock().await.driver_gen,
+        gen_blocking,
+        "阻塞提问挂起期间驱动视为在用，不得提前重建"
+    );
+    manager.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn consecutive_agent_exits_circuit_breaks_queue_on_second_crash_and_resets_on_success()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions::test_support::TestHub;
+    use crate::sessions::test_support::events::wait_event;
+    use crate::sessions::test_support::fake_driver::{FakeDriver, FakeDriverConfig, TxSlot};
+    use mesh_protocol::ErrorCode;
+    use mesh_providers::DriverEvent;
+    use tokio::sync::Mutex;
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let held_slot: Arc<std::sync::Mutex<Option<TxSlot>>> = Arc::new(std::sync::Mutex::new(None));
+    let hook_slot = Arc::clone(&held_slot);
+    let driver = Arc::new(FakeDriver::from_config(FakeDriverConfig {
+        log: Arc::clone(&sent),
+        turn_hook: Some(Arc::new(move |ctx| {
+            if ctx.text == "CRASH_HOLD" {
+                if let Ok(mut guard) = hook_slot.lock() {
+                    *guard = Some(Arc::clone(ctx.tx_slot));
+                }
+                ctx.emit(DriverEvent::ApprovalRequested {
+                    approval_id: "ap-crash".into(),
+                    tool_name: "shell".into(),
+                    summary: "等待".into(),
+                    detail: None,
+                });
+                return Ok(true);
+            }
+            if ctx.text.ends_with("CRASH_2") {
+                ctx.close();
+                return Ok(true);
+            }
+            Ok(false)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    }));
+    let hub = TestHub::with_drivers("exit-cb", vec![driver]).await?;
+    let m = &hub.manager;
+    let mut rx = m.subscribe();
+    let s = hub
+        .create_session(ProviderKind::Mock, None, Some("熔断测试"), None)
+        .await?;
+
+    m.send_message(&s.id, "CRASH_HOLD", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    m.send_message(&s.id, "CRASH_2", Vec::new(), false).await?;
+    m.send_message(&s.id, "SPARED_3", Vec::new(), false).await?;
+
+    // 第 1 次崩溃保留单次自动恢复：自动出队并启动 CRASH_2；随后 CRASH_2 第 2 次崩溃触发熔断搁置 SPARED_3。
+    if let Ok(mut guard) = held_slot.lock()
+        && let Some(slot) = guard.take()
+        && let Ok(mut tx) = slot.lock()
+    {
+        let _ = tx.take();
+    }
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::TurnFinished { error: Some(ref err), .. } if err.code == ErrorCode::AgentExited)
+    })
+    .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::TurnFinished { error: Some(ref err), .. } if err.code == ErrorCode::AgentExited)
+    })
+    .await?;
+
+    let live = m.live_for(&s.id).await?;
+    {
+        let st = live.inner.lock().await;
+        assert_eq!(st.consecutive_agent_exits, 2);
+        assert_eq!(st.gate, QueueGate::Held);
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "SPARED_3");
+    }
+    assert!(
+        !sent.lock().await.iter().any(|t| t.contains("SPARED_3")),
+        "第 2 次连续崩溃熔断后绝不得继续烧空排队消息"
+    );
+
+    // 用户发送新消息成功完成后，连续崩溃计数清零并恢复消费 SPARED_3。
+    m.send_message(&s.id, "RECOVER_OK", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert_eq!(live.inner.lock().await.consecutive_agent_exits, 0);
+    m.shutdown_all().await;
+    Ok(())
+}
+
+#[test]
+fn refresh_from_stored_updates_all_fields_and_preserves_concurrent_mark_read() {
+    let mut initial = sample_session();
+    initial.title = "旧标题".into();
+    initial.unread = true;
+    initial.updated_at = 2_000;
+    let live = LiveSession::new(initial);
+
+    // 1) 未发生并发已读（session_rev == 0）：完整刷新标题、置顶、归档、未读与 last_active_at。
+    {
+        let mut st = live.inner.blocking_lock();
+        let mut latest = st.session.clone();
+        latest.title = "新标题".into();
+        latest.pinned_at = Some(3_000);
+        latest.updated_at = 3_500;
+        latest.unread = true;
+        st.refresh_from_stored(latest);
+        assert_eq!(st.session.title, "新标题");
+        assert_eq!(st.session.pinned_at, Some(3_000));
+        assert!(st.session.unread);
+        assert_eq!(st.last_active_at, 3_500);
+    }
+
+    // 2) 入表窗口内并发 mark_session_read（不持 action 锁，将 unread 置 false 且推进 session_rev）：
+    //    复核刷新其他字段的同时保留 unread = false，且不回退 last_active_at。
+    {
+        let mut st = live.inner.blocking_lock();
+        st.session.unread = false;
+        let _ = st.snapshot();
+        let mut latest = st.session.clone();
+        latest.title = "最新标题".into();
+        latest.unread = true;
+        latest.updated_at = 3_000;
+        st.refresh_from_stored(latest);
+        assert_eq!(st.session.title, "最新标题");
+        assert!(!st.session.unread, "并发已读状态不得被陈旧快照覆盖");
+        assert_eq!(st.last_active_at, 3_500);
+    }
+}

@@ -1,6 +1,7 @@
 //! `sessions/` 与 `team/` 共享测试基座：统一临时目录自动回收、`TestHub`、假驱动与事件等待。
 
 pub(crate) mod events;
+mod fake_config;
 pub(crate) mod fake_driver;
 
 use std::collections::BTreeMap;

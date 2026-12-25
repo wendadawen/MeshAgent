@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use mesh_protocol::{FileContent, FileEntry};
 
-use crate::workspace::files::to_slash_path;
-use crate::workspace::git::{resolve_repo_root_with_timeout, run_git_io};
+use crate::workspace::git::{
+    repo_relative_prefix_async, resolve_repo_root_with_timeout, run_git_io,
+};
 use crate::workspace::git_diff_filter::{parse_porcelain_z, with_repo_paths};
 use crate::workspace::traits::WorkspaceError;
 
@@ -87,13 +88,8 @@ pub(super) async fn annotate_entries(
     let Ok(Some(repo_root)) = resolve_repo_root_with_timeout(target, GIT_TREE_TIMEOUT).await else {
         return Ok(entries);
     };
-    let canon_repo = tokio::fs::canonicalize(&repo_root)
-        .await
-        .unwrap_or(repo_root);
-    let Ok(target_strip) = target.strip_prefix(&canon_repo) else {
-        return Ok(entries);
-    };
-    let Some(target_repo_rel) = to_slash_path(target_strip) else {
+    let Some((canon_repo, target_repo_rel)) = repo_relative_prefix_async(&repo_root, target).await
+    else {
         return Ok(entries);
     };
     // 子目录和软链别名可有不同的 Git 路径，子模块或多仓库父目录则不能跨仓下发。
@@ -244,13 +240,10 @@ pub(super) async fn annotate_file_content(
     let Ok(Some(repo_root)) = resolve_repo_root_with_timeout(parent, GIT_TREE_TIMEOUT).await else {
         return;
     };
-    let canon_repo = tokio::fs::canonicalize(&repo_root)
+    let Some((canon_repo, repo_rel)) = repo_relative_prefix_async(&repo_root, canon_file)
         .await
-        .unwrap_or(repo_root);
-    let Ok(file_strip) = canon_file.strip_prefix(&canon_repo) else {
-        return;
-    };
-    let Some(repo_rel) = to_slash_path(file_strip).filter(|s| !s.is_empty()) else {
+        .filter(|(_, s)| !s.is_empty())
+    else {
         return;
     };
     let emit_git_path = canon_root.starts_with(&canon_repo);

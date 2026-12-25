@@ -9,18 +9,6 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::settle_after_turn;
 
-/// 广播当前队列状态（仅记录失败告警，不阻断主状态机推进）。
-pub(in crate::sessions) async fn broadcast_queue_state(
-    engine: &Engine,
-    live: &LiveSession,
-    session_id: &str,
-    ctx: &str,
-) {
-    if let Err(err) = live.edit_queue(engine, |_| Ok(())).await {
-        tracing::warn!(session_id, "{ctx}广播队列状态失败: {err}");
-    }
-}
-
 /// 打断失败后将已提升到队首的排队消息回滚回原位置，失败时显式记录告警。
 pub(in crate::sessions) async fn rollback_promoted_queue_item(
     engine: &Engine,
@@ -103,14 +91,7 @@ impl SessionManager {
                 .await?;
         }
         live.edit_queue(&self.engine, |state| {
-            if state.gate == QueueGate::Held {
-                state.gate = QueueGate::Open;
-            }
-            if let Some(turn) = state.current_turn.as_mut()
-                && turn.interrupting
-            {
-                turn.queue_resumed_during_interrupt = true;
-            }
+            state.open_gate_for_resume();
             Ok(())
         })
         .await?;

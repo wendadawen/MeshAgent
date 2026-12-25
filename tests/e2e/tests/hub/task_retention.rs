@@ -8,13 +8,13 @@ use mesh_server::workspace::BackgroundTaskManager;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
-use crate::common::{EVENT_TIMEOUT, TempDir};
+use crate::common::{EVENT_TIMEOUT, temp_dir};
 
 #[tokio::test]
 async fn long_running_command_finishing_after_history_cap_keeps_output_and_never_reruns()
 -> Result<(), Box<dyn std::error::Error>> {
-    let data = TempDir::create()?;
-    let work = TempDir::create()?;
+    let data = temp_dir()?;
+    let work = temp_dir()?;
     let gate = work.path().join("release.fifo");
     assert!(
         std::process::Command::new("mkfifo")
@@ -35,54 +35,67 @@ async fn long_running_command_finishing_after_history_cap_keeps_output_and_never
         let _ = wake_tx.send(notice);
         Box::pin(async { Ok(()) })
     }));
-    let long = manager
-        .spawn_command(
-            "s1",
-            work.path().into(),
-            None,
-            "read signal < release.fifo && echo long_cmd_final_output && echo run >> runs.txt"
-                .into(),
-            true,
-        )
-        .await?;
-    for i in 0..20 {
-        let timer = manager
-            .schedule_timer("s1", None, 600, format!("短任务 {i}"))
+    let long = async {
+        let long = manager
+            .spawn_command(
+                "s1",
+                work.path().into(),
+                None,
+                "read signal < release.fifo && echo long_cmd_final_output && echo run >> runs.txt"
+                    .into(),
+                true,
+            )
             .await?;
-        manager.stop("s1", &timer.id).await?;
+        for i in 0..20 {
+            let timer = manager
+                .schedule_timer("s1", None, 600, format!("短任务 {i}"))
+                .await?;
+            manager.stop("s1", &timer.id).await?;
+        }
+        release.write_all(b"go\n")?;
+        let notice = timeout(EVENT_TIMEOUT, wakes.recv())
+            .await?
+            .ok_or("任务唤醒通道关闭")?;
+        assert!(
+            notice.message.contains(&long.id) && notice.message.contains("long_cmd_final_output")
+        );
+        Ok::<_, Box<dyn std::error::Error>>(long)
     }
-    release.write_all(b"go\n")?;
-    let notice = timeout(EVENT_TIMEOUT, wakes.recv())
-        .await?
-        .ok_or("任务唤醒通道关闭")?;
-    assert!(notice.message.contains(&long.id) && notice.message.contains("long_cmd_final_output"));
-    // 模拟真实优雅停机：等待唤醒确认后的快照清除落盘，再拉起新实例验证不会二次唤醒。
+    .await;
+    // 模拟真实优雅停机：无论前置步骤是否早退，均无条件关闭以回收子进程并等待快照落盘。
     manager.shutdown().await;
+    let long = long?;
+
     let reopened = BackgroundTaskManager::new(tx, data.path().into());
-    reopened.set_wake_callback(Arc::new(move |notice| {
-        let _ = wake_tx2.send(notice);
-        Box::pin(async { Ok(()) })
-    }));
-    reopened.restore(&["s1".into()]).await;
-    for mgr in [manager, reopened] {
-        let tasks = mgr.list("s1").await;
-        assert_eq!(tasks.len(), 20);
-        assert!(
-            tasks
-                .iter()
-                .any(|t| t.id == long.id && t.status == BgTaskStatus::Completed)
+    let verify = async {
+        reopened.set_wake_callback(Arc::new(move |notice| {
+            let _ = wake_tx2.send(notice);
+            Box::pin(async { Ok(()) })
+        }));
+        reopened.restore(&["s1".into()]).await;
+        for mgr in [&manager, &reopened] {
+            let tasks = mgr.list("s1").await;
+            assert_eq!(tasks.len(), 20);
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.id == long.id && t.status == BgTaskStatus::Completed)
+            );
+            assert!(
+                mgr.read_log("s1", &long.id, 4096)
+                    .await?
+                    .0
+                    .contains("long_cmd_final_output")
+            );
+        }
+        assert!(wakes.try_recv().is_err());
+        assert_eq!(
+            std::fs::read_to_string(work.path().join("runs.txt"))?,
+            "run\n"
         );
-        assert!(
-            mgr.read_log("s1", &long.id, 4096)
-                .await?
-                .0
-                .contains("long_cmd_final_output")
-        );
+        Ok::<(), Box<dyn std::error::Error>>(())
     }
-    assert!(wakes.try_recv().is_err());
-    assert_eq!(
-        std::fs::read_to_string(work.path().join("runs.txt"))?,
-        "run\n"
-    );
-    Ok(())
+    .await;
+    reopened.shutdown().await;
+    verify
 }

@@ -91,7 +91,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 #[tokio::test]
 async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("MESH_TEST_CODEX_OWNER").is_none() {
-        let home = TempDir::create()?;
+        let home = temp_dir()?;
         let bin = home.path().join("codex");
         std::fs::write(&bin, CLI)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
@@ -106,8 +106,8 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
         )
         .await;
     }
-    let data = TempDir::create()?;
-    let hub = Running::boot(data.path()).await?;
+    let data = temp_dir()?;
+    let mut hub = Running::boot(data.path()).await?;
     let (pool, mut rx) = hub.connect("hub").await?;
     let sid = session_from(
         rpc(
@@ -189,5 +189,6 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
         .ok_or("必须拒绝恢复到其他线程")?;
     assert!(err.contains("恢复的 Codex 线程与当前会话不符"), "{err}");
     pool.disconnect("hub").await?;
+    hub.shutdown_async().await;
     Ok(())
 }

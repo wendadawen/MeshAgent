@@ -112,18 +112,11 @@ pub(super) fn short_task_id(prefix: &str) -> String {
 }
 
 pub(super) fn clean_name(name: Option<String>, fallback: &str) -> String {
-    if let Some(n) = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(n) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return n.chars().take(60).collect();
     }
-    let single = fallback.lines().next().unwrap_or("").trim();
-    let chars: Vec<char> = single.chars().collect();
-    if chars.len() <= 48 {
-        single.to_owned()
-    } else {
-        let mut s: String = chars[..48].iter().collect();
-        s.push('…');
-        s
-    }
+    let single = fallback.lines().next().unwrap_or("");
+    crate::util::truncate_chars(single, 48)
 }
 
 pub(super) fn format_elapsed(ms: i64) -> String {

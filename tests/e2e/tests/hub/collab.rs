@@ -2,7 +2,7 @@
 //! 停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
 use crate::common::{
-    EVENT_TIMEOUT, Running, TempDir, pairing, rpc, rpc_expect, send_text, wait_for_event,
+    EVENT_TIMEOUT, Running, pairing, rpc, rpc_expect, send_text, temp_dir, wait_for_event,
     wait_text_delta, wait_turn_finished,
 };
 use mesh_connector::{HubEvent, HubPool};
@@ -177,7 +177,7 @@ fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a Colla
 
 #[tokio::test]
 async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String> {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let (parent_id, other_parent, child_detach, child_stay, turn_detach_id, end_seq) = {
         let store = SqliteStore::open(data.path())
             .await
@@ -215,7 +215,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         )
     };
 
-    let running = Running::boot(data.path()).await?;
+    let mut running = Running::boot(data.path()).await?;
     let hub = "e2e-collab-admin";
     let (pool, mut events) = running.connect(hub).await?;
 
@@ -325,15 +325,15 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     )
     .await?;
     let _ = pool.disconnect(hub).await;
-    drop(running);
+    running.shutdown_async().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denied()
 -> Result<(), String> {
-    let data = TempDir::create()?;
-    let (auto_p, ask_of_auto, ask_p, auto_of_ask, ask_of_ask, turn_id) = {
+    let data = temp_dir()?;
+    let (auto_p, ask_of_auto, ask_p, ask_of_ask, turn_id) = {
         let store = SqliteStore::open(data.path())
             .await
             .map_err(|e| e.to_string())?;
@@ -341,15 +341,14 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         let ask_of_auto =
             seed_session(&store, Some(&auto_p), "自动父Ask子", PermissionMode::Ask).await?;
         let ask_p = seed_session(&store, None, "审批父", PermissionMode::Ask).await?;
-        let auto_of_ask =
-            seed_session(&store, Some(&ask_p), "审批父Auto子", PermissionMode::Auto).await?;
+        let _ = seed_session(&store, Some(&ask_p), "审批父Auto子", PermissionMode::Auto).await?;
         let ask_of_ask =
             seed_session(&store, Some(&ask_p), "审批父Ask子", PermissionMode::Ask).await?;
         let (turn_id, _) = seed_collab_turn(&store, &ask_p, &ask_of_ask, 1, &["只读快照"]).await?;
-        (auto_p, ask_of_auto, ask_p, auto_of_ask, ask_of_ask, turn_id)
+        (auto_p, ask_of_auto, ask_p, ask_of_ask, turn_id)
     };
 
-    let running = Running::boot(data.path()).await?;
+    let mut running = Running::boot(data.path()).await?;
     let (first_hub, peer_hub) = ("e2e-collab-first", "e2e-collab-peer");
     let (first_pool, mut first_events) = running.connect(first_hub).await?;
 
@@ -422,9 +421,8 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
             .await?
             .1
     );
-    let _ = auto_of_ask;
     let _ = peer_pool.disconnect(peer_hub).await;
     let _ = first_pool.disconnect(first_hub).await;
-    drop(running);
+    running.shutdown_async().await;
     Ok(())
 }

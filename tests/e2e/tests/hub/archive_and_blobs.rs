@@ -44,7 +44,7 @@ fn sample_session(id: &str, parent_id: Option<&str>) -> Session {
 
 #[tokio::test]
 async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), String> {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let parent_id = "sess-bg-parent";
     let child_id = "sess-bg-child";
     {
@@ -168,13 +168,16 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
     .await?;
 
     let _ = pool.disconnect("e2e-r3-bg").await;
-    running.shutdown();
+    running.shutdown_async().await;
     Ok(())
 }
 
+/// 独有验证点：在真实 SQLite 连接池与磁盘附件去重路径下，8 个并发 `tokio::spawn` 写入
+/// 相同图片并与 `prune_orphan_attachments` 真并发竞态（单测 `attachments_tests.rs` 仅覆
+/// 盖内部步骤的确定性顺序交错，未覆盖多线程连接池与落盘去重的真实并发竞争）。
 #[tokio::test]
 async fn concurrent_same_image_writes_preserve_blob_across_prune() -> Result<(), String> {
-    let dir = TempDir::create()?;
+    let dir = temp_dir()?;
     let store = std::sync::Arc::new(
         SqliteStore::open(dir.path())
             .await

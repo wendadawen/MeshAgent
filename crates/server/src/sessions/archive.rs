@@ -1,15 +1,15 @@
 //! 归档与恢复：串行停机、按主会话级联并发布状态；Hub 不自动提交、清理或删除 Git 目录与分支。
 
 use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, Session, SessionStatus};
-use tokio::sync::Mutex;
 
 use super::collab::publish_collab_turn_locked;
-use super::engine::{self, now_ms};
+use super::engine;
 use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
+use crate::util::now_ms;
 
 enum ArchiveAction {
     RejectChild,
@@ -25,13 +25,13 @@ impl SessionManager {
         session_id: &str,
         archived: bool,
     ) -> Result<Session, SessionError> {
-        let archive_lock = self.archive_lock(session_id).await;
+        let archive_lock = self.archive_locks.get_or_create(session_id);
         let result = {
             let _archive_guard = archive_lock.lock().await;
             self.archive_session_serialized(session_id, archived).await
         };
         drop(archive_lock);
-        self.prune_archive_lock(session_id).await;
+        self.archive_locks.prune(session_id);
         match result {
             Ok(session) => Ok(self.engine.enrich(session).await),
             Err(err) => Err(err),
@@ -45,14 +45,14 @@ impl SessionManager {
         parent_id: &str,
         child_id: &str,
     ) -> Result<(), SessionError> {
-        let archive_lock = self.archive_lock(parent_id).await;
+        let archive_lock = self.archive_locks.get_or_create(parent_id);
         let result = {
             let _archive_guard = archive_lock.lock().await;
             self.archive_owned_child_serialized(parent_id, child_id)
                 .await
         };
         drop(archive_lock);
-        self.prune_archive_lock(parent_id).await;
+        self.archive_locks.prune(parent_id);
         result
     }
 
@@ -67,10 +67,9 @@ impl SessionManager {
                 "子会话 {child_id} 不属于当前父会话，无权归档"
             )));
         }
-        if child.archived {
-            return Ok(());
+        if !child.archived {
+            self.set_archived(child_id, true, true).await?;
         }
-        self.set_archived(child_id, true, true).await?;
         self.close_child_collab_turns(parent_id, child_id).await
     }
 
@@ -89,66 +88,73 @@ impl SessionManager {
             return Ok(());
         }
         let now = now_ms();
+        let has_open_running = turns
+            .iter()
+            .any(|t| t.status == CollabTurnStatus::Running && t.end_seq.is_none());
+        let child_latest_seq = if has_open_running {
+            store
+                .list_session_events_before(child_id, None, 1)
+                .await
+                .map_err(engine::map_store)?
+                .last()
+                .map_or(0, |env| env.seq)
+        } else {
+            0
+        };
         let mut terminal_ids = Vec::new();
-        let guard = self.engine.publish_lock.lock().await;
+        let mut to_publish = Vec::new();
+        let mut first_err = None;
         for turn in turns {
             if turn.status != CollabTurnStatus::Running {
                 terminal_ids.push(turn.turn_id);
                 continue;
             }
             let turn_id = turn.turn_id.clone();
+            let end_seq = turn.end_seq.or_else(|| {
+                Some(match turn.start_seq {
+                    None => 0,
+                    Some(start) => start.max(child_latest_seq),
+                })
+            });
             let closed = CollabTurn {
                 status: CollabTurnStatus::Interrupted,
+                end_seq,
                 handled_at: Some(now),
                 finished_at: turn.finished_at.or(Some(now)),
                 ..turn
             };
             match store.upsert_collab_turn(&closed).await {
-                Ok(saved) => {
-                    if let Err(err) = publish_collab_turn_locked(&self.engine, &guard, saved).await
-                    {
-                        tracing::warn!(child_id, "广播子会话归档后的协作终态失败: {err}");
-                    }
-                }
+                Ok(saved) => to_publish.push(saved),
                 Err(StoreError::Conflict(reason)) => {
                     tracing::debug!(child_id, %reason, "协作轮次已被并发闭合，改由已处理标记兜底");
                     terminal_ids.push(turn_id);
                 }
-                Err(err) => return Err(engine::map_store(err)),
-            }
-        }
-        if !terminal_ids.is_empty() {
-            let changed = store
-                .mark_collab_turns_handled(parent_id, &terminal_ids, now)
-                .await
-                .map_err(engine::map_store)?;
-            for saved in changed {
-                if let Err(err) = publish_collab_turn_locked(&self.engine, &guard, saved).await {
-                    tracing::warn!(child_id, "广播子会话归档后的协作已处理回执失败: {err}");
+                Err(err) => {
+                    first_err = Some(engine::map_store(err));
+                    break;
                 }
             }
         }
-        Ok(())
-    }
-
-    async fn archive_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.archive_locks.lock().await;
-        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
-            return existing;
+        if first_err.is_none() && !terminal_ids.is_empty() {
+            match store
+                .mark_collab_turns_handled(parent_id, &terminal_ids, now)
+                .await
+            {
+                Ok(changed) => to_publish.extend(changed),
+                Err(err) => first_err = Some(engine::map_store(err)),
+            }
         }
-        locks.retain(|_, weak| weak.strong_count() > 0);
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-
-    async fn prune_archive_lock(&self, session_id: &str) {
-        let mut locks = self.archive_locks.lock().await;
-        if locks
-            .get(session_id)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
-            locks.remove(session_id);
+        if !to_publish.is_empty() {
+            let guard = self.engine.publish_lock.lock().await;
+            for saved in to_publish {
+                if let Err(err) = publish_collab_turn_locked(&self.engine, &guard, saved).await {
+                    tracing::warn!(child_id, "广播子会话归档后的协作状态更新失败: {err}");
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -313,7 +319,7 @@ impl SessionManager {
             }
             ArchiveAction::Proceed => {}
         }
-        let _ = live.force_stop().await;
+        live.force_stop().await;
         // 仅预览待提交快照与伴随事件，内存队列/待决审批延后至单事务落盘成功后再清空。
         let (next, extra_events) = {
             let state = live.inner.lock().await;

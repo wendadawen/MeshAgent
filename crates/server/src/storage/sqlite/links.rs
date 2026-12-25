@@ -55,6 +55,14 @@ impl SqliteStore {
         Ok(rows.into_iter().map(LinkInfo::from).collect())
     }
 
+    /// 返回全部未撤销 Link 的 `(link_id, token_hash)` 列表，供鉴权层构建常驻哈希索引。
+    pub async fn list_link_token_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        sqlx::query_as("SELECT id, token_hash FROM links ORDER BY paired_at ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)
+    }
+
     pub async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
         #[cfg(test)]
         if self

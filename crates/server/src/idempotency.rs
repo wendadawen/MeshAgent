@@ -301,11 +301,9 @@ impl<K: Eq + Hash + Clone, V: Clone> IdempotencyCache<K, V> {
         }
     }
 
-    /// 清空全部已完成缓存（保留在途占位）。
+    /// 清空全部已完成缓存并吊销全部在途占位（立即唤醒等待者并阻断陈旧回写）。
     pub(crate) fn clear_completed(&self) {
-        let mut st = crate::util::lock_unpoisoned(&self.state);
-        st.entries.clear();
-        st.total_bytes = 0;
+        self.retain_keys(|_| false);
     }
 }
 
@@ -453,5 +451,28 @@ mod tests {
             cache.reserve(("p2".into(), "a".into()), Some("new-fp")).await,
             Err(ReserveError::Hit(ref v)) if v == "fresh"
         ));
+
+        // 4. clear_completed 同样必须吊销在途占位并唤醒等待者。
+        let pending = cache
+            .reserve(("p3".into(), "k".into()), Some("fp-3"))
+            .await
+            .ok()
+            .unwrap();
+        let c3 = Arc::clone(&cache);
+        let clear_waiter =
+            tokio::spawn(async move { c3.reserve(("p3".into(), "k".into()), Some("fp-3")).await });
+        tokio::task::yield_now().await;
+        cache.clear_completed();
+        assert!(matches!(
+            clear_waiter.await.unwrap(),
+            Err(ReserveError::Revoked)
+        ));
+        pending.complete("stale-3".into(), 8);
+        assert!(
+            cache
+                .reserve(("p3".into(), "k".into()), Some("fp-3"))
+                .await
+                .is_ok()
+        );
     }
 }

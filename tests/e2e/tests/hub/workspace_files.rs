@@ -48,9 +48,9 @@ async fn assert_legacy_share_rejected(
 #[tokio::test]
 async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() -> Result<(), String>
 {
-    let tmp = TempDir::create()?;
+    let tmp = temp_dir()?;
     let hub_dir = tmp.path().join("hub");
-    let running = Running::boot(&hub_dir).await?;
+    let mut running = Running::boot(&hub_dir).await?;
     let (first, _events) = running.connect("first").await?;
     let (_, _, peer, _) = running
         .pair_link(&first, "first", "peer", "测试手机")
@@ -240,5 +240,6 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
 
     let _ = peer.disconnect("peer").await;
     let _ = first.disconnect("first").await;
+    running.shutdown_async().await;
     Ok(())
 }

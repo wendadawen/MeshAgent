@@ -1,0 +1,387 @@
+//! 隔离只读 Git 子进程执行层：清理宿主机覆写环境、禁用驱动与网络懒拉取、注入子模块安全守卫。
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use crate::workspace::traits::WorkspaceError;
+
+pub(super) const STDOUT_LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const STDERR_LIMIT: usize = 64 * 1024;
+
+/// 需要清理的 Git 仓库、配置、协议与外部命令覆写环境变量，防止宿主机环境劫持 `-C <dir>` 目标仓库或绕过 `-c` 禁用项。
+pub(super) const STRIPPED_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_CONFIG",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+];
+
+pub(super) fn is_git_config_kv_env(name: &str) -> bool {
+    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+        .iter()
+        .any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+}
+
+/// 只读隔离 Git 命令固定安全前缀：全面禁用外部驱动、子模块递归与任意协议网络/本地懒拉取，
+/// 并在此前提下放开 `safe.directory=*`，避免清空全局配置后跨 UID / 容器挂载目录报 `dubious ownership`。
+pub(super) const ISOLATED_GIT_PREFIX: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "safe.directory=*",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=false",
+    "-c",
+    "color.diff=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "diff.ignoreSubmodules=dirty",
+    "-c",
+    "status.submoduleSummary=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.https.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.git.allow=never",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+];
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+pub(super) fn configure_isolated_git_env(cmd: &mut Command) {
+    for key in STRIPPED_GIT_ENV {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_git_config_kv_env) {
+            cmd.env_remove(&key);
+        }
+    }
+    if let Some(path) = mesh_execution::tool_search_path() {
+        cmd.env("PATH", path);
+    }
+    let null_dev = null_device();
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("LC_ALL", "C");
+}
+
+type DriverDisableRule = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+const DRIVER_DISABLE_RULES: &[DriverDisableRule] = &[
+    (
+        "filter.",
+        "filter",
+        &[
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ],
+    ),
+    ("diff.", "diff", &[("textconv", ""), ("command", "")]),
+    (
+        "remote.",
+        "remote",
+        &[("promisor", "false"), ("uploadpack", "")],
+    ),
+    ("protocol.", "protocol", &[("allow", "never")]),
+];
+
+fn parse_driver_disables(raw: &[u8]) -> Result<Vec<String>, WorkspaceError> {
+    let mut seen = HashSet::new();
+    let mut args = Vec::new();
+    for record in raw.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let key_bytes = record.split(|&b| b == b'\n').next().unwrap_or(record);
+        let key = std::str::from_utf8(key_bytes).map_err(|_| {
+            WorkspaceError::Git("仓库包含非 UTF-8 的 Git 驱动配置，已拒绝执行".into())
+        })?;
+        for &(prefix, label, overrides) in DRIVER_DISABLE_RULES {
+            if let Some(rest) = key.strip_prefix(prefix) {
+                if let Some((sub, _)) = rest.rsplit_once('.')
+                    && !sub.is_empty()
+                {
+                    if sub.contains(['=', '\n', '\r', '\0']) {
+                        return Err(WorkspaceError::Git(format!(
+                            "仓库包含无法安全禁用的 Git {label} 驱动名，已拒绝执行"
+                        )));
+                    }
+                    if seen.insert(format!("{label}:{sub}")) {
+                        for &(k, v) in overrides {
+                            args.push("-c".to_owned());
+                            args.push(format!("{prefix}{sub}.{k}={v}"));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(args)
+}
+
+// 各管道额外探测一字节；只有确实超限才提前回收，不把恰好达到上限的输出误判为截断。
+pub(super) async fn read_pipes(
+    mut stdout: impl AsyncRead + Unpin,
+    mut stderr: impl AsyncRead + Unpin,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_buf, mut err_buf) = (vec![0u8; 8192], vec![0u8; 4096]);
+    let (mut out_done, mut err_done) = (false, false);
+    while !out_done || !err_done {
+        let out_cap = out_buf.len().min(STDOUT_LIMIT + 1 - out.len());
+        let err_cap = err_buf.len().min(STDERR_LIMIT + 1 - err.len());
+        tokio::select! {
+            n = stdout.read(&mut out_buf[..out_cap]), if !out_done => {
+                let n = n?;
+                out_done = n == 0;
+                out.extend_from_slice(&out_buf[..n]);
+            }
+            n = stderr.read(&mut err_buf[..err_cap]), if !err_done => {
+                let n = n?;
+                err_done = n == 0;
+                err.extend_from_slice(&err_buf[..n]);
+            }
+        }
+        if err.len() > STDERR_LIMIT {
+            return Err(std::io::Error::other("Git 标准错误输出超过读取上限"));
+        }
+        if out.len() > STDOUT_LIMIT {
+            out.truncate(STDOUT_LIMIT);
+            return Ok((out, err, true));
+        }
+    }
+    Ok((out, err, false))
+}
+
+pub(super) async fn exec_isolated_git(
+    dir: &Path,
+    extra_pre_args: &[String],
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
+    let null_dev = null_device();
+    let mut cmd = Command::new("git");
+    configure_isolated_git_env(&mut cmd);
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .args(ISOLATED_GIT_PREFIX)
+    .args([
+        "-c",
+        &format!("core.attributesFile={null_dev}"),
+        "-c",
+        &format!("core.hooksPath={null_dev}"),
+    ])
+    .args(extra_pre_args)
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WorkspaceError::Git(format!("启动 {label} 失败: {err}")))?;
+    let result = tokio::time::timeout(timeout, async {
+        let mut stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少标准输出管道"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
+        let write_fut = async {
+            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let read = read_pipes(stdout, stderr);
+        tokio::pin!(read);
+        let (out, err, truncated) = tokio::select! {
+            result = &mut read => result?,
+            () = write_fut => read.await?,
+        };
+        let status = if truncated {
+            None
+        } else {
+            Some(child.wait().await?)
+        };
+        Ok::<_, std::io::Error>((out, err, truncated, status))
+    })
+    .await;
+    if !matches!(result, Ok(Ok((_, _, false, Some(_))))) {
+        mesh_execution::terminate(&mut child).await;
+    }
+    result
+        .map_err(|_| WorkspaceError::Git(format!("{label} 超时")))?
+        .map_err(|err| WorkspaceError::Git(format!("执行 {label} 失败: {err}")))
+}
+
+/// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*`/`remote.*`/`protocol.*` 配置并强制禁用；
+/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
+pub(super) async fn collect_repo_driver_disables(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, WorkspaceError> {
+    let (out, err, truncated, status) = exec_isolated_git(
+        dir,
+        &[],
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(filter|diff|remote|protocol)\.",
+        ],
+        None,
+        timeout,
+        "git config 驱动安全探测",
+    )
+    .await?;
+    if truncated {
+        return Err(WorkspaceError::Git(
+            "仓库 Git 驱动配置输出超过安全上限，已拒绝执行".into(),
+        ));
+    }
+    match status.and_then(|s| s.code()) {
+        Some(0) => parse_driver_disables(&out),
+        Some(1) if out.is_empty() && err.iter().all(u8::is_ascii_whitespace) => Ok(Vec::new()),
+        code => {
+            let detail = String::from_utf8_lossy(&err).trim().to_owned();
+            let reason = if detail.is_empty() {
+                code.map_or_else(|| "进程异常终止".into(), |c| format!("退出码 {c}"))
+            } else {
+                detail
+            };
+            Err(WorkspaceError::Git(format!(
+                "仓库 Git 配置安全检查失败（已拒绝执行）: {reason}"
+            )))
+        }
+    }
+}
+
+/// 对可能触发子模块工作树递归扫描的只读子命令追加 CLI 级 `--ignore-submodules=dirty`，
+/// 跳过带值全局选项（`-c`/`-C`/`--git-dir`/`--work-tree`/`--namespace`），
+/// 覆盖 `.gitmodules` / `.git/config` 中的 `submodule.<name>.ignore=none`，同时保留父仓 gitlink SHA 变更摘要。
+pub(super) fn inject_submodule_guard<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut subcmd_idx = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            subcmd_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(idx) = subcmd_idx else {
+        out.extend_from_slice(args);
+        return out;
+    };
+    let needs_guard = matches!(args[idx], "status" | "diff" | "show" | "log");
+    let already_set = args[idx + 1..]
+        .iter()
+        .take_while(|&&a| a != "--")
+        .any(|&a| a == "--ignore-submodules" || a.starts_with("--ignore-submodules="));
+    if !needs_guard || already_set {
+        out.extend_from_slice(args);
+        return out;
+    }
+    out.extend_from_slice(&args[..=idx]);
+    out.push("--ignore-submodules=dirty");
+    out.extend_from_slice(&args[idx + 1..]);
+    out
+}

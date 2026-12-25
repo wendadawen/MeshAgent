@@ -358,7 +358,7 @@ async fn same_name_timers_are_isolated_per_session() -> Result<(), String> {
         .await?;
 
     let cross = h.mgr.stop("s2", &s1_timer.id).await;
-    assert!(matches!(cross, Err(WorkspaceError::NotFound(_))));
+    assert!(matches!(cross, Err(WorkspaceError::TaskNotFound(_))));
 
     let s1_stopped = h
         .mgr

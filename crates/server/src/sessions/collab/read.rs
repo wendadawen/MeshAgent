@@ -7,10 +7,11 @@ use mesh_protocol::{
 };
 
 use crate::sessions::SessionError;
+use crate::sessions::collab::MAX_COLLAB_ERROR_CHARS;
 use crate::sessions::collab::live::strip_collab_turn_payload;
-use crate::sessions::collab::{MAX_COLLAB_ERROR_CHARS, truncate_chars};
 use crate::sessions::engine;
 use crate::sessions::manager::SessionManager;
+use crate::util::truncate_chars;
 
 const DEFAULT_COLLAB_READ_MAX_CHARS: usize = 16_000;
 const MAX_COLLAB_READ_CHARS: usize = 64_000;
@@ -102,7 +103,7 @@ impl SessionManager {
         parent_id: &str,
     ) -> Result<Vec<CollabChild>, SessionError> {
         self.ensure_top_level_parent(parent_id).await?;
-        let attached = self
+        let mut attached = self
             .engine
             .store
             .list_child_sessions(parent_id, true)
@@ -111,6 +112,7 @@ impl SessionManager {
         if attached.is_empty() {
             return Ok(Vec::new());
         }
+        self.overlay_live_sessions(&mut attached).await;
         let turns = self
             .engine
             .store
@@ -120,14 +122,7 @@ impl SessionManager {
         let mut by_child: HashMap<String, Vec<CollabTurn>> = HashMap::new();
         let mut order = Vec::with_capacity(attached.len());
         let mut attached_map: HashMap<String, Session> = HashMap::with_capacity(attached.len());
-        let live_refs: Vec<_> = {
-            let lives = self.lives.lock().await;
-            attached.iter().map(|c| lives.get(&c.id).cloned()).collect()
-        };
-        for (mut child, live) in attached.into_iter().zip(live_refs) {
-            if let Some(live) = live {
-                child = live.inner.lock().await.session.clone();
-            }
+        for child in attached {
             order.push(child.id.clone());
             attached_map.insert(child.id.clone(), child);
         }
@@ -210,18 +205,19 @@ impl SessionManager {
         let Some(start) = readable_start(&turn) else {
             return Ok(Vec::new());
         };
+        let end_seq = self.resolve_running_end_seq(&turn, start).await?;
         let effective_start = start.max(after_seq.unwrap_or(0).saturating_add(1));
-        if turn.end_seq.is_some_and(|end| effective_start > end) {
+        if end_seq.is_some_and(|end| effective_start > end) {
             return Ok(Vec::new());
         }
         let page_limit = limit.clamp(1, MAX_COLLAB_TURN_EVENTS_LIMIT);
         let raw = self
             .engine
             .store
-            .list_session_events_range(child_id, Some(effective_start), turn.end_seq, page_limit)
+            .list_session_events_range(child_id, Some(effective_start), end_seq, page_limit)
             .await
             .map_err(engine::map_store)?;
-        if turn.end_seq.is_some() {
+        if end_seq.is_some() {
             return Ok(raw);
         }
         let mut bounded = Vec::with_capacity(raw.len());
@@ -236,6 +232,62 @@ impl SessionManager {
             }
         }
         Ok(bounded)
+    }
+
+    /// 当协作轮次尚未落盘 `end_seq`（如 `Running` 竞态）时，扫描边界事件确定真实截断上界，
+    /// 防止分页 `after_seq` 跳过终态或下一轮起点后越界读取后续直聊/新轮次事件。
+    async fn resolve_running_end_seq(
+        &self,
+        turn: &CollabTurn,
+        start: u64,
+    ) -> Result<Option<u64>, SessionError> {
+        if turn.end_seq.is_some() {
+            return Ok(turn.end_seq);
+        }
+        self.find_turn_end_in_range(turn, start.saturating_add(1), None)
+            .await
+    }
+
+    async fn find_turn_end_in_range(
+        &self,
+        turn: &CollabTurn,
+        range_start: u64,
+        range_end: Option<u64>,
+    ) -> Result<Option<u64>, SessionError> {
+        let mut cursor = range_start;
+        loop {
+            if range_end.is_some_and(|end| cursor > end) {
+                return Ok(None);
+            }
+            let boundaries = self
+                .engine
+                .store
+                .list_session_events_range_by_types(
+                    &turn.child_id,
+                    Some(cursor),
+                    range_end,
+                    &["turn_started", "turn_finished"],
+                    32,
+                )
+                .await
+                .map_err(engine::map_store)?;
+            let count = boundaries.len();
+            let last_seq = boundaries.last().map(|e| e.seq);
+            for env in boundaries {
+                match classify_turn_event(&env.event, &turn.turn_id) {
+                    TurnBoundary::NextTurn => return Ok(Some(env.seq.saturating_sub(1))),
+                    TurnBoundary::Finished => return Ok(Some(env.seq)),
+                    TurnBoundary::Continue => {}
+                }
+            }
+            if count < 32 {
+                return Ok(None);
+            }
+            let Some(last) = last_seq else {
+                return Ok(None);
+            };
+            cursor = last.saturating_add(1);
+        }
     }
 
     async fn resolve_owned_turn(
@@ -257,6 +309,7 @@ impl SessionManager {
         })
     }
 
+    /// 倒序从轮次末尾向前提取有界正文事件，确保超长轮次保留最终结论而非截丢尾部。
     async fn extract_bounded_turn_text(
         &self,
         turn: &CollabTurn,
@@ -265,77 +318,170 @@ impl SessionManager {
         let Some(start_seq) = readable_start(turn) else {
             return Ok((String::new(), false, None));
         };
-        let mut cursor = Some(start_seq);
-        let mut buf = TailTextBuf::new(char_limit);
-        let mut stream_error: Option<String> = None;
-        let mut hit_page_cap = false;
-        let mut finished = false;
-        for page_idx in 0..COLLAB_MAX_EVENT_PAGES {
-            if let (Some(start), Some(end)) = (cursor, turn.end_seq)
-                && start > end
-            {
+        let end_seq = self.resolve_running_end_seq(turn, start_seq).await?;
+        self.collect_bounded_turn_text(turn, start_seq, end_seq, char_limit)
+            .await
+    }
+
+    pub(super) async fn collect_bounded_turn_text(
+        &self,
+        turn: &CollabTurn,
+        start_seq: u64,
+        mut end_seq: Option<u64>,
+        char_limit: usize,
+    ) -> Result<(String, bool, Option<String>), SessionError> {
+        if end_seq.is_some_and(|end| end < start_seq) {
+            return Ok((String::new(), false, None));
+        }
+        let mut upper = end_seq;
+        let mut collected: Vec<EventEnvelope> = Vec::new();
+        let mut kept_chars = 0usize;
+        let mut pending_rollback = 0usize;
+        let mut hit_scan_cap = false;
+        let mut pages_scanned = 0usize;
+        while pages_scanned < COLLAB_MAX_EVENT_PAGES {
+            if upper.is_some_and(|end| end < start_seq) {
                 break;
             }
             let page = self
                 .engine
                 .store
-                .list_session_events_range_by_types(
+                .list_session_events_range_by_types_desc(
                     &turn.child_id,
-                    cursor,
-                    turn.end_seq,
+                    Some(start_seq),
+                    upper,
                     COLLAB_TEXT_EVENT_TYPES,
                     COLLAB_EVENT_PAGE_LIMIT,
                 )
                 .await
                 .map_err(engine::map_store)?;
+            pages_scanned += 1;
             let page_len = page.len();
-            let last_seq = page.last().map(|e| e.seq);
+            let oldest_seq = page.last().map(|e| e.seq);
             for env in page {
                 match classify_turn_event(&env.event, &turn.turn_id) {
                     TurnBoundary::NextTurn => {
-                        finished = true;
-                        break;
+                        // 并发开启的新轮次位于更后序号，清空已收集的新轮次碎片并继续向本轮收拢。
+                        collected.clear();
+                        kept_chars = 0;
+                        pending_rollback = 0;
+                        hit_scan_cap = false;
+                        continue;
                     }
                     TurnBoundary::Finished => {
-                        if let Event::TurnFinished {
-                            error: Some(err), ..
-                        } = env.event
-                        {
-                            let detail = truncate_chars(&err.detail, MAX_COLLAB_ERROR_CHARS);
-                            if !detail.is_empty() {
-                                stream_error = Some(detail);
-                            }
-                        }
-                        finished = true;
-                        break;
+                        // 本轮终态之后的事件不属于本轮，清理可能混入的尾部并保留终态本身。
+                        collected.clear();
+                        kept_chars = 0;
+                        pending_rollback = 0;
+                        hit_scan_cap = false;
+                        collected.push(env);
+                        continue;
                     }
-                    TurnBoundary::Continue => match env.event {
-                        Event::TextDelta { text } => buf.push_str(&text),
-                        Event::StreamRollback {
-                            channel: StreamChannel::Text,
-                            chars,
-                        } => buf.rollback_chars(usize::try_from(chars).unwrap_or(usize::MAX)),
-                        _ => {}
-                    },
+                    TurnBoundary::Continue => {}
                 }
+                match &env.event {
+                    Event::StreamRollback {
+                        channel: StreamChannel::Text,
+                        chars,
+                    } => {
+                        pending_rollback = pending_rollback
+                            .saturating_add(usize::try_from(*chars).unwrap_or(usize::MAX));
+                        continue;
+                    }
+                    Event::TextDelta { text } => {
+                        let len = text.chars().count();
+                        if pending_rollback >= len {
+                            pending_rollback -= len;
+                            continue;
+                        }
+                        if pending_rollback > 0 {
+                            let keep = len - pending_rollback;
+                            pending_rollback = 0;
+                            let cut = text
+                                .char_indices()
+                                .nth(keep)
+                                .map_or(text.len(), |(idx, _)| idx);
+                            let kept = text[..cut].to_owned();
+                            kept_chars = kept_chars.saturating_add(keep);
+                            collected.push(EventEnvelope {
+                                event: Event::TextDelta { text: kept },
+                                ..env
+                            });
+                            continue;
+                        }
+                        kept_chars = kept_chars.saturating_add(len);
+                    }
+                    _ => {}
+                }
+                collected.push(env);
             }
-            if finished || page_len < COLLAB_EVENT_PAGE_LIMIT as usize {
+            if page_len < COLLAB_EVENT_PAGE_LIMIT as usize {
                 break;
             }
-            let Some(last) = last_seq else {
+            let Some(oldest) = oldest_seq else {
                 break;
             };
-            if turn.end_seq.is_some_and(|end| last >= end) {
+            if oldest <= start_seq {
                 break;
             }
-            if page_idx + 1 == COLLAB_MAX_EVENT_PAGES {
-                hit_page_cap = true;
+            let wants_break = (kept_chars > char_limit && pending_rollback == 0)
+                || pages_scanned == COLLAB_MAX_EVENT_PAGES;
+            if wants_break {
+                // `end_seq` 未知时提前终止可能只扫到了并发新轮次的末尾，先核对 `(start_seq, oldest)` 无其他轮次边界。
+                if end_seq.is_none()
+                    && oldest > start_seq.saturating_add(1)
+                    && let Some(real_end) = self
+                        .find_turn_end_in_range(
+                            turn,
+                            start_seq.saturating_add(1),
+                            Some(oldest.saturating_sub(1)),
+                        )
+                        .await?
+                {
+                    end_seq = Some(real_end);
+                    upper = Some(real_end);
+                    collected.clear();
+                    kept_chars = 0;
+                    pending_rollback = 0;
+                    hit_scan_cap = false;
+                    pages_scanned = 0;
+                    continue;
+                }
+                hit_scan_cap = true;
                 break;
             }
-            cursor = Some(last.saturating_add(1));
+            upper = Some(oldest.saturating_sub(1));
+        }
+        collected.reverse();
+        let mut buf = TailTextBuf::new(char_limit);
+        let mut stream_error: Option<String> = None;
+        for env in collected {
+            match classify_turn_event(&env.event, &turn.turn_id) {
+                TurnBoundary::NextTurn => break,
+                TurnBoundary::Finished => {
+                    if let Event::TurnFinished {
+                        error: Some(err), ..
+                    } = env.event
+                    {
+                        let detail = truncate_chars(&err.detail, MAX_COLLAB_ERROR_CHARS);
+                        if !detail.is_empty() {
+                            stream_error = Some(detail);
+                        }
+                    }
+                    break;
+                }
+                TurnBoundary::Continue => match env.event {
+                    Event::TextDelta { text } => buf.push_str(&text),
+                    Event::StreamRollback {
+                        channel: StreamChannel::Text,
+                        chars,
+                    } => buf.rollback_chars(usize::try_from(chars).unwrap_or(usize::MAX)),
+                    _ => {}
+                },
+            }
         }
         let (text, text_truncated) = buf.into_string();
-        Ok((text, text_truncated || hit_page_cap, stream_error))
+        Ok((text, text_truncated || hit_scan_cap, stream_error))
     }
 }
 

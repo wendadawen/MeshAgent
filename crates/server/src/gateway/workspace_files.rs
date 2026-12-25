@@ -66,7 +66,7 @@ async fn resolve_file_with_root(
             .await
             .map_err(|_| sensitive())?
     };
-    if policy.is_sensitive_before_canonicalize(&requested) {
+    if policy.is_sensitive(&requested) {
         return Err(sensitive());
     }
     if let (Some(c_root), Some(rel_slash)) = (canon_root.as_deref(), clean_rel.as_deref()) {

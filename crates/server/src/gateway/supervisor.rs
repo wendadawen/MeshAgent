@@ -67,6 +67,7 @@ pub(super) async fn relay_supervisor(
         let mut closed_unexpectedly = false;
         loop {
             tokio::select! {
+                biased;
                 _ = stop_rx.changed() => return,
                 res = relay_rx.changed() => {
                     if res.is_err() {
@@ -107,6 +108,7 @@ pub(super) async fn accept_loop(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            biased;
             _ = shutdown.as_mut() => break,
             open = accept_next(listener, &state) => if !open { break; },
         }

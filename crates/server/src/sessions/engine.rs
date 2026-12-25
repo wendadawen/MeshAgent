@@ -10,7 +10,6 @@ use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
-use crate::sessions::live::LiveSession;
 use crate::storage::{SqliteStore, StoreError};
 
 /// 会话级动态额外 MCP 提供器（由装配层注入，直接接收已解析的工作目录与内置浏览器开关，避免重复推导路径或反向依赖上层）。
@@ -112,8 +111,6 @@ impl Engine {
     }
 }
 
-pub(super) use crate::util::now_ms;
-
 pub(super) fn map_store(err: StoreError) -> SessionError {
     SessionError::Storage(err.to_string())
 }
@@ -129,97 +126,6 @@ pub(super) async fn persist_and_publish(
 ) -> Result<(), SessionError> {
     persist(engine, session).await?;
     publish_session(engine, session).await
-}
-
-impl LiveSession {
-    /// 单事务提交归档/恢复（含 `SessionUpdated` 与可选的 `TurnFinished`/`QueueUpdated`），
-    /// 仅在数据库落盘成功后精准更新内存字段与清理队列/待决审批，绝不覆写并发状态或提前丢态。
-    pub(super) async fn commit_archive(
-        &self,
-        engine: &Engine,
-        next: &Session,
-        mut extra_events: Vec<Event>,
-        archiving: bool,
-    ) -> Result<Session, SessionError> {
-        let mut last = self.persist_gate.lock().await;
-        let mut enriched = next.clone();
-        engine.enrich_session(&mut enriched).await;
-        let mut events = Vec::with_capacity(1 + extra_events.len());
-        events.push(Event::SessionUpdated {
-            session: Box::new(enriched),
-        });
-        events.append(&mut extra_events);
-        let _guard = engine.publish_lock.lock().await;
-        let saved = engine
-            .store
-            .save_session_events(next, events)
-            .await
-            .map_err(map_store)?;
-        let committed = {
-            let mut state = self.inner.lock().await;
-            if archiving {
-                let _ = state.finish_turn_state(false, true);
-                state.queue.clear();
-                state.system_queue.clear();
-                state.pending.clear();
-                state.pending_questions.clear();
-                state.gate = crate::sessions::queue_state::QueueGate::Open;
-                state.session.archived = true;
-                state.session.pinned_at = None;
-                state.session.status = mesh_protocol::SessionStatus::Idle;
-                state.session.process_alive = false;
-                state.session.pending_summary = None;
-                state.session.unread = false;
-                state.session.updated_at = next.updated_at;
-            } else {
-                state.session.archived = false;
-                state.session.status = mesh_protocol::SessionStatus::Idle;
-                state.session.unread = false;
-                state.session.updated_at = next.updated_at;
-            }
-            *last = state.advance_rev();
-            state.session.clone()
-        };
-        for envelope in saved {
-            let _ = engine.events.send(envelope);
-        }
-        Ok(committed)
-    }
-
-    /// 会话内有序提交。历史快照可以丢弃，独立的审批、上下文等业务事件仍须发布。
-    pub(super) async fn persist_snapshot(
-        &self,
-        engine: &Engine,
-        rev: u64,
-        session: &Session,
-        event: Option<Event>,
-    ) -> Result<(), SessionError> {
-        let mut last = self.persist_gate.lock().await;
-        if rev < *last {
-            if let Some(event) = event {
-                publish(engine, Some(&session.id), event).await?;
-            }
-            return Ok(());
-        }
-        let mut enriched = session.clone();
-        engine.enrich_session(&mut enriched).await;
-        let _guard = engine.publish_lock.lock().await;
-        let mut events = Vec::with_capacity(2);
-        events.extend(event);
-        events.push(Event::SessionUpdated {
-            session: Box::new(enriched),
-        });
-        let saved = engine
-            .store
-            .save_session_events(session, events)
-            .await
-            .map_err(map_store)?;
-        *last = rev;
-        for envelope in saved {
-            let _ = engine.events.send(envelope);
-        }
-        Ok(())
-    }
 }
 
 /// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。

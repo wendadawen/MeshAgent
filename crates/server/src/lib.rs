@@ -12,7 +12,7 @@ pub mod logging;
 pub mod sessions;
 pub mod storage;
 pub mod team;
-pub(crate) mod util;
+pub mod util;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -33,8 +33,8 @@ use crate::workspace::{
     WebPreviewManager, is_safe_bg_tool,
 };
 
-/// 优雅停机外层等待预算：大于并发停机阶段中浏览器（最长约 8 秒）与会话（3 秒）的单阶段回收上限。
-const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 优雅停机外层等待预算：覆盖 `detached_tasks`（3s）+ `web_preview/sessions`（最长约 8s）+ `shutdown_search`（约 3s）全链路及余量。
+const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(16);
 
 /// 服务端启动与运行错误。
 #[derive(Debug, Error)]
@@ -82,7 +82,6 @@ pub struct ServerHandle {
     discovery_path: Option<PathBuf>,
     discovery_done: Arc<std::sync::atomic::AtomicBool>,
     pid: u32,
-    pub(crate) data_lock: Option<DataDirLock>,
 }
 
 impl Drop for ServerHandle {
@@ -116,26 +115,23 @@ impl ServerHandle {
     }
 
     fn cleanup_discovery(&mut self) {
-        self.discovery_done
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(path) = self.discovery_path.take() {
+        if !self
+            .discovery_done
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+            && let Some(path) = self.discovery_path.take()
+        {
             gateway::remove_discovery_if_owned(&path, self.pid);
         }
     }
 
-    fn release_data_lock(&mut self) {
-        drop(self.data_lock.take());
-    }
-
-    /// 通知后台服务停止，回收运行时凭据、清理服务发现文件并立即释放数据目录独占锁。
+    /// 同步触发后台服务停止与任务快照落盘；异步资源回收、`server.json` 清理与数据目录独占锁释放
+    /// 由后台停机链路接管（需等待停机彻底收敛后再复用数据目录时请调用 [`Self::shutdown_async`]）。
     pub fn shutdown(mut self) {
         self.begin_shutdown();
         self.bg_shutdown.drain_snapshot_writes();
-        self.cleanup_discovery();
-        self.release_data_lock();
     }
 
-    /// 异步等待监听关闭与全部组件并发优雅回收（最多 10 秒），清理完成后立即释放数据目录独占锁。
+    /// 异步等待监听关闭、全部组件并发优雅回收、搜索索引落库与数据目录独占锁释放（最多 16 秒）。
     pub async fn shutdown_async(mut self) {
         self.begin_shutdown();
         if let Some(done) = self.done_rx.take()
@@ -145,21 +141,151 @@ impl ServerHandle {
             )
         {
             self.bg_shutdown.drain_snapshot_writes();
+            self.cleanup_discovery();
         }
-        self.cleanup_discovery();
-        self.release_data_lock();
     }
 }
 
-/// 唯一装配入口：先抢占数据目录独占锁，再组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
+/// 启动阶段统一回滚与 RAII 兜底守卫：确保 `attach_log_file` 后任意失败或取消分支，
+/// 必先关闭搜索索引并摘除当前目录的日志文件句柄，最后才释放数据目录独占锁。
+struct StartupRollback {
+    armed: bool,
+    data_dir: PathBuf,
+    data_lock: Option<DataDirLock>,
+    store: Option<Arc<SqliteStore>>,
+    sessions: Option<Arc<SessionManager>>,
+    team: Option<Arc<TeamCoordinator>>,
+    bg_tasks: Option<Arc<BackgroundTaskManager>>,
+    bg_mcp: Option<Arc<BgMcpServer>>,
+    web_preview: Option<WebPreviewManager>,
+    web_proxy: Option<Arc<WebCdpProxy>>,
+}
+
+impl StartupRollback {
+    fn new(data_dir: PathBuf, data_lock: DataDirLock) -> Self {
+        Self {
+            armed: true,
+            data_dir,
+            data_lock: Some(data_lock),
+            store: None,
+            sessions: None,
+            team: None,
+            bg_tasks: None,
+            bg_mcp: None,
+            web_preview: None,
+            web_proxy: None,
+        }
+    }
+
+    fn disarm_into_lock(&mut self) -> Option<(PathBuf, DataDirLock)> {
+        self.armed = false;
+        let lock = self.data_lock.take()?;
+        Some((std::mem::take(&mut self.data_dir), lock))
+    }
+
+    async fn rollback(mut self) {
+        self.armed = false;
+        if let Some(team) = &self.team {
+            team.shutdown_handle().notify_waiters();
+        }
+        if let Some(proxy) = &self.web_proxy {
+            proxy.shutdown_handle().notify_waiters();
+        }
+        let bg = self.bg_tasks.take();
+        let preview = self.web_preview.take();
+        let sessions = self.sessions.take();
+        tokio::join!(
+            async {
+                if let Some(bg) = bg {
+                    bg.shutdown().await;
+                }
+            },
+            async {
+                if let Some(preview) = preview {
+                    preview.shutdown_all().await;
+                }
+            },
+            async {
+                if let Some(sessions) = sessions {
+                    sessions.shutdown_all().await;
+                }
+            },
+        );
+        if let Some(team) = self.team.take() {
+            team.cleanup_all_tokens();
+        }
+        if let Some(bg_mcp) = self.bg_mcp.take() {
+            bg_mcp.cleanup_all_tokens();
+        }
+        if let Some(proxy) = self.web_proxy.take() {
+            proxy.cleanup_all_tokens();
+        }
+        if let Some(store) = self.store.take() {
+            store.shutdown_search().await;
+            drop(store);
+        }
+        if let Some(lock) = self.data_lock.take() {
+            logging::detach_log_file(&self.data_dir);
+            drop(lock);
+        }
+    }
+}
+
+impl Drop for StartupRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(team) = self.team.take() {
+            team.shutdown_handle().notify_waiters();
+            team.cleanup_all_tokens();
+        }
+        if let Some(bg_mcp) = self.bg_mcp.take() {
+            bg_mcp.cleanup_all_tokens();
+        }
+        if let Some(proxy) = self.web_proxy.take() {
+            proxy.shutdown_handle().notify_waiters();
+            proxy.cleanup_all_tokens();
+        }
+        if let Some(bg) = self.bg_tasks.take() {
+            bg.begin_shutdown();
+        }
+        drop(self.web_preview.take());
+        drop(self.sessions.take());
+        drop(self.store.take());
+        if let Some(lock) = self.data_lock.take() {
+            logging::detach_log_file(&self.data_dir);
+            drop(lock);
+        }
+    }
+}
+
+/// 唯一装配入口：先抢占数据目录独占锁并挂载文件日志，再组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerError> {
     mesh_execution::raise_nofile_limit();
     let data_lock = acquire_data_dir_lock(&config.data_dir).map_err(ServerError::Runtime)?;
+    logging::attach_log_file(&config.data_dir);
+    let mut rollback = StartupRollback::new(config.data_dir.clone(), data_lock);
+    match start_server_inner(config, &mut rollback).await {
+        Ok(server) => Ok(server),
+        Err(err) => {
+            rollback.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn start_server_inner(
+    config: ServerConfig,
+    rollback: &mut StartupRollback,
+) -> Result<ServerHandle, ServerError> {
     let store = Arc::new(
         SqliteStore::open(&config.data_dir)
             .await
             .map_err(|err| ServerError::Storage(err.to_string()))?,
     );
+    rollback.store = Some(Arc::clone(&store));
+
     let enable_mock = config.drivers != DriverSet::Native;
     let fs = Arc::new(LocalFileSystem::with_data_dir(config.data_dir.clone()));
     let git = Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
@@ -173,17 +299,19 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers.register(Arc::new(MockDriver::new()));
     }
     let providers = Arc::new(providers);
-    if config.drivers != DriverSet::MockOnly {
-        providers.spawn_background_refresh();
-    }
     let sessions = Arc::new(SessionManager::new(
         Arc::clone(&store),
         Arc::clone(&providers),
         config.data_dir.clone(),
     ));
+    rollback.sessions = Some(Arc::clone(&sessions));
+
     let team = TeamCoordinator::start(Arc::clone(&sessions), config.data_dir.clone()).await?;
+    rollback.team = Some(Arc::clone(&team));
+
     let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), config.data_dir.clone());
+    rollback.bg_tasks = Some(Arc::clone(&bg_tasks));
     let sessions_for_wake = Arc::clone(&sessions);
     bg_tasks.set_wake_callback(Arc::new(move |notice| {
         let s = Arc::clone(&sessions_for_wake);
@@ -198,26 +326,17 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             }
         })
     }));
-    let bg_mcp = match BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone()).await {
-        Ok(srv) => srv,
-        Err(err) => {
-            team.shutdown_handle().notify_waiters();
-            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
-            team.cleanup_all_tokens();
-            return Err(ServerError::Runtime(err));
-        }
-    };
+    let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone())
+        .await
+        .map_err(ServerError::Runtime)?;
+    rollback.bg_mcp = Some(Arc::clone(&bg_mcp));
+
     let web_preview = WebPreviewManager::new(config.data_dir.clone(), ephemeral_tx.clone());
-    let web_proxy = match WebCdpProxy::start(web_preview.clone()).await {
-        Ok(proxy) => proxy,
-        Err(err) => {
-            team.shutdown_handle().notify_waiters();
-            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
-            team.cleanup_all_tokens();
-            bg_mcp.cleanup_all_tokens();
-            return Err(ServerError::Runtime(err.to_string()));
-        }
-    };
+    rollback.web_preview = Some(web_preview.clone());
+    let web_proxy = WebCdpProxy::start(web_preview.clone())
+        .await
+        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    rollback.web_proxy = Some(Arc::clone(&web_proxy));
 
     let bg_mcp_for_team = Arc::clone(&bg_mcp);
     let bg_tasks_for_team = Arc::clone(&bg_tasks);
@@ -267,10 +386,12 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         }))
         .await;
 
+    let drivers = config.drivers;
+    let providers_for_refresh = Arc::clone(&providers);
     let team_cleanup = Arc::clone(&team);
     let bg_cleanup = Arc::clone(&bg_mcp);
     let proxy_cleanup = Arc::clone(&web_proxy);
-    let handle = gateway::serve(
+    let mut server = gateway::serve(
         GatewayConfig {
             bind_addr: config.bind_addr,
             data_dir: config.data_dir,
@@ -295,24 +416,34 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             ],
         },
     )
-    .await;
-    match handle {
-        Ok(mut server) => {
-            server.data_lock = Some(data_lock);
-            Ok(server)
-        }
-        Err(err) => {
-            // 恢复期可能已启动驱动；监听失败同样必须并发停止它们，避免下一次启动与旧实例同时写盘。
-            team.shutdown_handle().notify_waiters();
-            web_proxy.shutdown_handle().notify_waiters();
-            tokio::join!(bg_tasks.shutdown(), sessions.shutdown_all());
-            team.cleanup_all_tokens();
-            bg_mcp.cleanup_all_tokens();
-            web_proxy.cleanup_all_tokens();
-            drop(data_lock);
-            Err(err)
-        }
+    .await?;
+
+    let Some(inner_done) = server.done_rx.take() else {
+        server.shutdown();
+        return Err(ServerError::Runtime("网关未返回停机完成通道".into()));
+    };
+    if drivers != DriverSet::MockOnly {
+        providers_for_refresh.spawn_background_refresh();
     }
+    let Some((data_dir, data_lock)) = rollback.disarm_into_lock() else {
+        server.shutdown();
+        return Err(ServerError::Runtime("数据目录独占锁状态异常".into()));
+    };
+    // 将独占锁与搜索收尾托管到 gateway::serve 停机完成链路：
+    // 无论走 shutdown_async、shutdown 还是直接 Drop，DataDirLock 绝不在停机收尾完成前提前释放。
+    let (outer_tx, outer_rx) = oneshot::channel();
+    let store_for_shutdown = Arc::clone(&store);
+    tokio::spawn(async move {
+        let _lock = data_lock;
+        let _ = inner_done.await;
+        store_for_shutdown.shutdown_search().await;
+        drop(store_for_shutdown);
+        logging::detach_log_file(&data_dir);
+        drop(_lock);
+        let _ = outer_tx.send(());
+    });
+    server.done_rx = Some(outer_rx);
+    Ok(server)
 }
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
@@ -331,7 +462,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
 }
 
 /// 运行期解析服务端对外汇报的应用版本号（与内部 crate 固定版本解耦，避免改发版号触发全仓重编）。
-/// 优先级：`MESHAGENT_APP_VERSION` 环境变量 -> 同应用包 `../Info.plist` -> 源码仓根 `Cargo.toml` -> 编译期兜底。
+/// 优先级：`MESHAGENT_APP_VERSION` 环境变量 -> 同应用包 `../Info.plist` -> 编译期注入的 `MESHAGENT_BUILD_VERSION`。
 pub fn server_version() -> String {
     if let Ok(raw) = std::env::var("MESHAGENT_APP_VERSION") {
         let trimmed = raw.trim();
@@ -349,16 +480,7 @@ pub fn server_version() -> String {
     {
         return ver;
     }
-    if let Some(root_cargo) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(|root| root.join("Cargo.toml"))
-        && let Ok(manifest) = std::fs::read_to_string(root_cargo)
-        && let Some(ver) = parse_workspace_release_version(&manifest)
-    {
-        return ver;
-    }
-    env!("CARGO_PKG_VERSION").to_owned()
+    env!("MESHAGENT_BUILD_VERSION").to_owned()
 }
 
 fn parse_plist_short_version(plist: &str) -> Option<String> {
@@ -368,38 +490,9 @@ fn parse_plist_short_version(plist: &str) -> Option<String> {
     (!value.is_empty() && !value.contains('<')).then(|| value.to_owned())
 }
 
-fn parse_workspace_release_version(manifest: &str) -> Option<String> {
-    let mut in_section = false;
-    for raw_line in manifest.lines() {
-        let line = raw_line.trim();
-        if line.starts_with('[') {
-            in_section = line == "[workspace.metadata.meshagent]";
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("version") {
-            let rest = rest.trim_start();
-            if let Some(after_eq) = rest.strip_prefix('=') {
-                let quoted = after_eq.trim();
-                if let Some(inner) = quoted.strip_prefix('"')
-                    && let Some((ver, _)) = inner.split_once('"')
-                {
-                    let ver = ver.trim();
-                    if !ver.is_empty() {
-                        return Some(ver.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod version_tests {
-    use super::{parse_plist_short_version, parse_workspace_release_version};
+    use super::{parse_plist_short_version, server_version};
 
     #[test]
     fn parses_macos_info_plist_short_version() {
@@ -416,20 +509,33 @@ mod version_tests {
     }
 
     #[test]
-    fn parses_workspace_metadata_release_version() {
-        let toml = r#"
-[workspace.package]
-version = "0.1.0"
+    fn embeds_workspace_build_version_without_manifest_dir() {
+        let built = env!("MESHAGENT_BUILD_VERSION");
+        assert!(!built.trim().is_empty());
+        assert_ne!(built, "0.0.0");
+        assert_ne!(built, env!("CARGO_PKG_VERSION"));
+        assert!(!server_version().trim().is_empty());
+    }
 
-[workspace.metadata.meshagent]
-version = "0.7.16"
-
-[workspace.dependencies]
-version = "9.9.9"
-"#;
-        assert_eq!(
-            parse_workspace_release_version(toml).as_deref(),
-            Some("0.7.16")
-        );
+    #[tokio::test]
+    async fn start_server_failure_detaches_log_and_releases_data_lock() {
+        crate::logging::init_stderr_logging();
+        let dir = std::env::temp_dir().join(format!("mesh-start-fail-{}", uuid::Uuid::new_v4()));
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind_addr = occupied.local_addr().unwrap().to_string();
+        let res = crate::start_server(crate::ServerConfig {
+            bind_addr,
+            data_dir: dir.clone(),
+            node_name: "fail-node".into(),
+            drivers: crate::DriverSet::MockOnly,
+        })
+        .await;
+        assert!(matches!(res, Err(crate::ServerError::Transport(_))));
+        assert!(!crate::logging::is_log_attached_for(&dir));
+        let relock = crate::fs_util::acquire_data_dir_lock(&dir);
+        assert!(relock.is_ok(), "启动失败回滚后必须立即释放数据目录独占锁");
+        drop(relock);
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

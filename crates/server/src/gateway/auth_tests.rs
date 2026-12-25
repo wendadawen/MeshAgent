@@ -314,3 +314,70 @@ async fn authenticate_allows_valid_link_when_touch_link_fails() -> TestResult {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn revoke_link_removes_only_target_hash_without_locking_out_other_links_under_rate_limit()
+-> TestResult {
+    let (auth, _, dir) = setup().await?;
+    let (admin, _, admin_tok) = pair(&auth, "主端").await?;
+    let (victim, _, victim_tok) = pair(&auth, "被撤端").await?;
+    let (bystander, _, bystander_tok) = pair(&auth, "旁观端").await?;
+
+    // 打满共享中继认证失败桶，模拟恶意探测占满 relay 限流窗口。
+    for i in 0..AUTH_FAIL_LIMIT {
+        let bad = format!("{i:064x}");
+        let _ = auth.authenticate("relay:attacker", &bad).await;
+    }
+    assert!(matches!(
+        auth.authenticate("relay:probe", &"f".repeat(64)).await,
+        Err(AuthError::RateLimited)
+    ));
+
+    // 撤销单个设备：仅精准剔除 victim 的哈希，绝不清库连坐 admin 与 bystander。
+    assert!(auth.revoke_link(&admin.id, &victim.id).await?);
+    assert_eq!(
+        auth.authenticate("relay:bystander", &bystander_tok)
+            .await?
+            .link_id,
+        bystander.id
+    );
+    assert_eq!(
+        auth.authenticate("relay:admin", &admin_tok).await?.link_id,
+        admin.id
+    );
+    assert!(matches!(
+        auth.authenticate("relay:victim", &victim_tok).await,
+        Err(AuthError::RateLimited | AuthError::Unauthorized)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_prewarms_valid_token_hashes_for_cold_start_under_relay_rate_limit() -> TestResult {
+    let (auth, store, dir) = setup().await?;
+    let (existing, _, existing_tok) = pair(&auth, "冷启旧设备").await?;
+    drop(auth);
+
+    // 模拟 Hub 重启冷启：重新打开 AuthService，尚未触发任何鉴权前先打满共享中继失败桶。
+    let reopened = AuthService::open(Arc::clone(&store), &dir).await?;
+    for i in 0..AUTH_FAIL_LIMIT {
+        let bad = format!("{i:064x}");
+        let _ = reopened.authenticate("relay:attacker", &bad).await;
+    }
+    assert!(matches!(
+        reopened.authenticate("relay:probe", &"e".repeat(64)).await,
+        Err(AuthError::RateLimited)
+    ));
+
+    // 冷启预热应已载入旧设备凭证哈希，打满中继限流桶后旧配对设备仍直接放行。
+    assert_eq!(
+        reopened
+            .authenticate("relay:existing", &existing_tok)
+            .await?
+            .link_id,
+        existing.id
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

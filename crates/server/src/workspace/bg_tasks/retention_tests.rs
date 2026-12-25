@@ -221,7 +221,7 @@ async fn cancel_long_timer_at_history_cap_stays_stopped_and_never_wakes_after_re
         .find(|t| t.id == long.id)
         .ok_or("磁盘快照缺少已取消长定时任务")?;
     assert_eq!(entry.status, BgTaskStatus::Stopped);
-    entry.fire_at = Some(Utc::now().timestamp_millis() - 30_000);
+    entry.fire_at = Some(crate::util::now_ms() - 30_000);
     write_snapshot(data.path(), "s1", snap.tasks);
 
     let mut h2 = RecoveryHarness::open(data.path());
@@ -241,7 +241,7 @@ async fn cancel_long_timer_at_history_cap_stays_stopped_and_never_wakes_after_re
 #[tokio::test(start_paused = true)]
 async fn restart_overdue_timer_survives_full_history_cap_and_wakes_once() -> Result<(), String> {
     let data = TestDir::new("ret-overdue-cap");
-    let now = Utc::now().timestamp_millis();
+    let now = crate::util::now_ms();
 
     // 场景 1：逾期定时器位于快照首位，其后紧跟满额 20 条已完成历史记录。
     let mut tasks = vec![timer_record(
@@ -291,6 +291,9 @@ async fn restart_overdue_timer_survives_full_history_cap_and_wakes_once() -> Res
     // 同实例二次 restore 与再次重启均不重复补发。
     h1.mgr.restore(&["s1".into()]).await;
     assert!(h1.wake_rx.try_recv().is_err());
+    tokio::time::timeout(Duration::from_secs(3), h1.mgr.shutdown())
+        .await
+        .map_err(|e| e.to_string())?;
 
     let mut h2 = RecoveryHarness::open(data.path());
     h2.mgr.restore(&["s1".into()]).await;
@@ -322,12 +325,12 @@ async fn restart_overdue_timer_survives_full_history_cap_and_wakes_once() -> Res
         write_snapshot(root.path(), session, rows);
         let mut first = RecoveryHarness::open(root.path());
         first.mgr.restore(&[session.into()]).await;
-        let notice = first
-            .wake_rx
-            .try_recv()
-            .map_err(|e| format!("{session} 逾期唤醒丢失: {e}"))?;
+        let notice = first.recv_wake().await?;
         assert!(notice.message.contains("overdue") && notice.message.contains("已逾期"));
         assert!(first.wake_rx.try_recv().is_err());
+        tokio::time::timeout(Duration::from_secs(3), first.mgr.shutdown())
+            .await
+            .map_err(|e| e.to_string())?;
         let mut second = RecoveryHarness::open(root.path());
         second.mgr.restore(&[session.into()]).await;
         assert!(second.wake_rx.try_recv().is_err());
@@ -345,7 +348,7 @@ async fn restart_at_history_cap_keeps_interrupted_cmd_skips_cancelled_and_orders
 -> Result<(), String> {
     let data = TestDir::new("ret-mixed-restart");
     let marker = data.path().join("must-not-rerun.txt");
-    let now = Utc::now().timestamp_millis();
+    let now = crate::util::now_ms();
 
     // 1. 混合恢复：遗留运行中命令 + 逾期定时器 + 已取消定时器 + 未来定时器 + 19 条历史任务。
     let mut mixed = vec![

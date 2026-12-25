@@ -279,3 +279,73 @@ async fn list_files_allows_non_sensitive_external_symlinks_and_blocks_sensitive_
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn list_files_and_list_dirs_unconditionally_filter_hub_internals_under_root() -> TestRes {
+    let base = TestDir::new("fs-root-data");
+    let data = base.path().join("hub_data");
+    tokio::fs::create_dir_all(data.join("secrets")).await?;
+    tokio::fs::create_dir_all(data.join("runtime/bg-tasks")).await?;
+    tokio::fs::create_dir_all(data.join("public_dir")).await?;
+    tokio::fs::write(data.join("secrets/hub.key"), "secret").await?;
+    tokio::fs::write(data.join("hub.lock"), "123").await?;
+    tokio::fs::write(data.join("mesh.db"), "db").await?;
+    tokio::fs::write(data.join("readme.txt"), "ok").await?;
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(data.join("secrets"), base.path().join("sneaky_dir"))?;
+
+    let fs = LocalFileSystem::with_data_dir(data.clone());
+    // 当工作区根与 data_dir 重合时，非软链敏感目录/文件也必须无条件隐藏与拒绝进入。
+    let top_names: Vec<_> = fs
+        .list_files(&data, None)
+        .await?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(top_names.contains(&"public_dir".to_owned()));
+    assert!(top_names.contains(&"readme.txt".to_owned()));
+    for blocked in ["secrets", "runtime", "hub.lock", "mesh.db"] {
+        assert!(!top_names.contains(&blocked.to_owned()), "应隐藏 {blocked}");
+    }
+    assert!(matches!(
+        fs.list_files(&data, Some("secrets")).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    assert!(matches!(
+        fs.list_files(&data.join("secrets"), None).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    // list_dirs 同样拦截直接进入与列出敏感子目录（含指向敏感目录的软链）。
+    let dir_names: Vec<_> = fs
+        .list_dirs(Some(&data.to_string_lossy()))
+        .await?
+        .entries
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(dir_names, vec!["public_dir".to_owned()]);
+    assert!(matches!(
+        fs.list_dirs(Some(&data.join("secrets").to_string_lossy()))
+            .await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    #[cfg(unix)]
+    {
+        let parent_dirs: Vec<_> = fs
+            .list_dirs(Some(&base.path().to_string_lossy()))
+            .await?
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(!parent_dirs.contains(&"sneaky_dir".to_owned()));
+        assert!(matches!(
+            fs.list_dirs(Some(&base.path().join("sneaky_dir").to_string_lossy()))
+                .await,
+            Err(WorkspaceError::FileAccessDenied(_))
+        ));
+    }
+    Ok(())
+}

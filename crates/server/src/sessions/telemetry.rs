@@ -1,5 +1,6 @@
 //! 会话全量统计与上下文变化曲线聚合（以 Hub SQLite 为唯一真值源，确保桌面端、移动端与网页端完全一致）。
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use mesh_protocol::{
@@ -8,23 +9,11 @@ use mesh_protocol::{
 };
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::LiveSession;
+use crate::util::now_ms;
 
 const MAX_CONTEXT_SAMPLES: usize = 200;
-
-/// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
-pub(super) struct FinishedTurn {
-    pub session: Session,
-    pub turn_id: String,
-    pub model_label: String,
-    pub provider: ProviderKind,
-    pub duration_ms: u64,
-    pub wait_ms: u64,
-    pub rev: u64,
-    pub emit_compact_boundary: bool,
-    pub git_base_sha: Option<String>,
-}
 
 /// 单个回合的运行期状态：回合开始时整体创建，收尾或回滚时整体丢弃。
 pub(super) struct ActiveTurn {
@@ -198,6 +187,7 @@ pub(super) async fn on_context(
 pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnvelope]) {
     let mut peak = stats.context_peak.unwrap_or_default();
     let mut compactions = stats.context_compactions.unwrap_or_default();
+    let mut history = VecDeque::from(std::mem::take(&mut stats.context_history));
     for env in events {
         if env.seq <= stats.as_of_seq {
             continue;
@@ -228,7 +218,7 @@ pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnve
             compactions = compactions.saturating_add(1);
         }
         push_sample(
-            &mut stats.context_history,
+            &mut history,
             ContextSample {
                 seq: env.seq,
                 ts: env.ts,
@@ -240,6 +230,7 @@ pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnve
         );
     }
 
+    stats.context_history = history.into();
     stats.context_peak = Some(peak);
     stats.context_compactions = Some(compactions);
 }
@@ -266,8 +257,8 @@ fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
 
 /// 达到上限时滚动保留最近 `MAX_CONTEXT_SAMPLES` 个连续采样点，避免跨天孤点拉出失真长斜线。
 /// 与 Link 实时追加规则一致，重新加载和持续观看得到同样的采样集合。
-fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
-    if let Some(prev) = history.last()
+fn push_sample(history: &mut VecDeque<ContextSample>, point: ContextSample) {
+    if let Some(prev) = history.back()
         && prev.reset.is_none()
         && point.reset.is_none()
         && prev.used == point.used
@@ -275,9 +266,9 @@ fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
     {
         return;
     }
-    history.push(point);
+    history.push_back(point);
     if history.len() > MAX_CONTEXT_SAMPLES {
-        history.remove(0);
+        history.pop_front();
     }
 }
 

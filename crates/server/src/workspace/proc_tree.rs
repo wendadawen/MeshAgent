@@ -1,10 +1,10 @@
 //! 会话进程树只信任 Hub 的直接子进程；发信号前再次校验目标身份。
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::time::Duration;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use std::collections::BTreeSet;
+use std::collections::{HashMap, VecDeque};
 
 use mesh_execution::{
-    ProcessSignal, ProcessSnapshot, collect_ancestors, kill_group, kill_pid, process_identity,
-    snapshot_processes,
+    ProcessSnapshot, collect_ancestors, kill_process_tree_verified, snapshot_processes,
 };
 use mesh_protocol::SessionProcessEntry;
 
@@ -80,19 +80,129 @@ fn is_internal_infra_command(command: &str) -> bool {
     })
 }
 
-/// 脱敏进程命令行中的内部临时配置文件路径（如 Claude `--mcp-config`），避免通过进程列表泄漏临时密钥路径。
+/// 需要脱敏的参数开关：`(参数名, 是否为可能含空格的文件路径)`。
+const REDACTED_VALUE_FLAGS: &[(&str, bool)] = &[
+    ("--mcp-config", true),
+    ("--token-file", true),
+    ("--config", true),
+    ("--token", false),
+    ("--api-key", false),
+    ("--secret", false),
+    ("--password", false),
+];
+
+const REDACTED_TOKEN_SUBSTRINGS: &[&str] = &[
+    "meshagent-claude-mcp-",
+    "/bg-tokens/",
+    "\\bg-tokens\\",
+    "/team-tokens/",
+    "\\team-tokens\\",
+    "/runtime/team-",
+    "\\runtime\\team-",
+    "/browser-tokens/",
+    "\\browser-tokens\\",
+    "/browser-mcp/",
+    "\\browser-mcp\\",
+];
+
+const REDACTED_ENV_KEY_SUBSTRINGS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+];
+
+fn is_sensitive_command_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    REDACTED_TOKEN_SUBSTRINGS
+        .iter()
+        .any(|pat| lower.contains(pat))
+        || lower.trim_matches(['"', '\'']).ends_with(".token")
+}
+
+fn match_redacted_env_assignment(tok: &str) -> Option<(&str, &str)> {
+    let (key, val) = tok.split_once('=')?;
+    let mut bytes = key.bytes();
+    let first = bytes.next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let upper = key.to_ascii_uppercase();
+    REDACTED_ENV_KEY_SUBSTRINGS
+        .iter()
+        .any(|pat| upper.contains(pat))
+        .then_some((key, val))
+}
+
+fn match_redacted_flag(tok: &str) -> Option<(&'static str, bool)> {
+    REDACTED_VALUE_FLAGS
+        .iter()
+        .copied()
+        .find(|(flag, _)| tok.eq_ignore_ascii_case(flag))
+}
+
+fn match_redacted_flag_eq(tok: &str) -> Option<(&str, &str, bool)> {
+    let (head, val) = tok.split_once('=')?;
+    let (_, is_path) = match_redacted_flag(head)?;
+    Some((head, val, is_path))
+}
+
+fn consume_quoted_value<'a>(
+    first: &str,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> bool {
+    let Some(quote) = first.chars().next().filter(|&c| c == '"' || c == '\'') else {
+        return false;
+    };
+    if first.len() > 1 && first.ends_with(quote) {
+        return true;
+    }
+    for next in iter.by_ref() {
+        if next.ends_with(quote) {
+            break;
+        }
+    }
+    true
+}
+
+fn consume_redacted_continuation<'a>(
+    first: &str,
+    is_path: bool,
+    iter: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) {
+    if consume_quoted_value(first, iter) || !is_path {
+        return;
+    }
+    // `ps` 展开的含空格路径（如 `Application Support/...`）无引号包裹，向后吞并直至下一个 `-` 参数。
+    while iter.peek().is_some_and(|next| !next.starts_with('-')) {
+        let _ = iter.next();
+    }
+}
+
+/// 脱敏进程命令行中的内部凭据路径与密钥参数（如 `--token-file`、`--mcp-config`、`--config`、`--token`），兼容含空格与 `-` 开头取值。
 fn redact_process_command(command: &str) -> String {
     let mut out = Vec::new();
     let mut iter = command.split_whitespace().peekable();
     while let Some(tok) = iter.next() {
-        if tok == "--mcp-config" {
+        if let Some((_, is_path)) = match_redacted_flag(tok) {
             out.push(tok.to_owned());
-            if iter.next().is_some() {
+            if let Some(first) = iter.next() {
                 out.push("<redacted>".to_owned());
+                consume_redacted_continuation(first, is_path, &mut iter);
             }
-        } else if tok.starts_with("--mcp-config=") {
-            out.push("--mcp-config=<redacted>".to_owned());
-        } else if tok.contains("meshagent-claude-mcp-") {
+        } else if let Some((head, val, is_path)) = match_redacted_flag_eq(tok) {
+            out.push(format!("{head}=<redacted>"));
+            consume_redacted_continuation(val, is_path, &mut iter);
+        } else if let Some((key, val)) = match_redacted_env_assignment(tok) {
+            out.push(format!("{key}=<redacted>"));
+            let _ = consume_quoted_value(val, &mut iter);
+        } else if is_sensitive_command_token(tok) {
             out.push("<redacted>".to_owned());
         } else {
             out.push(tok.to_owned());
@@ -135,7 +245,9 @@ async fn collect_listening_ports_macos(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await
+    else {
         return HashMap::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -230,10 +342,6 @@ fn collect_listening_ports_linux(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
     out
 }
 
-const SUBTREE_TERM_GRACE: Duration = Duration::from_millis(350);
-const SUBTREE_KILL_GRACE: Duration = Duration::from_millis(150);
-const SUBTREE_POLL_STEP: Duration = Duration::from_millis(25);
-
 pub async fn kill_session_child_process(
     agent_pid: Option<u32>,
     target_pid: u32,
@@ -249,86 +357,13 @@ pub async fn kill_session_child_process(
     let missing =
         || WorkspaceError::NotFound(format!("PID {target_pid} 不在当前会话的进程树内或已退出"));
     let root = agent_pid.ok_or_else(missing)?;
-    let raw = snapshot_processes().await.ok_or_else(missing)?;
-    let subtree = collect_target_subtree_bottom_up(std::process::id(), root, target_pid, &raw)
-        .ok_or_else(missing)?;
-    let target_entry = subtree.last().ok_or_else(missing)?;
-    let identity = process_identity(target_pid).await.ok_or_else(missing)?;
-    if identity.1 != target_entry.started {
-        return Err(missing());
-    }
-
-    // 自底向上先发 SIGTERM，逐节点复核 started 启动标识，绝不向继承自 Agent 的进程组发组信号。
-    for node in &subtree {
-        if let Err(err) = signal_verified_node(root, node, ProcessSignal::Term).await
-            && node.pid == target_pid
-        {
-            return Err(WorkspaceError::Io(format!("发送终止信号失败: {err}")));
-        }
-    }
-
-    // 短暂有界等待后，对仍存活的同身份节点自底向上升级 SIGKILL。
-    if !wait_subtree_exit(&subtree, SUBTREE_TERM_GRACE).await {
-        for node in &subtree {
-            let _ = signal_verified_node(root, node, ProcessSignal::Kill).await;
-        }
-        let _ = wait_subtree_exit(&subtree, SUBTREE_KILL_GRACE).await;
-    }
-    Ok(())
-}
-
-async fn signal_verified_node(
-    root: u32,
-    node: &ProcessSnapshot,
-    signal: ProcessSignal,
-) -> Result<bool, std::io::Error> {
-    let Some((cur_pgid, cur_started)) = process_identity(node.pid).await else {
-        return Ok(false);
-    };
-    if cur_started != node.started {
-        return Ok(false);
-    }
-    let res = if cur_pgid == node.pid && node.pid != root {
-        kill_group(node.pid, signal)
-    } else {
-        kill_pid(node.pid, signal)
-    };
-    match res {
-        Ok(()) => Ok(true),
-        Err(err) => {
-            if process_identity(node.pid)
-                .await
-                .is_some_and(|(_, s)| s == node.started)
-            {
-                Err(err)
-            } else {
-                Ok(false)
-            }
-        }
-    }
-}
-
-async fn wait_subtree_exit(subtree: &[ProcessSnapshot], grace: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + grace;
-    loop {
-        let mut any_alive = false;
-        for node in subtree {
-            if process_identity(node.pid)
-                .await
-                .is_some_and(|(_, s)| s == node.started)
-            {
-                any_alive = true;
-                break;
-            }
-        }
-        if !any_alive {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(SUBTREE_POLL_STEP).await;
-    }
+    kill_process_tree_verified(root, target_pid)
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::InvalidInput => WorkspaceError::InvalidPath(err.to_string()),
+            std::io::ErrorKind::NotFound => missing(),
+            _ => WorkspaceError::Io(format!("终止进程树失败: {err}")),
+        })
 }
 
 fn collect_tree(root: u32, raw: &[ProcessSnapshot]) -> Vec<&ProcessSnapshot> {
@@ -364,51 +399,6 @@ fn collect_tree_with_owner(
         }
     }
     out
-}
-
-/// 在已校验归属 `root` 的会话进程树内，收集以 `target_pid` 为根的子树并按自底向上顺序返回（绝不含 `owner` 或 `root`）。
-fn collect_target_subtree_bottom_up(
-    owner: u32,
-    root: u32,
-    target_pid: u32,
-    raw: &[ProcessSnapshot],
-) -> Option<Vec<ProcessSnapshot>> {
-    if target_pid <= 1 || target_pid == root {
-        return None;
-    }
-    let tree = collect_tree_with_owner(owner, root, raw);
-    let by_pid: HashMap<u32, &ProcessSnapshot> = tree
-        .into_iter()
-        .filter(|p| p.pid != root)
-        .map(|p| (p.pid, p))
-        .collect();
-    if !by_pid.contains_key(&target_pid) {
-        return None;
-    }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in by_pid.values() {
-        children.entry(p.ppid).or_default().push(p.pid);
-    }
-    let mut visited = HashSet::from([owner, root]);
-    let mut queue = VecDeque::from([target_pid]);
-    let mut bfs = Vec::new();
-    while let Some(pid) = queue.pop_front() {
-        if pid <= 1 || !visited.insert(pid) {
-            continue;
-        }
-        if let Some(&snap) = by_pid.get(&pid) {
-            bfs.push(snap.clone());
-            if let Some(kids) = children.get_mut(&pid) {
-                kids.sort_unstable();
-                queue.extend(kids.iter().copied());
-            }
-        }
-    }
-    if bfs.is_empty() {
-        return None;
-    }
-    bfs.reverse();
-    Some(bfs)
 }
 
 #[cfg(test)]

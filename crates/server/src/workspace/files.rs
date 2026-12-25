@@ -64,33 +64,21 @@ pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     Ok(path)
 }
 
-/// 沿逻辑 `rel_path` 逐跳解析并记录全部祖先 `canonicalize` 目录集合，既拦截多跳互指软链环，又在校验软链前按 `PathPolicy` 放行白名单技能/计划目录。
-async fn resolve_browse_path_with_policy(
-    root: &Path,
-    rel_path: Option<&str>,
+/// 沿逻辑相对路径 `rel_hops` 逐跳解析并记录全部祖先规范化目录，无条件拦截敏感目录与多跳互指软链环。
+async fn walk_rel_hops(
+    canon_root: &Path,
+    rel_hops: &str,
+    err_path: &str,
     policy: &external_files::PathPolicy,
-) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), WorkspaceError> {
-    let canon_root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;
-    let rel = rel_path.unwrap_or_default();
-    if rel.starts_with('\\') || external_files::is_absolute_path_str(rel) {
-        return Err(WorkspaceError::InvalidPath(
-            "目录必须是工作区相对路径".into(),
-        ));
-    }
-    let mut visited = vec![canon_root.clone()];
-    if rel.is_empty() {
-        return Ok((canon_root.clone(), canon_root, visited));
-    }
-    let rel = ensure_safe_rel_path(rel)?;
-    let mut cur = canon_root.clone();
-    for comp in Path::new(rel).components() {
+) -> Result<(PathBuf, Vec<PathBuf>), WorkspaceError> {
+    let mut visited = vec![canon_root.to_path_buf()];
+    let mut cur = canon_root.to_path_buf();
+    for comp in Path::new(rel_hops).components() {
         let Component::Normal(seg) = comp else {
             continue;
         };
         let next = cur.join(seg);
-        if !next.starts_with(&canon_root) && policy.is_sensitive_before_canonicalize(&next) {
+        if policy.is_sensitive(&next) {
             return Err(WorkspaceError::FileAccessDenied(
                 "受保护的敏感凭据路径".into(),
             ));
@@ -98,13 +86,13 @@ async fn resolve_browse_path_with_policy(
         let canon_step = tokio::fs::canonicalize(&next)
             .await
             .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => WorkspaceError::NotFound(rel.to_owned()),
+                std::io::ErrorKind::NotFound => WorkspaceError::NotFound(err_path.to_owned()),
                 std::io::ErrorKind::PermissionDenied => {
                     WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
                 }
                 _ => WorkspaceError::Io(err.to_string()),
             })?;
-        if !canon_step.starts_with(&canon_root) && policy.is_sensitive(&canon_step) {
+        if policy.is_sensitive(&canon_step) {
             return Err(WorkspaceError::FileAccessDenied(
                 "受保护的敏感凭据路径".into(),
             ));
@@ -115,23 +103,56 @@ async fn resolve_browse_path_with_policy(
         {
             if visited.iter().any(|anc| anc.starts_with(&canon_step)) {
                 return Err(WorkspaceError::InvalidPath(format!(
-                    "检测到目录软链循环: {rel}"
+                    "检测到目录软链循环: {err_path}"
                 )));
             }
             visited.push(canon_step.clone());
         }
         cur = canon_step;
     }
-    Ok((canon_root, cur, visited))
+    Ok((cur, visited))
 }
 
-/// 校验工作区内相对文件路径的所有父目录跳点，拦截多跳互指目录软链环与越界敏感软链。
+/// 沿逻辑 `rel_path` 逐跳解析浏览目标目录，无条件校验 `PathPolicy` 敏感策略与目录软链环。
+async fn resolve_browse_path_with_policy(
+    root: &Path,
+    rel_path: Option<&str>,
+    policy: &external_files::PathPolicy,
+) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), WorkspaceError> {
+    let canon_root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;
+    if policy.is_sensitive(&canon_root) {
+        return Err(WorkspaceError::FileAccessDenied(
+            "受保护的敏感凭据路径".into(),
+        ));
+    }
+    let rel = rel_path.unwrap_or_default();
+    if rel.starts_with('\\') || external_files::is_absolute_path_str(rel) {
+        return Err(WorkspaceError::InvalidPath(
+            "目录必须是工作区相对路径".into(),
+        ));
+    }
+    if rel.is_empty() {
+        return Ok((canon_root.clone(), canon_root.clone(), vec![canon_root]));
+    }
+    let rel = ensure_safe_rel_path(rel)?;
+    let (target, visited) = walk_rel_hops(&canon_root, rel, rel, policy).await?;
+    Ok((canon_root, target, visited))
+}
+
+/// 校验工作区内相对文件路径的所有父目录跳点，拦截多跳互指目录软链环与受保护敏感目录。
 pub(crate) async fn check_rel_file_ancestors(
     canon_root: &Path,
     rel: &str,
     policy: &external_files::PathPolicy,
 ) -> Result<(), WorkspaceError> {
     let rel = ensure_safe_rel_path(rel)?;
+    if policy.is_sensitive(canon_root) {
+        return Err(WorkspaceError::FileAccessDenied(
+            "受保护的敏感凭据路径".into(),
+        ));
+    }
     let Some(parent_str) = Path::new(rel)
         .parent()
         .and_then(to_slash_path)
@@ -139,45 +160,19 @@ pub(crate) async fn check_rel_file_ancestors(
     else {
         return Ok(());
     };
-    let mut visited = vec![canon_root.to_path_buf()];
-    let mut cur = canon_root.to_path_buf();
-    for comp in Path::new(&parent_str).components() {
-        let Component::Normal(seg) = comp else {
-            continue;
-        };
-        let next = cur.join(seg);
-        if !next.starts_with(canon_root) && policy.is_sensitive_before_canonicalize(&next) {
-            return Err(WorkspaceError::FileAccessDenied(
-                "受保护的敏感凭据路径".into(),
-            ));
-        }
-        let canon_step = tokio::fs::canonicalize(&next)
-            .await
-            .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => WorkspaceError::NotFound(rel.to_owned()),
-                std::io::ErrorKind::PermissionDenied => {
-                    WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
-                }
-                _ => WorkspaceError::Io(err.to_string()),
-            })?;
-        if !canon_step.starts_with(canon_root) && policy.is_sensitive(&canon_step) {
-            return Err(WorkspaceError::FileAccessDenied(
-                "受保护的敏感凭据路径".into(),
-            ));
-        }
-        if visited.iter().any(|anc| anc.starts_with(&canon_step)) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "检测到目录软链循环: {rel}"
-            )));
-        }
-        visited.push(canon_step.clone());
-        cur = canon_step;
-    }
+    let _ = walk_rel_hops(canon_root, &parent_str, rel, policy).await?;
     Ok(())
 }
 
 impl LocalFileSystem {
-    /// 列出指定路径下的子目录（`path` 为空时默认用户主目录）。
+    async fn load_path_policy(&self) -> Result<external_files::PathPolicy, WorkspaceError> {
+        let data = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || external_files::PathPolicy::new(&data))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))
+    }
+
+    /// 列出指定路径下的子目录（`path` 为空时默认用户主目录），无条件拦截受保护敏感目录与软链。
     pub async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
         let raw = match path.filter(|s| !s.is_empty()) {
             Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
@@ -186,6 +181,12 @@ impl LocalFileSystem {
             Some(value) => PathBuf::from(value),
             None => external_files::home_dir()?,
         };
+        let policy = self.load_path_policy().await?;
+        if policy.is_sensitive(&raw) {
+            return Err(WorkspaceError::FileAccessDenied(
+                "受保护的敏感凭据路径".into(),
+            ));
+        }
         let current = tokio::fs::canonicalize(&raw)
             .await
             .map_err(|err| match err.kind() {
@@ -195,6 +196,11 @@ impl LocalFileSystem {
                 }
                 _ => WorkspaceError::Io(err.to_string()),
             })?;
+        if policy.is_sensitive(&current) {
+            return Err(WorkspaceError::FileAccessDenied(
+                "受保护的敏感凭据路径".into(),
+            ));
+        }
         let meta = tokio::fs::metadata(&current)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -227,10 +233,26 @@ impl LocalFileSystem {
                 continue;
             }
             let child = entry.path();
-            let Ok(child_meta) = tokio::fs::metadata(&child).await else {
+            if policy.is_sensitive(&child) {
+                continue;
+            }
+            let Ok(sym_meta) = tokio::fs::symlink_metadata(&child).await else {
                 continue;
             };
-            if !child_meta.is_dir() {
+            let is_dir = if sym_meta.file_type().is_symlink() {
+                let Ok(real) = tokio::fs::canonicalize(&child).await else {
+                    continue;
+                };
+                if policy.is_sensitive(&real) {
+                    continue;
+                }
+                tokio::fs::metadata(&real)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir())
+            } else {
+                sym_meta.is_dir()
+            };
+            if !is_dir {
                 continue;
             }
             entries.push(DirEntryInfo {
@@ -252,12 +274,7 @@ impl LocalFileSystem {
         root: &Path,
         rel_path: Option<&str>,
     ) -> Result<Vec<FileEntry>, WorkspaceError> {
-        let policy = {
-            let data = self.data_dir.clone();
-            tokio::task::spawn_blocking(move || external_files::PathPolicy::new(&data))
-                .await
-                .map_err(|err| WorkspaceError::Io(err.to_string()))?
-        };
+        let policy = self.load_path_policy().await?;
         let (canon_root, target, visited_ancestors) =
             resolve_browse_path_with_policy(root, rel_path, &policy).await?;
         let meta = tokio::fs::metadata(&target)
@@ -282,7 +299,8 @@ impl LocalFileSystem {
                 continue;
             }
             let child = entry.path();
-            if !child.starts_with(&canon_root) && policy.is_sensitive_before_canonicalize(&child) {
+            // 对所有条目（含非软链）无条件执行敏感策略过滤，避免工作区位于 data_dir 内或上级时绕过防护。
+            if policy.is_sensitive(&child) {
                 continue;
             }
             let Ok(sym_meta) = tokio::fs::symlink_metadata(&child).await else {
@@ -292,8 +310,7 @@ impl LocalFileSystem {
                 let Ok(real) = tokio::fs::canonicalize(&child).await else {
                     continue;
                 };
-                // 指向项目外的敏感凭据/私密目录软链一律隐藏；白名单技能/计划与普通外部软链允许展开。
-                if !real.starts_with(&canon_root) && policy.is_sensitive(&real) {
+                if policy.is_sensitive(&real) {
                     continue;
                 }
                 let Ok(meta) = tokio::fs::metadata(&real).await else {

@@ -3,8 +3,9 @@
 use mesh_protocol::{ApprovalRequest, Event, QuestionItem, QuestionRequest, SessionStatus};
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{Engine, now_ms};
+use crate::sessions::engine::Engine;
 use crate::sessions::live::{LiveSession, LiveState, provider_err};
+use crate::util::now_ms;
 
 /// 根据当前挂起审批/提问刷新会话的一句话待处理摘要（纯运行态，不落盘）。
 pub(in crate::sessions) fn sync_pending_summary(state: &mut LiveState) {
@@ -81,6 +82,14 @@ pub(super) async fn on_approval(
     }
     let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
+        if state.current_turn.is_none() {
+            tracing::warn!(
+                session_id = %live.id,
+                approval_id,
+                "无活跃回合时收到审批请求，已忽略以防会话卡死"
+            );
+            return Ok(());
+        }
         let mut request = ApprovalRequest {
             id: approval_id,
             session_id: state.session.id.clone(),
@@ -123,6 +132,21 @@ pub(super) async fn on_question(
     let has_team_router = engine.extra_mcps.read().await.is_some();
     let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
+        let existing_idx = state
+            .pending_questions
+            .iter()
+            .position(|old| old.id == question_id);
+        let effective_deferred = existing_idx
+            .map(|idx| state.pending_questions[idx].deferred)
+            .unwrap_or(deferred);
+        if !effective_deferred && state.current_turn.is_none() {
+            tracing::warn!(
+                session_id = %live.id,
+                question_id,
+                "无活跃回合时收到阻塞提问，已忽略以防会话卡死"
+            );
+            return Ok(());
+        }
         let awaiting_parent =
             has_team_router && state.dispatched() && state.session.parent_id.is_some();
         let mut request = QuestionRequest {
@@ -133,11 +157,8 @@ pub(super) async fn on_question(
             awaiting_parent,
             created_at: now_ms(),
         };
-        if let Some(old) = state
-            .pending_questions
-            .iter_mut()
-            .find(|old| old.id == request.id)
-        {
+        if let Some(idx) = existing_idx {
+            let old = &mut state.pending_questions[idx];
             // 同 ID 刷新仅更新问题内容，保留首次等待方式与已上报状态。
             request.created_at = old.created_at;
             request.awaiting_parent = old.awaiting_parent;
@@ -224,7 +245,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_driver_event_ends_turn_once_and_parks_queued_work() -> TestResult {
-        use crate::sessions::{pump::run_pump, queue_state::QueueGate};
+        use crate::sessions::queue_state::QueueGate;
         use mesh_protocol::QueuedMessage;
         use mesh_providers::DriverEvent;
         let (hub, live) = harness().await?;
@@ -258,7 +279,7 @@ mod tests {
         drop(tx);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            run_pump(rx, manager.engine.clone(), live.clone(), generation, None),
+            super::super::run_pump(rx, manager.engine.clone(), live.clone(), generation, None),
         )
         .await?;
         let mut finishes = vec![];
@@ -272,6 +293,92 @@ mod tests {
         assert_eq!(state.session.status, SessionStatus::Error);
         assert_eq!(state.gate, QueueGate::Held);
         assert_eq!(state.queue.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approval_and_blocking_question_without_active_turn_are_ignored() -> TestResult {
+        let (hub, live) = harness().await?;
+        let engine = &hub.manager.engine;
+
+        on_approval(
+            engine,
+            &live,
+            "ap-orphan".into(),
+            "Shell".into(),
+            "孤立审批".into(),
+            None,
+        )
+        .await?;
+        on_question(engine, &live, "q-orphan".into(), vec![], false).await?;
+        {
+            let state = live.inner.lock().await;
+            assert!(state.pending.is_empty());
+            assert!(state.pending_questions.is_empty());
+            assert_eq!(state.session.status, SessionStatus::Idle);
+        }
+
+        // 异步提问（deferred: true）不切忙态，无活跃回合仍正常接受。
+        on_question(engine, &live, "q-def".into(), vec![], true).await?;
+        let state = live.inner.lock().await;
+        assert_eq!(state.pending_questions.len(), 1);
+        assert!(state.pending_questions[0].deferred);
+        assert_eq!(state.session.status, SessionStatus::Idle);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn driver_closed_while_busy_without_active_turn_recovers_to_error_and_clears_pending()
+    -> TestResult {
+        let (hub, live) = harness().await?;
+        let manager = &hub.manager;
+        let mut events = manager.subscribe();
+        let generation = {
+            let mut state = live.inner.lock().await;
+            state.session.status = SessionStatus::WaitingApproval;
+            state.session.process_alive = true;
+            state.pending.push(ApprovalRequest {
+                id: "ap-stale".into(),
+                session_id: live.id.clone(),
+                tool_name: "Shell".into(),
+                summary: "残留审批".into(),
+                detail: None,
+                created_at: 1,
+            });
+            state.pending_questions.push(QuestionRequest {
+                id: "q-stale".into(),
+                session_id: live.id.clone(),
+                items: vec![],
+                deferred: false,
+                awaiting_parent: false,
+                created_at: 1,
+            });
+            sync_pending_summary(&mut state);
+            state.driver_gen
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        super::super::run_pump(rx, manager.engine.clone(), live.clone(), generation, None).await;
+
+        let state = live.inner.lock().await;
+        assert_eq!(state.session.status, SessionStatus::Error);
+        assert!(!state.session.process_alive);
+        assert!(state.pending.is_empty());
+        assert!(state.pending_questions.is_empty());
+        assert!(state.session.pending_summary.is_none());
+        drop(state);
+
+        let mut saw_error = false;
+        while let Ok(env) = events.try_recv() {
+            if matches!(
+                &env.event,
+                Event::SessionUpdated { session }
+                    if session.status == SessionStatus::Error && session.pending_summary.is_none()
+            ) {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "无活跃回合忙态兜底必须持久化广播 Error 快照");
         Ok(())
     }
 }

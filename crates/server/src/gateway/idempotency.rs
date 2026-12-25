@@ -20,9 +20,10 @@ const TTL: Duration = Duration::from_secs(300);
 pub(super) async fn join_detached(
     handle: tokio::task::JoinHandle<Result<Reply, ErrorPayload>>,
 ) -> Result<Reply, ErrorPayload> {
-    handle
-        .await
-        .unwrap_or_else(|err| Err(ErrorPayload::new(ErrorCode::Storage, err.to_string())))
+    handle.await.unwrap_or_else(|err| {
+        tracing::error!("后台写任务异常中断: {err}");
+        Err(ErrorPayload::new(ErrorCode::Storage, "内部任务异常中断"))
+    })
 }
 
 /// 将服务端写操作脱离连接取消边界执行，并登记停机跟踪，确保落盘、回滚与广播完整收敛。
@@ -63,6 +64,12 @@ where
                 "幂等键已被不同参数的请求占用",
             ));
         }
+        Err(ReserveOutcome::Revoked) => {
+            return Err(ErrorPayload::new(
+                ErrorCode::Storage,
+                "幂等占位已失效，请稍后重试",
+            ));
+        }
     };
     run_detached(state, |detached| {
         let fut = make_fut(detached);
@@ -98,6 +105,7 @@ pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> String {
 pub(super) enum ReserveOutcome {
     Hit(Box<Reply>),
     Conflict,
+    Revoked,
 }
 
 pub(crate) struct IdempotencyCache {
@@ -130,13 +138,13 @@ impl IdempotencyCache {
         let Some(k) = key else {
             return Ok(Reservation { guard: None });
         };
-        loop {
-            match self.inner.reserve(k.clone(), Some(&fingerprint)).await {
-                Ok(guard) => return Ok(Reservation { guard: Some(guard) }),
-                Err(ReserveError::Hit(reply)) => return Err(ReserveOutcome::Hit(Box::new(reply))),
-                Err(ReserveError::Conflict) => return Err(ReserveOutcome::Conflict),
-                Err(ReserveError::Overloaded | ReserveError::Revoked) => {}
-            }
+        match self.inner.reserve(k, Some(&fingerprint)).await {
+            Ok(guard) => Ok(Reservation { guard: Some(guard) }),
+            Err(ReserveError::Hit(reply)) => Err(ReserveOutcome::Hit(Box::new(reply))),
+            Err(ReserveError::Conflict) => Err(ReserveOutcome::Conflict),
+            Err(ReserveError::Revoked) => Err(ReserveOutcome::Revoked),
+            // `reject_on_overload` 为 false，超载仅做防御性无缓存直通，绝不原地死循环。
+            Err(ReserveError::Overloaded) => Ok(Reservation { guard: None }),
         }
     }
 }
@@ -144,9 +152,7 @@ impl IdempotencyCache {
 impl Reservation {
     pub(super) fn complete(self, reply: &Reply) {
         let Some(guard) = self.guard else { return };
-        let bytes = serde_json::to_vec(reply)
-            .map(|v| v.len())
-            .unwrap_or(MAX_SINGLE_ENTRY_BYTES + 1);
+        let bytes = crate::util::json_serialized_len(reply);
         guard.complete(reply.clone(), bytes);
     }
 }
@@ -330,5 +336,24 @@ mod tests {
         let err = idem_key(Some(&"k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1)), "p")
             .expect_err("超长幂等键必须返回错误");
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn reserve_exits_on_revoked_without_spinning() {
+        let cache = Arc::new(IdempotencyCache::new());
+        let first = cache
+            .reserve(Some("send:l1:s1:k1".into()), "fp".into())
+            .await
+            .ok()
+            .expect("首次占位应成功");
+        let c2 = Arc::clone(&cache);
+        let mut waiter = std::pin::pin!(c2.reserve(Some("send:l1:s1:k1".into()), "fp".into()));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        cache.inner.retain_keys(|_| false);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("吊销占位后必须立即唤醒，不可死循环");
+        assert!(matches!(outcome, Err(ReserveOutcome::Revoked)));
+        drop(first);
     }
 }

@@ -17,11 +17,12 @@ use crate::workspace::web_browser_lock::{
     reclaim_stale_profile_lock,
 };
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url, percent_encode_query,
-    validate_cdp_navigate_url, validate_target_id,
+    HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url,
+    parse_cdp_navigate_url, percent_encode_query, validate_target_id,
 };
 
 const BROWSER_BOOT_TIMEOUT: Duration = Duration::from_secs(8);
+const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 由 Hub 唯一拉起并精确持有句柄的隔离无头浏览器进程。
 pub(super) struct ManagedBrowser {
@@ -76,21 +77,26 @@ pub(super) async fn probe_cdp_port(port: u16) -> bool {
     probe_cdp_browser_ws(port).await.is_some()
 }
 
-/// 向已确认归属的托管隔离 Chrome 发送优雅退出指令（确保 Cookie/登录态落盘后由句柄确认真实退出）。
+/// 向已确认归属的托管隔离 Chrome 发送优雅退出指令（2 秒总超时，发完 `Browser.close` 即返回，不再苦等 WS 关闭握手）。
 pub(super) async fn request_browser_close(port: u16) {
-    if let Some(raw_ws) = probe_cdp_browser_ws(port).await
-        && let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws)
-        && let Ok(Ok((mut ws, _))) =
-            tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)).await
-    {
+    let _ = tokio::time::timeout(BROWSER_CLOSE_TIMEOUT, async {
+        let Some(raw_ws) = probe_cdp_browser_ws(port).await else {
+            return;
+        };
+        let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws) else {
+            return;
+        };
+        let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
+            return;
+        };
         let close = Message::Text(
             json!({ "id": 1, "method": "Browser.close", "params": {} })
                 .to_string()
                 .into(),
         );
-        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(close)).await;
-        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.close(None)).await;
-    }
+        let _ = ws.send(close).await;
+    })
+    .await;
 }
 
 /// 在 Hub 宿主机按需拉起持久化配置目录的隔离 Chrome for Testing / Chromium（登录态落盘保留）。
@@ -119,7 +125,7 @@ pub(super) async fn launch_isolated_test_browser(
 
 async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser, WorkspaceError> {
     let bin = find_chrome_binary().ok_or_else(|| {
-        WorkspaceError::NotFound(
+        WorkspaceError::BrowserConnection(
             "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
                 .into(),
         )
@@ -217,10 +223,14 @@ fn spawn_chrome_on_port(
 }
 
 /// 在指定 CDP 端口的浏览器中新建标签页（兼容新版 Chrome `PUT /json/new` 与旧版 `GET /json/new`）。
-pub(super) async fn cdp_create_tab(port: u16, url: Option<&str>) -> Result<Value, WorkspaceError> {
+pub(super) async fn cdp_create_tab(
+    port: u16,
+    url: Option<&str>,
+    blocked_loopback_ports: &[u16],
+) -> Result<Value, WorkspaceError> {
     let path = match url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let safe = validate_cdp_navigate_url(raw)?;
+            let safe = parse_cdp_navigate_url(raw, blocked_loopback_ports)?;
             format!("/json/new?{}", percent_encode_query(&safe))
         }
         None => "/json/new".to_owned(),
@@ -240,7 +250,7 @@ pub(super) async fn cdp_create_tab(port: u16, url: Option<&str>) -> Result<Value
         .map_err(|err| WorkspaceError::Io(format!("解析新建标签页信息失败: {err}")))
 }
 
-/// 关闭指定 CDP 端口浏览器中的目标标签页：404 视作已关闭，HTTP 失败时回落浏览器 WS `Target.closeTarget`。
+/// 关闭指定 CDP 端口浏览器中的目标标签页：404 视作已关闭，HTTP 失败时回落浏览器 WS `Target.closeTarget` 并校验 `result.success`。
 pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), WorkspaceError> {
     let safe_id = validate_target_id(target_id)?;
     let path = format!("/json/close/{safe_id}");
@@ -263,7 +273,9 @@ pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), Work
         )
         .await;
         let _ = ws.close(None).await;
-        if res.is_ok() {
+        if let Ok(val) = res
+            && val.pointer("/result/success").and_then(Value::as_bool) == Some(true)
+        {
             return Ok(());
         }
     }
@@ -314,7 +326,7 @@ fn find_cached_macos_chromium(home: &Path) -> Option<PathBuf> {
                 "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
             ] {
                 let bin = dir.join(sub);
-                if bin.is_file() {
+                if mesh_execution::is_executable(&bin) {
                     hits.push((version_sort_key(&name), bin));
                 }
             }
@@ -337,7 +349,7 @@ fn find_cached_macos_chromium(home: &Path) -> Option<PathBuf> {
                     "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
                 ] {
                     let bin = dir.join(sub);
-                    if bin.is_file() {
+                    if mesh_execution::is_executable(&bin) {
                         hits.push((version_sort_key(&name), bin));
                     }
                 }
@@ -351,7 +363,7 @@ fn find_cached_macos_chromium(home: &Path) -> Option<PathBuf> {
 fn find_chrome_binary() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("MESHAGENT_CHROME_BIN") {
         let p = PathBuf::from(custom.trim());
-        if p.is_file() {
+        if mesh_execution::is_executable(&p) {
             return Some(p);
         }
     }
@@ -364,7 +376,7 @@ fn find_chrome_binary() -> Option<PathBuf> {
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
         ] {
             let p = PathBuf::from(c);
-            if p.is_file() {
+            if mesh_execution::is_executable(&p) {
                 return Some(p);
             }
         }
@@ -387,7 +399,7 @@ fn find_chrome_binary() -> Option<PathBuf> {
             "Chromium/Application/chromium.exe",
         ] {
             let path = base.join(suffix);
-            if path.is_file() {
+            if mesh_execution::is_executable(&path) {
                 return Some(path);
             }
         }
@@ -412,30 +424,23 @@ fn find_chrome_binary() -> Option<PathBuf> {
     ];
     for c in candidates {
         let p = PathBuf::from(c);
-        if p.is_file() {
+        if mesh_execution::is_executable(&p) {
             return Some(p);
         }
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in [
-                #[cfg(windows)]
-                "chrome.exe",
-                #[cfg(windows)]
-                "msedge.exe",
-                #[cfg(windows)]
-                "chromium.exe",
-                "google-chrome",
-                "google-chrome-stable",
-                "chromium",
-                "chromium-browser",
-                "microsoft-edge",
-            ] {
-                let p = dir.join(name);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
+    for name in [
+        #[cfg(windows)]
+        "chrome",
+        #[cfg(windows)]
+        "msedge",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+    ] {
+        if let Some(found) = mesh_execution::find_binary(name) {
+            return Some(found);
         }
     }
     None
@@ -461,6 +466,18 @@ mod tests {
         let _ = std::fs::create_dir_all(newest.parent().unwrap_or(&home));
         std::fs::write(&old, b"").expect("write old");
         std::fs::write(&newest, b"").expect("write newest");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exec = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&old, exec.clone()).expect("chmod old");
+            // 未赋予可执行权限的 newest 应被跳过，优先命中可执行的 old。
+            assert_eq!(
+                find_cached_macos_chromium(&home).as_deref(),
+                Some(old.as_path())
+            );
+            std::fs::set_permissions(&newest, exec).expect("chmod newest");
+        }
         assert_eq!(
             find_cached_macos_chromium(&home).as_deref(),
             Some(newest.as_path())

@@ -1,8 +1,8 @@
-//! 统一工作区 RPC 分发：文件浏览、Git 视图、进程树观测与托管后台任务。
+//! 统一工作区 RPC 处理函数：文件浏览、Git 视图、进程树观测与托管后台任务（由 `router/mod.rs` 穷尽分派）。
 
 use std::path::PathBuf;
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
+use mesh_protocol::{ErrorPayload, Reply};
 
 use crate::gateway::AppState;
 use crate::workspace::{GitDiffQuery, proc_tree};
@@ -82,155 +82,165 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
     });
 }
 
-/// 分发全部工作区指令（目录、文件、Git、Worktree、进程树与后台任务）。
-pub(crate) async fn dispatch(state: &AppState, command: Command) -> Result<Reply, ErrorPayload> {
-    match command {
-        Command::WorkspaceReadFile { session_id, path } => {
-            read_workspace_file_scoped(state, &session_id, &path).await
-        }
-        Command::WorkspaceReadFileChunk {
-            session_id,
-            path,
-            offset,
-            revision,
-        } => {
-            read_workspace_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
-        }
-        Command::ListDirs { path } => {
-            let listing = state.fs.list_dirs(path.as_deref()).await?;
-            let selection_error = state
-                .sessions
-                .validate_project_dir(&listing.current)
-                .await
-                .err()
-                .map(|error| ErrorPayload::from(error).detail);
-            Ok(Reply::Dirs {
-                current: listing.current,
-                parent: listing.parent,
-                entries: listing.entries,
-                selection_error,
-            })
-        }
-        Command::WorkspaceListFiles { session_id, path } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let entries = state.fs.list_files(&root, path.as_deref()).await?;
-            Ok(Reply::WorkspaceFiles { entries })
-        }
-        Command::WorkspaceSearchFiles { session_id, query } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let matches = state.fs.search_files(&root, &query).await?;
-            Ok(Reply::WorkspaceSearch { matches })
-        }
-        Command::WorkspaceGitGraph {
-            session_id,
-            limit,
-            branch,
-            search,
-        } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let data = state
-                .git
-                .git_graph(
-                    &root,
-                    limit.unwrap_or(80),
-                    branch.as_deref(),
-                    search.as_deref(),
-                )
-                .await?;
-            Ok(Reply::WorkspaceGitGraph {
-                current_branch: data.current_branch,
-                repo_prefix: data.repo_prefix,
-                dirty_files: data.dirty_files,
-                dirty_dirs: data.dirty_dirs,
-                branches: data.branches,
-                commits: data.commits,
-            })
-        }
-        Command::WorkspaceGitDiff {
-            session_id,
-            path,
-            scope,
-            path_in_repo,
-            base_sha,
-            head_sha,
-        } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let res = state
-                .git
-                .git_diff(
-                    &root,
-                    GitDiffQuery {
-                        path: path.as_deref(),
-                        scope,
-                        path_in_repo,
-                        base_sha: base_sha.as_deref(),
-                        head_sha: head_sha.as_deref(),
-                    },
-                )
-                .await?;
-            Ok(Reply::WorkspaceGitDiff {
-                diff: res.diff,
-                truncated: res.truncated,
-                source: res.source,
-                has_unstaged: res.has_unstaged,
-                has_staged: res.has_staged,
-                commit: res.commit,
-            })
-        }
-        Command::WorkspaceGitCommit {
-            session_id,
-            sha,
-            path,
-        } => {
-            let root = session_root_dir(state, &session_id).await?;
-            let detail = state
-                .git
-                .git_commit_detail(&root, &sha, path.as_deref())
-                .await?;
-            Ok(Reply::WorkspaceGitCommit(detail))
-        }
-        Command::SessionProcessTree { session_id } => {
-            state.sessions.get_session(&session_id).await?;
-            let agent_pid = state.sessions.agent_pid(&session_id).await;
-            let processes = proc_tree::list_session_processes(agent_pid).await;
-            Ok(Reply::SessionProcessTree { processes })
-        }
-        Command::KillSessionProcess { session_id, pid } => {
-            state.sessions.get_session(&session_id).await?;
-            let agent_pid = state.sessions.agent_pid(&session_id).await;
-            proc_tree::kill_session_child_process(agent_pid, pid).await?;
-            Ok(Reply::Ok)
-        }
-        Command::BgTaskList { session_id } => {
-            state.sessions.get_session(&session_id).await?;
-            let tasks = state.bg_tasks.list(&session_id).await;
-            Ok(Reply::BgTasks { tasks })
-        }
-        Command::BgTaskLog {
-            session_id,
-            task_id,
-        } => {
-            state.sessions.get_session(&session_id).await?;
-            let (log, truncated) = state
-                .bg_tasks
-                .read_log(&session_id, &task_id, 16_384)
-                .await?;
-            Ok(Reply::BgTaskLog {
-                task_id,
-                log,
-                truncated,
-            })
-        }
-        Command::BgTaskStop {
-            session_id,
-            task_id,
-        } => {
-            state.sessions.get_session(&session_id).await?;
-            state.bg_tasks.stop(&session_id, &task_id).await?;
-            Ok(Reply::Ok)
-        }
-        _ => Err(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
-    }
+pub(super) async fn read_file(
+    state: &AppState,
+    session_id: &str,
+    path: &str,
+) -> Result<Reply, ErrorPayload> {
+    read_workspace_file_scoped(state, session_id, path).await
+}
+
+pub(super) async fn read_file_chunk(
+    state: &AppState,
+    session_id: &str,
+    path: &str,
+    offset: u64,
+    revision: Option<&str>,
+) -> Result<Reply, ErrorPayload> {
+    read_workspace_file_chunk(state, session_id, path, offset, revision).await
+}
+
+pub(super) async fn list_dirs(state: &AppState, path: Option<&str>) -> Result<Reply, ErrorPayload> {
+    let listing = state.fs.list_dirs(path).await?;
+    let selection_error = state
+        .sessions
+        .validate_project_dir(&listing.current)
+        .await
+        .err()
+        .map(|error| ErrorPayload::from(error).detail);
+    Ok(Reply::Dirs {
+        current: listing.current,
+        parent: listing.parent,
+        entries: listing.entries,
+        selection_error,
+    })
+}
+
+pub(super) async fn list_files(
+    state: &AppState,
+    session_id: &str,
+    path: Option<&str>,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let entries = state.fs.list_files(&root, path).await?;
+    Ok(Reply::WorkspaceFiles { entries })
+}
+
+pub(super) async fn search_files(
+    state: &AppState,
+    session_id: &str,
+    query: &str,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let matches = state.fs.search_files(&root, query).await?;
+    Ok(Reply::WorkspaceSearch { matches })
+}
+
+pub(super) async fn git_graph(
+    state: &AppState,
+    session_id: &str,
+    limit: Option<u32>,
+    branch: Option<&str>,
+    search: Option<&str>,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let data = state
+        .git
+        .git_graph(&root, limit.unwrap_or(80), branch, search)
+        .await?;
+    Ok(Reply::WorkspaceGitGraph {
+        current_branch: data.current_branch,
+        repo_prefix: data.repo_prefix,
+        dirty_files: data.dirty_files,
+        dirty_dirs: data.dirty_dirs,
+        branches: data.branches,
+        commits: data.commits,
+    })
+}
+
+pub(super) async fn git_diff(
+    state: &AppState,
+    session_id: &str,
+    query: GitDiffQuery<'_>,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let res = state.git.git_diff(&root, query).await?;
+    Ok(Reply::WorkspaceGitDiff {
+        diff: res.diff,
+        truncated: res.truncated,
+        source: res.source,
+        has_unstaged: res.has_unstaged,
+        has_staged: res.has_staged,
+        commit: res.commit,
+    })
+}
+
+pub(super) async fn git_commit(
+    state: &AppState,
+    session_id: &str,
+    sha: &str,
+    path: Option<&str>,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let detail = state.git.git_commit_detail(&root, sha, path).await?;
+    Ok(Reply::WorkspaceGitCommit(detail))
+}
+
+pub(super) async fn session_process_tree(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Reply, ErrorPayload> {
+    state.sessions.get_session(session_id).await?;
+    let agent_pid = state.sessions.agent_pid(session_id).await;
+    let processes = proc_tree::list_session_processes(agent_pid).await;
+    Ok(Reply::SessionProcessTree { processes })
+}
+
+pub(super) async fn kill_session_process(
+    state: &AppState,
+    session_id: &str,
+    pid: u32,
+) -> Result<Reply, ErrorPayload> {
+    state.sessions.get_session(session_id).await?;
+    let agent_pid = state.sessions.agent_pid(session_id).await;
+    proc_tree::kill_session_child_process(agent_pid, pid).await?;
+    Ok(Reply::Ok)
+}
+
+pub(super) async fn bg_task_list(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Reply, ErrorPayload> {
+    state.sessions.get_session(session_id).await?;
+    let tasks = state.bg_tasks.list(session_id).await;
+    Ok(Reply::BgTasks { tasks })
+}
+
+pub(super) async fn bg_task_log(
+    state: &AppState,
+    session_id: &str,
+    task_id: String,
+) -> Result<Reply, ErrorPayload> {
+    state.sessions.get_session(session_id).await?;
+    let (log, truncated) = state
+        .bg_tasks
+        .read_log(session_id, &task_id, 16_384)
+        .await?;
+    Ok(Reply::BgTaskLog {
+        task_id,
+        log,
+        truncated,
+    })
+}
+
+pub(super) async fn bg_task_stop(
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+) -> Result<Reply, ErrorPayload> {
+    state.sessions.get_session(session_id).await?;
+    state.bg_tasks.stop(session_id, task_id).await?;
+    Ok(Reply::Ok)
 }
 
 #[cfg(test)]

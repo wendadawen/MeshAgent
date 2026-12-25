@@ -13,12 +13,10 @@ use crate::sessions::{SessionError, SessionManager};
 async fn wait_archive_waiter(m: &SessionManager, session_id: &str) -> TestResult {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let queued = {
-                let locks = m.archive_locks.lock().await;
-                locks
-                    .get(session_id)
-                    .is_some_and(|weak| weak.strong_count() >= 2)
-            };
+            let queued = m
+                .archive_locks
+                .get_existing(session_id)
+                .is_some_and(|lock| Arc::strong_count(&lock) >= 3);
             if queued {
                 break;
             }
@@ -141,7 +139,8 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
             .await?
             .is_some_and(|s| s.archived)
     );
-    assert!(m.archive_locks.lock().await.is_empty());
+    assert!(m.archive_locks.get_existing(&parent.id).is_none());
+    assert!(m.archive_locks.get_existing(&other_parent.id).is_none());
 
     m.shutdown_all().await;
     Ok(())
@@ -402,6 +401,31 @@ async fn archive_owned_child_closes_only_that_child_and_is_idempotent() -> TestR
 
     // 幂等：已归档再次归档视为成功。
     m.archive_owned_child(&parent.id, &child).await?;
+
+    // 半失败重试：即使子会话已落盘为 archived=true，仍须闭合遗留的 Running 协作轮次。
+    let half_child = spawn_child(m, &parent.id, "半失败重试子", h.cwd()).await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &half_child), "block", false).await?;
+    let mut archived_half = m.get_session(&half_child).await?;
+    archived_half.archived = true;
+    h.store.save_session(&archived_half).await?;
+    m.live_for(&half_child)
+        .await?
+        .inner
+        .lock()
+        .await
+        .session
+        .archived = true;
+    m.archive_owned_child(&parent.id, &half_child).await?;
+    let half_turns = h
+        .store
+        .list_collab_turns(&parent.id, Some(&half_child), false)
+        .await?;
+    assert_eq!(half_turns.len(), 1);
+    assert_eq!(
+        half_turns[0].status,
+        mesh_protocol::CollabTurnStatus::Interrupted
+    );
+    assert!(half_turns[0].handled_at.is_some());
 
     m.shutdown_all().await;
     Ok(())

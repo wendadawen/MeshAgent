@@ -46,7 +46,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 #[tokio::test]
 async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("MESH_TEST_STEER_WORKER").is_none() {
-        let home = TempDir::create()?;
+        let home = temp_dir()?;
         let bin = home.path().join("mock-codex");
         std::fs::write(&bin, CLI)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
@@ -61,8 +61,8 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
         )
         .await;
     }
-    let data = TempDir::create()?;
-    let hub = Running::boot(data.path()).await?;
+    let data = temp_dir()?;
+    let mut hub = Running::boot(data.path()).await?;
     let (pool, mut rx) = hub.connect("hub").await?;
     let sid = session_from(
         rpc(
@@ -118,5 +118,6 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
     assert!(send_text(&pool, "hub", &sid, "旧版", true).await?.0);
     wait_for_event(&mut rx, EVENT_TIMEOUT, |env| is_user(env, &sid, "旧版")).await?;
     pool.disconnect("hub").await?;
+    hub.shutdown_async().await;
     Ok(())
 }

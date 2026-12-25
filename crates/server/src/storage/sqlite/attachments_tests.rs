@@ -4,6 +4,15 @@ use crate::storage::sqlite::test_support::{TempDir, assert_user_image_b64, user_
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+fn hydrate_slice(attachments_dir: &Path, imgs: &mut [ImageAttachment]) {
+    hydrate_slice_cached(
+        attachments_dir,
+        imgs,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    );
+}
+
 async fn encode_event(
     store: &SqliteStore,
     att_dir: &Path,
@@ -32,7 +41,7 @@ async fn history_preflights_blob_lengths_before_reading_any_image() -> TestResul
             .all(|e| event_has_image(&e.event, |i| i.data_base64.starts_with(BLOB_REF_PREFIX)))
     );
     let budget = serde_json::to_vec(&original[1..])?.len();
-    assert!(trim_history_bytes(
+    assert!(crate::storage::sqlite::pages::trim_history_bytes(
         Some(&dir.attachments_dir()),
         &mut candidates,
         budget
@@ -107,7 +116,7 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction() -> TestR
 
     let created_a = std::mem::take(&mut prep_a.created_blobs);
     drop(prep_a);
-    cleanup_unreferenced_blobs(&store.pool, &store.blob_tracker, &created_a).await;
+    cleanup_unreferenced_blobs(&store.pool, &store.blob_tracker, Some(&att_dir), &created_a).await;
     assert!(blob_path.is_file(), "活跃事务 B 复用期间回滚 A 误删活图");
     assert_eq!(store.prune_orphan_attachments().await?, 0);
     assert!(blob_path.is_file(), "prune_orphan_attachments 误删活跃活图");
@@ -128,7 +137,13 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction() -> TestR
     let orphan_created = std::mem::take(&mut prep_orphan.created_blobs);
     let orphan_path = orphan_created[0].1.clone();
     drop(prep_orphan);
-    cleanup_unreferenced_blobs(&store.pool, &store.blob_tracker, &orphan_created).await;
+    cleanup_unreferenced_blobs(
+        &store.pool,
+        &store.blob_tracker,
+        Some(&att_dir),
+        &orphan_created,
+    )
+    .await;
     assert!(
         !orphan_path.exists(),
         "无活跃引用且未入库的孤儿文件应被回收"
@@ -154,7 +169,7 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
         crate::storage::sqlite::codec::insert_prepared_event(&store1.pool, Some("s-t"), prep_b)
             .await?;
     assert!(
-        !remove_blob_if_inactive(&store1.blob_tracker, &digest, &live_path, seen_gen)?,
+        !remove_blob_if_inactive(&store1.blob_tracker, &att1, &digest, &live_path, seen_gen)?,
         "代际已推进时绝不可误删并发刚提交的活图"
     );
     assert!(live_path.is_file());
@@ -165,7 +180,7 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
     let created2 = std::mem::take(&mut orphan2.created_blobs);
     let path2 = created2[0].1.clone();
     drop(orphan2);
-    cleanup_unreferenced_blobs(&store2.pool, &store2.blob_tracker, &created2).await;
+    cleanup_unreferenced_blobs(&store2.pool, &store2.blob_tracker, Some(&att2), &created2).await;
     assert!(!path2.exists(), "独立实例的孤儿清理不应被其他实例阻塞");
     assert!(path2.parent().is_some_and(Path::is_dir));
 
@@ -192,5 +207,177 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
     };
     assert!(encode_event(&store2, &att2, partial_event).await.is_err());
     assert!(!blob_path(&att2, &ok_digest).unwrap().exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_forged_blob_ref_prefix_on_write_paths() -> TestResult {
+    let dir = TempDir::new("att-forge")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let mem = SqliteStore::open_in_memory().await?;
+    let forged = Event::UserMessage {
+        text: "伪造内部引用".into(),
+        images: vec![ImageAttachment {
+            name: "steal.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: format!("{BLOB_REF_PREFIX}{}", "a".repeat(64)),
+        }],
+    };
+    assert!(matches!(
+        store.append_event(Some("s1"), forged.clone()).await,
+        Err(StoreError::Codec(_))
+    ));
+    assert!(matches!(
+        mem.append_event(Some("s1"), forged).await,
+        Err(StoreError::Codec(_))
+    ));
+    let mut imgs = [ImageAttachment {
+        name: "lead.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("  {BLOB_REF_PREFIX}{}", "b".repeat(64)),
+    }];
+    let (mut created, mut guards) = (Vec::new(), Vec::new());
+    assert!(matches!(
+        externalize_slice(
+            &store.blob_tracker,
+            &dir.attachments_dir(),
+            &mut imgs,
+            &mut created,
+            &mut guards
+        ),
+        Err(StoreError::Codec(_))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_and_hydrate_reject_symlink_blobs() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("att-symlink")?;
+    let att_dir = dir.attachments_dir();
+    let raw = b"secret-image-payload";
+    let digest = crate::util::sha256_hex(raw);
+    let target = blob_path(&att_dir, &digest).unwrap();
+    fs::create_dir_all(target.parent().unwrap())?;
+    let secret = dir.path().join("secret.bin");
+    fs::write(&secret, b"top-secret")?;
+    symlink(&secret, &target)?;
+
+    let tracker = BlobTracker::default();
+    assert!(store_blob(&tracker, &att_dir, raw).is_err());
+
+    let mut imgs = [ImageAttachment {
+        name: "sym.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("{BLOB_REF_PREFIX}{digest}"),
+    }];
+    hydrate_slice(&att_dir, &mut imgs);
+    assert!(imgs[0].data_base64.is_empty(), "软链附件必须拒读并清空");
+
+    // 分桶目录为软链时，remove_blob_if_inactive 必须拒绝删除目标文件。
+    let outside_dir = dir.path().join("outside-bucket");
+    fs::create_dir_all(&outside_dir)?;
+    let victim_digest = "b".repeat(64);
+    let victim_file = outside_dir.join(format!("{victim_digest}.bin"));
+    fs::write(&victim_file, b"keep-outside")?;
+    let linked_bucket = att_dir.join(&victim_digest[..2]);
+    symlink(&outside_dir, &linked_bucket)?;
+    let linked_blob = linked_bucket.join(format!("{victim_digest}.bin"));
+    let seen_gen = tracker.commit_gen();
+    assert!(
+        remove_blob_if_inactive(&tracker, &att_dir, &victim_digest, &linked_blob, seen_gen)
+            .is_err()
+    );
+    assert!(victim_file.is_file(), "不得穿透软链分桶目录删除外部文件");
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_skips_events_table_scan_when_attachments_has_no_bin_files() -> TestResult {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr as _;
+
+    let dir = TempDir::new("att-empty-prune")?;
+    let att_dir = dir.attachments_dir();
+    fs::create_dir_all(att_dir.join("ab"))?;
+    // 故意构造无 events 表的内存库：若 prune 企图扫描 events 表会直接报错。
+    let empty_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::from_str("sqlite::memory:")?)
+        .await?;
+    let tracker = BlobTracker::default();
+    assert_eq!(
+        prune_orphan_blobs(&empty_pool, &tracker, &att_dir).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hydrate_events_reuses_page_cache_for_duplicate_blob_refs() -> TestResult {
+    let dir = TempDir::new("att-page-cache")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let dup_raw = [0x89, b'P', b'N', b'G', 7, 7, 7, 7, 8, 8, 8, 8];
+    let uniq_raw = [0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+    let (ev1, dup_b64) = user_image_event("第一条同图", "dup1.png", &dup_raw);
+    let (ev2, uniq_b64) = user_image_event("唯一图", "uniq.png", &uniq_raw);
+    let (ev3, _) = user_image_event("第二条同图", "dup2.png", &dup_raw);
+    store.append_event(Some("s-dup"), ev1).await?;
+    store.append_event(Some("s-dup"), ev2).await?;
+    store.append_event(Some("s-dup"), ev3).await?;
+
+    let mut candidates = store.history_candidates("s-dup", None, 10).await?;
+    assert_eq!(candidates.len(), 3);
+    hydrate_events(Some(&dir.attachments_dir()), &mut candidates);
+    assert_user_image_b64(&candidates[0].event, &dup_b64);
+    assert_user_image_b64(&candidates[1].event, &uniq_b64);
+    assert_user_image_b64(&candidates[2].event, &dup_b64);
+
+    // 验证频次=1 的唯一图绝不写入 cache，频次>1 在末次命中后从 cache 移出归零。
+    let dup_digest = crate::util::sha256_hex(&dup_raw);
+    let uniq_digest = crate::util::sha256_hex(&uniq_raw);
+    let mut remaining =
+        HashMap::from([(dup_digest.clone(), 2usize), (uniq_digest.clone(), 1usize)]);
+    let mut cache = HashMap::new();
+    let mut imgs = [
+        ImageAttachment {
+            name: "u.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: format!("{BLOB_REF_PREFIX}{uniq_digest}"),
+        },
+        ImageAttachment {
+            name: "d1.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: format!("{BLOB_REF_PREFIX}{dup_digest}"),
+        },
+    ];
+    hydrate_slice_cached(
+        &dir.attachments_dir(),
+        &mut imgs,
+        &mut remaining,
+        &mut cache,
+    );
+    assert!(
+        !cache.contains_key(&uniq_digest),
+        "唯一图不得入缓存翻倍内存"
+    );
+    assert!(cache.contains_key(&dup_digest), "重复图首次命中应入缓存");
+    let mut last_dup = [ImageAttachment {
+        name: "d2.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("{BLOB_REF_PREFIX}{dup_digest}"),
+    }];
+    hydrate_slice_cached(
+        &dir.attachments_dir(),
+        &mut last_dup,
+        &mut remaining,
+        &mut cache,
+    );
+    assert!(cache.is_empty(), "末次命中应直接移出缓存不留冗余拷贝");
+    assert_eq!(imgs[0].data_base64, uniq_b64);
+    assert_eq!(imgs[1].data_base64, dup_b64);
+    assert_eq!(last_dup[0].data_base64, dup_b64);
     Ok(())
 }

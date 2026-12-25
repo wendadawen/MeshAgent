@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
@@ -15,19 +15,19 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
 use crate::sessions::collab::clean_delegated_models;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::SqliteStore;
+use crate::util::now_ms;
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
 pub use switch::SwitchAgentParams;
 
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
 pub const DEFAULT_IDLE_MINUTES: u32 = 15;
-const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// 会话历史单页默认拉取事件上限，保证长会话首屏秒开，支持向前翻页补齐更早历史。
 const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
 const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
@@ -51,7 +51,7 @@ pub struct SessionDetail {
 pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
-    pub(super) archive_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    pub(super) archive_locks: crate::util::KeyedLocks,
     idle_minutes: Arc<AtomicU32>,
     awake_sessions: Arc<StdMutex<HashMap<String, KeepAwakeGuard>>>,
     stats: history::StatsCache,
@@ -80,20 +80,21 @@ impl SessionManager {
         let lives = Arc::new(Mutex::new(HashMap::new()));
         let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
         let awake_sessions = Arc::new(StdMutex::new(HashMap::new()));
-        spawn_idle_reaper(
+        background::spawn_idle_reaper(
             Arc::downgrade(&lives),
             engine.clone(),
             Arc::clone(&idle_minutes),
         );
-        spawn_keep_awake_watcher(
+        background::spawn_keep_awake_watcher(
             Arc::downgrade(&lives),
             engine.events.subscribe(),
             Arc::downgrade(&awake_sessions),
+            Arc::clone(&engine.shutting_down),
         );
         Self {
             engine,
             lives,
-            archive_locks: Mutex::new(HashMap::new()),
+            archive_locks: crate::util::KeyedLocks::default(),
             idle_minutes,
             awake_sessions,
             stats: history::StatsCache::default(),
@@ -140,21 +141,20 @@ impl SessionManager {
     pub async fn shutdown_all(&self) {
         self.engine.shutting_down.store(true, Ordering::SeqCst);
         let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
-        if snapshot.is_empty() {
-            return;
-        }
-        let mut tasks = tokio::task::JoinSet::new();
-        for live in snapshot {
-            tasks.spawn(async move {
-                let _ = live.force_stop().await;
-            });
-        }
-        let drained = tokio::time::timeout(Duration::from_secs(3), async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await;
-        if drained.is_err() {
-            tracing::warn!("优雅关闭会话驱动超时（3 秒），剩余子进程交由进程树回收兜底");
+        if !snapshot.is_empty() {
+            let mut tasks = tokio::task::JoinSet::new();
+            for live in snapshot {
+                tasks.spawn(async move {
+                    live.force_stop().await;
+                });
+            }
+            let drained = tokio::time::timeout(Duration::from_secs(3), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if drained.is_err() {
+                tracing::warn!("优雅关闭会话驱动超时（3 秒），剩余子进程交由进程树回收兜底");
+            }
         }
         crate::util::lock_unpoisoned(&self.awake_sessions).clear();
         KeepAwake::global().flush_if_idle();
@@ -171,6 +171,19 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 用内存活跃态覆盖一批已落盘会话快照（先释放全局 `lives` 锁再逐一读叶子 `inner` 锁）。
+    pub(in crate::sessions) async fn overlay_live_sessions(&self, sessions: &mut [Session]) {
+        let live_refs: Vec<Option<Arc<LiveSession>>> = {
+            let lives = self.lives.lock().await;
+            sessions.iter().map(|s| lives.get(&s.id).cloned()).collect()
+        };
+        for (session, live) in sessions.iter_mut().zip(live_refs) {
+            if let Some(live) = live {
+                *session = live.inner.lock().await.session.clone();
+            }
+        }
+    }
+
     pub async fn list_sessions(
         &self,
         include_archived: bool,
@@ -182,23 +195,7 @@ impl SessionManager {
             .list_sessions(include_archived, query)
             .await
             .map_err(engine::map_store)?;
-        // 先克隆驻留会话句柄并释放全局 `lives` 锁，再逐个锁会话 `inner`，避免全局锁跨会话锁等待。
-        let snapshot: HashMap<String, Arc<LiveSession>> = {
-            let lives = self.lives.lock().await;
-            sessions
-                .iter()
-                .filter_map(|s| {
-                    lives
-                        .get(&s.id)
-                        .map(|live| (s.id.clone(), Arc::clone(live)))
-                })
-                .collect()
-        };
-        for session in &mut sessions {
-            if let Some(live) = snapshot.get(&session.id) {
-                *session = live.inner.lock().await.session.clone();
-            }
-        }
+        self.overlay_live_sessions(&mut sessions).await;
         self.engine.enrich_sessions(&mut sessions).await;
         Ok(sessions)
     }
@@ -235,7 +232,7 @@ impl SessionManager {
             (
                 state.session.clone(),
                 queue_snapshot(&state.queue),
-                state.gate == QueueGate::Held && !state.queue.is_empty(),
+                state.is_queue_held(),
                 state.pending.clone(),
                 state.pending_questions.clone(),
             )
@@ -380,6 +377,7 @@ impl SessionManager {
         for (idx, id) in ordered.iter().enumerate() {
             let target = top - (idx as i64);
             let live = self.live_for(id).await?;
+            let _action = live.action.lock().await;
             let (changed, rev, snapshot) = {
                 let mut state = live.inner.lock().await;
                 if state.session.archived || state.session.pinned_at.is_none() {
@@ -405,137 +403,11 @@ impl SessionManager {
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
     #[cfg(test)]
     pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {
-        sweep_idle(&self.lives, &self.engine, min_idle).await
+        background::sweep_idle(&self.lives, &self.engine, min_idle).await
     }
 }
 
-fn spawn_keep_awake_watcher(
-    lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
-    mut rx: broadcast::Receiver<EventEnvelope>,
-    awake_sessions: Weak<StdMutex<HashMap<String, KeepAwakeGuard>>>,
-) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    handle.spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(env) => {
-                    let Event::SessionUpdated { session } = env.event else {
-                        continue;
-                    };
-                    let Some(map_arc) = awake_sessions.upgrade() else {
-                        break;
-                    };
-                    let mut map = crate::util::lock_unpoisoned(&map_arc);
-                    if !session.archived && is_busy(session.status) {
-                        map.entry(session.id)
-                            .or_insert_with(|| KeepAwake::global().acquire());
-                    } else {
-                        map.remove(&session.id);
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (Some(lives_arc), Some(map_arc)) =
-                        (lives.upgrade(), awake_sessions.upgrade())
-                    else {
-                        break;
-                    };
-                    let snapshot: Vec<(String, Arc<LiveSession>)> = lives_arc
-                        .lock()
-                        .await
-                        .iter()
-                        .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                        .collect();
-                    let mut active_ids = HashSet::new();
-                    for (id, live) in snapshot {
-                        let st = live.inner.lock().await;
-                        if !st.session.archived && is_busy(st.session.status) {
-                            active_ids.insert(id);
-                        }
-                    }
-                    let mut map = crate::util::lock_unpoisoned(&map_arc);
-                    map.retain(|id, _| active_ids.contains(id));
-                    for id in active_ids {
-                        map.entry(id)
-                            .or_insert_with(|| KeepAwake::global().acquire());
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-}
-
-fn spawn_idle_reaper(
-    lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
-    engine: Engine,
-    idle_minutes: Arc<AtomicU32>,
-) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    handle.spawn(async move {
-        let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let Some(map) = lives.upgrade() else {
-                break;
-            };
-            let minutes = idle_minutes.load(Ordering::Relaxed);
-            if minutes == 0 {
-                continue;
-            }
-            let reaped =
-                sweep_idle(&map, &engine, Duration::from_secs(u64::from(minutes) * 60)).await;
-            if reaped > 0 {
-                tracing::info!("已空闲休眠 {reaped} 个常驻会话进程");
-            }
-        }
-    });
-}
-
-pub(super) async fn sweep_idle(
-    lives: &Mutex<HashMap<String, Arc<LiveSession>>>,
-    engine: &Engine,
-    min_idle: Duration,
-) -> usize {
-    let snapshot: Vec<(String, Arc<LiveSession>)> = lives
-        .lock()
-        .await
-        .iter()
-        .map(|(k, v)| (k.clone(), Arc::clone(v)))
-        .collect();
-    let mut reaped = 0;
-    let mut evict_candidates = Vec::new();
-    for (id, live) in snapshot {
-        if live.detach_if_idle(engine, Some(min_idle)).await {
-            reaped += 1;
-        }
-        if let Ok(state) = live.inner.try_lock()
-            && state.is_evictable()
-            && state.idle_elapsed(now_ms()) >= min_idle
-        {
-            evict_candidates.push(id);
-        }
-    }
-    if !evict_candidates.is_empty() {
-        let mut map = lives.lock().await;
-        for id in evict_candidates {
-            let can_evict = map.get(&id).is_some_and(|live| {
-                Arc::strong_count(live) == 1
-                    && live.action.try_lock().is_ok()
-                    && live.inner.try_lock().is_ok_and(|st| st.is_evictable())
-            });
-            if can_evict {
-                map.remove(&id);
-            }
-        }
-    }
-    reaped
-}
-
+mod background;
 mod controls;
 mod queue_ops;
 mod switch;

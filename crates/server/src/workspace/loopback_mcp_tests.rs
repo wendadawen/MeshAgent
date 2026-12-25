@@ -2,6 +2,7 @@ use std::sync::Mutex as StdMutex;
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 use super::*;
 
@@ -164,4 +165,116 @@ async fn transient_accept_error_retries_and_allows_shutdown() {
     .await
     .unwrap();
     assert_eq!(attempts, 2);
+}
+
+#[tokio::test]
+async fn timed_out_exec_retains_concurrency_permit_and_client_timeout_exceeds_server()
+-> Result<(), std::io::Error> {
+    assert_eq!(
+        client_rpc_timeout(Duration::from_secs(30)),
+        Duration::from_secs(35)
+    );
+    let (listener, addr) = bind().await?;
+    let sem = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&sem)
+        .try_acquire_owned()
+        .map_err(|_| std::io::Error::other("acquire permit"))?;
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let slot = Arc::new(StdMutex::new(Some(release_rx)));
+    let handler = Arc::new(move |_req: BridgeRequest| {
+        let slot = Arc::clone(&slot);
+        async move {
+            if let Some(rx) = slot.lock().ok().and_then(|mut g| g.take()) {
+                let _ = rx.await;
+            }
+            BridgeResponse {
+                ok: true,
+                text: "done".into(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            handle_conn(stream, Duration::from_millis(50), handler, permit).await;
+        }
+    });
+
+    let resp = forward_tool_call(
+        addr,
+        "tok",
+        "slow".into(),
+        json!({}),
+        client_rpc_timeout(Duration::from_millis(50)),
+        "测试",
+    )
+    .await;
+    assert!(!resp.ok && resp.text.contains("仍在 Hub 后台继续执行"));
+    // 连接已返回超时响应，但后台 exec 未结束前并发 permit 必须持续占用。
+    assert!(Arc::clone(&sem).try_acquire_owned().is_err());
+
+    let _ = release_tx.send(());
+    assert!(
+        timeout(WAIT, Arc::clone(&sem).acquire_owned())
+            .await
+            .is_ok_and(|r| r.is_ok())
+    );
+    let _ = timeout(WAIT, server).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_utf8_line_reports_too_large_before_utf8_check_on_multibyte_split()
+-> Result<(), std::io::Error> {
+    // 10 字节上限 + 1 字节探测窗口会恰好把 4 个 3 字节中文字符（12 字节）劈在多字节中间；必须准确报 TooLarge。
+    let multibyte = "你好世界\n";
+    assert!(matches!(
+        read_bounded_utf8_line(multibyte.as_bytes(), 10).await,
+        Err(BoundedLineError::TooLarge)
+    ));
+    assert_eq!(
+        read_bounded_utf8_line(multibyte.as_bytes(), 16).await.ok(),
+        Some(multibyte.to_owned())
+    );
+    assert!(matches!(
+        read_bounded_utf8_line(&[0xff, 0xfe, b'\n'][..], 16).await,
+        Err(BoundedLineError::InvalidUtf8)
+    ));
+
+    // 端到端验证：超过 MAX_REQ_BYTES 的多字节 UTF-8 请求必须收到明确的“请求载荷超出上限”响应，而非静默断连。
+    let (listener, addr) = bind().await?;
+    let shutdown = Arc::new(Notify::new());
+    let handler = Arc::new(|_req: BridgeRequest| async {
+        BridgeResponse {
+            ok: true,
+            text: "ok".into(),
+        }
+    });
+    tokio::spawn(serve_loopback_rpc(
+        listener,
+        arm_shutdown(&shutdown),
+        WAIT,
+        handler,
+    ));
+
+    let mut stream = TcpStream::connect(addr).await?;
+    let huge_zh = "中".repeat(MAX_REQ_BYTES / 3 + 2);
+    assert!(huge_zh.len() > MAX_REQ_BYTES);
+    let mut payload = format!("{{\"token\":\"t\",\"tool\":\"x\",\"arguments\":\"{huge_zh}\"}}\n");
+    if payload.len() <= MAX_REQ_BYTES {
+        payload.push_str("中\n");
+    }
+    let _ = stream.write_all(payload.as_bytes()).await;
+    let _ = stream.flush().await;
+    let reply_line = timeout(WAIT, read_bounded_utf8_line(stream, MAX_RESP_BYTES))
+        .await
+        .map_err(|_| std::io::Error::other("读取超限回包超时"))?
+        .map_err(|_| std::io::Error::other("超限回包读取失败"))?;
+    let resp: BridgeResponse =
+        serde_json::from_str(&reply_line).map_err(|e| std::io::Error::other(e.to_string()))?;
+    assert!(
+        !resp.ok && resp.text.contains("请求载荷超出上限"),
+        "{resp:?}"
+    );
+    shutdown.notify_waiters();
+    Ok(())
 }

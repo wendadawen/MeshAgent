@@ -10,9 +10,10 @@ use uuid::Uuid;
 
 use super::{LaunchError, TurnSpec, after_launch, launch_auto};
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::queue_state::{Next, QueueGate};
+use crate::util::now_ms;
 
 /// 调用方持有本会话 action 锁，保证插话回执先于该轮结束事件落库。只在明确未投递时才排队。
 pub(in crate::sessions) async fn try_steer(
@@ -61,7 +62,7 @@ pub(in crate::sessions) async fn try_steer(
                 },
             )
             .await?;
-            super::resolve_deferred_questions(engine, live, &answer, DecisionActor::Human).await;
+            resolve_deferred_questions(engine, live, &answer, DecisionActor::Human).await;
             Ok(true)
         }
         Err(ProviderError::Unsupported(_)) => Ok(false),
@@ -84,15 +85,7 @@ pub(in crate::sessions) async fn enqueue(
         queued_at: now_ms(),
     };
     live.edit_queue(engine, |state| {
-        // 新排队消息解除手动搁置；若当前轮次正处于打断收尾，标记用户已显式续跑防收尾回手搁置。
-        if state.gate == QueueGate::Held {
-            state.gate = QueueGate::Open;
-        }
-        if let Some(turn) = state.current_turn.as_mut()
-            && turn.interrupting
-        {
-            turn.queue_resumed_during_interrupt = true;
-        }
+        state.open_gate_for_resume();
         state.queue.push_back(message);
         Ok(())
     })
@@ -169,6 +162,66 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
     }
 }
 
+/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除遗留的异步提问并同步刷新摘要与广播 `QuestionResolved`。
+pub(super) async fn resolve_deferred_questions(
+    engine: &Engine,
+    live: &LiveSession,
+    answer: &str,
+    actor: DecisionActor,
+) {
+    let (removed, snapshot) = {
+        let mut state = live.inner.lock().await;
+        let mut removed = Vec::new();
+        state.pending_questions.retain(|q| {
+            if q.deferred {
+                removed.push(q.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        crate::sessions::pump::sync_pending_summary(&mut state);
+        state.session.updated_at = now_ms();
+        (removed, state.snapshot())
+    };
+    let (rev, session) = snapshot;
+    let mut iter = removed.into_iter();
+    if let Some(first_id) = iter.next() {
+        let event = Event::QuestionResolved {
+            question_id: first_id.clone(),
+            answer: answer.to_owned(),
+            resolved_by: actor,
+        };
+        if let Err(err) = live
+            .persist_snapshot(engine, rev, &session, Some(event))
+            .await
+        {
+            tracing::warn!(
+                session_id = %session.id,
+                question_id = %first_id,
+                "广播异步提问已解决事件失败: {err}"
+            );
+        }
+    }
+    for question_id in iter {
+        let event = Event::QuestionResolved {
+            question_id: question_id.clone(),
+            answer: answer.to_owned(),
+            resolved_by: actor,
+        };
+        if let Err(err) = engine::publish(engine, Some(&session.id), event).await {
+            tracing::warn!(
+                session_id = %session.id,
+                question_id,
+                "广播异步提问已解决事件失败: {err}"
+            );
+        }
+    }
+}
+
 /// 所有终态走同一条续跑路径。连续投递失败时迭代消费已记账的轮次，避免递归和重复发送。
 pub(in crate::sessions) async fn settle_after_turn(
     engine: &Engine,
@@ -196,8 +249,21 @@ pub(in crate::sessions) async fn settle_after_turn(
                 park_failed_launch(engine, live, next).await;
                 return Err(err);
             }
-            Err(LaunchError::Committed(err)) => {
-                tracing::warn!("排队轮次投递失败，继续处理下一项：{err}")
+            Err(LaunchError::Committed {
+                err,
+                driver_unavailable: true,
+            }) => {
+                tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
+                if live.inner.lock().await.mcp_dirty {
+                    live.detach_if_idle_locked(engine, None).await;
+                }
+                return Err(err);
+            }
+            Err(LaunchError::Committed {
+                err,
+                driver_unavailable: false,
+            }) => {
+                tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");
             }
         }
     }

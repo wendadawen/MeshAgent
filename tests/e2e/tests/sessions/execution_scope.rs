@@ -1,6 +1,6 @@
 //! 真实子进程回收边界回归：验证取消与终止时另起进程组及脱离后代均可被回收，且不误伤同会话托管任务与其他会话。
 #![cfg(unix)]
-use crate::common::TempDir;
+use crate::common::temp_dir;
 use mesh_execution::{Children, background_command, terminate};
 use mesh_server::workspace::BackgroundTaskManager;
 use std::fs;
@@ -55,7 +55,7 @@ fn probe_script(port: u16, tag: char) -> String {
 /// 同时不误伤基线常驻进程、根进程、其他会话及同一会话的 Hub 托管任务。
 #[tokio::test]
 async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_peers() -> Result {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let cwd_a = data.path().join("sessions/a/workspace");
     let cwd_b = data.path().join("sessions/b/workspace");
     fs::create_dir_all(&cwd_a)?;
@@ -122,50 +122,50 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
 
     let (tx, _) = broadcast::channel(8);
     let tasks = BackgroundTaskManager::new(tx, data.path().to_path_buf());
-    let managed_cmd = format!(r#"exec node -e "{}""#, probe('M'));
-    let managed = tasks
-        .spawn_command("a", cwd_a.clone(), None, managed_cmd, false)
-        .await?;
-    let mut managed_stream = accept_tag(&server, b'M').await?;
-
-    cli_in.write_all(b"orphan\nlate\n").await?;
-    let mut orphan = None;
-    let mut late = None;
-    for _ in 0..2 {
-        let (mut stream, _) = timeout(Duration::from_secs(5), server.accept()).await??;
-        match timeout(Duration::from_secs(5), stream.read_u8()).await?? {
-            b'O' => orphan = Some(stream),
-            b'L' => late = Some(stream),
-            other => return Err(format!("收到未知探针 {other}").into()),
-        }
-    }
-    let mut orphan = orphan.ok_or("缺少脱离工具探针")?;
-    let mut late = late.ok_or("缺少延迟派生探针")?;
-
-    // 先在父树内观察到 orphan 和 late，再合并发送 D 与首个 P，覆盖 TCP 粘包场景。
-    let _ = before.since().await.ok_or("工具采样失败")?;
-    orphan.write_all(b"DP").await?;
-    timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            if orphan.read_u8().await? == b'Y' {
-                return Result::Ok(());
-            }
-            tick.tick().await;
-            orphan.write_all(b"P").await?;
-        }
-    })
-    .await??;
-
-    // 取消前获取快照；随后在取消到回收窗口内由仍挂在根树下的 late 派生另组孙进程 G。
-    let turn = before.since().await.ok_or("取消快照失败")?;
-    late.write_all(b"S").await?;
-    let mut grandchild = accept_tag(&server, b'G').await?;
-
-    turn.reap().await;
-
     let outcome: Result = async {
+        let managed_cmd = format!(r#"exec node -e "{}""#, probe('M'));
+        let managed = tasks
+            .spawn_command("a", cwd_a.clone(), None, managed_cmd, false)
+            .await?;
+        let mut managed_stream = accept_tag(&server, b'M').await?;
+
+        cli_in.write_all(b"orphan\nlate\n").await?;
+        let mut orphan = None;
+        let mut late = None;
+        for _ in 0..2 {
+            let (mut stream, _) = timeout(Duration::from_secs(5), server.accept()).await??;
+            match timeout(Duration::from_secs(5), stream.read_u8()).await?? {
+                b'O' => orphan = Some(stream),
+                b'L' => late = Some(stream),
+                other => return Err(format!("收到未知探针 {other}").into()),
+            }
+        }
+        let mut orphan = orphan.ok_or("缺少脱离工具探针")?;
+        let mut late = late.ok_or("缺少延迟派生探针")?;
+
+        // 先在父树内观察到 orphan 和 late，再合并发送 D 与首个 P，覆盖 TCP 粘包场景。
+        let _ = before.since().await.ok_or("工具采样失败")?;
+        orphan.write_all(b"DP").await?;
+        timeout(Duration::from_secs(5), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                if orphan.read_u8().await? == b'Y' {
+                    return Result::Ok(());
+                }
+                tick.tick().await;
+                orphan.write_all(b"P").await?;
+            }
+        })
+        .await??;
+
+        // 取消前获取快照；随后在取消到回收窗口内由仍挂在根树下的 late 派生另组孙进程 G。
+        let turn = before.since().await.ok_or("取消快照失败")?;
+        late.write_all(b"S").await?;
+        let mut grandchild = accept_tag(&server, b'G').await?;
+
+        turn.reap().await;
+
         assert_dead(&mut orphan, "已脱离父树的本轮工具").await?;
         assert_dead(&mut late, "另起进程组的本轮工具").await?;
         assert_dead(&mut grandchild, "取消窗口内新派生的另组孙进程").await?;
@@ -179,11 +179,12 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
                 .as_deref(),
             Some("pong")
         );
+        let _ = tasks.stop("a", &managed.id).await;
         Ok(())
     }
     .await;
 
-    let _ = tasks.stop("a", &managed.id).await;
+    tasks.shutdown().await;
     terminate(&mut peer_cli).await;
     terminate(&mut cli).await;
     let _ = assert_dead(&mut resident, "清理基线常驻").await;
@@ -193,7 +194,7 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
 /// 真实进程验证：terminate 的 SIGTERM 宽限期内若子进程新派生另组后代，SIGKILL 前须补采并回收。
 #[tokio::test]
 async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Result {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let cwd = data.path().join("sessions/term/workspace");
     fs::create_dir_all(&cwd)?;
 
@@ -226,7 +227,7 @@ async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Resul
 /// 探针须按字节解析粘包命令，并在对端断开时自退出，防止测试早退泄漏进程。
 #[tokio::test]
 async fn probe_handles_coalesced_bytes_and_exits_on_eof() -> Result {
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let cwd = data.path().join("sessions/probe/workspace");
     fs::create_dir_all(&cwd)?;
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, ServerFrame};
+use mesh_protocol::{ErrorPayload, Event, EventEnvelope, ServerFrame};
 use mesh_transport::Channel;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -11,7 +11,7 @@ use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
 use crate::sessions::SessionError;
 use crate::storage::StoreError;
-use crate::workspace::web::WebFrames;
+use crate::workspace::WebFrames;
 
 /// 交错补齐单步批量上限，确保大积压重连期间及时让出给入站心跳、紧急指令与撤销。
 const CATCHUP_CHUNK_LIMIT: u32 = 16;
@@ -23,12 +23,13 @@ const DATA_QUEUE_CAP: usize = 64;
 
 #[path = "frame_fit.rs"]
 mod frame_fit;
-use frame_fit::{FRAME_BUDGET, fit_frame, send_frame, serialized_len};
+use frame_fit::{FRAME_BUDGET, fit_frame, send_frame};
 
-/// 精确可见水位查询结果：区分“确实无可见事件（`Seq(0)`）”与“扫描页耗尽需强制对账（`Exhausted`）”。
+/// 精确可见水位查询结果：区分“精确可见序号”“尾部超单帧上限父事件”与“扫描页耗尽”。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VisibleLatest {
     Seq(u64),
+    Oversized(u64),
     Exhausted,
 }
 
@@ -78,8 +79,11 @@ impl ChildSessionCache {
 
     fn record(&mut self, sid: &str, is_child: bool) {
         self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(sid) {
+            *entry = (is_child, self.tick);
+            return;
+        }
         if self.entries.len() >= CHILD_CACHE_CAP
-            && !self.entries.contains_key(sid)
             && let Some(lru_key) = self
                 .entries
                 .iter()
@@ -111,14 +115,18 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
         || matches!(event, Event::UserMessage { .. } | Event::UserSteered { .. })
 }
 
-/// 大帧只走连接私有槽。失败通知只取快照，待出站队列接收后确认；广播滞后时补齐。
+/// 实况帧与弹窗/下拉/文件选择器等网页交互事件只走连接私有 `WebFrames` 通道，
+/// 全局 `ephemeral_tx` 即使意外收到也一律丢弃，杜绝跨连接错推；失败通知只取快照，广播滞后时补齐。
 pub(super) fn control_events(
     frames: &WebFrames,
     event: Result<EventEnvelope, broadcast::error::RecvError>,
 ) -> Vec<EventEnvelope> {
     match event {
         Ok(envelope) => match &envelope.event {
-            Event::WebScreencastFrame { .. } => Vec::new(),
+            Event::WebScreencastFrame { .. }
+            | Event::WebDialogOpening { .. }
+            | Event::WebSelectMenu { .. }
+            | Event::WebFileChooser { .. } => Vec::new(),
             Event::WebPreviewFailed { tab_id, .. } => frames.failures(Some(tab_id)),
             _ => vec![envelope],
         },
@@ -384,17 +392,26 @@ async fn visible_latest_seq_with_budget(
             let Some(envelope) = state.store.list_recent_events(before, 1).await?.pop() else {
                 return Ok(VisibleLatest::Seq(0));
             };
+            if envelope.seq != seq {
+                continue;
+            }
             let skip = child_cache
                 .should_skip_for_link(state, &envelope)
                 .await
                 .map_err(|err| StoreError::Query(err.to_string()))?;
-            if envelope.seq == seq
-                && !skip
-                && fit_frame(ServerFrame::Event { envelope }, budget, false)
-                    .is_ok_and(|out| out.is_some())
-            {
-                return Ok(VisibleLatest::Seq(seq));
+            if skip {
+                continue;
             }
+            // 可见父事件超出单帧上限时绝不静默跳回旧序号，显式返回 `Oversized(seq)` 触发 `StreamResync`。
+            return Ok(
+                if fit_frame(ServerFrame::Event { envelope }, budget, false)
+                    .is_ok_and(|out| out.is_some())
+                {
+                    VisibleLatest::Seq(seq)
+                } else {
+                    VisibleLatest::Oversized(seq)
+                },
+            );
         }
     }
     Ok(if through == 0 {
@@ -428,38 +445,6 @@ pub(super) async fn wait_revoked(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
-    }
-}
-
-pub(super) async fn read_hello(
-    channel: &dyn Channel,
-) -> Result<(u16, Option<String>, Option<u64>), ErrorPayload> {
-    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(5), channel.recv()).await
-    {
-        Ok(Ok(Some(bytes))) => bytes,
-        Ok(Ok(None)) | Ok(Err(_)) => return Err(ErrorCode::Disconnected.into()),
-        Err(_) => return Err(ErrorCode::Timeout.into()),
-    };
-    if bytes.len() > 16 * 1024 {
-        return Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            "Hello 帧超出大小上限",
-        ));
-    }
-    match serde_json::from_slice::<ClientFrame>(&bytes) {
-        Ok(ClientFrame::Hello {
-            protocol_version,
-            token,
-            since_seq,
-        }) => Ok((protocol_version, token.filter(|v| !v.is_empty()), since_seq)),
-        Ok(_) => Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            "首帧不是 Hello",
-        )),
-        Err(err) => Err(ErrorPayload::new(
-            ErrorCode::ProtocolMismatch,
-            err.to_string(),
-        )),
     }
 }
 

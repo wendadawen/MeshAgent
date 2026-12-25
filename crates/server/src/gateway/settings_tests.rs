@@ -401,7 +401,7 @@ async fn disabling_browser_mcp_immediately_revokes_cdp_proxy_tokens() -> TestRes
         shutdown_rx: base.shutdown_rx.clone(),
         idempotency: Arc::clone(&base.idempotency),
         detached_tasks: Arc::clone(&base.detached_tasks),
-        archive_locks: crate::gateway::ArchiveLocks::default(),
+        archive_locks: crate::util::KeyedLocks::default(),
         focus: crate::gateway::focus::FocusRegistry::default(),
     });
 

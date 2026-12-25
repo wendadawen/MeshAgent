@@ -5,6 +5,7 @@ use mesh_transport::Channel;
 
 // 与传输层 32 MiB 明文上限之间留出余量，序列化过程中即限制缓冲区增长。
 pub(super) const FRAME_BUDGET: usize = 32 * 1024 * 1024 - 64 * 1024;
+const INITIAL_FRAME_BUF_CAPACITY: usize = 4096;
 const DEGRADED_TOOL_TEXT_BYTES: usize = 16 * 1024;
 const DEGRADED_TOOL_SUFFIX: &str = "\n…（输出超过单帧传输上限，已截断）";
 
@@ -30,26 +31,12 @@ impl std::io::Write for FrameBuffer {
     }
 }
 
-/// 零堆分配统计任意可序列化值的 JSON 字节数（复用 `FrameBuffer`）。
-pub(super) fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
-    let mut buf = FrameBuffer {
-        bytes: None,
-        len: 0,
-        budget: usize::MAX,
-    };
-    let _ = serde_json::to_writer(&mut buf, value);
-    buf.len
-}
-
-fn truncate_utf8_bytes(text: &mut String, max_bytes: usize, suffix: &str) -> bool {
-    if text.len() <= max_bytes {
+fn truncate_with_suffix(text: &mut String, max_bytes: usize, suffix: &str) -> bool {
+    let prefix_len = crate::util::truncate_utf8(text, max_bytes).len();
+    if prefix_len == text.len() {
         return false;
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
+    text.truncate(prefix_len);
     text.push_str(suffix);
     true
 }
@@ -78,14 +65,14 @@ fn degrade_oversized_event(event: &mut Event) -> bool {
             input_summary,
             ..
         } => {
-            changed |= truncate_utf8_bytes(
+            changed |= truncate_with_suffix(
                 output_summary,
                 DEGRADED_TOOL_TEXT_BYTES,
                 DEGRADED_TOOL_SUFFIX,
             );
             if let Some(input) = input_summary.as_mut() {
                 changed |=
-                    truncate_utf8_bytes(input, DEGRADED_TOOL_TEXT_BYTES, DEGRADED_TOOL_SUFFIX);
+                    truncate_with_suffix(input, DEGRADED_TOOL_TEXT_BYTES, DEGRADED_TOOL_SUFFIX);
             }
         }
         _ => {}
@@ -99,7 +86,7 @@ pub(super) fn fit_frame(
     keep_bytes: bool,
 ) -> serde_json::Result<Option<Vec<u8>>> {
     let mut buf = FrameBuffer {
-        bytes: keep_bytes.then(Vec::new),
+        bytes: keep_bytes.then(|| Vec::with_capacity(INITIAL_FRAME_BUF_CAPACITY.min(budget))),
         len: 0,
         budget,
     };

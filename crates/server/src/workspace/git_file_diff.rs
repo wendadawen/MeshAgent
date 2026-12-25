@@ -6,12 +6,18 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::{GitDiffCommitRef, GitDiffScope, GitDiffSource};
 
+use crate::workspace::file_content::is_probably_binary;
 use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
-use crate::workspace::git::{read_head_sha, resolve_repo_root, run_git, run_git_stdout};
+use crate::workspace::git::{
+    GitOut, read_head_sha, repo_relative_prefix_async, resolve_repo_root, run_git, run_git_stdout,
+};
 use crate::workspace::git_diff_filter::{
     SingleFilePathspec, parse_porcelain_z, resolve_single_file_pathspec, with_repo_paths,
 };
-use crate::workspace::git_graph::{MAX_DIFF_BYTES, check_diff_path, filtered_diff, truncate_diff};
+use crate::workspace::git_graph::{
+    MAX_DIFF_BYTES, check_diff_path, ensure_truncated_fallback_safe, filtered_diff,
+    push_single_file_args, truncate_diff,
+};
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 
 /// Git 空树对象 SHA-1：在无首次提交（unborn `HEAD`）仓库中对比工作区与索引改动。
@@ -25,19 +31,23 @@ enum WorktreeMode {
 }
 
 /// 将调用方传入的路径精确换算为 Git 仓库根相对路径（绝不靠磁盘 `exists()` 猜测，兼容已删除与子目录同名文件）。
-fn resolve_git_rel_path(repo_root: &Path, dir: &Path, rel: &str, path_in_repo: bool) -> String {
+async fn resolve_git_rel_path(
+    repo_root: &Path,
+    dir: &Path,
+    rel: &str,
+    path_in_repo: bool,
+) -> String {
     if path_in_repo {
         return rel.to_owned();
     }
-    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let Ok(sub) = canon_dir.strip_prefix(&canon_root) else {
-        return rel.to_owned();
-    };
-    let Some(prefix) = to_slash_path(sub).filter(|s| !s.is_empty()) else {
-        return rel.to_owned();
-    };
-    format!("{prefix}/{rel}")
+    match repo_relative_prefix_async(repo_root, dir)
+        .await
+        .map(|(_, prefix)| prefix)
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}/{rel}"),
+        None => rel.to_owned(),
+    }
 }
 
 /// 沿目标路径向上查找工作区内最近已存在的父目录，精确解析子模块/多仓子仓库归属根与仓库相对路径（兼容已删除文件）。
@@ -79,16 +89,15 @@ async fn resolve_repo_from_target_parent(
     let Some(found_repo) = resolve_repo_root(&canon_ancestor).await? else {
         return Ok(None);
     };
-    let canon_repo = tokio::fs::canonicalize(&found_repo)
-        .await
-        .unwrap_or(found_repo);
-    let Ok(sub) = canon_ancestor.strip_prefix(&canon_repo) else {
+    let Some((canon_repo, sub_rel)) =
+        repo_relative_prefix_async(&found_repo, &canon_ancestor).await
+    else {
         return Ok(None);
     };
     let full_rel = tail_parts
         .iter()
         .rev()
-        .fold(sub.to_path_buf(), |acc, seg| acc.join(seg));
+        .fold(PathBuf::from(sub_rel), |acc, seg| acc.join(seg));
     let Some(slash_rel) = to_slash_path(&full_rel).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -114,7 +123,7 @@ async fn resolve_diff_repo_and_path(
         return Ok((Some(repo), Some(rel)));
     }
     let resolved = match top_repo.as_deref() {
-        Some(root) => resolve_git_rel_path(root, dir, p, path_in_repo),
+        Some(root) => resolve_git_rel_path(root, dir, p, path_in_repo).await,
         None => p.to_owned(),
     };
     Ok((top_repo, Some(resolved)))
@@ -207,7 +216,7 @@ async fn build_untracked_preview(
             .take((MAX_DIFF_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .is_err()
-            || bytes[..bytes.len().min(4096)].contains(&0)
+            || is_probably_binary(&bytes)
         {
             return (String::new(), false);
         }
@@ -229,6 +238,42 @@ async fn build_untracked_preview(
     .await
 }
 
+/// 解析工作区 `--name-status -z` 结果；大仓库超限截断且未命中前缀时：
+/// 仓库与 `data_dir` 重叠则 fail-closed 拒绝，否则复核敏感路径后回退无 `-M` 单路径 diff。
+async fn resolve_worktree_pathspec_from_status(
+    repo_root: &Path,
+    data_dir: &Path,
+    repo_rel: &str,
+    status_out: GitOut,
+) -> Result<SingleFilePathspec, WorkspaceError> {
+    if !status_out.ok {
+        return Err(WorkspaceError::Git(status_out.message()));
+    }
+    let spec = resolve_single_file_pathspec(
+        repo_root,
+        data_dir,
+        status_out.stdout,
+        vec![repo_rel.to_owned()],
+    )
+    .await?;
+    if matches!(spec, SingleFilePathspec::Untouched) && status_out.truncated {
+        ensure_truncated_fallback_safe(repo_root, data_dir, &[repo_rel.to_owned()]).await?;
+        return Ok(SingleFilePathspec::Single(repo_rel.to_owned()));
+    }
+    Ok(spec)
+}
+
+/// 核查暂存区是否存在指向 `repo_rel` 的敏感重命名来源；若 `--cached --name-status` 超限截断且仓库与 `data_dir` 重叠则 fail-closed。
+async fn verify_staged_rename_safety(
+    repo_root: &Path,
+    data_dir: &Path,
+    repo_rel: &str,
+    staged_out: GitOut,
+) -> Result<(), WorkspaceError> {
+    resolve_worktree_pathspec_from_status(repo_root, data_dir, repo_rel, staged_out).await?;
+    Ok(())
+}
+
 async fn run_worktree_diff(
     repo_root: &Path,
     data_dir: &Path,
@@ -245,6 +290,12 @@ async fn run_worktree_diff(
         ""
     };
 
+    let head_slice = [head_tree];
+    let mode_args: &[&str] = match mode {
+        WorktreeMode::Unstaged => &[],
+        WorktreeMode::Staged => &["--cached"],
+        WorktreeMode::Head => &head_slice,
+    };
     let mut args = vec![
         "--literal-pathspecs",
         "diff",
@@ -253,64 +304,34 @@ async fn run_worktree_diff(
     ];
     let pathspec: SingleFilePathspec;
     if let Some(p) = repo_rel {
-        // 若文件在索引中是由敏感文件暂存改名而来（如 `git mv .env safe.txt`），未暂存查询同样必须拒绝泄露上下文。
+        // 若文件在索引中是由敏感文件暂存改名而来（如 `git mv secrets/hub.key safe.txt`），未暂存查询同样必须拒绝泄露上下文。
         if matches!(mode, WorktreeMode::Unstaged) {
-            let staged_z = run_git_stdout(
+            let staged_out = run_git(
                 repo_root,
                 &["diff", "-M", "--name-status", "-z", "--cached"],
             )
             .await?;
-            let _ = resolve_single_file_pathspec(repo_root, data_dir, staged_z, vec![p.to_owned()])
-                .await?;
+            verify_staged_rename_safety(repo_root, data_dir, p, staged_out).await?;
         }
         let mut ns_args = vec!["diff", "-M", "--name-status", "-z"];
-        match mode {
-            WorktreeMode::Unstaged => {}
-            WorktreeMode::Staged => ns_args.push("--cached"),
-            WorktreeMode::Head => ns_args.push(head_tree),
-        }
-        let status_z = run_git_stdout(repo_root, &ns_args).await?;
+        ns_args.extend_from_slice(mode_args);
+        let status_out = run_git(repo_root, &ns_args).await?;
         pathspec =
-            resolve_single_file_pathspec(repo_root, data_dir, status_z, vec![p.to_owned()]).await?;
-        if matches!(pathspec, SingleFilePathspec::Untouched) {
+            resolve_worktree_pathspec_from_status(repo_root, data_dir, p, status_out).await?;
+        if !push_single_file_args(&mut args, &pathspec, mode_args) {
             if !matches!(mode, WorktreeMode::Staged) {
                 return build_untracked_preview(repo_root, data_dir, p).await;
             }
             return Ok((String::new(), false));
         }
-        if matches!(pathspec, SingleFilePathspec::Renamed { .. }) {
-            args.push("-M");
-        }
-        match mode {
-            WorktreeMode::Unstaged => {}
-            WorktreeMode::Staged => args.push("--cached"),
-            WorktreeMode::Head => args.push(head_tree),
-        }
-        args.push("--");
-        match &pathspec {
-            SingleFilePathspec::Single(target) => args.push(target.as_str()),
-            SingleFilePathspec::Renamed { old_path, new_path } => {
-                args.push(old_path.as_str());
-                args.push(new_path.as_str());
-            }
-            SingleFilePathspec::Untouched => {}
-        }
     } else {
         args.push("-M");
-        match mode {
-            WorktreeMode::Unstaged => {}
-            WorktreeMode::Staged => args.push("--cached"),
-            WorktreeMode::Head => args.push(head_tree),
-        }
+        args.extend_from_slice(mode_args);
     }
 
     let out = run_git(repo_root, &args).await?;
     if !out.ok {
-        return Err(WorkspaceError::Git(if out.stderr.trim().is_empty() {
-            out.stdout.trim().to_owned()
-        } else {
-            out.stderr.trim().to_owned()
-        }));
+        return Err(WorkspaceError::Git(out.message()));
     }
     if out.truncated || !out.stdout.trim().is_empty() {
         let (diff, truncated) = filtered_diff(repo_root, data_dir, out.stdout).await?;

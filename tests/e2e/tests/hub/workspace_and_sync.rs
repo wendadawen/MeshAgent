@@ -27,8 +27,8 @@ async fn recv_wire(ch: &dyn Channel) -> Result<ServerFrame, String> {
 
 #[tokio::test]
 async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), String> {
-    let data = TempDir::create()?;
-    let work = TempDir::create()?;
+    let data = temp_dir()?;
+    let work = temp_dir()?;
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = running.connect("e2e-resync").await?;
 
@@ -65,14 +65,14 @@ async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), S
 
     let _ = ch.close().await;
     let _ = pool.disconnect("e2e-resync").await;
-    running.shutdown();
+    running.shutdown_async().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<(), String> {
-    let data = TempDir::create()?;
-    let work = TempDir::create()?;
+    let data = temp_dir()?;
+    let work = temp_dir()?;
     std::fs::write(work.path().join(".env"), "SECRET=1").map_err(|e| e.to_string())?;
     std::fs::write(work.path().join("safe.txt"), "ok").map_err(|e| e.to_string())?;
 
@@ -108,8 +108,8 @@ async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<()
         );
     }
 
-    // 3. WebCdpSetFileInput 先校验活跃会话与附着归属，再校验工作区与敏感路径（拒绝 .env 与软链逃逸）。
-    let outside = TempDir::create()?;
+    // 2. WebCdpSetFileInput 先校验活跃会话与附着归属，未附着标签一律返回 InvalidInput。
+    let outside = temp_dir()?;
     std::fs::write(outside.path().join("outside-secret.txt"), "top-secret")
         .map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -145,6 +145,7 @@ async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<()
                 work.path().to_path_buf(),
                 data.path().to_path_buf(),
                 vec![allowed.into()],
+                None,
             )
             .await
             .is_ok(),
@@ -157,6 +158,7 @@ async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<()
             work.path().to_path_buf(),
             data.path().to_path_buf(),
             vec![hub_db],
+            None,
         )
         .await
         .is_err(),
@@ -188,7 +190,7 @@ async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<()
     }
 
     let _ = pool.disconnect("e2e-web").await;
-    running.shutdown();
+    running.shutdown_async().await;
     Ok(())
 }
 
@@ -198,73 +200,89 @@ async fn cdp_proxy_blocks_cross_session_and_uses_token_file() -> Result<(), Stri
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    let data = TempDir::create()?;
+    let data = temp_dir()?;
     let parent_id = "sess-parent-web";
 
     // WebCdpProxy 跨会话 WS 握手拒绝、令牌吊销与无明文 argv 令牌文件。
+    // 通过 RAII 守卫与内部 async 块确保任意早退或断言失败均释放代理端口、令牌文件与后台浏览器。
+    struct ProxyGuard(std::sync::Arc<WebCdpProxy>);
+    impl Drop for ProxyGuard {
+        fn drop(&mut self) {
+            self.0.cleanup_all_tokens();
+            self.0.shutdown_handle().notify_waiters();
+        }
+    }
+
     let (tx, _) = tokio::sync::broadcast::channel(8);
     let mgr = WebPreviewManager::new(data.path().to_path_buf(), tx);
-    let proxy = WebCdpProxy::start(mgr.clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    let ep_a = proxy.endpoint_for_owner(parent_id);
-    let ep_b = proxy.endpoint_for_owner("sess-other");
-    let rest_a = ep_a
-        .strip_prefix("http://127.0.0.1:")
-        .ok_or("ep_a 格式错误")?;
-    let (port_str, tok_a) = rest_a.split_once('/').ok_or("ep_a 缺少令牌")?;
-    let tok_b = ep_b.rsplit('/').next().ok_or("ep_b 缺少令牌")?;
-    let port: u16 = port_str.parse().map_err(|_| "端口解析失败")?;
-
-    let send_raw = |req: String| async move {
-        let mut s = TcpStream::connect(("127.0.0.1", port))
+    let proxy = ProxyGuard(
+        WebCdpProxy::start(mgr.clone())
             .await
-            .map_err(|e| e.to_string())?;
-        s.write_all(req.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 512];
-        let n = timeout(Duration::from_secs(2), s.read(&mut buf))
-            .await
-            .map_err(|_| "proxy 响应超时".to_owned())?
-            .map_err(|e| e.to_string())?;
-        Ok::<String, String>(String::from_utf8_lossy(&buf[..n]).into_owned())
-    };
-
-    // 跨会话尝试 WS 握手连接未归属自己的页面必须返回 403。
-    let ws_cross = send_raw(format!(
-        "GET /{tok_b}/devtools/page/target-of-a HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    ))
-    .await?;
-    assert!(
-        ws_cross.starts_with("HTTP/1.1 403"),
-        "跨会话页面 WS 必须 403，实际: {ws_cross}"
+            .map_err(|e| e.to_string())?,
     );
 
-    // 吊销后同会话令牌立即 403。
-    proxy.revoke_owner(parent_id);
-    let revoked_http = send_raw(format!(
-        "GET /{tok_a}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-    ))
-    .await?;
-    assert!(
-        revoked_http.starts_with("HTTP/1.1 403"),
-        "吊销后必须 403，实际: {revoked_http}"
-    );
+    let result = async {
+        let ep_a = proxy.0.endpoint_for_owner(parent_id);
+        let ep_b = proxy.0.endpoint_for_owner("sess-other");
+        let rest_a = ep_a
+            .strip_prefix("http://127.0.0.1:")
+            .ok_or("ep_a 格式错误")?;
+        let (port_str, tok_a) = rest_a.split_once('/').ok_or("ep_a 缺少令牌")?;
+        let tok_b = ep_b.rsplit('/').next().ok_or("ep_b 缺少令牌")?;
+        let port: u16 = port_str.parse().map_err(|_| "端口解析失败")?;
 
-    // mcp_for_owner 不得将令牌放入 argv，应通过私有令牌文件环境变量传递。
-    let mcp = proxy
-        .mcp_for_owner("sess-other", data.path())
-        .ok_or("mcp_for_owner 返回 None")?;
-    assert!(mcp.args.iter().all(|a| !a.contains(tok_b)));
-    assert!(
-        mcp.env
-            .iter()
-            .any(|(k, v)| k == "MESH_BROWSER_CDP_TOKEN_FILE" && Path::new(v).is_file())
-    );
+        let send_raw = |req: String| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(|e| e.to_string())?;
+            s.write_all(req.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 512];
+            let n = timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .map_err(|_| "proxy 响应超时".to_owned())?
+                .map_err(|e| e.to_string())?;
+            Ok::<String, String>(String::from_utf8_lossy(&buf[..n]).into_owned())
+        };
 
-    proxy.cleanup_all_tokens();
-    proxy.shutdown_handle().notify_waiters();
+        // 跨会话尝试 WS 握手连接未归属自己的页面必须返回 403。
+        let ws_cross = send_raw(format!(
+            "GET /{tok_b}/devtools/page/target-of-a HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ))
+        .await?;
+        assert!(
+            ws_cross.starts_with("HTTP/1.1 403"),
+            "跨会话页面 WS 必须 403，实际: {ws_cross}"
+        );
+
+        // 吊销后同会话令牌立即 403。
+        proxy.0.revoke_owner(parent_id);
+        let revoked_http = send_raw(format!(
+            "GET /{tok_a}/json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        ))
+        .await?;
+        assert!(
+            revoked_http.starts_with("HTTP/1.1 403"),
+            "吊销后必须 403，实际: {revoked_http}"
+        );
+
+        // mcp_for_owner 不得将令牌放入 argv，应通过私有令牌文件环境变量传递。
+        let mcp = proxy
+            .0
+            .mcp_for_owner("sess-other", data.path())
+            .ok_or("mcp_for_owner 返回 None")?;
+        assert!(mcp.args.iter().all(|a| !a.contains(tok_b)));
+        assert!(
+            mcp.env
+                .iter()
+                .any(|(k, v)| k == "MESH_BROWSER_CDP_TOKEN_FILE" && Path::new(v).is_file())
+        );
+        Ok::<(), String>(())
+    }
+    .await;
+
+    drop(proxy);
     mgr.shutdown_all().await;
-    Ok(())
+    result
 }

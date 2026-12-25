@@ -1,7 +1,7 @@
 //! 单个托管后台任务状态机、会话任务桶与有界快照辅助。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mesh_protocol::{BgTaskInfo, BgTaskKind, BgTaskStatus};
@@ -13,12 +13,12 @@ use crate::workspace::bg_tasks::clock::now_ms;
 use crate::workspace::bg_tasks::recovery::format_timer_wake_message;
 use crate::workspace::bg_tasks::retention::{Retention, retention};
 pub(super) use crate::workspace::bg_tasks::retention::{
-    build_updated_snapshot, prune_finished_locked, prune_persisted_tasks, retain_recent,
+    SpawnReservations, SpawnSlotGuard, build_updated_snapshot, check_capacity_locked,
+    check_text_limit, prune_finished_locked, prune_persisted_tasks, retain_recent,
 };
 use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask};
 use crate::workspace::bg_util::{LogBuf, clean_name, format_elapsed, short_task_id};
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
-use crate::workspace::traits::WorkspaceError;
 
 pub(super) const MAX_RUNNING_PER_SESSION: usize = 16;
 pub(super) const MAX_FINISHED_PER_SESSION: usize = 20;
@@ -88,7 +88,7 @@ impl ManagedTask {
                 log: LogBuf::default(),
                 wake_pending: None,
                 shutdown_exit: false,
-                awake_guard: Some(KeepAwake::global().acquire()),
+                awake_guard: None,
             }),
             cancel,
         });
@@ -121,8 +121,7 @@ impl ManagedTask {
                 log,
                 wake_pending: record.wake_pending,
                 shutdown_exit: false,
-                awake_guard: (record.status == BgTaskStatus::Running)
-                    .then(|| KeepAwake::global().acquire()),
+                awake_guard: None,
             }),
             cancel,
         });
@@ -153,6 +152,17 @@ impl ManagedTask {
     pub(super) fn is_running(&self) -> bool {
         let guard = crate::util::lock_unpoisoned(&self.state);
         guard.status == BgTaskStatus::Running && !guard.shutdown_exit
+    }
+
+    /// 仅在任务持久化入表成功后挂载防休眠租约；已退出或已持有时跳过。
+    pub(super) fn arm_keep_awake(&self) {
+        let mut guard = crate::util::lock_unpoisoned(&self.state);
+        if guard.status == BgTaskStatus::Running
+            && !guard.shutdown_exit
+            && guard.awake_guard.is_none()
+        {
+            guard.awake_guard = Some(KeepAwake::global().acquire());
+        }
     }
 
     pub(super) fn mark_shutdown(&self) {
@@ -283,31 +293,6 @@ impl ManagedTask {
     }
 }
 
-/// 按会话隔离的弱引用异步互斥锁表（所有持有者释放后自动回收，不留永久墓碑）。
-#[derive(Default)]
-pub(super) struct SessionLockMap {
-    locks: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
-}
-
-impl SessionLockMap {
-    pub(super) fn get_or_create(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = crate::util::lock_unpoisoned(&self.locks);
-        locks.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
-            return existing;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-
-    pub(super) fn get_existing(&self, session_id: &str) -> Option<Arc<Mutex<()>>> {
-        crate::util::lock_unpoisoned(&self.locks)
-            .get(session_id)
-            .and_then(Weak::upgrade)
-    }
-}
-
 pub(super) struct SessionTasks {
     pub(super) items: Vec<Arc<ManagedTask>>,
     /// 按会话隔离的唤醒闸门：避免在全局任务表锁下执行外部回调，同时保证归档等待在途唤醒完成。
@@ -339,32 +324,6 @@ pub(super) async fn take_and_cancel_session(
         }
         bucket.wake_gate
     })
-}
-
-pub(super) fn check_capacity_locked(
-    tasks: &HashMap<String, SessionTasks>,
-    session_id: &str,
-) -> Result<(), WorkspaceError> {
-    let Some(bucket) = tasks.get(session_id) else {
-        return Ok(());
-    };
-    let running = bucket.items.iter().filter(|t| t.is_running()).count();
-    if running >= MAX_RUNNING_PER_SESSION {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
-        )));
-    }
-    let pending_wake = bucket
-        .items
-        .iter()
-        .filter(|t| !t.is_running() && t.pending().is_some())
-        .count();
-    if pending_wake >= MAX_PENDING_WAKE_PER_SESSION {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "单会话待投递唤醒积压已达上限（{MAX_PENDING_WAKE_PER_SESSION}）"
-        )));
-    }
-    Ok(())
 }
 
 /// 任务驱动协程收尾时的终态意图：目标状态、是否落盘覆盖、是否需要唤醒所属会话。

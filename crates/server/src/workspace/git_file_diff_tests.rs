@@ -123,6 +123,22 @@ async fn dual_staged_unstaged_and_commit_range_and_last_commit_fallback()
     assert!(last_res.diff.contains("+    let w = 3;"));
     assert_eq!(last_res.commit.as_ref().map(|c| c.commit_count), Some(1));
 
+    // 4) 过期/不存在的 base_sha 不应阻断单文件 Diff，Auto 必须平滑回退到 LastCommit。
+    let stale_base_res = ops
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("app.rs"),
+                scope: GitDiffScope::Auto,
+                base_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                head_sha: Some(&head_sha),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(stale_base_res.source, GitDiffSource::LastCommit);
+    assert!(stale_base_res.diff.contains("+    let w = 3;"));
+
     Ok(())
 }
 
@@ -458,5 +474,85 @@ async fn unborn_head_submodule_multi_repo_and_merge_fallback_diffs_work()
         .await?;
     assert_eq!(merge_turn.source, GitDiffSource::TurnCommit);
     assert!(merge_turn.diff.contains("+from_merge_branch"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_truncated_status_fallback_and_turn_commit_base_none_fallback_work()
+-> Result<(), WorkspaceError> {
+    let dir = TestDir::new("git-worktree-trunc");
+    let root = dir.path();
+    let separate_data = TestDir::new("git-worktree-data");
+    git(root, &["init"]);
+    std::fs::create_dir_all(separate_data.join("secrets"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(separate_data.join("secrets/hub.key"), "HUB=1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("app.rs"), "let v = 1;\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        separate_data.join("secrets/hub.key"),
+        root.join("leak.link"),
+    )
+    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "init");
+
+    let truncated = || crate::workspace::git::GitOut {
+        ok: true,
+        truncated: true,
+        stdout: "M\0other.rs\0".to_owned(),
+        stderr: String::new(),
+    };
+    // 1) 不与 data_dir 重叠：正常回退无 -M 单路径，同时仍拦截指向 Hub secrets 的软链。
+    let spec = super::resolve_worktree_pathspec_from_status(
+        root,
+        separate_data.path(),
+        "app.rs",
+        truncated(),
+    )
+    .await?;
+    assert_eq!(
+        spec,
+        crate::workspace::git_diff_filter::SingleFilePathspec::Single("app.rs".into())
+    );
+    #[cfg(unix)]
+    assert!(matches!(
+        super::resolve_worktree_pathspec_from_status(
+            root,
+            separate_data.path(),
+            "leak.link",
+            truncated(),
+        )
+        .await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    // 2) 与 data_dir 重叠且截断未命中前缀：主 status 与 staged 复核均必须 fail-closed 拒绝。
+    assert!(matches!(
+        super::resolve_worktree_pathspec_from_status(root, root, "app.rs", truncated()).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+    assert!(matches!(
+        super::verify_staged_rename_safety(root, root, "app.rs", truncated()).await,
+        Err(WorkspaceError::FileAccessDenied(_))
+    ));
+
+    // base_sha = None 且 head_sha 失效时，Auto 必须平滑回退到 LastCommit，而非阻断预览。
+    let ops = LocalGitOps::with_data_dir(separate_data.path().to_path_buf());
+    let fallback = ops
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("app.rs"),
+                scope: GitDiffScope::Auto,
+                base_sha: None,
+                head_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(fallback.source, GitDiffSource::LastCommit);
+    assert!(fallback.diff.contains("+let v = 1;"));
     Ok(())
 }

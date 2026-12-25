@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use super::*;
-use mesh_execution::parse_process_snapshot;
+use mesh_execution::{parse_process_snapshot, process_identity};
 
 #[test]
 fn parses_ps_rows_with_spaces_in_command() {
@@ -67,7 +69,7 @@ fn parses_lsof_and_proc_net_tcp_listening_ports() {
 }
 
 #[test]
-fn redacts_mcp_config_paths_in_process_command() {
+fn redacts_mcp_config_and_token_paths_including_spaces_in_process_command() {
     assert_eq!(
         redact_process_command("claude --mcp-config /tmp/meshagent-claude-mcp-1234.json --verbose"),
         "claude --mcp-config <redacted> --verbose"
@@ -75,6 +77,67 @@ fn redacts_mcp_config_paths_in_process_command() {
     assert_eq!(
         redact_process_command("claude --mcp-config=/var/folders/x/meshagent-claude-mcp-9.json"),
         "claude --mcp-config=<redacted>"
+    );
+    assert_eq!(
+        redact_process_command(
+            "mesh-server bg-mcp --addr 127.0.0.1:9123 --token-file /Users/Alice Smith/Library/Application Support/MeshAgent/runtime/bg-tokens/abc.token --debug"
+        ),
+        "mesh-server bg-mcp --addr 127.0.0.1:9123 --token-file <redacted> --debug"
+    );
+    assert_eq!(
+        redact_process_command(
+            "mesh-server bg-mcp --token-file=/Users/Alice Smith/Application Support/t.token --addr 127.0.0.1:9123"
+        ),
+        "mesh-server bg-mcp --token-file=<redacted> --addr 127.0.0.1:9123"
+    );
+    assert_eq!(
+        redact_process_command(
+            "mesh-server bg-mcp --token-file \"/Users/a -b/c.token\" --addr 127.0.0.1:9123"
+        ),
+        "mesh-server bg-mcp --token-file <redacted> --addr 127.0.0.1:9123"
+    );
+    assert_eq!(
+        redact_process_command("cli --token secret-1 --api-key=sk-2 run"),
+        "cli --token <redacted> --api-key=<redacted> run"
+    );
+    // 以 `-` 开头的密钥或路径同样必须被无条件脱敏，且 `--config` 与各类内部 token 目录纳入兜底。
+    assert_eq!(
+        redact_process_command("cli --token -dash-secret --api-key -sk-dash --verbose"),
+        "cli --token <redacted> --api-key <redacted> --verbose"
+    );
+    assert_eq!(
+        redact_process_command("cli --token-file -dash.token --addr 127.0.0.1:9123"),
+        "cli --token-file <redacted> --addr 127.0.0.1:9123"
+    );
+    assert_eq!(
+        redact_process_command(
+            "node /app/cli.js --config /Users/Alice Smith/runtime/browser-mcp/pw-1.json --debug"
+        ),
+        "node /app/cli.js --config <redacted> --debug"
+    );
+    assert_eq!(
+        redact_process_command("node /app/cli.js --config=/tmp/pw-2.json"),
+        "node /app/cli.js --config=<redacted>"
+    );
+    for raw in [
+        "tool /data/runtime/team-tokens/t1.token",
+        "tool /data/runtime/team-deadbeef0123456789.token",
+        "tool /data/runtime/browser-tokens/b1.token",
+        "tool /data/runtime/browser-mcp/pw-3.json",
+        "tool /tmp/custom.token",
+        r"tool C:\data\runtime\team-tokens\t1.token",
+        r"tool C:\data\runtime\team-deadbeef0123456789.token",
+        r"tool C:\data\runtime\browser-tokens\b1.token",
+        r"tool C:\data\runtime\browser-mcp\pw-3.json",
+    ] {
+        assert_eq!(redact_process_command(raw), "tool <redacted>", "{raw}");
+    }
+    // `KEY=VALUE` 环境变量密钥赋值（含引号空格值）必须脱敏，普通环境变量保持原样。
+    assert_eq!(
+        redact_process_command(
+            "env OPENAI_API_KEY=sk-123 DB_PASSWORD=\"my secret pass\" my_token='a b c' AWS_ACCESS_KEY_ID=AKIA1 GITHUB_PRIVATE_KEY=pem pg_passwd=pw MY_APIKEY=k AUTH_SECRET=s SAFE_MODE=1 node app.js"
+        ),
+        "env OPENAI_API_KEY=<redacted> DB_PASSWORD=<redacted> my_token=<redacted> AWS_ACCESS_KEY_ID=<redacted> GITHUB_PRIVATE_KEY=<redacted> pg_passwd=<redacted> MY_APIKEY=<redacted> AUTH_SECRET=<redacted> SAFE_MODE=1 node app.js"
     );
 }
 
@@ -90,22 +153,28 @@ fn skips_root_and_internal_infra_processes_from_port_probing() {
     assert!(should_probe_listening_ports(100, &parsed[2]));
 }
 
-#[test]
-fn target_subtree_orders_bottom_up_and_excludes_root_and_siblings() {
-    let parsed = parse_process_snapshot(
-        "50 1 50 0.0 1024 00:10 Sat Dec 5 13:34:00 2026 hub\n\
-         100 50 100 0.1 1024 00:09 Sat Dec 5 13:34:01 2026 agent\n\
-         101 100 100 0.1 1024 00:08 Sat Dec 5 13:34:02 2026 sh -c wrapper\n\
-         102 101 100 0.1 1024 00:07 Sat Dec 5 13:34:03 2026 node child\n\
-         103 102 100 0.1 1024 00:06 Sat Dec 5 13:34:04 2026 worker grandchild\n\
-         104 100 100 0.1 1024 00:05 Sat Dec 5 13:34:05 2026 sibling_keep\n",
-    );
-    let subtree =
-        collect_target_subtree_bottom_up(50, 100, 101, &parsed).expect("应收集 target=101 子树");
-    let pids: Vec<u32> = subtree.iter().map(|p| p.pid).collect();
-    assert_eq!(pids, vec![103, 102, 101]);
-    assert!(collect_target_subtree_bottom_up(50, 100, 100, &parsed).is_none());
-    assert!(collect_target_subtree_bottom_up(50, 100, 50, &parsed).is_none());
+#[tokio::test]
+async fn kill_session_child_process_maps_validation_and_not_found_errors() {
+    assert!(matches!(
+        kill_session_child_process(Some(100), 1).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        kill_session_child_process(Some(100), 100).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        kill_session_child_process(None, 200).await,
+        Err(WorkspaceError::NotFound(_))
+    ));
+    assert!(matches!(
+        kill_session_child_process(Some(100), u32::MAX - 2).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        kill_session_child_process(Some(i32::MAX as u32 - 1), i32::MAX as u32 - 2).await,
+        Err(WorkspaceError::NotFound(_))
+    ));
 }
 
 #[cfg(unix)]

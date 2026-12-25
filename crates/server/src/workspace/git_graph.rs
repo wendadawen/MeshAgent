@@ -4,8 +4,11 @@ use std::path::Path;
 
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile};
 
-use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
-use crate::workspace::git::{resolve_repo_root, run_git_bounded, run_git_stdout as run_git};
+use crate::workspace::files::ensure_safe_rel_path;
+use crate::workspace::git::{
+    GitOut, repo_relative_prefix_async, resolve_repo_root, run_git as run_git_raw, run_git_bounded,
+    run_git_stdout as run_git,
+};
 use crate::workspace::git_diff_filter::{
     RepoPaths, SingleFilePathspec, filter_sensitive_diff, parse_commit_files, parse_porcelain_z,
     resolve_single_file_pathspec, with_repo_paths,
@@ -43,8 +46,7 @@ pub(super) fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
 }
 
 pub(super) fn truncate_diff(raw: String) -> (String, bool) {
-    let (prefix, cut) =
-        crate::workspace::bg_tasks::guard::truncate_utf8_prefix(&raw, MAX_DIFF_BYTES);
+    let (prefix, cut) = crate::util::truncate_utf8_prefix(&raw, MAX_DIFF_BYTES);
     if cut {
         (prefix.to_owned(), true)
     } else {
@@ -149,19 +151,16 @@ pub(super) async fn load_git_graph(
         run_git(&repo_root, &arg_refs),
     );
     let status_out = status_res?;
-    let canon_repo = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let repo_prefix = canon_dir
-        .strip_prefix(&canon_repo)
-        .ok()
-        .and_then(crate::workspace::files::to_slash_path)
+    let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
+        .await
+        .map(|(_, prefix)| prefix)
         .filter(|s| !s.is_empty());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         parse_status_files_z(&status_out, paths)
     })
     .await?;
     let dirty_dirs =
-        super::git_diff_filter::collect_session_dirty_dirs(&canon_repo, dir, &dirty_files);
+        super::git_diff_filter::collect_session_dirty_dirs(repo_prefix.as_deref(), &dirty_files);
     let branch_out = match branch_res {
         Ok(out) => out,
         Err(err) => {
@@ -325,6 +324,31 @@ pub(super) async fn check_diff_path(
     Ok(())
 }
 
+/// 大提交/大工作区 `--name-status -z` 超限截断且未命中前缀时的统一兜底守卫：
+/// 仓库与 `data_dir` 重叠时无法排除截断尾部存在敏感文件重命名，必须 fail-closed 拒绝；
+/// 不重叠时逐项复核候选路径本身非敏感后放行回退无 `-M` 单路径 diff。
+pub(super) async fn ensure_truncated_fallback_safe(
+    repo: &Path,
+    data: &Path,
+    candidates: &[String],
+) -> Result<(), WorkspaceError> {
+    let cands = candidates.to_vec();
+    let denied = with_repo_paths(repo, data, move |paths| {
+        if paths.overlaps_data_dir() {
+            return Some("变更集过大且仓库与 Hub 数据目录重叠，无法核验重命名来源，已拒绝查看差异");
+        }
+        if cands.iter().any(|p| paths.sensitive(p)) {
+            return Some("禁止查看受保护的敏感凭据文件差异");
+        }
+        None
+    })
+    .await?;
+    if let Some(reason) = denied {
+        return Err(WorkspaceError::FileAccessDenied(reason.into()));
+    }
+    Ok(())
+}
+
 pub(super) async fn filtered_diff(
     repo: &Path,
     data: &Path,
@@ -336,14 +360,109 @@ pub(super) async fn filtered_diff(
     .await
 }
 
-fn compute_repo_prefix(repo_root: &Path, dir: &Path) -> Option<String> {
-    let canon_repo = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    canon_dir
-        .strip_prefix(&canon_repo)
-        .ok()
-        .and_then(to_slash_path)
-        .filter(|s| !s.is_empty())
+/// 向 `git diff` / `git show` 参数列表追加单文件（含重命名配对）`-M` 与 `-- <path...>` 参数；未命中变更返回 `false`。
+pub(super) fn push_single_file_args<'a>(
+    args: &mut Vec<&'a str>,
+    spec: &'a SingleFilePathspec,
+    revs: &[&'a str],
+) -> bool {
+    match spec {
+        SingleFilePathspec::Untouched => false,
+        SingleFilePathspec::Single(target) => {
+            args.extend_from_slice(revs);
+            args.push("--");
+            args.push(target.as_str());
+            true
+        }
+        SingleFilePathspec::Renamed { old_path, new_path } => {
+            args.push("-M");
+            args.extend_from_slice(revs);
+            args.push("--");
+            args.push(old_path.as_str());
+            args.push(new_path.as_str());
+            true
+        }
+    }
+}
+
+async fn load_commit_single_file_diff_from_status(
+    repo_root: &Path,
+    data_dir: &Path,
+    sha: &str,
+    status_out: GitOut,
+    candidates: Vec<String>,
+) -> Result<Option<(String, bool)>, WorkspaceError> {
+    if !status_out.ok {
+        return Err(WorkspaceError::Git(status_out.message()));
+    }
+    let spec =
+        resolve_single_file_pathspec(repo_root, data_dir, status_out.stdout, candidates.clone())
+            .await?;
+    let mut diff_args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "show",
+        "-m",
+        "--first-parent",
+        "--format=",
+        "--patch",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    if push_single_file_args(&mut diff_args, &spec, &[sha]) {
+        let (raw_diff, diff_capped) = run_git_bounded(repo_root, &diff_args).await?;
+        let (diff, truncated) = filtered_diff(repo_root, data_dir, raw_diff).await?;
+        return Ok(Some((diff, truncated || diff_capped)));
+    }
+    if !status_out.truncated {
+        return Ok(None);
+    }
+    // 大提交 `--name-status` 超限截断且未命中前缀时：重叠 data_dir 直接 fail-closed，非重叠复核敏感路径后回退无 `-M` 单路径 diff。
+    ensure_truncated_fallback_safe(repo_root, data_dir, &candidates).await?;
+    for cand in &candidates {
+        let fallback_args = [
+            "--literal-pathspecs",
+            "show",
+            "-m",
+            "--first-parent",
+            "--format=",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            sha,
+            "--",
+            cand.as_str(),
+        ];
+        let (raw_diff, diff_capped) = run_git_bounded(repo_root, &fallback_args).await?;
+        let (diff, truncated) = filtered_diff(repo_root, data_dir, raw_diff).await?;
+        if !diff.trim().is_empty() || diff_capped {
+            return Ok(Some((diff, truncated || diff_capped)));
+        }
+    }
+    Ok(None)
+}
+
+/// 按单个提交 `sha` 拉取候选路径对应的重命名感知单文件有界 Diff（未触及该文件返回 `Ok(None)`）。
+pub(super) async fn load_commit_single_file_diff(
+    repo_root: &Path,
+    data_dir: &Path,
+    sha: &str,
+    candidates: Vec<String>,
+) -> Result<Option<(String, bool)>, WorkspaceError> {
+    let status_out = run_git_raw(
+        repo_root,
+        &[
+            "show",
+            "-m",
+            "--first-parent",
+            "-M",
+            "--name-status",
+            "-z",
+            "--format=",
+            sha,
+        ],
+    )
+    .await?;
+    load_commit_single_file_diff_from_status(repo_root, data_dir, sha, status_out, candidates).await
 }
 
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
@@ -364,58 +483,18 @@ pub(super) async fn load_git_commit_detail(
     };
     if let Some(p) = clean_path {
         let mut candidates = vec![p.to_owned()];
-        if let Some(prefix) = compute_repo_prefix(&repo_root, dir) {
+        if let Some((_, prefix)) = repo_relative_prefix_async(&repo_root, dir)
+            .await
+            .filter(|(_, s)| !s.is_empty())
+        {
             let prefixed = format!("{prefix}/{p}");
             if prefixed != p {
                 candidates.push(prefixed);
             }
         }
-        let status_z = run_git(
-            &repo_root,
-            &[
-                "show",
-                "-m",
-                "--first-parent",
-                "-M",
-                "--name-status",
-                "-z",
-                "--format=",
-                sha,
-            ],
-        )
-        .await?;
-        let spec = resolve_single_file_pathspec(&repo_root, data_dir, status_z, candidates).await?;
-        let mut diff_args: Vec<&str> = vec![
-            "--literal-pathspecs",
-            "show",
-            "-m",
-            "--first-parent",
-            "--format=",
-            "--patch",
-            "--no-ext-diff",
-            "--no-textconv",
-        ];
-        match &spec {
-            SingleFilePathspec::Untouched => {
-                return Ok(GitCommitDetail {
-                    sha: sha.to_owned(),
-                    author: String::new(),
-                    timestamp: 0,
-                    message: String::new(),
-                    files: Vec::new(),
-                    diff: String::new(),
-                    truncated: false,
-                });
-            }
-            SingleFilePathspec::Single(target) => {
-                diff_args.extend([sha, "--", target.as_str()]);
-            }
-            SingleFilePathspec::Renamed { old_path, new_path } => {
-                diff_args.extend(["-M", sha, "--", old_path.as_str(), new_path.as_str()]);
-            }
-        }
-        let (raw_diff, diff_capped) = run_git_bounded(&repo_root, &diff_args).await?;
-        let (diff, truncated) = filtered_diff(&repo_root, data_dir, raw_diff).await?;
+        let (diff, truncated) = load_commit_single_file_diff(&repo_root, data_dir, sha, candidates)
+            .await?
+            .unwrap_or_default();
         return Ok(GitCommitDetail {
             sha: sha.to_owned(),
             author: String::new(),
@@ -423,7 +502,7 @@ pub(super) async fn load_git_commit_detail(
             message: String::new(),
             files: Vec::new(),
             diff,
-            truncated: truncated || diff_capped,
+            truncated,
         });
     }
     let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];

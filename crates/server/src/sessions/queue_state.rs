@@ -53,20 +53,45 @@ impl LiveState {
         if self.gate == QueueGate::Held {
             return Next::Idle;
         }
-        let user_ready = match self.gate {
-            QueueGate::Promoting => true,
-            QueueGate::Open => !self.queue.is_empty(),
-            QueueGate::Held => false,
-        };
-        if user_ready && let Some(msg) = self.queue.pop_front() {
+        if let Some(msg) = self.queue.pop_front() {
             let resume = self.gate == QueueGate::Promoting && self.session.parent_id.is_none();
             self.gate = QueueGate::Open;
             return Next::User { msg, resume };
+        }
+        if self.gate == QueueGate::Promoting {
+            self.gate = QueueGate::Open;
         }
         match drain_wake_batch(&mut self.system_queue) {
             Some(text) => Next::System(text),
             None => Next::Idle,
         }
+    }
+
+    /// 当用户队列或系统唤醒队列非空时将闸门置为 `Held`，返回是否需要对外广播用户队列暂停态。
+    pub(in crate::sessions) fn hold_if_nonempty(&mut self) -> bool {
+        let changed = self.gate != QueueGate::Held
+            && (!self.queue.is_empty() || !self.system_queue.is_empty());
+        if changed {
+            self.gate = QueueGate::Held;
+        }
+        changed && !self.queue.is_empty()
+    }
+
+    /// 用户新入队或显式恢复时打开搁置闸门，并在打断收尾期内标记已恢复以防收尾回手搁置。
+    pub(in crate::sessions) fn open_gate_for_resume(&mut self) {
+        if self.gate == QueueGate::Held {
+            self.gate = QueueGate::Open;
+        }
+        if let Some(turn) = self.current_turn.as_mut()
+            && turn.interrupting
+        {
+            turn.queue_resumed_during_interrupt = true;
+        }
+    }
+
+    /// 用户队列当前是否对外表现为暂停搁置态。
+    pub(in crate::sessions) fn is_queue_held(&self) -> bool {
+        self.gate == QueueGate::Held && !self.queue.is_empty()
     }
 
     /// 启动尚未入库即失败时原样放回队首（系统唤醒的合并文本整体放回，保持顺序）。
@@ -99,7 +124,7 @@ impl LiveSession {
         let (session_id, queue, held, out) = {
             let mut state = self.inner.lock().await;
             let out = edit(&mut state)?;
-            let held = state.gate == QueueGate::Held && !state.queue.is_empty();
+            let held = state.is_queue_held();
             (
                 state.session.id.clone(),
                 queue_snapshot(&state.queue),
@@ -114,6 +139,13 @@ impl LiveSession {
         )
         .await?;
         Ok(out)
+    }
+
+    /// 广播当前队列状态（仅记录失败告警，不阻断主状态机推进）。
+    pub(in crate::sessions) async fn broadcast_queue_state(&self, engine: &Engine, ctx: &str) {
+        if let Err(err) = self.edit_queue(engine, |_| Ok(())).await {
+            tracing::warn!(session_id = %self.id, "{ctx}广播队列状态失败: {err}");
+        }
     }
 }
 
