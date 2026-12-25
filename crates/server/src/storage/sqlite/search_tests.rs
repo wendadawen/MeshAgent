@@ -377,9 +377,10 @@ async fn cross_chunk_backfill_recovers_turn_split_across_cursor_restart() -> Res
     store
         .append_event(Some("s1"), turn_finished_event("t1", None))
         .await?;
-    store.flush_search().await;
+    // 先彻底停止旧实例的后台索引与回填工作器，再模拟在回合中途（mid.seq 处）保存游标后重启，
+    // 杜绝旧工作器在删表后竞态写回 BACKFILL_DONE_KEY 导致新实例跳过回填。
+    store.shutdown_search().await;
 
-    // 模拟上次在回合中途（mid.seq 处）保存游标后重启，清空 FTS 校验断点续传重建完整回合。
     sqlx::query("DELETE FROM session_search_fts")
         .execute(&store.pool)
         .await
@@ -412,6 +413,7 @@ async fn cross_chunk_backfill_recovers_turn_split_across_cursor_restart() -> Res
         .await?;
     assert_eq!(title_hits.len(), 1);
     assert_eq!(title_hits[0].session_id, "s1");
+    reopened.shutdown_search().await;
     Ok(())
 }
 
