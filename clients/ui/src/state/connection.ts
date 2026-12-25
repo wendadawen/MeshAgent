@@ -212,8 +212,14 @@ export function startConnection(b: ClientBridge): () => void {
   const offBack = b.onBackRequest(dispatchBack);
   const narrow = window.matchMedia?.(NARROW_MEDIA_QUERY);
   narrow?.addEventListener?.("change", resumeVisibleTimeline);
+  const offPrefs = bindNotifyPrefs(b);
+  const offTheme = bindSystemThemeSync(b);
+  const offActiveSession = bindActiveSessionSync(b);
+  const offHubFocus = bindHubFocusSync(b, () => drain("flush"));
+  const offNotifyToast = bindNotifyToastCleanup(b);
   const offResume = b.onHostResume(() => {
     if (!rpc.isGeneration(gen)) return;
+    offHubFocus.onHostResume();
     resumeVisibleTimeline();
     const { hubId, connection, activeId, timelines, sessionLoadErrors } = useMesh.getState();
     if (!hubId) return;
@@ -237,11 +243,6 @@ export function startConnection(b: ClientBridge): () => void {
       (connection.state === "disconnected" && connection.reason === null);
     if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
-  const offPrefs = bindNotifyPrefs(b);
-  const offTheme = bindSystemThemeSync(b);
-  const offActiveSession = bindActiveSessionSync(b);
-  const offHubFocus = bindHubFocusSync(b);
-  const offNotifyToast = bindNotifyToastCleanup(b);
   useMesh.setState({
     sessions: [],
     sessionLoadErrors: {},

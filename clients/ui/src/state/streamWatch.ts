@@ -1,25 +1,75 @@
-// 当前连接已向 Hub 声明的高频流订阅目标（独立轻模块，供 focusSync 写入、store 读取，零循环依赖）。
+// 当前连接已向 Hub 声明并确认的高频流订阅状态机（零外部依赖，防 SetFocus 在途竞态折叠残缺回合）。
 
 import type { Event, EventEnvelope } from "../protocol";
 
 let filterActive = false;
-let watchedSessionId: string | null = null;
+let confirmedWatched: string | null = null;
+let pendingTarget: string | null = null;
+let pendingPromise: Promise<void> | null = null;
+let switchSeq = 0;
 
-/** 更新当前连接正在订阅高频正文/工具流的会话 ID（null 表示暂停全部正文流）。 */
-export function setWatchedStreamSession(sessionId: string | null) {
+/** 仅在新连接初始未受限（Hub 默认 StreamFilter::All）时直接确认单会话订阅，零首屏延迟。 */
+export function confirmStreamWatchImmediate(sessionId: string) {
+  switchSeq += 1;
   filterActive = true;
-  watchedSessionId = sessionId;
+  confirmedWatched = sessionId;
+  pendingTarget = null;
+  pendingPromise = null;
 }
 
-/** 释放焦点绑定时恢复默认（未开启过滤，供测试清理与断连重置）。 */
+/** 悲观暂停订阅（切后台、退列表或离开会话时立刻生效，确保未确认期绝不折叠过滤流）。 */
+export function setStreamUnwatched() {
+  switchSeq += 1;
+  filterActive = true;
+  confirmedWatched = null;
+  pendingTarget = null;
+  pendingPromise = null;
+}
+
+/** 切入目标会话前进入待确认态：在 Hub 返回 SetFocus 确认并刷空预聚焦缓冲前，始终按未订阅拦截残缺事件。 */
+export function beginStreamSwitch(sessionId: string, waitForConfirm: Promise<void>): number {
+  switchSeq += 1;
+  filterActive = true;
+  if (confirmedWatched !== sessionId) {
+    confirmedWatched = null;
+  }
+  pendingTarget = sessionId;
+  pendingPromise = waitForConfirm;
+  return switchSeq;
+}
+
+/** Hub 确认 SetFocus 后提交生效（若期间已被更新的切换覆盖则静默丢弃）。 */
+export function confirmStreamWatch(seq: number, sessionId: string) {
+  if (seq !== switchSeq) return;
+  confirmedWatched = sessionId;
+  pendingTarget = null;
+  pendingPromise = null;
+}
+
+/** SetFocus 失败或被取消时释放等待门，但不提前放行确认态。 */
+export function finishStreamSwitch(seq: number) {
+  if (seq !== switchSeq) return;
+  pendingTarget = null;
+  pendingPromise = null;
+}
+
+/** 断连或释放焦点绑定时重置状态（供测试清理与重连重建）。 */
 export function clearWatchedStreamSession() {
+  switchSeq += 1;
   filterActive = false;
-  watchedSessionId = null;
+  confirmedWatched = null;
+  pendingTarget = null;
+  pendingPromise = null;
 }
 
-/** 该会话当前是否处于 Hub 高频正文/工具流推送范围内。 */
+/** 该会话当前是否已获 Hub 确认处于无过滤推送范围内。 */
 export function isSessionStreamWatched(sessionId: string): boolean {
-  return !filterActive || watchedSessionId === sessionId;
+  return !filterActive || confirmedWatched === sessionId;
+}
+
+/** 若目标会话正等待 SetFocus 确认，返回可等待的同步屏障，保证 get_session 绝不早于服务端切流发出。 */
+export function pendingStreamWatchPromise(sessionId: string): Promise<void> | null {
+  return pendingTarget === sessionId ? pendingPromise : null;
 }
 
 function isStreamBodyEventType(type: Event["type"]): boolean {
@@ -32,7 +82,10 @@ function isStreamBodyEventType(type: Event["type"]): boolean {
   );
 }
 
-/** 非关注会话收到回合结束且同批未携带正文/工具流时，说明服务端按 StreamFilter 跳过了正文，应标旧待切回重拉。 */
+/**
+ * 未获确认的会话收到回合结束且同批未携带任何正文/工具流时，说明服务端按 StreamFilter 跳过了正文：
+ * 严禁折叠进已加载时间线，必须清空待折叠缓冲并标旧待权威重拉。
+ */
 export function shouldMarkUnwatchedStale(
   sessionId: string,
   events: readonly EventEnvelope[],

@@ -28,6 +28,7 @@ import {
 import { shouldMarkUnwatchedStale } from "./streamWatch";
 import {
   applyTimelineBatch,
+  clearPendingTimeline,
   forgetTimelines,
   invalidateSessionHydration,
   pruneTimelines,
@@ -467,7 +468,11 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         continue;
       }
       if (!sid) continue;
-      loadingBuffers.get(sid)?.events.push(env);
+      const loadingBuf = loadingBuffers.get(sid);
+      if (loadingBuf) {
+        loadingBuf.events.push(env);
+        if (shouldMarkUnwatchedStale(sid, [env])) loadingBuf.stale = true;
+      }
       const tl = timelines[sid];
       if (tl?.loaded) {
         const pending = bySession.get(sid);
@@ -531,8 +536,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       const tl = timelines[id];
       if (!tl) continue;
       if (shouldMarkUnwatchedStale(id, events)) {
+        clearPendingTimeline(id);
         if (timelines === s.timelines) timelines = { ...timelines };
         timelines[id] = { ...tl, loaded: false };
+        invalidatedAny = true;
         continue;
       }
       const next = applyTimelineBatch(id, tl, events, isViewingSession(s, id));

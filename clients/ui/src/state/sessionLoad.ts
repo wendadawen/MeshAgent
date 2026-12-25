@@ -8,6 +8,7 @@ import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { setQueueHeld } from "./queueMeta";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
+import { pendingStreamWatchPromise } from "./streamWatch";
 import {
   captureHydrationGen,
   invalidateSessionHydration,
@@ -78,6 +79,19 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
     });
   }
   const buffer: LoadingBuffer = { events: [], stale: false };
+  // 若目标会话正等待 Hub 确认 SetFocus 切流，先占位等待确认再发 get_session，防止加载期缓冲收到过滤残缺事件。
+  const pendingWatch = pendingStreamWatchPromise(sessionId);
+  if (pendingWatch) {
+    loadingBuffers.set(sessionId, buffer);
+    try {
+      await pendingWatch;
+    } finally {
+      if (loadingBuffers.get(sessionId) === buffer) loadingBuffers.delete(sessionId);
+    }
+    if (!isHubEpoch(epoch) || useMesh.getState().timelines[sessionId]?.loaded) return;
+    buffer.events.length = 0;
+    buffer.stale = false;
+  }
   loadingBuffers.set(sessionId, buffer);
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
   let shouldRetryStale = false;

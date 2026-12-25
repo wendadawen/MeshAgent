@@ -123,6 +123,15 @@ export function touchTimeline(id: string) {
   }
 }
 
+/** 清空指定会话尚未折叠的后台挂起缓冲，防止被 StreamFilter 标旧的残缺事件在切回时误折叠。 */
+export function clearPendingTimeline(id: string) {
+  const entry = recent.get(id);
+  if (!entry) return;
+  entry.pending = [];
+  entry.pendingBytes = 0;
+  entry.stale = false;
+}
+
 export function forgetTimelines(next?: Timelines) {
   if (!next) {
     recent.clear();

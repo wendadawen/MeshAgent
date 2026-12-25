@@ -91,7 +91,10 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
     lastKey = key;
     void sync(target).catch(() => undefined);
   };
-  const onVisibility = () => push();
+  const onVisibility = () => {
+    if (typeof document === "undefined" || !document.hidden) hiddenByPage = false;
+    push();
+  };
   push();
   const off = subscribeSessionVisibility(push, onVisibility, {
     pagehide: () => {
