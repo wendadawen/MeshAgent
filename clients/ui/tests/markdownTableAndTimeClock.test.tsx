@@ -1,7 +1,7 @@
 // Markdown 响应式宽表与对话隔离时钟回归测试：验证宽表横滑提示、时间边界精准跳变与 Flow 零重绘。
 
 import { createRef } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "../src/components/Markdown";
 import * as format from "../src/state/format";
@@ -134,35 +134,35 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
       EMPTY_TIMELINE,
     ).entries[0] as TurnEntry;
 
-    const { rerender } = render(<TurnFooter sessionId="s1" turn={turn} isLast active />);
-    const btn = () => screen.getByRole("button", { name: /性能详情/ });
-    expect(btn().textContent).toBe("刚刚 · 11s");
+    const { container, rerender } = render(<TurnFooter sessionId="s1" turn={turn} isLast active />);
+    const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
+    expect(timeEl().textContent).toBe("刚刚 · 11s");
 
     act(() => {
       vi.advanceTimersByTime(46_000);
     });
-    expect(btn().textContent).toBe("1 分钟前 · 11s");
+    expect(timeEl().textContent).toBe("1 分钟前 · 11s");
 
     act(() => {
       vi.advanceTimersByTime(60 * 60_000);
     });
-    expect(btn().textContent).toBe("1 小时前 · 11s");
+    expect(timeEl().textContent).toBe("1 小时前 · 11s");
 
     act(() => {
       vi.advanceTimersByTime(3 * 60 * 60_000);
     });
-    expect(btn().textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4 小时前 · 11s");
 
     // 切离屏 active=false 时冻结当前文案，绝不回跳到挂载时的「刚刚」
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active={false} />);
-    expect(btn().textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4 小时前 · 11s");
 
     // 切回前台且时间已推进 1 小时时立刻校准为「5 小时前」
     act(() => {
       vi.setSystemTime(base + 5 * 60 * 60_000 + 5_000);
     });
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active />);
-    expect(btn().textContent).toBe("5 小时前 · 11s");
+    expect(timeEl().textContent).toBe("5 小时前 · 11s");
   });
 
   it("时间跳变与无关会话元数据变更不触发 Flow 整条消息流重绘", () => {
@@ -193,7 +193,7 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     const replySpy = vi.spyOn(timelineHelpers, "assistantReplyText");
     const sliceSpy = vi.spyOn(tl.entries, "slice");
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <Flow
         session={session}
         entries={tl.entries}
@@ -209,7 +209,8 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     const initialCompactCalls = compactSpy.mock.calls.length;
     const initialReplyCalls = replySpy.mock.calls.length;
     const initialSliceCalls = sliceSpy.mock.calls.length;
-    expect(screen.getByRole("button", { name: /性能详情/ }).textContent).toBe("刚刚 · 11s");
+    const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
+    expect(timeEl().textContent).toBe("刚刚 · 11s");
 
     // 推进 4 小时：相对时间从「刚刚」逐级跳变到「4 小时前」，仅叶节点文本更新，Flow / TurnView / TurnFooter 全程零重绘
     for (const stepMs of [46_000, 60_000, 60 * 60_000, 3 * 60 * 60_000]) {
@@ -217,7 +218,7 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
         vi.advanceTimersByTime(stepMs);
       });
     }
-    expect(screen.getByRole("button", { name: /性能详情/ }).textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4 小时前 · 11s");
     expect(sliceSpy).toHaveBeenCalledTimes(initialSliceCalls);
     expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
     expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);

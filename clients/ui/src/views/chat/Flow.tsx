@@ -1,6 +1,6 @@
 // 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示极简空白会话页。
 
-import { memo, useCallback, useMemo, useState, type RefObject } from "react";
+import { memo, useCallback, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
@@ -100,18 +100,6 @@ export const Flow = memo(function Flow(props: FlowProps) {
       return next;
     });
   }, []);
-  const prevTurnMeta = useMemo(() => {
-    const map = new Map<string, { model: string | null; provider: ProviderKind | null }>();
-    let lastModel: string | null = null;
-    let lastProvider: ProviderKind | null = null;
-    for (const entry of entries) {
-      if (entry.kind !== "turn") continue;
-      map.set(entry.key, { model: lastModel, provider: lastProvider });
-      if (entry.model) lastModel = entry.model;
-      if (entry.provider) lastProvider = entry.provider;
-    }
-    return map;
-  }, [entries]);
   const pendingSends = usePendingSends(session.id);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0 && pendingSends.length === 0) {
@@ -163,7 +151,6 @@ export const Flow = memo(function Flow(props: FlowProps) {
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
         const isMatch = Boolean(props.matchedKeys?.has(entry.key));
         const isActiveMatch = props.activeMatchKey === entry.key;
-        const prevTurn = entry.kind === "turn" ? prevTurnMeta.get(entry.key) : undefined;
         return (
           <div
             key={entry.key}
@@ -179,8 +166,6 @@ export const Flow = memo(function Flow(props: FlowProps) {
             <EntryView
               sessionId={session.id}
               sessionProvider={session.provider}
-              prevModel={prevTurn?.model ?? null}
-              prevProvider={prevTurn?.provider ?? null}
               isChild={isChild}
               entry={entry}
               isLast={i === last}
@@ -222,8 +207,6 @@ export const Flow = memo(function Flow(props: FlowProps) {
 const EntryView = memo(function EntryView(props: {
   sessionId: string;
   sessionProvider: ProviderKind;
-  prevModel: string | null;
-  prevProvider: ProviderKind | null;
   isChild: boolean;
   entry: Entry;
   isLast: boolean;
@@ -249,8 +232,6 @@ const EntryView = memo(function EntryView(props: {
         <TurnView
           sessionId={props.sessionId}
           sessionProvider={props.sessionProvider}
-          prevModel={props.prevModel}
-          prevProvider={props.prevProvider}
           isChild={props.isChild}
           turn={entry}
           isLast={props.isLast}

@@ -97,8 +97,6 @@ export const TurnView = memo(function TurnView(props: {
   searching?: boolean;
   isChild?: boolean;
   sessionProvider?: ProviderKind;
-  prevModel?: string | null;
-  prevProvider?: ProviderKind | null;
   active?: boolean;
 }) {
   const { turn } = props;
@@ -263,8 +261,6 @@ export const TurnView = memo(function TurnView(props: {
       <TurnFooter
         sessionId={props.sessionId}
         sessionProvider={props.sessionProvider}
-        prevModel={props.prevModel}
-        prevProvider={props.prevProvider}
         turn={turn}
         isLast={props.isLast}
         active={props.active}

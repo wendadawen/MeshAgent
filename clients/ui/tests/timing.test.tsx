@@ -59,7 +59,7 @@ describe("turn timing", () => {
     expect(compactDuration(3_720_000)).toBe("1h02m");
   });
 
-  it("极简单行底栏无啰嗦长句、无 TPOT，展开详情仅呈干净数据项且无 AI 解释声明", () => {
+  it("页脚免点击直出耗时、模型、TTFT/TPS 与令牌/缓存命中率，无啰嗦前缀与多余卡片", () => {
     const chunk = "abcdefghij".repeat(4);
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
@@ -81,35 +81,32 @@ describe("turn timing", () => {
     expect(s.ttft).toEqual({ value: 600, estimated: false });
 
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
-    const btn = screen.getByRole("button", { name: /性能详情/ });
-    expect(btn.textContent).toContain("4m14s");
+    const strip = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(strip.textContent).toContain("4m14s");
     // 展示距完成相对时间，但不出现「完成于」「用时」「TPOT」等啰嗦前缀
-    expect(btn.textContent).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
-    expect(container.textContent).not.toContain("完成于");
-    expect(container.textContent).not.toContain("用时");
-    expect(container.textContent).not.toContain("TPOT");
-    expect(screen.queryByRole("region", { name: "本轮性能详情" })).toBeNull();
-
-    fireEvent.click(btn);
-    const region = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(region.textContent).toContain("claude-4");
-    expect(region.textContent).toMatch(/\d{2}:\d{2}/);
-    expect(region.textContent).toContain("TTFT");
-    expect(region.textContent).toContain("600ms");
-    expect(region.textContent).toContain("TPS");
-    expect(region.textContent).toContain("输入");
-    expect(region.textContent).toContain("12.0k");
-    expect(region.textContent).toContain("输出");
-    expect(region.textContent).toContain("40");
-    expect(region.textContent).toContain("缓存");
-    expect(region.textContent).toContain("67%");
-    expect(region.textContent).toContain("读 8.0k · 写 500");
-    expect(region.textContent).not.toContain("TPOT");
-    expect(region.textContent).not.toContain("首正文观测");
-    expect(region.textContent).not.toContain("流式区间");
-    expect(region.textContent).not.toContain("事件流观测口径");
-    expect(region.textContent).not.toContain("非服务端实测");
-    expect(region.textContent).not.toContain("$");
+    expect(strip.textContent).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
+    expect(strip.textContent).toContain("claude-4");
+    expect(strip.textContent).toContain("TTFT");
+    expect(strip.textContent).toContain("600ms");
+    expect(strip.textContent).toContain("输入");
+    expect(strip.textContent).toContain("12.0k");
+    expect(strip.textContent).toContain("输出");
+    expect(strip.textContent).toContain("40");
+    expect(strip.textContent).toContain("缓存");
+    expect(strip.textContent).toContain("67%");
+    expect(strip.textContent).toContain("写 500");
+    expect(container.querySelector('[title="读 8.0k · 写 500"]')).not.toBeNull();
+    expect(strip.textContent).not.toContain("完成于");
+    expect(strip.textContent).not.toContain("用时");
+    expect(strip.textContent).not.toContain("TPOT");
+    expect(strip.textContent).not.toContain("首正文观测");
+    expect(strip.textContent).not.toContain("流式区间");
+    expect(strip.textContent).not.toContain("事件流观测口径");
+    expect(strip.textContent).not.toContain("非服务端实测");
+    expect(strip.textContent).not.toContain("$");
+    // 无逐次推理步数时，不出现任何多余展开按钮或表格
+    expect(screen.queryByRole("button", { name: /逐次推理明细/ })).toBeNull();
+    expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     // 已停止与失败态展示极简摘要，无啰嗦文案
     cleanup();
@@ -184,7 +181,7 @@ describe("turn timing", () => {
     ]);
     expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
 
-    // 单步无前置工具：2s 总耗时含 1s 首字等待，输出 100 tok => 纯解码 1s => 100 tok/s
+    // 单步无前置工具：2s 总耗时含 1s 首字等待，输出 100 tok => 纯解码 1s => 100 tok/s，免点击直接可见
     const singleStep = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
       env(2, 2000, { type: "text_delta", text: "首段回复" }),
@@ -193,9 +190,7 @@ describe("turn timing", () => {
     ]);
     expect(calcTurnTiming(singleStep).ttft).toMatchObject({ value: 1000, estimated: false });
     const { container } = render(<TurnFooter sessionId="s1" turn={singleStep} isLast />);
-    expect(container.textContent).not.toContain("100 tok/s");
-    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
-    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("100 tok/s");
+    expect(container.textContent).toContain("100 tok/s");
 
     // 原生逐次推理完整含 stream_ms 时，整轮 TPS 直接汇总各步纯解码耗时（剔除所有步 prefill 与工具）
     cleanup();
@@ -233,9 +228,7 @@ describe("turn timing", () => {
       ),
     ]);
     const multiView = render(<TurnFooter sessionId="s1" turn={claudeMulti} isLast />);
-    expect(multiView.container.textContent).not.toContain("50 tok/s");
-    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
-    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("50 tok/s");
+    expect(multiView.container.textContent).toContain("50 tok/s");
   });
 
   it("处理空输出、控制前缀与单块缓冲", () => {
@@ -431,15 +424,14 @@ describe("turn timing", () => {
     expect(summary.steps[3]?.streamMs).toBeNull();
 
     render(<TurnFooter sessionId="s1" turn={turn} isLast />);
-    const btn = screen.getByRole("button", { name: /性能详情/ });
-    expect(btn.textContent).toContain("1s");
-    // 折叠页脚保持极简，不常驻 tok/s 噪点；展开详情后核对第 4 步缺 stream_ms 的整轮口径。
-    expect(btn.textContent).not.toContain("tok/s");
+    const strip = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(strip.textContent).toContain("1s");
+    // 核心 TPS 免点击直出，逐次推理表格默认折叠按需展开。
+    expect(strip.textContent).toContain("429 tok/s");
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
-    fireEvent.click(btn);
-    const region = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(region.textContent).toContain("429 tok/s");
+    fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
+    const region = screen.getByRole("region", { name: "逐次推理明细" });
     const table = screen.getByRole("table", { name: "逐次推理明细" });
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(4);
@@ -488,12 +480,10 @@ describe("turn timing", () => {
       ),
     ]);
     render(<TurnFooter sessionId="s1" turn={singleNative} isLast />);
-    const singleBtn = screen.getByRole("button", { name: /性能详情/ });
-    expect(singleBtn.textContent).not.toContain("tok/s");
-    fireEvent.click(singleBtn);
-    const singleRegion = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(singleRegion.textContent).toContain("42 tok/s");
-    expect(singleRegion.textContent).not.toContain("~42 tok/s");
+    const singleStrip = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(singleStrip.textContent).toContain("42 tok/s");
+    expect(singleStrip.textContent).not.toContain("~42 tok/s");
+    fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     const singleTable = screen.getByRole("table", { name: "逐次推理明细" });
     expect(singleTable.textContent).toContain("42 tok/s");
     expect(singleTable.textContent).not.toContain("~42 tok/s");
@@ -508,12 +498,12 @@ describe("turn timing", () => {
       env(5, 2200, finish({ duration_ms: 1200, usage: usage(1200, 40, { inferences: [] }) })),
     ]);
     render(<TurnFooter sessionId="s1" turn={noBoundary} isLast />);
-    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
+    expect(screen.queryByRole("button", { name: /逐次推理明细/ })).toBeNull();
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
-    const region = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(region.textContent).not.toContain("事件流观测口径");
-    expect(region.textContent).not.toContain("未上报逐次推理边界");
-    expect(region.textContent).not.toContain("TPOT");
+    const strip = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(strip.textContent).not.toContain("事件流观测口径");
+    expect(strip.textContent).not.toContain("未上报逐次推理边界");
+    expect(strip.textContent).not.toContain("TPOT");
 
     cleanup();
     const many: TurnInference[] = Array.from({ length: MAX_TURN_INFERENCES + 2 }, (_, i) => ({
@@ -529,13 +519,13 @@ describe("turn timing", () => {
       env(2, 2000, finish({ duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) })),
     ]);
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
-    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
+    fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     expect(
       within(screen.getByRole("table", { name: "逐次推理明细" }))
         .getAllByRole("row")
         .slice(1),
     ).toHaveLength(MAX_TURN_INFERENCES);
-    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("前 64 步");
+    expect(screen.getByRole("region", { name: "逐次推理明细" }).textContent).toContain("前 64 步");
   });
 });
 

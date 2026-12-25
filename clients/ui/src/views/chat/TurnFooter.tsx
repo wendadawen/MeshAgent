@@ -1,4 +1,4 @@
-// 回合页脚：极简降噪呈现复制与耗时，历史回合桌面端悬停显现，性能详情与跨模型切换按需呈现。
+// 回合页脚：免点击直出复制、耗时、模型、TTFT/TPS 与令牌/缓存命中率，多步推理明细按需展开。
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
@@ -17,13 +17,14 @@ import { useModels } from "../../state/selectors";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
+import { calcTurnInferences } from "../../state/timing";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow, useScheduledText } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./Flow.module.css";
 import { releaseChatStick } from "./chatScrollInput";
-import { TurnTiming, TurnTimingTrigger } from "./TurnTiming";
+import { TurnInferenceTable, TurnMetricsInline } from "./TurnTiming";
 
 /** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
 const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
@@ -80,22 +81,20 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
 export const TurnFooter = memo(function TurnFooter(props: {
   sessionId: string;
   sessionProvider?: ProviderKind;
-  prevModel?: string | null;
-  prevProvider?: ProviderKind | null;
   turn: TurnEntry;
   isLast: boolean;
   active?: boolean;
 }) {
   const { turn } = props;
   const live = turn.state === "live";
-  const [detailOpen, setDetailOpen] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
   const [errOpen, setErrOpen] = useState(false);
-  const toggleDetail = useCallback(
+  const toggleSteps = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      if (!detailOpen) releaseChatStick(e.currentTarget);
-      setDetailOpen((v) => !v);
+      if (!stepsOpen) releaseChatStick(e.currentTarget);
+      setStepsOpen((v) => !v);
     },
-    [detailOpen],
+    [stepsOpen],
   );
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
@@ -106,11 +105,13 @@ export const TurnFooter = memo(function TurnFooter(props: {
     retryingRef.current = false;
     setRetrying(false);
     setErrOpen(false);
+    setStepsOpen(false);
     return () => {
       retryTokenRef.current += 1;
       retryingRef.current = false;
     };
   }, [props.sessionId, props.isLast, turn.key]);
+
   const storeProvider = useMesh((s) =>
     props.sessionProvider === undefined && !turn.provider
       ? s.sessions.find((x) => x.id === props.sessionId)?.provider
@@ -123,12 +124,6 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const modelText = useMemo(
     () => (turn.model ? describeModel(models, turn.model) : null),
     [models, turn.model],
-  );
-  // 仅在跨模型或跨厂商切换的回合标注模型名，避免每轮重复刷屏。
-  const modelChanged = Boolean(
-    turn.model &&
-    ((props.prevModel && props.prevModel !== turn.model) ||
-      (props.prevProvider && turn.provider && props.prevProvider !== turn.provider)),
   );
   const hasCopyText = useMemo(
     () =>
@@ -152,45 +147,42 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const fin = turn.finishedAt;
   const dur = compactDuration(turn.durationMs);
   const quiet = !props.isLast && turn.state === "done";
+  const inferences = stepsOpen ? calcTurnInferences(turn) : null;
   const copy = hasCopyText ? (
     <IconButton size="row" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
       <Icon name="copy" size={13} />
     </IconButton>
   ) : null;
 
-  const renderSummaryFooter = (suffix: string, ariaSuffix: string) => (
+  const renderSummaryFooter = (suffix: string) => (
     <div className={styles.footWrap}>
       <div
         className={
           quiet ? `${styles.foot} ${styles.footQuiet}` : `${styles.foot} ${styles.footLatest}`
         }
-        data-open={detailOpen ? "true" : undefined}
+        data-open={stepsOpen ? "true" : undefined}
       >
         {copy}
-        <TurnTimingTrigger
-          summary={
+        <TurnMetricsInline
+          turn={turn}
+          modelLabel={modelText}
+          leading={
             <>
               <RelativeAgo ts={fin} active={props.active} />
               {suffix}
             </>
           }
-          ariaLabel={`性能详情：${ariaSuffix}`}
-          open={detailOpen}
-          title={fullTime(fin)}
-          onToggle={toggleDetail}
+          leadingTitle={fullTime(fin)}
+          stepsOpen={stepsOpen}
+          onToggleSteps={toggleSteps}
         />
-        {modelChanged && modelText ? (
-          <span className={styles.footModel} title={modelText}>
-            {modelText}
-          </span>
-        ) : null}
       </div>
-      {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
+      {inferences ? <TurnInferenceTable inferences={inferences} /> : null}
     </div>
   );
 
   if (turn.state === "stopped") {
-    return renderSummaryFooter(` · 已停止 · ${dur}`, `已停止 · ${dur}`);
+    return renderSummaryFooter(` · 已停止 · ${dur}`);
   }
 
   if (turn.state === "error") {
@@ -198,7 +190,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
     const disconnected = turn.error?.code === "agent_connection";
     const continueTurn = disconnected && turn.parts.some((part) => part.kind !== "think");
     const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
-    const hasPartialTiming = turn.timing?.firstOutputAt != null || turn.usage !== null;
+    const hasPartialTiming =
+      turn.timing?.firstOutputAt != null || turn.usage !== null || Boolean(turn.model);
     const summaryNode = (
       <>
         <RelativeAgo ts={fin} active={props.active} />
@@ -210,16 +203,17 @@ export const TurnFooter = memo(function TurnFooter(props: {
       <div className={styles.footWrap}>
         <div className={`${styles.foot} ${styles.footErr}`}>
           {hasPartialTiming ? (
-            <TurnTimingTrigger
-              summary={summaryNode}
-              ariaLabel={`性能详情：失败 · ${dur}`}
-              open={detailOpen}
+            <TurnMetricsInline
+              turn={turn}
+              modelLabel={modelText}
+              leading={summaryNode}
+              leadingTitle={fullTime(fin)}
               tone="error"
-              title={fullTime(fin)}
-              onToggle={toggleDetail}
+              stepsOpen={stepsOpen}
+              onToggleSteps={toggleSteps}
             />
           ) : (
-            <span className={styles.footErrTag} title={fullTime(fin)}>
+            <span className={styles.footErrTag} title={fullTime(fin)} data-turn-time="">
               <Icon name="alert" size={12} />
               {summaryNode}
             </span>
@@ -263,7 +257,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
             </Button>
           ) : null}
         </div>
-        {detailOpen && hasPartialTiming ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
+        {inferences ? <TurnInferenceTable inferences={inferences} /> : null}
         {disconnected && turn.error?.detail ? (
           <details
             className={styles.errorDetail}
@@ -279,5 +273,5 @@ export const TurnFooter = memo(function TurnFooter(props: {
     );
   }
 
-  return renderSummaryFooter(` · ${dur}`, dur);
+  return renderSummaryFooter(` · ${dur}`);
 });

@@ -1,214 +1,64 @@
-/* 回合性能触发器与精简 Apple 遥测卡片：纯白浮起圆角、核心速度与令牌分区对齐、缓存命中率一目了然。 */
+/* 回合内联性能条与逐次推理明细表：免点击直出关键指标，零多余大卡片与折行残留分隔点。 */
 
-.trigger {
+.strip {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 10px;
+  min-width: 0;
+  min-height: 24px;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  color: var(--color-text-4);
+}
+
+.time {
   display: inline-flex;
-  flex: none;
   align-items: center;
   gap: 4px;
-  min-height: 24px;
-  padding: 2px 8px 2px 6px;
-  border-radius: var(--radius-full);
   font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
   color: var(--color-text-3);
   white-space: nowrap;
-  transition:
-    background-color 0.14s var(--ease-spring),
-    color 0.14s var(--ease-spring),
-    box-shadow 0.14s var(--ease-spring);
 }
 
-.triggerOpen {
-  background: var(--color-surface);
-  color: var(--color-text);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
+.timeErr {
+  color: var(--color-err-fg);
 }
 
-.triggerErr {
-  color: var(--color-err);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .trigger:hover {
-    background: var(--color-hover);
-    color: var(--color-text-2);
-  }
-  .triggerOpen:hover {
-    background: var(--color-surface);
-    color: var(--color-text);
-  }
-  .triggerErr:hover {
-    color: var(--color-err);
-  }
-  .table tbody tr:hover {
-    background: var(--color-hover);
-  }
-}
-
-.triggerText {
-  white-space: nowrap;
-}
-
-.triggerChev {
-  flex: none;
-  opacity: 0.65;
-}
-
-.detail {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  min-width: 0;
-  width: 100%;
-  max-width: 440px;
-  box-sizing: border-box;
-  margin-top: 8px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
-  overflow: hidden;
-}
-
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  background: var(--color-code-bg);
-  border-bottom: 1px solid var(--color-line);
-}
-
-.headLeft {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.modelName {
-  min-width: 0;
+.model {
+  max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-sm);
+  font-weight: 520;
+  color: var(--color-text-3);
+}
+
+.item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.label {
+  color: var(--color-text-4);
+}
+
+.val {
+  font-family: var(--font-mono);
+  color: var(--color-text-2);
+  white-space: nowrap;
+}
+
+.accent {
   font-weight: 560;
-  color: var(--color-text);
-}
-
-.waitChip {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.clock {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-}
-
-.speedGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin: 0;
-  padding: 0;
-}
-
-.kpiCell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 10px 12px;
-}
-
-.kpiCell + .kpiCell {
-  border-left: 1px solid var(--color-line);
-}
-
-.kpiLabel {
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-4);
-  letter-spacing: 0.02em;
-}
-
-.kpiValue {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-lg);
-  font-weight: 600;
-  letter-spacing: var(--ls-tight);
-  color: var(--color-text);
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kpiAccent {
   color: var(--color-accent);
 }
 
-.tokenBand {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--color-line);
-}
-
-.tokenGrid2,
-.tokenGrid3 {
-  display: grid;
-  margin: 0;
-  padding: 0;
-}
-
-.tokenGrid2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.tokenGrid3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.tokenCell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 9px 12px;
-}
-
-.tokenCell + .tokenCell {
-  border-left: 1px solid var(--color-line);
-}
-
-.tokenLabel {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  line-height: 1.3;
-}
-
 .hitBadge {
-  flex: none;
   padding: 0 5px;
   border-radius: var(--radius-full);
   background: var(--color-ok-soft);
@@ -220,43 +70,56 @@
   white-space: nowrap;
 }
 
-.tokenValue {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-ui);
-  font-weight: 560;
-  color: var(--color-text-2);
-  line-height: 1.35;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.stepsBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
   white-space: nowrap;
+  transition:
+    background-color 0.14s var(--ease-spring),
+    color 0.14s var(--ease-spring);
 }
 
-.hitBarWrap {
-  padding: 0 12px 10px;
+.stepsBtnOpen {
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1px var(--color-line);
 }
 
-.hitBar {
-  display: block;
-  width: 100%;
-  height: 3px;
+.chev {
+  flex: none;
+  opacity: 0.7;
 }
 
-.hitTrack {
-  fill: var(--color-surface-sub);
-}
-
-.hitFill {
-  fill: var(--color-ok);
-}
-
-.stepsSection {
+.stepsCard {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  width: 100%;
+  max-width: 480px;
+  box-sizing: border-box;
+  margin-top: 6px;
   padding: 9px 12px 10px;
-  border-top: 1px solid var(--color-line);
-  background: var(--color-code-bg);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+  overflow: hidden;
 }
 
 .stepsHead {
@@ -334,13 +197,32 @@
   color: var(--color-text-4);
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .stepsBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
+  .stepsBtnOpen:hover {
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+  .table tbody tr:hover {
+    background: var(--color-hover);
+  }
+}
+
 @media (max-width: 959px), (pointer: coarse) {
-  .trigger {
+  .strip {
     min-height: 28px;
-    padding: 2px 9px 2px 7px;
+    gap: 4px 10px;
   }
 
-  .detail {
+  .stepsBtn {
+    min-height: 26px;
+    padding: 0 9px;
+  }
+
+  .stepsCard {
     max-width: 100%;
   }
 }

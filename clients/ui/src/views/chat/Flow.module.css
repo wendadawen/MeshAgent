@@ -321,21 +321,21 @@
 
 .foot {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--space-2);
   min-width: 0;
-  min-height: 22px;
+  min-height: 24px;
   font-size: var(--fs-2xs);
   color: var(--color-text-4);
 }
 
 .footLatest {
-  opacity: 0.78;
+  opacity: 0.88;
   transition: opacity 0.16s var(--ease);
 }
 
 .footQuiet {
-  opacity: 0;
+  opacity: 0.58;
   transition: opacity 0.16s var(--ease);
 }
 
@@ -356,17 +356,6 @@
   overflow: hidden;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.footModel {
-  min-width: 0;
-  padding: 1px var(--space-2);
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  overflow: hidden;
-  color: var(--color-text-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -486,10 +475,6 @@
     gap: var(--space-2);
     min-height: 28px;
     font-size: var(--fs-sm);
-  }
-
-  .footModel {
-    display: none;
   }
 
   .foot > .err {
