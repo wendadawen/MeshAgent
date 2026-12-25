@@ -1,7 +1,11 @@
 //! 中继核心单元回归测试：验证 Bearer 鉴权、拒绝 query 口令与双向密文桥接。
 
+use super::handlers::HUB_NOTICE_QUEUE;
 use super::*;
+use futures_util::{SinkExt, StreamExt};
+use mesh_transport::shared::RelayControlNotice;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -239,4 +243,336 @@ async fn replacement_preserves_authenticated_bridge_but_serve_abort_closes_it() 
     })
     .await
     .expect("中继退出后仍有遗留连接");
+}
+
+#[tokio::test]
+async fn health_endpoint_complies_with_get_head_and_rejects_absolute_form() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let server = tokio::spawn(serve(listener, RelayConfig::default()));
+
+    async fn http_raw(addr: SocketAddr, req: &[u8]) -> String {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(req).await.expect("write");
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf))
+            .await
+            .expect("读取 HTTP 响应超时")
+            .expect("read");
+        String::from_utf8(buf).expect("utf8")
+    }
+
+    let get_resp = http_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(
+        get_resp,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    );
+
+    // HEAD /health 不得携带响应体（保持 Content-Length: 2 与 GET 一致）
+    let head_resp = http_raw(
+        addr,
+        b"HEAD /health?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        head_resp,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+    );
+
+    let bad_resp = http_raw(
+        addr,
+        b"GET http://evil.example/hub HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+    )
+    .await;
+    assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    // 超 256 字节请求头的 GET/HEAD /health 与 400 响应在关闭前吸收完请求头，不得触发 TCP RST。
+    let pad = "a".repeat(2048);
+    let large_get = format!(
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Probe-Pad: {pad}\r\nUser-Agent: health-checker/1.0\r\n\r\n"
+    );
+    assert_eq!(
+        http_raw(addr, large_get.as_bytes()).await,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    );
+    let large_head =
+        format!("HEAD /health HTTP/1.1\r\nHost: localhost\r\nX-Probe-Pad: {pad}\r\n\r\n");
+    assert_eq!(
+        http_raw(addr, large_head.as_bytes()).await,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+    );
+    let large_bad = format!(
+        "GET http://evil.example/hub HTTP/1.1\r\nHost: evil.example\r\nX-Pad: {pad}\r\n\r\n"
+    );
+    assert!(
+        http_raw(addr, large_bad.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn link_pre_handshake_flood_does_not_block_health_hub_or_bridge() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let limits = PreHandshakeLimits {
+        request_line: 16,
+        hub: 4,
+        link: 2,
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_inner(
+        listener,
+        RelayConfig::default(),
+        ClientIpHeader::Peer,
+        limits,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // 用两条半开 /link 握手占满 link_pre_handshake_slots（不发送 \r\n\r\n 保持挂起）。
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr)
+            .await
+            .expect("connect stalled link");
+        s.write_all(b"GET /link?node_id=h1 HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write partial link");
+        stalled.push(s);
+    }
+
+    // 确定性等待两条半开连接真正进入 link 预握手池（第 3 条 /link 立即返回 503）。
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut probe = TcpStream::connect(addr).await.expect("probe link");
+            probe
+                .write_all(b"GET /link?node_id=h1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("write probe");
+            let mut resp = Vec::new();
+            let _ = probe.read_to_end(&mut resp).await;
+            if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 503 ") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("等待 /link 预握手配额池打满超时");
+
+    // 此时 /health 仍必须秒回 200 OK，/hub 与 /bridge 使用独立预握手池不受 /link 泛洪阻断。
+    let mut health = TcpStream::connect(addr).await.expect("health tcp");
+    health
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("write health");
+    let mut hbuf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), health.read_to_end(&mut hbuf))
+        .await
+        .expect("health timeout")
+        .expect("health read");
+    assert!(String::from_utf8_lossy(&hbuf).ends_with("\r\n\r\nok"));
+
+    let (mut hub_ctrl, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_async(format!("ws://{addr}/hub?node_id=h1")),
+    )
+    .await
+    .expect("/hub 握手超时")
+    .expect("/hub 必须独立于 /link 预握手池正常接入");
+
+    // /bridge 也归属 Hub 预握手池，不会返回 503（即使 conn_id 尚未登记也能完成 WS 握手校验）。
+    let (mut bridge_ws, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_async(format!("ws://{addr}/bridge?conn_id=unknown-conn")),
+    )
+    .await
+    .expect("/bridge 握手超时")
+    .expect("/bridge 必须独立于 /link 预握手池通过握手");
+    let _ = bridge_ws.next().await;
+
+    drop(stalled);
+    let _ = hub_ctrl.close(None).await;
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("优雅退出超时")
+        .expect("join")
+        .expect("serve ok");
+}
+
+#[tokio::test]
+async fn graceful_shutdown_stops_accept_and_sends_ws_close_to_active_peers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_shutdown(
+        listener,
+        RelayConfig::default(),
+        ClientIpHeader::Peer,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let (mut hub_ctrl, _) = connect_async(format!("ws://{addr}/hub?node_id=graceful"))
+        .await
+        .expect("hub");
+    let (mut link_ws, _) = connect_async(format!("ws://{addr}/link?node_id=graceful"))
+        .await
+        .expect("link");
+    let notice = hub_ctrl.next().await.expect("notice").expect("ok");
+    let parsed: serde_json::Value =
+        serde_json::from_str(notice.to_text().expect("text")).expect("json");
+    let conn_id = parsed["conn_id"].as_str().expect("conn_id");
+    let (mut bridge_ws, _) = connect_async(format!("ws://{addr}/bridge?conn_id={conn_id}"))
+        .await
+        .expect("bridge");
+
+    // 触发优雅关闭信号：立即停止 accept，并通知所有活跃连接发 WS Close 后退出。
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for (name, ws) in [
+            ("hub_ctrl", &mut hub_ctrl),
+            ("link", &mut link_ws),
+            ("bridge", &mut bridge_ws),
+        ] {
+            let got = ws.next().await;
+            assert!(
+                matches!(got, Some(Ok(Message::Close(_)))),
+                "{name} 应收到中继发出的 WebSocket Close 帧，实际: {got:?}"
+            );
+        }
+    })
+    .await
+    .expect("等待活跃连接收到 WS Close 超时");
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("中继优雅退出超时")
+        .expect("join")
+        .expect("serve ok");
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "优雅退出后监听端口必须已关闭"
+    );
+}
+
+#[tokio::test]
+async fn control_channel_rejects_oversized_frame_and_offline_link_releases_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let server = tokio::spawn(serve(listener, RelayConfig::default()));
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        // 1. /hub 控制通道超 16 KiB 帧由 control_ws_config 直接拦截断开
+        let (mut ctrl, _) = connect_async(format!("ws://{addr}/hub?node_id=hub-limit"))
+            .await
+            .expect("Hub 注册");
+        let _ = ctrl.send(Message::Text("x".repeat(20 * 1024).into())).await;
+        assert!(matches!(
+            ctrl.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+
+        // 2. 目标 Hub 不在线时，/link 失败后立即清理占位并关闭连接，不阻塞后续合法连接
+        let (mut orphan, _) = connect_async(format!("ws://{addr}/link?node_id=offline-hub"))
+            .await
+            .expect("Link 握手");
+        assert!(matches!(
+            orphan.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+    })
+    .await
+    .expect("控制限额与离线清理测试超时");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn half_open_health_respects_concurrency_limit_and_exits_fast_on_shutdown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let limits = PreHandshakeLimits {
+        request_line: 2,
+        hub: 2,
+        link: 2,
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_inner(
+        listener,
+        RelayConfig::default(),
+        ClientIpHeader::Peer,
+        limits,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // 两条半截 /health 请求（不发 \r\n\r\n）应继续持有 req_line_permit（上限 2），
+    // 在 200ms 紧凑排空预算内并发超限连接被立即拒接，绝不放任无界并发。
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr).await.expect("connect half health");
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write half health");
+        stalled.push(s);
+    }
+    let mut rejected_by_limit = false;
+    let deadline = Instant::now() + Duration::from_millis(180);
+    while Instant::now() < deadline {
+        let mut probe = TcpStream::connect(addr).await.expect("probe health");
+        let _ = probe
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(80), probe.read_to_end(&mut resp)).await;
+        if resp.is_empty() {
+            rejected_by_limit = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        rejected_by_limit,
+        "半截 /health 必须受 request_line 并发上限约束"
+    );
+    drop(stalled);
+
+    // 重新发起两条半截 /health，随即触发优雅停机：必须在紧凑时间内退出，不得被 5s 握手超时拖慢。
+    let mut stalled2 = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr)
+            .await
+            .expect("connect half health 2");
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write half health 2");
+        stalled2.push(s);
+    }
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_millis(500), server)
+        .await
+        .expect("半截 /health 存在时优雅停机不得拖慢")
+        .expect("join")
+        .expect("serve ok");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "优雅停机耗时过长: {:?}",
+        started.elapsed()
+    );
+    drop(stalled2);
 }

@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use if_addrs::Interface;
 
 use super::is_allowed_lan_addr;
+use crate::pairing::MAX_PAIRING_LAN_ADDRS;
 
 /// 路由表探测目标：覆盖公网默认出口与常见局域网/热点私网段（UDP `connect` 不发包）。
 const V4_PROBES: &[&str] = &[
@@ -19,7 +20,7 @@ const V4_PROBES: &[&str] = &[
 
 const V6_PROBES: &[&str] = &["[fd00::1]:80", "[fc00::1]:80", "[2001:db8::1]:80"];
 
-/// 通配监听枚举同族活跃网卡并结合路由出口排序，最后追加同族回环；具体地址也须能通过配对解码校验。
+/// 通配监听枚举同族活跃网卡并结合路由出口排序，裁剪至配对码上限后末尾追加同族回环；具体地址也须能通过配对解码校验。
 pub fn detect_lan_addrs(listen_addr: &str) -> Vec<String> {
     let Ok(addr) = listen_addr.parse::<SocketAddr>() else {
         return Vec::new();
@@ -51,7 +52,17 @@ pub fn detect_lan_addrs(listen_addr: &str) -> Vec<String> {
         }
     }
     let preferred_egress: Vec<IpAddr> = routed.iter().map(SocketAddr::ip).collect();
-    rank_lan_addrs(&mut found, &preferred_egress);
+    finalize_lan_addrs(found, &preferred_egress, loopback)
+}
+
+/// 按优先级排序后共享 `MAX_PAIRING_LAN_ADDRS` 裁剪（保留前 `MAX - 1` 条高优地址 + 末尾回环），避免多网卡宿主机配对码超限自毁。
+fn finalize_lan_addrs(
+    mut found: Vec<SocketAddr>,
+    preferred_egress: &[IpAddr],
+    loopback: SocketAddr,
+) -> Vec<String> {
+    rank_lan_addrs(&mut found, preferred_egress);
+    found.truncate(MAX_PAIRING_LAN_ADDRS.saturating_sub(1));
     found.push(loopback);
     found.into_iter().map(|addr| addr.to_string()).collect()
 }
@@ -129,6 +140,8 @@ mod tests {
     use if_addrs::{IfAddr, IfOperStatus, Ifv4Addr, Ifv6Addr};
 
     use super::*;
+    use crate::crypto::NoiseKeypair;
+    use crate::pairing::PairingPayload;
 
     fn mock_v4_iface(name: &str, ip: Ipv4Addr, oper_status: IfOperStatus) -> Interface {
         Interface {
@@ -178,6 +191,7 @@ mod tests {
     #[test]
     fn wildcard_addr_enumerates_active_interfaces_and_ends_with_loopback() {
         let addrs = detect_lan_addrs("0.0.0.0:39771");
+        assert!(addrs.len() <= MAX_PAIRING_LAN_ADDRS);
         assert_eq!(addrs.last().map(String::as_str), Some("127.0.0.1:39771"));
         for (idx, item) in addrs.iter().enumerate() {
             let sock: SocketAddr = item.parse().expect("合法候选地址");
@@ -186,15 +200,14 @@ mod tests {
             assert!(!addrs[..idx].contains(item), "候选地址不得重复: {item}");
         }
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
-                if iface.is_oper_up() && !iface.is_loopback() && iface.ip().is_ipv4() {
-                    let expected = SocketAddr::new(iface.ip(), 39771);
-                    if is_allowed_lan_addr(expected) {
-                        assert!(
-                            addrs.contains(&expected.to_string()),
-                            "漏掉活跃局域网网卡地址: {expected}"
-                        );
-                    }
+            let mut active = Vec::new();
+            collect_interface_addrs(&interfaces, true, 39771, &mut active);
+            if active.len() < MAX_PAIRING_LAN_ADDRS {
+                for expected in active {
+                    assert!(
+                        addrs.contains(&expected.to_string()),
+                        "漏掉活跃局域网网卡地址: {expected}"
+                    );
                 }
             }
         }
@@ -203,6 +216,7 @@ mod tests {
     #[test]
     fn wildcard_v6_only_advertises_valid_v6_candidates() {
         let addrs = detect_lan_addrs("[::]:39771");
+        assert!(addrs.len() <= MAX_PAIRING_LAN_ADDRS);
         assert_eq!(addrs.last().map(String::as_str), Some("[::1]:39771"));
         for addr in &addrs {
             let addr: SocketAddr = addr.parse().expect("候选地址");
@@ -210,15 +224,14 @@ mod tests {
             assert_eq!(addr.port(), 39771);
         }
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
-                if iface.is_oper_up() && !iface.is_loopback() && iface.ip().is_ipv6() {
-                    let expected = SocketAddr::new(iface.ip(), 39771);
-                    if is_allowed_lan_addr(expected) {
-                        assert!(
-                            addrs.contains(&expected.to_string()),
-                            "漏掉活跃 IPv6 ULA 网卡地址: {expected}"
-                        );
-                    }
+            let mut active = Vec::new();
+            collect_interface_addrs(&interfaces, false, 39771, &mut active);
+            if active.len() < MAX_PAIRING_LAN_ADDRS {
+                for expected in active {
+                    assert!(
+                        addrs.contains(&expected.to_string()),
+                        "漏掉活跃 IPv6 ULA 网卡地址: {expected}"
+                    );
                 }
             }
         }
@@ -295,5 +308,51 @@ mod tests {
         assert_eq!(hijacked[0].ip(), wifi);
         assert_eq!(hijacked[1].ip(), cgnat);
         assert_eq!(hijacked[2].ip(), tun);
+    }
+
+    #[test]
+    fn finalize_caps_over_twenty_interfaces_to_pairing_limit_preserving_primary_and_loopback() {
+        let mut many = Vec::new();
+        // 先放低优 TUN 与 CGNAT，再放 16 个 RFC1918 私网，模拟多容器/虚拟机宿主机（共 24 条）
+        for i in 1..=4 {
+            many.push(SocketAddr::new(Ipv4Addr::new(198, 18, 0, i).into(), 39771));
+        }
+        for i in 1..=4 {
+            many.push(SocketAddr::new(Ipv4Addr::new(100, 64, 0, i).into(), 39771));
+        }
+        for i in 1..=16 {
+            many.push(SocketAddr::new(Ipv4Addr::new(172, 17, 0, i).into(), 39771));
+        }
+        let primary = IpAddr::V4(Ipv4Addr::new(172, 17, 0, 16));
+        let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 39771);
+
+        let capped = finalize_lan_addrs(many, &[primary], loopback);
+        assert_eq!(capped.len(), MAX_PAIRING_LAN_ADDRS);
+        assert_eq!(capped[0], "172.17.0.16:39771");
+        assert_eq!(capped.last().map(String::as_str), Some("127.0.0.1:39771"));
+        assert!(
+            capped
+                .iter()
+                .all(|a| !a.starts_with("198.18.") && !a.starts_with("100.64.")),
+            "超限时应优先裁掉低优 TUN/CGNAT 虚拟地址"
+        );
+
+        // 裁剪后的列表可直接生成并解码合法配对码，不会再超限自毁
+        let kp = NoiseKeypair::generate().expect("kp");
+        let payload = PairingPayload {
+            version: 1,
+            node_id: "node-multi-nic".into(),
+            name: "MultiNIC".into(),
+            lan_addrs: capped,
+            relay_url: None,
+            hub_pub_key: kp.public_base64(),
+            secret: "once-secret".into(),
+            expires_at: 1_900_000_000,
+        };
+        let code = payload.encode().expect("裁剪后配对码必须编码成功");
+        assert_eq!(
+            PairingPayload::decode(&code).expect("裁剪后配对码必须解码成功"),
+            payload
+        );
     }
 }

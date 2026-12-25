@@ -17,8 +17,6 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
-pub(crate) use mesh_transport::shared::LimitedStream;
-
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_TRACKED_IPS: usize = 4096;
@@ -36,6 +34,69 @@ const MAX_AUTH_FAILS_PER_IP: usize = 20;
 /// 握手与建桥阶段未认证 `/link` 的底层读入字节上限（48 KiB）。
 pub(crate) const PRE_BRIDGE_READ_LIMIT: usize = 48 * 1024;
 const MAX_REQUEST_LINE_BYTES: usize = 2048;
+/// 非 WebSocket 响应（`/health`、`400`、`503`）在回复关闭前最多吸收的 HTTP 请求头字节上限。
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
+
+/// 从可信反向代理提取客户端真实 IP 时信任的请求头来源。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClientIpHeader {
+    /// 保守默认：忽略转发头，始终使用 TCP 对端地址 `peer_ip`。
+    #[default]
+    Peer,
+    /// 仅解析 `X-Forwarded-For`（逆序剥离可信代理，遇首个非法项立即回退 `peer_ip`，绝不回退 `X-Real-IP`）。
+    XForwardedFor,
+    /// 仅解析 `X-Real-IP`（忽略可能被客户端伪造透传的 `X-Forwarded-For`）。
+    XRealIp,
+}
+
+impl ClientIpHeader {
+    /// 解析环境变量 `RELAY_CLIENT_IP_HEADER`（支持 `peer` / `x-forwarded-for` / `x-real-ip`）。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "peer" => Ok(Self::Peer),
+            "x-forwarded-for" => Ok(Self::XForwardedFor),
+            "x-real-ip" => Ok(Self::XRealIp),
+            other => Err(format!(
+                "RELAY_CLIENT_IP_HEADER 值非法: {other}（仅支持 peer / x-forwarded-for / x-real-ip）"
+            )),
+        }
+    }
+}
+
+/// 在截止时间与 8 KiB 上限内吸收完剩余 HTTP 请求头至 `\r\n\r\n`，
+/// 避免直接回复并关闭套接字时因接收缓冲区仍有未读字节而触发 TCP RST。
+pub(crate) async fn drain_request_headers(
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    deadline: tokio::time::Instant,
+) {
+    if prefix.windows(4).any(|w| w == b"\r\n\r\n") {
+        return;
+    }
+    let mut total = prefix.len();
+    let keep = prefix.len().min(3);
+    let mut tail = Vec::with_capacity(keep + 512);
+    tail.extend_from_slice(&prefix[prefix.len() - keep..]);
+    let mut tmp = [0u8; 512];
+    while total < MAX_HTTP_HEADER_BYTES {
+        let max_read = (MAX_HTTP_HEADER_BYTES - total).min(tmp.len());
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..max_read])).await
+        else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        total += n;
+        tail.extend_from_slice(&tmp[..n]);
+        if tail.windows(4).any(|w| w == b"\r\n\r\n") {
+            return;
+        }
+        let next_keep = tail.len().min(3);
+        let drain_end = tail.len() - next_keep;
+        tail.drain(..drain_end);
+    }
+}
 
 /// 在限定时间与字节内完整读取 HTTP 请求首行（直到 `\r\n`），杜绝 TCP 拆包绕过路由配置选择。
 pub(crate) async fn read_request_line(
@@ -99,6 +160,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             let n = avail.len().min(buf.remaining());
             buf.put_slice(&avail[..n]);
             self.pos += n;
+            if self.pos == self.prefix.len() {
+                self.prefix.clear();
+                self.prefix.shrink_to_fit();
+                self.pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -128,47 +194,62 @@ pub(crate) fn ct_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
-/// 仅当 TCP 对端属于可信反代（如本机回环 Nginx / Caddy）时解析客户端真实 IP。
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpAddr]) -> bool {
+    let ip = unmap_ipv4(ip);
+    trusted_proxies.iter().any(|&proxy| unmap_ipv4(proxy) == ip)
+}
+
+/// 仅当 TCP 对端属于可信反代且显式指定转发头模式时解析客户端真实 IP。
 ///
-/// 逆序遍历所有 `X-Forwarded-For` 头并做有损 UTF-8 解码，避免单个 `0x80` 字节或多行头
-/// 导致回退到可伪造的 `X-Real-IP`。
+/// - `ClientIpHeader::Peer`（默认）：始终使用 `peer_ip`，防止未显式配置时信任客户端伪造头；
+/// - `ClientIpHeader::XForwardedFor`：逆序遍历所有 `X-Forwarded-For` 头，遇首个非法项立即回退 `peer_ip`，绝不回退 `X-Real-IP`；
+/// - `ClientIpHeader::XRealIp`：仅读取最后一个 `X-Real-IP` 头，彻底忽略可能被客户端伪造透传的 `X-Forwarded-For`。
 pub(crate) fn resolve_client_ip(
     peer_ip: IpAddr,
     req: &Request,
     trusted_proxies: &[IpAddr],
+    header_mode: ClientIpHeader,
 ) -> IpAddr {
     let peer_ip = unmap_ipv4(peer_ip);
-    let is_trusted = peer_ip.is_loopback() || trusted_proxies.contains(&peer_ip);
+    if header_mode == ClientIpHeader::Peer {
+        return peer_ip;
+    }
+    let is_trusted = peer_ip.is_loopback() || is_trusted_proxy(peer_ip, trusted_proxies);
     if !is_trusted {
         return peer_ip;
     }
-    let xff_headers: Vec<_> = req.headers().get_all("x-forwarded-for").iter().collect();
-    if !xff_headers.is_empty() {
-        for hdr in xff_headers.into_iter().rev() {
-            let lossy = String::from_utf8_lossy(hdr.as_bytes());
-            for raw in lossy.rsplit(',') {
-                if let Ok(ip) = raw.trim().parse::<IpAddr>().map(unmap_ipv4)
-                    && !ip.is_loopback()
-                    && !trusted_proxies.contains(&ip)
-                {
-                    return ip;
+    match header_mode {
+        ClientIpHeader::Peer => peer_ip,
+        ClientIpHeader::XForwardedFor => {
+            let xff_headers: Vec<_> = req.headers().get_all("x-forwarded-for").iter().collect();
+            for hdr in xff_headers.into_iter().rev() {
+                let lossy = String::from_utf8_lossy(hdr.as_bytes());
+                for raw in lossy.rsplit(',') {
+                    let Ok(ip) = raw.trim().parse::<IpAddr>().map(unmap_ipv4) else {
+                        return peer_ip;
+                    };
+                    if !ip.is_loopback() && !is_trusted_proxy(ip, trusted_proxies) {
+                        return ip;
+                    }
                 }
             }
+            peer_ip
         }
-        return peer_ip;
+        ClientIpHeader::XRealIp => {
+            let Some(hdr) = req.headers().get_all("x-real-ip").iter().next_back() else {
+                return peer_ip;
+            };
+            let lossy = String::from_utf8_lossy(hdr.as_bytes());
+            let Ok(ip) = lossy.trim().parse::<IpAddr>().map(unmap_ipv4) else {
+                return peer_ip;
+            };
+            if !ip.is_loopback() && !is_trusted_proxy(ip, trusted_proxies) {
+                ip
+            } else {
+                peer_ip
+            }
+        }
     }
-    if let Some(real_ip) = req
-        .headers()
-        .get_all("x-real-ip")
-        .iter()
-        .rev()
-        .map(|v| String::from_utf8_lossy(v.as_bytes()))
-        .filter_map(|v| v.trim().parse::<IpAddr>().ok().map(unmap_ipv4))
-        .find(|ip| !ip.is_loopback() && !trusted_proxies.contains(ip))
-    {
-        return real_ip;
-    }
-    peer_ip
 }
 
 #[derive(Default)]
@@ -310,7 +391,7 @@ impl IpGuard {
         trusted_proxies: &[IpAddr],
     ) -> Result<Option<RawHandshakePermit>, &'static str> {
         let peer_ip = unmap_ipv4(peer_ip);
-        if peer_ip.is_loopback() || trusted_proxies.contains(&peer_ip) {
+        if peer_ip.is_loopback() || is_trusted_proxy(peer_ip, trusted_proxies) {
             return Ok(None);
         }
         let ip = normalize_ip(peer_ip);
@@ -449,3 +530,7 @@ pub(crate) fn http_reply(status: StatusCode, body: &str) -> ErrorResponse {
     *resp.status_mut() = status;
     resp
 }
+
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod tests;

@@ -19,15 +19,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{Mutex, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use crate::crypto::{handshake_pinned_initiator, require_pinned_pub_key};
 use crate::shared::{
     LimitedStream, WS_WRITE_TIMEOUT, configure_tcp_keepalive, send_fragmented_with_progress,
+    unmap_ipv4, ws_config,
 };
 use crate::traits::{Channel, TransportError};
 
@@ -71,6 +73,35 @@ pub(crate) fn default_tls_client_config() -> Result<Arc<rustls::ClientConfig>, T
 }
 
 type ClientSocket = WebSocketStream<MaybeTlsStream<LimitedStream<TcpStream>>>;
+
+/// 明文 `ws://` 要求回环地址时，在建连前按 `unmap_ipv4` 过滤掉非回环候选地址，
+/// 避免先向非回环 IP 发出真实 TCP 握手，同时兼容 `::ffff:127.0.0.1`。
+fn filter_dial_addresses(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    require_loopback: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut any_resolved = false;
+    let mut filtered = Vec::new();
+    for addr in addresses {
+        any_resolved = true;
+        if !require_loopback || unmap_ipv4(addr.ip()).is_loopback() {
+            filtered.push(addr);
+        }
+    }
+    if filtered.is_empty() {
+        if require_loopback && any_resolved {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "明文 ws:// 仅解析到非回环地址，已拒绝建立 TCP 连接",
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "DNS 未返回可用地址",
+        ));
+    }
+    Ok(filtered)
+}
 
 /// 保留 DNS 首选地址族和族内顺序；失败立即补位，慢连接则错峰并发。胜出后其余拨号随集合释放。
 async fn race_addresses<T, F>(
@@ -144,19 +175,22 @@ where
     };
 
     // DNS、所有 TCP 尝试和 TLS/HTTP 升级共用一个截止时间。请求保留原域名用于 SNI 与 Host。
+    let must_be_loopback = scheme == "ws" && require_loopback_if_plain;
     let deadline = Instant::now() + WS_CONNECT_TIMEOUT;
     let tcp = timeout_at(deadline, async {
         let addresses = lookup_host((connect_host, port)).await?;
-        race_addresses(addresses, TcpStream::connect).await
+        let candidates = filter_dial_addresses(addresses, must_be_loopback)?;
+        race_addresses(candidates.into_iter(), TcpStream::connect).await
     })
     .await
     .map_err(|_| TransportError::Connect(format!("{display_target}: DNS 解析或 TCP 连接超时")))?
     .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
-    if scheme == "ws" && require_loopback_if_plain {
-        let peer_ip = tcp
-            .peer_addr()
-            .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?
-            .ip();
+    if must_be_loopback {
+        let peer_ip = unmap_ipv4(
+            tcp.peer_addr()
+                .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?
+                .ip(),
+        );
         if !peer_ip.is_loopback() {
             return Err(TransportError::Connect(format!(
                 "{display_target}: 明文 ws:// 实际解析到非回环地址 {peer_ip}，已拒绝发送请求"
@@ -185,6 +219,31 @@ where
     .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
 
     Ok((socket, budget))
+}
+
+/// 局域网直连与 WSS 中继共用的客户端加密 WebSocket 拨号：校验公钥钉扎、建连、Noise XX 握手并放行大帧。
+pub(crate) async fn connect_encrypted_ws(
+    url: &str,
+    display_target: &str,
+    peer_label: String,
+    expected_pub_key: Option<&str>,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
+    require_loopback_if_plain: bool,
+) -> Result<Box<dyn Channel>, TransportError> {
+    let pinned = require_pinned_pub_key(expected_pub_key)?;
+    let (socket, budget) = connect_client_ws(
+        url,
+        ws_config(),
+        tls_cfg,
+        PRE_AUTH_READ_LIMIT,
+        require_loopback_if_plain,
+        display_target,
+    )
+    .await?;
+    let raw: Box<dyn Channel> = Box::new(WsChannel::new(socket, peer_label, budget, None));
+    let ch = handshake_pinned_initiator(raw, pinned).await?;
+    ch.unlock_large_frames().await?;
+    Ok(ch)
 }
 
 type UnlockCallback = Box<dyn Fn() -> BoxFuture<'static, Result<(), TransportError>> + Send + Sync>;
@@ -350,8 +409,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
                     self.finish_close(true).await?;
                     return Ok(None);
                 }
-                Some(Ok(Message::Text(text))) => return Ok(Some(text.as_bytes().to_vec())),
-                Some(Ok(Message::Binary(bytes))) => return Ok(Some(bytes.to_vec())),
+                Some(Ok(Message::Text(text))) => return Ok(Some(Vec::from(Bytes::from(text)))),
+                Some(Ok(Message::Binary(bytes))) => return Ok(Some(Vec::from(bytes))),
             }
         }
     }
@@ -391,6 +450,26 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::io::DuplexStream;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[test]
+    fn filter_dial_addresses_blocks_non_loopback_and_accepts_mapped_ipv4_loopback() {
+        let public = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 8080));
+        let v4_lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        let v6_lo = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
+        let mapped_lo =
+            SocketAddr::from(("::ffff:127.0.0.1".parse::<Ipv6Addr>().expect("v6"), 8080));
+
+        let kept = filter_dial_addresses([public, mapped_lo, v4_lo, v6_lo], true)
+            .expect("应仅保留回环及 IPv4-mapped 回环候选");
+        assert_eq!(kept, vec![mapped_lo, v4_lo, v6_lo]);
+
+        let only_public = filter_dial_addresses([public], true)
+            .expect_err("明文回环模式下仅解析到公网地址必须在拨号前拒绝");
+        assert_eq!(only_public.kind(), io::ErrorKind::PermissionDenied);
+
+        let allow_all = filter_dial_addresses([public, v4_lo], false).expect("非强制回环应透传");
+        assert_eq!(allow_all, vec![public, v4_lo]);
+    }
 
     #[tokio::test]
     async fn stalled_ipv6_races_ipv4_and_loser_is_cancelled() {

@@ -1,16 +1,14 @@
 //! 本机与同局域网 WebSocket 直连传输（强制 Noise XX 端到端加密与局域网 IP 探测）。
 
-pub mod addrs;
+mod addrs;
 mod listener;
 
 use std::net::{IpAddr, SocketAddr};
 
 use tokio_tungstenite::tungstenite::http::Uri;
 
-use crate::crypto::{handshake_pinned_initiator, require_pinned_pub_key};
-use crate::shared::ws_config;
 use crate::traits::{Channel, TransportError};
-use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
+use crate::ws::connect_encrypted_ws;
 
 pub use addrs::detect_lan_addrs;
 pub use listener::LanListener;
@@ -95,20 +93,15 @@ pub(crate) async fn connect_lan(
     expected_pub_key: Option<&str>,
 ) -> Result<Box<dyn Channel>, TransportError> {
     let normalized = validate_lan_ws_url(url)?;
-    let pinned = require_pinned_pub_key(expected_pub_key)?;
-    let (socket, budget) = connect_client_ws(
-        normalized.as_str(),
-        ws_config(),
-        None,
-        PRE_AUTH_READ_LIMIT,
-        false,
+    connect_encrypted_ws(
         &normalized,
+        &normalized,
+        normalized.clone(),
+        expected_pub_key,
+        None,
+        false,
     )
-    .await?;
-    let raw: Box<dyn Channel> = Box::new(WsChannel::new(socket, normalized, budget, None));
-    let ch = handshake_pinned_initiator(raw, pinned).await?;
-    ch.unlock_large_frames().await?;
-    Ok(ch)
+    .await
 }
 
 #[cfg(test)]

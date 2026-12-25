@@ -6,29 +6,54 @@ name = "mesh-transport"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [lints]
 workspace = true
 
+[features]
+# 默认开启完整传输栈，保障 mesh-server 与 mesh-connector 零破坏；
+# wss-relay 通过 default-features = false, features = ["relay-core"] 仅复用最小中继原语。
+default = ["full"]
+relay-core = []
+full = [
+    "relay-core",
+    "dep:async-trait",
+    "dep:base64",
+    "dep:if-addrs",
+    "dep:rustls",
+    "dep:serde_json",
+    "dep:snow",
+    "dep:thiserror",
+    "dep:webpki-roots",
+    "dep:zeroize",
+    "dep:zstd",
+    "tokio-tungstenite/connect",
+    "tokio-tungstenite/rustls-tls-webpki-roots",
+]
+
 [dependencies]
-async-trait.workspace = true        # 异步接口
-base64.workspace = true             # 公私钥 Base64 编解码
-futures-util.workspace = true       # 异步流读写
-if-addrs.workspace = true           # 跨平台网卡枚举
-rustls.workspace = true             # 显式 ring TLS 配置
-serde.workspace = true              # 序列化支持
-serde_json.workspace = true         # JSON 编解码
-snow.workspace = true               # Noise XX 端到端加密
-socket2.workspace = true            # TCP 保活与发包确认超时配置
-thiserror.workspace = true          # 错误定义
-tokio.workspace = true              # 异步网络与定时
-tokio-tungstenite.workspace = true  # WebSocket 与 TLS 实现
-tracing.workspace = true            # 运行日志
-webpki-roots.workspace = true       # 根证书集合
-zeroize.workspace = true            # 私钥与明文安全擦除
-zstd.workspace = true               # 加密前明文帧 Zstd 压缩
+# 最小 relay-core 共享原语依赖（不含 TLS / Noise / Zstd / 网卡枚举）
+futures-util.workspace = true                                                               # 异步流读写
+serde.workspace = true                                                                      # 控制信令序列化
+socket2.workspace = true                                                                    # TCP 保活与发包确认超时配置
+tokio.workspace = true                                                                      # 异步网络与定时
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] } # WebSocket 帧与协议配置（full 特性叠加 TLS 客户端栈）
+tracing.workspace = true                                                                    # 运行日志
+
+# 完整传输栈依赖（仅 full 特性启用，wss-relay 零引入）
+async-trait = { workspace = true, optional = true }   # 异步接口
+base64 = { workspace = true, optional = true }        # 公私钥 Base64 编解码
+if-addrs = { workspace = true, optional = true }      # 跨平台网卡枚举
+rustls = { workspace = true, optional = true }        # 显式 ring TLS 配置
+serde_json = { workspace = true, optional = true }    # JSON 编解码
+snow = { workspace = true, optional = true }          # Noise XX 端到端加密
+thiserror = { workspace = true, optional = true }     # 错误定义
+webpki-roots = { workspace = true, optional = true }  # 根证书集合
+zeroize = { workspace = true, optional = true }       # 私钥与明文安全擦除
+zstd = { workspace = true, optional = true }          # 加密前明文帧 Zstd 压缩
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] } # 真 TLS 端到端单测
-rcgen = "0.13"                      # 单测生成本地自签证书
+rcgen = "0.13"                                                                              # 单测生成本地自签证书

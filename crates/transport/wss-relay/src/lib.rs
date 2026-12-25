@@ -2,6 +2,8 @@
 
 mod guard;
 mod pipe;
-pub mod relay;
+mod quota;
+mod relay;
 
-pub use relay::{RelayConfig, serve};
+pub use guard::ClientIpHeader;
+pub use relay::{RelayConfig, serve, serve_with_shutdown};
