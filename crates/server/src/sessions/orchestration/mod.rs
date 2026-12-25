@@ -48,15 +48,34 @@ impl SessionManager {
         *self.engine.auto_approve_tool.write().await = Some(checker);
     }
 
-    /// 两阶段刷新全部已加载会话的 MCP 配置：先全量标脏，再非阻塞 `try_lock` 卸载空闲热进程，消除全局队头阻塞。
+    /// 两阶段刷新全部已加载会话的 MCP 配置：先全量标脏，再并发卸载空闲热进程；
+    /// 对瞬时被非回合控制操作占用 `action` 锁的空闲会话作有界等待并补卸载，既无全局队头阻塞也不漏卸热进程。
     pub async fn mark_all_mcp_dirty(&self) {
         let lives: Vec<_> = self.lives.lock().await.values().cloned().collect();
         for live in &lives {
             live.inner.lock().await.mcp_dirty = true;
         }
+        let mut tasks = tokio::task::JoinSet::new();
         for live in lives {
-            let _ = live.try_detach_if_idle(&self.engine).await;
+            let engine = self.engine.clone();
+            tasks.spawn(async move {
+                if live.try_detach_if_idle(&engine).await {
+                    return;
+                }
+                let need_wait = {
+                    let state = live.inner.lock().await;
+                    state.driver.is_some() && state.mcp_dirty && state.can_detach_driver()
+                };
+                if need_wait
+                    && let Ok(_action) =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), live.action.lock())
+                            .await
+                {
+                    live.detach_if_idle_locked(&engine, None).await;
+                }
+            });
         }
+        while tasks.join_next().await.is_some() {}
     }
 
     /// 获取单个会话的最新快照（优先取内存活跃态，先释放全局 `lives` 锁再读会话 `inner` 锁）。
