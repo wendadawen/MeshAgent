@@ -5,24 +5,26 @@
 //! - 启动/重载期与运行态互斥的单槽点击状态机（[`NotificationRelay`]）；
 //! - 按 Hub 隔离的实时事件通知决策、协作/排队降噪、补齐窗口汇总与有界去重（[`NotifyEngine`]）。
 
+mod consumer;
+mod reconcile;
 mod session_cache;
 mod state;
 mod target;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mesh_protocol::{ApprovalRequest, Command, Event, EventEnvelope, QuestionRequest, Reply};
+use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
-use tokio::task::JoinSet;
 
-use crate::pool::HubPool;
-use crate::traits::{ConnectionState, HubEvent};
-
-use self::state::HubNotifyState;
+use self::state::{
+    ConnectedTransition, HubNotifyState, RequestKey, dismissals_in_ring, effective_session_id,
+};
 use self::target::SentTargetRing;
 
+pub use self::consumer::run_notify_consumer;
+#[cfg(test)]
+use self::consumer::{ConnectionAction, apply_connection_state, reconcile_connection_states};
 pub use self::target::{
     EXTRA_TARGET_KEY, FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay,
     NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
@@ -55,16 +57,37 @@ pub struct NotificationPayload {
     pub target: Option<NotifyTarget>,
 }
 
+/// 内部伴随 `hub_summary` 请求键集合的通知产出，彻底解耦易串味的共享 `last_summary_keys`。
+struct BuiltNotice {
+    payload: NotificationPayload,
+    summary_keys: Option<HashMap<RequestKey, bool>>,
+}
+
+/// 在单次 `deliver` 回调期间临时绑定汇总请求键并在退出/取消时自动清空的 RAII 守卫。
+struct SummaryScope<'a> {
+    engine: &'a NotifyEngine,
+}
+
+impl Drop for SummaryScope<'_> {
+    fn drop(&mut self) {
+        *lock_unpoisoned(&self.engine.inflight_summary) = None;
+    }
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+type InflightSummary = Option<(String, NotifyTargetKind, HashMap<RequestKey, bool>)>;
+
 /// 多 Hub 原生通知引擎：按 Hub 隔离会话归属、标题、补齐窗口、点击定位映射与事件去重，纯内存、零额外 RPC。
+/// 锁序严格固定为 `hubs` → `sent_targets`（`inflight_summary` 独立短锁不嵌套），确保零死锁。
 #[derive(Default)]
 pub struct NotifyEngine {
     prefs: Mutex<NotifyPrefs>,
     hubs: Mutex<BTreeMap<String, HubNotifyState>>,
     sent_targets: Mutex<SentTargetRing>,
+    inflight_summary: Mutex<InflightSummary>,
     relay: NotificationRelay,
 }
 
@@ -78,9 +101,8 @@ impl NotifyEngine {
         *lock_unpoisoned(&self.prefs) = prefs;
     }
 
-    /// 连接就绪时同步游标：若检测到 Hub 建库重置（序号倒退）则复位该 Hub 全部状态，并标记补齐抑制窗口。
-    /// 发生清库重置或补齐跳号时返回 `true`。
-    pub fn on_connected(&self, hub_id: &str, latest_seq: u64) -> bool {
+    /// 连接就绪时同步游标，返回稳态、正向跳号或清库重置迁移结果。
+    fn on_connected(&self, hub_id: &str, latest_seq: u64) -> ConnectedTransition {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
             .or_default()
@@ -88,20 +110,54 @@ impl NotifyEngine {
     }
 
     /// 广播 `Lagged` 后对账在线 Hub 游标：新上线、清库重建（序号倒退）或切链跳号时同步补齐窗口。
-    pub fn reconcile_connected(&self, hub_id: &str, latest_seq: u64, was_connected: bool) {
+    fn reconcile_connected(
+        &self,
+        hub_id: &str,
+        latest_seq: u64,
+        was_connected: bool,
+    ) -> ConnectedTransition {
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        if !was_connected || state.last_seen_seq != latest_seq {
-            state.on_connected(latest_seq);
+        if !was_connected || state.last_seen_seq != latest_seq || state.reconciled_seq > latest_seq
+        {
+            state.on_connected(latest_seq)
+        } else {
+            ConnectedTransition::Steady
         }
+    }
+
+    /// 返回发起 `ListPending` 对账前该 Hub 已知的权威水位。
+    fn reconcile_watermark(&self, hub_id: &str) -> u64 {
+        lock_unpoisoned(&self.hubs)
+            .get(hub_id)
+            .map_or(0, HubNotifyState::reconcile_watermark)
     }
 
     /// 移除 Hub 时彻底清理该 Hub 的缓存状态、已发通知目标映射与待认领目标，并返回待从通知栏撤回的旧 ID。
     pub fn clear_hub(&self, hub_id: &str) -> Vec<i32> {
-        lock_unpoisoned(&self.hubs).remove(hub_id);
-        let ids = lock_unpoisoned(&self.sent_targets).remove_hub(hub_id);
+        let ids = {
+            let mut hubs = lock_unpoisoned(&self.hubs);
+            hubs.remove(hub_id);
+            lock_unpoisoned(&self.sent_targets).remove_hub(hub_id)
+        };
+        self.clear_inflight_summary(hub_id);
         self.relay.clear_hub(hub_id);
         ids
+    }
+
+    /// Hub 清库重置时撤回旧库在通知栏与待认领槽中的历史卡片，同时保留刚建立的新 `catchup_until`。
+    fn clear_hub_notifications(&self, hub_id: &str) -> Vec<i32> {
+        let ids = lock_unpoisoned(&self.sent_targets).remove_hub(hub_id);
+        self.clear_inflight_summary(hub_id);
+        self.relay.clear_hub(hub_id);
+        ids
+    }
+
+    fn clear_inflight_summary(&self, hub_id: &str) {
+        let mut slot = lock_unpoisoned(&self.inflight_summary);
+        if slot.as_ref().is_some_and(|(h, _, _)| h == hub_id) {
+            *slot = None;
+        }
     }
 
     /// WebView 开始加载、重载或销毁时复位就绪位，确保就绪前到达的通知点击进入单条暂存槽。
@@ -144,9 +200,82 @@ impl NotifyEngine {
         self.relay.stash_failed_emit(target);
     }
 
+    /// 为当次 `hub_summary` 投递绑定关联请求键；过滤已解决/归档项后为空则返回 `None` 跳过展示。
+    fn scope_summary_keys(
+        &self,
+        hub_id: &str,
+        kind: NotifyTargetKind,
+        mut summary_keys: HashMap<RequestKey, bool>,
+    ) -> Option<SummaryScope<'_>> {
+        let hubs = lock_unpoisoned(&self.hubs);
+        if let Some(state) = hubs.get(hub_id) {
+            summary_keys.retain(|(sid, id), _| {
+                !state.sessions.archived(sid.as_deref())
+                    && !state.is_request_resolved(sid.as_deref(), id)
+            });
+        }
+        drop(hubs);
+        if summary_keys.is_empty() {
+            return None;
+        }
+        *lock_unpoisoned(&self.inflight_summary) = Some((hub_id.to_owned(), kind, summary_keys));
+        Some(SummaryScope { engine: self })
+    }
+
+    /// 显式携带关联请求键登记 `hub_summary` 汇总槽：过滤已解决/归档项后为空则返回 `None` 不登记可见槽。
+    fn register_summary_target(
+        &self,
+        target: NotifyTarget,
+        mut summary_keys: HashMap<RequestKey, bool>,
+    ) -> Option<(i32, Vec<i32>)> {
+        let hubs = lock_unpoisoned(&self.hubs);
+        let state_ref = hubs.get(&target.hub_id);
+        if let Some(state) = state_ref {
+            summary_keys.retain(|(sid, id), _| {
+                !state.sessions.archived(sid.as_deref())
+                    && !state.is_request_resolved(sid.as_deref(), id)
+            });
+        }
+        if summary_keys.is_empty() {
+            return None;
+        }
+        lock_unpoisoned(&self.sent_targets).register(target, Some(summary_keys), |(sid, id)| {
+            state_ref.is_none_or(|state| {
+                !state.sessions.archived(sid.as_deref())
+                    && !state.is_request_resolved(sid.as_deref(), id)
+            })
+        })
+    }
+
     /// 发送带定位目标的系统通知前登记或复用同会话槽位，返回 `(通知 ID, 超限需撤回的旧 ID)`。
     pub fn register_sent_target(&self, target: NotifyTarget) -> (i32, Vec<i32>) {
-        lock_unpoisoned(&self.sent_targets).register(target)
+        let scoped = if target.session_id.is_none()
+            && target.request_id.is_none()
+            && matches!(
+                target.kind,
+                NotifyTargetKind::Approval | NotifyTargetKind::Question
+            ) {
+            let mut slot = lock_unpoisoned(&self.inflight_summary);
+            if slot
+                .as_ref()
+                .is_some_and(|(h, k, _)| h == &target.hub_id && *k == target.kind)
+            {
+                slot.take().map(|(_, _, keys)| keys)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(keys) = scoped
+            && let Some(res) = self.register_summary_target(target.clone(), keys)
+        {
+            return res;
+        }
+        // 非汇总目标（含空 session_id 单条决策）绝不写入汇总槽或盗用汇总请求键。
+        lock_unpoisoned(&self.sent_targets)
+            .register(target, None, |_| true)
+            .unwrap_or((FIRST_NOTIFICATION_ID, Vec::new()))
     }
 
     /// 平台发送失败时回收已预登记的通知 ID，避免占用映射表槽位。
@@ -162,34 +291,6 @@ impl NotifyEngine {
     /// 撤回全部历史完成/失败提醒（保留其他会话尚未处理的审批与提问），返回需取消的 ID 列表。
     pub fn dismiss_informational(&self) -> Vec<i32> {
         lock_unpoisoned(&self.sent_targets).dismiss_informational()
-    }
-
-    /// 根据实时事件计算需同步从系统通知栏撤回的过期通知 ID（已处理审批/提问、归档会话、结束回合）。
-    pub fn dismissals_for_envelope(&self, hub_id: &str, envelope: &EventEnvelope) -> Vec<i32> {
-        let sid = effective_session_id(envelope.session_id.as_deref(), &envelope.event);
-        let mut ring = lock_unpoisoned(&self.sent_targets);
-        match &envelope.event {
-            Event::ApprovalResolved { approval_id, .. } => {
-                ring.dismiss_request(hub_id, sid, approval_id)
-            }
-            Event::QuestionResolved { question_id, .. } => {
-                ring.dismiss_request(hub_id, sid, question_id)
-            }
-            Event::SessionUpdated { session } if session.archived => {
-                ring.dismiss_session(hub_id, &session.id)
-            }
-            Event::SessionUpdated { session } if !session.unread => {
-                ring.dismiss_session_informational(hub_id, &session.id)
-            }
-            Event::TurnFinished {
-                ok, interrupted, ..
-            } => sid
-                .map(|session_id| {
-                    ring.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted)
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
     }
 
     /// 从常规 RPC 返回中被动缓存会话标题与真实归属（`parent_id`），用于协作降噪与友好标题展示。
@@ -225,7 +326,7 @@ impl NotifyEngine {
                     !session.archived && !queue.is_empty(),
                     seq,
                 );
-                state.record_session_deferred(&session.id, pending_questions);
+                state.record_session_deferred(&session.id, pending_questions, seq.unwrap_or(0));
                 for child in collab {
                     state.sessions.record_collab_child(&session.id, child);
                 }
@@ -234,36 +335,41 @@ impl NotifyEngine {
         }
     }
 
-    /// 消费单条实时事件：按 Hub 隔离归属与去重，抑制协作/排队/补齐噪声，返回待展示的通知载荷列表。
-    pub fn process_envelope(
+    /// 消费单条实时事件：在 `seq > last_seen_seq` 锁域内同步计算过期通知撤回 ID 与待展示载荷，
+    /// 彻底阻止历史/重复帧误撤新通知或重复弹窗；对 `seq <= reconciled_seq` 的补齐帧跳过宽泛会话级撤回。
+    fn process_envelope_notices(
         &self,
         hub_id: &str,
         envelope: &EventEnvelope,
-    ) -> Vec<NotificationPayload> {
+    ) -> (Vec<BuiltNotice>, Vec<i32>) {
         // 画面不进入订阅通道；其余瞬态控制也不必取通知锁。
         if envelope.seq == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        let mut out = Vec::new();
         if envelope.seq <= state.last_seen_seq {
-            return out;
+            return (Vec::new(), Vec::new());
         }
 
         let sid = effective_session_id(envelope.session_id.as_deref(), &envelope.event);
-
+        let allow_broad_dismiss = envelope.seq > state.reconciled_seq;
+        let dismiss_ids = {
+            let mut ring = lock_unpoisoned(&self.sent_targets);
+            dismissals_in_ring(&mut ring, hub_id, sid, &envelope.event, allow_broad_dismiss)
+        };
+        let mut out = Vec::new();
         if let Some(target_seq) = state.catchup_until {
             if envelope.seq <= target_seq {
                 state.apply_state_event(envelope.seq, sid, &envelope.event);
-                state.track_catchup_event(sid, &envelope.event);
+                state.track_catchup_event(envelope.seq, sid, &envelope.event);
                 if envelope.seq == target_seq
                     && let Some(summary) = state.finish_catchup(hub_id, prefs)
                 {
                     out.push(summary);
                 }
-                return out;
+                return (out, dismiss_ids);
             }
             if let Some(summary) = state.finish_catchup(hub_id, prefs) {
                 out.push(summary);
@@ -271,61 +377,123 @@ impl NotifyEngine {
         }
 
         state.apply_state_event(envelope.seq, sid, &envelope.event);
-        if let Some(payload) = state.handle_live_event(hub_id, prefs, sid, &envelope.event) {
-            out.push(payload);
+        if let Some(payload) =
+            state.handle_live_event(hub_id, prefs, envelope.seq, sid, &envelope.event)
+        {
+            out.push(BuiltNotice {
+                payload,
+                summary_keys: None,
+            });
         }
-        out
+        (out, dismiss_ids)
     }
 
-    /// 广播溢出仅结算已有摘要，缓冲区里仍可能有截止序号之前的历史帧。
-    pub fn drain_catchups(&self) -> Vec<NotificationPayload> {
+    #[cfg(test)]
+    fn process_envelope(
+        &self,
+        hub_id: &str,
+        envelope: &EventEnvelope,
+    ) -> (Vec<NotificationPayload>, Vec<i32>) {
+        let (notices, ids) = self.process_envelope_notices(hub_id, envelope);
+        (notices.into_iter().map(|n| n.payload).collect(), ids)
+    }
+
+    /// 仅结算满足存活条件且未进入 `ListPending` 在线对账的 Hub 补齐摘要；
+    /// 已移除 Hub 直接清空暂存，在线待对账 Hub 保留暂存仅在 `ListPending` 失败/超时时回退结算。
+    fn drain_catchups_for(
+        &self,
+        mut is_alive: impl FnMut(&str) -> bool,
+        mut skip_reconciling: impl FnMut(&str) -> bool,
+    ) -> Vec<(String, BuiltNotice)> {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let mut out = Vec::new();
         for (hub_id, state) in hubs.iter_mut() {
+            if !is_alive(hub_id) {
+                state.clear_catchup_pending();
+                continue;
+            }
+            if skip_reconciling(hub_id) {
+                continue;
+            }
             if let Some(summary) = state.drain_summary(hub_id, prefs) {
-                out.push(summary);
+                out.push((hub_id.clone(), summary));
             }
         }
         out
     }
 
-    /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态）并彻底清空旧补齐暂存，避免对账失败产生幽灵通知。
-    pub fn on_stream_resync(&self, hub_id: &str, latest_seq: u64) {
+    /// `ListPending` 对账失败或超时时，回退结算该 Hub 保留的补齐摘要。
+    fn drain_catchup_for_hub(&self, hub_id: &str) -> Option<BuiltNotice> {
+        let prefs = *lock_unpoisoned(&self.prefs);
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        hubs.get_mut(hub_id)
+            .and_then(|state| state.drain_summary(hub_id, prefs))
+    }
+
+    /// 广播溢出仅结算已有摘要，缓冲区里仍可能有截止序号之前的历史帧。
+    #[cfg(test)]
+    fn drain_catchups(&self) -> Vec<NotificationPayload> {
+        self.drain_catchups_for(|_| true, |_| false)
+            .into_iter()
+            .map(|(_, notice)| notice.payload)
+            .collect()
+    }
+
+    /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态并返回 `true`）并彻底清空旧补齐暂存。
+    fn on_stream_resync(&self, hub_id: &str, latest_seq: u64) -> bool {
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        if state.last_seen_seq > latest_seq {
+        let reset = state.last_seen_seq > latest_seq || state.reconciled_seq > latest_seq;
+        if reset {
             *state = HubNotifyState::default();
         }
         state.last_seen_seq = latest_seq;
         state.catchup_until = None;
         state.clear_catchup_pending();
+        reset
     }
 
-    /// 重同步拉取 `ListPending` 快照后对账未决审批与提问：
-    /// 同步标记快照中已消失的旧审批/提问已解决并返回需撤回的通知 ID；新未决项单条保留详情、多条合并摘要。
-    pub fn reconcile_pending(
+    /// 重同步拉取 `ListPending` 快照后在 `hubs -> sent_targets` 原子锁域内对账未决审批与提问：
+    /// 同步标记快照中已消失的旧审批/提问已解决并返回需撤回的通知 ID；保护快照后新到的实时请求。
+    fn reconcile_pending_notice(
         &self,
         hub_id: &str,
+        snapshot_seq: Option<u64>,
+        completed_seq: Option<u64>,
+        approvals: &[ApprovalRequest],
+        questions: &[QuestionRequest],
+    ) -> (Option<BuiltNotice>, Vec<i32>) {
+        let prefs = *lock_unpoisoned(&self.prefs);
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.entry(hub_id.to_owned()).or_default();
+        let (notice, live_keys) = state.reconcile_pending(
+            hub_id,
+            prefs,
+            snapshot_seq,
+            completed_seq,
+            approvals,
+            questions,
+        );
+        let (dismiss_ids, vanished) =
+            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys);
+        for (sid, req_id) in vanished {
+            state.mark_request_resolved(sid.as_deref(), &req_id);
+        }
+        (notice, dismiss_ids)
+    }
+
+    #[cfg(test)]
+    fn reconcile_pending(
+        &self,
+        hub_id: &str,
+        snapshot_seq: Option<u64>,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
     ) -> (Option<NotificationPayload>, Vec<i32>) {
-        let prefs = *lock_unpoisoned(&self.prefs);
-        let (payload, live_keys) = {
-            let mut hubs = lock_unpoisoned(&self.hubs);
-            let state = hubs.entry(hub_id.to_owned()).or_default();
-            state.reconcile_pending(hub_id, prefs, approvals, questions)
-        };
-        let (dismiss_ids, vanished) =
-            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys);
-        if !vanished.is_empty() {
-            let mut hubs = lock_unpoisoned(&self.hubs);
-            let state = hubs.entry(hub_id.to_owned()).or_default();
-            for (sid, req_id) in vanished {
-                state.mark_request_resolved(sid.as_deref(), &req_id);
-            }
-        }
-        (payload, dismiss_ids)
+        let (notice, ids) =
+            self.reconcile_pending_notice(hub_id, snapshot_seq, None, approvals, questions);
+        (notice.map(|n| n.payload), ids)
     }
 
     fn degrade_resolved_request(&self, mut target: NotifyTarget) -> NotifyTarget {
@@ -350,237 +518,13 @@ impl NotifyEngine {
     }
 }
 
-/// 跟踪已连接集合并同步游标：
-/// - 稳态心跳刷新携带的 `latest_seq` 与本地 `last_seen_seq` 相等，不重置现有补齐窗口；
-/// - 建连、重连或无感切链带来序号回退（清库重建）或跳号（休眠补齐）时，均交由 `on_connected` 复位或开启补齐抑制窗口；
-/// - 断连、清库重置或跳号时返回 `true`，通知消费者作废并中止在途待决对账。
-pub fn apply_connection_state(
-    connected_hubs: &mut HashSet<String>,
-    engine: &NotifyEngine,
-    hub_id: &str,
-    state: &ConnectionState,
-) -> bool {
-    match state {
-        ConnectionState::Connected { latest_seq, .. } => {
-            connected_hubs.insert(hub_id.to_owned());
-            engine.on_connected(hub_id, *latest_seq)
-        }
-        ConnectionState::Connecting
-        | ConnectionState::Disconnected { .. }
-        | ConnectionState::Reconnecting { .. } => {
-            connected_hubs.remove(hub_id);
-            true
-        }
-    }
-}
-
-/// 广播 `Lagged` 后用连接池最新快照对账 `connected_hubs` 与各 Hub 游标，防止漏掉清库重连致通知永久静音。
-pub fn reconcile_connection_states(
-    connected_hubs: &mut HashSet<String>,
-    engine: &NotifyEngine,
-    snapshots: &[(String, ConnectionState)],
-) {
-    let mut next_connected = HashSet::new();
-    for (hub_id, state) in snapshots {
-        if let ConnectionState::Connected { latest_seq, .. } = state {
-            let was_connected = connected_hubs.contains(hub_id);
-            next_connected.insert(hub_id.clone());
-            engine.reconcile_connected(hub_id, *latest_seq, was_connected);
-        }
-    }
-    *connected_hubs = next_connected;
-}
-
-type PendingReconcileResult = (
-    String,
-    u64,
-    Option<(Vec<ApprovalRequest>, Vec<QuestionRequest>)>,
-);
-type ReconcileSlot = (u64, tokio::task::AbortHandle);
-
-fn cancel_reconcile(gens: &mut HashMap<String, ReconcileSlot>, hub_id: &str) {
-    if let Some((_, handle)) = gens.remove(hub_id) {
-        handle.abort();
-    }
-}
-
-fn spawn_pending_reconcile(
-    tasks: &mut JoinSet<PendingReconcileResult>,
-    gens: &mut HashMap<String, ReconcileSlot>,
-    next_epoch: &mut u64,
-    owner: &Weak<HubPool>,
-    hub_id: String,
-) {
-    cancel_reconcile(gens, &hub_id);
-    *next_epoch = next_epoch.wrapping_add(1).max(1);
-    let epoch = *next_epoch;
-    let Some(pool) = owner.upgrade() else {
-        return;
-    };
-    let hub_for_task = hub_id.clone();
-    let handle = tasks.spawn(async move {
-        let fetched = tokio::time::timeout(
-            Duration::from_secs(5),
-            pool.send_command(&hub_for_task, Command::ListPending),
-        )
-        .await;
-        // 查询完毕立刻释放强引用，避免拖延连接池关闭。
-        drop(pool);
-        let pending = match fetched {
-            Ok(Ok(Reply::Pending {
-                approvals,
-                questions,
-            })) => Some((approvals, questions)),
-            Ok(Ok(_)) => None,
-            Ok(Err(err)) => {
-                tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账失败: {err}");
-                None
-            }
-            Err(_) => {
-                tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账超时");
-                None
-            }
-        };
-        (hub_for_task, epoch, pending)
-    });
-    gens.insert(hub_id, (epoch, handle));
-}
-
-/// 独立的原生通知消费者循环：订阅 `HubPool` 并经由 `NotifyEngine` 产出通知载荷与过期撤回 ID 交由平台层处理。
-pub async fn run_notify_consumer<F, Fut, D, DFut>(
-    pool: Arc<HubPool>,
-    engine: Arc<NotifyEngine>,
-    mut deliver: F,
-    mut dismiss: D,
-) where
-    F: FnMut(NotificationPayload, &'static str) -> Fut + Send,
-    Fut: Future<Output = ()> + Send,
-    D: FnMut(Vec<i32>) -> DFut + Send,
-    DFut: Future<Output = ()> + Send,
-{
-    let mut rx = pool.subscribe();
-    let owner = Arc::downgrade(&pool);
-    drop(pool);
-    let mut connected_hubs: HashSet<String> = HashSet::new();
-    let mut next_epoch: u64 = 0;
-    let mut reconcile_gens: HashMap<String, ReconcileSlot> = HashMap::new();
-    let mut reconcile_tasks: JoinSet<PendingReconcileResult> = JoinSet::new();
-    loop {
-        let event = tokio::select! {
-            biased;
-            Some(done) = reconcile_tasks.join_next(), if !reconcile_tasks.is_empty() => {
-                if let Ok((hub_id, epoch, pending)) = done
-                    && reconcile_gens.get(&hub_id).map(|(e, _)| *e) == Some(epoch)
-                {
-                    reconcile_gens.remove(&hub_id);
-                    if let Some((approvals, questions)) = pending
-                        && connected_hubs.contains(&hub_id)
-                    {
-                        let (payload, stale_ids) =
-                            engine.reconcile_pending(&hub_id, &approvals, &questions);
-                        if !stale_ids.is_empty() {
-                            dismiss(stale_ids).await;
-                        }
-                        if let Some(payload) = payload {
-                            deliver(payload, "重同步待决对账通知发送失败").await;
-                        }
-                    }
-                }
-                continue;
-            }
-            ev = rx.recv() => match ev {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        skipped,
-                        "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再异步对账待决请求"
-                    );
-                    let Some(pool) = owner.upgrade() else { break };
-                    rx = pool.subscribe();
-                    let snapshots = pool.snapshot_states();
-                    drop(pool);
-                    let prev_connected = connected_hubs.clone();
-                    reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
-                    for vanished in prev_connected.difference(&connected_hubs) {
-                        cancel_reconcile(&mut reconcile_gens, vanished);
-                    }
-                    for payload in engine.drain_catchups() {
-                        deliver(payload, "补齐汇总通知发送失败").await;
-                    }
-                    // 与 StreamLagged 共用同一异步 ListPending 对账路径，找回滞后缺口内丢失的待决审批/提问。
-                    for hub_id in connected_hubs.iter().cloned() {
-                        spawn_pending_reconcile(
-                            &mut reconcile_tasks,
-                            &mut reconcile_gens,
-                            &mut next_epoch,
-                            &owner,
-                            hub_id,
-                        );
-                    }
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-        };
-        match event {
-            HubEvent::StateChanged { hub_id, state } => {
-                if apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state) {
-                    cancel_reconcile(&mut reconcile_gens, &hub_id);
-                }
-            }
-            HubEvent::Envelope { hub_id, envelope } => {
-                let stale_ids = engine.dismissals_for_envelope(&hub_id, &envelope);
-                if !stale_ids.is_empty() {
-                    dismiss(stale_ids).await;
-                }
-                for payload in engine.process_envelope(&hub_id, &envelope) {
-                    deliver(payload, "原生系统通知发送失败").await;
-                }
-            }
-            HubEvent::StreamLagged { hub_id, latest_seq } => {
-                engine.on_stream_resync(&hub_id, latest_seq);
-                spawn_pending_reconcile(
-                    &mut reconcile_tasks,
-                    &mut reconcile_gens,
-                    &mut next_epoch,
-                    &owner,
-                    hub_id,
-                );
-            }
-        }
-    }
-    reconcile_tasks.abort_all();
-    reconcile_gens.clear();
-}
-
-fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> Option<&'a str> {
-    envelope_sid
-        .filter(|sid| !sid.trim().is_empty())
-        .or_else(|| match event {
-            Event::ApprovalRequested { request } if !request.session_id.trim().is_empty() => {
-                Some(request.session_id.as_str())
-            }
-            Event::QuestionRequested { request } if !request.session_id.trim().is_empty() => {
-                Some(request.session_id.as_str())
-            }
-            Event::SessionUpdated { session } if !session.id.trim().is_empty() => {
-                Some(session.id.as_str())
-            }
-            _ => None,
-        })
-}
-
-/// 系统通知只显示与 Link 一致的短文案，不把原始诊断信息送到锁屏。
-fn error_text(code: mesh_protocol::ErrorCode) -> &'static str {
-    code.user_message()
-}
-
 #[cfg(test)]
 mod click_tests;
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 mod connection_tests;
 #[cfg(test)]
+mod reconcile_edge_tests;
+#[cfg(test)]
 mod reconcile_tests;
+#[cfg(test)]
+mod tests;

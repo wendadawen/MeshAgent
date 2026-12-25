@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use mesh_protocol::{ClientFrame, Command, Reply, ServerFrame};
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use crate::conn::test_harness::{
@@ -19,8 +18,7 @@ use crate::traits::ConnectionState;
 use super::super::beat::{
     Beat, PendingBeat, advance_beat_on_timeout, disarm_probe_race, send_heartbeat,
 };
-use super::super::io::{ConnIo, HeartbeatSlot, OutboundRpc, Pending, PendingWaiter};
-use super::super::probe::spawn_drain_healthy_conn;
+use super::super::io::{ConnIo, HeartbeatSlot, OutboundRpc, Pending};
 use super::super::{ConnTiming, SessionEnd};
 
 fn pending_beat(deadline: Instant, token_ts: i64, sent_at: Instant, is_probe: bool) -> Beat {
@@ -287,39 +285,6 @@ async fn inflight_silent_check_reuses_wait_ack_token_without_dropping_ack() {
     let _ = join.await;
 }
 
-#[tokio::test]
-async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
-    let (ch, _peer) = mock_pair("drain-test");
-    let frames = Arc::new(FrameSlots::default());
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h-drain".into());
-    let (tx, rx) = oneshot::channel();
-    let pending = Pending::from([(
-        7,
-        PendingWaiter {
-            reply_tx: tx,
-            submitted_at: Instant::now(),
-        },
-    )]);
-    let mut drain_tasks = JoinSet::new();
-    let started = Instant::now();
-    spawn_drain_healthy_conn(
-        &mut drain_tasks,
-        io,
-        pending,
-        frames,
-        "h-drain".into(),
-        Duration::from_secs(30),
-    );
-    // 立即丢弃调用方接收端，排空任务应通过定时 reap_abandoned 很快退出，而非拖满 30s。
-    drop(rx);
-    timeout(Duration::from_secs(2), async {
-        drain_tasks.join_next().await;
-    })
-    .await
-    .expect("放弃的在途请求应触发排空任务提前退出");
-    assert!(started.elapsed() < Duration::from_secs(2));
-}
-
 #[tokio::test(start_paused = true)]
 async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
     let (_gate_tx, gate_rx) = oneshot::channel();
@@ -345,4 +310,159 @@ async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
     );
     io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-hb")
         .await;
+}
+
+#[tokio::test]
+async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_conn() {
+    use super::super::io::MAX_PENDING_RPCS;
+    use crate::traits::ConnectorError;
+    use mesh_protocol::{Event, EventEnvelope};
+    use tokio::sync::Notify;
+
+    let upload_started = Arc::new(Notify::new());
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (ch, mut peer) = mock_pair("full-queue");
+    let ch = Box::new(ch.with_send_gate(
+        SendGateMode::Request,
+        gate_rx,
+        Some(Arc::clone(&upload_started)),
+    ));
+    let timing = ConnTiming {
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_timeout: Duration::from_secs(60),
+        ..ConnTiming::default()
+    };
+    let TestConn {
+        mut events,
+        state_rx,
+        frames,
+        rpc_tx,
+        cancel_tx,
+        join,
+        ..
+    } = spawn_test_conn(ScriptedDialer::single(ch), lan_config(), timing);
+
+    let epoch = connect_and_ack(&mut peer, &mut events, &state_rx, 1).await;
+
+    // 先预建立一个活跃网页推流槽，验证满队列时的 WebCdpDetach / 重附着绝不破坏既有活跃槽。
+    frames.command(
+        "hub-r",
+        999,
+        &Command::WebCdpAttach {
+            tab_id: "tab-active".into(),
+            session_id: "s1".into(),
+            ws_url: String::new(),
+            max_width: 100,
+            max_height: 100,
+            device_scale_factor: None,
+            mobile: None,
+        },
+    );
+
+    // 第 1 条请求占住 writer，再填满 pending(256) 与 outgoing(255/256)，并用第 257 条作确定性同步栅栏。
+    let first_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
+    upload_started.notified().await;
+    let ClientFrame::Request { id: first_id, .. } = peer.next_frame().await else {
+        panic!("预期首条请求");
+    };
+    let mut waiters = Vec::with_capacity(MAX_PENDING_RPCS);
+    for _ in 0..(MAX_PENDING_RPCS - 1) {
+        waiters.push(submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await);
+    }
+    let cap_probe = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), cap_probe).await,
+        Ok(Ok(Err(ConnectorError::Timeout(_))))
+    ));
+    // 放弃两条等待者使 pending 留出空位，再补入 1 条正好塞满 outgoing(256/256) 且 pending=255<256。
+    let _ = waiters.pop();
+    let _ = waiters.pop();
+    waiters.push(submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await);
+
+    // 此时 outgoing 已满，提交 WebCdpAttach 必须仅返回单次 Timeout、回滚 pending/frames，且连接保持 Connected。
+    let overflow_rx = submit_rpc(
+        &rpc_tx,
+        epoch,
+        Command::WebCdpAttach {
+            tab_id: "tab-full".into(),
+            session_id: "s1".into(),
+            ws_url: String::new(),
+            max_width: 100,
+            max_height: 100,
+            device_scale_factor: None,
+            mobile: None,
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let err = timeout(Duration::from_secs(2), overflow_rx)
+        .await
+        .expect("满队列应立刻返回")
+        .expect("回执通道")
+        .expect_err("满队列应返回单次超时错误");
+    assert!(matches!(err, ConnectorError::Timeout(_)));
+    assert!(matches!(
+        state_rx.borrow().0,
+        ConnectionState::Connected { .. }
+    ));
+    // 预留的帧槽必须已回滚，不会接纳 tab-full 画面。
+    let probe_frame = EventEnvelope {
+        seq: 0,
+        ts: 1,
+        session_id: Some("s1".into()),
+        event: Event::WebScreencastFrame {
+            tab_id: "tab-full".into(),
+            target_url: String::new(),
+            title: String::new(),
+            image_base64: "x".into(),
+            width: 10,
+            height: 10,
+            frame_id: None,
+        },
+    };
+    assert!(frames.offer("hub-r", probe_frame).is_none());
+
+    // 满队列时对已有活跃推流槽发起 WebCdpDetach，因先 try_reserve 失败，活跃推流槽必须完好保留。
+    let detach_rx = submit_rpc(
+        &rpc_tx,
+        epoch,
+        Command::WebCdpDetach {
+            tab_id: "tab-active".into(),
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), detach_rx).await,
+        Ok(Ok(Err(ConnectorError::Timeout(_))))
+    ));
+    let active_frame = EventEnvelope {
+        seq: 0,
+        ts: 2,
+        session_id: Some("s1".into()),
+        event: Event::WebScreencastFrame {
+            tab_id: "tab-active".into(),
+            target_url: String::new(),
+            title: String::new(),
+            image_base64: "ok".into(),
+            width: 10,
+            height: 10,
+            frame_id: None,
+        },
+    };
+    assert!(
+        frames.offer("hub-r", active_frame).is_some(),
+        "满队列时先预留配额再改 FrameSlots，不得破坏已有活跃推流槽"
+    );
+
+    // 放行 writer 后首条请求依然正常完成，证明健康连接未被销毁。
+    let _ = gate_tx.send(());
+    peer.send(&empty_links_response(first_id));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), first_rx).await,
+        Ok(Ok(Ok(Reply::Links { .. })))
+    ));
+
+    let _ = cancel_tx.send(true);
+    let _ = join.await;
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use mesh_protocol::{Event, ServerFrame};
+use mesh_protocol::{ClientFrame, Event, RpcResult, ServerFrame};
 use mesh_transport::Channel;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -320,8 +320,9 @@ impl ConnIo {
 
     pub(super) async fn shutdown(mut self, end: &SessionEnd, pending: Pending, hub_id: &str) {
         if let Some(mut tasks) = self.tasks.take() {
-            // 仅主动关闭允许有界排空。异常退出先取消写任务并等待其析构，不能在报错后继续发送旧命令。
-            if !matches!(end, SessionEnd::Cancelled) {
+            // 仅主动关闭且无在途请求时允许有界排空并优雅发送 Close 帧；
+            // 异常退出或仍有在途待结算请求时先中止写任务并等待析构，杜绝主动断开幽灵发包。
+            if !matches!(end, SessionEnd::Cancelled) || !pending.is_empty() {
                 tasks.writer.abort();
             }
             self.heartbeat.close();
@@ -337,6 +338,69 @@ impl ConnIo {
             let _ = (&mut tasks.reader).await;
         }
         fail_pending(pending, hub_id);
+    }
+}
+
+pub(super) enum SendRpcError {
+    /// 发送队列瞬时写满：仅回滚本次 RPC 并返回超时，绝不销毁整条健康连接。
+    Full,
+    /// 序列化或通道已关闭等不可恢复错误。
+    Fatal(SessionEnd),
+}
+
+pub(super) fn encode_client_frame(frame: &ClientFrame) -> Result<Vec<u8>, SessionEnd> {
+    serde_json::to_vec(frame).map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))
+}
+
+pub(super) fn try_reserve_rpc(
+    tx: &mpsc::Sender<OutboundRpc>,
+) -> Result<mpsc::Permit<'_, OutboundRpc>, SendRpcError> {
+    tx.try_reserve().map_err(|err| match err {
+        mpsc::error::TrySendError::Full(()) => SendRpcError::Full,
+        mpsc::error::TrySendError::Closed(()) => {
+            SendRpcError::Fatal(SessionEnd::Lost("发送通道已关闭".into()))
+        }
+    })
+}
+
+pub(super) fn send_rpc(
+    tx: &mpsc::Sender<OutboundRpc>,
+    frame: &ClientFrame,
+    deadline: Instant,
+) -> Result<(), SendRpcError> {
+    let permit = try_reserve_rpc(tx)?;
+    let payload = encode_client_frame(frame).map_err(SendRpcError::Fatal)?;
+    permit.send(OutboundRpc { payload, deadline });
+    Ok(())
+}
+
+/// 附着指令在发送时即预建帧槽。调用方超时退出后，RPC 和它的预留槽必须一起回收。
+pub(super) fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
+    pending.retain(|&id, waiter| {
+        if waiter.reply_tx.is_closed() {
+            frames.reject(hub, id);
+            return false;
+        }
+        true
+    });
+}
+
+pub(super) fn settle_rpc_response(
+    pending: &mut Pending,
+    frames: &FrameSlots,
+    hub_id: &str,
+    id: u64,
+    result: RpcResult,
+) {
+    if let Some(waiter) = pending.remove(&id) {
+        let mapped = match result {
+            RpcResult::Ok(reply) => Ok(*reply),
+            RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
+        };
+        let failed = mapped.is_err();
+        if waiter.reply_tx.send(mapped).is_err() || failed {
+            frames.reject(hub_id, id);
+        }
     }
 }
 

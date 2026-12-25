@@ -1,17 +1,29 @@
-//! 单个 Hub 的通知状态机：维护会话真实归属、标题缓存、补齐抑制窗口与有界事件去重。
+//! 单个 Hub 的通知状态机：维护会话归属、去重、未决异步提问水位与实时事件决策。
 
 use std::collections::{HashSet, VecDeque};
 
-use super::session_cache::{BoundedKeySet, SessionCache};
-use mesh_protocol::{ApprovalRequest, ErrorCode, Event, QuestionRequest};
+use mesh_protocol::{ErrorCode, Event, QuestionRequest};
 
+use super::session_cache::{BoundedKeyMap, BoundedKeySet, SessionCache};
+use super::target::SentTargetRing;
 use super::{NotificationPayload, NotifyPrefs, NotifyTarget, NotifyTargetKind};
 
-const MAX_DEDUP_KEYS: usize = 512;
+pub(super) const MAX_DEDUP_KEYS: usize = 512;
 
 pub(super) type RequestKey = (Option<String>, String);
 
-fn request_key(session_id: Option<&str>, id: &str) -> RequestKey {
+/// `on_connected` 同步游标时的连接态迁移类型，用于区分清库倒退与同库正向跳号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectedTransition {
+    /// 同库无新跳号（如稳态心跳刷新）。
+    Steady,
+    /// 同库正向跳号（开启或推进补齐窗口）。
+    Jumped,
+    /// 清库重建（序号倒退，已复位该 Hub 全部通知状态）。
+    Reset,
+}
+
+pub(super) fn request_key(session_id: Option<&str>, id: &str) -> RequestKey {
     (session_id.map(str::to_owned), id.to_owned())
 }
 
@@ -25,9 +37,10 @@ pub(super) fn is_key_live(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PendingCatchup {
-    is_question: bool,
-    deferred: bool,
+pub(super) struct PendingCatchup {
+    pub(super) seq: u64,
+    pub(super) is_question: bool,
+    pub(super) deferred: bool,
 }
 
 #[derive(Default)]
@@ -36,24 +49,28 @@ pub(super) struct HubNotifyState {
     pub(super) last_seen_seq: u64,
     /// 断线重连进入补齐窗口时记录 `latest_seq`，抑制历史补齐风暴并仅对未结审批/提问做单条汇总。
     pub(super) catchup_until: Option<u64>,
-    /// 补齐窗口内仍处于挂起态的真人审批/提问（保留真实类型与是否异步）。
-    catchup_pending: VecDeque<(RequestKey, PendingCatchup)>,
+    /// 补齐窗口内仍处于挂起态的真人审批/提问（保留真实类型、序号与是否异步）。
+    pub(super) catchup_pending: VecDeque<(RequestKey, PendingCatchup)>,
     /// 补齐窗口内见到过的异步提问键，用于子会话异步提问上报给人时保留异步属性。
-    catchup_deferred: VecDeque<RequestKey>,
+    pub(super) catchup_deferred: VecDeque<RequestKey>,
     /// 已处理或已提醒的轮次键 `(session_id, turn_id)`，防止同轮次重复弹出。
-    handled_turns: BoundedKeySet<RequestKey>,
-    /// 已向用户提醒过的审批/提问键 `(session_id, request_id)`，防止同请求或上报事件重复弹出。
-    notified_requests: BoundedKeySet<RequestKey>,
+    pub(super) handled_turns: BoundedKeySet<RequestKey>,
+    /// 已向用户提醒过的审批/提问键 `(session_id, request_id) -> 首次/最新观测序号`，
+    /// 既用于防重复弹窗，也在异步待决对账时保护快照后新到达的实时请求。
+    pub(super) notified_requests: BoundedKeyMap<RequestKey, u64>,
     /// 已收到解决事件的审批/提问键 `(session_id, request_id)`，防止已解决请求滞后或重放再弹窗。
-    resolved_requests: BoundedKeySet<RequestKey>,
-    /// 当前未决的异步提问键 `(session_id, question_id)`，用于抑制紧随其后的 `Done` 通知覆写提问提醒。
-    active_deferred_questions: BoundedKeySet<RequestKey>,
+    pub(super) resolved_requests: BoundedKeySet<RequestKey>,
+    /// 最近一次 `ListPending` 快照对账的权威水位，保护高水位通知不被补齐期旧宽泛事件反杀。
+    pub(super) reconciled_seq: u64,
+    /// 当前未决的异步提问键 `(session_id, question_id) -> 观测序号`，
+    /// 用于抑制紧随其后的 `Done` 通知覆写提问提醒，并在异步对账时保留快照后新到的实时提问。
+    pub(super) active_deferred_questions: BoundedKeyMap<RequestKey, u64>,
 }
 
 impl HubNotifyState {
-    /// 同步连接就绪序号；若发生清库重置（序号倒退）或新的补齐跳号目标则返回 `true`。
-    pub(super) fn on_connected(&mut self, latest_seq: u64) -> bool {
-        let reset = self.last_seen_seq > latest_seq;
+    /// 同步连接就绪序号，明确区分稳态、同库正向跳号与清库倒退三种迁移。
+    pub(super) fn on_connected(&mut self, latest_seq: u64) -> ConnectedTransition {
+        let reset = self.last_seen_seq > latest_seq || self.reconciled_seq > latest_seq;
         if reset {
             *self = Self::default();
         }
@@ -65,7 +82,20 @@ impl HubNotifyState {
             self.catchup_until = None;
             self.catchup_deferred.clear();
         }
-        reset || (jumped && prev_catchup != Some(latest_seq))
+        if reset {
+            ConnectedTransition::Reset
+        } else if jumped && prev_catchup != Some(latest_seq) {
+            ConnectedTransition::Jumped
+        } else {
+            ConnectedTransition::Steady
+        }
+    }
+
+    /// 返回发起 `ListPending` 对账前该 Hub 已知的权威水位（严格区分在途快照之前/之后的实时请求）。
+    pub(super) fn reconcile_watermark(&self) -> u64 {
+        self.last_seen_seq
+            .max(self.catchup_until.unwrap_or(0))
+            .max(self.reconciled_seq)
     }
 
     pub(super) fn is_request_resolved(&self, session_id: Option<&str>, request_id: &str) -> bool {
@@ -77,26 +107,29 @@ impl HubNotifyState {
                 || self.resolved_requests.contains(&request_key(None, clean)))
     }
 
-    fn is_request_notified(&self, session_id: Option<&str>, request_id: &str) -> bool {
+    pub(super) fn is_request_notified(&self, session_id: Option<&str>, request_id: &str) -> bool {
         let clean = request_id.trim();
         !clean.is_empty()
             && self
                 .notified_requests
-                .contains(&request_key(session_id, clean))
+                .contains_key(&request_key(session_id, clean))
     }
 
     fn claim_human_request(
         &mut self,
         prefs: NotifyPrefs,
+        seq: u64,
         session_id: Option<&str>,
         request_id: &str,
     ) -> bool {
         let clean = request_id.trim();
         if self.is_request_resolved(session_id, clean)
             || (!clean.is_empty()
-                && !self
-                    .notified_requests
-                    .insert(request_key(session_id, clean), MAX_DEDUP_KEYS))
+                && !self.notified_requests.insert_new(
+                    request_key(session_id, clean),
+                    seq,
+                    MAX_DEDUP_KEYS,
+                ))
         {
             return false;
         }
@@ -115,34 +148,43 @@ impl HubNotifyState {
         };
         self.catchup_pending.retain(|(k, _)| keep(k));
         self.catchup_deferred.retain(keep);
-        self.active_deferred_questions.retain(keep);
+        self.active_deferred_questions.retain(|k, _| keep(k));
     }
 
-    fn track_deferred_question(&mut self, session_id: Option<&str>, raw_id: &str) {
+    fn track_deferred_question(&mut self, seq: u64, session_id: Option<&str>, raw_id: &str) {
         let clean = raw_id.trim();
         if !clean.is_empty() && !self.is_request_resolved(session_id, clean) {
-            self.active_deferred_questions
-                .insert(request_key(session_id, clean), MAX_DEDUP_KEYS);
+            self.active_deferred_questions.upsert_max(
+                request_key(session_id, clean),
+                seq,
+                MAX_DEDUP_KEYS,
+            );
         }
     }
 
-    fn drop_session_deferred(&mut self, target: &str) {
+    /// 仅删除不晚于 `up_to_seq` 的异步提问记录，防止补齐期历史帧误杀高水位 `ListPending` 写入的新提问。
+    pub(super) fn drop_session_deferred(&mut self, target: &str, up_to_seq: u64) {
         self.active_deferred_questions
-            .retain(|(sid, _)| sid.as_deref() != Some(target));
+            .retain(|(sid, _), &seen_seq| sid.as_deref() != Some(target) || seen_seq > up_to_seq);
     }
 
     pub(super) fn record_session_deferred(
         &mut self,
         session_id: &str,
         questions: &[QuestionRequest],
+        seq: u64,
     ) {
         let sid = session_id.trim();
         if sid.is_empty() {
             return;
         }
-        self.drop_session_deferred(sid);
+        // 保留晚于本次详情快照的新实时异步提问，仅刷新不晚于快照水位的旧记录。
+        self.active_deferred_questions
+            .retain(|(existing_sid, _), &seen_seq| {
+                existing_sid.as_deref() != Some(sid) || seen_seq > seq
+            });
         for q in questions.iter().filter(|q| q.deferred) {
-            self.track_deferred_question(Some(sid), &q.id);
+            self.track_deferred_question(seq, Some(sid), &q.id);
         }
     }
 
@@ -153,11 +195,11 @@ impl HubNotifyState {
             .is_some_and(|sid| {
                 self.active_deferred_questions
                     .iter()
-                    .any(|(existing_sid, _)| existing_sid.as_deref() == Some(sid))
+                    .any(|((existing_sid, _), _)| existing_sid.as_deref() == Some(sid))
             })
     }
 
-    fn is_pending_eligible(
+    pub(super) fn is_pending_eligible(
         &self,
         session_id: Option<&str>,
         id: &str,
@@ -169,33 +211,6 @@ impl HubNotifyState {
             && !self.is_request_notified(session_id, id)
     }
 
-    fn record_catchup_request(
-        &mut self,
-        session_id: Option<&str>,
-        raw_id: &str,
-        is_question: bool,
-        deferred: bool,
-    ) {
-        let id = raw_id.trim();
-        if !self.is_pending_eligible(session_id, id, false) {
-            return;
-        }
-        let key = (session_id.map(str::to_owned), id.to_owned());
-        if self.catchup_pending.iter().any(|(k, _)| k == &key) {
-            return;
-        }
-        if self.catchup_pending.len() >= MAX_DEDUP_KEYS {
-            self.catchup_pending.pop_front();
-        }
-        self.catchup_pending.push_back((
-            key,
-            PendingCatchup {
-                is_question,
-                deferred,
-            },
-        ));
-    }
-
     /// 补齐与实时分支共享的前置状态维护：推进序号，并同步会话元数据、排队状态与请求解决标记。
     pub(super) fn apply_state_event(&mut self, seq: u64, session_id: Option<&str>, event: &Event) {
         self.last_seen_seq = seq;
@@ -203,7 +218,7 @@ impl HubNotifyState {
             Event::SessionUpdated { session } => {
                 self.sessions.record_session(session, Some(seq));
                 if session.archived {
-                    self.drop_session_pending(&session.id, false);
+                    self.drop_session_pending(session.id.trim(), false, seq);
                 }
             }
             Event::QueueUpdated { queue, .. } => {
@@ -214,7 +229,7 @@ impl HubNotifyState {
                 self.mark_request_resolved(session_id, approval_id);
             }
             Event::QuestionRequested { request } if request.deferred => {
-                self.track_deferred_question(session_id, &request.id);
+                self.track_deferred_question(seq, session_id, &request.id);
             }
             Event::QuestionResolved { question_id, .. } => {
                 self.mark_request_resolved(session_id, question_id);
@@ -223,208 +238,14 @@ impl HubNotifyState {
                 ok, interrupted, ..
             } if !*ok || *interrupted => {
                 if let Some(target) = session_id {
-                    self.drop_session_deferred(target);
+                    self.drop_session_deferred(target, seq);
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn track_catchup_event(&mut self, session_id: Option<&str>, event: &Event) {
-        let sid = session_id.map(str::to_owned);
-        match event {
-            Event::ApprovalRequested { request } => {
-                self.record_catchup_request(session_id, &request.id, false, false);
-            }
-            Event::QuestionRequested { request } => {
-                let id = request.id.trim();
-                if !id.is_empty() && request.deferred {
-                    let key = (sid, id.to_owned());
-                    if !self.catchup_deferred.contains(&key) {
-                        if self.catchup_deferred.len() >= MAX_DEDUP_KEYS {
-                            self.catchup_deferred.pop_front();
-                        }
-                        self.catchup_deferred.push_back(key);
-                    }
-                }
-                if !request.awaiting_parent {
-                    self.record_catchup_request(session_id, id, true, request.deferred);
-                }
-            }
-            Event::RequestEscalated { request_id } => {
-                let id = request_id.trim();
-                let deferred =
-                    !id.is_empty() && self.catchup_deferred.contains(&(sid, id.to_owned()));
-                self.record_catchup_request(session_id, id, true, deferred);
-            }
-            Event::TurnFinished {
-                turn_id,
-                ok,
-                interrupted,
-                ..
-            } => {
-                let clean_turn = turn_id.trim();
-                if !clean_turn.is_empty() {
-                    self.handled_turns
-                        .insert((sid, clean_turn.to_owned()), MAX_DEDUP_KEYS);
-                }
-                if let Some(target) = session_id {
-                    self.drop_session_pending(target, *ok && !*interrupted);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn drop_session_pending(&mut self, target: &str, keep_deferred: bool) {
-        self.catchup_pending.retain(|((sid, _), item)| {
-            sid.as_deref() != Some(target) || (keep_deferred && item.deferred)
-        });
-        if !keep_deferred {
-            self.catchup_deferred
-                .retain(|(sid, _)| sid.as_deref() != Some(target));
-            self.drop_session_deferred(target);
-        }
-    }
-
-    pub(super) fn clear_catchup_pending(&mut self) {
-        self.catchup_pending.clear();
-        self.catchup_deferred.clear();
-    }
-
-    pub(super) fn finish_catchup(
-        &mut self,
-        hub_id: &str,
-        prefs: NotifyPrefs,
-    ) -> Option<NotificationPayload> {
-        self.catchup_until = None;
-        self.catchup_deferred.clear();
-        self.drain_summary(hub_id, prefs)
-    }
-
-    /// 用 `ListPending` 快照对账未决审批与提问：
-    /// 同步将快照中已消失的旧请求标为已解决并刷新未决异步提问集合；
-    /// 仅剩 1 条有效待决时保留真实 `tool_name` 与会话标题，多条时聚合为单条 Hub 摘要。
-    /// 不清空 `catchup_until`，以便 `Lagged` 补齐流尚未追至目标序号前继续抑制历史通知风暴。
-    pub(super) fn reconcile_pending(
-        &mut self,
-        hub_id: &str,
-        prefs: NotifyPrefs,
-        approvals: &[ApprovalRequest],
-        questions: &[QuestionRequest],
-    ) -> (Option<NotificationPayload>, HashSet<RequestKey>) {
-        self.clear_catchup_pending();
-        self.active_deferred_questions.clear();
-        let mut live_keys: HashSet<RequestKey> = HashSet::new();
-        let mut active: Vec<(RequestKey, Option<&str>)> = Vec::new();
-        let items = approvals
-            .iter()
-            .map(|r| {
-                (
-                    r.id.trim(),
-                    r.session_id.trim(),
-                    Some(r.tool_name.trim()),
-                    false,
-                )
-            })
-            .chain(
-                questions
-                    .iter()
-                    .filter(|r| !r.awaiting_parent)
-                    .map(|r| (r.id.trim(), r.session_id.trim(), None, r.deferred)),
-            );
-        for (id, raw_sid, tool, deferred) in items {
-            let sid = (!raw_sid.is_empty()).then_some(raw_sid);
-            if id.is_empty() || self.sessions.archived(sid) {
-                continue;
-            }
-            let key = (sid.map(str::to_owned), id.to_owned());
-            if deferred {
-                self.active_deferred_questions
-                    .insert(key.clone(), MAX_DEDUP_KEYS);
-            }
-            if live_keys.insert(key.clone())
-                && prefs.approval
-                && self.is_pending_eligible(sid, id, false)
-            {
-                active.push((key, tool));
-            }
-        }
-        // 快照中已消失的历史通知请求标为已解决，防止重放弹窗并让指尖竞态点击安全退化。
-        let vanished: Vec<RequestKey> = self
-            .notified_requests
-            .iter()
-            .filter(|(sid, id)| {
-                !is_key_live(&live_keys, sid.as_deref(), id)
-                    && !self.is_request_resolved(sid.as_deref(), id)
-            })
-            .cloned()
-            .collect();
-        for (sid, id) in vanished {
-            self.mark_request_resolved(sid.as_deref(), &id);
-        }
-        if active.is_empty() {
-            return (None, live_keys);
-        }
-        if active.len() == 1
-            && let Some(((sid, id), tool)) = active.pop()
-        {
-            self.notified_requests
-                .insert((sid.clone(), id.clone()), MAX_DEDUP_KEYS);
-            let (kind, body) = match tool {
-                Some(tool_name) => (NotifyTargetKind::Approval, approval_body(tool_name)),
-                None => (NotifyTargetKind::Question, "等待回答".to_owned()),
-            };
-            return (
-                Some(self.payload(hub_id, sid.as_deref(), kind, body, None, Some(&id))),
-                live_keys,
-            );
-        }
-        let all_questions = active.iter().all(|(_, tool)| tool.is_none());
-        let unresolved = active.len();
-        for (key, _) in active {
-            self.notified_requests.insert(key, MAX_DEDUP_KEYS);
-        }
-        (
-            Some(build_summary_payload(
-                hub_id,
-                unresolved,
-                all_questions,
-                None,
-            )),
-            live_keys,
-        )
-    }
-
-    pub(super) fn drain_summary(
-        &mut self,
-        hub_id: &str,
-        prefs: NotifyPrefs,
-    ) -> Option<NotificationPayload> {
-        let mut pending = std::mem::take(&mut self.catchup_pending);
-        pending.retain(|((sid, _), _)| !self.sessions.archived(sid.as_deref()));
-        let unresolved = pending.len();
-        if unresolved == 0 || !prefs.approval {
-            return None;
-        }
-        let all_questions = pending.iter().all(|(_, item)| item.is_question);
-        let single_target = (unresolved == 1).then(|| {
-            let ((sid, req_id), item) = pending.front()?;
-            let kind = summary_kind(item.is_question);
-            NotifyTarget::new(hub_id, sid.as_deref(), kind, None, Some(req_id))
-        });
-        for (key, _) in pending {
-            self.notified_requests.insert(key, MAX_DEDUP_KEYS);
-        }
-        Some(build_summary_payload(
-            hub_id,
-            unresolved,
-            all_questions,
-            single_target,
-        ))
-    }
-
-    fn payload(
+    pub(super) fn payload(
         &self,
         hub_id: &str,
         session_id: Option<&str>,
@@ -444,6 +265,7 @@ impl HubNotifyState {
         &mut self,
         hub_id: &str,
         prefs: NotifyPrefs,
+        seq: u64,
         session_id: Option<&str>,
         event: &Event,
     ) -> Option<NotificationPayload> {
@@ -484,13 +306,14 @@ impl HubNotifyState {
                         return None;
                     }
                     let code = error.as_ref().map_or(ErrorCode::TurnFailed, |e| e.code);
-                    let text = format!("出错：{}", super::error_text(code));
+                    // 系统通知只显示与 Link 一致的短文案，不把原始诊断信息送到锁屏。
+                    let text = format!("出错：{}", code.user_message());
                     (NotifyTargetKind::Failed, text)
                 };
                 Some(self.payload(hub_id, session_id, kind, body, Some(turn_id), None))
             }
             Event::ApprovalRequested { request } => {
-                if !self.claim_human_request(prefs, session_id, &request.id) {
+                if !self.claim_human_request(prefs, seq, session_id, &request.id) {
                     return None;
                 }
                 Some(self.payload(
@@ -504,7 +327,7 @@ impl HubNotifyState {
             }
             Event::QuestionRequested { request } => {
                 if request.awaiting_parent
-                    || !self.claim_human_request(prefs, session_id, &request.id)
+                    || !self.claim_human_request(prefs, seq, session_id, &request.id)
                 {
                     return None;
                 }
@@ -518,7 +341,7 @@ impl HubNotifyState {
                 ))
             }
             Event::RequestEscalated { request_id } => {
-                if !self.claim_human_request(prefs, session_id, request_id) {
+                if !self.claim_human_request(prefs, seq, session_id, request_id) {
                     return None;
                 }
                 Some(self.payload(
@@ -535,7 +358,7 @@ impl HubNotifyState {
     }
 }
 
-fn approval_body(tool_name: &str) -> String {
+pub(super) fn approval_body(tool_name: &str) -> String {
     if tool_name.is_empty() {
         "等待审批".to_owned()
     } else {
@@ -543,27 +366,57 @@ fn approval_body(tool_name: &str) -> String {
     }
 }
 
-fn summary_kind(all_questions: bool) -> NotifyTargetKind {
-    if all_questions {
-        NotifyTargetKind::Question
-    } else {
-        NotifyTargetKind::Approval
+pub(super) fn dismissals_in_ring(
+    ring: &mut SentTargetRing,
+    hub_id: &str,
+    sid: Option<&str>,
+    event: &Event,
+    allow_broad_dismiss: bool,
+) -> Vec<i32> {
+    match event {
+        Event::ApprovalResolved { approval_id, .. } => {
+            ring.dismiss_request(hub_id, sid, approval_id)
+        }
+        Event::QuestionResolved { question_id, .. } => {
+            ring.dismiss_request(hub_id, sid, question_id)
+        }
+        Event::SessionUpdated { session } if allow_broad_dismiss && session.archived => {
+            ring.dismiss_session(hub_id, session.id.trim())
+        }
+        Event::SessionUpdated { session } if allow_broad_dismiss && !session.unread => {
+            ring.dismiss_session_informational(hub_id, session.id.trim())
+        }
+        Event::TurnFinished {
+            ok, interrupted, ..
+        } if allow_broad_dismiss => sid
+            .map(|session_id| {
+                ring.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted)
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
-fn build_summary_payload(
-    hub_id: &str,
-    unresolved: usize,
-    all_questions: bool,
-    single_target: Option<Option<NotifyTarget>>,
-) -> NotificationPayload {
-    let target = match single_target {
-        Some(target) => target,
-        None => NotifyTarget::hub_summary(hub_id, summary_kind(all_questions)),
-    };
-    NotificationPayload {
-        title: "MeshAgent".to_owned(),
-        body: format!("有 {unresolved} 条待处理的审批或提问"),
-        target,
-    }
+pub(super) fn effective_session_id<'a>(
+    envelope_sid: Option<&'a str>,
+    event: &'a Event,
+) -> Option<&'a str> {
+    envelope_sid
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .or_else(|| match event {
+            Event::ApprovalRequested { request } => {
+                let sid = request.session_id.trim();
+                (!sid.is_empty()).then_some(sid)
+            }
+            Event::QuestionRequested { request } => {
+                let sid = request.session_id.trim();
+                (!sid.is_empty()).then_some(sid)
+            }
+            Event::SessionUpdated { session } => {
+                let sid = session.id.trim();
+                (!sid.is_empty()).then_some(sid)
+            }
+            _ => None,
+        })
 }

@@ -205,34 +205,36 @@ fn cross_device_read_dismisses_info_and_desktop_presence_suppresses_done() {
         )
         .unwrap(),
     );
-    let mut read_s1 = session("s1", "主会话", None);
-    read_s1.unread = false;
-    let dismissed = n.dismissals_for_envelope(
-        "h1",
-        &super::tests::env(
-            2,
-            Some("s1"),
+    let read_ev = |seq, sid, title| {
+        let mut s = session(sid, title, None);
+        s.unread = false;
+        super::tests::env(
+            seq,
+            Some(sid),
             Event::SessionUpdated {
-                session: Box::new(read_s1),
+                session: Box::new(s),
             },
-        ),
-    );
-    assert_eq!(dismissed, vec![done_id]);
-    let mut read_s2 = session("s2", "待审批", None);
-    read_s2.unread = false;
-    assert!(
-        n.dismissals_for_envelope(
-            "h1",
-            &super::tests::env(
-                3,
-                Some("s2"),
-                Event::SessionUpdated {
-                    session: Box::new(read_s2),
-                },
-            ),
         )
-        .is_empty()
+    };
+    assert_eq!(
+        n.process_envelope("h1", &read_ev(2, "s1", "主会话")).1,
+        vec![done_id]
     );
+    assert!(
+        n.process_envelope("h1", &read_ev(3, "s2", "待审批"))
+            .1
+            .is_empty()
+    );
+    // 历史低序号已读帧（seq <= last_seen_seq）不得误撤新展示的完成通知。
+    let (new_done_id, _) = n.register_sent_target(
+        NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t2"), None).unwrap(),
+    );
+    assert!(
+        n.process_envelope("h1", &read_ev(2, "s1", "主会话"))
+            .1
+            .is_empty()
+    );
+    assert_eq!(n.dismiss_session("h1", "s1"), vec![new_done_id]);
     assert_eq!(n.dismiss_session("h1", "s2"), vec![ap_id]);
 }
 
@@ -444,12 +446,12 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
     );
     n.on_stream_resync("h1", 25);
     assert!(n.drain_catchups().is_empty());
-    assert!(n.reconcile_pending("h1", &[], &[]).0.is_none());
+    assert!(n.reconcile_pending("h1", None, &[], &[]).0.is_none());
 
     // 仅 1 条真实待决审批时保留真实 tool_name 与会话标题，并记录去重避免后续重复弹。
     let req = approval_req("a-live", "s1", "Bash", 1);
     let single = n
-        .reconcile_pending("h1", std::slice::from_ref(&req), &[])
+        .reconcile_pending("h1", None, std::slice::from_ref(&req), &[])
         .0
         .expect("应产出单条详细通知");
     assert_eq!(single.title, "发布任务");
@@ -458,13 +460,13 @@ fn stream_resync_clears_stale_catchup_and_single_reconcile_keeps_tool_name() {
         single.target.as_ref().and_then(|t| t.request_id.as_deref()),
         Some("a-live")
     );
-    assert!(n.reconcile_pending("h1", &[req], &[]).0.is_none());
+    assert!(n.reconcile_pending("h1", None, &[req], &[]).0.is_none());
 
     // 多条待决时聚合为单条 Hub 摘要。
     let q1 = question_req("q1", "s1", 2);
     let q2 = question_req("q2", "s1", 2);
     let multi = n
-        .reconcile_pending("h1", &[], &[q1, q2])
+        .reconcile_pending("h1", None, &[], &[q1, q2])
         .0
         .expect("多条待决应产出汇总");
     assert_eq!(multi.title, "MeshAgent");

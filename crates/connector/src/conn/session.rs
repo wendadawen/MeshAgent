@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, ServerFrame,
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, Reply,
+    RpcResult, ServerFrame,
 };
 use mesh_transport::Channel;
 use tokio::sync::watch;
@@ -12,9 +13,10 @@ use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 
-use super::beat::{Beat, disarm_probe_race, send_rpc};
-use super::io::{ConnIo, Incoming, IncomingItem, Pending};
-use super::probe::ReplacementTask;
+use super::beat::Beat;
+use super::io::{
+    ConnIo, Incoming, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response,
+};
 use super::routes::{DialError, dial_candidates};
 use super::{ConnMachine, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled, wait_rewake};
 
@@ -40,12 +42,10 @@ pub(super) struct LiveView {
     pub(super) link: Option<LinkInfo>,
 }
 
-pub(super) struct InboundContext<'a> {
-    pub(super) io: &'a ConnIo,
-    pub(super) beat: &'a mut Beat,
-    pub(super) replacement: &'a mut Option<ReplacementTask>,
-    pub(super) received_at: Instant,
-    pub(super) allow_disarm: bool,
+pub(super) enum InboundEffect {
+    None,
+    Activity,
+    HeartbeatAcked,
 }
 
 /// 在已建链的 `ConnIo` 上发送 `Hello` 并等待 `Welcome`，返回初始视图、需对齐的游标与握手 RTT（毫秒）。
@@ -64,7 +64,10 @@ pub(super) async fn handshake_conn_io(
     };
     let sent_at = Instant::now();
     let deadline = sent_at + timeout;
-    send_rpc(&io.outgoing, &hello, deadline)?;
+    send_rpc(&io.outgoing, &hello, deadline).map_err(|err| match err {
+        SendRpcError::Full => SessionEnd::Lost("发送队列已满".into()),
+        SendRpcError::Fatal(end) => end,
+    })?;
     tokio::select! {
         biased;
         _ = until_cancelled(cancel_rx) => Err(SessionEnd::Cancelled),
@@ -167,7 +170,7 @@ impl ConnMachine {
             DialError::KeyMismatch(detail) => {
                 SessionEnd::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
             }
-            DialError::Transient(msg) => SessionEnd::Lost(msg),
+            DialError::Transient(msg) | DialError::Timeout(msg) => SessionEnd::Lost(msg),
         })
     }
 
@@ -202,6 +205,7 @@ impl ConnMachine {
         }
         self.synced = true;
         self.save_cursor();
+        self.record_hub_name(&view.server.name);
         Ok(view)
     }
 
@@ -210,6 +214,7 @@ impl ConnMachine {
         view: &mut LiveView,
         next: LiveView,
         aligned_last_seq: Option<u64>,
+        base_name_rev: Option<u64>,
     ) {
         if let Some(seq) = aligned_last_seq
             && (!self.synced || seq < self.last_seq)
@@ -221,7 +226,12 @@ impl ConnMachine {
         } else {
             view.latest_seq = view.latest_seq.max(next.latest_seq);
         }
+        let prev_name = view.server.name.clone();
+        let name_updated = self.record_hub_name_if_rev(&next.server.name, base_name_rev);
         view.server = next.server;
+        if !name_updated {
+            view.server.name = self.current_hub_name().unwrap_or(prev_name);
+        }
         view.latency_ms = next.latency_ms;
         view.via = next.via;
         view.link = next.link;
@@ -232,59 +242,68 @@ impl ConnMachine {
         frame: ServerFrame,
         view: &mut LiveView,
         pending: &mut Pending,
-        mut ctx: InboundContext<'_>,
-    ) -> Result<(), SessionEnd> {
+        io: &ConnIo,
+        beat: &mut Beat,
+    ) -> Result<InboundEffect, SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts } => {
-                let matched_sent_at = match ctx.beat {
+                let matched_sent_at = match beat {
                     Beat::Pending(p) if ts == p.token_ts => {
-                        Some(ctx.io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
+                        Some(io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
                     }
                     _ => None,
                 };
                 if let Some(sent_at) = matched_sent_at {
-                    *ctx.replacement = None;
                     view.latency_ms =
                         Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
+                    *beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                     self.publish_connected(view);
+                    return Ok(InboundEffect::HeartbeatAcked);
                 }
-                Ok(())
+                Ok(InboundEffect::None)
             }
             ServerFrame::Response { id, result } => {
-                self.ack_inbound_activity(&mut ctx);
-                super::probe::settle_rpc_response(
-                    pending,
-                    &self.args.frames,
-                    self.hub_id(),
-                    id,
-                    result,
-                );
-                Ok(())
+                if let RpcResult::Ok(ref reply) = result
+                    && let Reply::HubSettings(ref settings) = **reply
+                {
+                    self.apply_settings_name(view, &settings.name);
+                }
+                settle_rpc_response(pending, &self.args.frames, self.hub_id(), id, result);
+                Ok(InboundEffect::Activity)
             }
             ServerFrame::Event { envelope } => {
-                self.ack_inbound_activity(&mut ctx);
                 self.on_event(envelope, view);
-                Ok(())
+                Ok(InboundEffect::Activity)
             }
             ServerFrame::StreamResync { latest_seq } => {
-                self.ack_inbound_activity(&mut ctx);
                 self.on_stream_resync(latest_seq, view);
-                Ok(())
+                Ok(InboundEffect::Activity)
             }
             ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
-            ServerFrame::Welcome { .. } => Ok(()),
+            ServerFrame::Welcome { .. } => Ok(InboundEffect::None),
         }
     }
 
-    fn ack_inbound_activity(&self, ctx: &mut InboundContext<'_>) {
-        disarm_probe_race(ctx.beat, ctx.replacement, ctx.received_at, ctx.allow_disarm);
-        if ctx.allow_disarm && ctx.beat.is_wait_ack() {
-            *ctx.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
+    fn apply_settings_name(&self, view: &mut LiveView, raw_name: &str) {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || !self.is_current() {
+            return;
+        }
+        self.record_hub_name(trimmed);
+        if view.server.name != trimmed {
+            view.server.name = trimmed.to_owned();
+            self.state_tx.send_modify(|(state, _)| {
+                if let ConnectionState::Connected { server, .. } = state {
+                    server.name = trimmed.to_owned();
+                }
+            });
         }
     }
 
     fn on_stream_resync(&mut self, latest_seq: u64, view: &mut LiveView) {
+        if !self.is_current() {
+            return;
+        }
         self.last_seq = latest_seq;
         self.synced = true;
         self.save_cursor();
@@ -300,21 +319,27 @@ impl ConnMachine {
                 }
             });
         }
-        let _ = self
-            .args
-            .events_tx
-            .send(crate::traits::HubEvent::StreamLagged {
+        self.args.events_tx.send(
+            self.args.conn_gen,
+            crate::traits::HubEvent::StreamLagged {
                 hub_id: self.hub_id().to_owned(),
                 latest_seq,
-            });
+            },
+        );
     }
 
     fn on_event(&mut self, envelope: EventEnvelope, view: &mut LiveView) {
+        if !self.is_current() {
+            return;
+        }
         if envelope.seq == 0 {
-            let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
-                hub_id: self.hub_id().to_owned(),
-                envelope,
-            });
+            self.args.events_tx.send(
+                self.args.conn_gen,
+                crate::traits::HubEvent::Envelope {
+                    hub_id: self.hub_id().to_owned(),
+                    envelope,
+                },
+            );
             return;
         }
         if envelope.seq <= self.last_seq {
@@ -331,15 +356,28 @@ impl ConnMachine {
                 }
             });
         }
-        let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
-            hub_id: self.hub_id().to_owned(),
-            envelope,
-        });
+        self.args.events_tx.send(
+            self.args.conn_gen,
+            crate::traits::HubEvent::Envelope {
+                hub_id: self.hub_id().to_owned(),
+                envelope,
+            },
+        );
     }
 
     pub(super) fn publish_connected(&self, view: &LiveView) {
+        let mut server = view.server.clone();
+        if let Some((_, latest_name)) = self
+            .args
+            .hub_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(self.hub_id())
+        {
+            server.name = latest_name.clone();
+        }
         self.publish(ConnectionState::Connected {
-            server: Box::new(view.server.clone()),
+            server: Box::new(server),
             latest_seq: view.latest_seq,
             latency_ms: view.latency_ms,
             via: view.via,

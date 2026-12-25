@@ -285,6 +285,7 @@ pub(crate) struct TestConn {
     pub(crate) events: broadcast::Receiver<HubEvent>,
     pub(crate) state_rx: watch::Receiver<(ConnectionState, u64)>,
     pub(crate) frames: Arc<FrameSlots>,
+    pub(crate) active_gens: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) rpc_tx: mpsc::Sender<PendingRpc>,
     pub(crate) cancel_tx: watch::Sender<bool>,
     pub(crate) wake_tx: watch::Sender<u64>,
@@ -296,7 +297,8 @@ pub(crate) fn spawn_test_conn(
     config: HubConfig,
     timing: ConnTiming,
 ) -> TestConn {
-    let (events, events_rx) = broadcast::channel(64);
+    let events = crate::pool::EventBus::new(64);
+    let events_rx = events.subscribe_public();
     let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
     let (rpc_tx, rpc_rx) = mpsc::channel(16);
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -310,7 +312,8 @@ pub(crate) fn spawn_test_conn(
             events_tx: events,
             frames: Arc::clone(&frames),
             cursors: Arc::new(Mutex::new(HashMap::new())),
-            active_gens,
+            active_gens: Arc::clone(&active_gens),
+            hub_names: Arc::new(Mutex::new(HashMap::new())),
             conn_gen: 1,
             initial_seq: 0,
             initial_synced: false,
@@ -325,6 +328,7 @@ pub(crate) fn spawn_test_conn(
         events: events_rx,
         state_rx,
         frames,
+        active_gens,
         rpc_tx,
         cancel_tx,
         wake_tx,

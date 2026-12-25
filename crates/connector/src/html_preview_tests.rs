@@ -6,7 +6,7 @@ fn register_get_and_revoke_roundtrip() {
     let handle = store.register("<h1>ok</h1>".into()).expect("register");
     assert!(handle.url.ends_with(&format!("/{}", handle.id)));
     let raw = store.get(&format!("/{}", handle.id)).expect("stored html");
-    let text = String::from_utf8(raw).expect("utf8");
+    let text = std::str::from_utf8(&raw).expect("utf8");
     assert!(text.contains("<h1>ok</h1>"));
     assert!(text.contains(BRIDGE_MARKER));
     assert!(text.contains("data-mesh-preview-theme"));
@@ -66,15 +66,50 @@ fn inject_bridge_preserves_doctype_html_head_and_resists_spoofing() {
 }
 
 #[test]
-fn bridge_script_and_csp_allow_web_assets_while_keeping_sandbox_isolation() {
+fn match_open_tag_uses_html5_attr_state_machine_for_unquoted_and_name_quotes() {
+    // 无引号属性值内的单引号不得开启引号态吞掉后续 <script>
+    let unquoted_head = "<head x=1'><script>window.open('https://evil.example');</script></head>";
+    let out_head = inject_preview_bridge(unquoted_head);
+    let after_head = "<head x=1'>".len();
+    assert!(out_head.starts_with("<head x=1'>"));
+    assert!(out_head[after_head..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out_head.ends_with("<script>window.open('https://evil.example');</script></head>"));
+
+    // <html> 无引号属性值内的撇号不得与正文 <script> 字符串配对导致桥接注入错位
+    let bob_html = "<html title=Bob's><head></head><script>const s='a>b';</script>";
+    let out_bob = inject_preview_bridge(bob_html);
+    let after_bob_head = "<html title=Bob's><head>".len();
+    assert!(out_bob.starts_with("<html title=Bob's><head>"));
+    assert!(out_bob[after_bob_head..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out_bob.ends_with("</head><script>const s='a>b';</script>"));
+
+    // 属性名内引号不开引号，仅 `=` 后（允许 ASCII 空白）引号才开启引号态保护 `>`
+    let mixed = r#"<head a'b="c>d" data-z = '1>2'>body</head>"#;
+    let out_mixed = inject_preview_bridge(mixed);
+    let after_mixed = r#"<head a'b="c>d" data-z = '1>2'>"#.len();
+    assert!(out_mixed.starts_with(r#"<head a'b="c>d" data-z = '1>2'>"#));
+    assert!(out_mixed[after_mixed..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out_mixed.ends_with("body</head>"));
+}
+
+#[test]
+fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch() {
     assert!(
-        HTML_PREVIEW_CSP
-            .contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:")
+        HTML_PREVIEW_CSP.contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:;")
     );
-    assert!(HTML_PREVIEW_CSP.contains("style-src 'unsafe-inline' blob: data: https: http:"));
-    assert!(HTML_PREVIEW_CSP.contains("font-src data: blob: https: http:"));
-    assert!(HTML_PREVIEW_CSP.contains("img-src data: blob: https: http:"));
-    assert!(HTML_PREVIEW_CSP.contains("connect-src data: blob: https: http:"));
+    assert!(HTML_PREVIEW_CSP.contains("style-src 'unsafe-inline' blob: data: https:;"));
+    assert!(HTML_PREVIEW_CSP.contains("font-src data: blob: https:;"));
+    assert!(HTML_PREVIEW_CSP.contains("img-src data: blob: https:;"));
+    assert!(HTML_PREVIEW_CSP.contains("media-src data: blob: https:;"));
+    assert!(HTML_PREVIEW_CSP.contains("connect-src data: blob:;"));
+    let before_ancestors = HTML_PREVIEW_CSP
+        .split("frame-ancestors")
+        .next()
+        .expect("frame-ancestors");
+    assert!(
+        !before_ancestors.contains("http:"),
+        "资源指令禁止放行明文 http: 以防本地 SSRF"
+    );
     assert!(HTML_PREVIEW_CSP.contains("worker-src blob:"));
     assert!(HTML_PREVIEW_CSP.contains("child-src 'none'"));
     assert!(HTML_PREVIEW_CSP.contains("form-action 'none'"));
@@ -97,14 +132,23 @@ fn bridge_script_and_csp_allow_web_assets_while_keeping_sandbox_isolation() {
 
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("composedPath"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("xlink:href"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("charAt(0)===\"#\""));
-    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("\"auxclick\""));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("if(!d)return;"));
+    assert!(
+        HTML_PREVIEW_BRIDGE_SCRIPT
+            .contains(r#"window.addEventListener("click",interceptNav,true);"#)
+    );
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains(
+        r#"window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);"#
+    ));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains(
         "Object.defineProperty(window,\"open\",{value:openGuard,writable:false,configurable:false})"
     ));
     assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("replaceState"));
+    assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-theme"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-theme"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-restore-scroll"));
 }
@@ -121,7 +165,7 @@ fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
     let missing = build_http_preview_response(&store, "GET", "/deadbeef");
     assert_eq!(missing.status, 404);
 
-    let full_url = format!("{}?v=1#mesh-theme=dark", handle.url);
+    let full_url = format!("{}?v=1#section-1", handle.url);
     let ok = build_http_preview_response(&store, "GET", &full_url);
     assert_eq!(ok.status, 200);
     assert_eq!(ok.content_type, "text/html; charset=utf-8");
@@ -137,18 +181,42 @@ fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
 }
 
 #[test]
-fn evicts_oldest_and_rejects_invalid_ids_or_oversize_html() {
+fn evicts_true_lru_respects_total_bytes_cap_and_rejects_invalid_or_oversize() {
     let store = HtmlPreviewStore::new();
     let mut handles = Vec::new();
-    for i in 0..=MAX_ENTRIES {
+    for i in 0..MAX_ENTRIES {
         handles.push(store.register(format!("<p>{i}</p>")).expect("register"));
     }
-    assert!(store.get(&handles[0].id).is_none());
-    assert!(store.get(&handles[MAX_ENTRIES].id).is_some());
+    // 命中第 0 条将其提升到队尾，再写入新条目时应淘汰第 1 条而非第 0 条。
+    let hit = store.get(&handles[0].id).expect("hit");
+    let hit_again = store.get(&handles[0].id).expect("hit again");
+    assert!(Arc::ptr_eq(&hit, &hit_again));
+    let newest = store.register("<p>newest</p>".into()).expect("register");
+    assert!(store.get(&handles[0].id).is_some(), "LRU 命中项应保留");
+    assert!(store.get(&handles[1].id).is_none(), "最久未用项应被淘汰");
+    assert!(store.get(&newest.id).is_some());
+
+    // 全局总字节上限（32 MiB）：连续写入 4 份 9 MiB 文档时自动淘汰最旧项，总量不越界。
+    let byte_store = HtmlPreviewStore::new();
+    let chunk = "x".repeat(9 * 1024 * 1024);
+    let mut big = Vec::new();
+    for _ in 0..4 {
+        big.push(byte_store.register(chunk.clone()).expect("register 9MiB"));
+    }
+    assert!(
+        byte_store.get(&big[0].id).is_none(),
+        "超出 32 MiB 总上限应淘汰最旧项"
+    );
+    assert!(byte_store.get(&big[1].id).is_some());
+    assert!(byte_store.get(&big[2].id).is_some());
+    assert!(byte_store.get(&big[3].id).is_some());
+    byte_store.revoke(&big[3].id);
+    assert!(byte_store.get(&big[3].id).is_none());
 
     assert_eq!(parse_preview_id(""), None);
     assert_eq!(parse_preview_id("/../etc/passwd"), None);
     assert_eq!(parse_preview_id("/abc/def"), None);
+    assert_eq!(parse_preview_id("/1-DEADBEEF"), None);
     assert_eq!(parse_preview_id("/1-deadbeef"), Some("1-deadbeef"));
 
     let huge = "a".repeat(MAX_HTML_BYTES + 1);

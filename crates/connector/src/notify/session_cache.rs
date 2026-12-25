@@ -1,6 +1,6 @@
 //! 通知的会话归属、排队事实及各自的快照新鲜度。
 use mesh_protocol::{CollabChild, Session, SessionStatus};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 const MAX_SESSION_CACHE: usize = 512;
 
@@ -183,51 +183,90 @@ impl SessionCache {
     }
 }
 
-/// 有界 FIFO 去重键集合：O(1) 判重、淘汰最旧键，避免无界增长或误删刚发生的事件键。
+/// 有界 FIFO 键值映射：O(1) 判重与按水位更新，淘汰最旧键避免无界增长或误删刚发生的事件键。
+#[derive(Debug)]
+pub(super) struct BoundedKeyMap<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K, V> Default for BoundedKeyMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedKeyMap<K, V> {
+    pub(super) fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.order
+            .iter()
+            .filter_map(|k| self.map.get(k).map(|v| (k, v)))
+    }
+
+    pub(super) fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
+        self.map.retain(|k, v| pred(k, v));
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
+    pub(super) fn insert_new(&mut self, key: K, value: V, limit: usize) -> bool {
+        if self.map.contains_key(&key) {
+            return false;
+        }
+        self.map.insert(key.clone(), value);
+        self.order.push_back(key);
+        self.evict_excess(limit);
+        true
+    }
+
+    fn evict_excess(&mut self, limit: usize) {
+        while self.order.len() > limit {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> BoundedKeyMap<K, u64> {
+    /// 写入或仅向更大序号水位推进，避免旧快照回写降级较新的实时水位。
+    pub(super) fn upsert_max(&mut self, key: K, seq: u64, limit: usize) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = (*existing).max(seq);
+            return;
+        }
+        self.map.insert(key.clone(), seq);
+        self.order.push_back(key);
+        self.evict_excess(limit);
+    }
+}
+
+/// 有界 FIFO 去重键集合：基于 [`BoundedKeyMap`] 实现 O(1) 判重与有序淘汰。
 #[derive(Debug)]
 pub(super) struct BoundedKeySet<K> {
-    set: HashSet<K>,
-    order: VecDeque<K>,
+    inner: BoundedKeyMap<K, ()>,
 }
 
 impl<K> Default for BoundedKeySet<K> {
     fn default() -> Self {
         Self {
-            set: HashSet::new(),
-            order: VecDeque::new(),
+            inner: BoundedKeyMap::default(),
         }
     }
 }
 
 impl<K: Eq + Hash + Clone> BoundedKeySet<K> {
     pub(super) fn contains(&self, key: &K) -> bool {
-        self.set.contains(key)
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = &K> {
-        self.order.iter()
-    }
-
-    pub(super) fn retain(&mut self, mut pred: impl FnMut(&K) -> bool) {
-        self.order.retain(|k| pred(k));
-        self.set.retain(|k| pred(k));
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.set.clear();
-        self.order.clear();
+        self.inner.contains_key(key)
     }
 
     pub(super) fn insert(&mut self, key: K, limit: usize) -> bool {
-        if !self.set.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        while self.order.len() > limit {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
-        }
-        true
+        self.inner.insert_new(key, (), limit)
     }
 }

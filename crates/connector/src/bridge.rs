@@ -2,7 +2,7 @@
 
 mod batch;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
@@ -51,7 +51,7 @@ pub enum BridgeEventDto {
 #[derive(Clone)]
 pub struct HubClient {
     pub pool: Arc<HubPool>,
-    pub hubs: Arc<FileHubStore>,
+    hubs: Arc<FileHubStore>,
 }
 
 impl HubClient {
@@ -82,6 +82,7 @@ impl HubClient {
     }
 
     /// 用配对码添加 Hub 并落盘；未显式传入设备名时在阻塞线程池中解析默认名称。
+    /// 落盘前持有 per-hub 生命周期锁并停掉同 `hub_id` 非 `Connected` 旧槽位，防止旧凭证连接继续重连污染。
     pub async fn pair_hub<F>(
         &self,
         code: &str,
@@ -98,8 +99,24 @@ impl HubClient {
                 .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
         };
         let hub = self.pool.pair(code, &link_name).await?;
+        let guard = self.pool.lock_hub(&hub.hub_id).await;
+        if matches!(
+            self.pool.state(&hub.hub_id).await,
+            Some(ConnectionState::Connected { .. })
+        ) {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "已连接该 Hub，无需重复配对",
+            ));
+        }
+        self.pool.stop_hub_locked(&hub.hub_id, true).await;
         let entry = HubEntry::from(&hub);
-        self.run_store(move |store| store.save(&hub)).await?;
+        // 即使调用方取消等待，也要持锁到阻塞线程完成落盘，防止并发 connect / remove / update 交错。
+        self.run_store(move |store| {
+            let _guard = guard;
+            store.save(&hub)
+        })
+        .await?;
         Ok(entry)
     }
 
@@ -157,18 +174,19 @@ impl HubClient {
             .unwrap_or(ConnectionState::Disconnected { reason: None })
     }
 
-    /// 发送协议指令；若返回了最新 Hub 设置，则在后台阻塞线程池同步本地 Hub 名称而不阻断返回。
+    /// 发送协议指令；若返回了最新 Hub 设置，则按单调修订号同步本地 Hub 名称，防止与事件转发乱序覆盖。
     pub async fn send_command(
         &self,
         hub_id: &str,
         command: Command,
     ) -> Result<Reply, ErrorPayload> {
         let reply = self.pool.send_command(hub_id, command).await?;
-        if let Reply::HubSettings(ref settings) = reply {
+        if let Reply::HubSettings(_) = reply
+            && let Some((rev, name)) = self.pool.latest_hub_name(hub_id)
+        {
             let id = hub_id.to_owned();
-            let name = settings.name.clone();
             if let Err(err) = self
-                .run_store(move |store| store.sync_hub_name(&id, &name))
+                .run_store(move |store| store.sync_hub_name_rev(&id, &name, rev))
                 .await
             {
                 tracing::warn!(hub = %hub_id, "同步 Hub 设置名称失败: {err}");
@@ -185,44 +203,119 @@ impl HubClient {
     }
 }
 
+/// 单任务串行收敛 Hub 名称落盘：合并高频状态事件，按单调修订号与 `send_command` 协同防乱序覆盖。
+struct NameSyncWorker {
+    pending: Arc<StdMutex<HashMap<String, (u64, String)>>>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl NameSyncWorker {
+    fn spawn(store: Arc<FileHubStore>) -> Self {
+        let pending: Arc<StdMutex<HashMap<String, (u64, String)>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let pending_bg = Arc::clone(&pending);
+        let notify_bg = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            loop {
+                let notified = notify_bg.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let batch: Vec<(String, u64, String)> = {
+                    let mut map = pending_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                    map.drain()
+                        .map(|(id, (rev, name))| (id, rev, name))
+                        .collect()
+                };
+                if batch.is_empty() {
+                    notified.await;
+                    continue;
+                }
+                for (id, rev, name) in batch {
+                    let store = Arc::clone(&store);
+                    match tokio::task::spawn_blocking(move || {
+                        store.sync_hub_name_rev(&id, &name, rev)
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
+                        Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
+                    }
+                }
+            }
+        });
+        Self {
+            pending,
+            notify,
+            task,
+        }
+    }
+
+    fn enqueue(&self, hub_id: String, rev: u64, name: String) {
+        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&hub_id)
+            .is_none_or(|(prev_rev, _)| rev >= *prev_rev)
+        {
+            map.insert(hub_id, (rev, name));
+            drop(map);
+            self.notify.notify_one();
+        }
+    }
+}
+
+impl Drop for NameSyncWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// 统一桥接事件转发循环：消费 `HubPool` 事件并异步无阻塞同步变更后的 Hub 名称；
 /// 当广播通道发生 `Lagged` 时，发出 `StreamLagged` 并重推所有 Hub 的最新 `StateChanged` 快照以消除失步。
 pub async fn run_event_forwarder<F>(pool: Arc<HubPool>, hubs: Arc<FileHubStore>, mut emit: F)
 where
     F: FnMut(BridgeEventDto) + Send,
 {
-    let mut input = batch::BridgeInput::new(pool.subscribe());
+    let mut input = batch::BridgeInput::new(pool.subscribe_stamped());
     // 消费者不能自己保活广播发送端；最后一个 Link 释放后靠 Closed 唤醒并退出。
     let frames = Arc::clone(&pool.frames);
     let owner = Arc::downgrade(&pool);
     drop(pool);
+    let name_sync = NameSyncWorker::spawn(hubs);
     let mut synced_names: HashMap<String, String> = HashMap::new();
+    let mut seen_slot_gens: HashMap<String, u64> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
     let sync_and_emit_state = |hub_id: String,
+                               slot_gen: Option<u64>,
                                state: ConnectionState,
                                synced_names: &mut HashMap<String, String>,
+                               seen_slot_gens: &mut HashMap<String, u64>,
                                active_hubs: &mut HashSet<String>,
                                emit: &mut F| {
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
             synced_names.remove(&hub_id);
+            seen_slot_gens.remove(&hub_id);
         } else {
             active_hubs.insert(hub_id.clone());
+            // 收到 Connecting 或检测到 slot_gen 变更（如删 Hub 后立即同 hub_id 重配），立即失效名称缓存避免跳过首同步。
+            let gen_changed = slot_gen
+                .filter(|&g| g != 0)
+                .is_some_and(|g| seen_slot_gens.insert(hub_id.clone(), g) != Some(g));
+            if matches!(state, ConnectionState::Connecting) || gen_changed {
+                synced_names.remove(&hub_id);
+            }
         }
-        if let ConnectionState::Connected { ref server, .. } = state
-            && synced_names.get(&hub_id).map(String::as_str) != Some(server.name.as_str())
+        if matches!(state, ConnectionState::Connected { .. })
+            && let Some((rev, name)) = owner
+                .upgrade()
+                .and_then(|pool| pool.latest_hub_name(&hub_id))
+            && synced_names.get(&hub_id).map(String::as_str) != Some(name.as_str())
         {
-            synced_names.insert(hub_id.clone(), server.name.clone());
-            let store = Arc::clone(&hubs);
-            let id = hub_id.clone();
-            let name = server.name.clone();
-            tokio::spawn(async move {
-                match tokio::task::spawn_blocking(move || store.sync_hub_name(&id, &name)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
-                    Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
-                }
-            });
+            synced_names.insert(hub_id.clone(), name.clone());
+            name_sync.enqueue(hub_id.clone(), rev, name);
         }
         emit(BridgeEventDto::StateChanged {
             hub_id,
@@ -250,7 +343,7 @@ where
                     tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
                     let Some(pool) = owner.upgrade() else { break };
                     // 先建立新的广播接收边界再拍快照，杜绝快照前积压的旧 Connected(旧seq) 晚到覆写新快照触发误清空。
-                    input = batch::BridgeInput::new(pool.subscribe());
+                    input = batch::BridgeInput::new(pool.subscribe_stamped());
                     emit(BridgeEventDto::StreamLagged { hub_id: None });
                     let snapshots = pool.snapshot_states();
                     let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
@@ -262,17 +355,22 @@ where
                     for hub_id in vanished {
                         sync_and_emit_state(
                             hub_id,
+                            None,
                             ConnectionState::Disconnected { reason: None },
                             &mut synced_names,
+                            &mut seen_slot_gens,
                             &mut active_hubs,
                             &mut emit,
                         );
                     }
                     for (hub_id, state) in snapshots {
+                        let slot_gen = pool.active_slot_gen(&hub_id);
                         sync_and_emit_state(
                             hub_id,
+                            slot_gen,
                             state,
                             &mut synced_names,
+                            &mut seen_slot_gens,
                             &mut active_hubs,
                             &mut emit,
                         );
@@ -291,20 +389,42 @@ where
                 continue;
             }
         };
-        match event {
+        let slot_gen = event.slot_gen;
+        match event.event {
             HubEvent::StateChanged { hub_id, state } => {
+                let is_disconnected = matches!(state, ConnectionState::Disconnected { .. });
+                if !owner
+                    .upgrade()
+                    .is_some_and(|pool| pool.is_event_current(&hub_id, slot_gen, is_disconnected))
+                {
+                    continue;
+                }
                 sync_and_emit_state(
                     hub_id,
+                    Some(slot_gen),
                     state,
                     &mut synced_names,
+                    &mut seen_slot_gens,
                     &mut active_hubs,
                     &mut emit,
                 );
             }
             HubEvent::Envelope { hub_id, envelope } => {
-                emit(input.batch(hub_id, envelope).await);
+                if !owner
+                    .upgrade()
+                    .is_some_and(|pool| pool.is_event_current(&hub_id, slot_gen, false))
+                {
+                    continue;
+                }
+                emit(input.batch(hub_id, slot_gen, envelope).await);
             }
             HubEvent::StreamLagged { hub_id, .. } => {
+                if !owner
+                    .upgrade()
+                    .is_some_and(|pool| pool.is_event_current(&hub_id, slot_gen, false))
+                {
+                    continue;
+                }
                 emit(BridgeEventDto::StreamLagged {
                     hub_id: Some(hub_id),
                 });
@@ -316,3 +436,7 @@ where
 #[cfg(test)]
 #[path = "bridge/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bridge/sync_tests.rs"]
+mod sync_tests;

@@ -130,14 +130,29 @@ impl From<&HubConfig> for HubEntry {
     }
 }
 
+fn deserialize_optional_nullable<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 /// 修改本端保存的 Hub 连接偏好补丁（桌面与移动端共用）。
+///
+/// `relay_url` 区分三种语义：省略字段（`None`，保持不变）、显式 `null` 或空串（清空配置）、非空地址（校验并更新）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubNetworkPatch {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mode: Option<NetworkMode>,
-    #[serde(default)]
-    pub relay_url: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub relay_url: Option<Option<String>>,
 }
 
 /// Hub 当前连接状态。

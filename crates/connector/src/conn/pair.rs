@@ -29,11 +29,12 @@ pub(crate) async fn redeem_pairing_once(
             DialError::KeyMismatch(detail) => {
                 ConnectorError::Remote(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
             }
+            DialError::Timeout(msg) => ConnectorError::Timeout(msg),
             DialError::Transient(msg) => ConnectorError::Transport(msg),
-            DialError::Cancelled => ConnectorError::Disconnected(config.hub_id.clone()),
+            DialError::Cancelled => ConnectorError::Transport("配对已取消".into()),
         })?;
     let res = exchange_code(channel.as_ref(), code, link_name, handshake_timeout).await;
-    let _ = channel.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
     res
 }
 
@@ -48,7 +49,7 @@ async fn exchange_code(
         token: None,
         since_seq: None,
     };
-    send_json(channel, &hello).await?;
+    send_json(channel, &hello, handshake_timeout).await?;
     let welcome = recv_frame(channel, handshake_timeout).await?;
     match welcome {
         ServerFrame::Welcome { .. } => {}
@@ -63,8 +64,8 @@ async fn exchange_code(
             link_name: link_name.to_owned(),
         },
     };
-    send_json(channel, &req).await?;
     let deadline = tokio::time::Instant::now() + PAIR_RPC_TIMEOUT;
+    send_json(channel, &req, PAIR_RPC_TIMEOUT).await?;
     loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remain.is_zero() {
@@ -75,9 +76,8 @@ async fn exchange_code(
                 RpcResult::Ok(reply) => match *reply {
                     Reply::Paired { token } => return Ok(token),
                     other => {
-                        return Err(ConnectorError::Transport(format!(
-                            "配对返回了意外结果: {other:?}"
-                        )));
+                        tracing::warn!("配对返回了意外响应: {other:?}");
+                        return Err(ConnectorError::Transport("配对返回了意外响应".into()));
                     }
                 },
                 RpcResult::Err(err) => return Err(ConnectorError::Remote(err)),
@@ -88,12 +88,16 @@ async fn exchange_code(
     }
 }
 
-async fn send_json(channel: &dyn Channel, frame: &ClientFrame) -> Result<(), ConnectorError> {
+async fn send_json(
+    channel: &dyn Channel,
+    frame: &ClientFrame,
+    timeout: Duration,
+) -> Result<(), ConnectorError> {
     let bytes = serde_json::to_vec(frame)
         .map_err(|err| ConnectorError::Transport(format!("编码配对帧失败: {err}")))?;
-    channel
-        .send(bytes)
+    tokio::time::timeout(timeout, channel.send(bytes))
         .await
+        .map_err(|_| ConnectorError::Timeout("发送配对请求超时".into()))?
         .map_err(|err| ConnectorError::Transport(err.to_string()))
 }
 
@@ -108,4 +112,64 @@ async fn recv_frame(
         .ok_or_else(|| ConnectorError::Transport("配对期间连接被对端关闭".into()))?;
     serde_json::from_slice(&bytes)
         .map_err(|err| ConnectorError::Transport(format!("解码配对帧失败: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::test_harness::{SendGateMode, lan_config, mock_pair};
+    use async_trait::async_trait;
+    use mesh_transport::{Endpoint, TransportError};
+    use tokio::sync::oneshot;
+
+    struct HangingDialer;
+
+    #[async_trait]
+    impl Dialer for HangingDialer {
+        async fn connect(&self, _: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            std::future::pending().await
+        }
+    }
+
+    struct ReadyDialer(std::sync::Mutex<Option<Box<dyn Channel>>>);
+
+    #[async_trait]
+    impl Dialer for ReadyDialer {
+        async fn connect(&self, _: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| TransportError::Connect("used".into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_timeout_maps_to_timeout_error_and_stalled_send_json_times_out() {
+        let err = redeem_pairing_once(
+            Arc::new(HangingDialer),
+            &lan_config(),
+            "code",
+            "Mac",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("拨号超时应返回 Timeout");
+        assert!(matches!(err, ConnectorError::Timeout(_)));
+
+        let (_gate_tx, gate_rx) = oneshot::channel();
+        let (ch, _peer) = mock_pair("stalled-send");
+        let ch: Box<dyn Channel> = Box::new(ch.with_send_gate(SendGateMode::Any, gate_rx, None));
+        let dialer = Arc::new(ReadyDialer(std::sync::Mutex::new(Some(ch))));
+        let send_err = redeem_pairing_once(
+            dialer,
+            &lan_config(),
+            "code",
+            "Mac",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("发送挂起应触发 send_json 超时");
+        assert!(matches!(send_err, ConnectorError::Timeout(_)));
+    }
 }

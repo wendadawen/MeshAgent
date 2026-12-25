@@ -258,7 +258,7 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
         ),
     ];
     for (envelope, expected_extra) in cases {
-        let out = n.process_envelope("h1", &envelope);
+        let (out, _) = n.process_envelope("h1", &envelope);
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0]
@@ -273,13 +273,13 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
 #[test]
 fn unknown_session_empty_turn_and_multi_catchup_never_fabricate_ids() {
     let n = NotifyEngine::new();
-    let unknown = n.process_envelope("h1", &env(1, None, finish("t-orphan", true, None)));
+    let (unknown, _) = n.process_envelope("h1", &env(1, None, finish("t-orphan", true, None)));
     assert_eq!(
         unknown[0].target,
         Some(tgt("h1", None, NotifyTargetKind::Done, None, None))
     );
 
-    let blank = n.process_envelope("h1", &env(2, Some("s1"), finish("   ", true, None)));
+    let (blank, _) = n.process_envelope("h1", &env(2, Some("s1"), finish("   ", true, None)));
     assert_eq!(
         blank[0].target,
         Some(tgt("h1", Some("s1"), NotifyTargetKind::Done, None, None))
@@ -288,9 +288,10 @@ fn unknown_session_empty_turn_and_multi_catchup_never_fabricate_ids() {
     n.on_connected("h1", 10);
     assert!(
         n.process_envelope("h1", &env(5, Some("s1"), question("q-only", "s1", true)))
+            .0
             .is_empty()
     );
-    let single = n.process_envelope("h1", &env(10, Some("s1"), Event::BgTasksChanged));
+    let (single, _) = n.process_envelope("h1", &env(10, Some("s1"), Event::BgTasksChanged));
     assert_eq!(
         single[0].target,
         Some(tgt(
@@ -308,10 +309,12 @@ fn unknown_session_empty_turn_and_multi_catchup_never_fabricate_ids() {
             "h2",
             &env(12, Some("s1"), approval("a1", "s1", "Bash", None))
         )
+        .0
         .is_empty()
     );
     assert!(
         n.process_envelope("h2", &env(13, Some("s2"), question("q2", "s2", false)))
+            .0
             .is_empty()
     );
     let multi = n.drain_catchups();
@@ -327,7 +330,7 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
     let n = NotifyEngine::new();
     assert!(n.take_pending().is_none());
 
-    let ap = n.process_envelope(
+    let (ap, _) = n.process_envelope(
         "h1",
         &env(1, Some("s1"), approval("ap1", "s1", "Bash", None)),
     );
@@ -348,6 +351,7 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
     };
     assert!(
         n.process_envelope("h1", &env(2, Some("s1"), resolved))
+            .0
             .is_empty()
     );
     assert_eq!(
@@ -416,6 +420,7 @@ fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stall
     };
     assert!(
         n.process_envelope("h1", &env(1, Some("s2"), q_resolved))
+            .0
             .is_empty()
     );
     assert_eq!(
@@ -485,7 +490,7 @@ fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
     assert_eq!(s1_ap_id, s1_id);
     assert!(evicted.is_empty());
 
-    // 2. 审批解决事件触发对应通知撤回，但短时竞态点击仍能降级跳转至会话。
+    // 2. 审批解决事件受 seq > last_seen_seq 保护，重复帧不再触发撤回。
     let resolved = env(
         2,
         Some("s1"),
@@ -494,8 +499,8 @@ fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
             decision: ApprovalDecision::Allow,
         },
     );
-    assert_eq!(n.dismissals_for_envelope("h1", &resolved), vec![s1_id]);
-    assert!(n.dismissals_for_envelope("h1", &resolved).is_empty());
+    assert_eq!(n.process_envelope("h1", &resolved).1, vec![s1_id]);
+    assert!(n.process_envelope("h1", &resolved).1.is_empty());
 
     // 3. 超过 5 条展示上限时，优先淘汰最旧的普通完成提醒，保留待处理审批。
     let (ap_keep, _) = n.register_sent_target(tgt(
@@ -507,9 +512,10 @@ fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
     ));
     let mut done_ids = Vec::new();
     for i in 0..4 {
+        let sid = format!("s-done-{i}");
         let (id, ev) = n.register_sent_target(tgt(
             "h1",
-            Some(&format!("s-done-{i}")),
+            Some(&sid),
             NotifyTargetKind::Done,
             Some("t"),
             None,
@@ -527,7 +533,7 @@ fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
     assert_eq!(evicted_on_sixth, vec![done_ids[0]]);
     assert_ne!(evicted_on_sixth[0], ap_keep);
 
-    // 4. 回到前台一键清理普通完成/失败提醒，未处理审批保持保留直到查看对应会话。
+    // 5. 回到前台一键清理普通完成/失败提醒，未处理审批保持保留直到查看对应会话。
     let info_dismissed = n.dismiss_informational();
     assert_eq!(info_dismissed.len(), 4);
     assert!(!info_dismissed.contains(&ap_keep));

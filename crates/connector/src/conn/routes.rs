@@ -7,7 +7,7 @@ use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
-use crate::{ConnectionVia, HubConfig, NetworkMode};
+use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
 use super::until_cancelled;
 
@@ -19,6 +19,7 @@ pub(super) enum DialError {
     NoEndpoints,
     Cancelled,
     KeyMismatch(String),
+    Timeout(String),
     Transient(String),
 }
 
@@ -158,6 +159,7 @@ async fn dial_groups(
     let mut lan_key_rejected: Option<String> = None;
     let mut lan_transient_failed = false;
     let mut relay_transient_failed = false;
+    let mut timed_out = false;
 
     loop {
         if relay_started && lan_tasks.is_empty() && relay_tasks.is_empty() {
@@ -177,6 +179,7 @@ async fn dial_groups(
                 return Err(DialError::Cancelled);
             }
             _ = sleep_until(overall_deadline) => {
+                timed_out = true;
                 if !lan_tasks.is_empty() {
                     lan_transient_failed = true;
                 }
@@ -246,6 +249,9 @@ async fn dial_groups(
         && let Some(detail) = lan_key_rejected
     {
         return Err(DialError::KeyMismatch(detail));
+    }
+    if timed_out {
+        return Err(DialError::Timeout(last_error));
     }
     Err(DialError::Transient(last_error))
 }

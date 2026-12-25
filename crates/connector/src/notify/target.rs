@@ -2,11 +2,13 @@
 //!
 //! 桌面端与移动端共用同一份白名单契约与校验规则，绝不嵌入正文、私有路径或凭据。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use super::state::RequestKey;
 
 /// 写入通知插件 `extra` 的导航目标键名（仅含白名单定位 ID）。
 pub const EXTRA_TARGET_KEY: &str = "meshTarget";
@@ -174,6 +176,10 @@ struct SentEntry {
     target: NotifyTarget,
     /// 当前是否仍在系统通知栏展示；撤回后置 `false` 不再计入 5 条展示上限，同时短暂保留映射防止指尖点中竞态丢失导航。
     visible: bool,
+    /// 区分真正的 `hub_summary` 汇总槽与空 `session_id` 单条决策槽，杜绝二者互相覆盖冲突。
+    is_summary: bool,
+    /// 仅 `hub_summary` 汇总槽使用：跟踪关联的 `(session_id, request_id) -> is_question`，全解后自动撤回汇总卡片。
+    summary_keys: HashMap<RequestKey, bool>,
 }
 
 /// 单队列有界 `notification_id -> NotifyTarget` 槽位表：
@@ -204,33 +210,56 @@ impl SentTargetRing {
         self.entries.iter().filter(|entry| entry.visible).count()
     }
 
-    /// 登记或原地覆盖一条通知目标，返回 `(应使用的通知 ID, 超限被淘汰需从通知栏撤回的旧 ID 列表)`。
-    pub(super) fn register(&mut self, target: NotifyTarget) -> (i32, Vec<i32>) {
+    /// 登记或原地覆盖一条通知目标，返回 `Some((通知 ID, 超限需撤回旧 ID))`；
+    /// 若为 `hub_summary` 且关联 `summary_keys` 为空，返回 `None` 跳过登记。
+    pub(super) fn register(
+        &mut self,
+        target: NotifyTarget,
+        summary_keys: Option<HashMap<RequestKey, bool>>,
+        mut keep_existing_summary_key: impl FnMut(&RequestKey) -> bool,
+    ) -> Option<(i32, Vec<i32>)> {
         // 禁止用普通完成/失败提醒（Done/Failed）降级覆写同会话未决决策槽（Approval/Question）。
         let incoming_info = Self::is_informational(target.kind);
-        let same_session = |entry: &SentEntry| {
+        let is_summary = !incoming_info && summary_keys.is_some();
+        let incoming_keys = summary_keys.unwrap_or_default();
+        if is_summary && incoming_keys.is_empty() {
+            return None;
+        }
+        // `hub_summary` 仅与同 Hub 汇总槽复用，空 `session_id` 单条决策绝不与汇总槽冲突。
+        let same_slot = |entry: &SentEntry| {
             entry.visible
+                && entry.is_summary == is_summary
                 && entry.target.hub_id == target.hub_id
-                && entry.target.session_id == target.session_id
+                && (is_summary
+                    || (target.session_id.is_some()
+                        && entry.target.session_id == target.session_id))
         };
         let reusable = if incoming_info {
             self.entries
                 .iter()
-                .position(|entry| same_session(entry) && Self::is_informational(entry.target.kind))
+                .position(|entry| same_slot(entry) && Self::is_informational(entry.target.kind))
         } else {
             self.entries
                 .iter()
-                .position(|entry| same_session(entry) && !Self::is_informational(entry.target.kind))
-                .or_else(|| self.entries.iter().position(same_session))
+                .position(|entry| same_slot(entry) && !Self::is_informational(entry.target.kind))
+                .or_else(|| self.entries.iter().position(same_slot))
         };
         if let Some(pos) = reusable
             && let Some(mut existing) = self.entries.remove(pos)
         {
             existing.target = target;
             existing.visible = true;
+            if is_summary {
+                existing
+                    .summary_keys
+                    .retain(|k, _| keep_existing_summary_key(k));
+                existing.summary_keys.extend(incoming_keys);
+            } else {
+                existing.summary_keys.clear();
+            }
             let reused_id = existing.id;
             self.entries.push_back(existing);
-            return (reused_id, Vec::new());
+            return Some((reused_id, Vec::new()));
         }
 
         let id = self.next_id;
@@ -243,6 +272,12 @@ impl SentTargetRing {
             id,
             target,
             visible: true,
+            is_summary,
+            summary_keys: if is_summary {
+                incoming_keys
+            } else {
+                HashMap::new()
+            },
         });
 
         let mut evicted = Vec::new();
@@ -266,7 +301,7 @@ impl SentTargetRing {
                 self.entries.pop_front();
             }
         }
-        (id, evicted)
+        Some((id, evicted))
     }
 
     pub(super) fn take(&mut self, id: i32) -> Option<NotifyTarget> {
@@ -292,22 +327,31 @@ impl SentTargetRing {
         ids
     }
 
-    /// 撤回指定会话当前展示的通知并返回其 ID（保留短时点击映射防指尖竞态）。
+    /// 撤回指定会话当前展示的通知并返回其 ID（保留短时点击映射防指尖竞态）；
+    /// 若某 `hub_summary` 汇总槽关联的请求全部归属该会话，一并自动撤回。
     pub(super) fn dismiss_session(&mut self, hub_id: &str, session_id: &str) -> Vec<i32> {
         let mut ids = Vec::new();
         for entry in &mut self.entries {
-            if entry.visible
-                && entry.target.hub_id == hub_id
-                && entry.target.session_id.as_deref() == Some(session_id)
-            {
+            if !entry.visible || entry.target.hub_id != hub_id {
+                continue;
+            }
+            if entry.target.session_id.as_deref() == Some(session_id) {
                 entry.visible = false;
                 ids.push(entry.id);
+            } else if entry.is_summary && !entry.summary_keys.is_empty() {
+                entry
+                    .summary_keys
+                    .retain(|(sid, _), _| sid.as_deref() != Some(session_id));
+                if entry.summary_keys.is_empty() {
+                    entry.visible = false;
+                    ids.push(entry.id);
+                }
             }
         }
         ids
     }
 
-    /// 撤回已解决审批/提问对应的展示通知并返回其 ID。
+    /// 撤回已解决审批/提问对应的展示通知并返回其 ID；同时从 `hub_summary` 汇总槽摘除该请求并在全解后自动撤回。
     pub(super) fn dismiss_request(
         &mut self,
         hub_id: &str,
@@ -320,23 +364,34 @@ impl SentTargetRing {
         }
         let mut ids = Vec::new();
         for entry in &mut self.entries {
-            if entry.visible
-                && entry.target.hub_id == hub_id
-                && matches!(
+            if !entry.visible
+                || entry.target.hub_id != hub_id
+                || !matches!(
                     entry.target.kind,
                     NotifyTargetKind::Approval | NotifyTargetKind::Question
                 )
-                && entry.target.request_id.as_deref() == Some(clean)
+            {
+                continue;
+            }
+            if entry.target.request_id.as_deref() == Some(clean)
                 && session_id.is_none_or(|sid| entry.target.session_id.as_deref() == Some(sid))
             {
                 entry.visible = false;
                 ids.push(entry.id);
+            } else if entry.is_summary && !entry.summary_keys.is_empty() {
+                entry.summary_keys.retain(|(sid, id), _| {
+                    id != clean || (session_id.is_some() && sid.as_deref() != session_id)
+                });
+                if entry.summary_keys.is_empty() {
+                    entry.visible = false;
+                    ids.push(entry.id);
+                }
             }
         }
         ids
     }
 
-    /// 回合结束或中断时撤回该会话残留的审批/提问通知。
+    /// 回合结束或中断时撤回该会话残留的审批/提问通知（含 `hub_summary` 关联请求全清时的自动撤回）。
     pub(super) fn dismiss_session_decisions(
         &mut self,
         hub_id: &str,
@@ -345,15 +400,22 @@ impl SentTargetRing {
     ) -> Vec<i32> {
         let mut ids = Vec::new();
         for entry in &mut self.entries {
+            if !entry.visible || entry.target.hub_id != hub_id {
+                continue;
+            }
             let match_kind = entry.target.kind == NotifyTargetKind::Approval
                 || (include_questions && entry.target.kind == NotifyTargetKind::Question);
-            if entry.visible
-                && match_kind
-                && entry.target.hub_id == hub_id
-                && entry.target.session_id.as_deref() == Some(session_id)
-            {
+            if match_kind && entry.target.session_id.as_deref() == Some(session_id) {
                 entry.visible = false;
                 ids.push(entry.id);
+            } else if entry.is_summary && !entry.summary_keys.is_empty() {
+                entry.summary_keys.retain(|(sid, _), &mut is_question| {
+                    sid.as_deref() != Some(session_id) || (!include_questions && is_question)
+                });
+                if entry.summary_keys.is_empty() {
+                    entry.visible = false;
+                    ids.push(entry.id);
+                }
             }
         }
         ids
@@ -406,6 +468,16 @@ impl SentTargetRing {
                         vanished.push((entry.target.session_id.clone(), req_id.to_owned()));
                     }
                     !still_live
+                }
+                None if entry.is_summary => {
+                    entry.summary_keys.retain(|(sid, id), _| {
+                        let still_live = super::state::is_key_live(live_keys, sid.as_deref(), id);
+                        if !still_live {
+                            vanished.push((sid.clone(), id.clone()));
+                        }
+                        still_live
+                    });
+                    entry.summary_keys.is_empty()
                 }
                 None => live_keys.is_empty(),
             };

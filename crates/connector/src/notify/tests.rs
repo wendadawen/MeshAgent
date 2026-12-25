@@ -137,6 +137,7 @@ pub(super) fn send(
     event: Event,
 ) -> Vec<(String, String)> {
     n.process_envelope(hub, &env(seq, sid, event))
+        .0
         .into_iter()
         .map(|payload| (payload.title, payload.body))
         .collect()
@@ -256,7 +257,6 @@ fn never_guesses_from_title_and_never_swallows_unknown_sessions() {
 fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
     let n = NotifyEngine::new();
     n.observe_reply("h1", &Reply::Session(Box::new(session("s1", "排查", None))));
-
     assert_eq!(
         send(&n, "h1", 10, Some("s1"), finish("r1", true, false, None)),
         vec![note("排查", "已完成")]
@@ -267,7 +267,6 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         send(&n, "h1", 12, Some("s1"), finish("r2", true, false, None)),
         vec![note("排查", "已完成")]
     );
-
     assert_eq!(
         send(
             &n,
@@ -289,7 +288,6 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         .is_empty()
     );
     assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1")).is_empty());
-
     assert!(send(&n, "h1", 16, Some("s1"), question("qd", "s1", true, false)).is_empty());
     let resolved = Event::QuestionResolved {
         question_id: "qd".into(),
@@ -338,7 +336,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
         env(19, Some("c1"), finish("ct-catchup", true, false, None)),
     ];
     for item in &batch {
-        assert!(n.process_envelope("h1", item).is_empty());
+        assert!(n.process_envelope("h1", item).0.is_empty());
     }
 
     assert_eq!(
@@ -370,38 +368,6 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
             finish("t-catchup", true, false, None)
         )
         .is_empty()
-    );
-}
-
-#[test]
-fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
-    let n = NotifyEngine::new();
-    n.on_connected("h1", 30);
-    assert!(send(&n, "h1", 15, Some("s1"), approval("a1", "s1", "Bash", None)).is_empty());
-    n.on_connected("h1", 40);
-    assert!(send(&n, "h1", 25, Some("s2"), question("q1", "s2", false, false)).is_empty());
-    assert_eq!(
-        n.drain_catchups()
-            .into_iter()
-            .map(|payload| (payload.title, payload.body))
-            .collect::<Vec<_>>(),
-        vec![note("MeshAgent", "有 2 条待处理的审批或提问")]
-    );
-    assert!(n.drain_catchups().is_empty());
-    // Lagged 后广播队列仍有历史帧，不能把历史完成事件当作实时通知。
-    for seq in [35, 40] {
-        assert!(send(&n, "h1", seq, Some("s3"), finish("old", true, false, None)).is_empty());
-    }
-    assert_eq!(
-        send(&n, "h1", 41, Some("s3"), finish("new", true, false, None)),
-        vec![note("MeshAgent", "已完成")]
-    );
-
-    // 首次连接有历史 latest_seq 但无回放，直接收到 seq > target_seq 时实时事件正常触发。
-    n.on_connected("h2", 50);
-    assert_eq!(
-        send(&n, "h2", 51, Some("s1"), finish("t1", true, false, None)),
-        vec![note("MeshAgent", "已完成")]
     );
 }
 
@@ -540,12 +506,16 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
             sessions: vec![session("p1", "主一", None), session("p2", "主二", None)],
         },
     );
-
     assert!(send(&n, "h1", 1, Some("p1"), queue_ev(&["m1"])).is_empty());
     assert!(send(&n, "h1", 2, Some("p1"), finish("t1", true, false, None)).is_empty());
-    let fail = finish("t2", false, false, Some("断流"));
     assert_eq!(
-        send(&n, "h1", 3, Some("p1"), fail),
+        send(
+            &n,
+            "h1",
+            3,
+            Some("p1"),
+            finish("t2", false, false, Some("断流"))
+        ),
         vec![note("主一", "出错：本轮执行失败")]
     );
     assert_eq!(
@@ -556,7 +526,6 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
         send(&n, "h1", 5, Some("p2"), finish("t3", true, false, None)),
         vec![note("主二", "已完成")]
     );
-
     assert!(send(&n, "h1", 6, Some("p1"), queue_ev(&[])).is_empty());
     assert_eq!(
         send(&n, "h1", 7, Some("p1"), finish("t4", true, false, None)),

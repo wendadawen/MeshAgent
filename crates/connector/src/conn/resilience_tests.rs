@@ -418,6 +418,7 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
         cancel_tx,
         wake_tx,
         join,
+        ..
     } = spawn_test_conn(dialer, lan_config(), timing);
 
     let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;

@@ -1,17 +1,14 @@
-//! 心跳状态机、探活节流、定时计算与帧发送辅助函数。
+//! 心跳状态机、探活节流、定时计算与心跳发送辅助函数。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_protocol::ClientFrame;
 use mesh_transport::shared::WS_WRITE_TIMEOUT;
-use tokio::sync::mpsc;
 use tokio::time::Instant;
-
-use crate::frames::FrameSlots;
 
 use super::ConnTiming;
 use super::SessionEnd;
-use super::io::{ConnIo, HeartbeatSlot, OutboundHeartbeat, OutboundRpc, Pending};
+use super::io::{ConnIo, HeartbeatSlot, OutboundHeartbeat, Pending};
 use super::probe::ReplacementTask;
 
 /// 在途心跳与主动探活共用状态：通过 `is_probe` 区分常规心跳（普通业务帧可解除）与严格探活。
@@ -35,42 +32,56 @@ pub(super) struct PendingBeat {
     pub(super) fresh_after: Option<Instant>,
 }
 
+impl PendingBeat {
+    pub(super) fn promote_to_probe(&mut self, deadline_cap: Instant, race_at: Option<Instant>) {
+        self.is_probe = true;
+        self.deadline = self.deadline.min(deadline_cap);
+        self.race_at = race_at;
+        self.fresh_after = None;
+    }
+}
+
+pub(super) struct BeatSpec {
+    pub(super) sent_at: Instant,
+    pub(super) deadline: Instant,
+    pub(super) is_probe: bool,
+    pub(super) race_at: Option<Instant>,
+    pub(super) fresh_after: Option<Instant>,
+}
+
 pub(super) enum Beat {
     Idle(Instant),
     Pending(PendingBeat),
 }
 
 impl Beat {
+    pub(super) fn send(
+        io: &ConnIo,
+        last_ts: &mut i64,
+        seq: &mut u64,
+        spec: BeatSpec,
+    ) -> Result<Self, SessionEnd> {
+        let (token_ts, hb_seq) = next_hb_token(last_ts, seq);
+        send_heartbeat(&io.heartbeat, token_ts, hb_seq)?;
+        Ok(Self::Pending(PendingBeat {
+            deadline: spec.deadline,
+            token_ts,
+            hb_seq,
+            sent_at: spec.sent_at,
+            progress_mark: io.last_write_progress().unwrap_or(spec.sent_at),
+            stalled_extended: false,
+            wired: false,
+            is_probe: spec.is_probe,
+            race_at: spec.race_at,
+            fresh_after: spec.fresh_after,
+        }))
+    }
     pub(super) fn is_probe(&self) -> bool {
         matches!(self, Self::Pending(p) if p.is_probe)
     }
 
     pub(super) fn is_wait_ack(&self) -> bool {
         matches!(self, Self::Pending(p) if !p.is_probe)
-    }
-}
-
-/// 收到确认的新下行帧时取消后台替代建连竞速（休眠唤醒当轮或滞留旧帧禁止撤防）。
-pub(super) fn disarm_probe_race(
-    beat: &mut Beat,
-    replacement: &mut Option<ReplacementTask>,
-    received_at: Instant,
-    allow_disarm: bool,
-) {
-    if !allow_disarm {
-        return;
-    }
-    if let Beat::Pending(p) = beat
-        && p.is_probe
-        && p.fresh_after.is_some_and(|guard| received_at <= guard)
-    {
-        return;
-    }
-    *replacement = None;
-    if let Beat::Pending(p) = beat
-        && p.is_probe
-    {
-        p.race_at = None;
     }
 }
 
@@ -198,35 +209,121 @@ pub(super) fn resumed(
         .is_ok_and(|wall| wall.saturating_sub(now.1.duration_since(last.1)) > interval)
 }
 
-/// 附着指令在发送时即预建帧槽。调用方超时退出后，RPC 和它的预留槽必须一起回收。
-pub(super) fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
-    pending.retain(|&id, waiter| {
-        if waiter.reply_tx.is_closed() {
-            frames.reject(hub, id);
-            return false;
-        }
-        true
-    });
-}
-
 pub(super) fn send_heartbeat(slot: &HeartbeatSlot, ts: i64, seq: u64) -> Result<(), SessionEnd> {
     let payload = serde_json::to_vec(&ClientFrame::Heartbeat { ts })
         .map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))?;
     slot.push(OutboundHeartbeat { seq, payload })
 }
 
-pub(super) fn send_rpc(
-    tx: &mpsc::Sender<OutboundRpc>,
-    frame: &ClientFrame,
-    deadline: Instant,
-) -> Result<(), SessionEnd> {
-    let payload =
-        serde_json::to_vec(frame).map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))?;
-    tx.try_send(OutboundRpc { payload, deadline })
-        .map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => {
-                SessionEnd::Lost("发送队列已满，链路疑似失活".into())
+/// 稳态循环持有的心跳、唤醒竞速与局域网探优状态。
+pub(super) struct ProbeState {
+    last_hb_ts: i64,
+    next_hb_seq: u64,
+    pub(super) beat: Beat,
+    pub(super) replacement: Option<ReplacementTask>,
+    pub(super) switchback_task: Option<ReplacementTask>,
+}
+
+impl ProbeState {
+    pub(super) fn new(connected_at: Instant) -> Self {
+        Self {
+            last_hb_ts: 0,
+            next_hb_seq: 0,
+            beat: Beat::Idle(connected_at),
+            replacement: None,
+            switchback_task: None,
+        }
+    }
+
+    /// 统一进入唤醒探活：`force_refresh` 为真（休眠唤醒）时无条件重发心跳并设置滞留帧防撤防基准；
+    /// 否则合并同一轮主动探活内的重复唤醒，并在存在未发出的在途常规心跳时直接复用其令牌。
+    pub(super) fn enter_wake_probe(
+        &mut self,
+        io: &ConnIo,
+        now: Instant,
+        probe_limit: Duration,
+        race_delay: Duration,
+        force_refresh: bool,
+    ) -> Result<(), SessionEnd> {
+        self.switchback_task = None;
+        if force_refresh {
+            self.replacement = None;
+        } else if let Beat::Pending(p) = &mut self.beat {
+            if p.is_probe {
+                if p.race_at.is_none() && self.replacement.is_none() {
+                    p.race_at = Some(now + race_delay);
+                }
+                return Ok(());
             }
-            mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
-        })
+            if io.hb_sent_at(p.hb_seq).is_none() {
+                p.promote_to_probe(now + probe_limit, Some(now + race_delay));
+                return Ok(());
+            }
+        }
+        let sent_at = Instant::now();
+        let next_deadline = if force_refresh {
+            sent_at + probe_limit
+        } else {
+            match self.beat {
+                Beat::Pending(p) if !p.is_probe => p.deadline.min(sent_at + probe_limit),
+                _ => sent_at + probe_limit,
+            }
+        };
+        self.send_beat(
+            io,
+            BeatSpec {
+                sent_at,
+                deadline: next_deadline,
+                is_probe: true,
+                race_at: Some(sent_at + race_delay),
+                fresh_after: force_refresh.then_some(sent_at),
+            },
+        )
+    }
+
+    pub(super) fn send_beat(&mut self, io: &ConnIo, spec: BeatSpec) -> Result<(), SessionEnd> {
+        self.beat = Beat::send(io, &mut self.last_hb_ts, &mut self.next_hb_seq, spec)?;
+        Ok(())
+    }
+
+    pub(super) fn ack_inbound(
+        &mut self,
+        received_at: Instant,
+        allow_disarm: bool,
+        next_idle: Instant,
+    ) {
+        disarm_probe_race(
+            &mut self.beat,
+            &mut self.replacement,
+            received_at,
+            allow_disarm,
+        );
+        if allow_disarm && self.beat.is_wait_ack() {
+            self.beat = Beat::Idle(next_idle);
+        }
+    }
+}
+
+/// 收到确认的新下行帧时取消后台替代建连竞速（休眠唤醒当轮或滞留旧帧禁止撤防）。
+pub(super) fn disarm_probe_race(
+    beat: &mut Beat,
+    replacement: &mut Option<ReplacementTask>,
+    received_at: Instant,
+    allow_disarm: bool,
+) {
+    if !allow_disarm {
+        return;
+    }
+    if let Beat::Pending(p) = beat
+        && p.is_probe
+        && p.fresh_after.is_some_and(|guard| received_at <= guard)
+    {
+        return;
+    }
+    *replacement = None;
+    if let Beat::Pending(p) = beat
+        && p.is_probe
+    {
+        p.race_at = None;
+    }
 }

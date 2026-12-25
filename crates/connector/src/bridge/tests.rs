@@ -63,7 +63,11 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
     );
     let patch: HubNetworkPatch = serde_json::from_value(json!({ "relayUrl": "" }))?;
     assert_eq!(patch.network_mode, None);
-    assert_eq!(patch.relay_url.as_deref(), Some(""));
+    assert_eq!(patch.relay_url, Some(Some(String::new())));
+    let clear_patch: HubNetworkPatch = serde_json::from_value(json!({ "relayUrl": null }))?;
+    assert_eq!(clear_patch.relay_url, Some(None));
+    let keep_patch: HubNetworkPatch = serde_json::from_value(json!({}))?;
+    assert_eq!(keep_patch.relay_url, None);
 
     let connected = ConnectionState::Connected {
         server: Box::new(ServerInfo {
@@ -110,14 +114,14 @@ impl Drop for TempDir {
     }
 }
 
-struct TempHubEnv {
+pub(super) struct TempHubEnv {
     _dir: TempDir,
-    store: Arc<FileHubStore>,
-    pool: Arc<HubPool>,
+    pub(super) store: Arc<FileHubStore>,
+    pub(super) pool: Arc<HubPool>,
 }
 
 impl TempHubEnv {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mesh-connector-{tag}-{}-{}",
             std::process::id(),
@@ -134,7 +138,7 @@ impl TempHubEnv {
         }
     }
 
-    fn save_hub(&self, id: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) fn save_hub(&self, id: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.store.save(&HubConfig {
             hub_id: id.into(),
             name: name.into(),
@@ -147,7 +151,7 @@ impl TempHubEnv {
         Ok(())
     }
 
-    async fn close_and_join(
+    pub(super) async fn close_and_join(
         self,
         task: tokio::task::JoinHandle<()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -159,7 +163,12 @@ impl TempHubEnv {
     }
 }
 
-fn connected_state(id: &str, name: &str, latest_seq: u64, latency_ms: u64) -> ConnectionState {
+pub(super) fn connected_state(
+    id: &str,
+    name: &str,
+    latest_seq: u64,
+    latency_ms: u64,
+) -> ConnectionState {
     ConnectionState::Connected {
         server: Box::new(ServerInfo {
             node_id: id.into(),
@@ -177,7 +186,7 @@ fn connected_state(id: &str, name: &str, latest_seq: u64, latency_ms: u64) -> Co
     }
 }
 
-async fn spawn_forwarder(
+pub(super) async fn spawn_forwarder(
     env: &TempHubEnv,
 ) -> (
     tokio::sync::mpsc::UnboundedReceiver<BridgeEventDto>,
@@ -201,6 +210,9 @@ async fn run_event_forwarder_syncs_changed_hub_name_to_store()
 -> Result<(), Box<dyn std::error::Error>> {
     let env = TempHubEnv::new("name-sync-test");
     env.save_hub("h1", "旧名称")?;
+    let _slot = env
+        .pool
+        .insert_test_slot("h1", connected_state("h1", "新名称", 1, 1));
     let (mut out_rx, task) = spawn_forwarder(&env).await;
     env.pool
         .send_test_state("h1", connected_state("h1", "新名称", 1, 1));
@@ -315,4 +327,192 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
 
     env.pool.remove_test_slot("hub-live");
     env.close_and_join(task).await
+}
+
+#[tokio::test]
+async fn send_command_rename_is_not_overwritten_by_stale_forwarder_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mesh_protocol::{HubSettings, ServerFrame};
+    use mesh_transport::{LanListener, Listener, NoiseKeypair};
+
+    let env = TempHubEnv::new("rename-order-test");
+    let keys = Arc::new(NoiseKeypair::generate()?);
+    let key_b64 = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await?;
+    let ws_url = format!("ws://{}", listener.local_addr());
+    let hub_cfg = HubConfig {
+        hub_id: "h1".into(),
+        name: "初始名".into(),
+        lan_urls: vec![ws_url],
+        relay_url: None,
+        hub_pub_key: Some(key_b64),
+        token: Some("tok-1".into()),
+        network_mode: NetworkMode::LanOnly,
+    };
+    env.store.save(&hub_cfg)?;
+
+    let server_task = tokio::spawn(async move {
+        let Ok(ch) = listener.accept().await else {
+            return;
+        };
+        let Ok(Some(_)) = ch.recv().await else {
+            return;
+        };
+        let welcome = ServerFrame::Welcome {
+            protocol_version: mesh_protocol::PROTOCOL_VERSION,
+            server: ServerInfo {
+                node_id: "h1".into(),
+                name: "旧名称".into(),
+                version: "0.7.5".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            },
+            latest_seq: 1,
+            link: None,
+        };
+        let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
+        while let Ok(Some(bytes)) = ch.recv().await {
+            let Ok(frame) = serde_json::from_slice::<mesh_protocol::ClientFrame>(&bytes) else {
+                break;
+            };
+            match frame {
+                mesh_protocol::ClientFrame::Heartbeat { ts } => {
+                    let ack = ServerFrame::HeartbeatAck { ts };
+                    let _ = ch.send(serde_json::to_vec(&ack).unwrap()).await;
+                }
+                mesh_protocol::ClientFrame::Request { id, .. } => {
+                    let resp = ServerFrame::Response {
+                        id,
+                        result: mesh_protocol::RpcResult::Ok(Box::new(Reply::HubSettings(
+                            HubSettings {
+                                name: "最新名称".into(),
+                                idle_minutes: 30,
+                                delegated_models: Default::default(),
+                                relay_url: None,
+                                auto_compact: Default::default(),
+                                browser_mcp_enabled: true,
+                                model_prefs: Default::default(),
+                            },
+                        ))),
+                    };
+                    let _ = ch.send(serde_json::to_vec(&resp).unwrap()).await;
+                }
+                mesh_protocol::ClientFrame::Hello { .. } => {}
+            }
+        }
+    });
+
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
+    // 先启动转发器，再连接并立刻通过 send_command 改名，验证旧 Welcome 状态帧绝不覆盖新名称。
+    let (mut out_rx, forwarder) = spawn_forwarder(&env).await;
+    client.connect("h1").await?;
+    let reply = client.send_command("h1", Command::GetHubSettings).await?;
+    assert!(matches!(reply, Reply::HubSettings(ref s) if s.name == "最新名称"));
+
+    // 消费完事件流并再次注入旧名称 StateChanged（模拟滞后旧帧），存储名称必须保持「最新名称」。
+    env.pool
+        .send_test_state("h1", connected_state("h1", "旧名称", 1, 1));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = out_rx.recv().await {
+            if matches!(
+                ev,
+                BridgeEventDto::StateChanged {
+                    connection: ConnectionState::Connected {
+                        latency_ms: Some(1),
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await?;
+    tokio::task::yield_now().await;
+    assert_eq!(env.store.list()?[0].name, "最新名称");
+
+    client.disconnect("h1").await?;
+    drop(client);
+    server_task.abort();
+    env.close_and_join(forwarder).await
+}
+
+#[tokio::test]
+async fn pair_hub_stops_stale_non_connected_slot_before_saving()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mesh_protocol::{ClientFrame, RpcResult, ServerFrame};
+    use mesh_transport::{LanListener, Listener, NoiseKeypair, PairingPayload};
+
+    let env = TempHubEnv::new("pair-stop-stale");
+    let keys = Arc::new(NoiseKeypair::generate()?);
+    let key_b64 = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await?;
+    let addr = listener.local_addr().to_string();
+
+    // 先预插一个同 hub_id 的非 Connected 旧槽位（模拟旧凭证重连中）。
+    let _stale_rx = env
+        .pool
+        .insert_test_slot("h-pair", ConnectionState::Reconnecting { attempt: 3 });
+
+    let code = PairingPayload {
+        version: 1,
+        node_id: "h-pair".into(),
+        name: "重配主机".into(),
+        hub_pub_key: key_b64,
+        lan_addrs: vec![addr],
+        relay_url: None,
+        secret: "sec".into(),
+        expires_at: i64::MAX,
+    }
+    .encode()?;
+
+    let server_task = tokio::spawn(async move {
+        let Ok(ch) = listener.accept().await else {
+            return;
+        };
+        let Ok(Some(_)) = ch.recv().await else {
+            return;
+        };
+        let welcome = ServerFrame::Welcome {
+            protocol_version: mesh_protocol::PROTOCOL_VERSION,
+            server: ServerInfo {
+                node_id: "h-pair".into(),
+                name: "重配主机".into(),
+                version: "0.7.5".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            },
+            latest_seq: 0,
+            link: None,
+        };
+        let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
+        if let Ok(Some(bytes)) = ch.recv().await
+            && let Ok(ClientFrame::Request { id, .. }) = serde_json::from_slice(&bytes)
+        {
+            let resp = ServerFrame::Response {
+                id,
+                result: RpcResult::Ok(Box::new(Reply::Paired {
+                    token: "fresh-tok".into(),
+                })),
+            };
+            let _ = ch.send(serde_json::to_vec(&resp).unwrap()).await;
+        }
+    });
+
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
+    let entry = client
+        .pair_hub(&code, Some("我的 Mac"), || "fallback".into())
+        .await?;
+    assert_eq!(entry.hub_id, "h-pair");
+    assert!(
+        env.pool.state("h-pair").await.is_none(),
+        "重配落盘前必须停掉同 hub_id 非 Connected 旧槽位"
+    );
+    assert_eq!(env.store.list()?[0].token.as_deref(), Some("fresh-tok"));
+
+    let _ = server_task.await;
+    Ok(())
 }

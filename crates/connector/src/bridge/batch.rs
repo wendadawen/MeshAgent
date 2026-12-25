@@ -1,5 +1,6 @@
 //! 只合并同 Hub 连续的数据事件。任何控制、跨 Hub、滞后都留作下一次单独处理。
 use super::{BridgeEventDto, HubEvent};
+use crate::pool::StampedHubEvent;
 use mesh_protocol::{Event, EventEnvelope};
 use std::time::Duration;
 use tokio::sync::broadcast::{
@@ -45,20 +46,25 @@ fn charge(env: &EventEnvelope) -> Option<usize> {
 }
 
 pub(super) struct BridgeInput {
-    rx: Receiver<HubEvent>,
-    staged: Option<Result<HubEvent, RecvError>>,
+    rx: Receiver<StampedHubEvent>,
+    staged: Option<Result<StampedHubEvent, RecvError>>,
 }
 impl BridgeInput {
-    pub fn new(rx: Receiver<HubEvent>) -> Self {
+    pub fn new(rx: Receiver<StampedHubEvent>) -> Self {
         Self { rx, staged: None }
     }
-    pub async fn recv(&mut self) -> Result<HubEvent, RecvError> {
+    pub async fn recv(&mut self) -> Result<StampedHubEvent, RecvError> {
         if let Some(next) = self.staged.take() {
             return next;
         }
         self.rx.recv().await
     }
-    pub async fn batch(&mut self, hub_id: String, first: EventEnvelope) -> BridgeEventDto {
+    pub async fn batch(
+        &mut self,
+        hub_id: String,
+        slot_gen: u64,
+        first: EventEnvelope,
+    ) -> BridgeEventDto {
         if first.seq == 0 {
             return BridgeEventDto::Envelope {
                 hub_id,
@@ -82,15 +88,23 @@ impl BridgeInput {
                 }
                 Err(TryRecvError::Empty) => break,
             };
-            if let Ok(HubEvent::Envelope {
-                hub_id: id,
-                envelope,
+            if let Ok(StampedHubEvent {
+                slot_gen: next_gen,
+                event:
+                    HubEvent::Envelope {
+                        hub_id: id,
+                        envelope,
+                    },
             }) = &next
+                && *next_gen == slot_gen
                 && *id == hub_id
                 && envelopes.last().is_some_and(|tail| envelope.seq > tail.seq)
                 && let Some(cost) = charge(envelope)
                 && bytes + cost <= MAX_BYTES
-                && let Ok(HubEvent::Envelope { envelope, .. }) = next
+                && let Ok(StampedHubEvent {
+                    event: HubEvent::Envelope { envelope, .. },
+                    ..
+                }) = next
             {
                 bytes += cost;
                 envelopes.push(envelope);
@@ -118,17 +132,24 @@ mod tests {
             event: Event::TextDelta { text: "字".into() },
         }
     }
-    fn event(hub: &str, envelope: EventEnvelope) -> HubEvent {
-        HubEvent::Envelope {
-            hub_id: hub.into(),
-            envelope,
+    fn event(hub: &str, envelope: EventEnvelope) -> StampedHubEvent {
+        StampedHubEvent {
+            slot_gen: 1,
+            event: HubEvent::Envelope {
+                hub_id: hub.into(),
+                envelope,
+            },
         }
     }
     async fn take(input: &mut BridgeInput) -> (String, Vec<EventEnvelope>) {
-        let HubEvent::Envelope { hub_id, envelope } = input.recv().await.unwrap() else {
+        let StampedHubEvent {
+            slot_gen,
+            event: HubEvent::Envelope { hub_id, envelope },
+        } = input.recv().await.unwrap()
+        else {
             unreachable!()
         };
-        let batch = input.batch(hub_id, envelope).await;
+        let batch = input.batch(hub_id, slot_gen, envelope).await;
         let json = serde_json::to_value(&batch).unwrap();
         assert_eq!(json["kind"], "envelope_batch");
         assert!(json["hubId"].is_string());
@@ -152,9 +173,12 @@ mod tests {
             tx.send(event("a", e)).unwrap();
         }
         tx.send(event("b", env(1))).unwrap();
-        tx.send(HubEvent::StateChanged {
-            hub_id: "b".into(),
-            state: ConnectionState::Connecting,
+        tx.send(StampedHubEvent {
+            slot_gen: 1,
+            event: HubEvent::StateChanged {
+                hub_id: "b".into(),
+                state: ConnectionState::Connecting,
+            },
         })
         .unwrap();
         assert_eq!(take(&mut input).await, ("a".into(), vec![env(1), env(2)]));
@@ -163,7 +187,10 @@ mod tests {
         assert_eq!(take(&mut input).await, ("b".into(), vec![env(1)]));
         assert!(matches!(
             input.recv().await,
-            Ok(HubEvent::StateChanged { .. })
+            Ok(StampedHubEvent {
+                event: HubEvent::StateChanged { .. },
+                ..
+            })
         ));
     }
     #[tokio::test]
@@ -176,9 +203,13 @@ mod tests {
         assert_eq!(take(&mut input).await.1, vec![env(7), env(9)]);
         assert_eq!(take(&mut input).await.1, vec![env(9)]);
         assert_eq!(take(&mut input).await.1, vec![env(2)]);
-        assert!(
-            matches!(input.recv().await, Ok(HubEvent::Envelope { envelope, .. }) if envelope.seq == 0)
-        );
+        assert!(matches!(
+            input.recv().await,
+            Ok(StampedHubEvent {
+                event: HubEvent::Envelope { envelope, .. },
+                ..
+            }) if envelope.seq == 0
+        ));
         assert_eq!(take(&mut input).await.1, vec![env(3)]);
     }
 
@@ -202,7 +233,7 @@ mod tests {
         for seq in 40..=105 {
             tx.send(event("a", env(seq))).unwrap();
         }
-        let out = input.batch("a".into(), env(39)).await;
+        let out = input.batch("a".into(), 1, env(39)).await;
         assert!(matches!(out,BridgeEventDto::EnvelopeBatch {envelopes,..} if envelopes==[env(39)]));
         assert!(matches!(input.recv().await, Err(RecvError::Lagged(2))));
         assert_eq!(take(&mut input).await.1[0].seq, 42);

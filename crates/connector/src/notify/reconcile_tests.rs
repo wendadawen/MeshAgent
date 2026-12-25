@@ -12,7 +12,10 @@ use crate::pool::HubPool;
 use crate::traits::{ConnectionState, ConnectionVia};
 
 use super::tests::finish;
-use super::{NotificationPayload, NotifyEngine, apply_connection_state, run_notify_consumer};
+use super::{
+    ConnectionAction, NotificationPayload, NotifyEngine, apply_connection_state,
+    run_notify_consumer,
+};
 
 pub(super) fn connected(latest_seq: u64) -> ConnectionState {
     ConnectionState::Connected {
@@ -104,22 +107,22 @@ pub(super) async fn shutdown_consumer(
 fn reconcile_pending_preserves_catchup_until_and_apply_state_signals_reset() {
     let engine = NotifyEngine::new();
     let mut connected_hubs = HashSet::new();
-    assert!(apply_connection_state(
-        &mut connected_hubs,
-        &engine,
-        "h1",
-        &connected(50),
-    ));
+    assert_eq!(
+        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(50)),
+        ConnectionAction::Jumped {
+            became_connected: true
+        }
+    );
     // 稳态心跳同序号不触发重置或中止。
-    assert!(!apply_connection_state(
-        &mut connected_hubs,
-        &engine,
-        "h1",
-        &connected(50),
-    ));
+    assert_eq!(
+        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(50)),
+        ConnectionAction::Connected {
+            became_connected: false
+        }
+    );
     // reconcile_pending 返回后必须保留 catchup_until=50，补齐期历史 TurnFinished 仍被抑制。
-    assert!(engine.reconcile_pending("h1", &[], &[]).0.is_none());
-    let suppressed = engine.process_envelope(
+    assert!(engine.reconcile_pending("h1", None, &[], &[]).0.is_none());
+    let (suppressed, _) = engine.process_envelope(
         "h1",
         &EventEnvelope {
             seq: 20,
@@ -140,7 +143,7 @@ fn reconcile_pending_preserves_catchup_until_and_apply_state_signals_reset() {
             event: finish("t-edge", true, false, None),
         },
     );
-    let live = engine.process_envelope(
+    let (live, _) = engine.process_envelope(
         "h1",
         &EventEnvelope {
             seq: 51,
@@ -152,13 +155,11 @@ fn reconcile_pending_preserves_catchup_until_and_apply_state_signals_reset() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].body, "已完成");
 
-    // 清库重置（序号回退）必须返回 true 以中止旧对账任务。
-    assert!(apply_connection_state(
-        &mut connected_hubs,
-        &engine,
-        "h1",
-        &connected(2),
-    ));
+    // 清库重置（序号回退）必须返回 Reset 以中止旧对账任务并清除待对账标记。
+    assert_eq!(
+        apply_connection_state(&mut connected_hubs, &engine, "h1", &connected(2)),
+        ConnectionAction::Reset
+    );
 }
 
 #[tokio::test]
@@ -204,7 +205,7 @@ fn deferred_question_suppresses_done_and_ring_protects_decision_slots() {
     let _ = engine.take_pending();
 
     // 1. 收到异步提问后发出「等待回答」通知，紧随其后的正常回合完成必须被抑制，绝不覆盖提问。
-    let q_notes = engine.process_envelope(
+    let (q_notes, _) = engine.process_envelope(
         "h1",
         &env(1, Some("s1"), question("q-def", "s1", false, true)),
     );
@@ -213,7 +214,7 @@ fn deferred_question_suppresses_done_and_ring_protects_decision_slots() {
     let q_target = q_notes[0].target.clone().expect("提问定位目标");
     let (q_id, _) = engine.register_sent_target(q_target.clone());
 
-    let done_while_pending =
+    let (done_while_pending, _) =
         engine.process_envelope("h1", &env(2, Some("s1"), finish("t1", true, false, None)));
     assert!(
         done_while_pending.is_empty(),
@@ -249,7 +250,7 @@ fn deferred_question_suppresses_done_and_ring_protects_decision_slots() {
             },
         ),
     );
-    let done_after =
+    let (done_after, _) =
         engine.process_envelope("h1", &env(4, Some("s1"), finish("t2", true, false, None)));
     assert_eq!(done_after.len(), 1);
     assert_eq!(done_after[0].body, "已完成");
@@ -369,4 +370,168 @@ async fn stream_lagged_reconcile_marks_vanished_requests_resolved_and_dismisses(
     assert_eq!(done_note.body, "已完成");
 
     shutdown_consumer(pool, &["h-sync"], task).await;
+}
+
+#[test]
+fn reconcile_pending_guards_resolved_deferred_and_protects_post_snapshot_live_requests() {
+    use super::TAP_ACTION_ID;
+    use super::tests::{approval, env, question};
+    use mesh_protocol::{DecisionActor, Event};
+
+    let engine = NotifyEngine::new();
+    let _ = engine.take_pending();
+    engine.on_stream_resync("h1", 20);
+    let snapshot_seq = engine.reconcile_watermark("h1");
+    assert_eq!(snapshot_seq, 20);
+
+    // 在途 ListPending 发出后，seq=21 解决旧异步提问 q-resolved，seq=22/23 收到全新实时审批与异步提问。
+    let _ = engine.process_envelope(
+        "h1",
+        &env(
+            21,
+            Some("s-old"),
+            Event::QuestionResolved {
+                question_id: "q-resolved".into(),
+                answer: "ok".into(),
+                resolved_by: DecisionActor::Human,
+            },
+        ),
+    );
+    let (ap_notes, _) = engine.process_envelope(
+        "h1",
+        &env(22, Some("s-ap"), approval("a-fresh", "s-ap", "Edit", None)),
+    );
+    let ap_id = engine
+        .register_sent_target(ap_notes[0].target.clone().expect("ap target"))
+        .0;
+    let (q_notes, _) = engine.process_envelope(
+        "h1",
+        &env(23, Some("s-q"), question("q-fresh", "s-q", false, true)),
+    );
+    let q_id = engine
+        .register_sent_target(q_notes[0].target.clone().expect("q target"))
+        .0;
+
+    // 迟到的 ListPending 快照仍含已解决的 q-resolved，且不含快照后新到的 a-fresh / q-fresh。
+    let mut stale_q = question_req("q-resolved", "s-old", 10);
+    stale_q.deferred = true;
+    let (payload, dismiss_ids) =
+        engine.reconcile_pending("h1", Some(snapshot_seq), &[], &[stale_q]);
+    assert!(payload.is_none(), "已解决的旧提问不得被旧快照复活弹窗");
+    assert!(
+        !dismiss_ids.contains(&ap_id) && !dismiss_ids.contains(&q_id),
+        "快照后新到的实时审批与提问绝不能被误撤"
+    );
+
+    // 1. q-resolved 不得被写回 active_deferred_questions，s-old 后续完工应正常通知。
+    let (old_done, _) = engine.process_envelope(
+        "h1",
+        &env(24, Some("s-old"), finish("t-old", true, false, None)),
+    );
+    assert_eq!(old_done.len(), 1);
+    assert_eq!(old_done[0].body, "已完成");
+
+    // 2. q-fresh 必须仍留在 active_deferred_questions 中继续抑制 Done 覆盖提问。
+    let (q_done, _) = engine.process_envelope(
+        "h1",
+        &env(25, Some("s-q"), finish("t-q", true, false, None)),
+    );
+    assert!(q_done.is_empty(), "快照后新到的异步提问不得被清除");
+
+    // 3. a-fresh 不得被误标为 resolved，点击仍保留完整 request_id。
+    let clicked = engine
+        .resolve_click(TAP_ACTION_ID, Some(ap_id), |_| true)
+        .expect("a-fresh 仍可点击");
+    assert_eq!(clicked.request_id.as_deref(), Some("a-fresh"));
+}
+
+#[tokio::test]
+async fn consumer_skips_ghost_notifications_after_hub_removed() {
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let _ = pool.insert_test_slot("h-ghost", connected(1));
+    let _ = pool.insert_test_slot("h-alive", connected(1));
+    let engine = Arc::new(NotifyEngine::new());
+    let (mut seen_rx, task) = spawn_consumer(&pool, &engine).await;
+
+    // 模拟删除 Hub 后广播缓冲中仍滞留的旧 Envelope：消费者核验槽位已消失后必须丢弃。
+    pool.remove_test_slot("h-ghost");
+    pool.send_test_envelope(
+        "h-ghost",
+        2,
+        Some("s1"),
+        finish("t-ghost", true, false, None),
+    );
+    pool.send_test_envelope(
+        "h-alive",
+        2,
+        Some("s1"),
+        finish("t-alive", true, false, None),
+    );
+
+    let got = recv_note(&mut seen_rx, "应仅收到存活 Hub 的通知").await;
+    assert_eq!(
+        got.target.as_ref().map(|t| t.hub_id.as_str()),
+        Some("h-alive")
+    );
+    assert!(seen_rx.try_recv().is_err());
+    shutdown_consumer(pool, &["h-alive"], task).await;
+}
+
+#[test]
+fn preserves_pending_across_interrupted_catchup_lag_and_watermark_guards_dismissals() {
+    use super::tests::{approval, env, note, question, send};
+    use super::{NotifyTarget, NotifyTargetKind};
+    use mesh_protocol::{ApprovalDecision, Event};
+
+    let n = NotifyEngine::new();
+    n.on_connected("h1", 30);
+    assert!(send(&n, "h1", 15, Some("s1"), approval("a1", "s1", "Bash", None)).is_empty());
+    n.on_connected("h1", 40);
+    assert!(send(&n, "h1", 25, Some("s2"), question("q1", "s2", false, false)).is_empty());
+    assert_eq!(
+        n.drain_catchups()
+            .into_iter()
+            .map(|p| (p.title, p.body))
+            .collect::<Vec<_>>(),
+        vec![note("MeshAgent", "有 2 条待处理的审批或提问")]
+    );
+    assert!(n.drain_catchups().is_empty());
+    for seq in [35, 40] {
+        assert!(send(&n, "h1", seq, Some("s3"), finish("old", true, false, None)).is_empty());
+    }
+    assert_eq!(
+        send(&n, "h1", 41, Some("s3"), finish("new", true, false, None)),
+        vec![note("MeshAgent", "已完成")]
+    );
+
+    // 历史低序号或 seq=0 的撤回事件绝不能误撤新展示的通知。
+    let (fresh_id, _) = n.register_sent_target(
+        NotifyTarget::new(
+            "h1",
+            Some("s3"),
+            NotifyTargetKind::Approval,
+            None,
+            Some("a-new"),
+        )
+        .expect("target"),
+    );
+    let stale_turn = env(41, Some("s3"), finish("t-old", false, false, None));
+    assert!(n.process_envelope("h1", &stale_turn).1.is_empty());
+    let zero_seq = env(
+        0,
+        Some("s3"),
+        Event::ApprovalResolved {
+            approval_id: "a-new".into(),
+            decision: ApprovalDecision::Allow,
+        },
+    );
+    assert!(n.process_envelope("h1", &zero_seq).1.is_empty());
+    assert_eq!(n.dismiss_session("h1", "s3"), vec![fresh_id]);
+
+    // 首次连接有历史 latest_seq 但无回放，直接收到 seq > target_seq 时实时事件正常触发。
+    n.on_connected("h2", 50);
+    assert_eq!(
+        send(&n, "h2", 51, Some("s1"), finish("t1", true, false, None)),
+        vec![note("MeshAgent", "已完成")]
+    );
 }

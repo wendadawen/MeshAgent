@@ -19,7 +19,7 @@ use std::time::Duration;
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use mesh_transport::Dialer;
 use mesh_transport::shared::jitter_backoff;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -135,10 +135,11 @@ pub(crate) struct PendingRpc {
 pub(crate) struct ConnArgs {
     pub config: HubConfig,
     pub dialer: Arc<dyn Dialer>,
-    pub events_tx: broadcast::Sender<HubEvent>,
+    pub events_tx: crate::pool::EventBus,
     pub frames: Arc<crate::frames::FrameSlots>,
     pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
+    pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     pub conn_gen: u64,
     pub initial_seq: u64,
     pub initial_synced: bool,
@@ -283,27 +284,98 @@ impl ConnMachine {
         &self.args.config.hub_id
     }
 
-    fn save_cursor(&self) {
-        if let Ok(mut map) = self.args.cursors.lock() {
-            map.insert(self.hub_id().to_owned(), (self.last_seq, self.synced));
-        }
-    }
-
-    fn publish(&self, state: ConnectionState) {
-        let is_current = self
+    pub(super) fn is_current(&self) -> bool {
+        let gens = self
             .args
             .active_gens
             .lock()
-            .map(|m| m.get(self.hub_id()).copied() == Some(self.args.conn_gen))
-            .unwrap_or(true);
-        if !is_current {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gens.get(self.hub_id()).copied() == Some(self.args.conn_gen)
+    }
+
+    pub(super) fn save_cursor(&self) {
+        if !self.is_current() {
+            return;
+        }
+        let mut map = self
+            .args
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(self.hub_id().to_owned(), (self.last_seq, self.synced));
+    }
+
+    /// 锁序严格固定为 `active_gens -> hub_names`，消除代际校验与名称写入间的 TOCTOU。
+    pub(super) fn record_hub_name(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let gens = self
+            .args
+            .active_gens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gens.get(self.hub_id()).copied() != Some(self.args.conn_gen) {
+            return;
+        }
+        let rev = crate::store::next_name_rev();
+        let mut map = self
+            .args
+            .hub_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(self.hub_id().to_owned(), (rev, trimmed.to_owned()));
+    }
+
+    /// 仅当 `hub_names` 当前修订号仍等于 `expected_rev` 时才写入新名称（防切链旧 `Welcome` 覆写并发改名）。
+    pub(super) fn record_hub_name_if_rev(&self, name: &str, expected_rev: Option<u64>) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let gens = self
+            .args
+            .active_gens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gens.get(self.hub_id()).copied() != Some(self.args.conn_gen) {
+            return false;
+        }
+        let mut map = self
+            .args
+            .hub_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(self.hub_id()).map(|(rev, _)| *rev) != expected_rev {
+            return false;
+        }
+        let rev = crate::store::next_name_rev();
+        map.insert(self.hub_id().to_owned(), (rev, trimmed.to_owned()));
+        true
+    }
+
+    pub(super) fn current_hub_name(&self) -> Option<String> {
+        self.args
+            .hub_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(self.hub_id())
+            .map(|(_, name)| name.clone())
+    }
+
+    fn publish(&self, state: ConnectionState) {
+        if !self.is_current() {
             return;
         }
         let _ = self.state_tx.send((state.clone(), self.session_seq));
-        let _ = self.args.events_tx.send(HubEvent::StateChanged {
-            hub_id: self.hub_id().to_owned(),
-            state,
-        });
+        self.args.events_tx.send(
+            self.args.conn_gen,
+            HubEvent::StateChanged {
+                hub_id: self.hub_id().to_owned(),
+                state,
+            },
+        );
     }
 
     fn fail_queued(&mut self) {

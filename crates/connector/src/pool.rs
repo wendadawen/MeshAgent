@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use mesh_protocol::{Command, Reply};
-use mesh_transport::{Dialer, MeshDialer, PairingPayload, decode_public_key, lan_url};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
+use mesh_transport::{Dialer, MeshDialer, PairingPayload, lan_url};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -17,6 +17,46 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEntry, HubEve
 
 /// 广播事件通道容量（缓冲重连补齐与瞬时突发流量，降低订阅方触发 `Lagged` 的概率）。
 const EVENTS_BROADCAST_CAP: usize = 4096;
+
+/// 附带连接槽位代际号的内部事件包：供桥接与通知消费者按 `active_gens` 彻底隔离删除后同 `hub_id` 重配的积压旧帧。
+#[derive(Debug, Clone)]
+pub(crate) struct StampedHubEvent {
+    pub(crate) slot_gen: u64,
+    pub(crate) event: HubEvent,
+}
+
+/// 统一事件总线：内部消费者订阅带 `slot_gen` 的事件流；无外部 `subscribe()` 订阅者时零克隆。
+#[derive(Clone)]
+pub(crate) struct EventBus {
+    stamped: broadcast::Sender<StampedHubEvent>,
+    public: broadcast::Sender<HubEvent>,
+}
+
+impl EventBus {
+    pub(crate) fn new(cap: usize) -> Self {
+        let (stamped, _) = broadcast::channel(cap);
+        let (public, _) = broadcast::channel(cap);
+        Self { stamped, public }
+    }
+
+    pub(crate) fn send(&self, slot_gen: u64, event: HubEvent) {
+        if self.public.receiver_count() > 0 {
+            let _ = self.public.send(event.clone());
+        }
+        let _ = self.stamped.send(StampedHubEvent { slot_gen, event });
+    }
+
+    pub(crate) fn subscribe_public(&self) -> broadcast::Receiver<HubEvent> {
+        self.public.subscribe()
+    }
+
+    pub(crate) fn subscribe_stamped(&self) -> broadcast::Receiver<StampedHubEvent> {
+        self.stamped.subscribe()
+    }
+}
+
+#[cfg(test)]
+type TestStateTx = Arc<watch::Sender<(ConnectionState, u64)>>;
 
 struct HubSlot {
     config: HubConfig,
@@ -30,15 +70,19 @@ struct HubSlot {
 /// Link 原生端共享的多 Hub 连接池。
 pub struct HubPool {
     dialer: Arc<dyn Dialer>,
-    events_tx: broadcast::Sender<HubEvent>,
+    events_tx: EventBus,
     pub(crate) frames: Arc<crate::frames::FrameSlots>,
     hubs: StdMutex<HashMap<String, HubSlot>>,
     /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
     cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     /// 每个槽位当前生效的连接代际号，抑制并发重连时旧连接迟到的 `Disconnected` 事件。
     active_gens: Arc<StdMutex<HashMap<String, u64>>>,
+    /// 各 Hub 在底层连接上观测到的最新名称与单调修订号，统一裁决事件转发与 RPC 改名顺序。
+    hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     next_gen: AtomicU64,
     slot_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    #[cfg(test)]
+    test_state_txs: StdMutex<HashMap<String, TestStateTx>>,
     timing: ConnTiming,
 }
 
@@ -53,16 +97,18 @@ impl HubPool {
     }
 
     pub(crate) fn with_timing(dialer: Arc<dyn Dialer>, timing: ConnTiming) -> Self {
-        let (events_tx, _) = broadcast::channel(EVENTS_BROADCAST_CAP);
         Self {
             dialer,
-            events_tx,
+            events_tx: EventBus::new(EVENTS_BROADCAST_CAP),
             frames: Arc::default(),
             hubs: StdMutex::new(HashMap::new()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::new())),
+            hub_names: Arc::new(StdMutex::new(HashMap::new())),
             next_gen: AtomicU64::new(1),
             slot_locks: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_state_txs: StdMutex::new(HashMap::new()),
             timing,
         }
     }
@@ -75,14 +121,12 @@ impl HubPool {
             self.state(&payload.node_id).await,
             Some(ConnectionState::Connected { .. })
         ) {
-            return Err(ConnectorError::Transport(
-                "已连接该 Hub，无需重复配对".into(),
-            ));
+            return Err(ConnectorError::Remote(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "已连接该 Hub，无需重复配对",
+            )));
         }
         let pub_key = payload.hub_pub_key.trim().to_owned();
-        decode_public_key(&pub_key).map_err(|err| {
-            ConnectorError::InvalidPairingCode(format!("配对码中的 Hub 公钥无效: {err}"))
-        })?;
         let sanitized_relay = match payload.relay_url.as_deref() {
             Some(raw) => normalize_relay_url(raw).map_err(|err| {
                 ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
@@ -107,7 +151,7 @@ impl HubPool {
         )
         .await
         .map_err(|err| match err {
-            ConnectorError::Disconnected(_) | ConnectorError::Timeout(_) => {
+            ConnectorError::Timeout(_) => {
                 let mut targets = hub.lan_urls.clone();
                 if let Some(r) = &hub.relay_url {
                     targets.push(r.clone());
@@ -203,6 +247,7 @@ impl HubPool {
             frames: Arc::clone(&self.frames),
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
+            hub_names: Arc::clone(&self.hub_names),
             conn_gen,
             initial_seq,
             initial_synced,
@@ -252,8 +297,40 @@ impl HubPool {
             .map(|slot| slot.state_rx.borrow().0.clone())
     }
 
+    /// 判断指定 Hub 当前是否仍在连接池中存活（用于通知投递前过滤已移除/断开 Hub 的滞留事件）。
+    pub(crate) fn has_slot(&self, hub_id: &str) -> bool {
+        lock(&self.hubs).contains_key(hub_id)
+    }
+
+    /// 读取指定 Hub 当前存活槽位的代际号。
+    pub(crate) fn active_slot_gen(&self, hub_id: &str) -> Option<u64> {
+        lock(&self.active_gens).get(hub_id).copied()
+    }
+
+    /// 校验事件携带的 `slot_gen` 是否归属当前存活槽位：
+    /// - `Disconnected` 仅在槽位已彻底移除或代际匹配时放行；
+    /// - 其余事件必须严格匹配当前存活槽位代际，防止删除后同 `hub_id` 重配被积压旧帧污染。
+    pub(crate) fn is_event_current(
+        &self,
+        hub_id: &str,
+        slot_gen: u64,
+        is_disconnected: bool,
+    ) -> bool {
+        let active = self.active_slot_gen(hub_id);
+        if is_disconnected {
+            active.is_none() || active == Some(slot_gen)
+        } else {
+            slot_gen != 0 && active == Some(slot_gen)
+        }
+    }
+
+    /// 读取底层连接最近一次按线序观测到的 Hub 名称及其单调修订号。
+    pub(crate) fn latest_hub_name(&self, hub_id: &str) -> Option<(u64, String)> {
+        lock(&self.hub_names).get(hub_id).cloned()
+    }
+
     /// 原子快照当前连接池中全部 Hub 的最新连接状态，供订阅端在广播 `Lagged` 后对账。
-    pub fn snapshot_states(&self) -> Vec<(String, ConnectionState)> {
+    pub(crate) fn snapshot_states(&self) -> Vec<(String, ConnectionState)> {
         lock(&self.hubs)
             .iter()
             .map(|(hub_id, slot)| (hub_id.clone(), slot.state_rx.borrow().0.clone()))
@@ -297,13 +374,20 @@ impl HubPool {
 
     /// 订阅全部 Hub 的可靠事件和连接状态；高频网页画面仅由桥接转发器消费。
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
-        self.events_tx.subscribe()
+        self.events_tx.subscribe_public()
+    }
+
+    /// 供连接层内部消费者（桥接转发、通知引擎）订阅携带槽位代际的事件流。
+    pub(crate) fn subscribe_stamped(&self) -> broadcast::Receiver<StampedHubEvent> {
+        self.events_tx.subscribe_stamped()
     }
 
     pub(crate) async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
-        if clear_cursor {
-            lock(&self.active_gens).remove(hub_id);
-        }
+        let old_gen = if clear_cursor {
+            lock(&self.active_gens).remove(hub_id).unwrap_or(0)
+        } else {
+            0
+        };
         let slot = lock(&self.hubs).remove(hub_id);
         let existed = slot.is_some();
         if let Some(mut slot) = slot {
@@ -320,11 +404,15 @@ impl HubPool {
         // 旧任务不再写游标后才清除；新槽位必须等本 Hub 生命周期锁释放后才能注册。
         if clear_cursor {
             lock(&self.cursors).remove(hub_id);
+            lock(&self.hub_names).remove(hub_id);
             if existed {
-                let _ = self.events_tx.send(HubEvent::StateChanged {
-                    hub_id: hub_id.to_owned(),
-                    state: ConnectionState::Disconnected { reason: None },
-                });
+                self.events_tx.send(
+                    old_gen,
+                    HubEvent::StateChanged {
+                        hub_id: hub_id.to_owned(),
+                        state: ConnectionState::Disconnected { reason: None },
+                    },
+                );
             }
         }
         existed
@@ -358,94 +446,8 @@ async fn wait_ready(
 }
 
 #[cfg(test)]
-impl HubPool {
-    pub(crate) fn insert_test_slot(
-        &self,
-        hub_id: &str,
-        state: ConnectionState,
-    ) -> mpsc::Receiver<PendingRpc> {
-        let mut hubs = lock(&self.hubs);
-        let (cancel_tx, _) = watch::channel(false);
-        let (wake_tx, _) = watch::channel(0u64);
-        let (_state_tx, state_rx) = watch::channel((state, 1));
-        let (rpc_tx, rpc_rx) = mpsc::channel(8);
-        let join = tokio::spawn(std::future::pending::<()>());
-        if let Some(old) = hubs.insert(
-            hub_id.to_owned(),
-            HubSlot {
-                config: HubConfig {
-                    hub_id: hub_id.to_owned(),
-                    name: hub_id.to_owned(),
-                    lan_urls: Vec::new(),
-                    relay_url: None,
-                    hub_pub_key: None,
-                    token: None,
-                    network_mode: Default::default(),
-                },
-                cancel_tx,
-                wake_tx,
-                state_rx,
-                rpc_tx,
-                join,
-            },
-        ) {
-            old.join.abort();
-        }
-        rpc_rx
-    }
-
-    pub(crate) fn remove_test_slot(&self, hub_id: &str) {
-        if let Some(slot) = lock(&self.hubs).remove(hub_id) {
-            slot.join.abort();
-        }
-    }
-
-    pub(crate) fn send_test_state(&self, hub_id: &str, state: ConnectionState) {
-        let _ = self.events_tx.send(HubEvent::StateChanged {
-            hub_id: hub_id.to_owned(),
-            state,
-        });
-    }
-
-    pub(crate) fn send_test_envelope(
-        &self,
-        hub_id: &str,
-        seq: u64,
-        session_id: Option<&str>,
-        event: mesh_protocol::Event,
-    ) {
-        let _ = self.events_tx.send(HubEvent::Envelope {
-            hub_id: hub_id.to_owned(),
-            envelope: mesh_protocol::EventEnvelope {
-                seq,
-                ts: 0,
-                session_id: session_id.map(str::to_owned),
-                event,
-            },
-        });
-    }
-
-    pub(crate) fn send_test_stream_lagged(&self, hub_id: &str, latest_seq: u64) {
-        let _ = self.events_tx.send(HubEvent::StreamLagged {
-            hub_id: hub_id.to_owned(),
-            latest_seq,
-        });
-    }
-
-    pub(crate) fn broadcast_test_lag(&self, hub_id: &str) {
-        for idx in 0..(EVENTS_BROADCAST_CAP + 16) {
-            let _ = self.events_tx.send(HubEvent::Envelope {
-                hub_id: hub_id.to_owned(),
-                envelope: mesh_protocol::EventEnvelope {
-                    seq: 0,
-                    ts: idx as i64,
-                    session_id: None,
-                    event: mesh_protocol::Event::BgTasksChanged,
-                },
-            });
-        }
-    }
-}
+#[path = "pool/test_helpers.rs"]
+mod test_helpers;
 
 #[cfg(test)]
 mod tests;

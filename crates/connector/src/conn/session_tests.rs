@@ -7,9 +7,10 @@ use mesh_protocol::{Event, EventEnvelope};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::super::beat::{reap_abandoned, resumed};
+use super::super::beat::resumed;
 use super::super::io::{
     ConnIo, ConnTasks, HeartbeatSlot, OutboundHeartbeat, OutboundRpc, Pending, PendingWaiter,
+    reap_abandoned,
 };
 use super::*;
 use crate::frames::FrameSlots;
@@ -295,4 +296,113 @@ async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
 
     let _ = cancel_tx.send(true);
     let _ = join.await;
+}
+
+#[tokio::test]
+async fn cancelled_shutdown_with_pending_aborts_writer_before_failing_pending() {
+    let (_, incoming) = mpsc::channel(1);
+    let heartbeat = Arc::new(HeartbeatSlot::default());
+    let (outgoing, mut queue) = mpsc::channel::<OutboundRpc>(2);
+    let (sent, mut received) = mpsc::channel(2);
+    let writer = tokio::spawn(async move {
+        while let Some(item) = queue.recv().await {
+            let _ = sent.send(item.payload).await;
+        }
+    });
+    let io = ConnIo {
+        incoming,
+        heartbeat,
+        outgoing,
+        base: Instant::now(),
+        channel: None,
+        sent_hb_seq: Arc::new(AtomicU64::new(0)),
+        sent_hb_at_us: Arc::new(AtomicU64::new(0)),
+        writing_hb_seq: Arc::new(AtomicU64::new(0)),
+        write_started_us: Arc::new(AtomicU64::new(0)),
+        last_write_progress_us: Arc::new(AtomicU64::new(0)),
+        frame_gen: Arc::new(AtomicU64::new(0)),
+        tasks: Some(ConnTasks {
+            reader: tokio::spawn(std::future::pending()),
+            writer,
+        }),
+    };
+    let (reply, result) = oneshot::channel();
+    let pending = Pending::from([(
+        1,
+        PendingWaiter {
+            reply_tx: reply,
+            submitted_at: Instant::now(),
+        },
+    )]);
+    assert!(
+        io.outgoing
+            .try_send(OutboundRpc {
+                payload: vec![42],
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .is_ok()
+    );
+    let end = SessionEnd::Cancelled;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; io.shutdown(&end, pending, "h"), async {
+            assert!(matches!(result.await, Ok(Err(ConnectorError::Disconnected(_)))));
+            assert!(received.is_closed(), "主动断开且有在途请求时必须先中止写任务");
+            assert_eq!(received.recv().await, None, "严禁在断开后幽灵写出旧请求");
+        });
+    })
+    .await
+    .expect("写任务未按时中止");
+}
+
+#[tokio::test]
+async fn superseded_conn_drops_event_and_stream_resync() {
+    use super::super::ConnTiming;
+    use crate::conn::test_harness::{
+        BOUND, ScriptedDialer, TestConn, connect_and_ack, lan_config, mock_pair, spawn_test_conn,
+    };
+
+    let (ch, mut peer) = mock_pair("stale-gen");
+    let TestConn {
+        mut events,
+        state_rx,
+        active_gens,
+        rpc_tx: _rpc_tx,
+        cancel_tx,
+        join,
+        ..
+    } = spawn_test_conn(
+        ScriptedDialer::single(ch),
+        lan_config(),
+        ConnTiming {
+            heartbeat_interval: Duration::from_secs(60),
+            heartbeat_timeout: Duration::from_secs(60),
+            ..ConnTiming::default()
+        },
+    );
+    connect_and_ack(&mut peer, &mut events, &state_rx, 1).await;
+
+    // 模拟槽位已被移除或换代：后续滞留 Event 与 StreamResync 均不得推向广播通道。
+    active_gens.lock().unwrap().remove("hub-r");
+    peer.send(&ServerFrame::Event {
+        envelope: EventEnvelope {
+            seq: 2,
+            ts: 2,
+            session_id: Some("s1".into()),
+            event: Event::BgTasksChanged,
+        },
+    });
+    peer.send(&ServerFrame::StreamResync { latest_seq: 9 });
+    peer.close_inbound();
+    let _ = tokio::time::timeout(BOUND, join).await;
+    drop(cancel_tx);
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(
+                ev,
+                crate::traits::HubEvent::Envelope { .. }
+                    | crate::traits::HubEvent::StreamLagged { .. }
+            ),
+            "过期代际连接不得推送事件或重同步信号: {ev:?}"
+        );
+    }
 }

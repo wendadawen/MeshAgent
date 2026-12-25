@@ -6,24 +6,27 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
 /// Tauri 自定义协议名（macOS/Linux 为 `meshpreview://localhost/<id>`，Windows/Android 为 `http://meshpreview.localhost/<id>`）。
 pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 
-/// 预览文档专用隔离安全策略：允许内联脚本/样式、常规网络静态资源（如 KaTeX / ECharts / 字体 / 图片）与内联 Worker，
+/// 预览文档专用隔离安全策略：仅允许内联脚本/样式、HTTPS 外部静态资源与本地 `data:`/`blob:`，
+/// 移除明文 `http:` 封堵本地/内网 SSRF，并收紧 `connect-src` 为 `data: blob:` 阻断任意远端与内网外传
+/// （保留 `data: blob:` 仅用于单文件 HTML 报表内嵌资源解码与本地 Blob Worker 通信，不产生任何网络出站）；
 /// 仍严格禁止子帧、表单、插件、`<base>` 改写与跨宿主嵌入；配合 `sandbox="allow-scripts"` 彻底隔离主窗口与本地文件权限。
 /// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
 #[cfg(not(debug_assertions))]
-pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:; style-src 'unsafe-inline' blob: data: https: http:; img-src data: blob: https: http:; font-src data: blob: https: http:; media-src data: blob: https: http:; connect-src data: blob: https: http:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https:; font-src data: blob: https:; media-src data: blob: https:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
 #[cfg(debug_assertions)]
-pub(crate) const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https: http:; style-src 'unsafe-inline' blob: data: https: http:; img-src data: blob: https: http:; font-src data: blob: https: http:; media-src data: blob: https: http:; connect-src data: blob: https: http:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https:; font-src data: blob: https:; media-src data: blob: https:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(test)]
 const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 
@@ -34,13 +37,13 @@ const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 /// - 以不可写不可配置的 `Object.defineProperty` 锁定 `window.open`
 /// - 说明：预览 iframe 运行于 `sandbox="allow-scripts"` 不透明源，无法指定精确 `targetOrigin`，
 ///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors` 仅放行本应用 Tauri 宿主源，外泄面仅限于本应用宿主窗口。
-pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
+const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>"##,
     r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,
     r##"var p=window.parent,raf=0,lastX=-1,lastY=-1;"##,
     r##"var EXT=/^https?:\/\//i;"##,
     r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f]/g,"").trim();}"##,
-    r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
+    r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;if(!d)return;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
     r##"function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}"##,
     r##"function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}"##,
     r##"window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});"##,
@@ -49,12 +52,13 @@ pub const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}"##,
     r##"});"##,
     r##"function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}"##,
-    r##"function interceptNav(e){var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;if(!el||typeof el.closest!=="function")return;var a=el.closest("a,area");if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
-    r##"document.addEventListener("click",interceptNav,true);"##,
-    r##"document.addEventListener("auxclick",interceptNav,true);"##,
+    r##"function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}"##,
+    r##"function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}"##,
+    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
+    r##"window.addEventListener("click",interceptNav,true);"##,
+    r##"window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);"##,
     r##"var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,
     r##"try{Object.defineProperty(window,"open",{value:openGuard,writable:false,configurable:false});}catch(_){try{window.open=openGuard;}catch(__){}}"##,
-    r##"try{var h=location.hash||"";var m=h.match(/^#mesh-theme=(dark|light)$/);if(m){applyTheme(m[1]);}}catch(_){}"##,
     r##"})();</script>"##,
 );
 
@@ -104,7 +108,11 @@ pub fn build_http_preview_response(
         csp: Some(HTML_PREVIEW_CSP),
         cache_control: Some("no-store"),
         x_content_type_options: Some("nosniff"),
-        body: if is_head { Vec::new() } else { bytes },
+        body: if is_head {
+            Vec::new()
+        } else {
+            bytes.as_ref().clone()
+        },
     }
 }
 
@@ -128,7 +136,7 @@ fn extract_preview_path(raw: &str) -> &str {
 /// 仅扫描文档最前缀的 BOM、空白/注释、`<!doctype ...>`、`<html ...>` 与 `<head ...>`，
 /// 既保留标准模式与 `<html>` 属性，又天然免疫正文、注释与 `<script>` 内的伪标签干扰；
 /// 外部导航拦截由宿主 Tauri CSP 的 `frame-src` 与 `HTML_PREVIEW_CSP` 响应头原生兜底。
-pub fn inject_preview_bridge(html: &str) -> String {
+fn inject_preview_bridge(html: &str) -> String {
     let insert_at = find_bridge_insert_pos(html);
     let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
     out.push_str(&html[..insert_at]);
@@ -161,9 +169,13 @@ fn find_bridge_insert_pos(html: &str) -> usize {
     insert_at
 }
 
+fn is_html_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
 fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     loop {
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+        while pos < bytes.len() && is_html_ws(bytes[pos]) {
             pos += 1;
         }
         if !bytes[pos..].starts_with(b"<!--") {
@@ -201,7 +213,8 @@ fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
         return None;
     }
     if let Some(&next) = rest.get(9)
-        && !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>')
+        && !is_html_ws(next)
+        && next != b'>'
     {
         return None;
     }
@@ -209,6 +222,18 @@ fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(pos + gt + 1)
 }
 
+#[derive(Clone, Copy)]
+enum AttrState {
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Quoted(u8),
+    Unquoted,
+}
+
+/// 最小 HTML5 起始标签属性状态机：仅在 `beforeValue`（`=` + 可选空白后）遇到引号才进入引号态，
+/// 属性名与无引号属性值内的 `"`/`'` 绝不开引号，防止恶意未引号单引号把后续 `<script>` 吞进标签跳过桥接注入。
 fn match_open_tag(bytes: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
     let rest = bytes.get(pos..)?;
     if rest.first().copied() != Some(b'<') || rest.len() <= name.len() + 1 {
@@ -218,22 +243,52 @@ fn match_open_tag(bytes: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
         return None;
     }
     let boundary = rest[1 + name.len()];
-    if !matches!(
-        boundary,
-        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>'
-    ) {
+    if boundary == b'>' {
+        return Some(pos + 2 + name.len());
+    }
+    if !is_html_ws(boundary) && boundary != b'/' {
         return None;
     }
     let mut i = pos + 1 + name.len();
-    let mut quote: Option<u8> = None;
+    let mut state = AttrState::BeforeName;
     while i < bytes.len() {
         let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i + 1),
-            None => {}
+        match state {
+            AttrState::BeforeName => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_ws(b) || b == b'/' => {}
+                _ => state = AttrState::Name,
+            },
+            AttrState::Name => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_ws(b) => state = AttrState::AfterName,
+                b'/' => state = AttrState::BeforeName,
+                b'=' => state = AttrState::BeforeValue,
+                _ => {}
+            },
+            AttrState::AfterName => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_ws(b) => {}
+                b'/' => state = AttrState::BeforeName,
+                b'=' => state = AttrState::BeforeValue,
+                _ => state = AttrState::Name,
+            },
+            AttrState::BeforeValue => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_ws(b) => {}
+                b'"' | b'\'' => state = AttrState::Quoted(b),
+                _ => state = AttrState::Unquoted,
+            },
+            AttrState::Quoted(q) => {
+                if b == q {
+                    state = AttrState::BeforeName;
+                }
+            }
+            AttrState::Unquoted => match b {
+                b'>' => return Some(i + 1),
+                b if is_html_ws(b) => state = AttrState::BeforeName,
+                _ => {}
+            },
         }
         i += 1;
     }
@@ -249,11 +304,12 @@ pub struct HtmlPreviewHandle {
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, Vec<u8>>,
+    entries: HashMap<String, Arc<Vec<u8>>>,
     order: VecDeque<String>,
+    total_bytes: usize,
 }
 
-/// 有界内存 LRU 存储，承载当前打开的 HTML 预览文档，支持主动注销与自动淘汰。
+/// 有界内存 LRU 存储，承载当前打开的 HTML 预览文档，支持主动注销与按条目数/总字节双上限淘汰。
 pub struct HtmlPreviewStore {
     inner: Mutex<Inner>,
     seq: AtomicU64,
@@ -283,7 +339,8 @@ impl HtmlPreviewStore {
         if html.len() > MAX_HTML_BYTES {
             return Err("HTML 预览内容超过安全大小上限".into());
         }
-        let bytes = inject_preview_bridge(&html).into_bytes();
+        let bytes = Arc::new(inject_preview_bridge(&html).into_bytes());
+        let entry_len = bytes.len();
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(self.salt);
@@ -295,27 +352,42 @@ impl HtmlPreviewStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.insert(id.clone(), bytes);
+        if let Some(old) = guard.entries.insert(id.clone(), bytes) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.len());
+            guard.order.retain(|item| item != &id);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_len);
         guard.order.push_back(id.clone());
-        while guard.order.len() > MAX_ENTRIES {
-            if let Some(oldest) = guard.order.pop_front() {
-                guard.entries.remove(&oldest);
+        while guard.order.len() > MAX_ENTRIES
+            || (guard.total_bytes > MAX_TOTAL_BYTES && guard.order.len() > 1)
+        {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = guard.entries.remove(&oldest) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
             }
         }
         Ok(HtmlPreviewHandle { id, url })
     }
 
-    /// 按预览令牌读取 UTF-8 字节（未命中返回 `None`）。
-    pub fn get(&self, id: &str) -> Option<Vec<u8>> {
+    /// 按预览令牌零拷贝读取 UTF-8 字节视图并将命中键移至队尾维护真 LRU（未命中返回 `None`）。
+    fn get(&self, id: &str) -> Option<Arc<Vec<u8>>> {
         let valid = parse_preview_id(id)?;
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.get(valid).cloned()
+        let bytes = Arc::clone(guard.entries.get(valid)?);
+        if let Some(pos) = guard.order.iter().position(|item| item == valid)
+            && let Some(key) = guard.order.remove(pos)
+        {
+            guard.order.push_back(key);
+        }
+        Some(bytes)
     }
 
-    /// 注销不再使用的预览文档，立即释放内存。
+    /// 注销不再使用的预览文档，立即释放内存与全局字节配额。
     pub fn revoke(&self, id: &str) {
         let Some(valid) = parse_preview_id(id) else {
             return;
@@ -324,26 +396,27 @@ impl HtmlPreviewStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.entries.remove(valid).is_some() {
+        if let Some(removed) = guard.entries.remove(valid) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
             guard.order.retain(|item| item != valid);
         }
     }
 }
 
 /// 从请求路径提取合法预览令牌（仅允许小写十六进制与连字符，防止路径穿越或畸形输入）。
-pub(crate) fn parse_preview_id(raw_path: &str) -> Option<&str> {
+fn parse_preview_id(raw_path: &str) -> Option<&str> {
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
     trimmed
         .bytes()
-        .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
         .then_some(trimmed)
 }
 
 /// 生成与 Tauri 平台规则一致的自定义协议 URL。
-pub fn preview_url_for_id(id: &str) -> String {
+fn preview_url_for_id(id: &str) -> String {
     if cfg!(windows) || cfg!(target_os = "android") {
         format!("http://{HTML_PREVIEW_SCHEME}.localhost/{id}")
     } else {
