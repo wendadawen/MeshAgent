@@ -5,6 +5,11 @@ use serde_json::Value;
 
 use crate::traits::ProviderQuotaSnapshot;
 
+/// 官方限额常见时间窗时长（分钟，供各厂商额度解析共用）。
+pub(crate) const FIVE_HOUR_MINS: u64 = 5 * 60;
+pub(crate) const SEVEN_DAY_MINS: u64 = 7 * 24 * 60;
+pub(crate) const THIRTY_DAY_MINS: u64 = 30 * 24 * 60;
+
 /// 返回当前 Unix 毫秒时间戳。
 pub(crate) fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

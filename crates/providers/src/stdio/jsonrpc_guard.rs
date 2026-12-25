@@ -1,0 +1,293 @@
+//! JSON-RPC 2.0 协议类型、响应等待守卫、握手清理护栏与入站帧分派辅助。
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use super::jsonrpc::JsonRpcClient;
+use crate::redact::SecretRedactor;
+use crate::stdio::ndjson::NdjsonChannel;
+use crate::traits::ProviderError;
+
+pub(super) const MAX_BUFFERED_INBOUND: usize = 4096;
+pub(super) type PendingMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcFailure>>>>>;
+
+/// 入站有界缓冲队列与终态标记统一受同一短锁保护，杜绝 `Closed`/`done`/`dead` 跨锁竞态。
+#[derive(Default)]
+pub(super) struct InboundQueueState {
+    pub(super) items: VecDeque<RpcInbound>,
+    pub(super) done: bool,
+    pub(super) dead: bool,
+    pub(super) overflowed: bool,
+    pub(super) consumer_dropped: bool,
+}
+
+pub(super) fn spawn_inbound_forwarder(
+    queue: Arc<Mutex<InboundQueueState>>,
+    notify: Arc<Notify>,
+    inbound_tx: mpsc::Sender<RpcInbound>,
+    ch_weak: Weak<NdjsonChannel>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let next = {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                match q.items.pop_front() {
+                    Some(event) => Some(event),
+                    None if q.done => {
+                        q.dead = true;
+                        break;
+                    }
+                    None => None,
+                }
+            };
+            if let Some(event) = next {
+                if inbound_tx.send(event).await.is_err() {
+                    {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.dead = true;
+                        q.consumer_dropped = true;
+                        q.items.clear();
+                    }
+                    trigger_channel_shutdown(&ch_weak);
+                    break;
+                }
+                continue;
+            }
+            notified.await;
+        }
+    });
+}
+
+/// `JsonRpcClient::launch_with_init` 的启动参数聚合结构。
+pub(crate) struct JsonRpcLaunch<'a> {
+    pub bin: &'a Path,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub env: &'a [(String, String)],
+    pub init_params: Value,
+    pub timeout: Duration,
+    pub redactor: Option<SecretRedactor>,
+}
+
+/// 只有收到结构合法的错误回执才能认定远端拒绝；本地超时、断链均不确定是否已执行。
+#[derive(Debug)]
+pub(crate) enum RpcFailure {
+    Local(ProviderError),
+    Remote(ProviderError),
+}
+
+impl From<RpcFailure> for ProviderError {
+    fn from(error: RpcFailure) -> Self {
+        match error {
+            RpcFailure::Local(err) | RpcFailure::Remote(err) => err,
+        }
+    }
+}
+
+/// 已写入管道、等待远端 JSON-RPC 响应的句柄；`Drop` 时自动从 `pending` 表清理。
+pub(crate) struct RpcResponseWaiter {
+    pub(super) pending: PendingMap,
+    pub(super) key: String,
+    pub(super) rx: oneshot::Receiver<Result<Value, RpcFailure>>,
+}
+
+impl Drop for RpcResponseWaiter {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+impl RpcResponseWaiter {
+    /// 等待远端回执（不限时，由调用方按需叠加 `timeout`）。
+    pub(crate) async fn wait(mut self) -> Result<Value, RpcFailure> {
+        (&mut self.rx).await.map_err(|_| {
+            RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
+        })?
+    }
+}
+
+/// 入站泵持有客户端强引用，安装前握手被取消时须主动打破循环。
+pub(crate) struct ShutdownGuard(pub(super) Option<Arc<JsonRpcClient>>);
+
+impl ShutdownGuard {
+    pub(crate) fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(rpc) = self.0.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move { rpc.shutdown().await });
+            } else {
+                rpc.abort_sync();
+            }
+        }
+    }
+}
+
+impl JsonRpcClient {
+    /// 拉起子进程并完成 `initialize` 握手：spawn -> 启动入站泵 -> 带超时握手，失败即回收子进程。
+    pub(crate) async fn launch_with_init(
+        launch: JsonRpcLaunch<'_>,
+        spawn_pump: impl FnOnce(Arc<Self>, mpsc::Receiver<RpcInbound>),
+    ) -> Result<(Arc<Self>, Value, ShutdownGuard), ProviderError> {
+        let (channel, raw_rx) =
+            NdjsonChannel::spawn(launch.bin, launch.args, launch.cwd, launch.env)?;
+        let (rpc, inbound_rx) = Self::with_redactor(channel, raw_rx, launch.redactor);
+        let rpc = Arc::new(rpc);
+        let guard = ShutdownGuard(Some(Arc::clone(&rpc)));
+        spawn_pump(Arc::clone(&rpc), inbound_rx);
+        match rpc
+            .call("initialize", launch.init_params, Some(launch.timeout))
+            .await
+        {
+            Ok(init) => Ok((rpc, init, guard)),
+            Err(err) => {
+                rpc.shutdown().await;
+                guard.disarm();
+                Err(err)
+            }
+        }
+    }
+
+    /// 短命探测专用：拉起临时 JSON-RPC 子进程，在统一外层总超时内执行回调，结束或超时后必定回收。
+    pub(crate) async fn probe<T>(
+        bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        f: impl AsyncFnOnce(&Self) -> Option<T>,
+    ) -> Option<T> {
+        let (channel, raw_rx) = NdjsonChannel::spawn(bin, args, cwd, &[]).ok()?;
+        let (rpc, mut inbound) = Self::new(channel, raw_rx);
+        // 排空探测期间的服务端通知，防止接收端提前关闭触发 `consumer_dropped` 误停探测连接。
+        let drain = tokio::spawn(async move { while inbound.recv().await.is_some() {} });
+        let out = tokio::time::timeout(timeout, f(&rpc)).await.ok().flatten();
+        rpc.shutdown().await;
+        drain.abort();
+        out
+    }
+}
+
+/// 从远端收到的非响应入站消息。
+#[derive(Debug)]
+pub(crate) enum RpcInbound {
+    /// 远端单向通知（无 `id`）。
+    Notification { method: String, params: Value },
+    /// 远端反向请求（有 `id` 与 `method`，例如 `session/request_permission`）。
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    /// 同步栅栏：确保在此之前入队的所有通知均已被消费者处理完毕。
+    Barrier(oneshot::Sender<()>),
+    /// 底层管道断开。
+    Closed { stderr: String },
+}
+
+pub(super) fn apply_redactor(redactor: Option<&SecretRedactor>, text: &str) -> String {
+    match redactor {
+        Some(f) => f(text),
+        None => text.to_owned(),
+    }
+}
+
+pub(super) fn trigger_channel_shutdown(weak: &Weak<NdjsonChannel>) {
+    if let Some(ch) = weak.upgrade() {
+        ch.abort_sync();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { ch.shutdown().await });
+        }
+    }
+}
+
+pub(super) fn dispatch_frame(
+    msg: Value,
+    pending: &PendingMap,
+    redactor: Option<&SecretRedactor>,
+) -> Option<RpcInbound> {
+    let has_method = msg.get("method").and_then(Value::as_str).is_some();
+    let id = msg.get("id").filter(|val| !val.is_null()).cloned();
+
+    if has_method {
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        return Some(match id {
+            Some(req_id) => RpcInbound::Request {
+                id: req_id,
+                method,
+                params,
+            },
+            None => RpcInbound::Notification { method, params },
+        });
+    }
+
+    let resp_id = id?;
+    let key = id_key(&resp_id);
+    let waiter = pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)?;
+    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+        let detail = apply_redactor(redactor, &format_rpc_error(err));
+        let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+            ProviderError::Unsupported(detail)
+        } else {
+            ProviderError::Process(detail)
+        };
+        let failure = if err.get("code").and_then(Value::as_i64).is_some()
+            && err.get("message").and_then(Value::as_str).is_some()
+        {
+            RpcFailure::Remote(failure)
+        } else {
+            RpcFailure::Local(failure)
+        };
+        let _ = waiter.send(Err(failure));
+    } else {
+        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+        let _ = waiter.send(Ok(result));
+    }
+    None
+}
+
+fn id_key(id: &Value) -> String {
+    match id {
+        Value::String(text) => format!("s:{text}"),
+        Value::Number(num) => format!("n:{num}"),
+        other => format!("o:{other}"),
+    }
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("JSON-RPC 请求失败");
+    let detail = err
+        .get("data")
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str);
+    match detail {
+        Some(detail) if !detail.is_empty() && detail != message => format!("{message}: {detail}"),
+        _ => message.to_string(),
+    }
+}

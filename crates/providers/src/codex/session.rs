@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
+use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
@@ -18,9 +18,9 @@ use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 #[cfg(test)]
 use crate::codex::turn::run_compact_with_live;
-use crate::codex::turn::{classify_codex_failure, interrupt_live_turn, run_compact, start_turn};
+use crate::codex::turn::{interrupt_live_turn, run_compact, run_turn};
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::redact_mcp_secrets;
+use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
 use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{
@@ -50,8 +50,8 @@ impl CodexSession {
             system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
-            model: Mutex::new(spec.model),
-            effort: Mutex::new(spec.effort),
+            model: Mutex::new(spec.model.trim().to_string()),
+            effort: Mutex::new(trim_non_empty(spec.effort.as_deref())),
             fast: Mutex::new(spec.fast),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
@@ -81,25 +81,10 @@ impl CodexSession {
         Ok((Self { state }, rx))
     }
 
-    #[cfg(test)]
-    pub(super) async fn begin_turn_state(&self, compacting: bool) -> Result<u64, ProviderError> {
+    pub(super) async fn begin_turn_state(&self) -> Result<u64, ProviderError> {
         let _gate = self.state.start_gate.lock().await;
-        if !self.state.flags.is_active() {
-            self.state.compacting.store(compacting, Ordering::SeqCst);
-        }
         let turn_gen = self.state.flags.try_begin_turn()?;
-        self.state.turn_stream.lock().await.reset();
-        self.state.usage_tracker.lock().await.begin_turn();
-        Ok(turn_gen)
-    }
-
-    #[cfg(not(test))]
-    async fn begin_turn_state(&self, compacting: bool) -> Result<u64, ProviderError> {
-        let _gate = self.state.start_gate.lock().await;
-        if !self.state.flags.is_active() {
-            self.state.compacting.store(compacting, Ordering::SeqCst);
-        }
-        let turn_gen = self.state.flags.try_begin_turn()?;
+        self.state.compacting.store(false, Ordering::SeqCst);
         self.state.turn_stream.lock().await.reset();
         self.state.usage_tracker.lock().await.begin_turn();
         Ok(turn_gen)
@@ -118,7 +103,7 @@ impl CodexSession {
 
     #[cfg(test)]
     pub(super) async fn begin_turn_for_test(&self, turn_id: &str) {
-        if let Ok(turn_gen) = self.begin_turn_state(false).await
+        if let Ok(turn_gen) = self.begin_turn_state().await
             && let Some(live) = self.state.conn.get().await
         {
             let _ = self
@@ -134,21 +119,10 @@ impl CodexSession {
 #[async_trait]
 impl DriverSession for CodexSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let turn_gen = self.begin_turn_state(false).await?;
+        let turn_gen = self.begin_turn_state().await?;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            if let Err(err) = start_turn(&state, turn_gen, &input).await {
-                let cancelled = state.flags.was_cancelled(turn_gen);
-                let error = if cancelled {
-                    None
-                } else {
-                    Some(
-                        classify_codex_failure(&state, None, &err, false, ErrorCode::TurnFailed)
-                            .await,
-                    )
-                };
-                state.finish_turn(turn_gen, false, cancelled, error).await;
-            }
+            run_turn(&state, turn_gen, &input).await;
         });
         Ok(())
     }
@@ -273,8 +247,8 @@ impl DriverSession for CodexSession {
         _thinking: bool,
         _context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
-        *self.state.model.lock().await = model.to_string();
-        *self.state.effort.lock().await = effort.map(str::to_string);
+        *self.state.model.lock().await = model.trim().to_string();
+        *self.state.effort.lock().await = trim_non_empty(effort);
         let prev_fast = {
             let mut guard = self.state.fast.lock().await;
             let prev = *guard;
@@ -311,7 +285,7 @@ impl DriverSession for CodexSession {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        let turn_gen = self.begin_turn_state(true).await?;
+        let turn_gen = self.begin_turn_state().await?;
         tokio::spawn(run_compact(Arc::clone(&self.state), turn_gen));
         Ok(())
     }

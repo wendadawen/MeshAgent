@@ -329,3 +329,177 @@ fn elicitation_supports_pause_mark_in_labels_boolean_number_items_oneof_and_reje
         json!({ "action": "cancel" })
     );
 }
+
+#[tokio::test]
+async fn elicitation_anyof_other_and_padded_const_and_prompt_acc_edge_cases() {
+    // 1) anyOf 伴生 *_other 字段不得被折叠为自由文本；带首尾空白的 const 值可经 trim 命中。
+    let params = json!({
+        "mode": "form",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Main",
+                    "oneOf": [{ "const": " opt-a ", "title": "Choice A" }]
+                },
+                "q1_other": {
+                    "type": "string",
+                    "title": "Other",
+                    "anyOf": [{ "const": "sub1", "title": "Sub 1" }]
+                }
+            },
+            "required": ["q1", "q1_other"]
+        }
+    });
+    let parsed = parse_elicitation_request(&params, ElicitationEnvelope::Flat).expect("parsed");
+    assert_eq!(parsed.items.len(), 2, "带 anyOf 的 *_other 不得被错误折叠");
+    assert_eq!(
+        parsed.encode_response("1. opt-a\n2. sub1"),
+        json!({ "action": "accept", "content": { "q1": " opt-a ", "q1_other": "sub1" } })
+    );
+
+    // 2) ActivePrompt: 非文本 content 不吞掉 text_chunks，name/_meta 跨 update 保留，tool_call_update 识别 ask_question。
+    let (rpc, _in, _peer) = crate::test_support::duplex_rpc(2048);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut prompt = ActivePrompt::new(rpc, "sid-acc".into(), tx);
+    prompt
+        .update(&json!({
+            "sessionId": "sid-acc",
+            "update": {
+                "sessionUpdate": "tool_call_content_chunk",
+                "toolCallId": "t1",
+                "content": { "type": "text", "text": "streamed log" }
+            }
+        }))
+        .await;
+    prompt
+        .update(&json!({
+            "sessionId": "sid-acc",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t1",
+                "status": "in_progress",
+                "name": "other",
+                "_meta": { "toolName": "my_custom_tool" },
+                "content": [{ "type": "terminal", "terminalId": "term-1" }]
+            }
+        }))
+        .await;
+    prompt
+        .update(&json!({
+            "sessionId": "sid-acc",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t1",
+                "status": "completed"
+            }
+        }))
+        .await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ToolStarted { call_id, name, .. }) if call_id == "t1" && name == "my_custom_tool"
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ToolFinished { call_id, output_summary, .. }) if call_id == "t1" && output_summary == "streamed log"
+    ));
+
+    // tool_call_update 增量补齐 ask_question 信息时同样登记为待提问并在 finish() 发出。
+    prompt
+        .update(&json!({
+            "sessionId": "sid-acc",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "ask-u1",
+                "status": "in_progress",
+                "title": "ask_question",
+                "rawInput": { "questions": [{ "question": "继续吗？", "options": ["是", "否"] }] }
+            }
+        }))
+        .await;
+    prompt.finish();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::QuestionRequested { deferred: true, items, .. })
+            if items.len() == 1 && items[0].prompt == "继续吗？"
+    ));
+}
+
+#[tokio::test]
+async fn stale_set_model_cannot_overwrite_newer_target_and_abnormal_stop_skips_prompt_finish() {
+    use crate::acp::conn::DesiredModel;
+    use crate::acp::session::AcpSession;
+    use crate::traits::TurnInput;
+
+    // 1) 空闲态旧 set_model 挂起期间，活跃轮内发起更新的 set_model；旧切换完成后不得覆写新目标。
+    let (session, state, mut rx, mut peer, _rpc) = setup_pair(PermissionMode::Auto, false).await;
+    let slow_set = tokio::spawn({
+        let st = Arc::clone(&state);
+        async move {
+            AcpSession::from_state_for_test(st)
+                .set_model("stale-model", Some("low"), false, false, None)
+                .await
+        }
+    });
+    let req = peer.recv().await;
+    assert_eq!(req["method"], "session/set_model");
+    let turn_gen = state.flags.try_begin_turn().expect("begin");
+    session
+        .set_model("fresh-model", Some("high"), false, false, None)
+        .await
+        .expect("活跃轮快速更新目标");
+    peer.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))
+        .await;
+    slow_set.await.expect("join").expect("slow_set ok");
+    assert_eq!(
+        *state.desired_model.lock().await,
+        DesiredModel {
+            model: "fresh-model".into(),
+            effort: Some("high".into()),
+        }
+    );
+    assert_eq!(state.flags.finish_turn(turn_gen), Some(false));
+
+    // 2) 下一轮自动按新目标 fresh-model-high 同步，且非 end_turn（max_tokens）不触发异步提问。
+    session
+        .send_turn(TurnInput::text("ask"))
+        .await
+        .expect("send_turn");
+    let resync_req = peer.recv().await;
+    assert_eq!(resync_req["method"], "session/set_model");
+    assert_eq!(resync_req["params"]["modelId"], "fresh-model-high");
+    peer.send(&json!({ "jsonrpc": "2.0", "id": resync_req["id"], "result": {} }))
+        .await;
+    let prompt_req = peer.recv().await;
+    assert_eq!(prompt_req["method"], "session/prompt");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sid-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "ask-1",
+                "title": "ask_question",
+                "rawInput": { "questions": [{ "question": "选哪项？", "options": ["A", "B"] }] }
+            }
+        }
+    }))
+    .await;
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": prompt_req["id"],
+        "result": { "stopReason": "max_tokens" }
+    }))
+    .await;
+    loop {
+        match recv_event(&mut rx).await {
+            DriverEvent::QuestionRequested { .. } => {
+                panic!("非 end_turn 失败回合不得触发异步提问");
+            }
+            DriverEvent::TurnFinished { ok: false, .. } => break,
+            _ => {}
+        }
+    }
+}

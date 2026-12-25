@@ -278,3 +278,295 @@ fn stale_assistant_does_not_regress_context_and_new_message_start_rolls_back_unc
         "同消息较小用量快照不得使上下文倒退: {regressed_same:?}"
     );
 }
+
+#[test]
+fn lifo_rollback_tool_sealing_repeated_prefix_synthetic_and_multi_step_result_dedup() {
+    // 1) 正文在前、思考在后与思考在前、正文在后 -> api_retry 严格按 LIFO 倒序回滚。
+    let mut parser = ClaudeTurnParser::new(None);
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m1"}}),
+    );
+    delta(&mut parser, "先正文");
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "delta":{"type":"thinking_delta", "thinking":"后思考🚀"}}),
+    );
+    let rb = parser
+        .push(&json!({"type":"system", "subtype":"api_retry"}))
+        .0;
+    assert!(matches!(
+        rb.as_slice(),
+        [
+            DriverEvent::StreamRollback {
+                channel: StreamChannel::Thinking,
+                chars: 4
+            },
+            DriverEvent::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 3
+            }
+        ]
+    ));
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m1b"}}),
+    );
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "delta":{"type":"thinking_delta", "thinking":"废思考"}}),
+    );
+    delta(&mut parser, "废正文🚀");
+    let rb2 = parser
+        .push(&json!({"type":"system", "subtype":"api_retry"}))
+        .0;
+    assert!(matches!(
+        rb2.as_slice(),
+        [
+            DriverEvent::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 4
+            },
+            DriverEvent::StreamRollback {
+                channel: StreamChannel::Thinking,
+                chars: 3
+            }
+        ]
+    ));
+
+    // 2) emit_tool_started 必须封口前置草稿，后续 api_retry 不得跨工具回滚正文。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m2"}}),
+    );
+    delta(&mut parser, "执行前");
+    let tool = stream(
+        &mut parser,
+        json!({"type":"content_block_start", "content_block":{"type":"tool_use", "id":"t1", "name":"Bash", "input":{"command":"ls"}}}),
+    );
+    assert!(matches!(tool.as_slice(), [DriverEvent::ToolStarted { .. }]));
+    assert!(
+        parser
+            .push(&json!({"type":"system", "subtype":"api_retry"}))
+            .0
+            .is_empty()
+    );
+
+    // 3) 同前缀单块连续确认（Draft::confirm 优先匹配未确认后缀），避免第二块卡死导致误回滚。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m3"}}),
+    );
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"text_delta", "text":"ok"}}),
+    );
+    parser.push(&assistant("m3", json!([{"type":"text", "text":"ok"}])));
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "index":1, "delta":{"type":"text_delta", "text":"ok"}}),
+    );
+    parser.push(&assistant("m3", json!([{"type":"text", "text":"ok"}])));
+    assert!(
+        parser
+            .push(&json!({"type":"system", "subtype":"api_retry"}))
+            .0
+            .is_empty()
+    );
+
+    // 4) `<synthetic>` 严禁重置 output.begin 或泄漏流式正文。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m4", "model":"claude-sonnet"}}),
+    );
+    delta(&mut parser, "真实回复");
+    stream(&mut parser, json!({"type":"message_stop"}));
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"syn", "model":"<synthetic>"}}),
+    );
+    assert!(
+        stream(
+            &mut parser,
+            json!({"type":"content_block_delta", "delta":{"type":"text_delta", "text":"合成杂音"}}),
+        )
+        .is_empty()
+    );
+    stream(&mut parser, json!({"type":"message_stop"}));
+    let (res_ev, _) = parser.push(&json!({"type":"result", "result":"真实回复"}));
+    assert!(
+        res_ev.is_empty(),
+        "<synthetic> 不得清空前步 emitted 导致 result 重复吐字: {res_ev:?}"
+    );
+
+    // 5) 多步工具轮仅通过流式发射步 1（无 assistant 帧）后执行工具：result 重复步 1 正文不重发，新正文则补发。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m5"}}),
+    );
+    delta(&mut parser, "第一步正文");
+    stream(
+        &mut parser,
+        json!({"type":"content_block_start", "content_block":{"type":"tool_use", "id":"t2", "name":"Bash", "input":{"command":"pwd"}}}),
+    );
+    stream(&mut parser, json!({"type":"message_stop"}));
+    parser.push(
+        &json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"t2"}]}}),
+    );
+    let (dup_res, _) = parser.push(&json!({"type":"result", "result":"第一步正文"}));
+    assert!(
+        dup_res.is_empty(),
+        "result 重复上步已落定正文不得重发: {dup_res:?}"
+    );
+
+    // 6) 正常流（无 message_delta，直接 message_stop -> result）不得误撤回。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m6"}}),
+    );
+    delta(&mut parser, "正常收尾");
+    assert!(stream(&mut parser, json!({"type":"message_stop"})).is_empty());
+    let (ok_res, finish) = parser.push(&json!({"type":"result", "result":"正常收尾"}));
+    assert!(ok_res.is_empty());
+    assert!(matches!(finish, Some((true, None, _))));
+
+    // 7) 合成 abandoned_blocks + 重复 api_retry 只撤回一次。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m7"}}),
+    );
+    delta(&mut parser, "半截A");
+    let ab = stream(
+        &mut parser,
+        json!({"type":"message_stop", "abandoned_blocks":[0]}),
+    );
+    assert!(matches!(
+        ab.as_slice(),
+        [DriverEvent::StreamRollback {
+            channel: StreamChannel::Text,
+            chars: 3
+        }]
+    ));
+    assert!(
+        parser
+            .push(&json!({"type":"system", "subtype":"api_retry"}))
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn interleaved_confirm_preserves_trailing_other_channel_and_duplicate_snapshot_never_double_confirms()
+ {
+    let think = |p: &mut ClaudeTurnParser, t: &str| {
+        stream(
+            p,
+            json!({"type":"content_block_delta", "delta":{"type":"thinking_delta", "thinking":t}}),
+        );
+    };
+    let retry = json!({"type":"system", "subtype":"api_retry"});
+
+    // 1) Thinking("思A") -> Text("正B") -> Thinking("思C")：确认 Text 仅封口前置 "思A"，保留尾部 "思C"。
+    let mut parser = ClaudeTurnParser::new(None);
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m-inter-1"}}),
+    );
+    think(&mut parser, "思A");
+    delta(&mut parser, "正B");
+    think(&mut parser, "思C");
+    assert!(
+        parser
+            .push(&assistant(
+                "m-inter-1",
+                json!([{"type":"text", "text":"正B"}])
+            ))
+            .0
+            .is_empty()
+    );
+    let rb = parser.push(&retry).0;
+    assert!(
+        matches!(
+            rb.as_slice(),
+            [DriverEvent::StreamRollback {
+                channel: StreamChannel::Thinking,
+                chars: 2
+            }]
+        ),
+        "{rb:?}"
+    );
+
+    // 2) Text("正A") -> Thinking("思B") -> Text("正C")：确认 Thinking 封口 "正A"，迟到 "正A" 快照不得吞掉 "正C"。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m-inter-2"}}),
+    );
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"text_delta", "text":"正A"}}),
+    );
+    think(&mut parser, "思B");
+    stream(
+        &mut parser,
+        json!({"type":"content_block_delta", "index":2, "delta":{"type":"text_delta", "text":"正C"}}),
+    );
+    assert!(
+        parser
+            .push(&assistant(
+                "m-inter-2",
+                json!([{"type":"thinking", "thinking":"思B"}])
+            ))
+            .0
+            .is_empty()
+    );
+    assert!(
+        parser
+            .push(&assistant(
+                "m-inter-2",
+                json!([{"type":"text", "index":0, "text":"正A"}])
+            ))
+            .0
+            .is_empty()
+    );
+    let rb2 = parser.push(&retry).0;
+    assert!(
+        matches!(
+            rb2.as_slice(),
+            [DriverEvent::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 2
+            }]
+        ),
+        "{rb2:?}"
+    );
+
+    // 3) 同块 "okok" 遇重复前缀快照 "ok" 两次，绝不得双确认第二个 "ok"。
+    parser.reset_turn();
+    stream(
+        &mut parser,
+        json!({"type":"message_start", "message":{"id":"m-dup"}}),
+    );
+    delta(&mut parser, "ok");
+    delta(&mut parser, "ok");
+    let snap = assistant("m-dup", json!([{"type":"text", "text":"ok"}]));
+    assert!(parser.push(&snap).0.is_empty() && parser.push(&snap).0.is_empty());
+    let rb3 = parser.push(&retry).0;
+    assert!(
+        matches!(
+            rb3.as_slice(),
+            [DriverEvent::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 2
+            }]
+        ),
+        "{rb3:?}"
+    );
+}

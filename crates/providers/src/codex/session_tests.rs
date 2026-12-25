@@ -1,19 +1,23 @@
 use super::*;
 use crate::test_support::{TestPeer, recv_event};
+use mesh_protocol::ErrorCode;
 
 #[tokio::test]
 async fn compact_cancelled_during_handshake_cannot_send_into_next_turn() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
     let ready = session.state.ready_gate.lock().await;
-    let first = session.begin_turn_state(true).await.expect("压缩");
+    let first = session.begin_turn_state().await.expect("压缩");
     let task = run_compact(Arc::clone(&session.state), first);
     tokio::pin!(task);
-    // 首次轮询必须阻塞在握手锁上，随后打断并开新轮。
+    // 首次轮询必须阻塞在握手锁上，随后打断并确认压缩任务立刻退出收尾（无需等握手锁释放）。
     tokio::select! { biased;
         _ = &mut task => panic!("压缩未等待握手"),
         _ = std::future::ready(()) => {}
     }
     session.interrupt().await.expect("打断");
+    tokio::time::timeout(Duration::from_secs(1), &mut task)
+        .await
+        .expect("握手期打断后压缩任务必须立即退出");
     assert!(matches!(
         events.try_recv(),
         Ok(DriverEvent::TurnFinished {
@@ -21,11 +25,8 @@ async fn compact_cancelled_during_handshake_cannot_send_into_next_turn() {
             ..
         })
     ));
-    let next = session.begin_turn_state(false).await.expect("下一轮");
+    let next = session.begin_turn_state().await.expect("下一轮");
     drop(ready);
-    tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .expect("过期任务退出");
     let live = session.state.conn.get_alive().await.expect("连接");
     live.rpc.notify("marker", json!({})).await.expect("标记");
     assert_eq!(peer.recv().await["method"], "marker");
@@ -37,7 +38,7 @@ async fn compact_cancelled_during_handshake_cannot_send_into_next_turn() {
 async fn late_compact_failure_cannot_finish_new_turn() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let first = session.begin_turn_state(true).await.expect("压缩");
+    let first = session.begin_turn_state().await.expect("压缩");
     let task = tokio::spawn(run_compact(Arc::clone(&session.state), first));
     let req = peer.recv().await;
     assert_eq!(req["method"], "thread/compact/start");
@@ -60,7 +61,7 @@ async fn late_compact_failure_cannot_finish_new_turn() {
         }
     }
     assert!(saw_finish);
-    let next = session.begin_turn_state(false).await.expect("下一轮");
+    let next = session.begin_turn_state().await.expect("下一轮");
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .expect("旧任务退出")
@@ -107,7 +108,7 @@ async fn interrupt_during_turn_start_roundtrip_finishes_immediately_and_closes_o
 }
 
 async fn begin_active_turn(session: &CodexSession) {
-    let turn_gen = session.begin_turn_state(false).await.expect("开始轮次");
+    let turn_gen = session.begin_turn_state().await.expect("开始轮次");
     let live = session.state.conn.get().await.expect("连接");
     assert!(
         session
@@ -201,7 +202,8 @@ async fn start_drains_more_than_channel_capacity_then_replays_only_bound_turn() 
 #[tokio::test]
 async fn bound_compact_uses_native_interrupt() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
-    let turn_gen = session.begin_turn_state(true).await.unwrap();
+    let turn_gen = session.begin_turn_state().await.unwrap();
+    session.state.compacting.store(true, Ordering::SeqCst);
     let live = session.state.conn.get().await.expect("连接");
     assert!(
         session
@@ -295,10 +297,10 @@ async fn concurrent_set_model_serializes_service_tier_and_converges_on_latest_fa
 async fn compact_disconnected_before_bind_turn_always_finishes_turn() {
     let (session, mut events, _peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let turn_gen = session.begin_turn_state().await.expect("开始压缩");
 
     // 模拟 ensure_ready 返回 live 后、bind_turn 前发生 thread/closed 摘槽。
-    crate::codex::conn::handle_thread_closed(&session.state, &live.rpc).await;
+    crate::codex::inbound::handle_thread_closed(&session.state, &live.rpc).await;
     assert!(
         session.state.flags.is_active(),
         "未绑定连接前摘槽不会收尾该轮，需由 run_compact 兜底收尾"
@@ -325,7 +327,7 @@ async fn compact_disconnected_before_bind_turn_always_finishes_turn() {
     assert!(!session.state.flags.is_active());
     assert!(!session.state.compacting.load(Ordering::SeqCst));
     assert!(
-        session.begin_turn_state(false).await.is_ok(),
+        session.begin_turn_state().await.is_ok(),
         "后续新轮次不得被悬空压缩锁死"
     );
 }
@@ -334,7 +336,7 @@ async fn compact_disconnected_before_bind_turn_always_finishes_turn() {
 async fn compact_cancelled_right_before_bind_turn_finishes_as_interrupted() {
     let (session, mut events, _peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let turn_gen = session.begin_turn_state().await.expect("开始压缩");
     assert_eq!(session.state.flags.mark_cancelled(), Some(turn_gen));
 
     run_compact_with_live(&session.state, turn_gen, live).await;
@@ -356,7 +358,7 @@ async fn compact_cancelled_right_before_bind_turn_finishes_as_interrupted() {
 async fn compact_local_failure_shuts_down_orphan_connection() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let turn_gen = session.begin_turn_state().await.expect("开始压缩");
     let task = tokio::spawn({
         let state = Arc::clone(&session.state);
         let live = Arc::clone(&live);
@@ -384,7 +386,7 @@ async fn compact_local_failure_shuts_down_orphan_connection() {
 async fn compact_ok_after_interrupt_shuts_down_orphan_connection() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let first = session.begin_turn_state(true).await.expect("开始压缩");
+    let first = session.begin_turn_state().await.expect("开始压缩");
     let task = tokio::spawn({
         let state = Arc::clone(&session.state);
         let live = Arc::clone(&live);
@@ -419,7 +421,7 @@ async fn compact_ok_after_interrupt_shuts_down_orphan_connection() {
 async fn compact_normal_turn_completed_before_rpc_ack_keeps_connection_alive() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
     let live = session.state.conn.get().await.expect("连接");
-    let turn_gen = session.begin_turn_state(true).await.expect("开始压缩");
+    let turn_gen = session.begin_turn_state().await.expect("开始压缩");
     let task = tokio::spawn({
         let state = Arc::clone(&session.state);
         let live = Arc::clone(&live);

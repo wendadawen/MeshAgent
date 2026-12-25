@@ -29,18 +29,12 @@ impl SessionDriver for MockDriver {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        ProviderInfo {
-            kind: ProviderKind::Mock,
-            label: "Mock (测试)".into(),
-            protocol: "Mock".into(),
-            available: true,
-            version: Some("0.1.0".into()),
-            native_steer: false,
-            native_compact: true,
-            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Mock),
-            stale: None,
-            checked_at: None,
-            models: vec![
+        crate::session_kit::available_provider_info(
+            ProviderKind::Mock,
+            self.display_meta(),
+            Some("0.1.0".into()),
+            Some("mock-fast".into()),
+            vec![
                 ModelInfo {
                     id: "mock-fast".into(),
                     label: "Mock Fast".into(),
@@ -66,8 +60,9 @@ impl SessionDriver for MockDriver {
                     default_context_tier: Some("200k".into()),
                 },
             ],
-            default_model: Some("mock-fast".into()),
-        }
+            false,
+            true,
+        )
     }
 
     async fn open(

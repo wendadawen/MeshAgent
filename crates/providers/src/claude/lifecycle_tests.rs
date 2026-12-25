@@ -89,7 +89,7 @@ async fn install_channel_records_applied_state_and_activates_pump() {
     assert!(state.channel.is_current(&ch).await);
     {
         let m = state.model_state.lock().await;
-        assert_eq!(m.applied_model, "opus[1m]");
+        assert_eq!(m.applied_model.as_deref(), Some("opus[1m]"));
         assert_eq!(m.applied_effort.as_deref(), Some("high"));
         assert_eq!(m.applied_fast, Some(true));
         assert_eq!(m.applied_thinking, Some(true));
@@ -108,7 +108,7 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
     let (ch, inbound, mut peer) = duplex_ndjson(8192);
     let pump = spawn_activated_pump(&state, &ch, inbound);
     state.channel.set(Arc::clone(&ch)).await;
-    state.model_state.lock().await.applied_model = "sonnet".into();
+    state.model_state.lock().await.applied_model = Some("sonnet".into());
     let session = ClaudeSession::from_state(Arc::clone(&state));
 
     session
@@ -126,7 +126,7 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
         let m = state.model_state.lock().await;
         assert_eq!(m.model, "opus");
         assert_eq!(m.context_tier.as_deref(), Some("1m"));
-        assert_eq!(m.applied_model, "sonnet");
+        assert_eq!(m.applied_model.as_deref(), Some("sonnet"));
     }
 
     peer.send(&json!({ "type": "result", "uuid": "r1" })).await;
@@ -153,7 +153,10 @@ async fn set_model_during_active_turn_defers_control_frame_to_next_turn() {
     let user = peer.recv().await;
     assert_eq!(user["type"], "user");
     assert!(user.to_string().contains("乙轮"));
-    assert_eq!(state.model_state.lock().await.applied_model, "opus[1m]");
+    assert_eq!(
+        state.model_state.lock().await.applied_model.as_deref(),
+        Some("opus[1m]")
+    );
 
     ch.shutdown().await;
     wait_pump(pump).await;
@@ -310,14 +313,10 @@ async fn interrupt_racing_before_user_frame_reissues_interrupt_after_send() {
         .send_turn(TurnInput::text(big_text))
         .await
         .expect("send_turn");
-    // 等待 sent_turn 发布（事件驱动轮询让步，无固定 sleep）。
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while *state.sent_turn.lock().await == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("等待 sent_turn 发布");
+    // 等待 sent_turn 发布（事件通知驱动有界等待，零忙等与固定 sleep）。
+    tokio::time::timeout(Duration::from_secs(2), state.wait_sent_turn_nonzero())
+        .await
+        .expect("等待 sent_turn 发布");
 
     // 模拟 interrupt() 抢先标记取消（且已在 user 帧之前发过空打断），此时仅靠 send_turn 写完后补发 interrupt。
     let sent_gen = *state.sent_turn.lock().await;
@@ -471,14 +470,9 @@ async fn claude_interrupt_cancel_grace_handshake_cancel_and_missing_bin_error_co
     assert!(ch.is_closed(), "cancel_grace 到期后必须关停无响应通道");
 
     // 3) 缺失 CLI 可执行文件必须映射为 ErrorCode::ProviderUnavailable。
-    let (missing_state, mut missing_events) = ClaudeState::for_test(PermissionMode::Auto, None);
-    let mut bad_state = ClaudeState::for_test(PermissionMode::Auto, None).0;
-    let _ = &missing_state;
+    let (mut bad_state, mut bad_rx) = ClaudeState::for_test(PermissionMode::Auto, None);
     Arc::get_mut(&mut bad_state).expect("unique").bin =
         PathBuf::from("/nonexistent/meshagent-missing-claude");
-    let (bad_tx, mut bad_rx) = tokio::sync::mpsc::unbounded_channel();
-    Arc::get_mut(&mut bad_state).expect("unique").events = bad_tx;
-    let _ = &mut missing_events;
     let bad_session = ClaudeSession::from_state(bad_state);
     bad_session
         .send_turn(TurnInput::text("ping"))
@@ -492,4 +486,83 @@ async fn claude_interrupt_cancel_grace_handshake_cancel_and_missing_bin_error_co
         } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
         other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn handshake_error_slot_preserves_pre_init_result_and_malformed_question_never_auto_allows() {
+    // 1) `--resume` 进程先发错误 result 再断链，即使 send_control 晚于泵退出才执行也能读到错误槽。
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, Some("sid-old"));
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    let slot = new_handshake_error_slot();
+    let (_activate_tx, activate_rx) = oneshot::channel();
+    let pump = tokio::spawn(pump_claude(
+        Arc::clone(&state),
+        Arc::clone(&ch),
+        inbound,
+        activate_rx,
+        Arc::clone(&slot),
+        None,
+    ));
+    peer.send(&json!({
+        "type": "result",
+        "is_error": true,
+        "result": "No conversation found with session ID: sid-old"
+    }))
+    .await;
+    peer.shutdown_write().await;
+    wait_pump(pump).await;
+    let err = state
+        .send_control_with_slot(&ch, json!({ "subtype": "initialize" }), Some(&slot))
+        .await
+        .expect_err("应返回握手前 result 错误");
+    assert!(resume_session_missing(&err), "应保留会话缺失标记: {err}");
+
+    // 2) Auto 模式下畸形 AskUserQuestion 绝不得降级自动放行，必须明确返回 deny。
+    let (q_state, mut q_events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (q_ch, _q_in, mut q_peer) = duplex_ndjson(4096);
+    q_state.channel.set(Arc::clone(&q_ch)).await;
+    let tg = q_state.flags.try_begin_turn().expect("begin");
+    q_state
+        .channel
+        .bind_turn(&q_ch, &q_state.flags, tg)
+        .await
+        .expect("bind");
+    *q_state.sent_turn.lock().await = tg;
+    handle_inbound_message(
+        &q_state,
+        &q_ch,
+        &json!({
+            "type": "control_request",
+            "request_id": "bad-q",
+            "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {} }
+        }),
+    )
+    .await;
+    let reply = q_peer.recv().await;
+    assert_eq!(reply["response"]["response"]["behavior"], "deny");
+    assert!(q_events.try_recv().is_err());
+
+    // 3) 写失败（BrokenPipe）早于泵读完握手前 result 时，send_control_with_slot 必须等待槽离开 Pending 再返回准确错误。
+    let (r_state, _r_events) = ClaudeState::for_test(PermissionMode::Auto, Some("sid-race"));
+    let (r_ch, _r_in, _r_peer) = duplex_ndjson(4096);
+    let r_slot = new_handshake_error_slot();
+    r_ch.shutdown().await;
+    let send_task = tokio::spawn({
+        let st = Arc::clone(&r_state);
+        let ch = Arc::clone(&r_ch);
+        let slot = Arc::clone(&r_slot);
+        async move {
+            st.send_control_with_slot(&ch, json!({ "subtype": "initialize" }), Some(&slot))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    // 模拟入站泵晚一步收到握手前错误 result 并落槽唤醒等待者。
+    r_slot.set_error("Claude 续聊结果错误: No conversation found with session ID: sid-race".into());
+    let raced_err = tokio::time::timeout(Duration::from_secs(1), send_task)
+        .await
+        .expect("应被 watch 立即唤醒")
+        .expect("join")
+        .expect_err("应返回握手前 result 错误");
+    assert!(resume_session_missing(&raced_err), "got: {raced_err}");
 }

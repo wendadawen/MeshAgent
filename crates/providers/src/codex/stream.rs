@@ -17,6 +17,7 @@ struct DraftItem {
     id: Option<String>,
     chars: usize,
     prefix: Option<String>,
+    partially_sealed: bool,
 }
 
 impl DraftItem {
@@ -25,6 +26,7 @@ impl DraftItem {
             id: id.map(str::to_owned),
             chars: 0,
             prefix: (channel == StreamChannel::Text).then(String::new),
+            partially_sealed: false,
         }
     }
 
@@ -91,7 +93,7 @@ impl CodexTurnStream {
 
     fn seal_all_drafts(&mut self) {
         if let Some(draft) = self.active_text.take()
-            && draft.chars > 0
+            && (draft.chars > 0 || draft.partially_sealed)
         {
             self.sealed_text.insert(draft.id, draft.prefix);
         }
@@ -126,44 +128,61 @@ impl CodexTurnStream {
     }
 
     /// 将 `channel` 及其下方被压住的所有草稿封口（不再允许越过已封口块跨界回滚）。
+    /// 仅对栈顶剩余切片不再包含的通道执行封口，绝不提前将仍在途的 `thinking` 写入 `closed_thinking_ids`。
     fn seal_up_through(&mut self, channel: StreamChannel) {
         let Some(pos) = self.write_stack.iter().rposition(|(ch, _)| *ch == channel) else {
             match channel {
                 StreamChannel::Text => {
                     if let Some(draft) = self.active_text.take()
-                        && draft.chars > 0
+                        && (draft.chars > 0 || draft.partially_sealed)
                     {
                         self.sealed_text.insert(draft.id, draft.prefix);
                     }
                 }
                 StreamChannel::Thinking => {
-                    if let Some(draft) = self.active_thinking.take()
-                        && let Some(id) = draft.id
-                    {
-                        self.closed_thinking_ids.insert(id);
-                    }
+                    self.active_thinking = None;
                 }
             }
             return;
         };
-        let mut sealed_channels = [false; 2];
-        for (ch, _) in self.write_stack.drain(..=pos) {
+        let mut drained_text = 0usize;
+        let mut drained_thinking = 0usize;
+        for (ch, chars) in self.write_stack.drain(..=pos) {
             match ch {
-                StreamChannel::Text => sealed_channels[0] = true,
-                StreamChannel::Thinking => sealed_channels[1] = true,
+                StreamChannel::Text => drained_text = drained_text.saturating_add(chars),
+                StreamChannel::Thinking => {
+                    drained_thinking = drained_thinking.saturating_add(chars);
+                }
             }
         }
-        if sealed_channels[0]
-            && let Some(draft) = self.active_text.take()
-            && draft.chars > 0
-        {
-            self.sealed_text.insert(draft.id, draft.prefix);
+        if drained_text > 0 {
+            if self
+                .write_stack
+                .iter()
+                .any(|(ch, _)| *ch == StreamChannel::Text)
+            {
+                if let Some(draft) = self.active_text.as_mut() {
+                    draft.chars = draft.chars.saturating_sub(drained_text);
+                    draft.partially_sealed = true;
+                }
+            } else if let Some(draft) = self.active_text.take()
+                && (draft.chars > 0 || draft.partially_sealed)
+            {
+                self.sealed_text.insert(draft.id, draft.prefix);
+            }
         }
-        if sealed_channels[1]
-            && let Some(draft) = self.active_thinking.take()
-            && let Some(id) = draft.id
-        {
-            self.closed_thinking_ids.insert(id);
+        if drained_thinking > 0 {
+            if self
+                .write_stack
+                .iter()
+                .any(|(ch, _)| *ch == StreamChannel::Thinking)
+            {
+                if let Some(draft) = self.active_thinking.as_mut() {
+                    draft.chars = draft.chars.saturating_sub(drained_thinking);
+                }
+            } else {
+                self.active_thinking = None;
+            }
         }
     }
 
@@ -249,9 +268,13 @@ impl CodexTurnStream {
             out.extend(self.retire_or_seal_on_supersede(channel));
         }
         let chars = text.chars().count();
-        self.slot_mut(channel)
-            .get_or_insert_with(|| DraftItem::new(channel, item_id))
-            .append(item_id, &text);
+        if self.slot_ref(channel).is_none() {
+            let draft = self.new_draft(channel, item_id);
+            *self.slot_mut(channel) = Some(draft);
+        }
+        if let Some(draft) = self.slot_mut(channel).as_mut() {
+            draft.append(item_id, &text);
+        }
         self.record_write(channel, chars);
         out.push(match channel {
             StreamChannel::Text => DriverEvent::TextDelta { text },
@@ -277,6 +300,10 @@ impl CodexTurnStream {
         }
         self.reset_emitted = true;
         true
+    }
+
+    pub(super) fn was_reset_emitted(&self) -> bool {
+        self.reset_emitted
     }
 
     pub(super) fn completion_events(&mut self, params: &Value) -> Vec<DriverEvent> {
@@ -306,10 +333,10 @@ impl CodexTurnStream {
                 let at_top = self.is_exclusively_at_top(StreamChannel::Text);
                 if let Some(draft) = self.active_text.take() {
                     self.seal_up_through(StreamChannel::Text);
-                    if draft.chars > 0 {
+                    if draft.chars > 0 || draft.partially_sealed {
                         return TextCompletion::Streamed {
                             prefix: draft.prefix,
-                            tail_chars: at_top.then_some(draft.chars),
+                            tail_chars: (at_top && !draft.partially_sealed).then_some(draft.chars),
                         };
                     }
                 }
@@ -366,6 +393,19 @@ impl CodexTurnStream {
         out
     }
 
+    fn new_draft(&mut self, channel: StreamChannel, id: Option<&str>) -> DraftItem {
+        let mut draft = DraftItem::new(channel, id);
+        // 仅具名条目才可跨边界继承已封口前缀，禁止匿名 (`None`) 新消息错接上一段正文。
+        if channel == StreamChannel::Text
+            && let Some(id) = id
+            && let Some(sealed_prefix) = self.sealed_text.remove(&Some(id.to_owned()))
+        {
+            draft.prefix = sealed_prefix;
+            draft.partially_sealed = true;
+        }
+        draft
+    }
+
     fn begin_draft(&mut self, channel: StreamChannel, id: Option<&str>) -> Vec<DriverEvent> {
         let mut out = Vec::new();
         let same = self
@@ -377,32 +417,39 @@ impl CodexTurnStream {
         if self.slot_ref(channel).is_some() {
             out.extend(self.retire_or_seal_on_supersede(channel));
         }
-        *self.slot_mut(channel) = Some(DraftItem::new(channel, id));
+        let draft = self.new_draft(channel, id);
+        *self.slot_mut(channel) = Some(draft);
         out
     }
 
     fn retire_or_seal_on_supersede(&mut self, channel: StreamChannel) -> Option<DriverEvent> {
         let draft = self.slot_ref(channel)?;
-        if draft.chars == 0 {
+        if draft.chars == 0 && !draft.partially_sealed {
             let taken = self.slot_mut(channel).take()?;
             if let Some(id) = taken.id {
                 self.closed_ids(channel).insert(id);
             }
             return None;
         }
-        if self.is_exclusively_at_top(channel) {
+        if !draft.partially_sealed && self.is_exclusively_at_top(channel) {
             let taken = self.slot_mut(channel).take()?;
             if let Some(id) = taken.id {
                 self.closed_ids(channel).insert(id);
             }
-            let _ = self.write_stack.pop();
-            return Some(DriverEvent::StreamRollback {
+            let (_, stack_chars) = self.write_stack.pop()?;
+            return (stack_chars > 0).then_some(DriverEvent::StreamRollback {
                 channel,
-                chars: taken.chars,
+                chars: stack_chars,
             });
         }
         // 该通道已被另一通道压在栈下，越界回滚会被前端 rollbackParts 拦截，必须原地封口不发跨界回滚。
+        let superseded_thinking_id = (channel == StreamChannel::Thinking)
+            .then(|| self.active_thinking.as_ref().and_then(|d| d.id.clone()))
+            .flatten();
         self.seal_up_through(channel);
+        if let Some(id) = superseded_thinking_id {
+            self.closed_thinking_ids.insert(id);
+        }
         None
     }
 

@@ -11,6 +11,7 @@ pub(super) fn match_choice<'a>(choices: &'a [ChoiceSpec], raw: &str) -> Option<&
     choices
         .iter()
         .find(|c| c.const_val == raw)
+        .or_else(|| choices.iter().find(|c| c.const_val.trim() == raw))
         .or_else(|| choices.iter().find(|c| c.label == raw))
         .or_else(|| choices.iter().find(|c| c.label.eq_ignore_ascii_case(raw)))
         .map(|c| c.const_val.as_str())

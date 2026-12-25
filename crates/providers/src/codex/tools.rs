@@ -34,10 +34,6 @@ pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
     }]
 }
 
-pub(crate) fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
-    map_tool_completed_with_output(params, None)
-}
-
 /// 映射工具完成帧；若为 `commandExecution` 且帧内缺省 `aggregatedOutput`，回退使用流式累计输出。
 pub(crate) fn map_tool_completed_with_output(
     params: &Value,
@@ -55,8 +51,18 @@ pub(crate) fn map_tool_completed_with_output(
     }
     let call_id = str_field(item, "id").unwrap_or("item").to_string();
     let status = str_field(item, "status").unwrap_or("completed");
-    let ok = !matches!(status, "failed" | "declined" | "error" | "cancelled")
-        && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
+    let has_mcp_error = kind == "mcpToolCall"
+        && (item.get("error").is_some_and(is_non_empty_error)
+            || item
+                .pointer("/result/isError")
+                .or_else(|| item.pointer("/result/is_error"))
+                .and_then(Value::as_bool)
+                == Some(true));
+    let ok = !matches!(
+        status,
+        "failed" | "declined" | "error" | "cancelled" | "interrupted"
+    ) && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0
+        && !has_mcp_error;
 
     let backfill_input = match kind {
         "webSearch" => web_search_summary(item),
@@ -308,10 +314,20 @@ fn mcp_tool_output(item: &Value) -> Option<String> {
     generic_tool_output(item)
 }
 
+fn is_non_empty_error(val: &Value) -> bool {
+    match val {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        _ => true,
+    }
+}
+
 fn generic_tool_output(item: &Value) -> Option<String> {
     item.get("aggregatedOutput")
         .or_else(|| item.get("output"))
-        .or_else(|| item.get("error").and_then(|e| e.get("message")))
+        .or_else(|| item.get("error").and_then(|e| e.get("message").or(Some(e))))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -336,7 +352,8 @@ mod tests {
                 if call_id == "ws-1" && name == "search" && input_summary.is_empty()
         ));
 
-        let completed = map_tool_completed(&json!({
+        let completed = map_tool_completed_with_output(
+            &json!({
             "item": {
                 "type": "webSearch",
                 "id": "ws-1",
@@ -350,7 +367,9 @@ mod tests {
                     { "title": "Rust Tokio Select", "url": "https://example.com/select" }
                 ]
             }
-        }));
+            }),
+            None,
+        );
         assert!(matches!(
             completed.as_slice(),
             [DriverEvent::ToolFinished {
@@ -366,14 +385,17 @@ mod tests {
 
     #[test]
     fn web_search_open_page_and_file_change_and_mcp_extract_real_fields() {
-        let open_page = map_tool_completed(&json!({
+        let open_page = map_tool_completed_with_output(
+            &json!({
             "item": {
                 "type": "webSearch",
                 "id": "ws-2",
                 "query": "",
                 "action": { "type": "openPage", "url": "https://docs.example.com/en/latest/" }
             }
-        }));
+            }),
+            None,
+        );
         assert!(matches!(
             open_page.as_slice(),
             [DriverEvent::ToolFinished {
@@ -384,7 +406,8 @@ mod tests {
                 && output_summary.contains("https://docs.example.com/en/latest/")
         ));
 
-        let fc = map_tool_completed(&json!({
+        let fc = map_tool_completed_with_output(
+            &json!({
             "item": {
                 "type": "fileChange",
                 "id": "fc-1",
@@ -393,7 +416,9 @@ mod tests {
                     { "path": "src/main.rs", "kind": "update", "diff": "+println!(\"hi\");" }
                 ]
             }
-        }));
+            }),
+            None,
+        );
         assert!(matches!(
             fc.as_slice(),
             [DriverEvent::ToolFinished {
@@ -403,7 +428,8 @@ mod tests {
             }] if paths == "src/main.rs" && output_summary.contains("+println!")
         ));
 
-        let mcp = map_tool_completed(&json!({
+        let mcp = map_tool_completed_with_output(
+            &json!({
             "item": {
                 "type": "mcpToolCall",
                 "id": "mcp-1",
@@ -414,7 +440,9 @@ mod tests {
                     "content": [{ "type": "text", "text": "2 tasks running" }]
                 }
             }
-        }));
+            }),
+            None,
+        );
         assert!(matches!(
             mcp.as_slice(),
             [DriverEvent::ToolFinished {
@@ -423,11 +451,45 @@ mod tests {
                 ..
             }] if output_summary == "2 tasks running"
         ));
+
+        // mcpToolCall 的 result.isError=true 或非空 error 必须判失败。
+        let mcp_is_err = map_tool_completed_with_output(
+            &json!({
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "mcp-2",
+                    "status": "completed",
+                    "result": { "isError": true, "content": [{ "type": "text", "text": "bad arg" }] }
+                }
+            }),
+            None,
+        );
+        assert!(matches!(
+            mcp_is_err.as_slice(),
+            [DriverEvent::ToolFinished { ok: false, output_summary, .. }] if output_summary == "bad arg"
+        ));
+
+        let mcp_err_obj = map_tool_completed_with_output(
+            &json!({
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "mcp-3",
+                    "status": "completed",
+                    "error": { "message": "upstream timeout" }
+                }
+            }),
+            None,
+        );
+        assert!(matches!(
+            mcp_err_obj.as_slice(),
+            [DriverEvent::ToolFinished { ok: false, output_summary, .. }] if output_summary == "upstream timeout"
+        ));
     }
 
     #[test]
     fn file_change_preserves_trailing_blank_context_line_across_multiple_files() {
-        let fc = map_tool_completed(&json!({
+        let fc = map_tool_completed_with_output(
+            &json!({
             "item": {
                 "type": "fileChange",
                 "id": "fc-multi",
@@ -445,7 +507,9 @@ mod tests {
                     }
                 ]
             }
-        }));
+            }),
+            None,
+        );
         let [DriverEvent::ToolFinished { output_summary, .. }] = fc.as_slice() else {
             panic!("expected ToolFinished");
         };

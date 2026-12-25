@@ -8,8 +8,37 @@ use crate::claude::dynamic::build_launch_settings_json;
 use crate::claude::map::summarize_input;
 use crate::claude::result_class::classify_error_code;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::question::{ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt};
-use crate::traits::TurnInput;
+use crate::question::{
+    ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt, parse_structured_questions,
+};
+use crate::redact::redact_mcp_secrets;
+use crate::traits::{ProviderError, TurnInput};
+
+/// 常驻进程退出或握手前 `result` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
+pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
+pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
+
+/// 判定工具名是否属于交互提问工具（命中后绝不允许降级落入普通工具审批或 Auto 自动放行）。
+pub(crate) fn is_question_tool(tool_name: &str) -> bool {
+    matches!(tool_name.trim(), "AskUserQuestion" | "AskQuestion")
+}
+
+/// 解析反向 `control_request` / `can_use_tool` 的公共头部与输入负载。
+pub(super) fn parse_can_use_tool_raw(msg: &Value) -> Option<(String, &str, Value)> {
+    if str_field(msg, "type") != Some("control_request") {
+        return None;
+    }
+    let request_id = str_field(msg, "request_id")
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let req = msg.get("request")?;
+    if str_field(req, "subtype") != Some("can_use_tool") {
+        return None;
+    }
+    let tool_name = str_field(req, "tool_name").unwrap_or("");
+    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    Some((request_id, tool_name, input))
+}
 
 /// 解析后的 Claude 反向工具审批请求（`control_request` / `can_use_tool`）。
 #[derive(Debug, Clone, PartialEq)]
@@ -57,24 +86,20 @@ pub(crate) fn build_user_frame(input: &TurnInput) -> Value {
     })
 }
 
-/// 若反向 `can_use_tool` 属于 `AskUserQuestion`，提取提问文本与选项。
+/// 若反向 `can_use_tool` 属于 `AskUserQuestion`，提取提问文本与选项（兼容 `questions`、`prompt` 与顶层 `question`）。
 pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion> {
-    if str_field(msg, "type") != Some("control_request") {
+    let (request_id, tool, input) = parse_can_use_tool_raw(msg)?;
+    if !is_question_tool(tool) {
         return None;
     }
-    let request_id = str_field(msg, "request_id")
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let req = msg.get("request")?;
-    if str_field(req, "subtype") != Some("can_use_tool") {
-        return None;
-    }
-    let tool = str_field(req, "tool_name").unwrap_or("");
-    if tool != "AskUserQuestion" && tool != "AskQuestion" {
-        return None;
-    }
-    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-    let parsed = parse_question_or_prompt(&input, None)?;
+    let parsed = parse_question_or_prompt(&input, None).or_else(|| {
+        input
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|_| parse_structured_questions(std::slice::from_ref(&input)))
+    })?;
     Some(ParsedClaudeQuestion {
         request_id,
         parsed,
@@ -101,21 +126,15 @@ pub(crate) fn build_question_response(
 }
 
 pub(crate) fn parse_control_approval(msg: &Value) -> Option<ParsedClaudeApproval> {
-    if str_field(msg, "type") != Some("control_request") {
+    let (request_id, raw_tool, input) = parse_can_use_tool_raw(msg)?;
+    if is_question_tool(raw_tool) {
         return None;
     }
-    let request_id = str_field(msg, "request_id")
-        .filter(|s| !s.is_empty())?
-        .to_string();
     let req = msg.get("request")?;
-    if str_field(req, "subtype") != Some("can_use_tool") {
-        return None;
-    }
-    let tool_name = str_field(req, "tool_name")
+    let tool_name = Some(raw_tool.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("tool")
         .to_string();
-    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
     let summary_raw = summarize_input(&input);
     let summary = if summary_raw.is_empty() {
         format!("执行 {tool_name}")
@@ -272,20 +291,8 @@ pub(crate) fn result_error_with_code(
     crate::session_kit::redacted_error(code, detail, mcp_servers)
 }
 
-use std::sync::Arc;
-
-use super::conn::{ClaudeState, PendingApproval, PendingQuestion};
-use crate::process::redact_mcp_secrets;
-use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::{DriverEvent, ProviderError};
-use mesh_protocol::PermissionMode;
-
-/// 常驻进程退出或握手前 `result` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
-pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
-pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
-
-pub(super) fn exit_reason(state: &ClaudeState, raw_stderr: &str) -> String {
-    let stderr = redact_mcp_secrets(raw_stderr, &state.mcp_servers);
+pub(super) fn exit_reason(raw_stderr: &str, mcp_servers: &[ExternalMcpServer]) -> String {
+    let stderr = redact_mcp_secrets(raw_stderr, mcp_servers);
     if stderr.is_empty() {
         format!("{EXIT_REASON_PREFIX}已退出")
     } else {
@@ -304,161 +311,6 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
         && ["no conversation found", "session not found"]
             .iter()
             .any(|marker| lowered.contains(marker))
-}
-
-pub(super) async fn resolve_control_response(
-    state: &ClaudeState,
-    channel: &Arc<NdjsonChannel>,
-    msg: &Value,
-) {
-    let Some(resp) = msg.get("response") else {
-        return;
-    };
-    let Some(req_id) = resp
-        .get("request_id")
-        .or_else(|| msg.get("request_id"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    let owner_ptr = Arc::as_ptr(channel) as usize;
-    let waiter = {
-        let mut waiters = state
-            .control_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if waiters
-            .get(req_id)
-            .is_some_and(|(ptr, _)| *ptr == owner_ptr)
-        {
-            waiters.remove(req_id).map(|(_, tx)| tx)
-        } else {
-            None
-        }
-    };
-    let Some(waiter) = waiter else {
-        return;
-    };
-    if resp.get("subtype").and_then(Value::as_str) == Some("error") {
-        let detail = resp
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Claude 控制指令被拒绝");
-        let detail = redact_mcp_secrets(detail, &state.mcp_servers);
-        let _ = waiter.send(Err(ProviderError::Process(detail)));
-    } else {
-        let _ = waiter.send(Ok(resp.clone()));
-    }
-}
-
-pub(super) async fn reject_control_request(channel: &Arc<NdjsonChannel>, msg: &Value) {
-    if let Some(parsed) = parse_control_approval(msg) {
-        let reply = build_permission_response(
-            &parsed.request_id,
-            ApprovalDecision::Deny,
-            &parsed.input,
-            true,
-        );
-        let _ = channel.send(&reply).await;
-    } else if let Some(rid) = msg.get("request_id").and_then(Value::as_str) {
-        let _ = channel
-            .send(&build_control_error(rid, "客户端未实现该控制请求"))
-            .await;
-    }
-}
-
-async fn active_control_turn(state: &ClaudeState, conn_gen: u64) -> Option<u64> {
-    let sent_turn = *state.sent_turn.lock().await;
-    state
-        .flags
-        .current_and_cancelled_for_conn(conn_gen)
-        .filter(|(g, cancelled)| sent_turn == *g && !cancelled && !state.flags.is_stopped())
-        .map(|(g, _)| g)
-}
-
-fn is_turn_active_for_conn(state: &ClaudeState, conn_gen: u64, turn_gen: u64) -> bool {
-    state
-        .flags
-        .current_and_cancelled_for_conn(conn_gen)
-        .is_some_and(|(g, cancelled)| g == turn_gen && !cancelled)
-        && !state.flags.is_stopped()
-}
-
-pub(super) async fn handle_control_request(
-    state: &ClaudeState,
-    channel: &Arc<NdjsonChannel>,
-    conn_gen: u64,
-    msg: &Value,
-) {
-    let Some(turn_gen) = active_control_turn(state, conn_gen).await else {
-        reject_control_request(channel, msg).await;
-        return;
-    };
-    if let Some(parsed_q) = parse_control_question(msg) {
-        let pending = PendingQuestion {
-            channel: Arc::clone(channel),
-            request_id: parsed_q.request_id,
-            question_keys: parsed_q.parsed.keys,
-            input: parsed_q.input,
-        };
-        let Some(question_id) = state
-            .questions
-            .insert_if(
-                || is_turn_active_for_conn(state, conn_gen, turn_gen),
-                pending,
-            )
-            .await
-        else {
-            reject_control_request(channel, msg).await;
-            return;
-        };
-        let _ = state.events.send(DriverEvent::QuestionRequested {
-            question_id,
-            items: parsed_q.parsed.items,
-            deferred: false,
-        });
-        return;
-    }
-    let Some(parsed) = parse_control_approval(msg) else {
-        reject_control_request(channel, msg).await;
-        return;
-    };
-    if *state.permission.lock().await == PermissionMode::Auto {
-        if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
-            reject_control_request(channel, msg).await;
-            return;
-        }
-        let reply = build_permission_response(
-            &parsed.request_id,
-            ApprovalDecision::Allow,
-            &parsed.input,
-            false,
-        );
-        let _ = channel.send(&reply).await;
-        return;
-    }
-    let pending = PendingApproval {
-        channel: Arc::clone(channel),
-        request_id: parsed.request_id,
-        input: parsed.input,
-    };
-    let Some(approval_id) = state
-        .approvals
-        .insert_if(
-            || is_turn_active_for_conn(state, conn_gen, turn_gen),
-            pending,
-        )
-        .await
-    else {
-        reject_control_request(channel, msg).await;
-        return;
-    };
-    let _ = state.events.send(DriverEvent::ApprovalRequested {
-        approval_id,
-        tool_name: parsed.tool_name,
-        summary: parsed.summary,
-        detail: parsed.detail,
-    });
 }
 
 #[cfg(test)]
@@ -502,5 +354,31 @@ mod tests {
         assert_eq!(parsed_q.parsed.items.len(), 1);
         assert_eq!(parsed_q.parsed.items[0].prompt, "选择方案？");
         assert_eq!(parsed_q.parsed.items[0].options.len(), 2);
+
+        // 兼容顶层 `question` 字段；无法解析的提问工具绝不降级成普通工具审批。
+        let top_q = json!({
+            "type": "control_request",
+            "request_id": "q-2",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": { "question": "确认继续？", "options": [{ "label": "继续" }] }
+            }
+        });
+        let parsed_top = parse_control_question(&top_q).expect("should parse top-level question");
+        assert_eq!(parsed_top.parsed.items[0].prompt, "确认继续？");
+        assert_eq!(parsed_top.parsed.items[0].options.len(), 1);
+
+        let broken_q = json!({
+            "type": "control_request",
+            "request_id": "q-3",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskQuestion",
+                "input": {}
+            }
+        });
+        assert!(parse_control_question(&broken_q).is_none());
+        assert!(parse_control_approval(&broken_q).is_none());
     }
 }

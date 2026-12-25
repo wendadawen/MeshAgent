@@ -23,12 +23,70 @@ pub(crate) fn build_mcp_redactor(servers: &[ExternalMcpServer]) -> SecretRedacto
     }
 }
 
+/// 常见非敏感配置字面值（布尔/日志级别/输出格式/协议/环境名等），跳过脱敏以免污染全局错误文案。
+const NON_SENSITIVE_ENV_VALUES: &[&str] = &[
+    "true",
+    "false",
+    "null",
+    "none",
+    "default",
+    "auto",
+    "always",
+    "never",
+    "enabled",
+    "disabled",
+    "info",
+    "warn",
+    "warning",
+    "debug",
+    "error",
+    "trace",
+    "fatal",
+    "silent",
+    "quiet",
+    "verbose",
+    "json",
+    "text",
+    "plain",
+    "yaml",
+    "toml",
+    "html",
+    "stdio",
+    "http",
+    "https",
+    "utf8",
+    "utf-8",
+    "local",
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "prod",
+    "production",
+    "dev",
+    "development",
+    "staging",
+    "test",
+    "testing",
+];
+
+fn should_skip_env_value(val: &str) -> bool {
+    if val.len() < 4 {
+        return true;
+    }
+    if val.len() <= 5 && val.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    NON_SENSITIVE_ENV_VALUES
+        .iter()
+        .any(|word| val.eq_ignore_ascii_case(word))
+}
+
 fn collect_secret_needles(mcp_servers: &[ExternalMcpServer]) -> Vec<String> {
     let mut needles = Vec::new();
     for server in mcp_servers {
         for (_, val) in &server.env {
             let trimmed = val.trim();
-            if trimmed.len() < 4 {
+            if should_skip_env_value(trimmed) {
                 continue;
             }
             needles.push(trimmed.to_owned());
@@ -36,7 +94,7 @@ fn collect_secret_needles(mcp_servers: &[ExternalMcpServer]) -> Vec<String> {
                 && escaped.len() >= 2
             {
                 let inner = &escaped[1..escaped.len() - 1];
-                if inner != trimmed && inner.len() >= 4 {
+                if inner != trimmed && !should_skip_env_value(inner) {
                     needles.push(inner.to_owned());
                 }
             }
@@ -325,5 +383,22 @@ mod tests {
         let real_keys =
             "a=sk-AbCdEfGhIjKlMnOp b=sk-proj-abcdefghijklmnop c=sk-ant-abcdefghijklmnop";
         assert_eq!(redact_common_tokens(real_keys), "a=*** b=*** c=***");
+    }
+
+    #[test]
+    fn skips_generic_non_sensitive_env_values_while_redacting_real_secrets() {
+        let servers = vec![server_with_env(vec![
+            ("HEADLESS", "true"),
+            ("DEBUG", "false"),
+            ("LOG_LEVEL", "info"),
+            ("FORMAT", "json"),
+            ("PORT", "8080"),
+            ("API_SECRET", "super-secret-value-42"),
+        ])];
+        let msg = "json parse info failed: ok=true retry=false port=8080 tok=super-secret-value-42";
+        assert_eq!(
+            redact_mcp_secrets(msg, &servers),
+            "json parse info failed: ok=true retry=false port=8080 tok=***"
+        );
     }
 }

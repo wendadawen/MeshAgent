@@ -25,14 +25,14 @@ pub(crate) fn parse_turn_completed_classified(
         "completed" => (true, false, None),
         "interrupted" | "cancelled" => (false, true, None),
         _ => {
-            let err = turn.get("error");
-            let classified = err.map(|e| classify_codex_error(Some(e), None));
+            let err = turn.get("error").filter(|v| !v.is_null());
+            let classified = err.map(classify_codex_error);
             (false, false, classified)
         }
     }
 }
 
-/// 解析非重试的 `error` 通知；仅在存在错误对象或消息时返回结构化归类结果。
+/// 解析非重试的 `error` 通知；仅在存在非空错误对象或消息时返回结构化归类结果。
 pub(crate) fn parse_error_notification(params: &Value) -> Option<ClassifiedCodexError> {
     let will_retry = params
         .get("willRetry")
@@ -42,39 +42,30 @@ pub(crate) fn parse_error_notification(params: &Value) -> Option<ClassifiedCodex
     if will_retry {
         return None;
     }
-    let err = params.get("error")?;
-    Some(classify_codex_error(Some(err), None))
+    let err = params.get("error").filter(|v| !v.is_null())?;
+    Some(classify_codex_error(err))
 }
 
-/// 将 Codex 错误对象（`turn.error` / `error` 通知载荷）归类为标准 `ErrorCode`。
-pub(crate) fn classify_codex_error(
-    error: Option<&Value>,
-    fallback_message: Option<&str>,
-) -> ClassifiedCodexError {
-    let raw_message = error
-        .and_then(|e| {
-            str_field(e, "message")
-                .or_else(|| str_field(e, "additionalDetails"))
-                .or_else(|| e.as_str())
-        })
-        .or(fallback_message)
+/// 将 Codex 错误对象（`turn.error` / `error` 通知 / 远端 RPC 拒绝）归类为标准 `ErrorCode`。
+pub(crate) fn classify_codex_error(error: &Value) -> ClassifiedCodexError {
+    let raw_message = str_field(error, "message")
+        .or_else(|| str_field(error, "additionalDetails"))
+        .or_else(|| error.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
 
-    let additional = error
-        .and_then(|e| str_field(e, "additionalDetails"))
+    let additional = str_field(error, "additionalDetails")
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let info = error.and_then(|e| e.get("codexErrorInfo"));
+    let info = error.get("codexErrorInfo");
     let info_code = info.and_then(extract_codex_error_code);
     let http_status = info
         .and_then(extract_http_status)
-        .or_else(|| error.and_then(|e| e.get("httpStatusCode").and_then(Value::as_u64)));
+        .or_else(|| error.get("httpStatusCode").and_then(Value::as_u64));
 
-    let nested_code = error
-        .and_then(extract_nested_code)
+    let nested_code = extract_nested_code(error)
         .or_else(|| extract_json_code_from_str(&raw_message))
         .or_else(|| additional.and_then(extract_json_code_from_str));
 
@@ -184,11 +175,19 @@ fn extract_nested_code(error: &Value) -> Option<String> {
 
 fn extract_json_code_from_str(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if !trimmed.starts_with('{') {
-        return None;
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Some(code) = extract_nested_code(&parsed)
+    {
+        return Some(code);
     }
-    let parsed: Value = serde_json::from_str(trimmed).ok()?;
-    extract_nested_code(&parsed)
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if start < end
+        && let Ok(parsed) = serde_json::from_str::<Value>(&trimmed[start..=end])
+    {
+        return extract_nested_code(&parsed);
+    }
+    None
 }
 
 fn is_corrupted_history(
@@ -237,6 +236,10 @@ fn is_rate_limited(
     info_code.is_some_and(code_match)
         || nested_code.is_some_and(code_match)
         || lower_msg.contains("has reached their subscription sharing usage limit")
+        || lower_msg.contains("usage_limit_exceeded")
+        || lower_msg.contains("rate_limit_exceeded")
+        || lower_msg.contains("too many requests")
+        || lower_msg.contains("rate limit exceeded")
 }
 
 fn is_connection_error(

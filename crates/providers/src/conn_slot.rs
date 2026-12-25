@@ -157,7 +157,7 @@ impl<T: LiveProcess> ConnSlot<T> {
         true
     }
 
-    /// 回收已摘除的常驻连接；仅在无新连接取代该代号且会话未停止时广播进程离线，杜绝旧连接覆盖新连接 `alive: true`。
+    /// 回收已摘除的常驻连接；在槽锁内原子核对无新连接取代该代号并广播进程离线，杜绝与 `alive: true` 乱序竞态。
     pub(crate) async fn shutdown_detached(
         &self,
         detached: DetachedConn<T>,
@@ -165,11 +165,8 @@ impl<T: LiveProcess> ConnSlot<T> {
         flags: &TurnFlags,
     ) {
         detached.conn.shutdown().await;
-        let still_empty = {
-            let guard = self.inner.lock().await;
-            guard.conn.is_none() && guard.generation == detached.generation
-        };
-        if still_empty && !flags.is_stopped() {
+        let guard = self.inner.lock().await;
+        if guard.conn.is_none() && guard.generation == detached.generation && !flags.is_stopped() {
             let _ = events.send(DriverEvent::ProcessStateChanged { alive: false });
         }
     }
@@ -190,7 +187,7 @@ impl<T: LiveProcess> ConnSlot<T> {
     }
 
     /// 持槽锁原子核对 `target` 仍为当前连接并绑定 `turn_gen`，与 `take_if` 严格互斥（锁序 `inner -> TurnFlags::state`）。
-    pub async fn bind_turn(
+    pub(crate) async fn bind_turn(
         &self,
         target: &Arc<T>,
         flags: &TurnFlags,
@@ -216,11 +213,13 @@ impl<T: LiveProcess> ConnSlot<T> {
         guard.conn = Some(conn);
     }
 
-    /// 在未停机前提下安装新连接（若覆盖旧连接则在释放锁后关停旧连接）；若并发收到 `stop()` 则立即关闭新连接并返回错误。
-    pub(crate) async fn install(
+    /// 在未停机且连接存活前提下安装新连接并在槽锁内原子广播 `ProcessStateChanged { alive: true }`，
+    /// 消除与 `shutdown_detached` 并发广播 `alive: false` 的乱序竞态；若停机或连接已关闭则拒装并停机。
+    pub(crate) async fn install_and_notify(
         &self,
         conn: Arc<T>,
         flags: &TurnFlags,
+        events: &mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<(), ProviderError> {
         let replaced = {
             let mut guard = self.inner.lock().await;
@@ -229,8 +228,15 @@ impl<T: LiveProcess> ConnSlot<T> {
                 conn.shutdown().await;
                 return Err(ProviderError::Process("会话已停止".into()));
             }
+            if conn.is_closed() {
+                drop(guard);
+                conn.shutdown().await;
+                return Err(ProviderError::Process("底层常驻连接在安装前已关闭".into()));
+            }
             guard.generation = guard.generation.wrapping_add(1);
-            guard.conn.replace(conn)
+            let old = guard.conn.replace(conn);
+            let _ = events.send(DriverEvent::ProcessStateChanged { alive: true });
+            old
         };
         if let Some(old) = replaced {
             old.shutdown().await;

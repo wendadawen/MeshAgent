@@ -28,6 +28,11 @@ pub(super) fn apply_model_probe(
                         return (prev, false);
                     }
                     info.stale = Some(true);
+                } else {
+                    info.stale = None;
+                }
+                if info.checked_at.is_none() {
+                    info.checked_at = Some(now_ms);
                 }
                 info
             }
@@ -95,6 +100,14 @@ pub(super) fn apply_quota_probe(
                         return (prev, false);
                     }
                     snap.stale = Some(true);
+                } else if snap.confirmed_logged_out {
+                    snap.logged_in = false;
+                    snap.plan_label = None;
+                    snap.buckets.clear();
+                    snap.stale = None;
+                    snap.checked_at = Some(now_ms);
+                } else if snap.checked_at.is_none() {
+                    snap.checked_at = Some(now_ms);
                 }
                 snap.transient_failure = false;
                 snap.confirmed_logged_out = false;
@@ -111,6 +124,7 @@ pub(super) fn apply_quota_probe(
         Ok(mut snap) if snap.confirmed_logged_out => {
             let had_cache = cache.remove(&kind).is_some();
             snap.logged_in = false;
+            snap.plan_label = None;
             snap.buckets.clear();
             snap.stale = None;
             snap.checked_at = Some(now_ms);
@@ -122,16 +136,24 @@ pub(super) fn apply_quota_probe(
         Err(_) => preserve_quota_on_failure(cache, kind),
         Ok(mut snap) if snap.logged_in => {
             if snap.stale == Some(true) {
-                // 流式回退已超新鲜窗：不覆盖更新的磁盘/内存快照，也不触发落盘。
-                if cache
-                    .get(&kind)
-                    .is_some_and(|prev| snap.checked_at.is_none_or(|ts| prev.checked_at >= ts))
-                    && let Some(prev) = stale_quota_from_cache(cache, kind)
-                {
-                    return (prev, false);
-                }
                 snap.transient_failure = false;
                 snap.confirmed_logged_out = false;
+                // 流式回退已超新鲜窗：命中缓存无条件清 `disk_warm`，若回退更新则仅刷新内存不落盘。
+                if let Some(prev) = cache.get_mut(&kind) {
+                    prev.disk_warm = false;
+                    if snap.checked_at.is_none_or(|ts| prev.checked_at >= ts) {
+                        let mut out = prev.snapshot.clone();
+                        out.stale = Some(true);
+                        out.checked_at = Some(prev.checked_at);
+                        out.transient_failure = false;
+                        out.confirmed_logged_out = false;
+                        return (out, false);
+                    }
+                    if let Some(ts) = snap.checked_at {
+                        prev.checked_at = ts;
+                        prev.snapshot = snap.clone();
+                    }
+                }
                 return (snap, false);
             }
             let checked_at = snap.checked_at.unwrap_or(now_ms);
@@ -301,7 +323,10 @@ mod tests {
             None
         );
 
-        // 超新鲜窗流式回退不得覆盖更新的磁盘/内存快照或触发落盘。
+        // 超新鲜窗流式回退不得覆盖更新的磁盘/内存快照或触发落盘，且须同步清 disk_warm。
+        if let Some(entry) = qcache.get_mut(&ProviderKind::Agy) {
+            entry.disk_warm = true;
+        }
         let older_stale_q = ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: Some("older-stream".into()),
@@ -314,5 +339,59 @@ mod tests {
         assert!(!persist_old);
         assert_eq!(res_old.stale, Some(true));
         assert_eq!(res_old.plan_label.as_deref(), Some("fresh"));
+        assert!(
+            !qcache.get(&ProviderKind::Agy).expect("entry").disk_warm,
+            "命中更新缓存返回旧值时必须同步清除 disk_warm"
+        );
+
+        // 回退快照比旧 disk_warm 缓存更新时，无条件清 disk_warm 并仅刷新内存、不落盘。
+        if let Some(entry) = qcache.get_mut(&ProviderKind::Agy) {
+            entry.disk_warm = true;
+            entry.checked_at = 100;
+        }
+        let newer_stale_q = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("newer-stream".into()),
+            checked_at: Some(200),
+            stale: Some(true),
+            ..Default::default()
+        };
+        let (res_new, persist_new) =
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(newer_stale_q), false);
+        assert!(!persist_new);
+        assert_eq!(res_new.plan_label.as_deref(), Some("newer-stream"));
+        let updated = qcache.get(&ProviderKind::Agy).expect("entry");
+        assert!(!updated.disk_warm);
+        assert_eq!(updated.checked_at, 200);
+        assert_eq!(updated.snapshot.plan_label.as_deref(), Some("newer-stream"));
+
+        // 过期成功航班须补填 checked_at；过期明确登出须清理登录态与桶且不改动缓存。
+        let stale_ok_m = driver.probe().await;
+        let (res_stale_m, persist_sm) = apply_model_probe(
+            &mut mcache,
+            ProviderKind::Codex,
+            &driver,
+            Ok(stale_ok_m),
+            true,
+        );
+        assert!(!persist_sm);
+        assert!(res_stale_m.checked_at.is_some());
+        assert_eq!(res_stale_m.stale, None);
+
+        let stale_out_q = ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: Some("dirty".into()),
+            confirmed_logged_out: true,
+            ..Default::default()
+        };
+        let (res_out, persist_out) =
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(stale_out_q), true);
+        assert!(!persist_out);
+        assert!(!res_out.logged_in);
+        assert!(res_out.plan_label.is_none());
+        assert!(res_out.buckets.is_empty());
+        assert!(res_out.checked_at.is_some());
+        assert!(!res_out.confirmed_logged_out);
+        assert!(qcache.contains_key(&ProviderKind::Agy));
     }
 }

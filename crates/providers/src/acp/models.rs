@@ -55,11 +55,20 @@ pub(crate) fn resolve_model(
     let combined = effort_lower
         .as_deref()
         .map(|eff| format!("{req_lower}-{eff}"));
+    let (base, suffix_effort) = split_effort(&req_lower);
+    let base_combined = (base != req_lower)
+        .then(|| effort_lower.as_deref().map(|eff| format!("{base}-{eff}")))
+        .flatten();
 
-    let exact_candidates: [Option<&str>; 2] = if parameterized {
-        [Some(req_lower.as_str()), combined.as_deref()]
+    // 传统模式若请求本身已带 `-effort` 后缀且显式传入新 `effort`，先试 `{base}-{effort}` 再回退原 ID，避免被短路。
+    let exact_candidates: [Option<&str>; 3] = if parameterized {
+        [Some(req_lower.as_str()), combined.as_deref(), None]
     } else {
-        [combined.as_deref(), Some(req_lower.as_str())]
+        [
+            combined.as_deref(),
+            base_combined.as_deref(),
+            Some(req_lower.as_str()),
+        ]
     };
     for cand in exact_candidates.into_iter().flatten() {
         if let Some(found) = find_exact(available, cand) {
@@ -67,15 +76,11 @@ pub(crate) fn resolve_model(
         }
     }
 
-    let (base, suffix_effort) = split_effort(&req_lower);
     let effective_effort = explicit_effort.or_else(|| suffix_effort.map(str::to_owned));
-    let base_combined = (base != req_lower)
-        .then(|| effort_lower.as_deref().map(|eff| format!("{base}-{eff}")))
-        .flatten();
     let base_candidates: [Option<&str>; 2] = if parameterized {
         [Some(base), base_combined.as_deref()]
     } else {
-        [base_combined.as_deref(), Some(base)]
+        [Some(base), None]
     };
     for cand in base_candidates.into_iter().flatten() {
         if let Some(found) = find_exact(available, cand) {
@@ -85,7 +90,7 @@ pub(crate) fn resolve_model(
 
     available
         .iter()
-        .find(|m| split_effort(&m.id.to_ascii_lowercase()).0 == base)
+        .find(|m| split_effort(&m.id).0.eq_ignore_ascii_case(base))
         .map(|found| (found.id.clone(), effective_effort))
 }
 
@@ -131,12 +136,15 @@ pub(crate) fn sort_efforts(efforts: &mut [String]) {
 }
 
 pub(crate) fn split_effort(id: &str) -> (&str, Option<&'static str>) {
-    // 逆序优先识别 extra-high，避免误拆为 high。
+    let bytes = id.as_bytes();
+    // 逆序优先识别 extra-high，避免误拆为 high；内部按 ASCII 大小写不敏感匹配。
     for &effort in EFFORTS.iter().rev() {
-        if let Some(base) = id.strip_suffix(effort).and_then(|v| v.strip_suffix('-'))
-            && !base.is_empty()
+        let eff_len = effort.len();
+        if bytes.len() > eff_len + 1
+            && bytes[bytes.len() - eff_len - 1] == b'-'
+            && bytes[bytes.len() - eff_len..].eq_ignore_ascii_case(effort.as_bytes())
         {
-            return (base, Some(effort));
+            return (&id[..bytes.len() - eff_len - 1], Some(effort));
         }
     }
     (id, None)

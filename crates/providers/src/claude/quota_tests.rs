@@ -3,15 +3,24 @@ use serde_json::json;
 
 #[test]
 fn parses_auth_status_and_stream_rate_limits() {
-    let (logged_in, plan) = parse_auth_status(
+    let oauth = parse_auth_status(
         r#"{"loggedIn":true,"authMethod":"oauth_token","configDirectory":"/tmp/.claude"}"#,
     )
     .expect("有效登录 JSON");
-    assert!(logged_in);
-    assert_eq!(plan.as_deref(), Some("Claude 订阅"));
+    assert!(oauth.logged_in);
+    assert!(!oauth.is_api_key);
+    assert_eq!(oauth.plan_label.as_deref(), Some("Claude 订阅"));
+    let api_key =
+        parse_auth_status(r#"{"loggedIn":true,"authMethod":"api_key"}"#).expect("API 密钥 JSON");
+    assert!(api_key.logged_in && api_key.is_api_key);
+    assert_eq!(api_key.plan_label.as_deref(), Some("API 密钥"));
     assert_eq!(
         parse_auth_status(r#"{"loggedIn":false}"#),
-        Some((false, None))
+        Some(AuthStatus {
+            logged_in: false,
+            plan_label: None,
+            is_api_key: false,
+        })
     );
     assert_eq!(parse_auth_status("not json"), None);
     assert_eq!(parse_auth_status(r#"{"authMethod":"oauth_token"}"#), None);
@@ -55,17 +64,19 @@ fn auth_probe_clears_cache_only_on_explicit_logout_and_keeps_model_buckets() {
     }));
 
     // JSON 解析失败绝不误清有效缓存，并向注册表上报瞬态失败。
-    let malformed = apply_auth_probe(&cache, Some((true, "warning: updating cli")));
+    let (malformed, skip_bad) = apply_auth_probe(&cache, Some((true, "warning: updating cli")));
     assert!(!malformed.logged_in);
     assert!(malformed.transient_failure);
     assert!(!malformed.confirmed_logged_out);
     assert!(malformed.buckets.is_empty());
+    assert!(skip_bad);
 
-    let logged = apply_auth_probe(
+    let (logged, skip_oauth) = apply_auth_probe(
         &cache,
         Some((true, r#"{"loggedIn":true,"subscriptionType":"Max"}"#)),
     );
     assert!(logged.logged_in);
+    assert!(!skip_oauth);
     assert_eq!(logged.plan_label.as_deref(), Some("Max"));
     let labels: Vec<(&str, Option<&str>, Option<u8>)> = logged
         .buckets
@@ -81,13 +92,27 @@ fn auth_probe_clears_cache_only_on_explicit_logout_and_keeps_model_buckets() {
         ]
     );
 
+    // api_key 模式直接跳过 get_usage 探针并清空残留订阅桶，防止冷启误判未登录或瞬态失败。
+    let (api_snap, skip_api) = apply_auth_probe(
+        &cache,
+        Some((true, r#"{"loggedIn":true,"authMethod":"api_key"}"#)),
+    );
+    assert!(api_snap.logged_in && skip_api && !api_snap.transient_failure);
+    assert_eq!(api_snap.plan_label.as_deref(), Some("API 密钥"));
+    assert!(api_snap.buckets.is_empty());
+
     // 即使命令返回非零退出码，只要 JSON 明确声明 loggedIn: false，必须清空缓存。
-    let logged_out = apply_auth_probe(&cache, Some((false, r#"{"loggedIn":false}"#)));
+    cache.record_msg(&json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": { "rateLimitType": "seven_day", "utilization": 0.2, "resetsAt": future_sec }
+    }));
+    let (logged_out, skip_out) = apply_auth_probe(&cache, Some((false, r#"{"loggedIn":false}"#)));
     assert!(!logged_out.logged_in);
     assert!(logged_out.confirmed_logged_out);
     assert!(!logged_out.transient_failure);
+    assert!(skip_out);
     assert!(logged_out.buckets.is_empty());
-    assert!(cache.snapshot(true).is_empty());
+    assert!(cache.snapshot_with_timestamp(true).0.is_empty());
 }
 
 #[test]
@@ -115,7 +140,7 @@ fn overage_slug_deduplicates_with_get_usage_and_clears_on_none() {
             "resetsAt": future_sec
         }
     }));
-    let buckets = cache.snapshot(true);
+    let buckets = cache.snapshot_with_timestamp(true).0;
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].id.as_deref(), Some("seven_day_sonnet_4_5_beta"));
     assert_eq!(buckets[0].remaining_percent, Some(60));
@@ -128,10 +153,10 @@ fn overage_slug_deduplicates_with_get_usage_and_clears_on_none() {
             "rate_limit_info": { "rateLimitType": "seven_day_overage_included", "utilization": 0.5 }
         }),
         cache
-            .overage_name
+            .state
             .lock()
             .ok()
-            .and_then(|g| g.clone())
+            .and_then(|g| g.overage_name.clone())
             .as_deref(),
     );
     assert_eq!(

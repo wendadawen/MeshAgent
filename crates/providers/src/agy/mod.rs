@@ -194,7 +194,10 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
         });
         let (family, effort) = split_effort(id);
         let effort = effort.map(str::to_owned);
-        if let Some(existing) = families.iter_mut().find(|item| item.id == family) {
+        if let Some(existing) = families
+            .iter_mut()
+            .find(|item| item.id.eq_ignore_ascii_case(family))
+        {
             if let Some(eff) = effort
                 && !existing.efforts.iter().any(|e| e == &eff)
             {
@@ -250,8 +253,8 @@ mod tests {
     #[test]
     fn groups_tab_separated_agy_models_into_families() {
         let raw = "Fetching available models...\n\
-                   model-alpha-high\tModel Alpha (High)\n\
-                   model-alpha-medium\tModel Alpha (Medium)\n\
+                   model-alpha-HIGH\tModel Alpha (High)\n\
+                   model-alpha-Medium\tModel Alpha (Medium)\n\
                    model-orchestrator-v2\tOrchestrator (V2)\n\
                    model-orchestrator\tOrchestrator (V1)\n\
                    claude-sonnet-4-high\tClaude Sonnet 4 (High)\n";

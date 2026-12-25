@@ -8,14 +8,27 @@ use mesh_protocol::{ErrorCode, ErrorPayload};
 use serde_json::{Value, json};
 
 use crate::codex::conn::{CodexState, LiveCodex};
+use crate::codex::error_map::classify_codex_error;
 use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
-use crate::session_kit::{append_stderr_detail, classify_driver_error};
+use crate::session_kit::{
+    append_stderr_detail, classify_driver_error, redacted_error, spawn_cancel_grace,
+};
 use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{ProviderError, TurnInput};
 
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// 严格小于服务端 3s `INTERRUPT_TIMEOUT`，为子进程回收与失败强停预留余量。
 const TURN_INTERRUPT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 解包 `ProviderError` 内部原始错误文本，避免 `Display` 前缀干扰内嵌 JSON 错误码解析。
+fn raw_provider_error_detail(err: &ProviderError) -> &str {
+    match err {
+        ProviderError::Unavailable(msg)
+        | ProviderError::Process(msg)
+        | ProviderError::Unsupported(msg)
+        | ProviderError::InvalidInput(msg) => msg.as_str(),
+    }
+}
 
 pub(super) async fn classify_codex_failure(
     state: &CodexState,
@@ -24,12 +37,43 @@ pub(super) async fn classify_codex_failure(
     is_remote_rpc_rejection: bool,
     fallback: ErrorCode,
 ) -> ErrorPayload {
-    let conn_exited = !is_remote_rpc_rejection && live.is_some_and(|conn| conn.rpc.is_closed());
+    if is_remote_rpc_rejection {
+        let classified =
+            classify_codex_error(&Value::String(raw_provider_error_detail(err).to_owned()));
+        let code = if classified.code == ErrorCode::TurnFailed {
+            fallback
+        } else {
+            classified.code
+        };
+        return redacted_error(code, &classified.detail, &state.mcp_servers);
+    }
+    let conn_exited = live.is_some_and(|conn| conn.rpc.is_closed());
     let stderr = match live {
         Some(conn) if conn_exited => conn.rpc.stderr_snapshot().await,
         _ => String::new(),
     };
     classify_driver_error(err, conn_exited, &stderr, fallback, &state.mcp_servers)
+}
+
+async fn detach_for_turn(state: &CodexState, turn_gen: u64) {
+    let _ = state
+        .conn
+        .detach_for_turn_and_shutdown(&state.flags, turn_gen, &state.events)
+        .await;
+}
+
+/// 仅当本轮 `/compact` 被取消且尚未绑定原生 `turnId` 时才拆链收尾，避免误杀已转入原生 `turn/interrupt` 的连接。
+async fn cancel_compact_if_unbound(state: &CodexState, turn_gen: u64) {
+    let unbound = {
+        let _gate = state.start_gate.lock().await;
+        state.flags.current() == Some(turn_gen)
+            && state.flags.was_cancelled(turn_gen)
+            && state.active_turn_id.lock().await.is_none()
+    };
+    if unbound {
+        detach_for_turn(state, turn_gen).await;
+        finish_cancelled_compact(state, turn_gen).await;
+    }
 }
 
 pub(super) async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
@@ -94,17 +138,53 @@ pub(super) async fn run_compact_with_live(
         }
         return;
     }
-    let waiter = match live
-        .rpc
-        .start_call(
+    // 发包前先排空旧轮残留的入站通知，再延迟置位 `compacting`，杜绝旧 `turn/started`/`turn/completed` 被误认领；
+    // 发包前取消尚未向服务端发出压缩请求，直接收尾并保持连接存活。
+    let flushed = tokio::select! {
+        biased;
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            finish_cancelled_compact(state, turn_gen).await;
+            return;
+        }
+        res = live.rpc.flush_inbound() => res,
+    };
+    if let Err(err) = flushed {
+        detach_for_turn(state, turn_gen).await;
+        if state.flags.was_cancelled(turn_gen) {
+            finish_cancelled_compact(state, turn_gen).await;
+        } else {
+            let payload =
+                classify_codex_failure(state, Some(&live), &err, false, ErrorCode::AgentExited)
+                    .await;
+            state
+                .finish_turn(turn_gen, false, false, Some(payload))
+                .await;
+        }
+        return;
+    }
+    {
+        let _gate = state.start_gate.lock().await;
+        if !state.flags.running(turn_gen) {
+            drop(_gate);
+            finish_cancelled_compact(state, turn_gen).await;
+            return;
+        }
+        state.compacting.store(true, Ordering::SeqCst);
+    }
+    let waiter = match tokio::select! {
+        biased;
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            cancel_compact_if_unbound(state, turn_gen).await;
+            return;
+        }
+        res = live.rpc.start_call(
             "thread/compact/start",
             json!({ "threadId": live.thread_id }),
-        )
-        .await
-    {
+        ) => res,
+    } {
         Ok(waiter) => waiter,
         Err(err) => {
-            state.detach_live(&live).await;
+            detach_for_turn(state, turn_gen).await;
             if state.flags.was_cancelled(turn_gen) {
                 finish_cancelled_compact(state, turn_gen).await;
             } else {
@@ -121,8 +201,7 @@ pub(super) async fn run_compact_with_live(
     let outcome = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
-            state.detach_live(&live).await;
-            finish_cancelled_compact(state, turn_gen).await;
+            cancel_compact_if_unbound(state, turn_gen).await;
             return;
         }
         res = tokio::time::timeout(TURN_START_TIMEOUT, waiter.wait()) => match res {
@@ -134,16 +213,15 @@ pub(super) async fn run_compact_with_live(
     };
     match outcome {
         Ok(_) => {
-            // 仅当本轮被 mark_cancelled/stop 取消时才关停连接，绝不因先到达的正常 turn/completed 误杀健康 app-server。
+            // 仅当本轮被取消且尚未拿到原生 turnId 时才拆链，绝不因先到达的正常 turn/completed 误杀健康连接。
             if state.flags.was_cancelled(turn_gen) {
-                state.detach_live(&live).await;
-                finish_cancelled_compact(state, turn_gen).await;
+                cancel_compact_if_unbound(state, turn_gen).await;
             }
         }
         Err(failure) => {
             let is_remote = matches!(failure, RpcFailure::Remote(_)) && !live.rpc.is_closed();
             if !is_remote {
-                state.detach_live(&live).await;
+                detach_for_turn(state, turn_gen).await;
             }
             if state.flags.was_cancelled(turn_gen) {
                 finish_cancelled_compact(state, turn_gen).await;
@@ -171,42 +249,42 @@ async fn finish_cancelled_compact(state: &CodexState, turn_gen: u64) {
     }
 }
 
-pub(super) async fn start_turn(
-    state: &Arc<CodexState>,
-    turn_gen: u64,
-    input: &TurnInput,
-) -> Result<(), ProviderError> {
+pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &TurnInput) {
     let live = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
-            return Err(ProviderError::Process("已打断".into()));
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
         }
-        res = state.ensure_ready() => res?,
+        res = state.ensure_ready() => match res {
+            Ok(live) => live,
+            Err(err) => {
+                finish_start_failure(state, turn_gen, None, &err, ErrorCode::ProviderUnavailable)
+                    .await;
+                return;
+            }
+        }
     };
     if !state.flags.running(turn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
+        state.finish_turn(turn_gen, false, true, None).await;
+        return;
     }
-    if state
-        .conn
-        .bind_turn(&live, &state.flags, turn_gen)
-        .await
-        .is_none()
-    {
-        return Err(ProviderError::Process(if state.flags.running(turn_gen) {
-            "Codex 连接在发送前已断开".into()
-        } else {
-            "已打断".into()
-        }));
-    }
+    let Some(conn_gen) = state.conn.bind_turn(&live, &state.flags, turn_gen).await else {
+        let err = ProviderError::Process("Codex 连接在发送前已断开".into());
+        finish_start_failure(state, turn_gen, Some(&live), &err, ErrorCode::AgentExited).await;
+        return;
+    };
     tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
-            return Err(ProviderError::Process("已打断".into()));
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
         }
         () = live.rpc.begin_turn() => {}
     }
     if !state.flags.running(turn_gen) {
-        return Err(ProviderError::Process("已打断".into()));
+        state.finish_turn(turn_gen, false, true, None).await;
+        return;
     }
     let model = state.model.lock().await.clone();
     let effort = state.effort.lock().await.clone();
@@ -218,77 +296,153 @@ pub(super) async fn start_turn(
         "approvalPolicy": policy,
         "sandboxPolicy": sandbox_policy(),
     });
-    if !model.trim().is_empty() && model != "default" {
-        params["model"] = Value::String(model);
+    let trimmed_model = model.trim();
+    if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
+        params["model"] = Value::String(trimmed_model.to_string());
     }
-    if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
-        params["effort"] = Value::String(eff);
+    if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params["effort"] = Value::String(eff.to_string());
     }
     params["serviceTier"] = Value::String(if fast { "fast" } else { "default" }.to_string());
     {
         let mut gate = state.start_gate.lock().await;
         if !state.flags.running(turn_gen) {
-            return Err(ProviderError::Process("已打断".into()));
+            drop(gate);
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
         }
         *gate = Some(Default::default());
     }
-    let waiter = match live.rpc.start_call("turn/start", params).await {
+    let waiter = match tokio::select! {
+        biased;
+        _ = state.flags.wait_cancelled(turn_gen) => {
+            detach_for_turn(state, turn_gen).await;
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
+        }
+        res = live.rpc.start_call("turn/start", params) => res,
+    } {
         Ok(w) => w,
         Err(err) => {
             let stderr = live.rpc.stderr_snapshot().await;
-            state.detach_live(&live).await;
-            return Err(ProviderError::Process(append_stderr_detail(
-                &err.to_string(),
-                &stderr,
-            )));
+            detach_for_turn(state, turn_gen).await;
+            let detailed = ProviderError::Process(append_stderr_detail(&err.to_string(), &stderr));
+            finish_start_failure(
+                state,
+                turn_gen,
+                Some(&live),
+                &detailed,
+                ErrorCode::TurnFailed,
+            )
+            .await;
+            return;
         }
     };
     let res = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
-            // turn/start 已发出但尚未拿到 turn.id，必须摘槽关停防止孤儿原生轮次残留。
-            state.detach_live(&live).await;
-            return Err(ProviderError::Process("已打断".into()));
+            // turn/start 已发出但尚未拿到 turn.id，按轮号门控摘槽关停防止孤儿原生轮次残留。
+            detach_for_turn(state, turn_gen).await;
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
         }
         timed = tokio::time::timeout(TURN_START_TIMEOUT, waiter.wait()) => match timed {
             Ok(Ok(res)) => res,
-            Ok(Err(RpcFailure::Remote(err))) if !live.rpc.is_closed() => return Err(err),
+            Ok(Err(RpcFailure::Remote(err))) if !live.rpc.is_closed() => {
+                finish_remote_turn_rejection(state, turn_gen, &live, &err).await;
+                return;
+            }
             Ok(Err(failure)) => {
                 let err: ProviderError = failure.into();
                 let stderr = live.rpc.stderr_snapshot().await;
-                state.detach_live(&live).await;
-                return Err(ProviderError::Process(append_stderr_detail(
-                    &err.to_string(),
-                    &stderr,
-                )));
+                detach_for_turn(state, turn_gen).await;
+                let detailed =
+                    ProviderError::Process(append_stderr_detail(&err.to_string(), &stderr));
+                finish_start_failure(state, turn_gen, Some(&live), &detailed, ErrorCode::TurnFailed)
+                    .await;
+                return;
             }
             Err(_) => {
-                state.detach_live(&live).await;
-                return Err(ProviderError::Process("JSON-RPC 调用 `turn/start` 超时".into()));
+                detach_for_turn(state, turn_gen).await;
+                let err = ProviderError::Process("JSON-RPC 调用 `turn/start` 超时".into());
+                finish_start_failure(state, turn_gen, Some(&live), &err, ErrorCode::TurnFailed)
+                    .await;
+                return;
             }
         }
     };
-    let tid = res
+    let Some(tid) = res
         .pointer("/turn/id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProviderError::Process("Codex turn/start 未返回 turn.id".into()))?;
+    else {
+        let err = ProviderError::Process("Codex turn/start 未返回 turn.id".into());
+        finish_start_failure(state, turn_gen, Some(&live), &err, ErrorCode::TurnFailed).await;
+        return;
+    };
     let cancelled = {
         let _gate = state.start_gate.lock().await;
-        if state.flags.current() != Some(turn_gen) {
-            return Ok(());
+        if state.flags.current_for_conn(conn_gen) != Some(turn_gen) {
+            return;
         }
         *state.active_turn_id.lock().await = Some(tid.to_string());
         state.flags.was_cancelled(turn_gen)
     };
-    super::routing::replay(state, &live.rpc, turn_gen).await;
-    if cancelled && state.flags.current() == Some(turn_gen) {
+    super::routing::replay(state, &live.rpc, conn_gen, turn_gen).await;
+    if cancelled && state.flags.current_for_conn(conn_gen) == Some(turn_gen) {
         interrupt_live_turn(state, &live, turn_gen, tid).await;
     }
-    Ok(())
 }
 
-/// 发送原生 `turn/interrupt`（<= 2s）：失败时摘槽关停后再收尾；成功时挂接后台 `cancel_grace` 兜底强停。
+async fn finish_start_failure(
+    state: &CodexState,
+    turn_gen: u64,
+    live: Option<&LiveCodex>,
+    err: &ProviderError,
+    fallback: ErrorCode,
+) {
+    let cancelled = state.flags.was_cancelled(turn_gen);
+    let error = if cancelled {
+        None
+    } else {
+        Some(classify_codex_failure(state, live, err, false, fallback).await)
+    };
+    state.finish_turn(turn_gen, false, cancelled, error).await;
+}
+
+async fn finish_remote_turn_rejection(
+    state: &CodexState,
+    turn_gen: u64,
+    live: &LiveCodex,
+    err: &ProviderError,
+) {
+    if state.flags.was_cancelled(turn_gen) {
+        state.finish_turn(turn_gen, false, true, None).await;
+        return;
+    }
+    let classified =
+        classify_codex_error(&Value::String(raw_provider_error_detail(err).to_owned()));
+    let payload = redacted_error(classified.code, &classified.detail, &state.mcp_servers);
+    let detached = if classified.reset_thread {
+        state
+            .detach_stale_for_reset(&live.rpc, Some(classified.detail))
+            .await
+            .map(|(detached, _)| detached)
+    } else {
+        None
+    };
+    state
+        .finish_turn(turn_gen, false, false, Some(payload))
+        .await;
+    if let Some(detached) = detached {
+        state
+            .conn
+            .shutdown_detached(detached, &state.events, &state.flags)
+            .await;
+    }
+}
+
+/// 发送原生 `turn/interrupt`（<= 2s）：失败时按轮号门控摘槽关停后再收尾；成功时挂接后台 `cancel_grace` 兜底强停。
 pub(super) async fn interrupt_live_turn(
     state: &Arc<CodexState>,
     live: &Arc<LiveCodex>,
@@ -317,26 +471,23 @@ pub(super) async fn interrupt_live_turn(
         return;
     }
     if !ok {
-        state.detach_live(live).await;
+        detach_for_turn(state, turn_gen).await;
         state.finish_turn(turn_gen, false, true, None).await;
         return;
     }
-    spawn_cancel_grace(Arc::clone(state), turn_gen);
+    spawn_codex_cancel_grace(Arc::clone(state), turn_gen);
 }
 
-fn spawn_cancel_grace(state: Arc<CodexState>, turn_gen: u64) {
+fn spawn_codex_cancel_grace(state: Arc<CodexState>, turn_gen: u64) {
     let grace = Duration::from_millis(state.cancel_grace_ms.load(Ordering::SeqCst));
-    tokio::spawn(async move {
-        if tokio::time::timeout(grace, state.flags.wait_finished(turn_gen))
-            .await
-            .is_err()
-            && state.flags.current() == Some(turn_gen)
-        {
-            let _ = state
-                .conn
-                .detach_for_turn_and_shutdown(&state.flags, turn_gen, &state.events)
-                .await;
+    spawn_cancel_grace(
+        state,
+        |s| &s.flags,
+        turn_gen,
+        grace,
+        |state, turn_gen| async move {
+            detach_for_turn(&state, turn_gen).await;
             state.finish_turn(turn_gen, false, true, None).await;
-        }
-    });
+        },
+    );
 }

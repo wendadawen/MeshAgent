@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
@@ -11,8 +11,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    cancelled_outcome, client_capabilities, detect_resume_capability, detect_system_prompt_mode,
-    map_mcp_servers,
+    client_capabilities, detect_resume_capability, detect_system_prompt_mode, map_mcp_servers,
 };
 use crate::acp::models::{
     AcpModel, parse_legacy_default_model, parse_legacy_models, resolve_model,
@@ -22,10 +21,11 @@ pub(super) use crate::acp::open_session::StubAdapter;
 pub(super) use crate::acp::open_session::{
     OpenSessionReq, legacy_fallback_model, open_or_load_session,
 };
+use crate::acp::permission::cancelled_outcome;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
-use crate::process::{redact_mcp_secrets, utf8_path};
-use crate::redact::build_mcp_redactor;
+use crate::process::utf8_path;
+use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
     ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, publish_external_id,
 };
@@ -57,6 +57,14 @@ pub(super) enum SyncOutcome {
     NeedsReconnect,
 }
 
+/// 远端常驻连接当前已确认应用的模型三态：区分初始默认、显式已应用与同步中途未明态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppliedModel {
+    ServerDefault,
+    Explicit(DesiredModel),
+    Unknown,
+}
+
 pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
@@ -64,7 +72,7 @@ pub(super) struct LiveConn {
     pub(super) default_model: Option<DesiredModel>,
     model_config_id: Option<String>,
     pub native_steer: bool,
-    applied_model: Mutex<Option<DesiredModel>>,
+    applied_model: Mutex<AppliedModel>,
     /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启该连接清除永久放行缓存。
     pub used_allow_always: AtomicBool,
 }
@@ -104,7 +112,7 @@ impl LiveConn {
             default_model,
             model_config_id,
             native_steer,
-            applied_model: Mutex::new(None),
+            applied_model: Mutex::new(AppliedModel::ServerDefault),
             used_allow_always: AtomicBool::new(false),
         }
     }
@@ -134,7 +142,7 @@ impl LiveConn {
             default_model: None,
             model_config_id: None,
             native_steer: false,
-            applied_model: Mutex::new(None),
+            applied_model: Mutex::new(AppliedModel::ServerDefault),
             used_allow_always: AtomicBool::new(false),
         }
     }
@@ -177,6 +185,9 @@ pub(super) struct AcpState {
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub desired_model: Mutex<DesiredModel>,
+    /// 单调递增模型切换序号与已落盘序号，防旧并发 `set_model` 覆写新目标。
+    pub model_seq: AtomicU64,
+    pub desired_model_seq: AtomicU64,
     /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
     pub known_models: Mutex<Vec<AcpModel>>,
     /// 冷启动传统模式缺失模型目录时仅同步探测一次 `adapter.probe()`，避免重复拉起短命探测。
@@ -193,6 +204,15 @@ pub(super) struct AcpState {
 }
 
 impl AcpState {
+    /// 按单调序号提交目标模型，仅在 `seq` 晚于已提交序号时更新，杜绝旧切换覆写新目标。
+    pub(super) async fn commit_desired_model(&self, seq: u64, next: DesiredModel) {
+        let mut desired = self.desired_model.lock().await;
+        if seq > self.desired_model_seq.load(Ordering::SeqCst) {
+            *desired = next;
+            self.desired_model_seq.store(seq, Ordering::SeqCst);
+        }
+    }
+
     /// 若当前处于 `Ask` 模式且存活连接曾放行过 `allow_always`，在 `ready_gate` 下关闭该连接清除永久放行缓存。
     pub(super) async fn reset_allow_always_conn(&self) {
         if *self.permission.lock().await != PermissionMode::Ask
@@ -314,7 +334,9 @@ impl AcpState {
         }
         // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
         rpc.flush_inbound().await?;
-        self.conn.install(Arc::clone(&live), &self.flags).await?;
+        self.conn
+            .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
+            .await?;
         guard.disarm();
 
         if let Some(reason) = reset_reason {
@@ -322,9 +344,6 @@ impl AcpState {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, session_id).await;
-        let _ = self
-            .events
-            .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
     }
 
@@ -388,10 +407,15 @@ impl AcpState {
         desired: &DesiredModel,
     ) -> Result<SyncOutcome, ProviderError> {
         let mut applied = live.applied_model.lock().await;
-        if applied.as_ref() == Some(desired) {
+        let req_trimmed = desired.model.trim();
+        let is_default_req = req_trimmed.is_empty() || req_trimmed == "default";
+        if is_default_req && desired.effort.is_none() {
+            if matches!(*applied, AppliedModel::ServerDefault) {
+                return Ok(SyncOutcome::Applied);
+            }
+        } else if matches!(&*applied, AppliedModel::Explicit(cur) if cur == desired) {
             return Ok(SyncOutcome::Applied);
         }
-        let req_trimmed = desired.model.trim();
         let parameterized = live.model_config_id.is_some();
         let probed_catalog = if !parameterized && live.available_models.is_empty() {
             self.resolve_legacy_catalog().await
@@ -403,11 +427,7 @@ impl AcpState {
         } else {
             probed_catalog.as_slice()
         };
-        if req_trimmed.is_empty() || req_trimmed == "default" {
-            let had_explicit = applied.take().is_some();
-            if !had_explicit && desired.effort.is_none() {
-                return Ok(SyncOutcome::Applied);
-            }
+        if is_default_req {
             if let Some(default_model) = live.default_model.as_ref() {
                 let effort = desired
                     .effort
@@ -420,17 +440,20 @@ impl AcpState {
                         || legacy_fallback_model(&default_model.model, effort, false),
                     )
                 };
+                *applied = AppliedModel::Unknown;
                 self.apply_remote_model(live, &resolved_def, eff_def.as_deref())
                     .await?;
-                if desired.effort.is_some() {
-                    *applied = Some(desired.clone());
-                }
+                *applied = if desired.effort.is_some() {
+                    AppliedModel::Explicit(desired.clone())
+                } else {
+                    AppliedModel::ServerDefault
+                };
                 return Ok(SyncOutcome::Applied);
             }
-            return if had_explicit {
-                Ok(SyncOutcome::NeedsReconnect)
-            } else {
+            return if matches!(*applied, AppliedModel::ServerDefault) {
                 Ok(SyncOutcome::Applied)
+            } else {
+                Ok(SyncOutcome::NeedsReconnect)
             };
         }
         let resolved = resolve_model(
@@ -449,11 +472,11 @@ impl AcpState {
                 "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
             )));
         };
-        // 切换可能只完成部分选项，失败时不能继续信任旧缓存。
-        *applied = None;
+        // 切换可能只完成部分选项，发起远端同步前统一先标脏，失败时绝不继续信任旧缓存。
+        *applied = AppliedModel::Unknown;
         self.apply_remote_model(live, &resolved, effective_effort.as_deref())
             .await?;
-        *applied = Some(desired.clone());
+        *applied = AppliedModel::Explicit(desired.clone());
         Ok(SyncOutcome::Applied)
     }
 
@@ -488,6 +511,8 @@ impl AcpState {
                 model: "default".into(),
                 effort: None,
             }),
+            model_seq: AtomicU64::new(0),
+            desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
             probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(permission),

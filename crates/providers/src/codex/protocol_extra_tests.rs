@@ -5,11 +5,11 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::fetch_all_codex_models;
-use super::map::{build_thread_params, parse_model_list};
+use super::map::{build_thread_params, parse_approval_request, parse_model_list};
 use super::output_buf::{CommandOutputBuffer, MAX_COMMAND_OUTPUT_BYTES};
 use super::quota::{
-    CodexQuotaCache, is_api_key_login_status, parse_codex_rate_limits, pick_preferred_plan_label,
-    should_skip_quota_probe,
+    CodexQuotaCache, finalize_codex_rpc_quota, is_api_key_login_status, parse_codex_rate_limits,
+    pick_preferred_plan_label, should_skip_quota_probe,
 };
 use super::session::CodexSession;
 use crate::test_support::{duplex_rpc, recv_event};
@@ -81,10 +81,47 @@ fn quota_fixes_limit_id_plan_priority_monthly_window_and_api_key_skip() {
         None,
         Some(&json!({ "config": { "base_url": "https://proxy.example.com/v1" } }))
     ));
+    // 拒绝前缀伪装、userinfo、非标准端口与 HTTP 明文 URL。
+    for bad_url in [
+        "https://api.openai.com.evil.com/v1",
+        "https://api.openai.com@evil.com/v1",
+        "https://api.openai.com:8443/v1",
+        "http://api.openai.com/v1",
+    ] {
+        assert!(
+            should_skip_quota_probe(None, Some(&json!({ "config": { "base_url": bad_url } }))),
+            "应跳过非官方域名 {bad_url}"
+        );
+    }
     assert!(!should_skip_quota_probe(
         Some(&json!({ "account": { "type": "chatgpt" } })),
-        Some(&json!({ "config": { "base_url": "https://api.openai.com/v1" } }))
+        Some(&json!({ "config": { "base_url": "https://api.openai.com:443/v1" } }))
     ));
+
+    // account: null（非 apiKey）明确识别为已登出并清空缓存，同时淘汰已过 resets_at 窗口。
+    let cache = CodexQuotaCache::default();
+    let now_sec = chrono::Utc::now().timestamp();
+    assert!(cache.observe_rate_limits_updated(&json!({
+        "rateLimits": {
+            "limitId": "codex",
+            "planType": "plus",
+            "primary": { "usedPercent": 20.0, "windowDurationMins": 300, "resetsAt": now_sec + 3600 },
+            "secondary": { "usedPercent": 90.0, "windowDurationMins": 10080, "resetsAt": now_sec - 60 }
+        }
+    })));
+    let cached = cache
+        .cached_snapshot(Duration::from_secs(60))
+        .expect("保留未过期主窗");
+    assert_eq!(cached.buckets.len(), 1);
+    assert_eq!(cached.buckets[0].id.as_deref(), Some("five_hour"));
+    let logged_out = finalize_codex_rpc_quota(
+        &cache,
+        Some(json!({ "account": null, "requiresOpenaiAuth": true })),
+        None,
+        None,
+    );
+    assert!(!logged_out.logged_in && logged_out.confirmed_logged_out);
+    assert!(cache.cached_snapshot(Duration::from_secs(60)).is_none());
 }
 
 #[tokio::test]
@@ -310,7 +347,7 @@ async fn command_output_delta_accumulates_bounded_utf8_and_backfills_tool_finish
 async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_request_drain() {
     use crate::codex::elicitation::build_mcp_elicitation_accept_reply;
     use crate::codex::routing::EarlyNotifications;
-    use crate::codex::tools::map_tool_completed;
+    use crate::codex::tools::map_tool_completed_with_output;
 
     // 1) file_change_output 按文件公平分配预算：前 3 个超大文件不得挤丢第 4、5 个文件头。
     let huge = format!("+{}\n", "x".repeat(30_000));
@@ -326,7 +363,7 @@ async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_requ
             { "path": "e.rs", "diff": "+let e = 5;" }
         ]
     });
-    let events = map_tool_completed(&json!({ "item": item }));
+    let events = map_tool_completed_with_output(&json!({ "item": item }), None);
     let out = match events.as_slice() {
         [DriverEvent::ToolFinished { output_summary, .. }] => output_summary.as_str(),
         other => panic!("expected ToolFinished, got {other:?}"),
@@ -370,8 +407,8 @@ async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_requ
     );
 
     // 3) routing::native_id 过滤 JSON null，且 finish_turn 清空 start_gate 时对残留 EarlyFrame::Request 回错。
-    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
-    let turn_gen = session.begin_turn_state(false).await.expect("begin");
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-1").await;
+    let turn_gen = session.begin_turn_state().await.expect("begin");
     let live = session.state().conn.get().await.expect("live");
     let _ = session
         .state()
@@ -394,4 +431,32 @@ async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_requ
     let err_reply = peer.recv().await;
     assert_eq!(err_reply["id"], 707);
     assert_eq!(err_reply["error"]["code"], -32602);
+    let _ = events.try_recv();
+
+    // 4) contextCompaction 失败/取消状态不发 ContextCompacted，空白审批与模型字段做 trim 归一化。
+    session.begin_turn_for_test("turn-cmp").await;
+    peer.send(&json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thr-1",
+            "turnId": "turn-cmp",
+            "item": { "type": "contextCompaction", "id": "cmp-1", "status": "failed" }
+        }
+    }))
+    .await;
+    live.rpc.flush_inbound().await.expect("flush compact fail");
+    assert!(
+        events.try_recv().is_err(),
+        "失败的 contextCompaction 不得发出 ContextCompacted"
+    );
+
+    let approval = parse_approval_request(
+        "item/commandExecution/requestApproval",
+        &json!({ "command": "   ", "parsedCmd": "  ls -la  ", "reason": "   " }),
+    )
+    .expect("approval");
+    assert_eq!(approval.summary, "ls -la");
+    assert!(approval.detail.is_none());
+    let params = build_thread_params(None, "/repo", " default ", "never", None, false);
+    assert!(params.get("model").is_none());
 }

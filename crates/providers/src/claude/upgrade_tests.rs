@@ -10,7 +10,7 @@ use crate::claude::conn::ClaudeState;
 use crate::claude::conn::tests::{spawn_activated_pump, wait_pump};
 use crate::claude::control::{EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing};
 use crate::claude::dynamic::{
-    apply_resume_mcp_env, build_flag_settings_request, build_launch_settings_json,
+    AppliedEffort, apply_resume_mcp_env, build_flag_settings_request, build_launch_settings_json,
     can_apply_flag_settings_live, extract_init_account, extract_init_version,
     is_flag_settings_unsupported, parse_initialize_models,
 };
@@ -28,7 +28,7 @@ async fn make_session_state() -> (Arc<ClaudeState>, mpsc::UnboundedReceiver<Driv
     {
         let mut m = state.model_state.lock().await;
         m.effort = Some("high".into());
-        m.applied_effort = Some("high".into());
+        m.applied_effort = AppliedEffort::Set("high".into());
         m.applied_thinking = Some(false);
     }
     (state, rx)
@@ -142,26 +142,39 @@ fn init_cache_detects_account_switch_and_clears_on_logout() {
 
 #[test]
 fn live_flag_settings_helpers_cover_restart_boundaries() {
+    let high = AppliedEffort::Set("high".into());
     assert!(can_apply_flag_settings_live(
-        Some("high"),
+        &high,
         Some("medium"),
         Some(false),
         false
     ));
     assert!(can_apply_flag_settings_live(
-        None,
+        &AppliedEffort::Unset,
         Some("low"),
         Some(false),
         false
     ));
     assert!(!can_apply_flag_settings_live(
-        Some("high"),
+        &high,
         None,
         Some(false),
         false
     ));
     assert!(!can_apply_flag_settings_live(
-        Some("high"),
+        &AppliedEffort::Dirty,
+        None,
+        Some(false),
+        false
+    ));
+    assert!(can_apply_flag_settings_live(
+        &AppliedEffort::Dirty,
+        Some("medium"),
+        Some(false),
+        false
+    ));
+    assert!(!can_apply_flag_settings_live(
+        &high,
         Some("high"),
         Some(false),
         true
@@ -252,7 +265,7 @@ async fn set_model_hot_applies_effort_and_fast_without_restarting_process() {
     ));
     let m = state.model_state.lock().await;
     assert!(m.effort.is_none());
-    assert!(m.applied_model.is_empty());
+    assert!(m.applied_model.is_none());
     assert_eq!(m.applied_fast, None);
     drop(m);
     wait_pump(pump).await;

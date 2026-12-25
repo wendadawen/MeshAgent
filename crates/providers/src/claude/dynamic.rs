@@ -11,26 +11,90 @@ use crate::traits::ProviderError;
 
 const CONTEXT_WINDOW_1M_THRESHOLD: u64 = 1_000_000;
 
+/// 常驻进程已应用的 `effort` 状态：区分未设置、已设具体值与发包中途标脏（无法确认远端状态）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum AppliedEffort {
+    #[default]
+    Unset,
+    Set(String),
+    Dirty,
+}
+
+impl AppliedEffort {
+    pub(super) fn from_option(effort: Option<String>) -> Self {
+        match effort {
+            Some(v) if !v.is_empty() => Self::Set(v),
+            _ => Self::Unset,
+        }
+    }
+
+    pub(super) fn matches(&self, target: Option<&str>) -> bool {
+        match (self, target) {
+            (Self::Unset, None) => true,
+            (Self::Set(cur), Some(want)) => cur == want,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Set(s) => Some(s.as_str()),
+            Self::Unset | Self::Dirty => None,
+        }
+    }
+}
+
 /// 收拢当前目标模型/窗口/强度/快速档/思考模式及存活进程已应用态，避免多把碎片锁并发错位。
 #[derive(Default)]
 pub(super) struct ClaudeModelState {
+    pub revision: u64,
     pub model: String,
     pub context_tier: Option<String>,
     pub effort: Option<String>,
     pub fast: bool,
     pub thinking: bool,
-    pub applied_effort: Option<String>,
+    pub applied_effort: AppliedEffort,
     pub applied_fast: Option<bool>,
     pub applied_thinking: Option<bool>,
-    pub applied_model: String,
+    pub applied_model: Option<String>,
 }
 
 impl ClaudeModelState {
+    pub(super) fn set_target(
+        &mut self,
+        model: String,
+        context_tier: Option<String>,
+        effort: Option<String>,
+        fast: bool,
+        thinking: bool,
+    ) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.model = model;
+        self.context_tier = context_tier;
+        self.effort = effort;
+        self.fast = fast;
+        self.thinking = thinking;
+        self.revision
+    }
+
     pub(super) fn clear_applied(&mut self) {
-        self.applied_effort = None;
+        self.applied_effort = AppliedEffort::Unset;
         self.applied_fast = None;
         self.applied_thinking = None;
-        self.applied_model.clear();
+        self.applied_model = None;
+    }
+
+    /// 检查当前存活进程的已应用态是否与目标完全一致（含 `can_apply_flag_settings_live` 边界）。
+    pub(super) fn matches_applied(&self, wire_model: &str) -> bool {
+        can_apply_flag_settings_live(
+            &self.applied_effort,
+            self.effort.as_deref(),
+            self.applied_thinking,
+            self.thinking,
+        ) && self.applied_model.as_deref() == Some(wire_model)
+            && self.applied_effort.matches(self.effort.as_deref())
+            && self.applied_fast == Some(self.fast)
     }
 }
 
@@ -317,9 +381,9 @@ pub(super) fn parse_initialize_models(init: &Value) -> Vec<ModelInfo> {
 
 /// 判定是否可以通过 `apply_flag_settings` 原地热切而无需重启常驻进程。
 /// - 切换 `alwaysThinkingEnabled` 必须重启进程；
-/// - 将 `effort` 从显式值清空为 `None`（恢复用户 settings 默认）必须重启进程。
+/// - 将 `effort` 从显式值或未明脏态清空为 `None`（恢复用户 settings 默认）必须重启进程。
 pub(super) fn can_apply_flag_settings_live(
-    applied_effort: Option<&str>,
+    applied_effort: &AppliedEffort,
     next_effort: Option<&str>,
     applied_thinking: Option<bool>,
     next_thinking: bool,
@@ -329,7 +393,7 @@ pub(super) fn can_apply_flag_settings_live(
     {
         return false;
     }
-    !(next_effort.is_none() && applied_effort.is_some())
+    !(next_effort.is_none() && !matches!(applied_effort, AppliedEffort::Unset))
 }
 
 /// 判定控制通道返回错误是否表示 CLI 不支持 `apply_flag_settings`，以便优雅降级为重启进程。

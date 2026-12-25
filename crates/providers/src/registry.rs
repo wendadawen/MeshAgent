@@ -110,17 +110,24 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
     }
 }
 
+#[derive(Default)]
+struct SnapshotState {
+    seq: u64,
+    providers: Option<Vec<ProviderInfo>>,
+}
+
 struct RegistryState {
     cache_path: Option<PathBuf>,
     write_lock: Mutex<()>,
     persist_seq: AtomicU64,
     persisted_seq: watch::Sender<u64>,
     next_flight_id: AtomicU64,
+    next_snapshot_seq: AtomicU64,
     cache: Mutex<HashMap<ProviderKind, CachedProbe>>,
     quota_cache: Mutex<HashMap<ProviderKind, CachedQuota>>,
     model_flight: Singleflight<ProviderInfo>,
     quota_flight: Singleflight<ProviderQuotaSnapshot>,
-    last_snapshot: Mutex<Option<Vec<ProviderInfo>>>,
+    last_snapshot: Mutex<SnapshotState>,
 }
 
 impl RegistryState {
@@ -137,11 +144,12 @@ impl RegistryState {
             persist_seq: AtomicU64::new(0),
             persisted_seq,
             next_flight_id: AtomicU64::new(1),
+            next_snapshot_seq: AtomicU64::new(1),
             cache: Mutex::new(models),
             quota_cache: Mutex::new(quotas),
             model_flight: Singleflight::new(),
             quota_flight: Singleflight::new(),
-            last_snapshot: Mutex::new(None),
+            last_snapshot: Mutex::new(SnapshotState::default()),
         }
     }
 
@@ -320,7 +328,9 @@ impl ProviderRegistry {
                     return Some(entry.info.clone());
                 }
                 entry.disk_warm = false;
-                Some(entry.info.clone())
+                let mut info = entry.info.clone();
+                info.stale = Some(true);
+                Some(info)
             } else {
                 None
             }
@@ -343,6 +353,8 @@ impl ProviderRegistry {
     }
 
     async fn probe_with_policy(&self, force_refresh: bool) -> (Vec<ProviderInfo>, bool) {
+        let snapshot_seq =
+            force_refresh.then(|| self.state.next_snapshot_seq.fetch_add(1, Ordering::SeqCst));
         let cached_hits: HashMap<ProviderKind, (ProviderInfo, bool)> = if force_refresh {
             HashMap::new()
         } else {
@@ -393,14 +405,45 @@ impl ProviderRegistry {
         collected.sort_by_key(|(idx, _)| *idx);
 
         let providers: Vec<ProviderInfo> = collected.into_iter().map(|(_, info)| info).collect();
+        let semantic = strip_checked_at(&providers);
         let changed = {
             let mut last = self.state.last_snapshot.lock().await;
-            let is_changed = last.as_ref().is_some_and(|prev| prev != &providers);
-            *last = Some(providers.clone());
-            is_changed
+            match snapshot_seq {
+                Some(seq) => {
+                    if seq < last.seq {
+                        false
+                    } else {
+                        let is_changed = last
+                            .providers
+                            .as_ref()
+                            .is_some_and(|prev| prev != &semantic);
+                        last.seq = seq;
+                        last.providers = Some(semantic);
+                        is_changed
+                    }
+                }
+                None => {
+                    if last.providers.is_none() {
+                        last.seq = 0;
+                        last.providers = Some(semantic);
+                    }
+                    false
+                }
+            }
         };
         (providers, changed)
     }
+}
+
+fn strip_checked_at(providers: &[ProviderInfo]) -> Vec<ProviderInfo> {
+    providers
+        .iter()
+        .cloned()
+        .map(|mut info| {
+            info.checked_at = None;
+            info
+        })
+        .collect()
 }
 
 async fn wait_flight<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> Option<T> {

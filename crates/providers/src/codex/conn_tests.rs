@@ -72,7 +72,7 @@ impl crate::codex::session::CodexSession {
     ) {
         let (rpc, inbound, peer) = crate::test_support::duplex_rpc(8192);
         let state = Arc::new(state);
-        tokio::spawn(super::pump_inbound(
+        tokio::spawn(crate::codex::inbound::pump_inbound(
             Arc::clone(&state),
             Arc::clone(&rpc),
             inbound,
@@ -124,7 +124,7 @@ async fn handle_thread_closed_ignores_stale_conn_and_preserves_new_external_id()
         .await;
     *state.external_id.lock().await = Some("new-thread".into());
 
-    super::handle_thread_closed(&state, &old_rpc).await;
+    crate::codex::inbound::handle_thread_closed(&state, &old_rpc).await;
     assert_eq!(
         state.external_id.lock().await.as_deref(),
         Some("new-thread"),
@@ -139,15 +139,20 @@ async fn turn_completed_reset_detaches_conn_before_finishing_turn() {
     let (state, mut rx) = CodexState::for_test();
     let (rpc, _inbound, _peer) = duplex_rpc(2048);
 
-    state
-        .conn
-        .set(Arc::new(super::LiveCodex {
-            rpc: Arc::clone(&rpc),
-            thread_id: "t-broken".into(),
-        }))
-        .await;
+    let live = Arc::new(super::LiveCodex {
+        rpc: Arc::clone(&rpc),
+        thread_id: "t-broken".into(),
+    });
+    state.conn.set(Arc::clone(&live)).await;
     *state.external_id.lock().await = Some("t-broken".into());
-    let _gen = state.flags.try_begin_turn().expect("begin turn");
+    let turn_gen = state.flags.try_begin_turn().expect("begin turn");
+    assert!(
+        state
+            .conn
+            .bind_turn(&live, &state.flags, turn_gen)
+            .await
+            .is_some()
+    );
     *state.active_turn_id.lock().await = Some("turn-1".into());
 
     crate::codex::routing::route_notification(
@@ -188,14 +193,19 @@ async fn early_notifications_overflow_replies_error_to_evicted_request() {
     let (state, _rx) = CodexState::for_test();
     let (rpc, _inbound, mut peer) = duplex_rpc(64 * 1024);
 
-    state
-        .conn
-        .set(Arc::new(super::LiveCodex {
-            rpc: Arc::clone(&rpc),
-            thread_id: "t1".into(),
-        }))
-        .await;
-    let _gen = state.flags.try_begin_turn().expect("begin");
+    let live = Arc::new(super::LiveCodex {
+        rpc: Arc::clone(&rpc),
+        thread_id: "t1".into(),
+    });
+    state.conn.set(Arc::clone(&live)).await;
+    let turn_gen = state.flags.try_begin_turn().expect("begin");
+    assert!(
+        state
+            .conn
+            .bind_turn(&live, &state.flags, turn_gen)
+            .await
+            .is_some()
+    );
     *state.start_gate.lock().await = Some(Default::default());
 
     // 推送超过 MAX_EARLY_FRAMES(128) 的反向请求，第 1 条应被驱逐并立即收到 -32603 错误回包。
@@ -261,7 +271,7 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
         )
         .await;
 
-    super::handle_thread_closed(&state, &old_rpc).await;
+    crate::codex::inbound::handle_thread_closed(&state, &old_rpc).await;
     assert!(state.flags.running(t2), "thread/closed 绝不能误杀未绑定 T2");
     assert!(
         matches!(
@@ -322,7 +332,7 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
         )
         .await;
 
-    let pump = tokio::spawn(super::pump_inbound(
+    let pump = tokio::spawn(crate::codex::inbound::pump_inbound(
         Arc::clone(&state),
         Arc::clone(&old_rpc),
         old_inbound,
@@ -344,4 +354,125 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
     while let Ok(ev) = rx.try_recv() {
         assert!(!matches!(ev, DriverEvent::TurnFinished { .. }));
     }
+}
+
+#[tokio::test]
+async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_proxy() {
+    use crate::codex::quota::{CodexQuotaCache, finalize_codex_rpc_quota};
+    use crate::codex::tools::map_tool_completed_with_output;
+    use crate::codex::turn::{classify_codex_failure, run_compact_with_live};
+    use crate::traits::ProviderError;
+    use mesh_protocol::ErrorCode;
+
+    // 1) 远端 RPC 拒绝剥离 ProviderError Display 前缀后可准确解析内嵌 JSON 错误码。
+    let (state, _rx) = CodexState::for_test();
+    let remote_err = ProviderError::Process(r#"{"error":{"code":"usage_limit_exceeded"}}"#.into());
+    let payload =
+        classify_codex_failure(&state, None, &remote_err, true, ErrorCode::TurnFailed).await;
+    assert_eq!(payload.code, ErrorCode::RateLimited);
+    assert!(!payload.detail.starts_with("CLI 执行失败:"));
+
+    // 2) turn/completed 在已取消态仍命中坏线程错误时必须拆链防下轮复用受损线程。
+    let (c_state, _c_rx) = CodexState::for_test();
+    let (c_rpc, _c_in, _c_peer) = duplex_rpc(2048);
+    let c_live = Arc::new(super::LiveCodex {
+        rpc: Arc::clone(&c_rpc),
+        thread_id: "t-corrupt".into(),
+    });
+    c_state.conn.set(Arc::clone(&c_live)).await;
+    *c_state.external_id.lock().await = Some("t-corrupt".into());
+    let tg = c_state.flags.try_begin_turn().expect("begin");
+    assert!(
+        c_state
+            .conn
+            .bind_turn(&c_live, &c_state.flags, tg)
+            .await
+            .is_some()
+    );
+    *c_state.active_turn_id.lock().await = Some("turn-c".into());
+    assert_eq!(c_state.flags.mark_cancelled(), Some(tg));
+    crate::codex::routing::route_notification(
+        &c_state,
+        &c_rpc,
+        "turn/completed".into(),
+        json!({
+            "threadId": "t-corrupt",
+            "turn": {
+                "id": "turn-c",
+                "status": "failed",
+                "error": { "codexErrorInfo": "invalid_encrypted_content", "message": "corrupt" }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        c_state.conn.get().await.is_none(),
+        "取消态命中坏线程也必须拆链"
+    );
+    assert!(c_rpc.is_closed());
+
+    // 3) /compact 在发包前（flush_inbound 阶段）取消必须保活健康连接。
+    let (k_state, mut k_rx) = CodexState::for_test();
+    let k_state = Arc::new(k_state);
+    let (k_rpc, _k_in, _k_peer) = duplex_rpc(2048);
+    let k_live = Arc::new(super::LiveCodex {
+        rpc: Arc::clone(&k_rpc),
+        thread_id: "t-keep".into(),
+    });
+    k_state.conn.set(Arc::clone(&k_live)).await;
+    let k_gen = k_state.flags.try_begin_turn().expect("begin compact");
+    let compact_task = tokio::spawn({
+        let st = Arc::clone(&k_state);
+        let live = Arc::clone(&k_live);
+        async move { run_compact_with_live(&st, k_gen, live).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(k_state.flags.mark_cancelled(), Some(k_gen));
+    tokio::time::timeout(std::time::Duration::from_secs(1), compact_task)
+        .await
+        .expect("发包前取消应立即结束")
+        .expect("join");
+    assert!(!k_rpc.is_closed(), "/compact 发包前取消不得拆毁健康连接");
+    assert!(matches!(
+        k_rx.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        })
+    ));
+
+    // 4) tools.rs 识别 status == "interrupted" 为 ok=false。
+    let interrupted_tool = map_tool_completed_with_output(
+        &json!({"item": {"type": "commandExecution", "id": "cmd-i", "status": "interrupted"}}),
+        None,
+    );
+    assert!(matches!(
+        interrupted_tool.as_slice(),
+        [DriverEvent::ToolFinished { ok: false, .. }]
+    ));
+
+    // 5) API Key 账号统一返回 "API 密钥"，非官方代理 base_url 跳过额度探测时不得硬编码覆盖套餐名。
+    let qcache = CodexQuotaCache::default();
+    let api_key_snap = finalize_codex_rpc_quota(
+        &qcache,
+        Some(json!({ "account": { "type": "apiKey" } })),
+        None,
+        None,
+    );
+    assert_eq!(api_key_snap.plan_label.as_deref(), Some("API 密钥"));
+    let proxy_snap = finalize_codex_rpc_quota(
+        &qcache,
+        Some(json!({ "account": { "type": "chatgpt", "planType": "plus" } })),
+        None,
+        Some(json!({ "config": { "base_url": "https://proxy.example.com/v1" } })),
+    );
+    assert!(proxy_snap.logged_in);
+    assert_eq!(proxy_snap.plan_label.as_deref(), Some("Plus"));
+    let proxy_no_plan = finalize_codex_rpc_quota(
+        &qcache,
+        None,
+        None,
+        Some(json!({ "config": { "base_url": "https://proxy.example.com/v1" } })),
+    );
+    assert!(proxy_no_plan.plan_label.is_none());
 }

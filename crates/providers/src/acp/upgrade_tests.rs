@@ -503,3 +503,48 @@ async fn dual_models_and_config_options_syncs_parameterized_model_effort_and_def
         ]
     );
 }
+
+#[tokio::test]
+async fn prompt_write_cancel_converges_cleanly_without_orphan_prompt() {
+    let (rpc, inbound, mut peer) = duplex_rpc(16);
+    let (state, mut rx) =
+        AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Auto, Some("s-wr"));
+    let mut live = LiveConn::for_test(Arc::clone(&rpc), "s-wr".into());
+    live.native_steer = true;
+    state.conn.set(Arc::new(live)).await;
+    tokio::spawn(crate::acp::conn::pump_inbound(
+        Arc::clone(&state),
+        rpc,
+        inbound,
+    ));
+    let mut session = AcpSession::from_state_for_test(state);
+    session.set_cancel_grace_for_test(Duration::from_millis(500));
+    session
+        .send_turn(TurnInput::text(
+            "这是一段远超过十六字节缓冲区的测试提示词正文",
+        ))
+        .await
+        .expect("send_turn");
+    tokio::task::yield_now().await;
+    // 主 session/prompt 尚未写完前，active_steer 尚未注册，并发 steer 不得抢跑主包。
+    assert!(matches!(
+        session.steer(&TurnInput::text("抢跑插话")).await,
+        Err(ProviderError::Unsupported(_))
+    ));
+    session.interrupt().await.expect("写帧期并发打断");
+    let prompt_req = peer.recv().await;
+    assert_eq!(prompt_req["method"], "session/prompt");
+    assert_eq!(peer.recv().await["method"], "session/cancel");
+    peer.send(&json!({"id": prompt_req["id"], "result": {"stopReason": "cancelled"}}))
+        .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    ));
+    assert!(session.process_status().await.alive);
+}

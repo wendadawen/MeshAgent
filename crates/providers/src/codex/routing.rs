@@ -16,10 +16,11 @@ use crate::stdio::jsonrpc::JsonRpcClient;
 pub(super) async fn owns(
     state: &CodexState,
     rpc: &Arc<JsonRpcClient>,
+    conn_gen: u64,
     method: &str,
     params: &Value,
 ) -> bool {
-    if !same_thread(state, rpc, params).await {
+    if same_thread_conn_gen(state, rpc, params).await != Some(conn_gen) {
         return false;
     }
     // 空闲期的额度基线只按线程归属处理，不能让它结束或开启下一轮。
@@ -27,7 +28,7 @@ pub(super) async fn owns(
         return method == "thread/tokenUsage/updated";
     }
     let _start = state.start_gate.lock().await;
-    if !state.flags.is_active() || state.flags.is_stopped() {
+    if state.flags.current_for_conn(conn_gen).is_none() || state.flags.is_stopped() {
         return false;
     }
     let mut current = state.active_turn_id.lock().await;
@@ -55,10 +56,11 @@ pub(super) async fn owns(
 async fn accept_parent_event(
     state: &CodexState,
     rpc: &Arc<JsonRpcClient>,
+    conn_gen: u64,
     method: &str,
     params: &Value,
 ) -> bool {
-    if !owns(state, rpc, method, params).await {
+    if !owns(state, rpc, conn_gen, method, params).await {
         return false;
     }
     let is_collab = matches!(method, "item/started" | "item/completed")
@@ -69,18 +71,19 @@ async fn accept_parent_event(
 async fn deliver(
     state: &CodexState,
     rpc: &Arc<JsonRpcClient>,
+    conn_gen: u64,
     method: String,
     params: Value,
     turn_gen: Option<u64>,
 ) {
-    if !accept_parent_event(state, rpc, &method, &params).await {
+    if !accept_parent_event(state, rpc, conn_gen, &method, &params).await {
         return;
     }
-    if state.flags.current() != turn_gen {
+    if state.flags.current_for_conn(conn_gen) != turn_gen {
         return;
     }
     let Some(turn_gen) = turn_gen else {
-        if method == "thread/tokenUsage/updated" {
+        if !state.flags.is_active() && method == "thread/tokenUsage/updated" {
             state.usage_tracker.lock().await.observe_idle(&params);
         }
         return;
@@ -93,11 +96,15 @@ async fn deliver(
     }
     if method == "turn/completed" {
         let (ok, interrupted, completed_err) = parse_turn_completed_classified(&params);
-        let prior_err = state.turn_stream.lock().await.take_last_error();
+        let (prior_err, already_reset) = {
+            let mut stream = state.turn_stream.lock().await;
+            (stream.take_last_error(), stream.was_reset_emitted())
+        };
         let cancelled = state.flags.is_cancelled() || interrupted;
-        let should_reset = !cancelled
-            && (completed_err.as_ref().is_some_and(|c| c.reset_thread)
-                || prior_err.as_ref().is_some_and(|c| c.reset_thread));
+        let has_reset_err = completed_err.as_ref().is_some_and(|c| c.reset_thread)
+            || prior_err.as_ref().is_some_and(|c| c.reset_thread);
+        // 只要命中坏线程错误或本轮中途已发 SessionReset，即使终态为 cancelled 也必须拆链防复用坏线程。
+        let should_detach = already_reset || has_reset_err;
         let classified = match (completed_err, prior_err) {
             (Some(c), Some(p))
                 if c.code == ErrorCode::TurnFailed && p.code != ErrorCode::TurnFailed =>
@@ -109,13 +116,13 @@ async fn deliver(
             (None, Some(p)) if !ok => Some(p),
             (None, _) => None,
         };
-        let reset_reason = should_reset
+        let reset_reason = (!already_reset && has_reset_err)
             .then(|| classified.as_ref().map(|c| c.detail.clone()))
             .flatten();
         let error = classified
             .filter(|_| !cancelled)
             .map(|c| redacted_error(c.code, &c.detail, &state.mcp_servers));
-        let detached = if should_reset {
+        let detached = if should_detach {
             state
                 .detach_stale_for_reset(rpc, reset_reason)
                 .await
@@ -147,7 +154,20 @@ async fn deliver(
         && params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction")
     {
         if method == "item/completed" {
-            let _ = state.events.send(DriverEvent::ContextCompacted);
+            let status = params
+                .pointer("/item/status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("completed");
+            let has_error = params.pointer("/item/error").is_some_and(|e| !e.is_null());
+            if !has_error
+                && !matches!(
+                    status,
+                    "failed" | "declined" | "error" | "cancelled" | "interrupted"
+                )
+            {
+                let _ = state.events.send(DriverEvent::ContextCompacted);
+            }
         }
         return;
     }
@@ -338,20 +358,22 @@ pub(super) async fn route_notification(
         state.quota_cache.observe_rate_limits_updated(&params);
         return;
     }
-    let turn_gen = state.flags.current();
-    if !same_thread(state, rpc, &params).await {
+    let Some(conn_gen) = same_thread_conn_gen(state, rpc, &params).await else {
         return;
-    }
+    };
     if method == "thread/closed" {
-        super::conn::handle_thread_closed(state, rpc).await;
+        super::inbound::handle_thread_closed(state, rpc).await;
         return;
     }
-    let queued_evicted = {
+    let turn_gen = state.flags.current_for_conn(conn_gen);
+    {
         let mut gate = state.start_gate.lock().await;
-        if turn_gen != state.flags.current() {
+        if turn_gen != state.flags.current_for_conn(conn_gen) {
             return;
         }
-        if let Some(early) = gate.as_mut() {
+        if turn_gen.is_some()
+            && let Some(early) = gate.as_mut()
+        {
             let evicted = if native_id(&method, &params).is_some() {
                 early.push(EarlyFrame::Notification { method, params })
             } else {
@@ -361,10 +383,8 @@ pub(super) async fn route_notification(
             reply_evicted_requests(rpc, evicted).await;
             return;
         }
-        false
-    };
-    let _ = queued_evicted;
-    deliver(state, rpc, method, params, turn_gen).await;
+    }
+    deliver(state, rpc, conn_gen, method, params, turn_gen).await;
 }
 
 pub(super) async fn route_request(
@@ -374,40 +394,49 @@ pub(super) async fn route_request(
     method: String,
     params: Value,
 ) {
-    let turn_gen = state.flags.current();
-    if same_thread(state, rpc, &params).await {
-        let mut gate = state.start_gate.lock().await;
-        if turn_gen != state.flags.current() {
-            drop(gate);
-            let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
-            return;
+    if let Some(conn_gen) = same_thread_conn_gen(state, rpc, &params).await {
+        let turn_gen = state.flags.current_for_conn(conn_gen);
+        {
+            let mut gate = state.start_gate.lock().await;
+            if turn_gen != state.flags.current_for_conn(conn_gen) {
+                drop(gate);
+                let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+                return;
+            }
+            if turn_gen.is_some()
+                && let Some(early) = gate.as_mut()
+            {
+                let evicted = early.push(EarlyFrame::Request {
+                    rpc: Arc::clone(rpc),
+                    id,
+                    method,
+                    params,
+                });
+                drop(gate);
+                reply_evicted_requests(rpc, evicted).await;
+                return;
+            }
         }
-        if let Some(early) = gate.as_mut() {
-            let evicted = early.push(EarlyFrame::Request {
-                rpc: Arc::clone(rpc),
-                id,
-                method,
-                params,
-            });
-            drop(gate);
-            reply_evicted_requests(rpc, evicted).await;
+        if owns(state, rpc, conn_gen, &method, &params).await
+            && let Some(turn_gen) = turn_gen
+        {
+            super::inbound::handle_server_request(state, rpc, id, &method, &params, turn_gen).await;
             return;
         }
     }
-    if owns(state, rpc, &method, &params).await
-        && let Some(turn_gen) = turn_gen
-    {
-        super::conn::handle_server_request(state, rpc, id, &method, &params, turn_gen).await;
-    } else {
-        let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
-    }
+    let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
 }
 
 /// 重放期间新通知/请求仍进入队尾，防止新帧越过旧帧。锁内只取一帧，不执行回调或 I/O。
-pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_gen: u64) {
+pub(super) async fn replay(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    conn_gen: u64,
+    turn_gen: u64,
+) {
     loop {
         let mut gate = state.start_gate.lock().await;
-        if state.flags.current() != Some(turn_gen) {
+        if state.flags.current_for_conn(conn_gen) != Some(turn_gen) {
             return;
         }
         let Some(early) = gate.as_mut() else {
@@ -421,7 +450,7 @@ pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_ge
         drop(gate);
         match frame {
             EarlyFrame::Notification { method, params } => {
-                deliver(state, rpc, method, params, Some(turn_gen)).await;
+                deliver(state, rpc, conn_gen, method, params, Some(turn_gen)).await;
             }
             EarlyFrame::Request {
                 rpc: req_rpc,
@@ -429,8 +458,8 @@ pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_ge
                 method,
                 params,
             } => {
-                if owns(state, &req_rpc, &method, &params).await {
-                    super::conn::handle_server_request(
+                if owns(state, &req_rpc, conn_gen, &method, &params).await {
+                    super::inbound::handle_server_request(
                         state, &req_rpc, id, &method, &params, turn_gen,
                     )
                     .await;
@@ -444,11 +473,18 @@ pub(super) async fn replay(state: &CodexState, rpc: &Arc<JsonRpcClient>, turn_ge
     }
 }
 
-async fn same_thread(state: &CodexState, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
-    state.conn.get().await.is_some_and(|live| {
-        Arc::ptr_eq(&live.rpc, rpc)
-            && params.get("threadId").and_then(Value::as_str) == Some(live.thread_id.as_str())
-    })
+async fn same_thread_conn_gen(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    params: &Value,
+) -> Option<u64> {
+    let live = state.conn.get().await?;
+    if !Arc::ptr_eq(&live.rpc, rpc)
+        || params.get("threadId").and_then(Value::as_str) != Some(live.thread_id.as_str())
+    {
+        return None;
+    }
+    state.conn.generation_of(&live).await
 }
 
 fn native_id<'a>(method: &str, params: &'a Value) -> Option<&'a str> {

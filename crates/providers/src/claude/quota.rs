@@ -36,28 +36,32 @@ struct CachedBucket {
 #[derive(Default)]
 struct CachedQuotaState {
     buckets: Vec<CachedBucket>,
+    overage_name: Option<String>,
 }
 
-/// 归属于 `ClaudeDriver` 实例的流式限额缓存（零全局静态态，多实例与单测完全隔离）。
+/// 归属于 `ClaudeDriver` 实例的流式限额缓存（单锁原子维护桶与超额展示名，多实例与单测完全隔离）。
 #[derive(Default)]
 pub(super) struct ClaudeQuotaCache {
     state: Mutex<CachedQuotaState>,
-    overage_name: Mutex<Option<String>>,
 }
 
 impl ClaudeQuotaCache {
     /// 记录或清空 `get_usage` 探测到的模型超额桶展示名，供流式 `seven_day_overage_included` 对齐同一行。
+    #[cfg(test)]
     pub(super) fn set_overage_name(&self, name: Option<String>) {
-        if let Ok(mut guard) = self.overage_name.lock() {
-            *guard = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.overage_name = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         }
     }
 
-    /// 用权威 `get_usage` 控制回包全量替换额度桶快照（清除已下线或不再适用的旧桶）。
-    pub(super) fn replace_buckets(&self, incoming: Vec<QuotaBucket>) {
+    /// 用权威 `get_usage` 控制回包原子替换超额展示名与额度桶快照（清除已下线或不再适用的旧桶）。
+    pub(super) fn replace_usage(&self, overage_name: Option<String>, incoming: Vec<QuotaBucket>) {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
+        guard.overage_name = overage_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let now_ms = now_epoch_ms();
         guard.buckets = incoming
             .into_iter()
@@ -69,6 +73,7 @@ impl ClaudeQuotaCache {
     }
 
     /// 增量合并会话流式限额事件解析出的结构化额度桶，并按桶记录真实写入时间。
+    #[cfg(test)]
     pub(super) fn record_buckets(&self, incoming: Vec<QuotaBucket>) {
         if incoming.is_empty() {
             return;
@@ -76,38 +81,26 @@ impl ClaudeQuotaCache {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        let now_ms = now_epoch_ms();
-        for item in incoming {
-            if let Some(existing) = guard.buckets.iter_mut().find(|entry| {
-                (item.id.is_some() && entry.bucket.id == item.id)
-                    || (item.id.is_none() && entry.bucket.label == item.label)
-            }) {
-                existing.bucket = item;
-                existing.updated_at = now_ms;
-            } else {
-                guard.buckets.push(CachedBucket {
-                    bucket: item,
-                    updated_at: now_ms,
-                });
-            }
-        }
+        merge_buckets_locked(&mut guard.buckets, incoming);
     }
 
-    /// 清空全部缓存额度桶与模型超额桶名称（明确登出或切换账号时调用）。
+    /// 清空全部缓存额度桶与模型超额桶名称（明确登出、切账号或切纯 API 密钥时调用）。
     pub(super) fn clear(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.buckets.clear();
-        }
-        if let Ok(mut name) = self.overage_name.lock() {
-            *name = None;
+            guard.overage_name = None;
         }
     }
 
-    /// 按窗口标签增量合并更新（收到单窗口 `rate_limit_event` 时保留其余窗口，不整表抹除）。
+    /// 按窗口标签增量合并更新（单锁内读取超额展示名并写桶，避免并发清空/换号竞态）。
     pub(super) fn record_msg(&self, msg: &Value) {
-        let overage = self.overage_name.lock().ok().and_then(|g| g.clone());
-        let incoming = parse_claude_rate_limits_with_overage(msg, overage.as_deref());
-        self.record_buckets(incoming);
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let incoming = parse_claude_rate_limits_with_overage(msg, guard.overage_name.as_deref());
+        if !incoming.is_empty() {
+            merge_buckets_locked(&mut guard.buckets, incoming);
+        }
     }
 
     /// 读取有效窗口快照及最旧有效桶的真实更新时间：未登录时清空；超 `resets_at` 或兜底 TTL 自动淘汰。
@@ -120,6 +113,7 @@ impl ClaudeQuotaCache {
         };
         if !logged_in {
             guard.buckets.clear();
+            guard.overage_name = None;
             return (Vec::new(), None);
         }
         let now_ms = now_epoch_ms();
@@ -135,11 +129,56 @@ impl ClaudeQuotaCache {
             .collect();
         (buckets, oldest)
     }
+}
 
-    /// 读取有效窗口快照：未登录时清空不返回；已超过 `resets_at` 的陈旧窗口自动淘汰。
-    pub(super) fn snapshot(&self, logged_in: bool) -> Vec<QuotaBucket> {
-        self.snapshot_with_timestamp(logged_in).0
+fn merge_buckets_locked(target: &mut Vec<CachedBucket>, incoming: Vec<QuotaBucket>) {
+    let now_ms = now_epoch_ms();
+    for item in incoming {
+        if let Some(existing) = target.iter_mut().find(|entry| {
+            (item.id.is_some() && entry.bucket.id == item.id)
+                || (item.id.is_none() && entry.bucket.label == item.label)
+        }) {
+            existing.bucket = item;
+            existing.updated_at = now_ms;
+        } else {
+            target.push(CachedBucket {
+                bucket: item,
+                updated_at: now_ms,
+            });
+        }
     }
+}
+
+/// 将轻量探针快照同步至账号/模型能力缓存与实时额度缓存；返回本次是否已权威确认额度态。
+pub(super) fn apply_probe_snapshot(
+    cache: &ClaudeQuotaCache,
+    init_cache: &ClaudeInitCache,
+    snap: &mut ProbeSnapshot,
+) -> bool {
+    init_cache.record_model_1m_map(std::mem::take(&mut snap.suffix_1m_map));
+    if init_cache.record_account(snap.account.as_ref()) {
+        cache.clear();
+    }
+    if snap.usage_ok {
+        cache.replace_usage(
+            snap.overage_name.take(),
+            std::mem::take(&mut snap.usage_buckets),
+        );
+        true
+    } else if snap.usage_confirmed_unavailable {
+        cache.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// 解析后的 `claude auth status --json` 摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuthStatus {
+    pub logged_in: bool,
+    pub plan_label: Option<String>,
+    pub is_api_key: bool,
 }
 
 pub(super) async fn probe_claude_quota(
@@ -153,7 +192,7 @@ pub(super) async fn probe_claude_quota(
     };
     let deadline = tokio::time::Instant::now() + QUOTA_TOTAL_TIMEOUT;
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
-    let snapshot = apply_auth_probe(
+    let (snapshot, skip_usage_probe) = apply_auth_probe(
         cache,
         auth_probe
             .as_ref()
@@ -165,7 +204,7 @@ pub(super) async fn probe_claude_quota(
         cache.clear();
         return snapshot;
     }
-    if !snapshot.logged_in {
+    if !snapshot.logged_in || skip_usage_probe {
         return snapshot;
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -187,19 +226,8 @@ fn finalize_quota_after_probe(
     probe: Option<ProbeSnapshot>,
 ) -> ProviderQuotaSnapshot {
     let mut usage_confirmed = false;
-    if let Some(snap) = probe {
-        init_cache.record_model_1m_map(snap.suffix_1m_map);
-        if init_cache.record_account(snap.account.as_ref()) {
-            cache.clear();
-        }
-        if snap.usage_ok {
-            cache.set_overage_name(snap.overage_name);
-            cache.replace_buckets(snap.usage_buckets);
-            usage_confirmed = true;
-        } else if snap.usage_confirmed_unavailable {
-            cache.clear();
-            usage_confirmed = true;
-        }
+    if let Some(mut snap) = probe {
+        usage_confirmed = apply_probe_snapshot(cache, init_cache, &mut snap);
         if snapshot.plan_label.is_none() {
             snapshot.plan_label = snap.account.and_then(|a| a.subscription_type);
         }
@@ -223,56 +251,86 @@ fn finalize_quota_after_probe(
 fn apply_auth_probe(
     cache: &ClaudeQuotaCache,
     auth_probe: Option<(bool, &str)>,
-) -> ProviderQuotaSnapshot {
-    let (logged_in, plan_label, clear_on_logout) = match auth_probe {
+) -> (ProviderQuotaSnapshot, bool) {
+    let parsed = match auth_probe {
         Some((success, stdout)) => match parse_auth_status(stdout) {
-            Some((true, plan)) if success => (true, plan, false),
+            Some(status) if status.logged_in && success => Some(status),
             // 只要 JSON 明确声明 `loggedIn: false`（不依赖退出码）即视为已登出并清空缓存。
-            Some((false, _)) => (false, None, true),
+            Some(status) if !status.logged_in => {
+                cache.clear();
+                return (logged_out_quota(), true);
+            }
             // JSON 解析失败或退出异常时绝不误清有效缓存。
-            Some((true, _)) | None => (false, None, false),
+            _ => None,
         },
         // 探测超时或瞬态失败时不清空已缓存的官方限额窗口。
-        None => (false, None, false),
+        None => None,
     };
-    if clear_on_logout {
-        let _ = cache.snapshot(false);
-        return logged_out_quota();
+    let Some(status) = parsed else {
+        return (transient_quota_failure(), true);
+    };
+    if status.is_api_key {
+        cache.clear();
+        return (
+            ProviderQuotaSnapshot {
+                logged_in: true,
+                plan_label: status.plan_label.or_else(|| Some("API 密钥".into())),
+                buckets: Vec::new(),
+                checked_at: Some(now_epoch_ms()),
+                stale: None,
+                transient_failure: false,
+                confirmed_logged_out: false,
+            },
+            true,
+        );
     }
-    if !logged_in {
-        return transient_quota_failure();
-    }
-    ProviderQuotaSnapshot {
-        logged_in: true,
-        plan_label,
-        buckets: cache.snapshot(true),
-        checked_at: Some(now_epoch_ms()),
-        stale: None,
-        transient_failure: false,
-        confirmed_logged_out: false,
-    }
+    (
+        ProviderQuotaSnapshot {
+            logged_in: true,
+            plan_label: status.plan_label,
+            buckets: cache.snapshot_with_timestamp(true).0,
+            checked_at: Some(now_epoch_ms()),
+            stale: None,
+            transient_failure: false,
+            confirmed_logged_out: false,
+        },
+        false,
+    )
 }
 
-pub(super) fn parse_auth_status(raw: &str) -> Option<(bool, Option<String>)> {
+pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
     let val = serde_json::from_str::<Value>(raw.trim()).ok()?;
     let logged_in = val.get("loggedIn").and_then(Value::as_bool)?;
     if !logged_in {
-        return Some((false, None));
+        return Some(AuthStatus {
+            logged_in: false,
+            plan_label: None,
+            is_api_key: false,
+        });
     }
-    let plan = val
+    let auth_method = val
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_api_key =
+        auth_method.eq_ignore_ascii_case("api_key") || auth_method.eq_ignore_ascii_case("apiKey");
+    let plan_label = val
         .get("subscriptionType")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(
-            || match val.get("authMethod").and_then(Value::as_str).unwrap_or("") {
-                "oauth_token" => Some("Claude 订阅".into()),
-                "api_key" => Some("API 密钥".into()),
-                _ => None,
-            },
-        );
-    Some((true, plan))
+        .or_else(|| match auth_method {
+            "oauth_token" => Some("Claude 订阅".into()),
+            _ if is_api_key => Some("API 密钥".into()),
+            _ => None,
+        });
+    Some(AuthStatus {
+        logged_in: true,
+        plan_label,
+        is_api_key,
+    })
 }
 
 #[derive(Clone, Copy)]

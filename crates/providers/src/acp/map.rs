@@ -5,9 +5,6 @@ use mesh_protocol::{ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
 use super::permission::resolve_acp_tool_name;
-pub(crate) use super::permission::{
-    cancelled_outcome, parse_permission_request, permission_outcome,
-};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::session_kit::{brief_json_text, brief_json_value, trim_non_empty};
 use crate::traits::{DriverEvent, TurnInput};
@@ -230,25 +227,29 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     ]);
     let raw_input = pick(&["inputTokens", "input_tokens"]);
     let raw_output = pick(&["outputTokens", "output_tokens"]);
+    let thought_tokens = pick(&["thoughtTokens", "thought_tokens"]);
     let output_tokens = if raw_output > 0 {
         raw_output
     } else {
-        pick(&["thoughtTokens", "thought_tokens"])
+        thought_tokens
     };
     let explicit_total = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))
         .and_then(Value::as_u64);
     let cached_total = cache_read_tokens.saturating_add(cache_creation_tokens);
-    // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`），
+    // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`
+    // 或含独立 `thoughtTokens` 口径 `raw_input + cached + output + thought == total`），
     // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；已含缓存口径的驱动则保持不变。
+    let split_base = raw_input
+        .saturating_add(cached_total)
+        .saturating_add(output_tokens);
+    let split_with_thought =
+        (raw_output > 0 && thought_tokens > 0).then(|| split_base.saturating_add(thought_tokens));
     let input_tokens = if cached_total > 0
-        && explicit_total
-            == Some(
-                raw_input
-                    .saturating_add(cached_total)
-                    .saturating_add(output_tokens),
-            ) {
+        && (explicit_total == Some(split_base)
+            || split_with_thought.is_some_and(|t| explicit_total == Some(t)))
+    {
         raw_input.saturating_add(cached_total)
     } else {
         raw_input.max(cached_total)
@@ -325,7 +326,7 @@ fn extract_locations_summary(update: &Value) -> Option<String> {
     (!paths.is_empty()).then(|| truncate_chars(&paths.join(", "), TOOL_PAYLOAD_GUARD_CHARS))
 }
 
-fn extract_tool_input_summary(update: &Value) -> Option<String> {
+pub(super) fn extract_tool_input_summary(update: &Value) -> Option<String> {
     str_field(update, "title")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -353,8 +354,9 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     let kind = str_field(update, "kind")
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
+    let raw_title = str_field(update, "title").map(str::trim).unwrap_or("");
     let input_summary = extract_tool_input_summary(update).unwrap_or_default();
-    let name = resolve_acp_tool_name(Some(update), kind, &input_summary, update.get("rawInput"));
+    let name = resolve_acp_tool_name(Some(update), kind, raw_title, update.get("rawInput"));
     vec![DriverEvent::ToolStarted {
         call_id,
         name,

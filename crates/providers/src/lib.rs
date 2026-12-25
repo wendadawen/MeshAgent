@@ -17,6 +17,7 @@ pub(crate) mod conn_slot;
 pub(crate) mod diff_util;
 mod json_util;
 pub(crate) mod line_diff;
+mod line_diff_myers;
 mod mock;
 pub(crate) mod process;
 pub(crate) mod question;

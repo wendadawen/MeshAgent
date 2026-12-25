@@ -9,10 +9,12 @@ use super::elicitation::{
     CodexApprovalKind, parse_mcp_elicitation_request, parse_permissions_request, reply_for_cancel,
     reply_for_decision,
 };
-use super::error_map::{classify_codex_error, parse_turn_completed_classified};
+use super::error_map::{
+    classify_codex_error, parse_error_notification, parse_turn_completed_classified,
+};
 use super::session::CodexSession;
 use crate::test_support::recv_event;
-use crate::traits::{DriverEvent, DriverSession};
+use crate::traits::{DriverEvent, DriverSession, TurnInput};
 
 #[test]
 fn classifies_codex_error_info_variants_and_corrupted_history() {
@@ -26,7 +28,7 @@ fn classifies_codex_error_info_variants_and_corrupted_history() {
         }),
         json!({ "message": "User has reached their Subscription Sharing usage limit" }),
     ] {
-        let got = classify_codex_error(Some(&err), None);
+        let got = classify_codex_error(&err);
         assert_eq!(got.code, ErrorCode::RateLimited, "err={err}");
         assert!(!got.reset_thread);
     }
@@ -38,25 +40,35 @@ fn classifies_codex_error_info_variants_and_corrupted_history() {
         json!({ "codexErrorInfo": "unauthorized", "message": "token expired" }),
         json!({ "codexErrorInfo": { "other": { "httpStatusCode": 401 } }, "message": "401" }),
     ] {
-        let got = classify_codex_error(Some(&err), None);
+        let got = classify_codex_error(&err);
         assert_eq!(got.code, ErrorCode::AgentConnection, "err={err}");
         assert!(!got.reset_thread);
     }
 
     // 其他错误保留 detail 归入 TurnFailed。
-    let other = classify_codex_error(
-        Some(&json!({ "codexErrorInfo": "contextWindowExceeded", "message": "too long" })),
-        None,
-    );
+    let other = classify_codex_error(&json!({
+        "codexErrorInfo": "contextWindowExceeded",
+        "message": "too long"
+    }));
     assert_eq!(other.code, ErrorCode::TurnFailed);
     assert_eq!(other.detail, "too long");
     assert!(!other.reset_thread);
 
     // 损坏历史（含内嵌 JSON 错误）触发重置标记。
     let nested = r#"{"error":{"code":"invalid_encrypted_content","message":"bad cipher"}}"#;
-    let corrupt = classify_codex_error(Some(&json!({ "message": nested })), None);
+    let corrupt = classify_codex_error(&json!({ "message": nested }));
     assert!(corrupt.reset_thread);
     assert_eq!(corrupt.code, ErrorCode::TurnFailed);
+
+    // JSON null error 必须被过滤，不产生伪失败对象。
+    assert_eq!(
+        parse_turn_completed_classified(&json!({ "turn": { "status": "failed", "error": null } })),
+        (false, false, None)
+    );
+    assert_eq!(
+        parse_error_notification(&json!({ "willRetry": false, "error": null })),
+        None
+    );
 
     let (ok, interrupted, classified) = parse_turn_completed_classified(&json!({
         "turn": {
@@ -332,4 +344,66 @@ async fn reverse_requests_elicitation_and_permissions_roundtrip_cleanly() {
         resp["result"],
         json!({ "permissions": perms, "scope": "turn" })
     );
+}
+
+#[tokio::test]
+async fn cancelled_turn_after_session_reset_still_detaches_and_turn_start_rejection_classifies() {
+    // 1) 中途已因坏历史发出 SessionReset，即使终态为 interrupted/cancelled 也必须强制拆链。
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("thr-bad").await;
+    *session.state().external_id.lock().await = Some("thr-bad".into());
+    session.begin_turn_for_test("turn-x").await;
+    peer.send(&json!({
+        "method": "error",
+        "params": {
+            "threadId": "thr-bad",
+            "turnId": "turn-x",
+            "willRetry": false,
+            "error": { "message": "invalid_encrypted_content" }
+        }
+    }))
+    .await;
+    peer.send(&json!({
+        "method": "turn/completed",
+        "params": { "threadId": "thr-bad", "turn": { "id": "turn-x", "status": "interrupted" } }
+    }))
+    .await;
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::SessionReset { .. }
+    ));
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ProcessStateChanged { alive: false }
+    ));
+    assert!(session.state().conn.get().await.is_none());
+
+    // 2) turn/start 远端拒绝接入 classify_codex_error（限流归 RateLimited 且保持连接存活）。
+    let (s2, mut ev2, mut peer2) = CodexSession::setup_duplex_for_test("thr-ok").await;
+    s2.send_turn(TurnInput::text("hi")).await.expect("send");
+    let req = peer2.recv().await;
+    assert_eq!(req["method"], "turn/start");
+    peer2
+        .send(&json!({
+            "id": req["id"],
+            "error": { "code": -32000, "message": "rate limit exceeded" }
+        }))
+        .await;
+    match recv_event(&mut ev2).await {
+        DriverEvent::TurnFinished {
+            ok: false,
+            error: Some(err),
+            ..
+        } => assert_eq!(err.code, ErrorCode::RateLimited),
+        other => panic!("期望 RateLimited，实际 {other:?}"),
+    }
+    assert!(s2.state().conn.get_alive().await.is_some());
 }

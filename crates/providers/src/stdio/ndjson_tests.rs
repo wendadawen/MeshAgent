@@ -268,19 +268,26 @@ fn tool_samples_bound_bursts_and_total_per_turn() {
 }
 
 #[tokio::test]
-async fn roundtrips_ndjson_and_ignores_non_json_lines() {
+async fn roundtrips_ndjson_and_oversized_unterminated_line_fails_without_eof() {
     let (channel, mut rx, mut peer) = crate::test_support::duplex_ndjson_raw(4096);
     channel
         .send(&json!({"hello": "world"}))
         .await
         .expect("send should succeed");
     assert_eq!(peer.recv().await, json!({"hello": "world"}));
-
     peer.send_raw("plain noise\n{\"ok\":true}\n").await;
     assert_eq!(rx.recv().await, Some(json!({"ok": true})));
-
     channel.shutdown().await;
     assert!(channel.is_closed());
+
+    let (mut tx, rx) = tokio::io::duplex(32);
+    tx.write_all(b"12345").await.unwrap();
+    let mut reader = BufReader::new(rx);
+    let mut out = Vec::new();
+    assert!(matches!(
+        within(read_bounded_line(&mut reader, &mut out, 4), "超长无换行").await,
+        Ok(LineRead::Oversized)
+    ));
 }
 
 #[tokio::test]
@@ -339,10 +346,10 @@ async fn write_timeout_fails_pending_request_and_releases_only_owned_resources()
 }
 
 #[tokio::test]
-async fn write_error_fails_pending_request_and_releases_owned_resources() {
+async fn write_error_fails_pending_request_and_broken_pipe_allows_stdout_drain() {
     for mode in [
-        WriteMode::FailWrite(io::ErrorKind::BrokenPipe),
-        WriteMode::FailFlush(io::ErrorKind::BrokenPipe),
+        WriteMode::FailWrite(io::ErrorKind::ConnectionReset),
+        WriteMode::FailFlush(io::ErrorKind::ConnectionReset),
     ] {
         let s = build_setup(WRITE_TIMEOUT, 8192, None);
         let _sw = s.server_w;
@@ -367,25 +374,63 @@ async fn write_error_fails_pending_request_and_releases_owned_resources() {
         s.res.assert_all_released().await;
         assert!(rpc.notify("after/close", json!({})).await.is_err());
     }
+
+    // 1) BrokenPipe 放行 stdout 排空至 EOF。
+    let s = build_setup(WRITE_TIMEOUT, 8192, None);
+    let (mut rx, mut sw, sr) = (s.rx, s.server_w, s.server_r);
+    *s.mode.lock().expect("mode") = WriteMode::FailWrite(io::ErrorKind::BrokenPipe);
+    let err = s
+        .channel
+        .send(&json!({"subtype":"initialize"}))
+        .await
+        .expect_err("broken pipe");
+    assert!(err.to_string().contains("写入子进程失败") && !s.channel.is_closed());
+    sw.write_all(b"{\"type\":\"result\",\"is_error\":true}\n")
+        .await
+        .expect("write");
+    sw.shutdown().await.expect("shutdown");
+    drop((sw, sr));
+    assert_eq!(
+        within(rx.recv(), "trailing").await,
+        Some(json!({"type":"result","is_error":true}))
+    );
+    assert_eq!(within(rx.recv(), "eof").await, None);
+    s.res.assert_all_released().await;
+
+    // 2) BrokenPipe 置空 writer 后再次 send 必须直接触发 shutdown 收敛。
+    let s2 = build_setup(WRITE_TIMEOUT, 8192, None);
+    let (_sw2, _sr2, mut rx2) = (s2.server_w, s2.server_r, s2.rx);
+    *s2.mode.lock().expect("mode") = WriteMode::FailWrite(io::ErrorKind::BrokenPipe);
+    assert!(s2.channel.send(&json!({"a":1})).await.is_err() && !s2.channel.is_closed());
+    assert!(s2.channel.send(&json!({"b":2})).await.is_err() && s2.channel.is_closed());
+    assert_eq!(within(rx2.recv(), "shutdown after none writer").await, None);
+    s2.res.assert_all_released().await;
+
+    // 3) BrokenPipe 后若 stdout 滞留不 EOF，有界看门狗到期必须强制收敛防僵死。
+    let mut s3 = build_setup(WRITE_TIMEOUT, 8192, None);
+    s3.channel.set_broken_pipe_grace(Duration::from_millis(20));
+    let (_sw3, _sr3, mut rx3) = (s3.server_w, s3.server_r, s3.rx);
+    *s3.mode.lock().expect("mode") = WriteMode::FailWrite(io::ErrorKind::BrokenPipe);
+    assert!(s3.channel.send(&json!({"a":1})).await.is_err());
+    assert_eq!(
+        within(rx3.recv(), "watchdog closes stalled stdout").await,
+        None
+    );
+    assert!(s3.channel.is_closed());
+    s3.res.assert_all_released().await;
 }
 
 #[tokio::test]
 async fn write_lock_timeout_triggers_cleanup_and_closes_rx() {
     let s = build_setup(SHORT_WRITE_TIMEOUT, 8192, None);
     let (mut rx, _sw, ch) = (s.rx, s.server_w, Arc::new(s.channel));
-
     let held_guard = ch.writer.lock().await;
     let err = ch
         .send(&json!({"ping": 1}))
         .await
-        .expect_err("waiting for writer lock must time out");
-    assert!(
-        err.to_string().contains("等待子进程输入管道锁超时"),
-        "got: {err}"
-    );
-    assert!(ch.is_closed());
+        .expect_err("lock timeout");
+    assert!(err.to_string().contains("等待子进程输入管道锁超时") && ch.is_closed());
     assert_eq!(within(rx.recv(), "lock timeout rx").await, None);
-
     drop(held_guard);
     ch.shutdown().await;
     s.res.assert_all_released().await;
@@ -397,40 +442,26 @@ async fn shutdown_is_idempotent_fails_pending_requests_and_interrupts_stalled_wr
     let _sw = s.server_w;
     let (rpc, mut inbound) = JsonRpcClient::new(s.channel, s.rx);
     let rpc = Arc::new(rpc);
-
     let pending = tokio::spawn({
         let rpc = Arc::clone(&rpc);
         async move { rpc.call("session/prompt", json!({}), None).await }
     });
     let mut lines = BufReader::new(s.server_r).lines();
     let _ = next_json(&mut lines).await;
-
     let (entered_tx, entered_rx) = oneshot::channel();
-    *s.stalled_tx.lock().expect("set stalled_tx") = Some(entered_tx);
-    *s.mode.lock().expect("set stall") = WriteMode::StallAfterPartial;
+    *s.stalled_tx.lock().expect("stalled_tx") = Some(entered_tx);
+    *s.mode.lock().expect("stall") = WriteMode::StallAfterPartial;
     let stalled = tokio::spawn({
         let rpc = Arc::clone(&rpc);
         async move { rpc.notify("session/cancel", json!({})).await }
     });
-    within(entered_rx, "send entered stall")
-        .await
-        .expect("entered_tx");
-
-    within(rpc.shutdown(), "shutdown must not wait 10s").await;
-    assert!(rpc.is_closed());
-    assert!(
-        within(stalled, "stalled send exits")
-            .await
-            .expect("join stalled")
-            .is_err()
-    );
+    within(entered_rx, "entered stall").await.expect("entered");
+    within(rpc.shutdown(), "shutdown").await;
+    assert!(rpc.is_closed() && within(stalled, "stalled").await.expect("join").is_err());
     assert_rpc_failed_and_closed(pending, &mut inbound).await;
     s.res.assert_all_released().await;
-
-    rpc.shutdown().await;
     tokio::join!(rpc.shutdown(), rpc.shutdown());
-    assert!(rpc.is_closed());
-    assert!(rpc.call("after/shutdown", json!({}), None).await.is_err());
+    assert!(rpc.is_closed() && rpc.call("after/shutdown", json!({}), None).await.is_err());
 }
 
 #[tokio::test]
@@ -452,13 +483,13 @@ async fn write_failure_under_full_inbound_backpressure_does_not_deadlock() {
         .await
         .expect("full_tx");
 
-    *s.mode.lock().expect("set broken pipe") = WriteMode::FailWrite(io::ErrorKind::BrokenPipe);
+    *s.mode.lock().expect("set reset") = WriteMode::FailWrite(io::ErrorKind::ConnectionReset);
     let err = within(
         s.channel.send(&json!({"ping": 1})),
         "send under backpressure",
     )
     .await
-    .expect_err("broken pipe must fail");
+    .expect_err("write error must fail");
     assert!(err.to_string().contains("写入子进程失败"));
     s.res.assert_all_released().await;
     let _ = feeder.await;
@@ -471,28 +502,13 @@ async fn write_failure_under_full_inbound_backpressure_does_not_deadlock() {
 }
 
 #[tokio::test]
-async fn drop_channel_stops_background_tasks_and_closes_rx() {
+async fn drop_channel_stops_background_tasks_and_stderr_survives_shutdown() {
     let s = build_setup(WRITE_TIMEOUT, 8192, None);
     let mut rx = s.rx;
     drop(s.channel);
     assert_eq!(within(rx.recv(), "drop closes rx").await, None);
     s.res.assert_all_released().await;
-}
 
-#[tokio::test]
-async fn oversized_unterminated_line_fails_without_eof() {
-    let (mut tx, rx) = tokio::io::duplex(32);
-    tx.write_all(b"12345").await.unwrap();
-    let mut reader = BufReader::new(rx);
-    let mut out = Vec::new();
-    assert!(matches!(
-        within(read_bounded_line(&mut reader, &mut out, 4), "超长无换行").await,
-        Ok(LineRead::Oversized)
-    ));
-}
-
-#[tokio::test]
-async fn stderr_survives_immediate_shutdown() {
     let (mut err, pipe) = tokio::io::duplex(128);
     err.write_all(b"session not found").await.unwrap();
     drop(err);
@@ -511,13 +527,10 @@ async fn stderr_survives_immediate_shutdown() {
 #[tokio::test]
 async fn external_cancel_mid_write_trips_circuit_breaker_and_drops_writer() {
     let s = build_setup(WRITE_TIMEOUT, 8192, None);
-    let _sw = s.server_w;
-    let mut rx = s.rx;
+    let (_sw, mut rx) = (s.server_w, s.rx);
     let (entered_tx, entered_rx) = oneshot::channel();
     *s.stalled_tx.lock().expect("set stalled_tx") = Some(entered_tx);
     *s.mode.lock().expect("set stall") = WriteMode::StallAfterPartial;
-
-    // 模拟外层短超时在半截写入中途直接 drop `send` future。
     {
         let payload = json!({"partial": "frame"});
         let send_fut = s.channel.send(&payload);
@@ -525,42 +538,31 @@ async fn external_cancel_mid_write_trips_circuit_breaker_and_drops_writer() {
         tokio::select! {
             biased;
             res = &mut send_fut => panic!("预期写帧挂起，却提前返回: {res:?}"),
-            entered = within(entered_rx, "等待进入半截写挂起") => {
-                entered.expect("entered_tx");
-            }
+            entered = within(entered_rx, "半截写挂起") => entered.expect("entered_tx"),
         }
     }
-
-    assert!(s.channel.is_closed(), "外层取消半截写后必须立即熔断通道");
-    assert!(
-        s.channel.send(&json!({"next": 1})).await.is_err(),
-        "熔断后后续写帧必须立即失败，禁止拼接残帧"
-    );
+    assert!(s.channel.is_closed() && s.channel.send(&json!({"next": 1})).await.is_err());
     assert_eq!(within(rx.recv(), "读端应随熔断关闭").await, None);
     s.res.assert_all_released().await;
 }
 
 #[tokio::test]
 async fn missing_bin_maps_unavailable_and_oversized_line_records_stderr_cause() {
-    // 1) 缺失 CLI 统一映射为 ProviderError::Unavailable。
     let missing = Path::new("/nonexistent/meshagent-missing-cli-binary");
-    let err = NdjsonChannel::spawn(missing, &[], &std::env::temp_dir(), &[])
-        .err()
-        .expect("缺失二进制应失败");
-    assert!(matches!(err, ProviderError::Unavailable(_)), "{err:?}");
+    let err = NdjsonChannel::spawn(missing, &[], &std::env::temp_dir(), &[]).err();
+    assert!(
+        matches!(err, Some(ProviderError::Unavailable(_))),
+        "{err:?}"
+    );
 
-    // 2) turn_children() 通过只读共享引用访问基线，无子进程内存流返回 None 且不破坏通道。
-    let (writer, _peer_r) = tokio::io::duplex(256);
-    let (_peer_w, reader) = tokio::io::duplex(256);
+    let ((writer, _peer_r), (_peer_w, reader)) = (tokio::io::duplex(256), tokio::io::duplex(256));
     let (ch, _rx) = NdjsonChannel::from_streams(writer, reader);
     ch.begin_turn().await;
-    assert!(ch.turn_children().await.is_none());
-    assert!(ch.turn_children().await.is_none());
+    assert!(ch.turn_children().await.is_none() && ch.turn_children().await.is_none());
     ch.shutdown().await;
 
-    // 3) 单行超 16 MiB 断流时必须将原因写入 stderr_snapshot。
-    let (w2, _r2) = tokio::io::duplex(256);
-    let (mut peer_in, reader2) = tokio::io::duplex(64 * 1024);
+    let ((w2, _r2), (mut peer_in, reader2)) =
+        (tokio::io::duplex(256), tokio::io::duplex(64 * 1024));
     let (ch2, mut rx2) = NdjsonChannel::from_streams(w2, reader2);
     tokio::spawn(async move {
         let chunk = vec![b'a'; 64 * 1024];
@@ -571,9 +573,5 @@ async fn missing_bin_maps_unavailable_and_oversized_line_records_stderr_cause() 
         }
     });
     assert_eq!(within(rx2.recv(), "超长行断流").await, None);
-    let stderr = ch2.stderr_snapshot().await;
-    assert!(
-        stderr.contains("16 MiB"),
-        "stderr_snapshot 应包含 16 MiB 超限断流原因: {stderr}"
-    );
+    assert!(ch2.stderr_snapshot().await.contains("16 MiB"));
 }

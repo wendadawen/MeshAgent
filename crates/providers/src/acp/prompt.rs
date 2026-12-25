@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::map::{is_forwarded_child_tool_update, map_session_update_with_state};
 use crate::json_util::str_field;
+use crate::process::TOOL_PAYLOAD_GUARD_CHARS;
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::DriverEvent;
@@ -22,6 +23,8 @@ struct PendingAsk {
 struct ToolCallAcc {
     started_emitted: bool,
     kind: Option<String>,
+    name: Option<String>,
+    meta: Option<Value>,
     title: Option<String>,
     raw_input: Option<Value>,
     raw_output: Option<Value>,
@@ -29,12 +32,30 @@ struct ToolCallAcc {
     diff_blocks: Vec<Value>,
     content_items: Vec<Value>,
     text_chunks: String,
+    text_chunk_chars: usize,
+    text_chunks_truncated: bool,
 }
 
 impl ToolCallAcc {
     fn absorb_update(&mut self, update: &Value) {
         if let Some(k) = str_field(update, "kind").filter(|s| !s.is_empty()) {
             self.kind = Some(k.to_owned());
+        }
+        if let Some(n) = str_field(update, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.name = Some(n.to_owned());
+        }
+        if let Some(m) = update.get("_meta").filter(|v| !v.is_null()) {
+            match (&mut self.meta, m.as_object()) {
+                (Some(Value::Object(dst)), Some(src)) => {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                _ => self.meta = Some(m.clone()),
+            }
         }
         if let Some(t) = str_field(update, "title")
             .map(str::trim)
@@ -66,27 +87,20 @@ impl ToolCallAcc {
             }
         }
         if let Some(items) = update.get("content").and_then(Value::as_array) {
-            let mut new_diffs = Vec::new();
             let mut new_texts = Vec::new();
             for item in items {
                 if is_diff_item(item) {
-                    new_diffs.push(unwrap_diff_item(item));
+                    self.upsert_diff(unwrap_diff_item(item));
                 } else {
                     new_texts.push(item.clone());
                 }
             }
-            if !new_diffs.is_empty() {
-                let updated_paths: HashSet<&str> = new_diffs
-                    .iter()
-                    .filter_map(|d| str_field(d, "path"))
-                    .collect();
-                self.diff_blocks.retain(|prev| {
-                    str_field(prev, "path").is_none_or(|p| !updated_paths.contains(p))
-                });
-                self.diff_blocks.extend(new_diffs);
-            }
             if !new_texts.is_empty() {
-                self.content_items = new_texts;
+                let incoming_has_text = new_texts.iter().any(content_item_has_text);
+                let existing_has_text = self.content_items.iter().any(content_item_has_text);
+                if incoming_has_text || !existing_has_text {
+                    self.content_items = new_texts;
+                }
             }
         }
     }
@@ -108,25 +122,53 @@ impl ToolCallAcc {
         }
     }
 
+    fn upsert_diff(&mut self, diff: Value) {
+        if let Some(path) = str_field(&diff, "path") {
+            self.diff_blocks
+                .retain(|prev| str_field(prev, "path") != Some(path));
+        } else if self.diff_blocks.contains(&diff) {
+            return;
+        }
+        self.diff_blocks.push(diff);
+    }
+
     fn push_chunk_value(&mut self, val: &Value) {
         if is_diff_item(val) {
-            let diff = unwrap_diff_item(val);
-            if !self.diff_blocks.contains(&diff) {
-                self.diff_blocks.push(diff);
-            }
+            self.upsert_diff(unwrap_diff_item(val));
         } else if let Some(text) = val
             .as_str()
             .or_else(|| str_field(val, "text"))
             .or_else(|| val.get("content").and_then(|c| str_field(c, "text")))
         {
-            self.text_chunks.push_str(text);
+            self.push_text_chunk(text);
         }
     }
 
-    fn build_merged_params(&self, params: &Value, raw_update: &Value) -> Value {
+    fn push_text_chunk(&mut self, text: &str) {
+        if self.text_chunks_truncated || text.is_empty() {
+            return;
+        }
+        for ch in text.chars() {
+            if self.text_chunk_chars >= TOOL_PAYLOAD_GUARD_CHARS {
+                self.text_chunks.push('…');
+                self.text_chunks_truncated = true;
+                break;
+            }
+            self.text_chunks.push(ch);
+            self.text_chunk_chars += 1;
+        }
+    }
+
+    fn build_merged_update(&self, raw_update: &Value) -> Value {
         let mut obj: Map<String, Value> = raw_update.as_object().cloned().unwrap_or_default();
         if let Some(ref k) = self.kind {
             obj.insert("kind".into(), Value::String(k.clone()));
+        }
+        if let Some(ref n) = self.name {
+            obj.insert("name".into(), Value::String(n.clone()));
+        }
+        if let Some(ref m) = self.meta {
+            obj.insert("_meta".into(), m.clone());
         }
         if let Some(ref t) = self.title {
             obj.insert("title".into(), Value::String(t.clone()));
@@ -142,16 +184,30 @@ impl ToolCallAcc {
         }
         let mut content = self.diff_blocks.clone();
         content.extend(self.content_items.iter().cloned());
-        if !self.text_chunks.trim().is_empty() && self.content_items.is_empty() {
+        // 仅当 `content_items` 含非空文本时才视为已有最终文本，避免 `terminal`/图片等非文本项吞掉流式 `text_chunks`。
+        let has_content_text = self.content_items.iter().any(content_item_has_text);
+        if !self.text_chunks.trim().is_empty() && !has_content_text {
             content.push(json!({ "type": "text", "text": self.text_chunks }));
         }
         if !content.is_empty() {
             obj.insert("content".into(), Value::Array(content));
         }
+        Value::Object(obj)
+    }
+
+    fn build_merged_params(&self, params: &Value, raw_update: &Value) -> Value {
         let mut root = params.as_object().cloned().unwrap_or_default();
-        root.insert("update".into(), Value::Object(obj));
+        root.insert("update".into(), self.build_merged_update(raw_update));
         Value::Object(root)
     }
+}
+
+fn content_item_has_text(item: &Value) -> bool {
+    item.get("content")
+        .and_then(|inner| str_field(inner, "text"))
+        .or_else(|| str_field(item, "text"))
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
 }
 
 fn is_diff_item(item: &Value) -> bool {
@@ -221,27 +277,19 @@ impl ActivePrompt {
                 if self.completed_tools.contains(id) {
                     return;
                 }
-                let acc = self.tools.entry(id.to_owned()).or_default();
-                acc.absorb_update(update);
-                let first = !acc.started_emitted;
-                acc.started_emitted = true;
-                if is_ask_question_tool(update) {
-                    let raw_questions = update
-                        .get("rawInput")
-                        .and_then(|r| r.get("questions"))
-                        .and_then(Value::as_array)
-                        .cloned();
-                    self.pending_asks
-                        .entry(id.to_owned())
-                        .and_modify(|ask| {
-                            if ask.raw_questions.is_none() {
-                                ask.raw_questions = raw_questions.clone();
-                            }
-                        })
-                        .or_insert(PendingAsk {
-                            raw_questions,
-                            text: String::new(),
-                        });
+                let (first, merged_update, merged) = {
+                    let acc = self.tools.entry(id.to_owned()).or_default();
+                    acc.absorb_update(update);
+                    let first = !acc.started_emitted;
+                    acc.started_emitted = true;
+                    (
+                        first,
+                        acc.build_merged_update(update),
+                        acc.build_merged_params(params, update),
+                    )
+                };
+                if is_ask_question_tool(&merged_update) {
+                    self.record_pending_ask(id, &merged_update);
                 } else if first {
                     // 只认首次 tool_call，终态回填的 ToolStarted 不代表刚启动。
                     self.rpc.observe_tool_start().await;
@@ -249,7 +297,6 @@ impl ActivePrompt {
                 if !first {
                     return;
                 }
-                let merged = acc.build_merged_params(params, update);
                 for event in map_session_update_with_state(&merged, true) {
                     self.forward(event);
                 }
@@ -273,10 +320,14 @@ impl ActivePrompt {
                     if let Some(id) = id
                         && !self.completed_tools.contains(id)
                     {
-                        self.tools
-                            .entry(id.to_owned())
-                            .or_default()
-                            .absorb_update(update);
+                        let merged_update = {
+                            let acc = self.tools.entry(id.to_owned()).or_default();
+                            acc.absorb_update(update);
+                            acc.build_merged_update(update)
+                        };
+                        if is_ask_question_tool(&merged_update) {
+                            self.record_pending_ask(id, &merged_update);
+                        }
                     }
                     return;
                 }
@@ -302,6 +353,25 @@ impl ActivePrompt {
         for event in map_session_update_with_state(params, true) {
             self.forward(event);
         }
+    }
+
+    fn record_pending_ask(&mut self, id: &str, update: &Value) {
+        let raw_questions = update
+            .get("rawInput")
+            .and_then(|r| r.get("questions"))
+            .and_then(Value::as_array)
+            .cloned();
+        self.pending_asks
+            .entry(id.to_owned())
+            .and_modify(|ask| {
+                if ask.raw_questions.is_none() {
+                    ask.raw_questions = raw_questions.clone();
+                }
+            })
+            .or_insert(PendingAsk {
+                raw_questions,
+                text: String::new(),
+            });
     }
 
     fn forward(&mut self, event: DriverEvent) {
@@ -352,160 +422,5 @@ fn is_ask_question_tool(update: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-    use crate::test_support::duplex_rpc;
-
-    #[tokio::test]
-    async fn deduplicates_repeated_tool_call_notifications_for_same_id() {
-        let (rpc, _inbound_rx, _peer) = duplex_rpc(1024);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut prompt = ActivePrompt::new(rpc, "s1".into(), tx);
-        let call = json!({
-            "sessionId": "s1",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-1",
-                "kind": "execute",
-                "title": "cargo test"
-            }
-        });
-        prompt.update(&call).await;
-        prompt.update(&call).await;
-        let first = rx.try_recv().ok();
-        let second = rx.try_recv().ok();
-        assert!(matches!(
-            first,
-            Some(DriverEvent::ToolStarted { call_id, .. }) if call_id == "call-1"
-        ));
-        assert!(second.is_none());
-    }
-
-    #[tokio::test]
-    async fn duplicate_terminal_update_cannot_resurrect_tool() {
-        let (rpc, _inbound, _peer) = duplex_rpc(1024);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut prompt = ActivePrompt::new(rpc, "s1".into(), tx);
-        let done = json!({"update":{"sessionUpdate":"tool_call_update", "toolCallId":"x", "status":"completed"}});
-        prompt.update(&done).await;
-        assert!(matches!(rx.try_recv(), Ok(DriverEvent::ToolStarted { .. })));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DriverEvent::ToolFinished { .. })
-        ));
-        prompt.update(&done).await;
-        assert!(rx.try_recv().is_err());
-        prompt.finish();
-    }
-
-    #[tokio::test]
-    async fn aggregates_incremental_tool_call_diff_locations_title_and_chunks() {
-        let (rpc, _inbound, _peer) = duplex_rpc(1024);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut prompt = ActivePrompt::new(rpc, "s1".into(), tx);
-
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "edit-1",
-                    "kind": "edit",
-                    "locations": [{ "path": "src/lib.rs" }],
-                    "content": [{
-                        "type": "diff",
-                        "path": "src/lib.rs",
-                        "oldText": "let a = 1;\n",
-                        "newText": "let a = 2;\n"
-                    }]
-                }
-            }))
-            .await;
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "edit-1",
-                    "status": "in_progress",
-                    "title": "Edit src/lib.rs"
-                }
-            }))
-            .await;
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "edit-1",
-                    "status": "completed",
-                    "rawOutput": { "exitCode": 0 }
-                }
-            }))
-            .await;
-
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DriverEvent::ToolStarted { call_id, input_summary, .. })
-                if call_id == "edit-1" && input_summary == "src/lib.rs"
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DriverEvent::ToolFinished { call_id, ok: true, output_summary, input_summary })
-                if call_id == "edit-1"
-                    && input_summary.as_deref() == Some("Edit src/lib.rs")
-                    && output_summary.contains("-let a = 1;\n+let a = 2;")
-        ));
-
-        // 流式 tool_call_content_chunk 同样在终态聚合保留。
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "cmd-1",
-                    "kind": "execute",
-                    "title": "cargo check"
-                }
-            }))
-            .await;
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_content_chunk",
-                    "toolCallId": "cmd-1",
-                    "content": { "type": "text", "text": "Checking mesh-providers\n" }
-                }
-            }))
-            .await;
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_content_chunk",
-                    "toolCallId": "cmd-1",
-                    "content": { "type": "text", "text": "Finished dev" }
-                }
-            }))
-            .await;
-        prompt
-            .update(&json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "cmd-1",
-                    "status": "completed"
-                }
-            }))
-            .await;
-        let _ = rx.try_recv();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. })
-                if call_id == "cmd-1" && output_summary == "Checking mesh-providers\nFinished dev"
-        ));
-    }
-}
+#[path = "prompt_tests.rs"]
+mod tests;

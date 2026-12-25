@@ -361,3 +361,183 @@ fn on_error_rolls_back_in_strict_lifo_order_and_non_top_supersede_seals_without_
         "非栈顶通道被新 itemId 替代时不得发射违背尾部边界的 StreamRollback: {superseded:?}"
     );
 }
+
+#[test]
+fn seal_up_through_preserves_inflight_interleaved_thinking_and_text_channels() {
+    // 1) Thinking(r1) -> Text(m1) -> Thinking(r1)，当 m1 完成封口时 r1 仍在栈顶切片中：
+    //    绝不能提前把 r1 写入 closed_thinking_ids，后续 r1 增量必须继续发射，重试仅回滚未封口顶段。
+    let mut stream = CodexTurnStream::default();
+    let _ = stream.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思A".into(),
+    );
+    let _ = stream.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "正B".into());
+    let _ = stream.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思C".into(),
+    );
+
+    assert!(
+        stream
+            .completion_events(
+                &json!({ "item": { "type": "agentMessage", "id": "m1", "text": "正B" } })
+            )
+            .is_empty()
+    );
+    let more_thinking = stream.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思D".into(),
+    );
+    assert!(
+        matches!(more_thinking.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思D"),
+        "仍在途的 thinking 不得被 seal_up_through 提前关闭丢字: {more_thinking:?}"
+    );
+    // 随后被新 r2 替代时，仅回滚未封口的 "思C思D"（4 字），不得跨 m1 回滚已封口的 "思A"。
+    let superseded = stream.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r2"}),
+        "新".into(),
+    );
+    assert!(
+        matches!(
+            superseded.as_slice(),
+            [
+                DriverEvent::StreamRollback { channel: StreamChannel::Thinking, chars: 4 },
+                DriverEvent::ThinkingDelta { text }
+            ] if text == "新"
+        ),
+        "替代回滚字数必须严格等于未封口顶段: {superseded:?}"
+    );
+
+    // 2) Thinking(r1) -> Text(m1) 后 m1 完成（栈清空）：r1 已封口防跨界回滚，但未完成前仍可继续接收增量。
+    let mut s2 = CodexTurnStream::default();
+    let _ = s2.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思1".into(),
+    );
+    let _ = s2.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "正1".into());
+    let _ = s2.completion_events(
+        &json!({ "item": { "type": "agentMessage", "id": "m1", "text": "正1" } }),
+    );
+    let continued = s2.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思2".into(),
+    );
+    assert!(
+        matches!(continued.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思2"),
+        "被封口但未完成的 thinking 仍应接收后续增量: {continued:?}"
+    );
+    let rb = s2.on_error(&json!({ "willRetry": true }));
+    assert!(matches!(
+        rb.as_slice(),
+        [DriverEvent::StreamRollback {
+            channel: StreamChannel::Thinking,
+            chars: 2
+        }]
+    ));
+
+    // 3) Text(m1) -> Thinking(r1) -> Text(m1) 后 r1 完成：m1 仍在栈顶但前段已封口，不匹配完成帧不得跨界回滚。
+    let mut s3 = CodexTurnStream::default();
+    let _ = s3.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "正A".into());
+    let _ = s3.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思B".into(),
+    );
+    let _ = s3.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "正C".into());
+    let _ = s3.completion_events(&json!({ "item": { "type": "reasoning", "id": "r1" } }));
+    let mismatch = s3.completion_events(
+        &json!({ "item": { "type": "agentMessage", "id": "m1", "text": "完全改写" } }),
+    );
+    assert!(
+        mismatch.is_empty(),
+        "前段已封口的交错正文遇到不匹配完成帧不得发射跨界回滚: {mismatch:?}"
+    );
+}
+
+#[test]
+fn continued_text_after_seal_inherits_prefix_without_duplicate_or_cross_rollback() {
+    // 1) on_delta 续流已封口正文：必须继承 sealed_text 前缀并置 partially_sealed，防完成帧重复输出整段。
+    let mut stream = CodexTurnStream::default();
+    let _ = stream.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "前段".into());
+    // 工具启动将 m1 封口进 sealed_text。
+    let _ = stream.on_item_started(&json!({"item": {"type": "commandExecution", "id": "c1"}}));
+    let _ = stream.on_delta(StreamChannel::Text, &json!({"itemId": "m1"}), "后段".into());
+    assert!(
+        stream
+            .completion_events(
+                &json!({"item": {"type": "agentMessage", "id": "m1", "text": "前段后段"}})
+            )
+            .is_empty(),
+        "封口后续流完成帧命中完整前缀不得重复输出正文"
+    );
+
+    // 2) begin_draft (item/started) 续流已封口正文：缺失尾段仅补尾，不匹配完成帧禁止跨界回滚。
+    let mut s2 = CodexTurnStream::default();
+    let _ = s2.on_delta(
+        StreamChannel::Text,
+        &json!({"itemId": "m2"}),
+        "第一段".into(),
+    );
+    let _ = s2.on_delta(
+        StreamChannel::Thinking,
+        &json!({"itemId": "r1"}),
+        "思考".into(),
+    );
+    let _ = s2.completion_events(&json!({"item": {"type": "reasoning", "id": "r1"}}));
+    let _ = s2.on_item_started(&json!({"item": {"type": "agentMessage", "id": "m2"}}));
+    let _ = s2.on_delta(
+        StreamChannel::Text,
+        &json!({"itemId": "m2"}),
+        "第二段".into(),
+    );
+    let tail = s2.completion_events(
+        &json!({"item": {"type": "agentMessage", "id": "m2", "text": "第一段第二段尾"}}),
+    );
+    assert!(
+        matches!(tail.as_slice(), [DriverEvent::TextDelta { text }] if text == "尾"),
+        "仅应补发缺失尾字: {tail:?}"
+    );
+
+    let mut s3 = CodexTurnStream::default();
+    let _ = s3.on_delta(StreamChannel::Text, &json!({"itemId": "m3"}), "旧段".into());
+    let _ = s3.on_item_started(&json!({"item": {"type": "commandExecution", "id": "c2"}}));
+    let _ = s3.on_delta(StreamChannel::Text, &json!({"itemId": "m3"}), "续段".into());
+    assert!(
+        s3.completion_events(
+            &json!({"item": {"type": "agentMessage", "id": "m3", "text": "完全改写"}})
+        )
+        .is_empty(),
+        "部分已封口正文遇到不匹配完成帧不得跨界回滚"
+    );
+
+    // 3) 空增量二次封口（item/started 继承后尚未收到新 delta 即再次遇工具封口）不得丢弃已封口前缀。
+    let mut s4 = CodexTurnStream::default();
+    let _ = s4.on_delta(StreamChannel::Text, &json!({"itemId": "m4"}), "前段".into());
+    let _ = s4.on_item_started(&json!({"item": {"type": "commandExecution", "id": "t1"}}));
+    let _ = s4.on_item_started(&json!({"item": {"type": "agentMessage", "id": "m4"}}));
+    let _ = s4.on_item_started(&json!({"item": {"type": "commandExecution", "id": "t2"}}));
+    assert!(
+        s4.completion_events(
+            &json!({"item": {"type": "agentMessage", "id": "m4", "text": "前段"}})
+        )
+        .is_empty(),
+        "空增量二次封口必须保留已封口前缀防重复输出"
+    );
+
+    // 4) 匿名 (`None`) 正文绝不得跨工具边界继承前一段匿名正文前缀。
+    let mut s5 = CodexTurnStream::default();
+    let _ = s5.on_delta(StreamChannel::Text, &json!({}), "匿名甲".into());
+    let _ = s5.on_item_started(&json!({"item": {"type": "commandExecution", "id": "t3"}}));
+    let _ = s5.on_delta(StreamChannel::Text, &json!({}), "匿名乙".into());
+    assert!(
+        s5.completion_events(&json!({"item": {"type": "agentMessage", "text": "匿名乙"}}))
+            .is_empty(),
+        "匿名新消息不得继承上一段已封口匿名正文前缀"
+    );
+}

@@ -9,21 +9,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
 
 use crate::auto_compact::{ClaudeAutoCompact, parse_claude_launch_auto_compact};
-use crate::claude::conn::{ClaudeModelState, ClaudeState, ReconcileOutcome};
+use crate::claude::conn::{AppliedEffort, ClaudeModelState, ClaudeState, ReconcileOutcome};
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::process::redact_mcp_secrets;
+use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, append_stderr_detail,
-    classify_driver_error, redacted_error, trim_non_empty,
+    classify_driver_error, redacted_error, spawn_cancel_grace, trim_non_empty,
 };
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
@@ -59,6 +59,7 @@ impl ClaudeSession {
             None => {}
         }
         let parser_ext_id = external_id.clone();
+        let (stopped_tx, _) = watch::channel(false);
         let state = Arc::new(ClaudeState {
             bin,
             cwd: spec.cwd,
@@ -69,15 +70,16 @@ impl ClaudeSession {
             events,
             external_id: Mutex::new(external_id),
             model_state: Mutex::new(ClaudeModelState {
+                revision: 0,
                 model: spec.model,
                 context_tier: trim_non_empty(spec.context_tier.as_deref()),
                 effort: trim_non_empty(spec.effort.as_deref()),
                 fast: spec.fast,
                 thinking: spec.thinking,
-                applied_effort: None,
+                applied_effort: AppliedEffort::Unset,
                 applied_fast: None,
                 applied_thinking: None,
-                applied_model: String::new(),
+                applied_model: None,
             }),
             permission: Mutex::new(spec.permission),
             channel: ConnSlot::default(),
@@ -90,6 +92,8 @@ impl ClaudeSession {
             init_cache,
             flags: TurnFlags::default(),
             sent_turn: Mutex::new(0),
+            sent_turn_notify: Notify::new(),
+            stopped_tx,
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
         // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时。
@@ -179,6 +183,7 @@ impl DriverSession for ClaudeSession {
                         .await
                     {
                         *sent = turn_gen;
+                        state.sent_turn_notify.notify_waiters();
                         Some(conn_gen)
                     } else {
                         None
@@ -321,29 +326,37 @@ impl DriverSession for ClaudeSession {
     ) -> Result<(), ProviderError> {
         let next_effort = trim_non_empty(effort);
         let next_tier = trim_non_empty(context_tier);
-        let wire_model = self.state.wire_model(model, next_tier.as_deref());
+        // 先写目标态并分配单调版本号，防止慢路径 `.await` 完成后用旧值覆写并发新配置。
+        let my_rev = {
+            let mut m = self.state.model_state.lock().await;
+            m.set_target(model.to_string(), next_tier, next_effort, fast, thinking)
+        };
         // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待启动初始化。
         if self.state.flags.is_active() {
-            let mut m = self.state.model_state.lock().await;
-            m.model = model.to_string();
-            m.context_tier = next_tier;
-            m.effort = next_effort;
-            m.fast = fast;
-            m.thinking = thinking;
             return Ok(());
         }
         // 与 `ensure_channel` 共用 `ready_gate` 串行化，绝不持 `model_state` 锁跨 I/O，也不会斩杀并发启动的轮次。
         let _ready = self.state.ready_gate.lock().await;
-        if !self.state.flags.is_active()
-            && let Some(ch) = self.state.channel.get_alive().await
+        if self.state.flags.is_active() {
+            return Ok(());
+        }
+        let target = {
+            let m = self.state.model_state.lock().await;
+            if m.revision != my_rev {
+                return Ok(());
+            }
+            let wire_model = self.state.wire_model(&m.model, m.context_tier.as_deref());
+            (wire_model, m.effort.clone(), m.fast, m.thinking)
+        };
+        if let Some(ch) = self.state.channel.get_alive().await
             && matches!(
                 self.state
                     .reconcile_live_selection(
                         &ch,
-                        &wire_model,
-                        next_effort.as_deref(),
-                        fast,
-                        thinking,
+                        &target.0,
+                        target.1.as_deref(),
+                        target.2,
+                        target.3,
                     )
                     .await?,
                 ReconcileOutcome::NeedsRestart
@@ -351,12 +364,6 @@ impl DriverSession for ClaudeSession {
         {
             self.state.detach_channel_and_reset_applied(&ch).await;
         }
-        let mut m = self.state.model_state.lock().await;
-        m.model = model.to_string();
-        m.context_tier = next_tier;
-        m.effort = next_effort;
-        m.fast = fast;
-        m.thinking = thinking;
         Ok(())
     }
 
@@ -382,6 +389,7 @@ impl DriverSession for ClaudeSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
+        let _ = self.state.stopped_tx.send(true);
         let _ = tokio::time::timeout(
             STOP_DRAIN_TIMEOUT,
             self.state.cancel_pending_requests(None, true),
@@ -423,12 +431,12 @@ async fn interrupt_bound_channel(state: &Arc<ClaudeState>, ch: &Arc<NdjsonChanne
 
 fn spawn_claude_cancel_grace(state: Arc<ClaudeState>, turn_gen: u64) {
     let grace = Duration::from_millis(state.cancel_grace_ms.load(Ordering::SeqCst));
-    tokio::spawn(async move {
-        if tokio::time::timeout(grace, state.flags.wait_finished(turn_gen))
-            .await
-            .is_err()
-            && state.flags.current() == Some(turn_gen)
-        {
+    spawn_cancel_grace(
+        state,
+        |s| &s.flags,
+        turn_gen,
+        grace,
+        |state, turn_gen| async move {
             if state
                 .channel
                 .detach_for_turn_and_shutdown(&state.flags, turn_gen, &state.events)
@@ -437,6 +445,6 @@ fn spawn_claude_cancel_grace(state: Arc<ClaudeState>, turn_gen: u64) {
                 state.model_state.lock().await.clear_applied();
             }
             state.finish_turn(turn_gen, false, true, None, None).await;
-        }
-    });
+        },
+    );
 }

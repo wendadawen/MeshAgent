@@ -11,7 +11,7 @@ use crate::acp::conn::{AcpState, PendingApproval};
 use crate::acp::elicitation::{
     ElicitationEnvelope, elicitation_cancel_response, is_interaction_permission,
 };
-use crate::acp::map::{cancelled_outcome, parse_permission_request, permission_outcome};
+use crate::acp::permission::{cancelled_outcome, parse_permission_request, permission_outcome};
 use crate::acp::question_flow::{
     cancel_pending_questions, handle_elicitation, handle_interaction_question,
 };
@@ -137,13 +137,14 @@ pub(super) async fn handle_permission(
             parsed.allow_option_id.as_deref(),
             parsed.deny_option_id.as_deref(),
         );
-        if rpc.reply_ok(rpc_id, outcome).await.is_ok()
-            && parsed.allow_is_always
+        // 写入回包前先置位，避免轮次极速结束时与 reset_allow_always_conn 竞态漏检。
+        if parsed.allow_is_always
             && let Some(live) = state.conn.get().await
             && Arc::ptr_eq(&live.rpc, rpc)
         {
             live.used_allow_always.store(true, Ordering::SeqCst);
         }
+        let _ = rpc.reply_ok(rpc_id, outcome).await;
         return;
     }
     let pending = PendingApproval {

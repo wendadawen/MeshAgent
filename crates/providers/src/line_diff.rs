@@ -4,27 +4,16 @@
 //! 紧凑多 hunk unified diff（上下文 3 行），并在超大变更触及体量上限时按删/增
 //! 公平分配预算且始终保持 `@@` 头与实际输出行一致，避免把正常编辑截断成假“全删”。
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+
+#[cfg(test)]
+use crate::line_diff_myers::myers_diff;
+use crate::line_diff_myers::{EditOp, compute_mid_ops};
 
 const CONTEXT_LINES: usize = 3;
-const MAX_MYERS_D: usize = 1500;
 const MAX_DIFF_LINES: usize = 1200;
 const MAX_DIFF_BYTES: usize = 48 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditOp {
-    Equal(usize, usize),
-    Delete(usize),
-    Insert(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Snake {
-    x_start: usize,
-    y_start: usize,
-    x_end: usize,
-    y_end: usize,
-}
+const HUNK_HEADER_RESERVE: usize = 48;
 
 struct HunkWriter<'a> {
     old_lines: &'a [&'a str],
@@ -34,11 +23,38 @@ struct HunkWriter<'a> {
     out: String,
 }
 
+/// 仅剥离单个末尾 `'\n'` 并按 `'\n'` 切分，保留 `'\r'` 以识别 CRLF/LF 换行符改动。
 fn split_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
-    text.lines().collect()
+    text.strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .collect()
+}
+
+/// 按 UTF-8 字符边界安全截断超长单行，确保单行极大文本（如压缩 JS）不撑破 48 KiB 护栏。
+fn truncate_line_bytes(line: &str, max_bytes: usize) -> Cow<'_, str> {
+    if line.len() <= max_bytes {
+        return Cow::Borrowed(line);
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut end = max_bytes.min(line.len());
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Cow::Owned(line[..end].to_owned());
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&line[..end]);
+    out.push_str(ELLIPSIS);
+    Cow::Owned(out)
 }
 
 /// 将单文件前后文本转为标准多 hunk unified diff（上下文 3 行；严格区分 `None` 文件不存在与 `Some("")` 空文本）。
@@ -100,7 +116,14 @@ pub(crate) fn format_text_diff(
     let old_mid_end = old_lines.len() - suffix;
     let new_mid_end = new_lines.len() - suffix;
     if prefix == old_mid_end && prefix == new_mid_end {
-        return None;
+        return (old.ends_with('\n') != new.ends_with('\n')).then(|| {
+            format_trailing_newline_diff(
+                clean_path,
+                &old_lines,
+                old.ends_with('\n'),
+                new.ends_with('\n'),
+            )
+        });
     }
 
     let lead_start = prefix.saturating_sub(CONTEXT_LINES);
@@ -163,19 +186,63 @@ pub(crate) fn format_text_diff(
     Some(writer.out.trim_end_matches('\n').to_owned())
 }
 
-fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool, dev_null: bool) -> String {
-    let mut body = String::new();
-    let mut count = 0usize;
-    let prefix_char = if added { '+' } else { '-' };
-    for line in lines.iter().take(MAX_DIFF_LINES) {
-        if count > 0 && body.len() + line.len() + 2 > MAX_DIFF_BYTES {
+fn format_trailing_newline_diff(
+    clean_path: &str,
+    lines: &[&str],
+    old_has_nl: bool,
+    new_has_nl: bool,
+) -> String {
+    const NO_NL: &str = "\\ No newline at end of file\n";
+    let Some(&last_line) = lines.last() else {
+        return String::new();
+    };
+    let last = lines.len() - 1;
+    let file_hdr = format!("--- a/{clean_path}\n+++ b/{clean_path}\n");
+    let budget = MAX_DIFF_BYTES.saturating_sub(file_hdr.len() + HUNK_HEADER_RESERVE);
+    let marker_bytes = (usize::from(!old_has_nl) + usize::from(!new_has_nl)) * NO_NL.len();
+    let tail_reserve = (budget / 2).max(marker_bytes + 64).min(budget);
+    let mut ctx_rem = budget.saturating_sub(tail_reserve);
+    let mut ctx_start = last;
+    for idx in (last.saturating_sub(CONTEXT_LINES)..last).rev() {
+        let cost = lines[idx].len() + 2;
+        if cost > ctx_rem {
             break;
         }
-        body.push(prefix_char);
-        body.push_str(line);
-        body.push('\n');
-        count += 1;
+        ctx_rem -= cost;
+        ctx_start = idx;
     }
+    let count = last - ctx_start + 1;
+    let mut out = format!(
+        "{file_hdr}@@ -{},{} +{},{} @@\n",
+        ctx_start + 1,
+        count,
+        ctx_start + 1,
+        count,
+    );
+    for &line in &lines[ctx_start..last] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    let rem = MAX_DIFF_BYTES.saturating_sub(out.len());
+    let per_side = rem.saturating_sub(marker_bytes).saturating_sub(4) / 2;
+    let last_text = truncate_line_bytes(last_line, per_side);
+    out.push('-');
+    out.push_str(&last_text);
+    out.push('\n');
+    if !old_has_nl {
+        out.push_str(NO_NL);
+    }
+    out.push('+');
+    out.push_str(&last_text);
+    out.push('\n');
+    if !new_has_nl {
+        out.push_str(NO_NL);
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool, dev_null: bool) -> String {
     let old_file = if added && dev_null {
         "/dev/null".to_owned()
     } else {
@@ -186,244 +253,39 @@ fn format_whole_file_diff(clean_path: &str, lines: &[&str], added: bool, dev_nul
     } else {
         format!("b/{clean_path}")
     };
-    let new_start = usize::from(count > 0);
-    let header = if added {
-        format!("--- {old_file}\n+++ {new_file}\n@@ -0,0 +{new_start},{count} @@\n")
+    let file_hdr = format!("--- {old_file}\n+++ {new_file}\n");
+    let body_cap = MAX_DIFF_BYTES.saturating_sub(file_hdr.len() + HUNK_HEADER_RESERVE);
+    let mut body = String::new();
+    let mut count = 0usize;
+    let prefix_char = if added { '+' } else { '-' };
+    for line in lines.iter().take(MAX_DIFF_LINES) {
+        let rem = body_cap.saturating_sub(body.len());
+        if rem <= 2 {
+            break;
+        }
+        let text = if line.len() + 2 <= rem {
+            Cow::Borrowed(*line)
+        } else if count == 0 {
+            truncate_line_bytes(line, rem - 2)
+        } else {
+            break;
+        };
+        body.push(prefix_char);
+        body.push_str(&text);
+        body.push('\n');
+        count += 1;
+    }
+    let start = usize::from(count > 0);
+    let hunk_hdr = if added {
+        format!("@@ -0,0 +{start},{count} @@\n")
     } else {
-        format!("--- {old_file}\n+++ {new_file}\n@@ -{new_start},{count} +0,0 @@\n")
+        format!("@@ -{start},{count} +0,0 @@\n")
     };
-    let mut out = String::with_capacity(header.len() + body.len());
-    out.push_str(&header);
+    let mut out = String::with_capacity(file_hdr.len() + hunk_hdr.len() + body.len());
+    out.push_str(&file_hdr);
+    out.push_str(&hunk_hdr);
     out.push_str(&body);
     out.trim_end_matches('\n').to_owned()
-}
-
-fn compute_mid_ops(
-    old_mid: &[&str],
-    new_mid: &[&str],
-    old_off: usize,
-    new_off: usize,
-    out: &mut Vec<EditOp>,
-) {
-    if old_mid.is_empty() {
-        for j in 0..new_mid.len() {
-            out.push(EditOp::Insert(new_off + j));
-        }
-        return;
-    }
-    if new_mid.is_empty() {
-        for i in 0..old_mid.len() {
-            out.push(EditOp::Delete(old_off + i));
-        }
-        return;
-    }
-    let mut intern: HashMap<&str, u32> = HashMap::with_capacity(old_mid.len() + new_mid.len());
-    let mut next_id = 0u32;
-    let mut a_ids = Vec::with_capacity(old_mid.len());
-    for &line in old_mid {
-        let id = *intern.entry(line).or_insert_with(|| {
-            let cur = next_id;
-            next_id = next_id.saturating_add(1);
-            cur
-        });
-        a_ids.push(id);
-    }
-    let mut b_ids = Vec::with_capacity(new_mid.len());
-    for &line in new_mid {
-        let id = *intern.entry(line).or_insert_with(|| {
-            let cur = next_id;
-            next_id = next_id.saturating_add(1);
-            cur
-        });
-        b_ids.push(id);
-    }
-    myers_diff(&a_ids, &b_ids, old_off, new_off, out);
-}
-
-fn emit_replace(n: usize, m: usize, a_off: usize, b_off: usize, out: &mut Vec<EditOp>) {
-    for i in 0..n {
-        out.push(EditOp::Delete(a_off + i));
-    }
-    for j in 0..m {
-        out.push(EditOp::Insert(b_off + j));
-    }
-}
-
-fn myers_diff(a: &[u32], b: &[u32], a_off: usize, b_off: usize, out: &mut Vec<EditOp>) {
-    let mut prefix = 0usize;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        out.push(EditOp::Equal(a_off + prefix, b_off + prefix));
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < a.len()
-        && suffix + prefix < b.len()
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
-    let a_mid_off = a_off + prefix;
-    let b_mid_off = b_off + prefix;
-    let n = a_mid.len();
-    let m = b_mid.len();
-
-    if n == 0 {
-        for j in 0..m {
-            out.push(EditOp::Insert(b_mid_off + j));
-        }
-    } else if m == 0 {
-        for i in 0..n {
-            out.push(EditOp::Delete(a_mid_off + i));
-        }
-    } else if n == 1 && m == 1 {
-        emit_replace(1, 1, a_mid_off, b_mid_off, out);
-    } else if let Some(snake) = find_middle_snake(a_mid, b_mid)
-        && (snake.x_start < n || snake.y_start < m)
-        && (snake.x_end > 0 || snake.y_end > 0)
-    {
-        myers_diff(
-            &a_mid[..snake.x_start],
-            &b_mid[..snake.y_start],
-            a_mid_off,
-            b_mid_off,
-            out,
-        );
-        for k in 0..snake.x_end.saturating_sub(snake.x_start) {
-            out.push(EditOp::Equal(
-                a_mid_off + snake.x_start + k,
-                b_mid_off + snake.y_start + k,
-            ));
-        }
-        myers_diff(
-            &a_mid[snake.x_end..],
-            &b_mid[snake.y_end..],
-            a_mid_off + snake.x_end,
-            b_mid_off + snake.y_end,
-            out,
-        );
-    } else {
-        emit_replace(n, m, a_mid_off, b_mid_off, out);
-    }
-
-    for k in 0..suffix {
-        out.push(EditOp::Equal(
-            a_off + a.len() - suffix + k,
-            b_off + b.len() - suffix + k,
-        ));
-    }
-}
-
-fn step_diagonal(
-    v: &[isize],
-    off: isize,
-    d: isize,
-    k: isize,
-    n: usize,
-    m: usize,
-) -> Option<(usize, usize)> {
-    let ni = n as isize;
-    let mi = m as isize;
-    let right = if k > -d {
-        let prev = v[(k - 1 + off) as usize];
-        let x = prev + 1;
-        let y = x - k;
-        (prev >= 0 && x <= ni && y >= 0 && y <= mi).then_some((x as usize, y as usize))
-    } else {
-        None
-    };
-    let down = if k < d {
-        let prev = v[(k + 1 + off) as usize];
-        let x = prev;
-        let y = x - k;
-        (prev >= 0 && x <= ni && y >= 0 && y <= mi).then_some((x as usize, y as usize))
-    } else {
-        None
-    };
-    match (right, down) {
-        (Some(r), Some(dn)) => Some(if r.0 > dn.0 { r } else { dn }),
-        (Some(r), None) => Some(r),
-        (None, Some(dn)) => Some(dn),
-        (None, None) => None,
-    }
-}
-
-fn find_middle_snake(a: &[u32], b: &[u32]) -> Option<Snake> {
-    let n = a.len();
-    let m = b.len();
-    let delta = (n as isize) - (m as isize);
-    let odd = (delta & 1) != 0;
-    let limit_d = (n + m).div_ceil(2).min(MAX_MYERS_D);
-    let off = (limit_d + 1) as isize;
-    let size = 2 * limit_d + 3;
-    let mut vf = vec![-1isize; size];
-    let mut vb = vec![-1isize; size];
-    vf[off as usize] = 0;
-    vb[off as usize] = 0;
-
-    for d in 1..=(limit_d as isize) {
-        let mut kf = -d;
-        while kf <= d {
-            if let Some((x_start, y_start)) = step_diagonal(&vf, off, d, kf, n, m) {
-                let mut x = x_start;
-                let mut y = y_start;
-                while x < n && y < m && a[x] == b[y] {
-                    x += 1;
-                    y += 1;
-                }
-                vf[(kf + off) as usize] = x as isize;
-                if odd {
-                    let kb = delta - kf;
-                    if kb >= -(d - 1) && kb <= (d - 1) {
-                        let rx = vb[(kb + off) as usize];
-                        if rx >= 0 && (x as isize) + rx >= n as isize {
-                            return Some(Snake {
-                                x_start,
-                                y_start,
-                                x_end: x,
-                                y_end: y,
-                            });
-                        }
-                    }
-                }
-            } else {
-                vf[(kf + off) as usize] = -1;
-            }
-            kf += 2;
-        }
-
-        let mut kb = -d;
-        while kb <= d {
-            if let Some((rx_start, ry_start)) = step_diagonal(&vb, off, d, kb, n, m) {
-                let mut rx = rx_start;
-                let mut ry = ry_start;
-                while rx < n && ry < m && a[n - 1 - rx] == b[m - 1 - ry] {
-                    rx += 1;
-                    ry += 1;
-                }
-                vb[(kb + off) as usize] = rx as isize;
-                if !odd {
-                    let kf = delta - kb;
-                    if kf >= -d && kf <= d {
-                        let xf = vf[(kf + off) as usize];
-                        if xf >= 0 && xf + (rx as isize) >= n as isize {
-                            return Some(Snake {
-                                x_start: n - rx,
-                                y_start: m - ry,
-                                x_end: n - rx_start,
-                                y_end: m - ry_start,
-                            });
-                        }
-                    }
-                }
-            } else {
-                vb[(kb + off) as usize] = -1;
-            }
-            kb += 2;
-        }
-    }
-    None
 }
 
 fn group_hunks(ops: &[EditOp]) -> Vec<(usize, usize)> {
@@ -456,61 +318,57 @@ fn group_hunks(ops: &[EditOp]) -> Vec<(usize, usize)> {
 
 impl HunkWriter<'_> {
     fn emit_hunk(&mut self, hunk_ops: &[EditOp], old_pos: usize, new_pos: usize) -> bool {
-        let mut del_total = 0usize;
-        let mut ins_total = 0usize;
-        let mut ctx_total = 0usize;
-        let mut full_bytes = 0usize;
+        let body_cap = self.rem_bytes.saturating_sub(HUNK_HEADER_RESERVE);
+        if body_cap <= 2 {
+            return false;
+        }
+        let (mut del_total, mut ins_total, mut ctx_total) = (0usize, 0usize, 0usize);
+        let (mut del_total_b, mut ins_total_b, mut ctx_total_b) = (0usize, 0usize, 0usize);
         for &op in hunk_ops {
             match op {
                 EditOp::Equal(i, _) => {
                     ctx_total += 1;
-                    full_bytes += self.old_lines[i].len() + 2;
+                    ctx_total_b += self.old_lines[i].len() + 2;
                 }
                 EditOp::Delete(i) => {
                     del_total += 1;
-                    full_bytes += self.old_lines[i].len() + 2;
+                    del_total_b += self.old_lines[i].len() + 2;
                 }
                 EditOp::Insert(j) => {
                     ins_total += 1;
-                    full_bytes += self.new_lines[j].len() + 2;
+                    ins_total_b += self.new_lines[j].len() + 2;
                 }
             }
         }
-
+        let full_bytes = ctx_total_b + del_total_b + ins_total_b;
         let fits_lines = hunk_ops.len() <= self.rem_lines;
-        let fits_bytes = full_bytes <= self.rem_bytes;
-        let (ctx_budget, del_budget, ins_budget, del_byte_cap, ins_byte_cap) =
+        let fits_bytes = full_bytes <= body_cap;
+        let (ctx_budget, del_budget, ins_budget, ctx_cap, del_cap, ins_cap) =
             if fits_lines && fits_bytes {
-                (ctx_total, del_total, ins_total, usize::MAX, usize::MAX)
+                (
+                    ctx_total, del_total, ins_total, body_cap, body_cap, body_cap,
+                )
             } else {
                 let line_cap = self.rem_lines.min(hunk_ops.len());
                 let ctx_keep = ctx_total.min(line_cap / 8).min(6);
-                let change_cap = line_cap.saturating_sub(ctx_keep);
-                let half = change_cap / 2;
-                let (d_cap, i_cap) = if del_total <= half {
-                    (del_total, ins_total.min(change_cap - del_total))
-                } else if ins_total <= change_cap - half {
-                    (del_total.min(change_cap - ins_total), ins_total)
-                } else {
-                    (half, change_cap - half)
-                };
-                let half_bytes = (self.rem_bytes / 2).max(1024);
-                (ctx_keep, d_cap, i_cap, half_bytes, half_bytes)
+                let chg_lines = line_cap.saturating_sub(ctx_keep);
+                let (d_cap, i_cap) = fair_split(chg_lines, del_total, ins_total);
+                let ctx_b = ctx_total_b.min(body_cap / 8);
+                let (db_cap, ib_cap) =
+                    fair_split(body_cap.saturating_sub(ctx_b), del_total_b, ins_total_b);
+                (ctx_keep, d_cap, i_cap, ctx_b, db_cap, ib_cap)
             };
 
         let mut body = String::new();
-        let mut ctx_used = 0usize;
-        let mut del_used = 0usize;
-        let mut ins_used = 0usize;
-        let mut del_bytes = 0usize;
-        let mut ins_bytes = 0usize;
-
+        let (mut ctx_used, mut del_used, mut ins_used) = (0usize, 0usize, 0usize);
+        let (mut ctx_b, mut del_b, mut ins_b) = (0usize, 0usize, 0usize);
         for &op in hunk_ops {
             match op {
                 EditOp::Equal(i, _) => {
                     let line = self.old_lines[i];
+                    let cost = line.len() + 2;
                     if ctx_used >= ctx_budget
-                        || (!fits_bytes && body.len() + line.len() + 2 > self.rem_bytes)
+                        || (!fits_bytes && (ctx_b + cost > ctx_cap || body.len() + cost > body_cap))
                     {
                         continue;
                     }
@@ -518,30 +376,39 @@ impl HunkWriter<'_> {
                     body.push_str(line);
                     body.push('\n');
                     ctx_used += 1;
+                    ctx_b += cost;
                 }
                 EditOp::Delete(i) => {
-                    let line = self.old_lines[i];
-                    let cost = line.len() + 2;
-                    if del_used >= del_budget || (del_used > 0 && del_bytes + cost > del_byte_cap) {
-                        continue;
+                    let rem = del_cap
+                        .saturating_sub(del_b)
+                        .min(body_cap.saturating_sub(body.len()));
+                    if let Some(cost) = push_change_line(
+                        &mut body,
+                        '-',
+                        self.old_lines[i],
+                        del_used,
+                        del_budget,
+                        rem,
+                    ) {
+                        del_used += 1;
+                        del_b += cost;
                     }
-                    body.push('-');
-                    body.push_str(line);
-                    body.push('\n');
-                    del_used += 1;
-                    del_bytes += cost;
                 }
                 EditOp::Insert(j) => {
-                    let line = self.new_lines[j];
-                    let cost = line.len() + 2;
-                    if ins_used >= ins_budget || (ins_used > 0 && ins_bytes + cost > ins_byte_cap) {
-                        continue;
+                    let rem = ins_cap
+                        .saturating_sub(ins_b)
+                        .min(body_cap.saturating_sub(body.len()));
+                    if let Some(cost) = push_change_line(
+                        &mut body,
+                        '+',
+                        self.new_lines[j],
+                        ins_used,
+                        ins_budget,
+                        rem,
+                    ) {
+                        ins_used += 1;
+                        ins_b += cost;
                     }
-                    body.push('+');
-                    body.push_str(line);
-                    body.push('\n');
-                    ins_used += 1;
-                    ins_bytes += cost;
                 }
             }
         }
@@ -561,6 +428,42 @@ impl HunkWriter<'_> {
         self.rem_bytes = self.rem_bytes.saturating_sub(header.len() + body.len());
         fits_lines && fits_bytes
     }
+}
+
+fn fair_split(budget: usize, left_need: usize, right_need: usize) -> (usize, usize) {
+    let half = budget / 2;
+    if left_need <= half {
+        (left_need, right_need.min(budget.saturating_sub(left_need)))
+    } else if right_need <= budget.saturating_sub(half) {
+        (left_need.min(budget.saturating_sub(right_need)), right_need)
+    } else {
+        (half, budget.saturating_sub(half))
+    }
+}
+
+fn push_change_line(
+    body: &mut String,
+    prefix: char,
+    line: &str,
+    used: usize,
+    line_budget: usize,
+    rem_bytes: usize,
+) -> Option<usize> {
+    if used >= line_budget || rem_bytes <= 2 {
+        return None;
+    }
+    let text = if line.len() + 2 <= rem_bytes {
+        Cow::Borrowed(line)
+    } else if used == 0 {
+        truncate_line_bytes(line, rem_bytes - 2)
+    } else {
+        return None;
+    };
+    let cost = text.len() + 2;
+    body.push(prefix);
+    body.push_str(&text);
+    body.push('\n');
+    Some(cost)
 }
 
 #[cfg(test)]

@@ -1,33 +1,29 @@
-//! Codex 常驻连接管理：握手、thread 新建/恢复与服务端通知/反向审批/提问分派。
+//! Codex 常驻连接管理：握手、thread 新建/恢复、轮次收尾与失效连接摘槽。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode};
+use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
-use crate::codex::elicitation::{
-    CodexApprovalKind, mcp_elicitation_cancel_reply, parse_mcp_elicitation_request,
-    parse_permissions_request, reply_for_cancel, reply_for_decision,
-};
+use crate::codex::elicitation::{CodexApprovalKind, reply_for_cancel};
+use crate::codex::inbound::pump_inbound;
 use crate::codex::launch::build_codex_launch;
-use crate::codex::map::{
-    approval_policy, build_thread_params, parse_approval_request, parse_user_question,
-};
+use crate::codex::map::{approval_policy, build_thread_params};
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::{redact_mcp_secrets, utf8_path};
-use crate::redact::build_mcp_redactor;
+use crate::process::utf8_path;
+use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnClosed, ConnSlot, DetachedConn, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags,
-    emit_turn_finished, on_conn_closed, publish_external_id,
+    ConnSlot, DetachedConn, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags,
+    emit_turn_finished, publish_external_id,
 };
-use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure, RpcInbound};
+use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure};
 use crate::traits::{DriverEvent, ProviderError};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -89,7 +85,7 @@ pub(super) struct CodexState {
     pub turn_stream: Mutex<CodexTurnStream>,
     pub quota_cache: Arc<CodexQuotaCache>,
     pub flags: TurnFlags,
-    /// 是否正在执行显式手动压缩（`/compact`），用于捕获无 `turn.id` 回执的首条压缩事件。
+    /// 是否已发包并处于显式手动压缩（`/compact`），仅在排空旧入站通知后置位。
     pub compacting: AtomicBool,
     /// 原生打断回执成功后的兜底强停宽限期（毫秒）。
     pub cancel_grace_ms: AtomicU64,
@@ -126,6 +122,9 @@ impl CodexState {
         .await?;
         let _ = rpc.notify("initialized", json!({})).await;
 
+        // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
+        self.usage_tracker.lock().await.reset_thread();
+
         let model = self.model.lock().await.clone();
         let fast = *self.fast.lock().await;
         let policy = approval_policy(*self.permission.lock().await);
@@ -156,18 +155,16 @@ impl CodexState {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
         });
-        self.conn.install(Arc::clone(&live), &self.flags).await?;
+        self.conn
+            .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
+            .await?;
         guard.disarm();
-        self.usage_tracker.lock().await.reset_thread();
 
         if let Some(reason) = reset_reason {
             let reason = redact_mcp_secrets(&reason, &self.mcp_servers);
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, thread_id).await;
-        let _ = self
-            .events
-            .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
     }
 
@@ -192,17 +189,6 @@ impl CodexState {
     ) {
         self.finish_turn_inner(turn_gen, Some(rpc), ok, interrupted, error)
             .await;
-    }
-
-    /// 主动摘除并关闭指定 `LiveCodex` 连接（若已被替换则仅关闭该旧连接本身）。
-    pub(super) async fn detach_live(&self, live: &Arc<LiveCodex>) {
-        if !self
-            .conn
-            .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, live), &self.events, &self.flags)
-            .await
-        {
-            live.rpc.shutdown().await;
-        }
     }
 
     async fn finish_turn_inner(
@@ -298,36 +284,6 @@ impl CodexState {
     }
 }
 
-/// 收到 `thread/closed` 通知时先在 `ready_gate` 下摘槽并原子捕获归属该 `rpc` 的轮号，再清 `external_id` / 收口轮次 / 关停旧连接。
-pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcClient>) {
-    let reason = "Codex 线程已被服务端关闭，已重置以便下轮重建".to_string();
-    let Some((detached, bound_turn)) = state.detach_stale_for_reset(rpc, Some(reason)).await else {
-        return;
-    };
-    if let Some(turn_gen) = bound_turn {
-        let err = ErrorPayload::new(
-            ErrorCode::AgentConnection,
-            "Codex 线程已关闭，本轮已结束，请重新发送消息",
-        );
-        state
-            .finish_turn_for_conn(turn_gen, rpc, false, false, Some(err))
-            .await;
-    } else {
-        let _gate = state.start_gate.lock().await;
-        if !state.flags.is_active() {
-            state.usage_tracker.lock().await.reset_thread();
-            state.turn_stream.lock().await.reset();
-        }
-        let pending = state.take_pending(Some(rpc)).await;
-        drop(_gate);
-        CodexState::reply_cancelled(pending).await;
-    }
-    state
-        .conn
-        .shutdown_detached(detached, &state.events, &state.flags)
-        .await;
-}
-
 struct OpenThreadReq<'a> {
     saved_id: Option<String>,
     cwd: &'a str,
@@ -391,160 +347,6 @@ async fn open_or_resume_thread(
         .map(str::to_string)
         .ok_or_else(|| ProviderError::Process("Codex thread/start 未返回 thread.id".into()))?;
     Ok((tid, reset_reason))
-}
-
-pub(super) async fn pump_inbound(
-    state: Arc<CodexState>,
-    rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::Receiver<RpcInbound>,
-) {
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            RpcInbound::Notification { method, params } => {
-                super::routing::route_notification(&state, &rpc, method, params).await;
-            }
-            RpcInbound::Request { id, method, params } => {
-                super::routing::route_request(&state, &rpc, id, method, params).await;
-            }
-            RpcInbound::Barrier(ack) => {
-                let _ = ack.send(());
-            }
-            RpcInbound::Closed { stderr } => {
-                let closed = ConnClosed {
-                    driver: "Codex",
-                    stderr: &stderr,
-                    mcp_servers: &state.mcp_servers,
-                    flags: &state.flags,
-                    events: &state.events,
-                };
-                let owned = on_conn_closed(
-                    &state.conn,
-                    |cur| Arc::ptr_eq(&cur.rpc, &rpc),
-                    closed,
-                    |turn_gen, interrupted, error| {
-                        state.finish_turn_for_conn(turn_gen, &rpc, false, interrupted, error)
-                    },
-                )
-                .await;
-                let pending = state.take_pending(Some(&rpc)).await;
-                CodexState::reply_cancelled(pending).await;
-                if !owned {
-                    rpc.shutdown().await;
-                }
-                break;
-            }
-        }
-    }
-    rpc.mark_inbound_drained();
-}
-
-pub(super) async fn handle_server_request(
-    state: &CodexState,
-    rpc: &Arc<JsonRpcClient>,
-    rpc_id: Value,
-    method: &str,
-    params: &Value,
-    turn_gen: u64,
-) {
-    let active = || state.flags.running(turn_gen);
-    if method == "item/tool/requestUserInput"
-        && let Some(q) = parse_user_question(params)
-    {
-        let Some(question_id) = state
-            .questions
-            .insert_if(
-                active,
-                PendingQuestion {
-                    rpc: Arc::clone(rpc),
-                    rpc_id: rpc_id.clone(),
-                    question_keys: q.keys,
-                },
-            )
-            .await
-        else {
-            let _ = rpc.reply_ok(rpc_id, json!({"answers": {}})).await;
-            return;
-        };
-        let _ = state.events.send(DriverEvent::QuestionRequested {
-            question_id,
-            items: q.items,
-            deferred: false,
-        });
-        return;
-    }
-    if method == "mcpServer/elicitation/request" {
-        let (parsed, accept_reply) = parse_mcp_elicitation_request(params);
-        let Some(accept_reply) = accept_reply else {
-            warn!("Codex MCP Elicitation 无法自动交互，返回 cancel");
-            let _ = rpc.reply_ok(rpc_id, mcp_elicitation_cancel_reply()).await;
-            return;
-        };
-        let kind = CodexApprovalKind::McpElicitation { accept_reply };
-        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
-        return;
-    }
-    if method == "item/permissions/requestApproval" {
-        let (parsed, requested) = parse_permissions_request(params);
-        let kind = CodexApprovalKind::Permissions { requested };
-        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
-        return;
-    }
-    let Some(parsed) = parse_approval_request(method, params) else {
-        let _ = rpc
-            .reply_error(rpc_id, -32601, &format!("客户端未实现方法: {method}"))
-            .await;
-        return;
-    };
-    dispatch_approval(
-        state,
-        rpc,
-        rpc_id,
-        parsed,
-        CodexApprovalKind::Standard,
-        active,
-    )
-    .await;
-}
-
-async fn dispatch_approval(
-    state: &CodexState,
-    rpc: &Arc<JsonRpcClient>,
-    rpc_id: Value,
-    parsed: crate::codex::map::ParsedCodexApproval,
-    kind: CodexApprovalKind,
-    active: impl FnOnce() -> bool,
-) {
-    if *state.permission.lock().await == PermissionMode::Auto {
-        let reply = if active() {
-            reply_for_decision(&kind, ApprovalDecision::Allow)
-        } else {
-            reply_for_cancel(&kind)
-        };
-        let _ = rpc.reply_ok(rpc_id, reply).await;
-        return;
-    }
-    let cancel_reply = reply_for_cancel(&kind);
-    let Some(approval_id) = state
-        .approvals
-        .insert_if(
-            active,
-            PendingApproval {
-                rpc: Arc::clone(rpc),
-                rpc_id: rpc_id.clone(),
-                kind,
-            },
-        )
-        .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
-        return;
-    };
-    let _ = state.events.send(DriverEvent::ApprovalRequested {
-        approval_id,
-        tool_name: parsed.tool_name,
-        summary: parsed.summary,
-        detail: parsed.detail,
-    });
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 use tokio::io::AsyncWriteExt;
 
 use super::*;
+use crate::stdio::jsonrpc_guard::ShutdownGuard;
 use crate::test_support::{duplex_ndjson_raw, duplex_rpc};
 
 #[tokio::test]
@@ -187,4 +188,70 @@ async fn redactor_strips_secrets_from_rpc_errors_and_close_reason() {
     let err = res.expect_err("应返回脱敏后的远端错误").to_string();
     assert!(!err.contains("top-secret-token-999"));
     assert!(err.contains("***"));
+}
+
+#[tokio::test]
+async fn drain_inbound_on_turn_end_rejects_overflow_and_dead_consumer_fast() {
+    // 1) 消费端丢弃后，drain_inbound_on_turn_end 必须快速失败关闭，不得误返 Ok 或干等 2s。
+    let (rpc, inbound, mut peer) = duplex_rpc(4096);
+    drop(inbound);
+    peer.send(&json!({"jsonrpc":"2.0","method":"ping","params":{}}))
+        .await;
+    let started = std::time::Instant::now();
+    assert!(rpc.drain_inbound_on_turn_end().await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(rpc.is_closed());
+
+    // 2) 入站队列积压溢出后，drain_inbound_on_turn_end 立即报错且不再追加栅栏。
+    let (rpc2, _inbound2, peer2) = duplex_rpc(64 * 1024);
+    let (_r2, mut w2) = peer2.split();
+    let writer = tokio::spawn(async move {
+        let line = b"{\"jsonrpc\":\"2.0\",\"method\":\"spam\",\"params\":{}}\n";
+        for _ in 0..5000 {
+            if w2.write_all(line).await.is_err() {
+                break;
+            }
+        }
+        let _ = w2.flush().await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), rpc2.wait_closed())
+        .await
+        .expect("溢出应关闭连接");
+    let err = rpc2
+        .drain_inbound_on_turn_end()
+        .await
+        .expect_err("溢出后 drain 必须报错");
+    assert!(err.to_string().contains("积压超限"), "got: {err}");
+    writer.abort();
+
+    // 3) 溢出且存在非空 stderr 时，Closed.stderr 必须同时保留溢出原因与 stderr 诊断。
+    let (ch3, rx3, peer3) = duplex_ndjson_raw(64 * 1024);
+    ch3.stderr_handle()
+        .lock()
+        .await
+        .extend_from_slice(b"upstream burst stderr");
+    let (rpc3, mut inbound3) = JsonRpcClient::new(ch3, rx3);
+    let (_r3, mut w3) = peer3.split();
+    let spammer = tokio::spawn(async move {
+        let line = b"{\"jsonrpc\":\"2.0\",\"method\":\"spam\",\"params\":{}}\n";
+        for _ in 0..5000 {
+            if w3.write_all(line).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rpc3.wait_closed())
+        .await
+        .expect("溢出应关闭");
+    spammer.abort();
+    let mut close_stderr = None;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), inbound3.recv()).await {
+        if let RpcInbound::Closed { stderr } = ev {
+            close_stderr = Some(stderr);
+            break;
+        }
+    }
+    let detail = close_stderr.expect("应收到 Closed");
+    assert!(detail.contains("积压超限"), "got: {detail}");
+    assert!(detail.contains("upstream burst stderr"), "got: {detail}");
 }

@@ -46,7 +46,7 @@ pub(crate) fn parse_question_or_prompt(
 pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<ParsedQuestionSet> {
     let mut items = Vec::new();
     let mut keys = Vec::new();
-    for (q_idx, q) in raw_questions.iter().enumerate() {
+    for q in raw_questions {
         let Some(prompt) = q
             .get("question")
             .or_else(|| q.get("title"))
@@ -73,7 +73,7 @@ pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<Pars
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| prompt.clone());
-        let id = format!("q-{q_idx}");
+        let id = format!("q-{}", items.len());
         let options = q
             .get("options")
             .and_then(Value::as_array)
@@ -119,6 +119,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
         }
     };
 
+    let mut saw_blank_line = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -129,10 +130,15 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                     &mut current_prompt,
                     &mut current_options,
                 );
+                saw_blank_line = false;
+            } else if current_prompt.is_some() {
+                // 暂留当前题干以支持「题干 + 空行 + 选项」，但若后续仍是普通文本则开启新题防无选项串题。
+                saw_blank_line = true;
             }
             continue;
         }
         if let Some(opt_label) = parse_numbered_option_line(line) {
+            saw_blank_line = false;
             if current_prompt.is_some() {
                 let opt_idx = current_options.len();
                 current_options.push(QuestionOption {
@@ -142,6 +148,9 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
             }
             continue;
         }
+        if is_empty_numbered_option_line(line) {
+            continue;
+        }
         if !current_options.is_empty() {
             flush(
                 &mut items,
@@ -149,14 +158,20 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                 &mut current_prompt,
                 &mut current_options,
             );
+            saw_blank_line = false;
         }
         // 忽略尾部纯引导语（如「Reply with ...」），保留真正的问题正文。
         if line.starts_with("Reply with") || line.starts_with("请回复") {
             continue;
         }
-        current_prompt = Some(match current_prompt.take() {
-            Some(prev) if !prev.is_empty() => format!("{prev} {line}"),
-            _ => line.to_owned(),
+        current_prompt = Some(if saw_blank_line {
+            saw_blank_line = false;
+            line.to_owned()
+        } else {
+            match current_prompt.take() {
+                Some(prev) if !prev.is_empty() => format!("{prev} {line}"),
+                _ => line.to_owned(),
+            }
         });
     }
     flush(
@@ -180,12 +195,14 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
     let mut numbered: Vec<(usize, String)> = Vec::new();
     for line in trimmed.lines() {
         let s = line.trim();
-        if let Some((idx, rest)) = parse_answer_line(s) {
+        if let Some((idx, rest)) = parse_answer_line(s, keys.len()) {
             numbered.push((idx, rest.to_owned()));
         } else if let Some(last) = numbered.last_mut()
             && !s.is_empty()
         {
-            last.1.push('\n');
+            if !last.1.is_empty() {
+                last.1.push('\n');
+            }
             last.1.push_str(s);
         }
     }
@@ -206,40 +223,40 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
 }
 
 fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
-    arr.iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            let label = item
-                .get("label")
-                .or_else(|| item.get("value"))
-                .and_then(Value::as_str)
-                .or_else(|| item.as_str())?
-                .trim();
-            if label.is_empty() {
-                return None;
-            }
-            let desc = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != label);
-            let full_label = match desc {
-                Some(d) => format!("{label} — {d}"),
-                None => label.to_owned(),
-            };
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("opt-{idx}"));
-            Some(QuestionOption {
-                id,
-                label: full_label,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(label) = item
+            .get("label")
+            .or_else(|| item.get("value"))
+            .and_then(Value::as_str)
+            .or_else(|| item.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != label);
+        let full_label = match desc {
+            Some(d) => format!("{label} — {d}"),
+            None => label.to_owned(),
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("opt-{}", out.len()));
+        out.push(QuestionOption {
+            id,
+            label: full_label,
+        });
+    }
+    out
 }
 
 fn build_question_set(items: Vec<QuestionItem>, keys: Vec<String>) -> Option<ParsedQuestionSet> {
@@ -251,10 +268,69 @@ fn build_question_set(items: Vec<QuestionItem>, keys: Vec<String>) -> Option<Par
 
 fn detect_multi_select_hint(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
-    lower.contains("select all")
-        || lower.contains("multiple")
+    if [
+        "单选",
+        "不可多选",
+        "不支持多选",
+        "只能选一个",
+        "仅选一项",
+        "任选其一",
+        "选一个",
+        "选一项",
+    ]
+    .iter()
+    .any(|cue| prompt.contains(cue))
+        || [
+            "select one",
+            "choose one",
+            "pick one",
+            "single choice",
+            "single select",
+            "only one",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+    {
+        return false;
+    }
+    [
+        "select all",
+        "choose all",
+        "check all",
+        "all that apply",
+        "select multiple",
+        "choose multiple",
+        "pick multiple",
+        "multiple choices",
+        "multiple options",
+        "multi-select",
+        "one or more",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
         || prompt.contains("多选")
         || prompt.contains("哪些")
+}
+
+fn is_empty_numbered_option_line(line: &str) -> bool {
+    let rest = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim_start();
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some((num, tail)) = after_open.split_once(']')
+    {
+        return !num.is_empty()
+            && num.bytes().all(|c| c.is_ascii_digit())
+            && tail.trim().is_empty();
+    }
+    if let Some((num, tail)) = rest.split_once(['.', ')']) {
+        return !num.is_empty()
+            && num.bytes().all(|c| c.is_ascii_digit())
+            && tail.trim().is_empty();
+    }
+    false
 }
 
 fn parse_numbered_option_line(line: &str) -> Option<&str> {
@@ -280,7 +356,7 @@ fn parse_numbered_option_line(line: &str) -> Option<&str> {
     .then_some(label)
 }
 
-fn parse_answer_line(line: &str) -> Option<(usize, &str)> {
+fn parse_answer_line(line: &str, max_idx: usize) -> Option<(usize, &str)> {
     let bytes = line.as_bytes();
     let mut digits_end = 0;
     while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
@@ -289,13 +365,21 @@ fn parse_answer_line(line: &str) -> Option<(usize, &str)> {
     if digits_end == 0 || digits_end >= bytes.len() {
         return None;
     }
-    let sep = bytes[digits_end];
-    if sep != b'.' && sep != b')' && sep != b':' {
+    let tail = &line[digits_end..];
+    let after = if let Some(rest) = tail.strip_prefix('、') {
+        rest
+    } else {
+        let rest = tail.strip_prefix(['.', ')', ':'])?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest
+    };
+    let idx: usize = line[..digits_end].parse().ok()?;
+    if idx == 0 || idx > max_idx {
         return None;
     }
-    let idx: usize = line[..digits_end].parse().ok()?;
-    let rest = line[digits_end + 1..].trim();
-    Some((idx, rest))
+    Some((idx, after.trim()))
 }
 
 #[cfg(test)]
@@ -381,5 +465,67 @@ mod tests {
         assert_eq!(fallback.items.len(), 1);
         assert_eq!(fallback.items[0].prompt, "输入分支名");
         assert_eq!(fallback.keys, vec!["answer"]);
+    }
+
+    #[test]
+    fn keeps_contiguous_ids_avoids_optionless_bleed_and_tightens_multi_select_heuristic() {
+        // 1) 跳过空题干与空选项时 ID 必须保持连续 q-0/opt-0，不出现断号。
+        let structured = json!([
+            { "question": "   ", "options": ["ignored"] },
+            { "question": "有效问题", "options": ["", { "label": "  " }, "A", "B"] }
+        ]);
+        let parsed = parse_structured_questions(structured.as_array().expect("arr")).expect("ok");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].id, "q-0");
+        assert_eq!(parsed.items[0].options[0].id, "opt-0");
+        assert_eq!(parsed.items[0].options[1].id, "opt-1");
+
+        // 2) 空选项行与空行前的无选项段落不得串入下一题题干；题干与选项间单个空行仍正常识别。
+        let text = "先确认以下几点：\n- [1]   \n\n目标环境？\n\n- [1] 本地\n- [2] 线上\n";
+        let numbered = parse_numbered_question_text(text).expect("numbered");
+        assert_eq!(numbered.items.len(), 1);
+        assert_eq!(numbered.items[0].prompt, "目标环境？");
+        assert_eq!(numbered.items[0].options.len(), 2);
+
+        // 3) 含普通单词 multiple 或显式单选提示的题干不得误判为多选。
+        assert!(!detect_multi_select_hint("Enable multiple workers?"));
+        assert!(!detect_multi_select_hint("以下哪些方案最合适？（单选）"));
+        assert!(detect_multi_select_hint("Select multiple options"));
+        assert!(detect_multi_select_hint("需要启用哪些插件？"));
+    }
+
+    #[test]
+    fn multi_question_answers_do_not_hijack_versions_times_or_out_of_range_indices() {
+        let keys = vec!["版本与时间".to_owned(), "发布方式".to_owned()];
+        let raw = "1. 升级到\n2.0.1\n10:30 发布\n3. 备注信息\n2. 灰度发布";
+        let mapped = decode_answers_by_key(&keys, raw);
+        assert_eq!(
+            mapped,
+            vec![
+                (
+                    "版本与时间".to_owned(),
+                    "升级到\n2.0.1\n10:30 发布\n3. 备注信息".to_owned(),
+                ),
+                ("发布方式".to_owned(), "灰度发布".to_owned()),
+            ]
+        );
+        assert_eq!(parse_answer_line("2.0.1", 10), None);
+        assert_eq!(parse_answer_line("10:30", 12), None);
+        assert_eq!(parse_answer_line("0. 无效题号", 2), None);
+        assert_eq!(parse_answer_line("3. 越界题号", 2), None);
+        assert_eq!(parse_answer_line("2.", 2), Some((2, "")));
+        assert_eq!(parse_answer_line("2:\t灰度", 2), Some((2, "灰度")));
+        assert_eq!(parse_answer_line("1、方案A", 2), Some((1, "方案A")));
+        assert_eq!(parse_answer_line("2、 方案B", 2), Some((2, "方案B")));
+
+        // 首行仅题号时，续行正文不得带前导换行符；中文顿号正常分题。
+        let no_leading_nl = decode_answers_by_key(&keys, "1.\n首行内容\n2、直接灰度");
+        assert_eq!(
+            no_leading_nl,
+            vec![
+                ("版本与时间".to_owned(), "首行内容".to_owned()),
+                ("发布方式".to_owned(), "直接灰度".to_owned()),
+            ]
+        );
     }
 }

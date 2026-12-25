@@ -10,6 +10,7 @@ mod quota;
 mod result_class;
 mod session;
 mod stream;
+mod text_output;
 mod usage;
 
 use std::path::PathBuf;
@@ -49,17 +50,8 @@ impl ClaudeDriver {
     async fn detect_models(&self, bin: &std::path::Path) -> (Option<String>, Vec<ModelInfo>) {
         let deadline = tokio::time::Instant::now() + PROBE_TOTAL_TIMEOUT;
         let (version, models) = match run_lightweight_probe(bin, PROBE_TOTAL_TIMEOUT).await {
-            Ok(snap) => {
-                self.init_cache.record_model_1m_map(snap.suffix_1m_map);
-                if self.init_cache.record_account(snap.account.as_ref()) {
-                    self.quota_cache.clear();
-                }
-                if snap.usage_ok {
-                    self.quota_cache.set_overage_name(snap.overage_name);
-                    self.quota_cache.replace_buckets(snap.usage_buckets);
-                } else if snap.usage_confirmed_unavailable {
-                    self.quota_cache.clear();
-                }
+            Ok(mut snap) => {
+                let _ = quota::apply_probe_snapshot(&self.quota_cache, &self.init_cache, &mut snap);
                 (snap.version, snap.models)
             }
             Err(_) => (None, Vec::new()),
@@ -118,7 +110,7 @@ impl SessionDriver for ClaudeDriver {
     }
 
     async fn invalidate_probe_caches(&self) {
-        self.init_cache.clear_models();
+        // 保留已实探的 `suffix_1m_support` 映射直至下次 `initialize` 覆盖，避免刷新窗口期误拼接 `[1m]` 后缀。
     }
 
     async fn open(

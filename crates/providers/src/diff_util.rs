@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::json_util::str_field;
-pub(crate) use crate::line_diff::format_text_diff;
+use crate::line_diff::format_text_diff;
 
 /// 判断文本是否已包含可读的 unified diff 头或 hunk。
 pub(crate) fn looks_like_unified_diff(text: &str) -> bool {
@@ -105,6 +105,7 @@ pub(crate) fn extract_claude_tool_result_diff(
     {
         return ClaudeToolResultDiff::Absent;
     }
+    let mut empty_patch_non_create = false;
     if let Some(hunks) = result.get("structuredPatch").and_then(Value::as_array) {
         if !hunks.is_empty() {
             let mut out = format!("--- a/{path}\n+++ b/{path}\n");
@@ -130,7 +131,7 @@ pub(crate) fn extract_claude_tool_result_diff(
                 return ClaudeToolResultDiff::Patch(out.trim_end_matches('\n').to_owned());
             }
         } else if str_field(result, "type") != Some("create") {
-            return ClaudeToolResultDiff::NoChange;
+            empty_patch_non_create = true;
         }
     }
     if str_field(result, "type") == Some("create")
@@ -154,6 +155,9 @@ pub(crate) fn extract_claude_tool_result_diff(
             Some(patch) => ClaudeToolResultDiff::Patch(patch),
             None => ClaudeToolResultDiff::NoChange,
         };
+    }
+    if empty_patch_non_create {
+        return ClaudeToolResultDiff::NoChange;
     }
     ClaudeToolResultDiff::Absent
 }
@@ -229,11 +233,18 @@ pub(crate) fn extract_acp_diff_content(update: &Value) -> Option<String> {
 /// 归一化 Codex `fileChange.changes[].diff` 为标准单文件 unified diff（补全缺失的文件头与 `@@` hunk 头）。
 pub(crate) fn normalize_file_patch(path: &str, raw_diff: &str) -> String {
     let body = raw_diff.trim_matches(['\r', '\n']);
+    if body.is_empty() {
+        return String::new();
+    }
     let mut lines = body.lines();
+    // 要求 `--- ` / `+++ ` 后紧跟 `@@ ` hunk 头才判为完整文件头，防止删 `-- ` + 增 `++ ` 裸补丁被误判。
     let has_file_header = body.starts_with("diff --git ")
         || matches!(
-            (lines.next(), lines.next()),
-            (Some(first), Some(second)) if first.starts_with("--- ") && second.starts_with("+++ ")
+            (lines.next(), lines.next(), lines.next()),
+            (Some(first), Some(second), Some(third))
+                if first.starts_with("--- ")
+                    && second.starts_with("+++ ")
+                    && third.starts_with("@@ ")
         );
     if has_file_header {
         return body.to_owned();
@@ -253,7 +264,9 @@ pub(crate) fn normalize_file_patch(path: &str, raw_diff: &str) -> String {
             new_n += 1;
         }
     }
-    format!("--- a/{path}\n+++ b/{path}\n@@ -1,{old_n} +1,{new_n} @@\n{body}")
+    let old_start = usize::from(old_n > 0);
+    let new_start = usize::from(new_n > 0);
+    format!("--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_n} +{new_start},{new_n} @@\n{body}")
 }
 
 #[cfg(test)]
@@ -280,13 +293,13 @@ mod tests {
         let acp = extract_acp_diff_content(&json!({
             "content": [{
                 "type": "diff",
-                "path": "vllm/envs.py",
+                "path": "src/config/settings.py",
                 "oldText": "X = 1\n",
                 "newText": "X = 2\n"
             }]
         }))
         .unwrap();
-        assert!(acp.contains("--- a/vllm/envs.py\n+++ b/vllm/envs.py"));
+        assert!(acp.contains("--- a/src/config/settings.py\n+++ b/src/config/settings.py"));
         assert!(acp.contains("-X = 1\n+X = 2"));
     }
 
@@ -312,7 +325,7 @@ mod tests {
         assert!(patch.contains("-const b = 2;\n+const b = 3;"));
 
         let codex = normalize_file_patch("src/main.rs", "+println!(\"hi\");");
-        assert!(codex.contains("--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,0 +1,1 @@"));
+        assert!(codex.contains("--- a/src/main.rs\n+++ b/src/main.rs\n@@ -0,0 +1,1 @@"));
     }
 
     #[test]
@@ -333,17 +346,23 @@ mod tests {
             "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,3 +1,3 @@\n fn keep() {}\n-old\n+new\n "
         );
 
-        // 2) 删除 `-- ` 注释开头的裸补丁不得被误判为已有 unified diff 文件头。
+        // 2) 删除 `-- ` 注释或同时新增 `++ ` 行的裸补丁不得被误判为已有 unified diff 文件头。
         let sql_comment = normalize_file_patch("db/init.sql", "--- old comment\n+-- new comment\n");
         assert_eq!(
             sql_comment,
             "--- a/db/init.sql\n+++ b/db/init.sql\n@@ -1,1 +1,1 @@\n--- old comment\n+-- new comment"
         );
+        let dash_plus_bare = normalize_file_patch("doc.md", "--- old line\n+++ new line\n");
+        assert_eq!(
+            dash_plus_bare,
+            "--- a/doc.md\n+++ b/doc.md\n@@ -1,1 +1,1 @@\n--- old line\n+++ new line"
+        );
         let single_del = normalize_file_patch("db/drop.sql", "--- removed comment\n");
         assert_eq!(
             single_del,
-            "--- a/db/drop.sql\n+++ b/db/drop.sql\n@@ -1,1 +1,0 @@\n--- removed comment"
+            "--- a/db/drop.sql\n+++ b/db/drop.sql\n@@ -1,1 +0,0 @@\n--- removed comment"
         );
+        assert_eq!(normalize_file_patch("empty.rs", "\r\n"), "");
 
         // 3) 确实带有 `--- ` 与 `+++ ` 文件头的完整补丁保持原样且不丢尾空上下文行。
         let full = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n \n";

@@ -25,8 +25,8 @@ pub(super) enum CacheAction<V> {
 
 struct CacheInner<K, V> {
     clear_epoch: u64,
-    next_epochs: HashMap<K, u64>,
-    applied_epochs: HashMap<K, u64>,
+    next_epoch: u64,
+    applied_epochs: HashMap<K, (Instant, u64)>,
     entries: HashMap<K, (Instant, V)>,
     cooldowns: HashMap<K, Instant>,
 }
@@ -35,7 +35,7 @@ impl<K, V> Default for CacheInner<K, V> {
     fn default() -> Self {
         Self {
             clear_epoch: 0,
-            next_epochs: HashMap::new(),
+            next_epoch: 0,
             applied_epochs: HashMap::new(),
             entries: HashMap::new(),
             cooldowns: HashMap::new(),
@@ -67,7 +67,6 @@ where
     pub(super) async fn clear(&self) {
         let mut guard = self.inner.lock().await;
         guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
-        guard.next_epochs.clear();
         guard.applied_epochs.clear();
         guard.entries.clear();
         guard.cooldowns.clear();
@@ -99,9 +98,8 @@ where
                 return V::default();
             }
             let clear_epoch = guard.clear_epoch;
-            let slot = guard.next_epochs.entry(key.clone()).or_insert(0);
-            *slot = slot.wrapping_add(1);
-            (clear_epoch, *slot)
+            guard.next_epoch = guard.next_epoch.wrapping_add(1);
+            (clear_epoch, guard.next_epoch)
         };
         let result = fetch_fn().await;
         let finished_at = now_fn();
@@ -110,7 +108,7 @@ where
             || guard
                 .applied_epochs
                 .get(key)
-                .is_some_and(|&applied| my_epoch < applied)
+                .is_some_and(|&(_, applied)| my_epoch < applied)
         {
             return result;
         }
@@ -119,22 +117,30 @@ where
             CacheAction::Store(value) => {
                 guard.cooldowns.remove(key);
                 guard.entries.insert(key.clone(), (finished_at, value));
-                guard.applied_epochs.insert(key.clone(), my_epoch);
+                guard
+                    .applied_epochs
+                    .insert(key.clone(), (finished_at, my_epoch));
             }
             CacheAction::Cooldown => {
                 if self.cooldown.is_some() && !guard.entries.contains_key(key) {
                     guard.cooldowns.insert(key.clone(), finished_at);
                 }
-                guard.applied_epochs.insert(key.clone(), my_epoch);
+                guard
+                    .applied_epochs
+                    .insert(key.clone(), (finished_at, my_epoch));
             }
             CacheAction::Evict => {
                 guard.entries.remove(key);
                 guard.cooldowns.remove(key);
-                guard.applied_epochs.insert(key.clone(), my_epoch);
+                guard
+                    .applied_epochs
+                    .insert(key.clone(), (finished_at, my_epoch));
             }
             CacheAction::Ignore { advance_epoch } => {
                 if advance_epoch {
-                    guard.applied_epochs.insert(key.clone(), my_epoch);
+                    guard
+                        .applied_epochs
+                        .insert(key.clone(), (finished_at, my_epoch));
                 }
             }
         }
@@ -151,6 +157,15 @@ where
                 .cooldowns
                 .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < cooldown);
         }
+        // 同步清理已超过有效期且不再有活跃缓存/冷却的过时代号键，防止键表无限增长。
+        let epoch_ttl = ttl.max(self.cooldown.unwrap_or(Duration::ZERO));
+        let entries = &inner.entries;
+        let cooldowns = &inner.cooldowns;
+        inner.applied_epochs.retain(|key, (applied_at, _)| {
+            entries.contains_key(key)
+                || cooldowns.contains_key(key)
+                || now.saturating_duration_since(*applied_at) < epoch_ttl
+        });
     }
 
     #[cfg(test)]
@@ -318,5 +333,31 @@ mod tests {
             cache.entry(&"k-b".into()).await.flatten().as_deref(),
             Some("v2")
         );
+    }
+
+    #[tokio::test]
+    async fn prune_expired_cleans_stale_epoch_keys() {
+        let cache = EpochTtlCache::new(Duration::from_secs(60), Some(Duration::from_secs(60)));
+        let t0 = Instant::now();
+        let _ = cache
+            .get_or_fetch_with(
+                &"old-key".to_owned(),
+                t0,
+                || async { Some("v1".into()) },
+                classify_opt,
+            )
+            .await;
+        assert_eq!(cache.inner.lock().await.applied_epochs.len(), 1);
+        let _ = cache
+            .get_or_fetch_with(
+                &"new-key".to_owned(),
+                t0 + Duration::from_secs(61),
+                || async { Some("v2".into()) },
+                classify_opt,
+            )
+            .await;
+        let inner = cache.inner.lock().await;
+        assert!(!inner.applied_epochs.contains_key("old-key"));
+        assert!(inner.applied_epochs.contains_key("new-key"));
     }
 }

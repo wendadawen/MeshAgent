@@ -1,16 +1,66 @@
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ErrorCode, PermissionMode};
+use mesh_protocol::ErrorCode;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 use crate::claude::session::ClaudeSession;
-use crate::stdio::ndjson::NdjsonChannel;
 use crate::test_support::{assert_drained_count, duplex_ndjson, recv_event};
-use crate::traits::{DriverEvent, DriverSession};
+use crate::traits::DriverSession;
+
+impl ClaudeState {
+    pub(in crate::claude) fn for_test(
+        permission: PermissionMode,
+        external_id: Option<&str>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DriverEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let (stopped_tx, _) = watch::channel(false);
+        let ext = external_id.map(str::to_owned);
+        let state = Arc::new(Self {
+            bin: PathBuf::from("claude"),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            mcp_servers: Vec::new(),
+            auto_compact_tokens: None,
+            system_prompt: None,
+            events,
+            external_id: Mutex::new(ext.clone()),
+            model_state: Mutex::new(ClaudeModelState {
+                model: "sonnet".into(),
+                applied_model: Some("sonnet".into()),
+                applied_fast: Some(false),
+                ..Default::default()
+            }),
+            permission: Mutex::new(permission),
+            channel: ConnSlot::default(),
+            ready_gate: Mutex::new(()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
+            control_waiters: std::sync::Mutex::new(HashMap::new()),
+            parser: Mutex::new(ClaudeTurnParser::new(ext)),
+            quota_cache: Arc::new(ClaudeQuotaCache::default()),
+            init_cache: Arc::new(ClaudeInitCache::default()),
+            flags: TurnFlags::default(),
+            sent_turn: Mutex::new(0),
+            sent_turn_notify: Notify::new(),
+            stopped_tx,
+            cancel_grace_ms: AtomicU64::new(5_000),
+        });
+        (state, rx)
+    }
+
+    pub(super) async fn wait_sent_turn_nonzero(&self) {
+        loop {
+            let notified = self.sent_turn_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *self.sent_turn.lock().await != 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 fn activated_rx() -> oneshot::Receiver<()> {
     let (tx, rx) = oneshot::channel();
@@ -28,6 +78,7 @@ pub(in crate::claude) fn spawn_activated_pump(
         Arc::clone(ch),
         inbound,
         activated_rx(),
+        new_handshake_error_slot(),
         None,
     ))
 }
@@ -43,6 +94,7 @@ pub(in crate::claude) fn spawn_gated_pump(
         Arc::clone(ch),
         inbound,
         activated,
+        new_handshake_error_slot(),
         None,
     ));
     (activate, pump)

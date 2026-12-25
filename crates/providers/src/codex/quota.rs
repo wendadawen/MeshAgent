@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use crate::codex::{find_codex_bin, with_probe_rpc};
 use crate::process::{run_short, strip_noise};
 use crate::quota::{
-    logged_out_quota, now_epoch_ms, parse_reset_timestamp, quota_bucket, transient_quota_failure,
-    used_to_remaining,
+    FIVE_HOUR_MINS, SEVEN_DAY_MINS, THIRTY_DAY_MINS, logged_out_quota, now_epoch_ms,
+    parse_reset_timestamp, quota_bucket, transient_quota_failure, used_to_remaining,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -24,10 +24,6 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 /// 进程内实时额度缓存有效期：有效期内免冷启 `app-server` 重复探活。
 const LIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-
-const FIVE_HOUR_MINS: u64 = 5 * 60;
-const SEVEN_DAY_MINS: u64 = 7 * 24 * 60;
-const THIRTY_DAY_MINS: u64 = 30 * 24 * 60;
 
 #[derive(Debug, Clone)]
 struct RateLimitCache {
@@ -55,7 +51,9 @@ impl CodexQuotaCache {
             Some(prev) => merge_rate_limit_values(&prev.merged_raw, incoming),
             None => incoming.clone(),
         };
-        let (plan, buckets) = parse_codex_rate_limits(&merged);
+        let (plan, mut buckets) = parse_codex_rate_limits(&merged);
+        let now_ms = now_epoch_ms();
+        buckets.retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
         if buckets.is_empty() && plan.is_none() {
             return false;
         }
@@ -64,7 +62,7 @@ impl CodexQuotaCache {
             logged_in: true,
             plan_label: plan.or(prev_plan),
             buckets,
-            checked_at: Some(now_epoch_ms()),
+            checked_at: Some(now_ms),
             stale: None,
             transient_failure: false,
             confirmed_logged_out: false,
@@ -77,14 +75,24 @@ impl CodexQuotaCache {
         true
     }
 
-    /// 读取有效期内的实时额度缓存快照。
+    /// 读取有效期内的实时额度缓存快照，并自动淘汰已跨过 `resets_at` 的过期窗口。
     pub(super) fn cached_snapshot(&self, max_age: Duration) -> Option<ProviderQuotaSnapshot> {
-        let guard = self.slot.lock().ok()?;
-        let cached = guard.as_ref()?;
+        let mut guard = self.slot.lock().ok()?;
+        let cached = guard.as_mut()?;
+        if !cached.updated_at.is_some_and(|at| at.elapsed() <= max_age) {
+            return None;
+        }
+        let now_ms = now_epoch_ms();
+        let had_buckets = !cached.snapshot.buckets.is_empty();
         cached
-            .updated_at
-            .is_some_and(|at| at.elapsed() <= max_age)
-            .then(|| cached.snapshot.clone())
+            .snapshot
+            .buckets
+            .retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
+        if had_buckets && cached.snapshot.buckets.is_empty() {
+            cached.updated_at = None;
+            return None;
+        }
+        Some(cached.snapshot.clone())
     }
 
     fn store_fresh(&self, raw: &Value, snapshot: &ProviderQuotaSnapshot) {
@@ -167,27 +175,37 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
 }
 
 /// 汇总 `account/read`、`account/rateLimits/read` 与 `config/read` 探测结果。
-/// 只要额度接口本身失败，一律标记 `transient_failure: true`，交由注册表保留旧缓存标 `stale`。
-fn finalize_codex_rpc_quota(
+/// 识别 `account: null` 登出态并淘汰已过 `resets_at` 窗口；额度接口失败标 `transient_failure: true` 保旧。
+pub(super) fn finalize_codex_rpc_quota(
     cache: &CodexQuotaCache,
     acct: Option<Value>,
     limits: Option<Value>,
     cfg: Option<Value>,
 ) -> ProviderQuotaSnapshot {
-    if should_skip_quota_probe(acct.as_ref(), cfg.as_ref()) {
+    if is_api_key_account(acct.as_ref()) {
         cache.clear();
         return api_key_skip_snapshot();
     }
+    if is_logged_out_account(acct.as_ref()) {
+        cache.clear();
+        return logged_out_quota();
+    }
+    if should_skip_quota_probe(acct.as_ref(), cfg.as_ref()) {
+        cache.clear();
+        return custom_proxy_skip_snapshot(acct.as_ref().and_then(parse_codex_plan));
+    }
     let acct_plan = acct.as_ref().and_then(parse_codex_plan);
-    let (limits_plan, buckets) = limits
+    let now_ms = now_epoch_ms();
+    let (limits_plan, mut buckets) = limits
         .as_ref()
         .map(parse_codex_rate_limits)
         .unwrap_or((None, Vec::new()));
+    buckets.retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
     let snap = ProviderQuotaSnapshot {
         logged_in: true,
         plan_label: pick_preferred_plan_label(limits_plan, acct_plan),
         buckets,
-        checked_at: Some(now_epoch_ms()),
+        checked_at: Some(now_ms),
         stale: None,
         transient_failure: false,
         confirmed_logged_out: false,
@@ -206,6 +224,57 @@ fn finalize_codex_rpc_quota(
     snap
 }
 
+fn is_api_key_account(acct: Option<&Value>) -> bool {
+    let Some(acct) = acct else {
+        return false;
+    };
+    acct.pointer("/account/type")
+        .or_else(|| acct.get("authMode"))
+        .or_else(|| acct.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("apiKey") || t.eq_ignore_ascii_case("api_key"))
+}
+
+fn is_logged_out_account(acct: Option<&Value>) -> bool {
+    acct.is_some_and(|val| val.get("account").is_some_and(Value::is_null))
+}
+
+/// 严格解析 HTTPS URL 的主机名与端口，仅放行 OpenAI 官方域（防御前缀伪装与 userinfo 欺骗）。
+fn is_official_openai_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(scheme_end) = trimmed.find("://") else {
+        return false;
+    };
+    if !trimmed[..scheme_end].eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let rest = &trimmed[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('[')
+    {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port
+        && p.parse::<u16>().ok() != Some(443)
+    {
+        return false;
+    }
+    host.eq_ignore_ascii_case("api.openai.com") || host.eq_ignore_ascii_case("chatgpt.com")
+}
+
 /// 优先返回实时额度响应的套餐名，排除空值与 `Unknown` 占位。
 pub(super) fn pick_preferred_plan_label(
     live_limits_plan: Option<String>,
@@ -219,17 +288,8 @@ pub(super) fn pick_preferred_plan_label(
 
 /// 判断是否应跳过官方订阅配额探测（纯 `OPENAI_API_KEY` 登录态或自定义非 OpenAI `base_url`）。
 pub(super) fn should_skip_quota_probe(acct: Option<&Value>, cfg: Option<&Value>) -> bool {
-    if let Some(acct) = acct {
-        let acct_type = acct
-            .pointer("/account/type")
-            .or_else(|| acct.get("authMode"))
-            .or_else(|| acct.get("type"))
-            .and_then(Value::as_str);
-        if acct_type
-            .is_some_and(|t| t.eq_ignore_ascii_case("apiKey") || t.eq_ignore_ascii_case("api_key"))
-        {
-            return true;
-        }
+    if is_api_key_account(acct) {
+        return true;
     }
     if let Some(cfg) = cfg {
         let base_url = cfg
@@ -239,13 +299,10 @@ pub(super) fn should_skip_quota_probe(acct: Option<&Value>, cfg: Option<&Value>)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(url) = base_url {
-            let lower = url.to_ascii_lowercase();
-            let is_official = lower.starts_with("https://api.openai.com")
-                || lower.starts_with("https://chatgpt.com");
-            if !is_official {
-                return true;
-            }
+        if let Some(url) = base_url
+            && !is_official_openai_base_url(url)
+        {
+            return true;
         }
     }
     false
@@ -259,9 +316,13 @@ pub(super) fn is_api_key_login_status(lower_output: &str) -> bool {
 }
 
 fn api_key_skip_snapshot() -> ProviderQuotaSnapshot {
+    custom_proxy_skip_snapshot(Some("API 密钥".into()))
+}
+
+fn custom_proxy_skip_snapshot(plan_label: Option<String>) -> ProviderQuotaSnapshot {
     ProviderQuotaSnapshot {
         logged_in: true,
-        plan_label: Some("API Key".into()),
+        plan_label,
         buckets: Vec::new(),
         checked_at: Some(now_epoch_ms()),
         stale: None,

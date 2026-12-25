@@ -1,27 +1,233 @@
-//! Claude Code 入站消息泵：分发控制响应、审批/提问回调、流式事件与退出收尾。
+//! Claude Code 入站消息泵与双向控制请求/响应调度。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex};
+use std::time::Duration;
 
+use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
 
-use crate::claude::conn::ClaudeState;
+use crate::claude::conn::{ClaudeState, ControlWaiter, PendingApproval, PendingQuestion};
 use crate::claude::control::{
-    RESULT_ERROR_PREFIX, exit_reason, handle_control_request, reject_control_request,
-    resolve_control_response, result_error_with_code,
+    RESULT_ERROR_PREFIX, build_control_error, build_control_request, build_permission_response,
+    exit_reason, is_question_tool, parse_can_use_tool_raw, parse_control_approval,
+    parse_control_question, result_error_with_code,
 };
 use crate::claude::result_class::classify_result;
 use crate::json_util::str_field;
-use crate::process::{PrivateTempFile, redact_mcp_secrets};
+use crate::process::PrivateTempFile;
+use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{ConnClosed, on_conn_closed};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
+
+#[cfg(not(test))]
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+const HANDSHAKE_ERROR_WAIT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HandshakeState {
+    Pending,
+    Error(String),
+    Drained,
+}
+
+/// 握手期与入站泵共享的错误槽：捕获早于 `initialize` 写完或通道关闭前到达的 `result` 错误，
+/// 并经 `watch` 通道让写失败/断链路径有界等待入站泵离开 `Pending`，避免竞态退化为泛化错误。
+pub(super) struct HandshakeErrorSlot {
+    tx: watch::Sender<HandshakeState>,
+}
+
+impl HandshakeErrorSlot {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(HandshakeState::Pending);
+        Self { tx }
+    }
+
+    pub(super) fn set_error(&self, reason: String) {
+        self.tx.send_if_modified(|state| {
+            if matches!(state, HandshakeState::Error(_)) {
+                false
+            } else {
+                *state = HandshakeState::Error(reason);
+                true
+            }
+        });
+    }
+
+    pub(super) fn mark_drained(&self) {
+        self.tx.send_if_modified(|state| {
+            if matches!(state, HandshakeState::Pending) {
+                *state = HandshakeState::Drained;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn current_error(&self) -> Option<String> {
+        match &*self.tx.borrow() {
+            HandshakeState::Error(reason) => Some(reason.clone()),
+            HandshakeState::Pending | HandshakeState::Drained => None,
+        }
+    }
+
+    async fn wait_error(&self, limit: Duration) -> Option<String> {
+        let mut rx = self.tx.subscribe();
+        let _ = tokio::time::timeout(
+            limit,
+            rx.wait_for(|state| !matches!(state, HandshakeState::Pending)),
+        )
+        .await;
+        match &*rx.borrow() {
+            HandshakeState::Error(reason) => Some(reason.clone()),
+            HandshakeState::Pending | HandshakeState::Drained => None,
+        }
+    }
+}
+
+pub(super) fn new_handshake_error_slot() -> Arc<HandshakeErrorSlot> {
+    Arc::new(HandshakeErrorSlot::new())
+}
+
+fn read_handshake_error(slot: Option<&Arc<HandshakeErrorSlot>>) -> Option<String> {
+    slot.and_then(|s| s.current_error())
+}
+
+async fn await_handshake_error(slot: Option<&Arc<HandshakeErrorSlot>>) -> Option<String> {
+    let slot = slot?;
+    slot.wait_error(HANDSHAKE_ERROR_WAIT).await
+}
+
+impl ClaudeState {
+    /// 发送控制请求并等待匹配 `request_id` 的 `control_response`，取消/超时自动回收等待项。
+    pub(super) async fn send_control(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        request: Value,
+    ) -> Result<Value, ProviderError> {
+        self.send_control_with_slot(channel, request, None).await
+    }
+
+    /// 发送控制请求并关联可选握手错误槽；写失败或通道断链时优先读取握手前 `result` 错误与已送达回包。
+    pub(super) async fn send_control_with_slot(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        request: Value,
+        handshake_error: Option<&Arc<HandshakeErrorSlot>>,
+    ) -> Result<Value, ProviderError> {
+        struct WaiterGuard<'a> {
+            waiters: &'a SyncMutex<std::collections::HashMap<String, ControlWaiter>>,
+            req_id: Option<String>,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.req_id.take() {
+                    self.waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                }
+            }
+        }
+        if let Some(reason) = read_handshake_error(handshake_error) {
+            return Err(ProviderError::Process(reason));
+        }
+        let req_id = Uuid::new_v4().to_string();
+        let owner_ptr = Arc::as_ptr(channel) as usize;
+        let (tx, mut rx) = oneshot::channel();
+        self.control_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.clone(), (owner_ptr, tx));
+        let mut guard = WaiterGuard {
+            waiters: &self.control_waiters,
+            req_id: Some(req_id.clone()),
+        };
+        // 注册 waiter 后二次检查错误槽，彻底封闭与 `pump_claude` 落槽唤醒之间的竞态窗口。
+        if let Some(reason) = read_handshake_error(handshake_error) {
+            return Err(ProviderError::Process(reason));
+        }
+        let is_init = request.get("subtype").and_then(Value::as_str) == Some("initialize");
+        let frame = build_control_request(&req_id, request);
+        if let Err(err) = channel.send(&frame).await {
+            if let Some(reason) = read_handshake_error(handshake_error) {
+                return Err(ProviderError::Process(reason));
+            }
+            if let Ok(result) = rx.try_recv() {
+                guard.req_id = None;
+                return result;
+            }
+            if let Some(reason) = await_handshake_error(handshake_error).await {
+                return Err(ProviderError::Process(reason));
+            }
+            if let Ok(result) = rx.try_recv() {
+                guard.req_id = None;
+                return result;
+            }
+            if channel.is_closed() {
+                let stderr = channel.stderr_snapshot().await;
+                if let Some(reason) = read_handshake_error(handshake_error) {
+                    return Err(ProviderError::Process(reason));
+                }
+                if let Ok(result) = rx.try_recv() {
+                    guard.req_id = None;
+                    return result;
+                }
+                return Err(ProviderError::Process(exit_reason(
+                    &stderr,
+                    &self.mcp_servers,
+                )));
+            }
+            let stderr = channel.stderr_snapshot().await;
+            if !stderr.is_empty() && is_init {
+                return Err(ProviderError::Process(exit_reason(
+                    &stderr,
+                    &self.mcp_servers,
+                )));
+            }
+            return Err(err);
+        }
+        match tokio::time::timeout(CONTROL_TIMEOUT, &mut rx).await {
+            Ok(Ok(result)) => {
+                guard.req_id = None;
+                result
+            }
+            Ok(Err(_)) => {
+                if let Some(reason) = await_handshake_error(handshake_error).await {
+                    return Err(ProviderError::Process(reason));
+                }
+                if channel.is_closed() {
+                    let stderr = channel.stderr_snapshot().await;
+                    return Err(ProviderError::Process(exit_reason(
+                        &stderr,
+                        &self.mcp_servers,
+                    )));
+                }
+                Err(ProviderError::Process(
+                    "等待 Claude 控制回包时通道断开".into(),
+                ))
+            }
+            Err(_) => {
+                if let Some(reason) = read_handshake_error(handshake_error) {
+                    return Err(ProviderError::Process(reason));
+                }
+                Err(ProviderError::Process("等待 Claude 控制回包超时".into()))
+            }
+        }
+    }
+}
 
 pub(super) async fn pump_claude(
     state: Arc<ClaudeState>,
     channel: Arc<NdjsonChannel>,
     mut rx: mpsc::Receiver<Value>,
     mut activate_rx: oneshot::Receiver<()>,
+    handshake_error: Arc<HandshakeErrorSlot>,
     _mcp_file: Option<PrivateTempFile>,
 ) {
     let mut activated = false;
@@ -35,6 +241,7 @@ pub(super) async fn pump_claude(
                 res = &mut activate_rx => {
                     if res.is_ok() {
                         activated = true;
+                        handshake_error.mark_drained();
                         if let Some(init_msg) = pending_init.take()
                             && !handle_inbound_message(&state, &channel, &init_msg).await
                         {
@@ -43,6 +250,7 @@ pub(super) async fn pump_claude(
                         continue;
                     }
                     // 握手任务被取消，立即回收进程并释放临时 MCP 文件。
+                    handshake_error.mark_drained();
                     channel.shutdown().await;
                     break;
                 }
@@ -65,16 +273,14 @@ pub(super) async fn pump_claude(
                             cls.message.as_deref().unwrap_or("未知错误"),
                             &state.mcp_servers,
                         );
-                        wake_control_waiters_with_reason(
-                            &state,
-                            &channel,
-                            format!("{RESULT_ERROR_PREFIX}: {detail}"),
-                        );
+                        let reason = format!("{RESULT_ERROR_PREFIX}: {detail}");
+                        handshake_error.set_error(reason.clone());
+                        wake_control_waiters_with_reason(&state, &channel, reason);
                         channel.shutdown().await;
                         break;
                     }
                 }
-                Some("control_request") => reject_control_request(&channel, &msg).await,
+                Some("control_request") => reject_control_request(&channel, &msg, true).await,
                 _ => {}
             }
             continue;
@@ -83,9 +289,12 @@ pub(super) async fn pump_claude(
             break;
         }
     }
+    handshake_error.mark_drained();
 
     let raw_stderr = channel.stderr_snapshot().await;
-    wake_control_waiters(&state, &channel, &raw_stderr);
+    let reason = read_handshake_error(Some(&handshake_error))
+        .unwrap_or_else(|| exit_reason(&raw_stderr, &state.mcp_servers));
+    wake_control_waiters_with_reason(&state, &channel, reason);
     let _owned = on_conn_closed(
         &state.channel,
         |cur| Arc::ptr_eq(cur, &channel),
@@ -106,11 +315,6 @@ pub(super) async fn pump_claude(
 }
 
 /// 仅唤醒归属退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
-fn wake_control_waiters(state: &ClaudeState, channel: &Arc<NdjsonChannel>, raw_stderr: &str) {
-    let reason = exit_reason(state, raw_stderr);
-    wake_control_waiters_with_reason(state, channel, reason);
-}
-
 fn wake_control_waiters_with_reason(
     state: &ClaudeState,
     channel: &Arc<NdjsonChannel>,
@@ -136,6 +340,161 @@ fn wake_control_waiters_with_reason(
     }
 }
 
+async fn resolve_control_response(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {
+    let Some(resp) = msg.get("response") else {
+        return;
+    };
+    let Some(req_id) = resp
+        .get("request_id")
+        .or_else(|| msg.get("request_id"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let owner_ptr = Arc::as_ptr(channel) as usize;
+    let waiter = {
+        let mut waiters = state
+            .control_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if waiters
+            .get(req_id)
+            .is_some_and(|(ptr, _)| *ptr == owner_ptr)
+        {
+            waiters.remove(req_id).map(|(_, tx)| tx)
+        } else {
+            None
+        }
+    };
+    let Some(waiter) = waiter else {
+        return;
+    };
+    if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+        let detail = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Claude 控制指令被拒绝");
+        let detail = redact_mcp_secrets(detail, &state.mcp_servers);
+        let _ = waiter.send(Err(ProviderError::Process(detail)));
+    } else {
+        let _ = waiter.send(Ok(resp.clone()));
+    }
+}
+
+async fn reject_control_request(channel: &Arc<NdjsonChannel>, msg: &Value, interrupt: bool) {
+    if let Some((request_id, _, input)) = parse_can_use_tool_raw(msg) {
+        let reply =
+            build_permission_response(&request_id, ApprovalDecision::Deny, &input, interrupt);
+        let _ = channel.send(&reply).await;
+    } else if let Some(rid) = msg.get("request_id").and_then(Value::as_str) {
+        let _ = channel
+            .send(&build_control_error(rid, "客户端未实现该控制请求"))
+            .await;
+    }
+}
+
+async fn active_control_turn(state: &ClaudeState, conn_gen: u64) -> Option<u64> {
+    let sent_turn = *state.sent_turn.lock().await;
+    state
+        .flags
+        .current_and_cancelled_for_conn(conn_gen)
+        .filter(|(g, cancelled)| sent_turn == *g && !cancelled && !state.flags.is_stopped())
+        .map(|(g, _)| g)
+}
+
+fn is_turn_active_for_conn(state: &ClaudeState, conn_gen: u64, turn_gen: u64) -> bool {
+    state
+        .flags
+        .current_and_cancelled_for_conn(conn_gen)
+        .is_some_and(|(g, cancelled)| g == turn_gen && !cancelled)
+        && !state.flags.is_stopped()
+}
+
+async fn handle_control_request(
+    state: &ClaudeState,
+    channel: &Arc<NdjsonChannel>,
+    conn_gen: u64,
+    msg: &Value,
+) {
+    let Some(turn_gen) = active_control_turn(state, conn_gen).await else {
+        reject_control_request(channel, msg, true).await;
+        return;
+    };
+    if let Some(parsed_q) = parse_control_question(msg) {
+        let pending = PendingQuestion {
+            channel: Arc::clone(channel),
+            request_id: parsed_q.request_id,
+            question_keys: parsed_q.parsed.keys,
+            input: parsed_q.input,
+        };
+        let Some(question_id) = state
+            .questions
+            .insert_if(
+                || is_turn_active_for_conn(state, conn_gen, turn_gen),
+                pending,
+            )
+            .await
+        else {
+            reject_control_request(channel, msg, true).await;
+            return;
+        };
+        let _ = state.events.send(DriverEvent::QuestionRequested {
+            question_id,
+            items: parsed_q.parsed.items,
+            deferred: false,
+        });
+        return;
+    }
+    // 命中提问工具但载荷无法解析时直接回退拒绝，绝不允许落入普通审批或 Auto 自动放行。
+    if let Some((request_id, tool_name, input)) = parse_can_use_tool_raw(msg)
+        && is_question_tool(tool_name)
+    {
+        let reply = build_permission_response(&request_id, ApprovalDecision::Deny, &input, false);
+        let _ = channel.send(&reply).await;
+        return;
+    }
+    let Some(parsed) = parse_control_approval(msg) else {
+        reject_control_request(channel, msg, true).await;
+        return;
+    };
+    if *state.permission.lock().await == PermissionMode::Auto {
+        if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
+            reject_control_request(channel, msg, true).await;
+            return;
+        }
+        let reply = build_permission_response(
+            &parsed.request_id,
+            ApprovalDecision::Allow,
+            &parsed.input,
+            false,
+        );
+        let _ = channel.send(&reply).await;
+        return;
+    }
+    let pending = PendingApproval {
+        channel: Arc::clone(channel),
+        request_id: parsed.request_id,
+        input: parsed.input,
+    };
+    let Some(approval_id) = state
+        .approvals
+        .insert_if(
+            || is_turn_active_for_conn(state, conn_gen, turn_gen),
+            pending,
+        )
+        .await
+    else {
+        reject_control_request(channel, msg, true).await;
+        return;
+    };
+    let _ = state.events.send(DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: parsed.tool_name,
+        summary: parsed.summary,
+        detail: parsed.detail,
+    });
+}
+
 pub(super) async fn handle_inbound_message(
     state: &ClaudeState,
     channel: &Arc<NdjsonChannel>,
@@ -148,7 +507,7 @@ pub(super) async fn handle_inbound_message(
     }
     let Some(conn_gen) = state.channel.generation_of(channel).await else {
         if msg_type == Some("control_request") {
-            reject_control_request(channel, msg).await;
+            reject_control_request(channel, msg, true).await;
         }
         return true;
     };

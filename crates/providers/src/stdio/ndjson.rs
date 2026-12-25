@@ -27,6 +27,8 @@ const SHRINK_BUF_THRESHOLD: usize = 64 * 1024;
 const INBOUND_CHANNEL_CAP: usize = 512;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
+/// `BrokenPipe` 放行 stdout 排空后的有界看门狗时长（与 `HANDSHAKE_ERROR_WAIT` 对齐），防孙进程占住 stdout FD 僵死。
+const BROKEN_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -93,6 +95,7 @@ pub(crate) struct NdjsonChannel {
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     write_timeout: Duration,
+    broken_pipe_grace: Duration,
 }
 
 impl Drop for NdjsonChannel {
@@ -189,7 +192,6 @@ impl NdjsonChannel {
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut raw = Vec::new();
-            let mut receiver_dropped = false;
             let mut cancelled = false;
             loop {
                 raw.clear();
@@ -232,7 +234,6 @@ impl NdjsonChannel {
                             res = tx.send(value) => res,
                         };
                         if sent.is_err() {
-                            receiver_dropped = true;
                             break;
                         }
                     }
@@ -243,30 +244,19 @@ impl NdjsonChannel {
             }
             closed_reader.store(true, Ordering::SeqCst);
             drop(buf_reader);
-            // 主动关闭时先关闭 tx 送达完成信号；非取消退出先回收子进程并等待 stderr 排空，避免丢尾部诊断。
+            // 主动关闭时先关闭 tx 送达完成信号；任何退出路径（含接收端提前丢弃）均须回收子进程并等待 stderr 排空。
+            let mut tx = Some(tx);
             if cancelled {
-                drop(tx);
-                if !receiver_dropped {
-                    reap_child(&child_reaper, &reader_turn).await;
-                }
-                if let Some(mut task) = stderr_task
-                    && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
-                {
-                    task.abort();
-                }
-                drained.send_replace(true);
-            } else {
-                if !receiver_dropped {
-                    reap_child(&child_reaper, &reader_turn).await;
-                }
-                if let Some(mut task) = stderr_task
-                    && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
-                {
-                    task.abort();
-                }
-                drained.send_replace(true);
-                drop(tx);
+                tx.take();
             }
+            reap_child(&child_reaper, &reader_turn).await;
+            if let Some(mut task) = stderr_task
+                && tokio::time::timeout(STDERR_DRAIN, &mut task).await.is_err()
+            {
+                task.abort();
+            }
+            drained.send_replace(true);
+            drop(tx);
         });
 
         let channel = Self {
@@ -279,8 +269,14 @@ impl NdjsonChannel {
             closed,
             shutdown_tx,
             write_timeout,
+            broken_pipe_grace: BROKEN_PIPE_DRAIN_GRACE,
         };
         (channel, rx)
+    }
+
+    #[cfg(test)]
+    fn set_broken_pipe_grace(&mut self, grace: Duration) {
+        self.broken_pipe_grace = grace;
     }
 
     pub(crate) async fn begin_turn(&self) {
@@ -356,40 +352,82 @@ impl NdjsonChannel {
             channel: self,
             armed: true,
         };
-        let result = {
+        enum SendErr {
+            Closed(String),
+            BrokenPipe(String),
+            Shutdown(String),
+        }
+        let outcome = {
             let Some(writer) = write_guard.guard.as_mut() else {
                 write_guard.armed = false;
+                drop(write_guard);
+                self.shutdown().await;
                 return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
             };
             tokio::select! {
                 biased;
-                _ = wait_closed(&mut shutdown_rx) => Err((false, "底层子进程通道已关闭".to_string())),
+                _ = wait_closed(&mut shutdown_rx) => Err(SendErr::Closed("底层子进程通道已关闭".into())),
                 res = tokio::time::timeout(self.write_timeout, async {
                     writer.write_all(line.as_bytes()).await?;
                     writer.flush().await
                 }) => match res {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(err)) => Err((true, format!("写入子进程失败: {err}"))),
-                    // 写超时可能留下半截残帧，立即熔断并清理连接，防止污染后续 JSON 行或遗漏完成信号。
-                    Err(_) => Err((true, "写入子进程输入管道超时".to_string())),
+                    // `BrokenPipe` 仅置空 writer 并挂有界看门狗，放行 stdout 排空至 EOF。
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                        Err(SendErr::BrokenPipe(format!("写入子进程失败: {err}")))
+                    }
+                    Ok(Err(err)) => Err(SendErr::Shutdown(format!("写入子进程失败: {err}"))),
+                    Err(_) => Err(SendErr::Shutdown("写入子进程输入管道超时".into())),
                 }
             }
         };
-        match result {
-            Ok(()) => {
-                write_guard.armed = false;
-                Ok(())
+        write_guard.armed = false;
+        let Err(err) = outcome else {
+            return Ok(());
+        };
+        // 先释放受损 writer 与互斥锁，再按错误类别触发看门狗或统一 shutdown，避免争锁。
+        *write_guard.guard = None;
+        drop(write_guard);
+        let msg = match err {
+            SendErr::Closed(msg) => msg,
+            SendErr::BrokenPipe(msg) => {
+                self.spawn_broken_pipe_watchdog();
+                msg
             }
-            Err((needs_shutdown, msg)) => {
-                write_guard.armed = false;
-                // 先释放受损 writer 与互斥锁，再走统一 shutdown 避免与自身争锁。
-                *write_guard.guard = None;
-                drop(write_guard);
-                if needs_shutdown {
-                    self.shutdown().await;
+            SendErr::Shutdown(msg) => {
+                self.shutdown().await;
+                msg
+            }
+        };
+        Err(ProviderError::Process(msg))
+    }
+
+    fn spawn_broken_pipe_watchdog(&self) {
+        let (closed, shutdown_tx) = (Arc::clone(&self.closed), self.shutdown_tx.clone());
+        let (mut shutdown_rx, mut stderr_done) =
+            (self.shutdown_tx.subscribe(), self.stderr_done.clone());
+        let (child, turn, grace) = (
+            Arc::clone(&self.child),
+            Arc::clone(&self.turn),
+            self.broken_pipe_grace,
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let done = async {
+                    tokio::select! {
+                        biased;
+                        _ = wait_closed(&mut shutdown_rx) => {}
+                        _ = stderr_done.wait_for(|&ready| ready) => {}
+                    }
+                };
+                if tokio::time::timeout(grace, done).await.is_err()
+                    && !closed.load(Ordering::SeqCst)
+                {
+                    closed.store(true, Ordering::SeqCst);
+                    let _ = shutdown_tx.send(true);
+                    reap_child(&child, &turn).await;
                 }
-                Err(ProviderError::Process(msg))
-            }
+            });
         }
     }
 

@@ -180,8 +180,16 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     let (rpc, _inbound, mut peer) = duplex_rpc(16);
     let mut live = LiveConn::for_test(Arc::clone(&rpc), "s-int".into());
     live.native_steer = true;
-    state.conn.set(Arc::new(live)).await;
+    let live = Arc::new(live);
+    state.conn.set(Arc::clone(&live)).await;
     let turn_gen = state.flags.try_begin_turn().expect("begin");
+    assert!(
+        state
+            .conn
+            .bind_turn(&live, &state.flags, turn_gen)
+            .await
+            .is_some()
+    );
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
     *state.active_steer.lock().await = Some(SteerHandle {
         turn_gen,
@@ -472,7 +480,7 @@ async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets
     let (rp, ()) = tokio::join!(clear_eff, srv_p);
     rp.expect("清空 effort 必须回退重置 thought_level");
 
-    // 3) 缺失 CLI 二进制返回 ProviderUnavailable；握手期点击停止立即收尾；通道断开返回 AgentExited。
+    // 3) 缺失 CLI 二进制返回 ProviderUnavailable；握手期点击停止立即收尾。
     let (unavail_state, mut unavail_rx) =
         AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Auto, None);
     let mut unavail_session = AcpSession::from_state_for_test(Arc::clone(&unavail_state));
@@ -481,15 +489,11 @@ async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets
         .send_turn(TurnInput::text("hi"))
         .await
         .expect("send");
-    match recv_event(&mut unavail_rx).await {
-        DriverEvent::TurnFinished {
-            ok: false,
-            error: Some(err),
-            ..
-        } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
-        other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
-    }
-
+    assert!(matches!(
+        recv_event(&mut unavail_rx).await,
+        DriverEvent::TurnFinished { ok: false, error: Some(err), .. }
+            if err.code == ErrorCode::ProviderUnavailable
+    ));
     let hold = unavail_state.ready_gate.lock().await;
     unavail_session
         .send_turn(TurnInput::text("cancel-in-handshake"))
@@ -507,4 +511,71 @@ async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets
         }
     ));
     drop(hold);
+}
+
+#[tokio::test]
+async fn default_reset_failure_keeps_applied_for_retry() {
+    use crate::acp::conn::{DesiredModel, SyncOutcome};
+    let mk = |m: &str, eff: Option<&str>| DesiredModel {
+        model: m.into(),
+        effort: eff.map(str::to_owned),
+    };
+    let (state, _events) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Auto, None);
+
+    // 路径 A：显式切换失败落入 Unknown 后，无 default_model 时切回 default 必须要求重连。
+    let (rpc_a, _in_a, mut peer_a) = duplex_rpc(8192);
+    let live_a = Arc::new(LiveConn::for_test(rpc_a, "s-a".into()));
+    let err_body = json!({"error": {"code": -32000, "message": "busy"}});
+    let want_m1 = mk("m1", None);
+    let (res_fail, ()) = tokio::join!(state.sync_model_to(&live_a, &want_m1), async {
+        let mut frame = err_body.clone();
+        frame["id"] = peer_a.recv().await["id"].clone();
+        peer_a.send(&frame).await;
+    });
+    assert!(res_fail.is_err());
+    let reset = state.sync_model_to(&live_a, &mk("default", None)).await;
+    assert!(matches!(reset, Ok(SyncOutcome::NeedsReconnect)));
+
+    // 路径 B：参数化切回 default 半失败落入 Unknown 后，再切回 M1 必须重新同步而非误短路。
+    let (rpc_b, _in_b, mut peer_b) = duplex_rpc(8192);
+    let live_b = Arc::new(
+        LiveConn::for_test(rpc_b, "s-b".into()).with_parameterized_default(
+            "llm_model",
+            "base",
+            Some("high"),
+        ),
+    );
+    let ok = |m: &str, lvl: &str| {
+        json!({"result": {"configOptions": [
+            {"id": "llm_model", "category": "model", "currentValue": m, "options": [{"value": "base"}, {"value": "m1"}]},
+            {"id": "thought_level", "category": "thought_level", "currentValue": lvl, "options": [{"value": "high"}, {"value": "xhigh"}]}
+        ]}})
+    };
+    let steps = [
+        ("llm_model", "m1", ok("m1", "high")),
+        ("thought_level", "xhigh", ok("m1", "xhigh")),
+        ("llm_model", "base", ok("base", "xhigh")),
+        ("thought_level", "high", err_body),
+        ("llm_model", "m1", ok("m1", "high")),
+        ("thought_level", "xhigh", ok("m1", "xhigh")),
+    ];
+    let ((r1, r_half, r_back), ()) = tokio::join!(
+        async {
+            (
+                state.sync_model_to(&live_b, &mk("m1", Some("xhigh"))).await,
+                state.sync_model_to(&live_b, &mk("default", None)).await,
+                state.sync_model_to(&live_b, &mk("m1", Some("xhigh"))).await,
+            )
+        },
+        async {
+            for (cid, val, mut frame) in steps {
+                let req = peer_b.recv().await;
+                assert_eq!(req["params"]["configId"], cid);
+                assert_eq!(req["params"]["value"], val);
+                frame["id"] = req["id"].clone();
+                peer_b.send(&frame).await;
+            }
+        },
+    );
+    assert!(r1.is_ok() && r_half.is_err() && r_back.is_ok());
 }

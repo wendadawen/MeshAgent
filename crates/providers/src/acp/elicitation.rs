@@ -9,7 +9,7 @@ use crate::acp::elicitation_match::{
     match_choice, natural_key_cmp, parse_boolean_answer, parse_multi_choice_answer,
     parse_number_answer, split_single_with_other,
 };
-use crate::acp::map::cancelled_outcome;
+use crate::acp::permission::cancelled_outcome;
 use crate::json_util::str_field;
 use crate::question::decode_answers_by_key;
 
@@ -326,14 +326,6 @@ impl ParsedElicitation {
                     } else if field.required {
                         return elicitation_cancel_response(self.envelope);
                     }
-                    let has_primary = content.contains_key(&field.key);
-                    let has_other = field
-                        .other_key
-                        .as_deref()
-                        .is_some_and(|k| content.contains_key(k));
-                    if field.required && !has_primary && !has_other {
-                        return elicitation_cancel_response(self.envelope);
-                    }
                 }
                 FieldKind::MultiChoice(choices) => {
                     let (selected, extra) = parse_multi_choice_answer(choices, raw);
@@ -419,6 +411,7 @@ fn is_other_text_field(prop: &Value) -> bool {
         return false;
     }
     if prop.get("oneOf").is_some_and(|v| !v.is_null())
+        || prop.get("anyOf").is_some_and(|v| !v.is_null())
         || prop.get("enum").is_some_and(|v| !v.is_null())
     {
         return false;

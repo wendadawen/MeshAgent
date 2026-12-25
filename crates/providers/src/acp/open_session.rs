@@ -13,7 +13,7 @@ use crate::acp::AcpAdapter;
 use crate::acp::map::{AcpSystemPromptMode, attach_session_system_prompt, merge_session_meta};
 #[cfg(test)]
 use crate::acp::models::AcpModel;
-use crate::process::redact_mcp_secrets;
+use crate::redact::redact_mcp_secrets;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure};
 use crate::traits::ProviderError;
 
@@ -30,11 +30,7 @@ pub(super) fn legacy_fallback_model(
     let Some(eff) = effort.map(str::trim).filter(|e| !e.is_empty()) else {
         return (requested.to_owned(), None);
     };
-    let (_, suffix) = crate::acp::models::split_effort(&requested.to_ascii_lowercase());
-    let base = match suffix {
-        Some(s) if requested.len() > s.len() => &requested[..requested.len() - s.len() - 1],
-        _ => requested,
-    };
+    let (base, _) = crate::acp::models::split_effort(requested);
     (format!("{base}-{eff}"), Some(eff.to_owned()))
 }
 

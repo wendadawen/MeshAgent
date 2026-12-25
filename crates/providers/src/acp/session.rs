@@ -1,7 +1,7 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,14 +12,13 @@ use tracing::debug;
 
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel, LiveConn, SteerHandle, SyncOutcome};
-use crate::acp::map::{
-    build_prompt_blocks, parse_prompt_usage, permission_outcome, stop_reason_error,
-};
+use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
 use crate::acp::models::AcpModel;
+use crate::acp::permission::permission_outcome;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::{cancel_pending_questions, respond_pending_question};
 use crate::acp::turn_drain::{SteerNext, cancel_and_drain, merge_turn_usage, next_steered_waiter};
-use crate::process::redact_mcp_secrets;
+use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, classify_driver_error, redacted_error,
     trim_non_empty,
@@ -67,6 +66,8 @@ impl AcpSession {
                 model: spec.model,
                 effort: trim_non_empty(spec.effort.as_deref()),
             }),
+            model_seq: AtomicU64::new(0),
+            desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
             probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(spec.permission),
@@ -215,7 +216,7 @@ impl DriverSession for AcpSession {
             pending.allow_option_id.as_deref(),
             pending.deny_option_id.as_deref(),
         );
-        pending.rpc.reply_ok(pending.rpc_id, outcome).await?;
+        // 在回包写入管道前先置位，避免 CLI 极速结束本轮时竞态漏检 `used_allow_always`。
         if decision == ApprovalDecision::Allow
             && pending.allow_is_always
             && let Some(live) = self.state.conn.get().await
@@ -223,6 +224,7 @@ impl DriverSession for AcpSession {
         {
             live.used_allow_always.store(true, Ordering::SeqCst);
         }
+        pending.rpc.reply_ok(pending.rpc_id, outcome).await?;
         Ok(())
     }
 
@@ -246,8 +248,11 @@ impl DriverSession for AcpSession {
             cancel_pending_questions(&self.state, None).await;
         })
         .await;
-        if let Some(live) = self.state.conn.get_alive().await
-            && self.state.flags.current() == Some(turn_gen)
+        if let Some(live) = self
+            .state
+            .conn
+            .get_alive_for_turn(&self.state.flags, turn_gen)
+            .await
         {
             let children = live.rpc.turn_children().await;
             if self.state.flags.current() == Some(turn_gen) {
@@ -274,17 +279,21 @@ impl DriverSession for AcpSession {
         _thinking: bool,
         _context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
+        let my_seq = self.state.model_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let next = DesiredModel {
             model: model.to_string(),
             effort: trim_non_empty(effort),
         };
         // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待连接初始化。
         if self.state.flags.is_active() {
-            *self.state.desired_model.lock().await = next;
+            self.state.commit_desired_model(my_seq, next).await;
             return Ok(());
         }
         // 用 `ready_gate` 与 `ensure_ready` 串行化，绝不持 `desired_model` 锁跨越远端 RPC。
         let _ready = self.state.ready_gate.lock().await;
+        if my_seq < self.state.desired_model_seq.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if !self.state.flags.is_active()
             && let Some(live) = self.state.conn.get_alive().await
             && matches!(
@@ -301,7 +310,7 @@ impl DriverSession for AcpSession {
                 )
                 .await;
         }
-        *self.state.desired_model.lock().await = next;
+        self.state.commit_desired_model(my_seq, next).await;
         Ok(())
     }
 
@@ -356,15 +365,15 @@ async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_
         Ok((stop_reason, usage)) if stop_reason == "cancelled" || cancelled => {
             (false, true, None, usage)
         }
-        Ok((stop_reason, usage)) => {
-            if let Some(p) = prompt {
-                p.finish();
+        Ok((stop_reason, usage)) => match stop_reason_error(&stop_reason) {
+            Some(err) => (false, false, Some(err), usage),
+            None => {
+                if let Some(p) = prompt {
+                    p.finish();
+                }
+                (true, false, None, usage)
             }
-            match stop_reason_error(&stop_reason) {
-                Some(err) => (false, false, Some(err), usage),
-                None => (true, false, None, usage),
-            }
-        }
+        },
         Err(_) if cancelled => (false, true, None, None),
         Err(AcpTurnError::RemoteRpc(err)) => {
             let error = redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers);
@@ -425,8 +434,16 @@ async fn prepare_live_for_turn(
     // 复用常驻连接开始新一轮前，先排空上一轮迟到或空闲期间的入站帧，防止串入本轮。
     live.rpc.flush_inbound().await?;
     live.rpc.begin_turn().await;
-    if !state.flags.running(turn_gen) {
-        return Ok(None);
+    if state
+        .conn
+        .bind_turn(&live, &state.flags, turn_gen)
+        .await
+        .is_none()
+    {
+        if !state.flags.running(turn_gen) {
+            return Ok(None);
+        }
+        return Err(ProviderError::Process("底层常驻进程意外退出".into()));
     }
     Ok(Some(live))
 }
@@ -452,29 +469,29 @@ async fn execute_turn(
         live.session_id.clone(),
         state.events.clone(),
     ));
+    let blocks = build_prompt_blocks(input);
     if !state.flags.running(turn_gen) {
         return Ok(("cancelled".into(), None));
     }
-    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
-    if live.native_steer {
-        *state.active_steer.lock().await = Some(SteerHandle {
-            turn_gen,
-            rpc: Arc::clone(&live.rpc),
-            session_id: live.session_id.clone(),
-            tx: steer_tx,
-        });
-    }
-    let blocks = build_prompt_blocks(input);
-    let mut current_waiter = tokio::select! {
-        biased;
-        _ = state.flags.wait_cancelled(turn_gen) => {
-            return Ok(("cancelled".into(), None));
-        }
-        res = live.rpc.start_call(
+    let mut current_waiter = live
+        .rpc
+        .start_call(
             "session/prompt",
             json!({ "sessionId": live.session_id, "prompt": blocks }),
-        ) => res?,
-    };
+        )
+        .await?;
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    if live.native_steer {
+        let mut guard = state.active_steer.lock().await;
+        if state.flags.running(turn_gen) {
+            *guard = Some(SteerHandle {
+                turn_gen,
+                rpc: Arc::clone(&live.rpc),
+                session_id: live.session_id.clone(),
+                tx: steer_tx,
+            });
+        }
+    }
     if !state.flags.running(turn_gen) && !state.flags.is_stopped() && !live.rpc.is_closed() {
         let _ = tokio::time::timeout(
             CANCEL_NOTIFY_TIMEOUT,
@@ -488,7 +505,7 @@ async fn execute_turn(
         // 正常推理不限时；仅打断后等待全部在途 prompt（含已派发插话）在 cancel_grace 内收敛，超时断连重建。
         let mut wait_fut = std::pin::pin!(current_waiter.wait());
         let result = tokio::select! {
-            res = &mut wait_fut => res,
+            biased;
             _ = state.flags.wait_cancelled(turn_gen) => {
                 cancel_and_drain(
                     state,
@@ -501,6 +518,7 @@ async fn execute_turn(
                 .await;
                 return Ok(("cancelled".into(), total_usage));
             }
+            res = &mut wait_fut => res,
         };
         // 无论管道是否刚 EOF，必须先排空已入队的尾部通知，杜绝最后一段回复被吞。
         let drained = live.rpc.drain_inbound_on_turn_end().await;

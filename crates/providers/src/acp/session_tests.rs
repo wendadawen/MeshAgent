@@ -544,14 +544,10 @@ async fn immediate_eof_after_prompt_reply_still_flushes_trailing_text_delta() {
     .await;
     finish_prompt(&mut peer, &prompt_req["id"]).await;
     drop(peer);
-    // 确定性等待底层分派循环已观察到 EOF 并置位 closed，再启动 pump_inbound。
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !rpc.is_closed() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("等待管道关闭超时");
+    // 确定性等待底层分派循环已观察到 EOF 并完成入队收尾，再启动 pump_inbound。
+    tokio::time::timeout(Duration::from_secs(2), rpc.wait_closed())
+        .await
+        .expect("等待管道关闭超时");
     tokio::spawn(pump_inbound(Arc::clone(&session.state), rpc, inbound_rx));
 
     let mut text = String::new();

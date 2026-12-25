@@ -90,19 +90,14 @@ impl ClaudeInitCache {
         self.record_account(account.as_ref())
     }
 
-    /// 刷新模型缓存时仅清空已探模型能力表（保留 `last_account_key` 供换号检测）。
-    pub(super) fn clear_models(&self) {
-        if let Ok(mut map) = self.suffix_1m_support.lock() {
-            map.clear();
-        }
-    }
-
     /// 明确登出时清空账号与模型能力记录。
     pub(super) fn clear(&self) {
         if let Ok(mut key) = self.last_account_key.lock() {
             *key = None;
         }
-        self.clear_models();
+        if let Ok(mut map) = self.suffix_1m_support.lock() {
+            map.clear();
+        }
     }
 }
 

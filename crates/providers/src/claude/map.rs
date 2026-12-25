@@ -1,20 +1,18 @@
 //! Claude Code 双向 `stream-json` 事件映射（原文落库、零 I/O，可独立单测）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use mesh_protocol::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 use serde_json::Value;
 
 use crate::claude::result_class::{ResultClassification, classify_result};
-use crate::claude::stream::{ActiveStream, TextOutput, is_abandoned_stop, message_id};
+use crate::claude::stream::{
+    ActiveStream, CompactTracker, ContextTracker, is_abandoned_stop, message_id,
+};
+use crate::claude::text_output::TextOutput;
 pub(crate) use crate::claude::usage::summarize_input;
-use crate::claude::usage::{
-    PendingEditTool, extract_model, parse_context_window, parse_usage, resolve_tool_result_output,
-};
-use crate::diff_util::{
-    extract_claude_edit_input_diff, extract_claude_edit_target_path, is_claude_edit_tool_name,
-};
+use crate::claude::usage::{ClaudeToolTracker, extract_model, parse_context_window, parse_usage};
 use crate::json_util::str_field;
 use crate::traits::DriverEvent;
 
@@ -25,22 +23,16 @@ pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
 pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
     output: TextOutput,
+    tools: ClaudeToolTracker,
     consumed_results: HashSet<String>,
-    started_tools: HashSet<String>,
-    /// 精确绑定到编辑工具 `call_id` 的目标路径与兜底补丁，杜绝非编辑工具或多 `tool_result` 串包。
-    pending_edits: HashMap<String, PendingEditTool>,
     /// 流式异常收口（无 `message_delta` 且未确认）的在途草稿，遇 `api_retry` 或下一次 `message_start` 时回滚。
     unconfirmed_draft: Option<ActiveStream>,
     active_block_index: Option<usize>,
-    last_committed_text: Option<String>,
-    last_context_used: Option<u64>,
-    last_context_msg_id: Option<String>,
+    context: ContextTracker,
     active_stream: Option<ActiveStream>,
     inferences: Vec<TurnInference>,
     model: Option<String>,
-    compacting: bool,
-    compaction_emitted: bool,
-    last_compact_uuid: Option<String>,
+    compact: CompactTracker,
     last_result_meta: ResultClassification,
 }
 
@@ -62,31 +54,37 @@ impl ClaudeTurnParser {
 
     #[cfg(test)]
     pub(crate) fn is_compacting(&self) -> bool {
-        self.compacting
+        self.compact.is_compacting()
     }
 
     pub(crate) fn reset_turn(&mut self) {
         self.output = TextOutput::default();
-        self.started_tools.clear();
-        self.pending_edits.clear();
+        self.tools.clear();
         self.unconfirmed_draft = None;
         self.active_block_index = None;
-        self.last_committed_text = None;
-        self.last_context_used = None;
-        self.last_context_msg_id = None;
+        self.context.reset();
         self.active_stream = None;
         self.inferences.clear();
         self.model = None;
-        self.compacting = false;
-        self.compaction_emitted = false;
+        self.compact.reset_turn();
         self.last_result_meta = ResultClassification::default();
+    }
+
+    fn seal_pending_drafts(&mut self) {
+        self.unconfirmed_draft = None;
+        if let Some(step) = self.active_stream.as_mut() {
+            step.confirm_tool_boundary();
+        }
+        self.output.confirm_all_current();
     }
 
     fn abort_active_or_unconfirmed(&mut self) -> Vec<DriverEvent> {
         self.active_block_index = None;
-        self.active_stream
-            .take()
-            .or_else(|| self.unconfirmed_draft.take())
+        let target = match self.active_stream.take() {
+            Some(step) if !step.synthetic => Some(step),
+            _ => self.unconfirmed_draft.take(),
+        };
+        target
             .map(|step| self.output.rollback(&step))
             .unwrap_or_default()
     }
@@ -116,36 +114,20 @@ impl ClaudeTurnParser {
         match str_field(msg, "subtype").unwrap_or("") {
             "api_retry" => return self.abort_active_or_unconfirmed(),
             "status" => {
-                if str_field(msg, "status") == Some("compacting") {
-                    if !self.compacting {
-                        self.compacting = true;
-                        self.compaction_emitted = false;
-                    }
-                } else {
-                    self.compacting = false;
-                }
+                self.compact.on_status(str_field(msg, "status"));
                 return Vec::new();
             }
             "compact_boundary" => {
-                self.last_context_used = None;
-                self.last_context_msg_id = None;
+                self.context.reset();
                 self.active_stream = None;
                 self.unconfirmed_draft = None;
                 self.active_block_index = None;
-                self.compacting = false;
                 let uuid = str_field(msg, "uuid").filter(|s| !s.is_empty());
-                let is_dup = match uuid {
-                    Some(id) => self.last_compact_uuid.as_deref() == Some(id),
-                    None => self.compaction_emitted,
+                return if self.compact.on_boundary(uuid) {
+                    vec![DriverEvent::ContextCompacted]
+                } else {
+                    Vec::new()
                 };
-                if is_dup {
-                    return Vec::new();
-                }
-                self.compaction_emitted = true;
-                if let Some(id) = uuid {
-                    self.last_compact_uuid = Some(id.to_owned());
-                }
-                return vec![DriverEvent::ContextCompacted];
             }
             "init" => {}
             _ => return Vec::new(),
@@ -167,39 +149,7 @@ impl ClaudeTurnParser {
             return Vec::new();
         };
         match str_field(event, "type").unwrap_or("") {
-            "message_start" => {
-                // 上一条流式响应未闭合或残留 unconfirmed_draft（即使缺少 api_retry）重起时，必须先回滚草稿。
-                let prev_unconfirmed = match self.active_stream.take() {
-                    Some(prev) => {
-                        self.unconfirmed_draft = None;
-                        (!prev.has_stop_reason).then_some(prev)
-                    }
-                    None => self.unconfirmed_draft.take(),
-                };
-                let mut out = prev_unconfirmed
-                    .map(|prev| self.output.rollback(&prev))
-                    .unwrap_or_default();
-                self.active_block_index = None;
-                let id = event.get("message").and_then(message_id);
-                self.output.begin(id);
-                let mut step = ActiveStream::new(now, id);
-                if let Some(message) = event.get("message") {
-                    if str_field(message, "model") == Some("<synthetic>") {
-                        step.synthetic = true;
-                    } else {
-                        if let Some(model) = extract_model(message) {
-                            self.model = Some(model.to_owned());
-                            step.model = Some(model.to_owned());
-                        }
-                        if let Some(usage) = message.get("usage") {
-                            step.observe_usage(usage, false);
-                        }
-                    }
-                }
-                self.active_stream = Some(step);
-                out.extend(self.emit_stream_context());
-                out
-            }
+            "message_start" => self.on_message_start(event, now),
             "message_delta" => {
                 if let Some(step) = self.active_stream.as_mut()
                     && !step.synthetic
@@ -219,6 +169,10 @@ impl ClaudeTurnParser {
             }
             "message_stop" => {
                 self.active_block_index = None;
+                if self.active_stream.as_ref().is_some_and(|s| s.synthetic) {
+                    self.active_stream = None;
+                    return Vec::new();
+                }
                 if is_abandoned_stop(event) {
                     return self.abort_active_or_unconfirmed();
                 }
@@ -228,6 +182,7 @@ impl ClaudeTurnParser {
                         self.unconfirmed_draft = Some(step);
                     } else {
                         self.unconfirmed_draft = None;
+                        self.output.confirm_all_current();
                         if self.inferences.len() < MAX_TURN_INFERENCES
                             && let Some(inference) = step.into_inference(now)
                         {
@@ -237,55 +192,24 @@ impl ClaudeTurnParser {
                 }
                 result
             }
-            "content_block_delta" => {
-                let block_idx = event
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .or(self.active_block_index)
-                    .unwrap_or(0);
-                let Some(delta) = event.get("delta") else {
-                    return Vec::new();
-                };
-                match str_field(delta, "type").unwrap_or("") {
-                    "text_delta" => str_field(delta, "text")
-                        .filter(|s| !s.is_empty())
-                        .map(|text| {
-                            self.output.record_delta(block_idx, text);
-                            if let Some(step) = self.active_stream.as_mut() {
-                                step.push_text(text);
-                            }
-                            vec![DriverEvent::TextDelta {
-                                text: text.to_string(),
-                            }]
-                        })
-                        .unwrap_or_default(),
-                    "thinking_delta" => str_field(delta, "thinking")
-                        .filter(|s| !s.is_empty())
-                        .map(|text| {
-                            if let Some(step) = self.active_stream.as_mut() {
-                                step.push_thinking(text);
-                            }
-                            vec![DriverEvent::ThinkingDelta {
-                                text: text.to_string(),
-                            }]
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                }
-            }
+            "content_block_delta" => self.on_content_block_delta(event),
             "content_block_start" => {
+                if self.active_stream.as_ref().is_some_and(|s| s.synthetic) {
+                    return Vec::new();
+                }
                 if let Some(idx) = event.get("index").and_then(Value::as_u64) {
                     self.active_block_index = Some(idx as usize);
                 }
                 let Some(block) = event.get("content_block") else {
                     return Vec::new();
                 };
-                if str_field(block, "type") != Some("tool_use") {
-                    return Vec::new();
-                }
-                let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
-                if input_summary.is_empty() {
+                if str_field(block, "type") != Some("tool_use")
+                    || block
+                        .get("input")
+                        .map(summarize_input)
+                        .unwrap_or_default()
+                        .is_empty()
+                {
                     return Vec::new();
                 }
                 self.emit_tool_started(block)
@@ -294,6 +218,89 @@ impl ClaudeTurnParser {
                 self.active_block_index = None;
                 Vec::new()
             }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_message_start(&mut self, event: &Value, now: Instant) -> Vec<DriverEvent> {
+        let message = event.get("message");
+        self.active_block_index = None;
+        if message.is_some_and(|m| str_field(m, "model") == Some("<synthetic>")) {
+            // `<synthetic>` 严禁重置 `output.begin` 或破坏真实未确认草稿。
+            if let Some(prev) = self.active_stream.take()
+                && !prev.synthetic
+                && prev.has_unconfirmed_draft(&self.output)
+            {
+                self.unconfirmed_draft = Some(prev);
+            }
+            self.active_stream = Some(ActiveStream::new_synthetic(now));
+            return Vec::new();
+        }
+        let prev_unconfirmed = match self.active_stream.take() {
+            Some(prev) if prev.synthetic => self.unconfirmed_draft.take(),
+            Some(prev) => {
+                self.unconfirmed_draft = None;
+                (!prev.has_stop_reason).then_some(prev)
+            }
+            None => self.unconfirmed_draft.take(),
+        };
+        let mut out = prev_unconfirmed
+            .map(|prev| self.output.rollback(&prev))
+            .unwrap_or_default();
+        let id = message.and_then(message_id);
+        self.output.begin(id);
+        let mut step = ActiveStream::new(now, id);
+        if let Some(message) = message {
+            if let Some(model) = extract_model(message) {
+                self.model = Some(model.to_owned());
+                step.model = Some(model.to_owned());
+            }
+            if let Some(usage) = message.get("usage") {
+                step.observe_usage(usage, false);
+            }
+        }
+        self.active_stream = Some(step);
+        out.extend(self.emit_stream_context());
+        out
+    }
+
+    fn on_content_block_delta(&mut self, event: &Value) -> Vec<DriverEvent> {
+        if self.active_stream.as_ref().is_some_and(|s| s.synthetic) {
+            return Vec::new();
+        }
+        let block_idx = event
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .or(self.active_block_index)
+            .unwrap_or(0);
+        let Some(delta) = event.get("delta") else {
+            return Vec::new();
+        };
+        match str_field(delta, "type").unwrap_or("") {
+            "text_delta" => str_field(delta, "text")
+                .filter(|s| !s.is_empty())
+                .map(|text| {
+                    self.output.record_delta(block_idx, text);
+                    if let Some(step) = self.active_stream.as_mut() {
+                        step.push_text(text);
+                    }
+                    vec![DriverEvent::TextDelta {
+                        text: text.to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
+            "thinking_delta" => str_field(delta, "thinking")
+                .filter(|s| !s.is_empty())
+                .map(|text| {
+                    if let Some(step) = self.active_stream.as_mut() {
+                        step.push_thinking(text);
+                    }
+                    vec![DriverEvent::ThinkingDelta {
+                        text: text.to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -308,33 +315,20 @@ impl ClaudeTurnParser {
         let msg_id = message_id(message);
         let current = self.output.observe_snapshot(msg_id);
         let mut out = if !current {
-            // 迟到的旧消息快照不得覆盖当前模型，也不得倒退污染当前上下文水位。
             Vec::new()
         } else {
-            self.record_model(message);
+            if let Some(model) = extract_model(message) {
+                self.model = Some(model.to_owned());
+            }
             if let Some(step) = self.active_stream.as_mut() {
-                if !step.synthetic
-                    && !matches!((step.id.as_deref(), msg_id), (Some(a), Some(b)) if a != b)
-                {
-                    if step.id.is_none() {
-                        step.id = msg_id.map(str::to_owned);
-                    }
-                    if step.model.is_none()
-                        && let Some(model) = extract_model(message)
-                    {
-                        step.model = Some(model.to_owned());
-                    }
-                    if let Some(usage) = message.get("usage") {
-                        step.observe_usage(usage, false);
-                    }
-                }
+                step.observe_assistant_snapshot(msg_id, message);
                 Vec::new()
             } else {
                 message
                     .get("usage")
                     .and_then(parse_usage)
                     .filter(|usage| usage.input_tokens != 0)
-                    .and_then(|usage| self.emit_context_for(msg_id, usage.total_tokens, true))
+                    .and_then(|usage| self.context.observe(msg_id, usage.total_tokens))
                     .into_iter()
                     .collect()
             }
@@ -343,13 +337,18 @@ impl ClaudeTurnParser {
             return out;
         };
         if current {
-            let (delta, committed) = self.output.diff_content_blocks(msg_id, content);
-            if let Some(step) = self
+            let diff = self.output.diff_content_blocks(msg_id, content);
+            let sealed_text_chars = self
                 .active_stream
                 .as_mut()
+                .filter(|s| !s.synthetic)
                 .or(self.unconfirmed_draft.as_mut())
-            {
-                step.confirm(msg_id, content);
+                .map_or(0, |step| {
+                    step.confirm(msg_id, content, diff.newly_confirmed_chars)
+                });
+            if sealed_text_chars > 0 {
+                self.output
+                    .advance_confirmed_chars(msg_id, sealed_text_chars);
             }
             if self
                 .unconfirmed_draft
@@ -358,11 +357,9 @@ impl ClaudeTurnParser {
             {
                 self.unconfirmed_draft = None;
             }
-            if let Some(text) = delta {
+            if let Some(text) = diff.delta {
+                self.seal_pending_drafts();
                 out.push(DriverEvent::TextDelta { text });
-            }
-            if let Some(full) = committed {
-                self.last_committed_text = Some(full);
             }
         }
         for block in content {
@@ -371,12 +368,6 @@ impl ClaudeTurnParser {
             }
         }
         out
-    }
-
-    fn record_model(&mut self, message: &Value) {
-        if let Some(model) = extract_model(message) {
-            self.model = Some(model.to_owned());
-        }
     }
 
     fn emit_stream_context(&mut self) -> Vec<DriverEvent> {
@@ -388,84 +379,24 @@ impl ClaudeTurnParser {
         else {
             return Vec::new();
         };
-        self.emit_context_for(id.as_deref(), used, true)
+        self.context
+            .observe(id.as_deref(), used)
             .into_iter()
             .collect()
     }
 
-    fn emit_context_for(
-        &mut self,
-        msg_id: Option<&str>,
-        used: u64,
-        monotonic_same_msg: bool,
-    ) -> Option<DriverEvent> {
-        let same_msg = msg_id.is_some() && self.last_context_msg_id.as_deref() == msg_id;
-        if monotonic_same_msg && same_msg && self.last_context_used.is_some_and(|prev| used <= prev)
-        {
-            return None;
-        }
-        if self.last_context_used == Some(used) {
-            if let Some(id) = msg_id {
-                self.last_context_msg_id = Some(id.to_owned());
-            }
-            return None;
-        }
-        self.last_context_used = Some(used);
-        if let Some(id) = msg_id {
-            self.last_context_msg_id = Some(id.to_owned());
-        }
-        Some(DriverEvent::ContextUpdated { used, limit: None })
-    }
-
     fn on_user(&mut self, msg: &Value) -> Vec<DriverEvent> {
-        let Some(content) = msg
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        let result_blocks: Vec<&Value> = content
-            .iter()
-            .filter(|b| str_field(b, "type") == Some("tool_result"))
-            .collect();
-        if result_blocks.is_empty() {
-            return Vec::new();
-        }
-        let shared_top_result = msg.get("toolUseResult");
-        let mut top_result_consumed = false;
-        let synthetic_untracked = self.started_tools.is_empty() && result_blocks.len() == 1;
-        let mut out = Vec::with_capacity(result_blocks.len());
-
-        for block in result_blocks {
-            self.unconfirmed_draft = None;
-            if let Some(step) = self.active_stream.as_mut() {
+        let output = &mut self.output;
+        let active = &mut self.active_stream;
+        let unconfirmed = &mut self.unconfirmed_draft;
+        self.tools.collect_user_results(msg, || {
+            *unconfirmed = None;
+            if let Some(step) = active.as_mut() {
                 step.confirm_tool_boundary();
             }
-            self.output.confirm_all_current();
-            self.output.begin(None);
-            let call_id = str_field(block, "tool_use_id")
-                .unwrap_or("tool")
-                .to_string();
-            let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
-            let pending_edit = self.pending_edits.remove(&call_id);
-            let output = resolve_tool_result_output(
-                block,
-                &call_id,
-                ok,
-                pending_edit,
-                synthetic_untracked,
-                shared_top_result,
-                &mut top_result_consumed,
-            );
-            out.push(DriverEvent::ToolFinished {
-                call_id,
-                ok,
-                output_summary: output,
-                input_summary: None,
-            });
-        }
-        out
+            output.confirm_all_current();
+            output.begin(None);
+        })
     }
 
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
@@ -489,7 +420,7 @@ impl ClaudeTurnParser {
             turn_usage.inferences = Some(inferences);
         }
         if let Some(limit) = parse_context_window(msg, self.model.as_deref()) {
-            out.push(match self.last_context_used {
+            out.push(match self.context.last_used() {
                 Some(used) => DriverEvent::ContextUpdated {
                     used,
                     limit: Some(limit),
@@ -498,15 +429,12 @@ impl ClaudeTurnParser {
             });
         }
         let cls = classify_result(msg);
-        let is_err = cls.is_error;
-        let interrupted = cls.interrupted;
-        let text = cls.message.clone();
+        let (is_err, interrupted, text) = (cls.is_error, cls.interrupted, cls.message.clone());
         self.last_result_meta = cls;
         if !is_err
             && !interrupted
-            && !self.output.emitted
             && let Some(ref body) = text
-            && self.last_committed_text.as_deref().map(str::trim) != Some(body.as_str())
+            && self.output.should_emit_result_fallback(body)
         {
             self.output.record_delta(0, body);
             out.push(DriverEvent::TextDelta { text: body.clone() });
@@ -522,31 +450,12 @@ impl ClaudeTurnParser {
     }
 
     fn emit_tool_started(&mut self, block: &Value) -> Vec<DriverEvent> {
-        let call_id = str_field(block, "id").unwrap_or("tool").to_string();
-        if !self.started_tools.insert(call_id.clone()) {
+        let Some(event) = self.tools.record_started(block) else {
             return Vec::new();
-        }
-        let name = str_field(block, "name").unwrap_or("tool").to_string();
-        if is_claude_edit_tool_name(&name)
-            && self.pending_edits.len() < 64
-            && let Some(input) = block.get("input")
-        {
-            let target_path = extract_claude_edit_target_path(input);
-            let fallback_diff = extract_claude_edit_input_diff(&name, input);
-            self.pending_edits.insert(
-                call_id.clone(),
-                PendingEditTool {
-                    target_path,
-                    fallback_diff,
-                },
-            );
-        }
-        let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
-        vec![DriverEvent::ToolStarted {
-            call_id,
-            name,
-            input_summary,
-        }]
+        };
+        // 工具卡片一旦发射即落到前端时间线尾部，必须先封口前置草稿，禁止后续跨工具回滚。
+        self.seal_pending_drafts();
+        vec![event]
     }
 }
 

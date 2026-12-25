@@ -90,9 +90,13 @@ async fn stale_detach_shutdown_never_overrides_new_conn_alive_state() {
 
     let old_conn = SlowConn::new();
     let new_conn = SlowConn::new();
-    slot.install(Arc::clone(&old_conn), &flags)
+    slot.install_and_notify(Arc::clone(&old_conn), &flags, &tx)
         .await
         .expect("安装旧连接");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: true })
+    ));
 
     // 启动旧连接摘槽停机并卡在 shutdown().await。
     let detach_task = tokio::spawn({
@@ -107,11 +111,10 @@ async fn stale_detach_shutdown_never_overrides_new_conn_alive_state() {
     });
     old_conn.started.notified().await;
 
-    // 期间新连接装入并广播 alive: true。
-    slot.install(Arc::clone(&new_conn), &flags)
+    // 期间新连接装入并在槽锁内原子广播 alive: true。
+    slot.install_and_notify(Arc::clone(&new_conn), &flags, &tx)
         .await
         .expect("安装新连接");
-    let _ = tx.send(DriverEvent::ProcessStateChanged { alive: true });
 
     // 放行旧连接 shutdown，旧连接绝不能补发 alive: false 覆盖新连接状态。
     old_conn.release.notify_one();
@@ -140,9 +143,13 @@ async fn on_conn_closed_shuts_down_detached_conn_and_respects_generation() {
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let old_conn = SlowConn::new();
-    slot.install(Arc::clone(&old_conn), &flags)
+    slot.install_and_notify(Arc::clone(&old_conn), &flags, &tx)
         .await
         .expect("安装旧连接");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: true })
+    ));
 
     let closed_task = tokio::spawn({
         let slot = Arc::clone(&slot);
@@ -192,9 +199,10 @@ async fn on_conn_closed_skips_unbound_or_new_conn_turn_and_stopped_offline_event
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let old_conn = SlowConn::new();
-    slot.install(Arc::clone(&old_conn), &flags)
+    slot.install_and_notify(Arc::clone(&old_conn), &flags, &tx)
         .await
         .expect("安装旧连接");
+    let _ = rx.try_recv();
     // 新轮 T2 尚未绑定到旧连接（或已绑定其他连接代号）。
     let t2 = flags.try_begin_turn().expect("begin T2");
     assert!(flags.bind_conn(t2, 999));
@@ -231,9 +239,10 @@ async fn on_conn_closed_skips_unbound_or_new_conn_turn_and_stopped_offline_event
 
     // 主动停机态下 on_conn_closed 不得再广播 alive: false。
     let last_conn = SlowConn::new();
-    slot.install(Arc::clone(&last_conn), &flags)
+    slot.install_and_notify(Arc::clone(&last_conn), &flags, &tx)
         .await
         .expect("安装新连接");
+    let _ = rx.try_recv();
     flags.mark_stopped();
     last_conn.release.notify_one();
     assert!(
@@ -258,8 +267,9 @@ async fn on_conn_closed_skips_unbound_or_new_conn_turn_and_stopped_offline_event
 async fn bind_turn_is_atomic_with_detach_and_rejects_cancelled_turn() {
     let slot = ConnSlot::default();
     let flags = TurnFlags::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
     let conn = SlowConn::new();
-    slot.install(Arc::clone(&conn), &flags)
+    slot.install_and_notify(Arc::clone(&conn), &flags, &tx)
         .await
         .expect("安装连接");
 
@@ -283,7 +293,7 @@ async fn bind_turn_is_atomic_with_detach_and_rejects_cancelled_turn() {
 
     // 新连接安装但轮次已取消时，bind_turn 必须拒绝绑定。
     let conn2 = SlowConn::new();
-    slot.install(Arc::clone(&conn2), &flags)
+    slot.install_and_notify(Arc::clone(&conn2), &flags, &tx)
         .await
         .expect("安装新连接");
     assert_eq!(flags.mark_cancelled(), Some(t2));
@@ -294,10 +304,12 @@ async fn bind_turn_is_atomic_with_detach_and_rejects_cancelled_turn() {
 async fn get_alive_for_turn_rejects_replaced_connection() {
     let slot = ConnSlot::default();
     let flags = TurnFlags::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let conn1 = SlowConn::new();
-    slot.install(Arc::clone(&conn1), &flags)
+    slot.install_and_notify(Arc::clone(&conn1), &flags, &tx)
         .await
         .expect("安装 conn1");
+    let _ = rx.try_recv();
     let t1 = flags.try_begin_turn().expect("begin T1");
     assert!(slot.bind_turn(&conn1, &flags, t1).await.is_some());
     let hit = slot
@@ -311,10 +323,63 @@ async fn get_alive_for_turn_rejects_replaced_connection() {
     let conn2 = SlowConn::new();
     tokio::time::timeout(
         Duration::from_secs(2),
-        slot.install(Arc::clone(&conn2), &flags),
+        slot.install_and_notify(Arc::clone(&conn2), &flags, &tx),
     )
     .await
     .expect("安装 conn2 不得超时")
     .expect("安装 conn2");
     assert!(slot.get_alive_for_turn(&flags, t1).await.is_none());
+    let _ = rx.try_recv();
+
+    // 已关闭的死连接必须在槽锁内被拒装且不得广播 alive: true 或覆写原槽位。
+    let dead = SlowConn::new();
+    dead.shutdown_called.store(true, Ordering::SeqCst);
+    dead.release.notify_one();
+    assert!(
+        slot.install_and_notify(Arc::clone(&dead), &flags, &tx)
+            .await
+            .is_err()
+    );
+    assert!(slot.is_current(&conn2).await);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn was_cancelled_preserves_normal_history_after_stop_and_detects_stdin_timeout_exits() {
+    let flags = TurnFlags::default();
+    let t1 = flags.try_begin_turn().expect("begin T1");
+    assert_eq!(flags.finish_turn(t1), Some(false));
+    let t2 = flags.try_begin_turn().expect("begin T2");
+    flags.mark_stopped();
+    assert!(
+        !flags.was_cancelled(t1),
+        "stop() 不得把已正常结束的历史轮次覆盖为 cancelled"
+    );
+    assert!(
+        flags.was_cancelled(t2),
+        "stop() 命中在途轮次须记录 cancelled"
+    );
+    assert!(!flags.was_cancelled(0));
+
+    assert!(is_channel_exit_detail("等待子进程输入管道锁超时"));
+    assert!(is_channel_exit_detail("写入子进程输入管道超时"));
+
+    // spawn_cancel_grace 在超时时回调，并在正常收尾时零延迟跳过回调。
+    let fired = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(TurnFlags::default());
+    let g1 = state.try_begin_turn().expect("g1");
+    let done = Arc::new(Notify::new());
+    spawn_cancel_grace(Arc::clone(&state), |s| s, g1, Duration::from_millis(20), {
+        let fired = Arc::clone(&fired);
+        let done = Arc::clone(&done);
+        move |s, turn_gen| async move {
+            fired.store(true, Ordering::SeqCst);
+            let _ = s.finish_turn(turn_gen);
+            done.notify_one();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), done.notified())
+        .await
+        .expect("看门狗超时应触发回调");
+    assert!(fired.load(Ordering::SeqCst));
 }

@@ -18,7 +18,7 @@ fn lcs_distance(a: &[u32], b: &[u32]) -> usize {
 fn distant_edits_in_large_file_emit_compact_multi_hunk_diff_instead_of_fake_mass_delete() {
     let mut old_lines: Vec<String> = (1..=600).map(|i| format!("line_{i} = {i}")).collect();
     let mut new_lines = old_lines.clone();
-    // 顶部与底部相隔 500+ 行各改几行，模拟 mrope.py / paddleocr_vl.py 真实编辑。
+    // 顶部与底部相隔 500+ 行各改几行，模拟大文件远距多点编辑。
     new_lines[10] = "line_11 = 11_updated".to_string();
     new_lines.insert(11, "extra_top = True".to_string());
     new_lines[550] = "line_550 = 550_updated".to_string();
@@ -28,7 +28,7 @@ fn distant_edits_in_large_file_emit_compact_multi_hunk_diff_instead_of_fake_mass
     new_lines.push(String::new());
 
     let diff = format_text_diff(
-        "vllm/model_executor/layers/rotary_embedding/mrope.py",
+        "src/core/parser/tokenizer.py",
         Some(&old_lines.join("\n")),
         Some(&new_lines.join("\n")),
     )
@@ -187,4 +187,53 @@ fn format_text_diff_distinguishes_none_from_empty_text_and_claude_result_diff_is
     .expect("NotebookEdit delete diff");
     assert!(nb_diff.starts_with("--- a/analysis.ipynb\n+++ b/analysis.ipynb\n"));
     assert!(!nb_diff.contains("/dev/null"));
+}
+
+#[test]
+fn respects_48k_guard_for_huge_single_lines_and_detects_crlf_and_trailing_newline_changes() {
+    // 1) 单行超大文本（新建与修改）均严格受 48 KiB 护栏约束。
+    let huge_old = "a".repeat(120 * 1024);
+    let huge_new = "b".repeat(120 * 1024);
+    let created = format_text_diff("bundle.min.js", None, Some(&huge_new)).expect("create diff");
+    assert!(created.len() <= MAX_DIFF_BYTES, "len={}", created.len());
+    let edited =
+        format_text_diff("bundle.min.js", Some(&huge_old), Some(&huge_new)).expect("edit diff");
+    assert!(edited.len() <= MAX_DIFF_BYTES, "len={}", edited.len());
+    assert!(edited.contains("\n-") && edited.contains("\n+"));
+
+    // 2) 多 hunk 耗尽预算后剩余不足 1 KiB 时，half_bytes 不得翻倍撑破 48 KiB 护栏。
+    let old_lines: Vec<String> = (0..1200).map(|i| format!("same_{i}")).collect();
+    let mut new_lines = old_lines.clone();
+    new_lines[0] = "x".repeat(47 * 1024);
+    new_lines[1199] = "y".repeat(4 * 1024);
+    let multi = format_text_diff(
+        "multi.txt",
+        Some(&old_lines.join("\n")),
+        Some(&new_lines.join("\n")),
+    )
+    .expect("multi diff");
+    assert!(multi.len() <= MAX_DIFF_BYTES, "len={}", multi.len());
+
+    // 3) CRLF -> LF 与尾换行变更不得误报 None / NoChange。
+    let crlf = format_text_diff("win.txt", Some("a\r\nb\r\n"), Some("a\nb\n")).expect("crlf diff");
+    assert!(crlf.contains("-a\r\n") && crlf.contains("+a"));
+
+    let trail_rm =
+        format_text_diff("nl.txt", Some("a\nb\n"), Some("a\nb")).expect("trailing nl removed");
+    assert!(trail_rm.contains("No newline at end of file"));
+    let trail_add =
+        format_text_diff("nl.txt", Some("a\nb"), Some("a\nb\n")).expect("trailing nl added");
+    assert!(trail_add.contains("No newline at end of file"));
+
+    let crlf_res = serde_json::json!({
+        "type": "update",
+        "filePath": "win.txt",
+        "structuredPatch": [],
+        "originalFile": "a\r\n",
+        "content": "a\n"
+    });
+    assert!(matches!(
+        crate::diff_util::extract_claude_tool_result_diff(Some(&crlf_res), None, Some("win.txt")),
+        crate::diff_util::ClaudeToolResultDiff::Patch(_)
+    ));
 }

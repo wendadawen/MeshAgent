@@ -1,5 +1,6 @@
 use super::*;
 use crate::acp::models::{AcpModel, resolve_model};
+use crate::acp::permission::parse_permission_request;
 
 #[test]
 fn resolves_family_plus_effort_to_acp_model_id() {
@@ -24,6 +25,15 @@ fn resolves_family_plus_effort_to_acp_model_id() {
     assert_eq!(
         resolve_model("model-alpha", Some("low"), &models, false),
         Some(("model-alpha-high".into(), Some("low".into())))
+    );
+    // 传统模式对已带 `-effort` 后缀的模型 ID 切换 `effort` 时，必须优先切到目标档位而非被原 ID 短路。
+    assert_eq!(
+        resolve_model("model-alpha-high", Some("medium"), &models, false),
+        Some(("model-alpha-medium".into(), Some("medium".into())))
+    );
+    assert_eq!(
+        crate::acp::models::split_effort("Model-Alpha-XHIGH"),
+        ("Model-Alpha", Some("xhigh"))
     );
     assert_eq!(
         resolve_model("claude-sonnet-4", Some("high"), &models, false),
@@ -134,6 +144,28 @@ fn maps_acp_session_updates_and_permission_requests() {
             input_tokens: 29382,
             output_tokens: 217,
             total_tokens: 29599,
+            cache_read_tokens: 12215,
+            cache_creation_tokens: 0,
+            inferences: None,
+        })
+    );
+
+    // 含独立 thoughtTokens 的总计口径（raw_input + cached + output + thought == total）同样须还原总输入。
+    let with_thought_total = parse_prompt_usage(&json!({
+        "usage": {
+            "inputTokens": 17167,
+            "outputTokens": 217,
+            "cachedReadTokens": 12215,
+            "thoughtTokens": 141,
+            "totalTokens": 29740
+        }
+    }));
+    assert_eq!(
+        with_thought_total,
+        Some(TurnUsage {
+            input_tokens: 29382,
+            output_tokens: 217,
+            total_tokens: 29740,
             cache_read_tokens: 12215,
             cache_creation_tokens: 0,
             inferences: None,
@@ -400,7 +432,7 @@ fn resolves_acp_other_kind_into_specific_tool_names() {
         ),
         ("Run mcp_mesh_bg_mesh_bg_run", "mcp_mesh_bg_mesh_bg_run"),
         ("Run update_steps", "update_steps"),
-        ("Invoke `gongfeng:list_mrs`", "gongfeng:list_mrs"),
+        ("Invoke `github:list_prs`", "github:list_prs"),
         ("", "tool"),
         ("正在分析需求", "tool"),
     ] {
@@ -430,4 +462,52 @@ fn resolves_acp_other_kind_into_specific_tool_names() {
         "toolCall": { "kind": "other", "title": "Run mcp_browser_browser_navigate" }
     }));
     assert_eq!(perm.tool_name, "mcp_browser_browser_navigate");
+
+    // explicit_name 泛型词（other/tool/unknown）必须跳过，继续回退到真实元数据或标题。
+    let generic_explicit = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-gen",
+                "kind": "other",
+                "name": "other",
+                "_meta": { "toolName": "unknown", "name": "read_file" },
+                "title": "Read README.md"
+            }
+        }),
+        false,
+    );
+    assert!(matches!(
+        generic_explicit.as_slice(),
+        [DriverEvent::ToolStarted { name, .. }] if name == "read_file"
+    ));
+
+    // 缺失 title 时，rawInput 回退摘要绝不可被误当作工具名；审批卡同时复用该摘要展示给用户。
+    let no_title_tool = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-notitle",
+                "kind": "other",
+                "rawInput": { "path": "src/main.rs" }
+            }
+        }),
+        false,
+    );
+    assert!(matches!(
+        no_title_tool.as_slice(),
+        [DriverEvent::ToolStarted { name, input_summary, .. }]
+            if name == "tool" && input_summary == "src/main.rs"
+    ));
+    let no_title_perm = parse_permission_request(&json!({
+        "toolCall": { "kind": "other", "rawInput": { "command": "mesh_bg_list" } }
+    }));
+    assert_eq!(no_title_perm.tool_name, "tool");
+    assert_eq!(no_title_perm.summary, "mesh_bg_list");
+
+    // 内置 mesh_team 工具名解析支持大小写无关归一化。
+    let upper_team = parse_permission_request(&json!({
+        "toolCall": { "kind": "other", "name": "MCP__MESH_TEAM__MESH_TEAM_SPAWN_CHILD" }
+    }));
+    assert_eq!(upper_team.tool_name, "mesh_team_spawn_child");
 }

@@ -1,26 +1,32 @@
 //! Claude Code 官方 `get_usage` 控制回包解析（`utilization` 为 0–100 百分比，零钥匙串）。
 
+use std::collections::{HashMap, HashSet};
+
 use mesh_protocol::{QuotaBucket, TurnUsage};
 use serde_json::Value;
 
 use crate::claude::dynamic::unwrap_control_payload;
 use crate::diff_util::{
-    ClaudeToolResultDiff, extract_claude_tool_result_diff, looks_like_unified_diff,
+    ClaudeToolResultDiff, extract_claude_edit_input_diff, extract_claude_edit_target_path,
+    extract_claude_tool_result_diff, is_claude_edit_tool_name, looks_like_unified_diff,
 };
 use crate::json_util::{join_content_text, str_field, text_part};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 pub(super) use crate::quota::parse_reset_timestamp;
-use crate::quota::{quota_bucket, slugify, used_to_remaining};
-
-const FIVE_HOUR_MINS: u64 = 300;
-const WEEK_MINS: u64 = 10_080;
+use crate::quota::{FIVE_HOUR_MINS, SEVEN_DAY_MINS, quota_bucket, slugify, used_to_remaining};
+use crate::traits::DriverEvent;
 
 /// Claude 官方限额窗口元信息单一真源（供 `usage.rs` 与 `quota.rs` 共用）。
 pub(super) const CLAUDE_WINDOW_META: &[(&str, &str, u64, &str)] = &[
     ("five_hour", "global", FIVE_HOUR_MINS, "5 小时"),
-    ("seven_day", "global", WEEK_MINS, "7 天"),
-    ("seven_day_sonnet", "sonnet", WEEK_MINS, "7 天 (Sonnet)"),
-    ("seven_day_opus", "opus", WEEK_MINS, "7 天 (Opus)"),
+    ("seven_day", "global", SEVEN_DAY_MINS, "7 天"),
+    (
+        "seven_day_sonnet",
+        "sonnet",
+        SEVEN_DAY_MINS,
+        "7 天 (Sonnet)",
+    ),
+    ("seven_day_opus", "opus", SEVEN_DAY_MINS, "7 天 (Opus)"),
 ];
 
 /// 解析合法非负有限利用率数值，过滤 `NaN` / `±inf` / 负数。
@@ -168,7 +174,7 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
             buckets.push(quota_bucket(
                 id,
                 scope,
-                Some(WEEK_MINS),
+                Some(SEVEN_DAY_MINS),
                 name,
                 Some(used_to_remaining(util)),
                 resets_at,
@@ -188,6 +194,101 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
 pub(super) struct PendingEditTool {
     pub target_path: Option<String>,
     pub fallback_diff: Option<String>,
+}
+
+impl PendingEditTool {
+    pub(super) fn from_tool_block(name: &str, block: &Value) -> Option<Self> {
+        if !is_claude_edit_tool_name(name) {
+            return None;
+        }
+        let input = block.get("input")?;
+        Some(Self {
+            target_path: extract_claude_edit_target_path(input),
+            fallback_diff: extract_claude_edit_input_diff(name, input),
+        })
+    }
+}
+
+/// 跟踪单轮已启动工具及编辑工具补丁映射，供 `ClaudeTurnParser` 映射 `tool_use` 与 `tool_result`。
+#[derive(Default)]
+pub(super) struct ClaudeToolTracker {
+    started_tools: HashSet<String>,
+    pending_edits: HashMap<String, PendingEditTool>,
+}
+
+impl ClaudeToolTracker {
+    pub(super) fn clear(&mut self) {
+        self.started_tools.clear();
+        self.pending_edits.clear();
+    }
+
+    pub(super) fn record_started(&mut self, block: &Value) -> Option<DriverEvent> {
+        let call_id = str_field(block, "id").unwrap_or("tool").to_string();
+        if !self.started_tools.insert(call_id.clone()) {
+            return None;
+        }
+        let name = str_field(block, "name").unwrap_or("tool").to_string();
+        if self.pending_edits.len() < 64
+            && let Some(edit) = PendingEditTool::from_tool_block(&name, block)
+        {
+            self.pending_edits.insert(call_id.clone(), edit);
+        }
+        let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
+        Some(DriverEvent::ToolStarted {
+            call_id,
+            name,
+            input_summary,
+        })
+    }
+
+    pub(super) fn collect_user_results(
+        &mut self,
+        msg: &Value,
+        on_boundary: impl FnOnce(),
+    ) -> Vec<DriverEvent> {
+        let Some(content) = msg
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let result_blocks: Vec<&Value> = content
+            .iter()
+            .filter(|b| str_field(b, "type") == Some("tool_result"))
+            .collect();
+        if result_blocks.is_empty() {
+            return Vec::new();
+        }
+        on_boundary();
+        let shared_top_result = msg.get("toolUseResult");
+        let mut top_result_consumed = false;
+        let synthetic_untracked = self.started_tools.is_empty() && result_blocks.len() == 1;
+        let mut out = Vec::with_capacity(result_blocks.len());
+        for block in result_blocks {
+            let call_id = str_field(block, "tool_use_id")
+                .unwrap_or("tool")
+                .to_string();
+            let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
+            let pending_edit = self.pending_edits.remove(&call_id);
+            let output = resolve_tool_result_output(
+                block,
+                &call_id,
+                ok,
+                pending_edit,
+                synthetic_untracked,
+                shared_top_result,
+                &mut top_result_consumed,
+            );
+            out.push(DriverEvent::ToolFinished {
+                call_id,
+                ok,
+                output_summary: output,
+                input_summary: None,
+            });
+        }
+        out
+    }
 }
 
 const CLAUDE_INPUT_KEYS: &[&str] = &[

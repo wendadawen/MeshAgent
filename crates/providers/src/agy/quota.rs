@@ -3,15 +3,14 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use chrono::DateTime;
 use serde_json::Value;
 
 use crate::agy::epoch_cache::{CacheAction, EpochTtlCache};
 use crate::agy::find_agy_bin;
 use crate::process::run_short;
 use crate::quota::{
-    fraction_to_remaining, logged_out_quota, now_epoch_ms, quota_bucket, slugify,
-    transient_quota_failure,
+    FIVE_HOUR_MINS, SEVEN_DAY_MINS, fraction_to_remaining, logged_out_quota, now_epoch_ms,
+    parse_reset_timestamp, quota_bucket, slugify, transient_quota_failure,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -167,13 +166,8 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                     .and_then(Value::as_f64)
                     .map(fraction_to_remaining)
             };
-            // 未触碰过的额度桶会上报 Unix Epoch（<= 0），置空避免前端显示 1970 年重置时间。
-            let resets_at = item
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis())
-                .filter(|&ms| ms > 0);
+            // 未触碰过的额度桶会上报 Unix Epoch（<= 0），由公共解析器过滤避免前端显示 1970 年重置时间。
+            let resets_at = parse_reset_timestamp(item.get("reset_time"));
             let detail = disabled.then(|| "受周额度限制，暂不适用".to_owned());
             buckets.push(quota_bucket(
                 bucket_id,
@@ -224,14 +218,14 @@ fn normalize_window(
     name: Option<&str>,
 ) -> (&'static str, Option<u64>, &'static str) {
     match window.unwrap_or("").to_ascii_lowercase().as_str() {
-        "5h" => ("5h", Some(300), "5 小时"),
-        "weekly" | "7d" => ("7d", Some(10_080), "7 天"),
+        "5h" => ("5h", Some(FIVE_HOUR_MINS), "5 小时"),
+        "weekly" | "7d" => ("7d", Some(SEVEN_DAY_MINS), "7 天"),
         _ => {
             let n = name.unwrap_or("").to_ascii_lowercase();
             if n.contains("five") || n.contains("5") {
-                ("5h", Some(300), "5 小时")
+                ("5h", Some(FIVE_HOUR_MINS), "5 小时")
             } else if n.contains("week") {
-                ("7d", Some(10_080), "7 天")
+                ("7d", Some(SEVEN_DAY_MINS), "7 天")
             } else {
                 ("window", None, "窗口")
             }

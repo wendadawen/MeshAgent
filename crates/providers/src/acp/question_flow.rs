@@ -10,7 +10,7 @@ use crate::acp::elicitation::{
     ElicitationEnvelope, ParsedElicitation, elicitation_cancel_response,
     encode_interaction_outcome, parse_elicitation_request, parse_interaction_question,
 };
-use crate::acp::map::cancelled_outcome;
+use crate::acp::permission::cancelled_outcome;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::{DriverEvent, ProviderError};
 

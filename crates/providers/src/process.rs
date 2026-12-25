@@ -1,6 +1,7 @@
 //! OS 子进程基础设施：可执行文件探测、运行期环境整理、短命令执行与常驻子进程拉起。
 
-use mesh_execution::agent_search_path;
+use mesh_execution::{agent_search_path, find_binary_in_path};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -46,42 +47,138 @@ pub(crate) struct CommandOutput {
     pub stderr: String,
 }
 
-/// 按“显式环境变量覆盖 → 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
-pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let extensions = std::env::var("PATHEXT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
-    let resolve = |candidate: PathBuf| {
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        for ext in extensions
-            .split(';')
-            .map(str::trim)
-            .filter(|e| e.starts_with('.'))
-        {
-            let mut path = candidate.clone().into_os_string();
-            path.push(ext);
-            let path = PathBuf::from(path);
-            if is_executable(&path) {
-                return Some(path);
+#[cfg(any(windows, test))]
+const WINDOWS_EXEC_EXTS: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
+
+#[cfg(any(windows, test))]
+fn is_windows_exec_ext(ext: &str) -> bool {
+    let trimmed = ext.trim().trim_start_matches('.');
+    WINDOWS_EXEC_EXTS
+        .iter()
+        .any(|allowed| trimmed.eq_ignore_ascii_case(&allowed[1..]))
+}
+
+#[cfg(any(windows, test))]
+fn has_allowed_windows_exec_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_windows_exec_ext)
+}
+
+#[cfg(any(windows, test))]
+fn windows_exec_extensions(pathext: Option<&str>) -> Vec<String> {
+    let mut exts = Vec::new();
+    if let Some(raw) = pathext {
+        for item in raw.split(';').map(str::trim) {
+            if item.starts_with('.')
+                && is_windows_exec_ext(item)
+                && !exts.iter().any(|e: &String| e.eq_ignore_ascii_case(item))
+            {
+                exts.push(item.to_ascii_lowercase());
             }
         }
-        None
-    };
-    if let Some(path) = env_override
-        .and_then(std::env::var_os)
-        .map(PathBuf::from)
-        .and_then(resolve)
-    {
-        return Some(path);
     }
-    let path_var = agent_search_path()?;
+    for &fallback in WINDOWS_EXEC_EXTS {
+        if !exts.iter().any(|e| e.eq_ignore_ascii_case(fallback)) {
+            exts.push(fallback.to_owned());
+        }
+    }
+    exts
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_candidate(
+    candidate: &Path,
+    extensions: &[String],
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    // 跳过无扩展名或非可执行后缀的 shim（如 npm 生成的 POSIX sh 包装），仅匹配 .exe/.cmd/.bat/.com。
+    if has_allowed_windows_exec_ext(candidate) && is_file(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    for ext in extensions {
+        let mut path = candidate.as_os_str().to_os_string();
+        path.push(ext);
+        let path = PathBuf::from(path);
+        if is_file(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_in_agent_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        find_binary_in_path(name, search_path)
+    }
+    #[cfg(windows)]
+    {
+        if let Some(hit) = find_binary_in_path(name, search_path)
+            && has_allowed_windows_exec_ext(&hit)
+        {
+            return Some(hit);
+        }
+        // Windows 下严格仅认 `.com/.exe/.bat/.cmd`，防止宿主机 PATHEXT 将 `.js`/`.vbs` 排在前面导致误选。
+        let extensions = windows_exec_extensions(std::env::var("PATHEXT").ok().as_deref());
+        let candidate = Path::new(name);
+        let mut comps = candidate.components();
+        let is_bare_name = matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !is_bare_name {
+            return resolve_windows_candidate(candidate, &extensions, is_regular_file);
+        }
+        std::env::split_paths(search_path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .find_map(|dir| {
+                resolve_windows_candidate(&dir.join(name), &extensions, is_regular_file)
+            })
+    }
+}
+
+/// 按“显式环境变量覆盖（纯命令名走 PATH，含路径成分直查）→ 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
+pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = agent_search_path().unwrap_or_default();
+    if let Some(raw) = env_override.and_then(std::env::var_os)
+        && !raw.is_empty()
+    {
+        let resolved = match raw.to_str().map(str::trim) {
+            Some(name) if !name.is_empty() => find_in_agent_path(name, &path_var),
+            Some(_) => None,
+            None => {
+                let candidate = PathBuf::from(&raw);
+                #[cfg(windows)]
+                {
+                    let extensions =
+                        windows_exec_extensions(std::env::var("PATHEXT").ok().as_deref());
+                    resolve_windows_candidate(&candidate, &extensions, is_regular_file)
+                }
+                #[cfg(not(windows))]
+                {
+                    mesh_execution::is_executable(&candidate).then_some(candidate)
+                }
+            }
+        };
+        if let Some(path) = resolved {
+            return Some(path);
+        }
+    }
+    if path_var.is_empty() {
+        return None;
+    }
+    if let [only] = candidates {
+        return find_in_agent_path(only, &path_var);
+    }
     std::env::split_paths(&path_var)
-        .find_map(|dir| candidates.iter().find_map(|name| resolve(dir.join(name))))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            let single_dir = std::env::join_paths([dir]).ok()?;
+            candidates
+                .iter()
+                .find_map(|name| find_in_agent_path(name, &single_dir))
+        })
 }
 
 /// 清理嵌套标记变量，补充 `~/.local/bin` 到 `PATH`，注入静默开关与额外环境变量。
@@ -112,26 +209,20 @@ pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Optio
 /// 短命令子进程取消回收护栏：外层超时或 Future 被提前 `drop` 时仍回收整棵子进程树。
 struct ShortChildGuard {
     child: Option<Child>,
-    children: Option<mesh_execution::Children>,
 }
 
 impl ShortChildGuard {
     fn new(child: Child) -> Self {
-        Self {
-            child: Some(child),
-            children: None,
-        }
+        Self { child: Some(child) }
     }
 
     fn disarm(&mut self) {
         self.child = None;
-        self.children = None;
     }
 
     async fn terminate(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let children = self.children.take();
-            mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
+            mesh_execution::terminate(&mut child).await;
         }
     }
 }
@@ -141,10 +232,9 @@ impl Drop for ShortChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let children = self.children.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                mesh_execution::terminate_with_turn(&mut child, children.as_ref()).await;
+                mesh_execution::terminate(&mut child).await;
             });
         } else {
             if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
@@ -155,8 +245,8 @@ impl Drop for ShortChildGuard {
     }
 }
 
-/// 执行带超时的短命令（如 `--version` / `models` / `auth status`），独立进程组隔离，
-/// 内联 `try_join!` 读流并在超时或外层取消时完整回收整棵子进程树。
+/// 执行带超时的短命令（如 `--version` / `models` / `auth status`），独立进程组隔离；
+/// 先读完 stdout/stderr EOF 再 `wait()`，确保孙进程滞留管道超时时 `child.id()` 仍有效并整树回收。
 pub(crate) async fn run_short(
     bin: &Path,
     args: &[&str],
@@ -171,26 +261,21 @@ pub(crate) async fn run_short(
     let mut child = cmd
         .spawn()
         .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))?;
-    let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let mut guard = ShortChildGuard::new(child);
 
     let deadline = tokio::time::Instant::now() + time_limit;
-    guard.children = tokio::time::timeout_at(deadline, mesh_execution::Children::capture(pid))
-        .await
-        .ok()
-        .flatten();
-
     let wait_all = async {
+        let (stdout, stderr) = tokio::try_join!(
+            read_optional(stdout_pipe, CAPTURE_LIMIT),
+            read_optional(stderr_pipe, CAPTURE_LIMIT),
+        )?;
         let Some(child_ref) = guard.child.as_mut() else {
             return Err(std::io::Error::other("短命令子进程句柄丢失"));
         };
-        tokio::try_join!(
-            child_ref.wait(),
-            read_optional(stdout_pipe, CAPTURE_LIMIT),
-            read_optional(stderr_pipe, CAPTURE_LIMIT),
-        )
+        let status = child_ref.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
     };
     let (status, stdout, stderr) = match tokio::time::timeout_at(deadline, wait_all).await {
         Ok(Ok(triple)) => {
@@ -304,22 +389,9 @@ fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+#[cfg(windows)]
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -346,8 +418,6 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-pub(crate) use crate::redact::redact_mcp_secrets;
-
 /// 仅当前用户可读（`0o600`）的临时文件句柄，随 `Drop` 自动清理，避免密钥经命令行 `argv` 暴露。
 pub(crate) struct PrivateTempFile {
     path: PathBuf,
@@ -368,6 +438,7 @@ impl PrivateTempFile {
             .open(&path)
             .map_err(|err| ProviderError::Process(format!("创建私有临时配置文件失败: {err}")))?;
         if let Err(err) = file.write_all(contents.as_bytes()) {
+            drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(ProviderError::Process(format!(
                 "写入私有临时配置文件失败: {err}"
@@ -455,5 +526,38 @@ mod tests {
             envs.iter()
                 .any(|(k, v)| k == "CUSTOM_FLAG" && v.as_deref() == Some("1"))
         );
+    }
+
+    #[test]
+    fn windows_find_binary_prefers_exec_exts_over_extensionless_shims() {
+        let exts = windows_exec_extensions(Some(".COM;.EXE;.BAT;.CMD;.JS;.VBS"));
+        assert_eq!(exts, vec![".com", ".exe", ".bat", ".cmd"]);
+        // 无扩展名 npm POSIX shim 必须跳过，命中同目录 .cmd/.bat/.exe。
+        let picked = resolve_windows_candidate(Path::new("/npm/claude"), &exts, |p| {
+            matches!(p.to_str(), Some("/npm/claude" | "/npm/claude.cmd"))
+        });
+        assert_eq!(picked, Some(PathBuf::from("/npm/claude.cmd")));
+        let explicit = resolve_windows_candidate(Path::new("/bin/agy.EXE"), &exts, |p| {
+            p == Path::new("/bin/agy.EXE")
+        });
+        assert_eq!(explicit, Some(PathBuf::from("/bin/agy.EXE")));
+        let bat = resolve_windows_candidate(Path::new("/tools/codex"), &exts, |p| {
+            p == Path::new("/tools/codex.bat")
+        });
+        assert_eq!(bat, Some(PathBuf::from("/tools/codex.bat")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_agent_path_resolves_bare_command_name_via_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mesh-proc-find-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let bin = dir.join("fake-agent-cli");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let search = std::env::join_paths([&dir]).expect("join_paths");
+        assert_eq!(find_in_agent_path("fake-agent-cli", &search), Some(bin));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

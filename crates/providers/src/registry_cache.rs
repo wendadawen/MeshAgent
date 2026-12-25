@@ -212,11 +212,57 @@ pub(crate) fn write_disk_cache_atomic(
         let mut file = opts.open(&tmp_path)?;
         file.write_all(&payload)?;
         file.sync_all()?;
-        std::fs::rename(&tmp_path, path)?;
+        drop(file);
+        replace_file(&tmp_path, path)?;
         Ok(())
     })();
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+/// 跨平台替换目标缓存文件：Unix 直接原子 `rename`；Windows 目标已存在普通文件时备份替换，失败回滚不丢旧缓存。
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        match std::fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) && dst.is_file() =>
+            {
+                let Some(parent) = dst.parent() else {
+                    return Err(err);
+                };
+                let bak = parent.join(format!(
+                    ".provider-cache.{}.{}.bak",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ));
+                if std::fs::rename(dst, &bak).is_ok() {
+                    match std::fs::rename(src, dst) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&bak);
+                            Ok(())
+                        }
+                        Err(replace_err) => {
+                            let _ = std::fs::rename(&bak, dst);
+                            Err(replace_err)
+                        }
+                    }
+                } else {
+                    std::fs::remove_file(dst)?;
+                    std::fs::rename(src, dst)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
 }

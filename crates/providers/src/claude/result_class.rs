@@ -75,6 +75,13 @@ pub(super) fn classify_error_code(detail: &str) -> ErrorCode {
     ErrorCode::TurnFailed
 }
 
+fn with_failure_hint(default_msg: &str, hint: Option<&str>) -> String {
+    match hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) if detail != default_msg => format!("{default_msg}（{detail}）"),
+        _ => default_msg.to_owned(),
+    }
+}
+
 /// 完整解析 `result` 终态：识别 `api_error_status`、`terminal_reason`、`is_error` 与 `subtype`。
 pub(super) fn classify_result(msg: &Value) -> ResultClassification {
     let terminal_reason = str_field(msg, "terminal_reason").unwrap_or("").trim();
@@ -92,40 +99,49 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let user_errors = extract_user_facing_errors(msg);
-    let failure_hint = result_text.clone().or(user_errors);
+    let failure_hint = user_errors.or_else(|| result_text.clone());
 
-    if let Some(status) = msg.get("api_error_status").and_then(Value::as_u64) {
-        if status == 429 {
-            return ResultClassification {
-                is_error: true,
-                interrupted: false,
-                error_code: Some(ErrorCode::RateLimited),
-                message: Some(failure_hint.unwrap_or_else(|| {
-                    "请求过于频繁或已触发速率限制 (HTTP 429)，请稍后重试。".into()
-                })),
-            };
-        }
-        if status == 529 || status >= 500 {
-            let msg_text = failure_hint.unwrap_or_else(|| {
-                if status == 529 {
-                    "Claude 上游服务过载 (HTTP 529)，请稍后重试。".into()
-                } else {
-                    format!("Claude API 服务异常 (HTTP {status})，请稍后重试。")
-                }
-            });
-            return ResultClassification {
-                is_error: true,
-                interrupted: false,
-                error_code: Some(ErrorCode::AgentConnection),
-                message: Some(msg_text),
-            };
-        }
+    if let Some(status) = msg.get("api_error_status").and_then(Value::as_u64)
+        && status >= 400
+    {
+        let (code, fallback) = match status {
+            429 => (
+                ErrorCode::RateLimited,
+                "请求过于频繁或已触发速率限制 (HTTP 429)，请稍后重试。".to_owned(),
+            ),
+            401 | 403 => (
+                ErrorCode::AgentConnection,
+                format!("Claude 认证或权限校验失败 (HTTP {status})，请检查登录状态。"),
+            ),
+            529 => (
+                ErrorCode::AgentConnection,
+                "Claude 上游服务过载 (HTTP 529)，请稍后重试。".to_owned(),
+            ),
+            500.. => (
+                ErrorCode::AgentConnection,
+                format!("Claude API 服务异常 (HTTP {status})，请稍后重试。"),
+            ),
+            _ => (
+                ErrorCode::TurnFailed,
+                format!("Claude API 请求失败 (HTTP {status})。"),
+            ),
+        };
+        return ResultClassification {
+            is_error: true,
+            interrupted: false,
+            error_code: Some(code),
+            message: Some(failure_hint.unwrap_or(fallback)),
+        };
     }
 
+    let hint_ref = failure_hint.as_deref();
     let terminal_err = match terminal_reason {
         "prompt_too_long" => Some((
             ErrorCode::TurnFailed,
-            "上下文已超出模型窗口限制，请执行 /compact 或新建会话。".to_owned(),
+            with_failure_hint(
+                "上下文已超出模型窗口限制，请执行 /compact 或新建会话。",
+                hint_ref,
+            ),
         )),
         "blocking_limit" => {
             if let Some(ref hint) = failure_hint
@@ -135,29 +151,44 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
             } else {
                 Some((
                     ErrorCode::TurnFailed,
-                    "上下文已触及阻塞上限，请执行 /compact 或新建会话。".to_owned(),
+                    with_failure_hint(
+                        "上下文已触及阻塞上限，请执行 /compact 或新建会话。",
+                        hint_ref,
+                    ),
                 ))
             }
         }
         "rapid_refill_breaker" => Some((
             ErrorCode::TurnFailed,
-            "压缩后上下文增长过快，已中止本轮，请新建会话或精简输入。".to_owned(),
+            with_failure_hint(
+                "压缩后上下文增长过快，已中止本轮，请新建会话或精简输入。",
+                hint_ref,
+            ),
         )),
-        "budget_exhausted" => Some((ErrorCode::TurnFailed, "本轮 token 预算已耗尽。".to_owned())),
+        "budget_exhausted" => Some((
+            ErrorCode::TurnFailed,
+            with_failure_hint("本轮 token 预算已耗尽。", hint_ref),
+        )),
         "malformed_tool_use_exhausted" => Some((
             ErrorCode::TurnFailed,
-            "模型连续生成无效工具调用，已中止本轮。".to_owned(),
+            with_failure_hint("模型连续生成无效工具调用，已中止本轮。", hint_ref),
         )),
         "structured_output_retry_exhausted" => Some((
             ErrorCode::TurnFailed,
-            "无法生成符合要求的结构化输出。".to_owned(),
+            with_failure_hint("无法生成符合要求的结构化输出。", hint_ref),
         )),
         "tool_deferred_unavailable" => Some((
             ErrorCode::TurnFailed,
-            "延迟工具已不可用，无法继续执行。".to_owned(),
+            with_failure_hint("延迟工具已不可用，无法继续执行。", hint_ref),
         )),
-        "turn_setup_failed" => Some((ErrorCode::TurnFailed, "本轮初始化失败。".to_owned())),
-        "image_error" => Some((ErrorCode::TurnFailed, "会话中的图片无法处理。".to_owned())),
+        "turn_setup_failed" => Some((
+            ErrorCode::TurnFailed,
+            with_failure_hint("本轮初始化失败。", hint_ref),
+        )),
+        "image_error" => Some((
+            ErrorCode::TurnFailed,
+            with_failure_hint("会话中的图片无法处理。", hint_ref),
+        )),
         "model_error" => Some((
             ErrorCode::TurnFailed,
             failure_hint
@@ -222,5 +253,41 @@ mod tests {
             classify_error_code("API returned status 429"),
             ErrorCode::RateLimited
         );
+    }
+
+    #[test]
+    fn classifies_4xx_status_prefers_structured_errors_and_preserves_hint() {
+        let auth_fail = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "api_error_status": 401,
+            "result": "fallback",
+            "errors": ["[ede_diagnostic] trace=1", "OAuth token expired"]
+        });
+        let cls_401 = classify_result(&auth_fail);
+        assert!(cls_401.is_error);
+        assert_eq!(cls_401.error_code, Some(ErrorCode::AgentConnection));
+        assert_eq!(cls_401.message.as_deref(), Some("OAuth token expired"));
+
+        let bad_req = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "api_error_status": 400
+        });
+        let cls_400 = classify_result(&bad_req);
+        assert!(cls_400.is_error);
+        assert_eq!(cls_400.error_code, Some(ErrorCode::TurnFailed));
+        assert!(cls_400.message.unwrap_or_default().contains("400"));
+
+        let img_err = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "terminal_reason": "image_error",
+            "errors": ["unsupported format"]
+        });
+        let cls_img = classify_result(&img_err);
+        assert!(cls_img.is_error);
+        let msg = cls_img.message.unwrap_or_default();
+        assert!(msg.contains("图片无法处理") && msg.contains("unsupported format"));
     }
 }

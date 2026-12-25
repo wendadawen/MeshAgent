@@ -16,7 +16,7 @@ use crate::auto_compact::auto_compact_spec;
 pub(crate) use crate::conn_slot::{
     ConnClosed, ConnSlot, DetachedConn, LiveProcess, on_conn_closed,
 };
-use crate::process::redact_mcp_secrets;
+use crate::redact::redact_mcp_secrets;
 use crate::traits::{DriverEvent, ProviderError};
 
 /// `stop()` / `interrupt()` 排空待决审批/提问回调的有界超时。
@@ -38,12 +38,14 @@ pub(crate) fn redacted_error(
     ErrorPayload::new(code, redact_mcp_secrets(detail, mcp_servers))
 }
 
-/// 判断错误说明是否明确来自子进程退出、管道断开或单行超限断流（非超时与远端业务拒绝）。
+/// 判断错误说明是否明确来自子进程退出、管道断开、stdin 锁/写超时熔断或单行超限断流（非远端业务拒绝）。
 pub(crate) fn is_channel_exit_detail(detail: &str) -> bool {
     [
         "底层常驻进程",
         "底层子进程通道已关闭",
         "底层子进程输入管道已关闭",
+        "等待子进程输入管道锁超时",
+        "写入子进程输入管道超时",
         "写入子进程失败",
         "JSON-RPC 等待响应时通道断开",
         "JSON-RPC 通道已关闭",
@@ -292,11 +294,12 @@ impl TurnFlags {
     }
 
     /// 查询指定 `turn_gen` 是否曾被 `mark_cancelled` 或 `mark_stopped` 取消；正常 `finish_turn` 返回 `false`。
+    /// 停机时 `mark_stopped()` 已为在途轮次置位，此处严格查历史位图，避免 `stop()` 覆盖已正常结束的历史轮次。
     pub(crate) fn was_cancelled(&self, turn_gen: u64) -> bool {
-        let state = self.snapshot();
-        if state.stopped {
-            return true;
+        if turn_gen == 0 {
+            return false;
         }
+        let state = self.snapshot();
         let Some(age) = state.generation.checked_sub(turn_gen) else {
             return false;
         };
@@ -350,10 +353,13 @@ impl TurnFlags {
     }
 
     pub(crate) async fn wait_cancelled(&self, turn_gen: u64) {
-        let notified = self.cancel_signal.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.running(turn_gen) {
+        loop {
+            let notified = self.cancel_signal.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.running(turn_gen) {
+                return;
+            }
             notified.await;
         }
     }
@@ -462,6 +468,28 @@ impl<T> PendingMap<T> {
     pub(crate) async fn is_empty(&self) -> bool {
         self.items.lock().await.is_empty()
     }
+}
+
+/// 启动后台取消宽限期看门狗：等待 `turn_gen` 在 `grace` 内正常收敛，超时仍滞留同轮次时触发强停兜底回调。
+pub(crate) fn spawn_cancel_grace<S, Fut>(
+    state: std::sync::Arc<S>,
+    flags_of: fn(&S) -> &TurnFlags,
+    turn_gen: u64,
+    grace: Duration,
+    on_timeout: impl FnOnce(std::sync::Arc<S>, u64) -> Fut + Send + 'static,
+) where
+    S: Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if tokio::time::timeout(grace, flags_of(&state).wait_finished(turn_gen))
+            .await
+            .is_err()
+            && flags_of(&state).current() == Some(turn_gen)
+        {
+            on_timeout(state, turn_gen).await;
+        }
+    });
 }
 
 #[cfg(test)]

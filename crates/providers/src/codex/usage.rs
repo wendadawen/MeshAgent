@@ -67,9 +67,8 @@ impl CodexUsageTracker {
         let last = self.turn_last.take();
         if let (Some(base), Some(fin)) = (start, end) {
             let diff = sub_usage(&fin, &base);
-            if diff.total_tokens > 0 {
-                return Some(diff);
-            }
+            // 已有前后累计 total 基线时，差值为 0 说明本轮真实零消耗，严禁回退重复计入上一轮 last。
+            return (diff.total_tokens > 0).then_some(diff);
         }
         last
     }
@@ -199,5 +198,24 @@ mod tests {
                 inferences: None,
             })
         );
+    }
+
+    #[test]
+    fn zero_token_turn_with_unchanged_total_does_not_recount_previous_last() {
+        let mut tracker = CodexUsageTracker::default();
+        tracker.observe_idle(&json!({
+            "tokenUsage": {
+                "total": { "inputTokens": 10000, "cachedInputTokens": 8000, "outputTokens": 500, "totalTokens": 10500 }
+            }
+        }));
+        tracker.begin_turn();
+        // 本轮未新增消耗，仅收到重复的旧 total 与上轮 last。
+        tracker.observe_turn(&json!({
+            "tokenUsage": {
+                "total": { "inputTokens": 10000, "cachedInputTokens": 8000, "outputTokens": 500, "totalTokens": 10500 },
+                "last": { "inputTokens": 2000, "cachedInputTokens": 1500, "outputTokens": 200, "totalTokens": 2200 }
+            }
+        }));
+        assert_eq!(tracker.finish_turn(), None);
     }
 }

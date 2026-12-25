@@ -5,7 +5,7 @@ use mesh_protocol::{ModelInfo, PermissionMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::codex::tools::{map_tool_completed, map_tool_started};
+use crate::codex::tools::map_tool_started;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::question::{ParsedQuestionSet, parse_question_or_prompt, parse_structured_questions};
 use crate::traits::{DriverEvent, TurnInput};
@@ -78,7 +78,8 @@ pub(crate) fn build_thread_params(
             "sandbox": SANDBOX_MODE,
         }),
     };
-    if !model.trim().is_empty() && model != "default" {
+    let model = model.trim();
+    if !model.is_empty() && !model.eq_ignore_ascii_case("default") {
         params["model"] = Value::String(model.to_string());
     }
     if fast {
@@ -123,6 +124,7 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             .get("id")
             .or_else(|| item.get("model"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|id| !id.is_empty())
         else {
             continue;
@@ -130,9 +132,7 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
         if id.to_ascii_lowercase().starts_with("gpt-image-") {
             continue;
         }
-        let label = str_field(item, "displayName")
-            .filter(|label| !label.is_empty())
-            .unwrap_or(id);
+        let label = trimmed_field(item, "displayName").unwrap_or(id);
         let efforts: Vec<String> = item
             .get("supportedReasoningEfforts")
             .and_then(Value::as_array)
@@ -141,12 +141,14 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
                     .filter_map(|e| {
                         str_field(e, "reasoningEffort")
                             .or_else(|| e.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_string)
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let default_effort = str_field(item, "defaultReasoningEffort")
+        let default_effort = trimmed_field(item, "defaultReasoningEffort")
             .map(str::to_string)
             .or_else(|| efforts.first().cloned());
         let supports_image = item
@@ -192,20 +194,25 @@ fn item_supports_fast(item: &Value) -> bool {
 pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent> {
     match method {
         "item/started" => map_tool_started(params),
-        "item/completed" => map_tool_completed(params),
         "thread/tokenUsage/updated" => map_token_usage(params).into_iter().collect(),
         _ => Vec::new(),
     }
 }
 
+fn trimmed_field<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    str_field(params, key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<ParsedCodexApproval> {
     match method {
         "item/commandExecution/requestApproval" => {
-            let cmd = str_field(params, "command")
-                .or_else(|| str_field(params, "parsedCmd"))
+            let cmd = trimmed_field(params, "command")
+                .or_else(|| trimmed_field(params, "parsedCmd"))
                 .unwrap_or("执行命令");
-            let detail =
-                str_field(params, "reason").map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
+            let detail = trimmed_field(params, "reason")
+                .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
             Some(ParsedCodexApproval {
                 tool_name: "shell".into(),
                 summary: truncate_chars(cmd, TOOL_PAYLOAD_GUARD_CHARS),
@@ -213,9 +220,9 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
             })
         }
         "item/fileChange/requestApproval" => {
-            let detail =
-                str_field(params, "reason").map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
-            let summary = str_field(params, "grantRoot")
+            let detail = trimmed_field(params, "reason")
+                .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
+            let summary = trimmed_field(params, "grantRoot")
                 .map(|root| format!("修改文件 ({root})"))
                 .unwrap_or_else(|| "修改项目文件".into());
             Some(ParsedCodexApproval {

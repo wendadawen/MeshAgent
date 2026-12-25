@@ -3,7 +3,7 @@
 use mesh_protocol::ApprovalDecision;
 use serde_json::{Value, json};
 
-use crate::acp::map::extract_tool_content_text;
+use crate::acp::map::{extract_tool_content_text, extract_tool_input_summary};
 use crate::json_util::str_field;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 
@@ -26,12 +26,13 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
-    let summary = tool
+    let raw_title = tool
         .and_then(|t| t.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
+        .unwrap_or("");
+    let summary = tool
+        .and_then(extract_tool_input_summary)
         .unwrap_or_default();
     let detail = tool
         .and_then(extract_tool_content_text)
@@ -50,7 +51,8 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
     };
 
     let raw_input = tool.and_then(|t| t.get("rawInput"));
-    let tool_name = resolve_acp_tool_name(tool, kind, &summary, raw_input);
+    // 仅传原始 `title` 解析工具名，绝不把 `rawInput` / `locations` 回退摘要误当工具名。
+    let tool_name = resolve_acp_tool_name(tool, kind, raw_title, raw_input);
 
     ParsedPermission {
         tool_name,
@@ -100,37 +102,43 @@ const TOOL_TITLE_VERBS: &[&str] = &[
     "run", "call", "invoke", "use", "execute", "mcp", "tool", "mcp:", "tool:",
 ];
 
+fn is_generic_tool_name(name: &str) -> bool {
+    name.is_empty()
+        || name.eq_ignore_ascii_case("other")
+        || name.eq_ignore_ascii_case("tool")
+        || name.eq_ignore_ascii_case("unknown")
+}
+
 /// 单一真源解析 ACP 工具名（`tool_call` 展示与 `request_permission` 审批共用），绝不向外透传模糊 `"other"`。
 pub(super) fn resolve_acp_tool_name(
     tool: Option<&Value>,
     kind: &str,
-    summary: &str,
+    title: &str,
     raw_input: Option<&Value>,
 ) -> String {
-    let explicit_name = tool
-        .and_then(|t| {
-            str_field(t, "name")
-                .or_else(|| t.pointer("/_meta/toolName").and_then(Value::as_str))
-                .or_else(|| t.pointer("/_meta/name").and_then(Value::as_str))
-                .or_else(|| t.pointer("/_meta/mcp/toolName").and_then(Value::as_str))
-        })
+    let explicit_name = tool.and_then(|t| {
+        [
+            str_field(t, "name"),
+            t.pointer("/_meta/toolName").and_then(Value::as_str),
+            t.pointer("/_meta/name").and_then(Value::as_str),
+            t.pointer("/_meta/mcp/toolName").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
         .map(|s| s.trim().trim_matches(['`', '"', '\'']))
-        .filter(|s| !s.is_empty());
+        .find(|s| !is_generic_tool_name(s))
+    });
     if let Some(name) = explicit_name {
         return normalize_builtin_mcp_tool(name).unwrap_or(name).to_string();
     }
-    if let Some(builtin) = extract_builtin_tool_from_title(summary, raw_input) {
+    if let Some(builtin) = extract_builtin_tool_from_title(title, raw_input) {
         return builtin.to_string();
     }
     let clean_kind = kind.trim();
-    if !clean_kind.is_empty()
-        && !clean_kind.eq_ignore_ascii_case("other")
-        && !clean_kind.eq_ignore_ascii_case("tool")
-        && !clean_kind.eq_ignore_ascii_case("unknown")
-    {
+    if !is_generic_tool_name(clean_kind) {
         return clean_kind.to_string();
     }
-    if let Some(extracted) = extract_tool_token_from_title(summary) {
+    if let Some(extracted) = extract_tool_token_from_title(title) {
         return normalize_builtin_mcp_tool(extracted)
             .unwrap_or(extracted)
             .to_string();
@@ -148,9 +156,7 @@ fn extract_tool_token_from_title(summary: &str) -> Option<&str> {
         if TOOL_TITLE_VERBS.contains(&low.as_str()) {
             continue;
         }
-        if !low.eq("other")
-            && !low.eq("tool")
-            && !low.eq("unknown")
+        if !is_generic_tool_name(tok)
             && tok
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.' | b'/'))
@@ -175,17 +181,17 @@ fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
     let clean = token
         .trim()
         .trim_matches(['`', '"', '\'', ':', ',', ';', '(', ')']);
-    let team = clean
+    let low = clean.to_ascii_lowercase();
+    let team = low
         .strip_prefix("mcp__mesh_team__")
-        .or_else(|| clean.strip_prefix("mcp_mesh_team_"))
-        .or_else(|| clean.strip_prefix("mesh_team:"))
-        .or_else(|| clean.strip_prefix("mesh_team/"))
-        .or_else(|| clean.strip_prefix("mesh_team."))
-        .unwrap_or(clean);
+        .or_else(|| low.strip_prefix("mcp_mesh_team_"))
+        .or_else(|| low.strip_prefix("mesh_team:"))
+        .or_else(|| low.strip_prefix("mesh_team/"))
+        .or_else(|| low.strip_prefix("mesh_team."))
+        .unwrap_or(&low);
     if let Some(&hit) = BUILTIN_TEAM_TOOLS.iter().find(|&&t| t == team) {
         return Some(hit);
     }
-    let low = clean.to_ascii_lowercase();
     let bg = low
         .strip_prefix("mcp__mesh_bg__")
         .or_else(|| low.strip_prefix("mcp_mesh_bg_"))

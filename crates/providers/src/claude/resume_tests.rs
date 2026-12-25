@@ -2,6 +2,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 
+use uuid::Uuid;
+
 use super::*;
 
 #[test]
