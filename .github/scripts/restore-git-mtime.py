@@ -2,7 +2,7 @@
 """将 Git 跟踪文件的 mtime 还原为最后一次修改该文件的提交时间。
 
 用途：GitHub Actions 每次 checkout 会把所有源码 mtime 设为当前时间，导致 Cargo 误判
-工作区 crate 全部过期。配合 `Swatinem/rust-cache` 的 `cache-workspace-crates: true`，
+工作区 crate 全部过期。配合 `actions/cache@v4` 缓存 `target/` 编译产物，
 还原稳定提交时间后未改动 crate 可直接命中编译缓存。
 """
 

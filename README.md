@@ -39,7 +39,7 @@ MeshAgent wraps the official CLIs you already authenticate with locally — **An
 Download the latest binaries from [GitHub Releases](https://github.com/wendadawen/MeshAgent/releases):
 
 - **macOS (`MeshAgent_*.dmg`)**: Drag `MeshAgent.app` to Applications. Launch the app, start the local Hub, and it pairs automatically. Supports signed in-app updates.
-- **Android (`MeshAgent-*.apk`)**: Install the APK, then scan the pairing QR code generated in desktop **Settings → Link → Pair New Device**.
+- **Android (`MeshAgent-*.apk`)**: Install the APK, then scan the pairing QR code generated in desktop **Settings → Link → Add New Link (Generate Pairing Code)**.
 
 ### 2. Install Local Agent CLIs (on your Hub machine)
 
@@ -55,11 +55,13 @@ Open **Settings → Agents** to detect installed versions, choose enabled models
 
 ### 3. Optional: Remote Access via Self-Hosted WSS Relay
 
-By default, clients prefer direct LAN connections and automatically fall back to your configured relay on mobile networks (4G/5G). Download the prebuilt `mesh-wss-relay` binary from [Releases](https://github.com/wendadawen/MeshAgent/releases), run it with `RELAY_TOKEN` behind your own HTTPS reverse proxy (Nginx / Caddy), and paste the resulting `wss://...` URL into **Settings → Network → Remote Relay URL**. See [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md) for details.
+By default, clients prefer direct LAN connections and automatically fall back to your configured relay on mobile networks (4G/5G). Download the prebuilt `mesh-wss-relay` binary from [Releases](https://github.com/wendadawen/MeshAgent/releases), run it with `RELAY_TOKEN` behind your own HTTPS reverse proxy (Nginx / Caddy), and paste the resulting `wss://...` URL into **Settings → Network → Relay URL**. See [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md) for details.
+
+> **Optional External Requests**: The built-in updater verifies all manifests and packages with Minisign and supports automatic fallback to public release mirrors (you can switch to direct downloads or disable automatic checks in Settings). The built-in browser MCP pulls `@playwright/mcp` on demand via `npx` when first enabled and can be disabled in Settings.
 
 ## Building from Source
 
-Requires **Rust ≥ 1.89** and **Node.js ≥ 22**:
+Requires **Rust ≥ 1.89** and **Node.js ≥ 22** (run `make help` for all targets):
 
 ```bash
 make install        # Install frontend and desktop dependencies
@@ -68,6 +70,8 @@ make fmt            # Format all Rust and frontend code
 make test-ui        # Run frontend format, typecheck, and unit tests
 make test           # Full verification suite (architecture guard, clippy, tests, builds)
 make build          # Build macOS MeshAgent.app into target/release/bundle/macos/
+make release        # Build macOS release bundle with signed updater artifacts
+make clean          # Clean all build caches and generated dist artifacts
 ```
 
 Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--data-dir` or `MESHAGENT_HOME`).

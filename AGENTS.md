@@ -21,7 +21,7 @@
 
 - **Rust Workspace 单向无环依赖**：
   - `crates/protocol`：零内部依赖，唯一数据契约源，自动导出前端 TypeScript 类型至 `clients/ui/src/protocol/generated/`。
-  - `crates/transport`：零内部依赖（含 `wss-relay` 盲转中继）。
+  - `crates/transport`：零内部依赖；子包 `crates/transport/wss-relay` 仅依赖 `transport`。
   - `crates/execution`：零内部依赖，负责 PATH 补全与子进程树回收。
   - `crates/providers`：仅依赖 `protocol`、`execution`。
   - `crates/connector`：仅依赖 `protocol`、`transport`。
@@ -29,11 +29,10 @@
   - `crates/server`：依赖 `protocol`、`transport`、`providers`、`execution`。
     - 内部严格三层单向：`[storage, workspace]`（互不依赖）→ `sessions` → `[team, gateway]`（互不依赖）。
   - `clients/desktop`、`clients/mobile`：仅依赖 `protocol`、`connector`、`updater`（严禁触碰 `transport` 或 `server` 内部实现）。
-- **前端 `clients/ui` 四层单向解耦**：
-  - `protocol/generated` → `bridge/interface.ts` → `state` → `components` / `views`。
-  - `components` 为纯展示组件（仅收 props，禁止引用 `state` 或 `bridge`）。
-  - `state` 与 `views` 严禁直接引用 Tauri 或原生 WebSocket。
-  - 样式仅允许 `styles/reset.css`、`styles/tokens.css` 与局部 `.module.css`，禁止硬编码颜色、任意像素与内联样式，`:hover` 与自定义滚动条必须包在 `@media (hover: hover)` 内。
+- **前端 `clients/ui` 分层单向解耦**：
+  - `protocol`（经 `protocol/index.ts` 统一导出 `generated/`）→ `lib`（零状态纯工具）→ `bridge/interface.ts` → `state`（内部无环）→ `components`（纯展示，禁引 `state`/`bridge`/`views`）/ `views`（禁运行时直引 `bridge` 或底层 `invoke`）。
+  - 除 `bridge/` 外严禁直接引用 Tauri、原生 WebSocket 或原生全局钩子。
+  - 样式仅允许 `styles/reset.css`、`styles/tokens.css` 与局部 `.module.css`，禁止硬编码颜色、字号 px 与内联样式，`:hover` 与自定义滚动条必须包在 `@media (hover: hover)` 内。
 
 ## 3. 验证流程
 
@@ -50,5 +49,5 @@
 
 - **单测禁起外部重进程**：单元测试仅用内存 SQLite 与本机回环；真实子进程测试集中在 `tests/e2e`（使用 `mock` 驱动）。
 - **禁止固定 `sleep` 同步**：一律使用显式事件/通道等待并加有界超时。
-- **控制单文件体量与类型安全**：格式化后任意代码文件（含测试与样式）总行数 ≤ 600 行；严禁生产 Rust 代码出现 `.unwrap()` / `.expect()` / `panic!()` / `unsafe` / `#[allow(clippy::too_many_arguments)]`；严禁 TS 出现 `any` / `@ts-ignore` / `@ts-expect-error`。
+- **控制单文件体量与类型安全**：格式化后任意代码文件（含测试与样式）总行数 ≤ 600 行；严禁生产 Rust 代码出现 `.unwrap()` / `.expect()` / `panic!()` / `todo!()` / `unimplemented!()` / `unsafe` / `#[allow(warnings | clippy::...)]`；严禁 TS 出现 `any` / `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`。
 - **保持仓库干净与小步提交**：一次 commit 聚焦一个独立小功能；不提交构建产物（`target/`、`dist/`、`node_modules/`、`*.db*`）、过程垃圾文档或个人隐私；不同分支的 worktree 使用独立 `target/`。

@@ -39,7 +39,7 @@ MeshAgent 直接复用你本机已登录的官方编程助手 CLI —— **Antig
 前往 [GitHub Releases](https://github.com/wendadawen/MeshAgent/releases) 下载对应安装包：
 
 - **macOS 桌面端（`MeshAgent_*.dmg`）**：拖入「应用程序」即可使用，启动本机 Hub 后自动完成配对，支持应用内签名自动更新。
-- **Android 手机端（`MeshAgent-*.apk`）**：安装后扫描桌面端「设置 → Link → 添加设备」生成的配对二维码即可接入同一 Hub。
+- **Android 手机端（`MeshAgent-*.apk`）**：安装后扫描桌面端「设置 → Link → 添加新 Link（生成配对码）」生成的配对二维码即可接入同一 Hub。
 
 ### 2. 准备本机 Agent CLI（Hub 侧）
 
@@ -55,11 +55,13 @@ MeshAgent 不接管你的账号或代理配置，按需安装并登录任意一�
 
 ### 3. 可选：外出 4G/5G 远程连接（自建 WSS 中继）
 
-网络模式默认「自动」：局域网内直连，离开局域网自动切换中继。从 [Releases](https://github.com/wendadawen/MeshAgent/releases) 下载 `mesh-wss-relay` 单文件，配置 `RELAY_TOKEN` 并用你自己的 Nginx / Caddy 挂上 HTTPS 反代，最后把 `wss://...` 地址填入桌面端「设置 → 网络 → 远程中继地址」保存即可。详见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
+网络模式默认「自动」：局域网内直连，离开局域网自动切换中继。从 [Releases](https://github.com/wendadawen/MeshAgent/releases) 下载 `mesh-wss-relay` 单文件，配置 `RELAY_TOKEN` 并用你自己的 Nginx / Caddy 挂上 HTTPS 反代，最后把 `wss://...` 地址填入桌面端「设置 → 网络 → 中继地址」保存即可。详见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
+
+> **可选外部请求说明**：内置更新器对所有清单与安装包执行 Minisign 验签，并支持自动回落公开镜像（可在设置中切换为直连或关闭自动检查）；内置浏览器 MCP 仅在首次启用时按需通过 `npx` 拉取 `@playwright/mcp`（可在设置中关闭）。
 
 ## 本地构建与开发
 
-需提前安装 **Rust ≥ 1.89** 与 **Node.js ≥ 22**：
+需提前安装 **Rust ≥ 1.89** 与 **Node.js ≥ 22**（完整命令说明见 `make help`）：
 
 ```bash
 make install        # 首次安装前端与桌面端依赖
@@ -68,6 +70,8 @@ make fmt            # 格式化全部 Rust 与前端代码
 make test-ui        # 前端格式、类型与单元测试
 make test           # 全量验收（架构守卫、Clippy、全量单测与 E2E、前后端构建）
 make build          # 打包本地 macOS 应用至 target/release/bundle/macos/
+make release        # 正式发版打包 macOS 安装包与自动更新签名
+make clean          # 清理全部编译缓存与前端构建产物
 ```
 
 Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `MESHAGENT_HOME` 自定义）。

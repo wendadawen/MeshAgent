@@ -49,6 +49,7 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           FORCE_MAC: ${{ inputs.force_mac }}
@@ -57,6 +58,10 @@ jobs:
         run: |
           version=$(sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
           test -n "$version" || { echo "无法从根 Cargo.toml 读取 [workspace.metadata.meshagent].version"; exit 1; }
+          printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' || {
+            echo "::error::根 Cargo.toml 版本号格式非法（必须符合 SemVer）: ${version}"
+            exit 1
+          }
 
           if [ "$REF_TYPE" = "tag" ]; then
             tag="$REF_NAME"
@@ -101,6 +106,16 @@ jobs:
             && has_asset "android-latest.json.sig"; then
             need_android="false"
           fi
+          # 非手动触发时若当前版本标签已存在，校验其指向提交与当前提交一致，防止未升版改动向旧标签补传新源码产物。
+          tag_sha=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | tail -n 1 | awk '{print $1}')
+          if [ -n "$tag_sha" ] && [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            if [ "$need_mac" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ]; then
+              echo "::error::标签 ${tag} 已指向历史提交 ${tag_sha}，与当前提交 ${GITHUB_SHA} 不一致；请先递增 Cargo.toml 版本号后再发版，或改用 workflow_dispatch 手动触发"
+              exit 1
+            fi
+            echo "标签 ${tag} 已指向提交 ${tag_sha} 且全平台产物齐全，跳过本次发版"
+          fi
+
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes
           fi
@@ -134,7 +149,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**') }}
+          key: rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/desktop/src-tauri/icons/**') }}
           restore-keys: |
             rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-mac-v1-
@@ -148,6 +163,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          MESHAGENT_GITHUB_REPO: ${{ github.repository }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
@@ -159,7 +175,7 @@ jobs:
           # 后台关闭 Spotlight 避免打包 DMG 时偶发卸载冲突，不阻塞主构建链路。
           (sudo -n mdutil -a -i off </dev/null >/dev/null 2>&1 || true) &
           npm --prefix clients ci
-          make release UI_BUILD_SCRIPT=bundle
+          make release UI_BUILD_SCRIPT=bundle RELEASE_CARGO_FLAGS=--locked
           test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
           ARTIFACT="target/release/bundle/macos/MeshAgent.app.tar.gz"
           test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
@@ -256,24 +272,32 @@ jobs:
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             NDK_DIR=$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
           fi
+          BUILD_TOOLS_DIR=$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
           missing=()
           [ -d "$SDK_ROOT/platform-tools" ] || missing+=("platform-tools")
           [ -d "$SDK_ROOT/platforms/android-34" ] || missing+=("platforms;android-34")
-          [ -d "$SDK_ROOT/build-tools/34.0.0" ] || missing+=("build-tools;34.0.0")
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            missing+=("build-tools;34.0.0")
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/34.0.0"
+          fi
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             missing+=("ndk;27.3.13750724")
             NDK_DIR="$SDK_ROOT/ndk/27.3.13750724"
           fi
-          if [ "${#missing[@]}" -gt 0 ]; then
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses > /dev/null || true
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            test -n "$SDKMANAGER" || { echo "::error::缺少 Android sdkmanager，无法安装 ${missing[*]}"; exit 1; }
             "$SDKMANAGER" "${missing[@]}"
           fi
-          echo "使用 Android NDK: $NDK_DIR"
+          echo "使用 Android NDK: $NDK_DIR；Build-Tools: $BUILD_TOOLS_DIR"
           {
             echo "ANDROID_HOME=$SDK_ROOT"
             echo "ANDROID_SDK_ROOT=$SDK_ROOT"
             echo "NDK_HOME=$NDK_DIR"
+            echo "ANDROID_BUILD_TOOLS=$BUILD_TOOLS_DIR"
           } >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
       - uses: actions/cache@v4
@@ -282,7 +306,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
           restore-keys: |
             rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-android-v1-
@@ -305,6 +329,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          MESHAGENT_GITHUB_REPO: ${{ github.repository }}
           MESH_SKIP_GRADLE_RUST_BUILD: "1"
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -346,7 +371,7 @@ jobs:
           s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
 
           for attempt in 1 2; do
-            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}"; then
+            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}" -- --locked; then
               break
             fi
             [ "$attempt" -eq 2 ] && exit 1
@@ -358,7 +383,9 @@ jobs:
             exit 1
           }
 
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)}"
+          [ -n "$BUILD_TOOLS" ] && [ -d "$BUILD_TOOLS" ] || BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          test -x "$BUILD_TOOLS/zipalign" && test -x "$BUILD_TOOLS/apksigner"
           RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" 2>/dev/null | sort | head -n 1)
           [ -n "$RAW_APK" ] || RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | sort | head -n 1)
           test -f "$RAW_APK"
@@ -391,7 +418,7 @@ jobs:
               sha256: process.argv[4], size: Number(process.argv[5]), published_at: new Date().toISOString(),
             }, null, 2) + "\n");
           ' "$VERSION" "$TAG" "$APK_URL" "$APK_SHA256" "$APK_SIZE" "$MANIFEST"
-          npx --prefix clients/mobile tauri signer sign "$MANIFEST"
+          npm --prefix clients/mobile run tauri -- signer sign "$MANIFEST"
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber

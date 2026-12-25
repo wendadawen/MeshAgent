@@ -10,6 +10,9 @@ on:
     paths-ignore: ["**/*.md", "LICENSE"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -29,6 +32,7 @@ jobs:
       - name: 架构守卫与前端全检
         run: |
           npm --prefix clients ci
+          node --test tests/arch/arch.test.mjs
           node tests/arch/check.mjs
           node --test clients/mobile/scripts/patch-android-manifest.test.mjs
           make test-ui
@@ -60,9 +64,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
+          key: rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
           restore-keys: |
-            rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-ci-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
             rust-ci-v1-
       - name: 后端全工作区格式、静态检查、测试与协议同步
         env:
@@ -70,9 +74,11 @@ jobs:
         run: |
           mkdir -p clients/ui/dist
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build --workspace --bin mesh-server
-          cargo test --workspace --lib --bins --tests
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo check --locked -p mesh-wss-relay --all-targets
+          cargo check --locked -p mesh-updater --no-default-features
+          cargo build --locked --workspace --bin mesh-server
+          cargo test --locked --workspace --lib --bins --tests
           git diff --exit-code clients/ui/src/protocol/generated
           test -z "$(git status --porcelain clients/ui/src/protocol/generated)" || {
             echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件"

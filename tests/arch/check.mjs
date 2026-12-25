@@ -5,11 +5,35 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { checkFrontendRules, checkTauriCommandContract, loadTypeScript } from "./frontend.mjs";
+import { fileURLToPath } from "node:url";
+import { checkFrontendRules, loadTypeScript, parseTs } from "./frontend.mjs";
+import {
+  extractRustEnumVariants,
+  findCrossLayerImports,
+  findInlineTestRanges,
+  findTestSleepLines,
+  isRustTestOnlyFile,
+  maskRustNonCode,
+  stripInlineTests,
+  stripRustComments,
+} from "./rust.mjs";
 
 const ROOT = process.cwd();
 const MAX_FILE_LINES = 600;
-const CODE_EXTS = [".rs", ".ts", ".tsx", ".css", ".mjs", ".sh", ".kt"];
+const CODE_EXTS = [".rs", ".ts", ".tsx", ".js", ".css", ".mjs", ".sh", ".kt"];
+const DESKTOP_ONLY_CMDS = new Set([
+  "mesh_local_hub_status",
+  "mesh_start_local_hub",
+  "mesh_open_external",
+  "mesh_notify",
+  "mesh_open_local_path",
+  "mesh_open_workspace_editor",
+  "mesh_begin_save_file",
+  "mesh_write_save_file_chunk",
+  "mesh_finish_save_file",
+  "mesh_abort_save_file",
+]);
+const MOBILE_ONLY_CMDS = new Set(["mesh_sync_notify_prefs", "mesh_set_active_session"]);
 const errors = [];
 
 function fail(rule, message) {
@@ -39,21 +63,6 @@ function rel(file) {
   return path.relative(ROOT, file).replaceAll(path.sep, "/");
 }
 
-function stripRustComments(src) {
-  return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) => m.replace(/[^\n]/g, " "));
-}
-
-function stripInlineTests(src) {
-  const m = src.match(/^#\[cfg\(test\)\]\s*(?:\n\s*#\[[^\]]*\]\s*)*\n?\s*mod\s+tests\b/m);
-  return m ? src.slice(0, m.index) : src;
-}
-
-function isRustTestOnlyFile(relPath) {
-  return (
-    relPath.includes("/tests/") || relPath.endsWith("/tests.rs") || relPath.endsWith("_tests.rs")
-  );
-}
-
 // 1. 依托 cargo metadata 校验 Rust 包依赖白名单、版本号/MSRV/[lints] 单一真源与双端配置一致
 function checkCargoAndConfigs() {
   const allowedDeps = {
@@ -64,7 +73,12 @@ function checkCargoAndConfigs() {
     "crates/providers/Cargo.toml": ["mesh-protocol", "mesh-execution"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
     "crates/updater/Cargo.toml": [],
-    "crates/server/Cargo.toml": ["mesh-execution", "mesh-protocol", "mesh-transport", "mesh-providers"],
+    "crates/server/Cargo.toml": [
+      "mesh-execution",
+      "mesh-protocol",
+      "mesh-transport",
+      "mesh-providers",
+    ],
     "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
     "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
     "tests/e2e/Cargo.toml": [
@@ -85,8 +99,11 @@ function checkCargoAndConfigs() {
   );
 
   const releaseVer = meta.metadata?.meshagent?.version;
-  if (typeof releaseVer !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)) {
-    fail("version-sync", `根 Cargo.toml 缺少合法的 [workspace.metadata.meshagent].version`);
+  if (
+    typeof releaseVer !== "string" ||
+    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)
+  ) {
+    fail("version-sync", "根 Cargo.toml 缺少合法的 [workspace.metadata.meshagent].version");
   }
 
   let msrv = null;
@@ -101,7 +118,10 @@ function checkCargoAndConfigs() {
     const allowed = allowedDeps[manifestRel];
     for (const dep of pkg.dependencies) {
       if (dep.name.startsWith("mesh-") && !allowed.includes(dep.name)) {
-        fail("crate-dag", `${manifestRel} 禁止依赖 ${dep.name}（仅允许: ${allowed.join(", ") || "无"}）`);
+        fail(
+          "crate-dag",
+          `${manifestRel} 禁止依赖 ${dep.name}（仅允许: ${allowed.join(", ") || "无"}）`,
+        );
       }
     }
     if (pkg.version !== "0.1.0") {
@@ -157,7 +177,9 @@ function checkCargoAndConfigs() {
 
   if (msrv) {
     for (const docRel of ["README.md", "README.zh-CN.md"]) {
-      const m = fs.readFileSync(path.join(ROOT, docRel), "utf8").match(/Rust\s*(?:≥|>=)\s*(\d+\.\d+(?:\.\d+)?)/);
+      const m = fs
+        .readFileSync(path.join(ROOT, docRel), "utf8")
+        .match(/Rust\s*(?:≥|>=)\s*(\d+\.\d+(?:\.\d+)?)/);
       if (!m || m[1] !== msrv) {
         fail("msrv-sync", `${docRel} Rust 版本声明与 Cargo.toml rust-version = "${msrv}" 不一致`);
       }
@@ -165,48 +187,7 @@ function checkCargoAndConfigs() {
   }
 
   checkBridgeIpcContract();
-}
-
-function extractRustEnumVariants(src, enumName) {
-  const code = stripRustComments(stripInlineTests(src));
-  const m = code.match(new RegExp(`\\bpub\\s+enum\\s+${enumName}(?:<[^>]*>)?\\s*\\{`));
-  if (!m) return null;
-  let i = m.index + m[0].length;
-  let depth = 1;
-  while (i < code.length && depth > 0) {
-    if (code[i] === "{") depth += 1;
-    else if (code[i] === "}") depth -= 1;
-    i += 1;
-  }
-  const body = code.slice(m.index + m[0].length, i - 1);
-  const variants = new Set();
-  let cur = 0;
-  let brk = 0;
-  for (let p = 0; p < body.length; ) {
-    const ch = body[p];
-    if (ch === "[") {
-      brk += 1;
-      p += 1;
-    } else if (ch === "]") {
-      brk -= 1;
-      p += 1;
-    } else if (ch === "{" || ch === "(") {
-      cur += 1;
-      p += 1;
-    } else if (ch === "}" || ch === ")") {
-      cur -= 1;
-      p += 1;
-    } else if (cur === 0 && brk === 0 && /[A-Z]/.test(ch)) {
-      let end = p + 1;
-      while (end < body.length && /[A-Za-z0-9_]/.test(body[end])) end += 1;
-      const name = body.slice(p, end).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
-      variants.add(name);
-      p = end;
-    } else {
-      p += 1;
-    }
-  }
-  return variants;
+  checkTauriCommandContract();
 }
 
 function checkBridgeIpcContract() {
@@ -215,17 +196,24 @@ function checkBridgeIpcContract() {
   const ifaceTs = fs.readFileSync(path.join(ROOT, "clients/ui/src/bridge/interface.ts"), "utf8");
   const tauriTs = fs.readFileSync(path.join(ROOT, "clients/ui/src/bridge/tauri.ts"), "utf8");
 
-  const rustChan = bridgeRs.match(/\bpub\s+const\s+BRIDGE_EVENT_NAME\s*:\s*&str\s*=\s*"([^"]+)"/)?.[1];
-  const tsChan = ifaceTs.match(/\bexport\s+const\s+BRIDGE_EVENT_CHANNEL\s*=\s*["']([^"']+)["']/)?.[1];
+  const rustChan = bridgeRs.match(
+    /\bpub\s+const\s+BRIDGE_EVENT_NAME\s*:\s*&str\s*=\s*"([^"]+)"/,
+  )?.[1];
+  const tsChan = ifaceTs.match(
+    /\bexport\s+const\s+BRIDGE_EVENT_CHANNEL\s*=\s*["']([^"']+)["']/,
+  )?.[1];
   if (!rustChan || rustChan !== tsChan) {
     fail("bridge-ipc-sync", `桥接事件通道名漂移：Rust="${rustChan}" != TS="${tsChan}"`);
   }
   if (!/\blisten\s*(?:<[^>]*>)?\s*\(\s*BRIDGE_EVENT_CHANNEL\b/.test(tauriTs)) {
-    fail("bridge-ipc-sync", "clients/ui/src/bridge/tauri.ts 必须通过 BRIDGE_EVENT_CHANNEL 监听桥接事件");
+    fail(
+      "bridge-ipc-sync",
+      "clients/ui/src/bridge/tauri.ts 必须通过 BRIDGE_EVENT_CHANNEL 监听桥接事件",
+    );
   }
 
   const ts = loadTypeScript(ROOT);
-  const sf = ts.createSourceFile("interface.ts", ifaceTs, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const sf = parseTs(ts, "interface.ts", ifaceTs);
   const tsKinds = new Set();
   for (const stmt of sf.statements) {
     if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === "BridgeEvent") {
@@ -253,50 +241,113 @@ function checkBridgeIpcContract() {
   }
   const rustKinds = new Set([...bridgeKinds, ...updaterKinds]);
   for (const k of rustKinds) {
-    if (!tsKinds.has(k)) fail("bridge-ipc-sync", `interface.ts BridgeEvent 缺少 Rust 事件 kind "${k}"`);
+    if (!tsKinds.has(k))
+      fail("bridge-ipc-sync", `interface.ts BridgeEvent 缺少 Rust 事件 kind "${k}"`);
   }
   for (const k of tsKinds) {
-    if (!rustKinds.has(k)) fail("bridge-ipc-sync", `interface.ts BridgeEvent 包含 Rust 不存在的 kind "${k}"`);
+    if (!rustKinds.has(k))
+      fail("bridge-ipc-sync", `interface.ts BridgeEvent 包含 Rust 不存在的 kind "${k}"`);
   }
 }
+
+function checkTauriCommandContract() {
+  const ts = loadTypeScript(ROOT);
+  const sf = parseTs(
+    ts,
+    "tauri.ts",
+    fs.readFileSync(path.join(ROOT, "clients/ui/src/bridge/tauri.ts"), "utf8"),
+  );
+  const invoked = new Set();
+  const visit = (node) => {
+    const first =
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "invoke"
+        ? node.arguments[0]
+        : null;
+    if (
+      first &&
+      (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) &&
+      /^mesh_[a-z0-9_]+$/.test(first.text)
+    ) {
+      invoked.add(first.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  for (const [label, file, excluded] of [
+    ["desktop", "clients/desktop/src-tauri/src/lib.rs", MOBILE_ONLY_CMDS],
+    ["mobile", "clients/mobile/src-tauri/src/lib.rs", DESKTOP_ONLY_CMDS],
+  ]) {
+    const text = stripRustComments(fs.readFileSync(path.join(ROOT, file), "utf8"));
+    const m = text.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
+    const cmds = new Set(m ? [...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]) : []);
+    for (const cmd of invoked) {
+      if (!excluded.has(cmd) && !cmds.has(cmd))
+        fail("tauri-cmd-sync", `clients/${label} 缺少命令 ${cmd}`);
+    }
+    for (const cmd of cmds) {
+      if (excluded.has(cmd))
+        fail("tauri-cmd-sync", `clients/${label} 禁止注册另一端专属命令 ${cmd}`);
+      else if (!invoked.has(cmd))
+        fail("tauri-cmd-sync", `clients/${label} 注册了未调用的死命令 ${cmd}`);
+    }
+  }
+}
+
+export const FORBIDDEN_SQLX_RE = /\bsqlx\s*::|\buse\s+(?:::\s*)?sqlx\b|\bextern\s+crate\s+sqlx\b/;
 
 // 2. 检查 server 内部三层单向隔离：[storage, workspace] -> sessions -> [team, gateway]
 function checkServerLayers() {
   const rules = [
-    { dir: "crates/server/src/storage", forbid: ["workspace", "sessions", "gateway", "team"], noSqlx: false },
-    { dir: "crates/server/src/workspace", forbid: ["storage", "sessions", "gateway", "team"], noSqlx: false },
+    {
+      dir: "crates/server/src/storage",
+      forbid: ["workspace", "sessions", "gateway", "team"],
+      noSqlx: false,
+    },
+    {
+      dir: "crates/server/src/workspace",
+      forbid: ["storage", "sessions", "gateway", "team"],
+      noSqlx: true,
+    },
     { dir: "crates/server/src/sessions", forbid: ["gateway", "team"], noSqlx: true },
     { dir: "crates/server/src/gateway", forbid: ["team"], noSqlx: true },
     { dir: "crates/server/src/team", forbid: ["gateway"], noSqlx: true },
   ];
 
   for (const rule of rules) {
+    const forbidSet = new Set(rule.forbid);
     for (const file of walkFiles(path.join(ROOT, rule.dir), (f) => f.endsWith(".rs"))) {
       const r = rel(file);
       if (isRustTestOnlyFile(r)) continue;
-      const code = stripRustComments(stripInlineTests(fs.readFileSync(file, "utf8")));
-      for (const mod of rule.forbid) {
-        const directRe = new RegExp(`\\bcrate::${mod}\\b`);
-        const groupRe = new RegExp(`\\bcrate::\\{[^}]*\\b${mod}\\b`);
-        if (directRe.test(code) || groupRe.test(code)) {
-          fail("server-layer", `${r} 禁止引用 crate::${mod}`);
-        }
+      const segs = r.slice("crates/server/src/".length).replace(/\.rs$/, "").split("/");
+      if (segs[segs.length - 1] === "mod") segs.pop();
+      const code = maskRustNonCode(stripInlineTests(fs.readFileSync(file, "utf8")), true);
+      for (const mod of findCrossLayerImports(code, segs.length, forbidSet)) {
+        fail("server-layer", `${r} 禁止跨层引用 ${mod}（含 crate:: / super:: 路径）`);
       }
-      if (rule.noSqlx && /\bsqlx::/.test(code)) {
+      if (rule.noSqlx && FORBIDDEN_SQLX_RE.test(code)) {
         fail("server-layer", `${r} 禁止绕过 storage 直接调用 sqlx`);
       }
     }
   }
 }
 
-// 3. 检查全仓任意代码文件总行数 ≤ 600
+/** 计算文件行数（先剥离单个末尾 `\r?\n`，与 `wc -l` 口径一致，避免 600 行文件 off-by-one 误报）。 */
+export function countFileLines(content) {
+  if (content.length === 0) return 0;
+  return content.replace(/\r?\n$/, "").split("\n").length;
+}
+
+// 3. 检查全仓任意代码文件总行数 ≤ 600（含 clients/ui/src/**/*.js）
 function checkFileSizes() {
   for (const dir of ["crates", "clients", "tests"]) {
     const files = walkFiles(path.join(ROOT, dir), (f) => CODE_EXTS.some((ext) => f.endsWith(ext)));
     for (const file of files) {
       const r = rel(file);
       if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
-      const lineCount = fs.readFileSync(file, "utf8").split("\n").length;
+      const lineCount = countFileLines(fs.readFileSync(file, "utf8"));
       if (lineCount > MAX_FILE_LINES) {
         fail("file-size", `${r} 共 ${lineCount} 行，超过上限 ${MAX_FILE_LINES} 行`);
       }
@@ -304,7 +355,7 @@ function checkFileSizes() {
   }
 }
 
-// 4. 阻止生产 Rust 代码通过 #[allow/expect(clippy::...)] 绕过根 Cargo.toml deny 规则（unsafe/todo/too_many_arguments 已由 forbid 锁死）
+// 4. 阻止生产 Rust 代码通过 #[allow/expect(warnings | clippy::...)] 绕过根 Cargo.toml deny 红线
 function checkRustLintBypasses() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
@@ -313,13 +364,16 @@ function checkRustLintBypasses() {
     path.join(ROOT, "clients/tauri_shared.rs"),
   ].filter((f) => fs.existsSync(f));
   const bypassRe =
-    /#!?\[[^\]]*\b(?:allow|expect)\s*\([^)]*clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b/;
+    /#!?\[[^\]]*\b(?:allow|expect)\s*\([^)]*(?:\bwarnings\b|clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b)/;
   for (const file of rsFiles) {
     const r = rel(file);
     if (isRustTestOnlyFile(r)) continue;
-    const code = stripRustComments(stripInlineTests(fs.readFileSync(file, "utf8")));
+    const code = maskRustNonCode(stripInlineTests(fs.readFileSync(file, "utf8")), true);
     if (bypassRe.test(code)) {
-      fail("rust-no-lint-bypass", `${r} 生产代码禁止通过 allow/expect(clippy::...) 绕过崩溃红线`);
+      fail(
+        "rust-no-lint-bypass",
+        `${r} 生产代码禁止通过 allow/expect(warnings/clippy::...) 绕过红线`,
+      );
     }
   }
 }
@@ -337,14 +391,17 @@ function checkKatexAbiConsistency() {
     return;
   }
   if (nestedVer && majorMinor(nestedVer) !== majorMinor(rootVer)) {
-    fail("katex-abi-sync", `katex (${rootVer}) 与 rehype-katex 嵌套 katex (${nestedVer}) 主次版本不一致`);
+    fail(
+      "katex-abi-sync",
+      `katex (${rootVer}) 与 rehype-katex 嵌套 katex (${nestedVer}) 主次版本不一致`,
+    );
   }
   if (required && majorMinor(required) !== majorMinor(rootVer)) {
     fail("katex-abi-sync", `katex (${rootVer}) 与 rehype-katex 依赖范围 (${required}) 不兼容`);
   }
 }
 
-// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码禁止裸 sleep 同步
+// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 tauri_shared / *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
@@ -366,43 +423,53 @@ function checkTestHygiene() {
     ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
   ]);
-  const inlineTestRe = /^#\[cfg\(test\)\]\s*(?:\n\s*#\[[^\]]*\]\s*)*\n?\s*mod\s+tests\b/m;
+  const sharedTauri = path.join(ROOT, "clients/tauri_shared.rs");
+  if (fs.existsSync(sharedTauri)) rsFiles.add(sharedTauri);
+
+  const scanSlice = (r, slice, startLine) => {
+    for (const lineNo of findTestSleepLines(slice, startLine)) {
+      fail("test-no-sleep", `${r}:${lineNo} 禁止在 Rust 测试中使用固定 sleep`);
+    }
+  };
+
   for (const file of rsFiles) {
     const r = rel(file);
     const src = fs.readFileSync(file, "utf8");
     const fullTestFile =
-      r.startsWith("tests/e2e/") || r.endsWith("_smoke.rs") || isRustTestOnlyFile(r);
-    let checkStartLine = 0;
-    let slice = src;
-    if (!fullTestFile) {
-      const m = src.match(inlineTestRe);
-      if (!m || m.index === undefined) continue;
-      checkStartLine = src.slice(0, m.index).split("\n").length - 1;
-      slice = src.slice(m.index);
+      r.startsWith("tests/e2e/") ||
+      r.endsWith("_smoke.rs") ||
+      r.endsWith("_support.rs") ||
+      r.includes("/test_support/") ||
+      isRustTestOnlyFile(r);
+    if (fullTestFile) {
+      scanSlice(r, src, 0);
+      continue;
     }
-    const rawLines = slice.split("\n");
-    const codeLines = stripRustComments(slice).split("\n");
-    for (let i = 0; i < codeLines.length; i += 1) {
-      if (/\bsleep\s*\(/.test(codeLines[i] ?? "") && !(rawLines[i] ?? "").includes("allow-sleep:")) {
-        fail("test-no-sleep", `${r}:${checkStartLine + i + 1} 禁止在 Rust 测试中使用固定 sleep`);
-      }
+    for (const [start, end] of findInlineTestRanges(src)) {
+      const startLine = src.slice(0, start).split("\n").length - 1;
+      scanSlice(r, src.slice(start, end), startLine);
     }
   }
 }
 
-checkCargoAndConfigs();
-checkServerLayers();
-checkFileSizes();
-checkRustLintBypasses();
-checkFrontendRules(ROOT, walkFiles, rel, fail);
-checkTauriCommandContract(ROOT, fail);
-checkKatexAbiConsistency();
-checkTestHygiene();
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 
-if (errors.length > 0) {
-  console.error(`\n[MeshAgent 架构守卫] 发现 ${errors.length} 项违规：\n`);
-  for (const err of errors) console.error(`  - ${err}`);
-  console.error("");
-  process.exit(1);
+if (isEntrypoint) {
+  checkCargoAndConfigs();
+  checkServerLayers();
+  checkFileSizes();
+  checkRustLintBypasses();
+  checkFrontendRules(ROOT, walkFiles, rel, fail);
+  checkKatexAbiConsistency();
+  checkTestHygiene();
+
+  if (errors.length > 0) {
+    console.error(`\n[MeshAgent 架构守卫] 发现 ${errors.length} 项违规：\n`);
+    for (const err of errors) console.error(`  - ${err}`);
+    console.error("");
+    process.exit(1);
+  }
+  console.log("[MeshAgent 架构守卫] 全部边界与代码规范检查通过。");
 }
-console.log("[MeshAgent 架构守卫] 全部边界与代码规范检查通过。");
