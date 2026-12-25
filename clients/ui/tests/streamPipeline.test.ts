@@ -3,17 +3,15 @@ import { afterEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { Event, Reply } from "../src/protocol";
 import { clearCollabRefreshes } from "../src/state/collabRefresh";
-import {
-  loadCollabTurnEvents,
-  collabTurnKey,
-  refreshCollabIfDirty,
-} from "../src/state/collaboration";
+import { loadCollabTurnEvents } from "../src/state/collaboration";
+import { collabTurnKey } from "../src/state/collabModel";
+import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { startConnection } from "../src/state/connection";
 import { ensureLoaded, selectSession } from "../src/state/actions";
 import { clearHubFlights, refreshHub, syncHubScopes } from "../src/state/hubSync";
 import { pruneTimelines, trackPage } from "../src/state/timelineCache";
 import { bumpHubEpoch, currentHubEpoch, getBridge, setBridge } from "../src/state/rpc";
-import { sessionById, sessionGroups } from "../src/state/selectors";
+import { sessionById, sessionGroups } from "../src/state/sessionIndex";
 import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { onWorkspaceEvent } from "../src/state/workspaceEvents";

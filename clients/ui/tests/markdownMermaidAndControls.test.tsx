@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCard, QuestionCard } from "../src/components/DecisionCards";
 import { EditableText } from "../src/components/EditableText";
 import { Markdown, resolveSafeHref } from "../src/components/Markdown";
+import { fixMermaidDarkContrast, svgElementToDataUrl } from "../src/components/mermaidContrast";
 import { MermaidBlock } from "../src/components/MermaidBlock";
 import { Dialog, suppressNextClick } from "../src/components/overlays";
 import { QrScanner } from "../src/components/QrScanner";
@@ -12,10 +13,12 @@ import { SearchableSelect } from "../src/components/SearchableSelect";
 import { dispatchBack, registerBackHandler } from "../src/state/back";
 import { deferred } from "./fixtures/domain";
 
+const SVG_OK = '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text></svg>';
+
 const mermaidMock = vi.hoisted(() => ({
   initialize: vi.fn(),
   render: vi.fn<(id: string, text: string, container?: Element) => Promise<{ svg: string }>>(
-    async () => ({ svg: "<svg><text>ok</text></svg>" }),
+    async () => ({ svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text></svg>' }),
   ),
 }));
 
@@ -27,7 +30,7 @@ afterEach(() => {
   cleanup();
   mermaidMock.initialize.mockReset();
   mermaidMock.render.mockReset();
-  mermaidMock.render.mockImplementation(async () => ({ svg: "<svg><text>ok</text></svg>" }));
+  mermaidMock.render.mockImplementation(async () => ({ svg: SVG_OK }));
   vi.restoreAllMocks();
 });
 
@@ -104,34 +107,54 @@ describe("P1-D4: MermaidBlock 配置键、串行队列与离屏错误容器清�
       </>,
     );
 
-    await waitFor(() => expect(startedIds).toHaveLength(1));
-    expect(mermaidMock.initialize).toHaveBeenCalledWith({
-      startOnLoad: false,
-      securityLevel: "strict",
-      suppressErrorRendering: true,
-      theme: "neutral",
-      htmlLabels: false,
-      flowchart: { htmlLabels: false },
-      class: { htmlLabels: false },
-      secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels"],
-    });
-    expect(mermaidMock.initialize.mock.calls[0]?.[0]).not.toHaveProperty("suppressErrors");
-    // 第二个图必须排队等待第一个图完成
-    expect(startedIds).toHaveLength(1);
+    try {
+      await waitFor(() => expect(startedIds).toHaveLength(1));
+      expect(mermaidMock.initialize).toHaveBeenCalledWith({
+        startOnLoad: false,
+        securityLevel: "strict",
+        suppressErrorRendering: true,
+        theme: "neutral",
+        htmlLabels: false,
+        flowchart: { htmlLabels: false },
+        class: { htmlLabels: false },
+        secure: [
+          "secure",
+          "securityLevel",
+          "startOnLoad",
+          "maxTextSize",
+          "maxEdges",
+          "htmlLabels",
+          "suppressErrorRendering",
+          "themeCSS",
+          "flowchart",
+          "class",
+        ],
+      });
+      expect(mermaidMock.initialize.mock.calls[0]?.[0]).not.toHaveProperty("suppressErrors");
+      // 第二个图必须排队等待第一个图完成
+      expect(startedIds).toHaveLength(1);
 
-    await act(async () => {
-      firstGate.resolve({ svg: "<svg><text>first</text></svg>" });
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(startedIds).toHaveLength(2));
+      await act(async () => {
+        firstGate.resolve({
+          svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>first</text></svg>',
+        });
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(startedIds).toHaveLength(2));
 
-    await act(async () => {
-      secondGate.resolve({ svg: "<svg><text>second</text></svg>" });
-      await Promise.resolve();
-    });
+      await act(async () => {
+        secondGate.resolve({
+          svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>second</text></svg>',
+        });
+        await Promise.resolve();
+      });
 
-    expect(maxActive).toBe(1);
-    expect(startedIds[0]).not.toBe(startedIds[1]);
+      expect(maxActive).toBe(1);
+      expect(startedIds[0]).not.toBe(startedIds[1]);
+    } finally {
+      firstGate.resolve({ svg: SVG_OK });
+      secondGate.resolve({ svg: SVG_OK });
+    }
   });
 
   it("语法失败时移除离屏临时容器并回落源码，不向 document.body 泄漏节点", async () => {
@@ -150,6 +173,83 @@ describe("P1-D4: MermaidBlock 配置键、串行队列与离屏错误容器清�
     expect(document.body.children.length).toBe(beforeBodyChildren + 1);
     expect(document.body.firstElementChild).toBe(mountRoot);
     expect(document.querySelector("svg[id^='dmmd']")).toBeNull();
+  });
+
+  it("SVG 清洗保留内部 url(#id)、改写 svg.flowchart，拦截 Nesting/转义/兄弟组合器与内联 <a> 劫持", async () => {
+    const css = [
+      `svg.flowchart .edge { marker-end: url("#arrow"); marker-start: url('#dot'); mask: url( #m ); background: url("https://evil.example/x.png"); }`,
+      `#mmd-safe { :root:has(&) { display: none; } }`,
+      `.esc { background: \\75 rl("https://evil.example/esc.png"); }`,
+      `.imgset { background: image-set("https://evil.example/a.png" 1x); }`,
+      `#mmd-safe + div { display: none; }`,
+      `svg.flowchart ~ body { display: none; }`,
+      `.unclosed { color: red`,
+    ].join("\n");
+    const svgMarkup = [
+      `<svg id="mmd-safe" xmlns="http://www.w3.org/2000/svg">`,
+      `<style><![CDATA[${css}]]></style>`,
+      `<path marker-end='url("#arrow")' fill="url(https://evil.example/p)" />`,
+      `<a href="https://docs.example.com/guide" target="_top"><text>外链节点</text></a>`,
+      `</svg>`,
+    ].join("");
+    mermaidMock.render.mockResolvedValue({ svg: svgMarkup });
+
+    const onOpenLink = vi.fn();
+    const onPreviewImage = vi.fn();
+    const { container } = render(
+      <MermaidBlock
+        code="graph TD; A-->B;"
+        onOpenLink={onOpenLink}
+        onPreviewImage={onPreviewImage}
+      />,
+    );
+    const linkText = await screen.findByText("外链节点");
+    const styleText = container.querySelector("svg style")?.textContent ?? "";
+    expect(styleText).toContain("#mmd-safe.flowchart .edge");
+    expect(styleText).toContain('url("#arrow")');
+    expect(styleText).toContain("url('#dot')");
+    expect(styleText).toContain("url( #m )");
+    expect(styleText).not.toContain("evil.example");
+    expect(styleText).not.toContain(":root:has");
+    expect(styleText).not.toContain("image-set");
+    expect(styleText).not.toContain("+ div");
+    expect(styleText).not.toContain("~ body");
+    expect(styleText).not.toContain(".unclosed");
+
+    const pathEl = container.querySelector("#mmd-safe path");
+    expect(pathEl?.getAttribute("marker-end")).toBe('url("#arrow")');
+    expect(pathEl?.getAttribute("fill")).toBeNull();
+
+    const anchor = linkText.closest("a")!;
+    expect(anchor.getAttribute("target")).toBeNull();
+    const clickEv = new MouseEvent("click", { bubbles: true, cancelable: true });
+    anchor.dispatchEvent(clickEv);
+    expect(clickEv.defaultPrevented).toBe(true);
+    expect(onOpenLink).toHaveBeenCalledWith("https://docs.example.com/guide");
+    expect(onPreviewImage).not.toHaveBeenCalled();
+  });
+
+  it("暗色离屏灯箱 SVG 导出绝不写入 var(...) 或系统色 Canvas", () => {
+    const prevTheme = document.documentElement.dataset.theme;
+    document.documentElement.dataset.theme = "dark";
+    try {
+      const doc = new DOMParser().parseFromString(
+        '<svg viewBox="0 0 120 60"><g><rect fill="#fef08a"/><text fill="#ffffff">浅底</text></g><g><rect fill="#111112"/><text fill="#111111">深底</text></g></svg>',
+        "image/svg+xml",
+      );
+      const svg = doc.documentElement;
+      fixMermaidDarkContrast(svg);
+      const url = svgElementToDataUrl(svg);
+      const xml = atob(url.replace("data:image/svg+xml;base64,", ""));
+      expect(xml).not.toContain("var(");
+      expect(xml).not.toContain("Canvas");
+      expect(xml).toContain("rgb(29, 29, 32)");
+      expect(xml).toContain("rgb(24, 24, 27)");
+      expect(xml).toContain("rgb(236, 236, 238)");
+    } finally {
+      if (prevTheme === undefined) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = prevTheme;
+    }
   });
 });
 
@@ -177,6 +277,25 @@ describe("P1-D6a & P1-D6b: Dialog 遮罩防穿透与 SearchableSelect 返回键�
     fireEvent.pointerDown(backdrop);
     fireEvent.click(backdrop);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Dialog 含 autoFocus 输入框时仍同步捕获原聚焦按钮，关闭后正确归还焦点", () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "打开";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    try {
+      const { unmount } = render(
+        <Dialog title="聚焦测试" onClose={() => {}}>
+          <input autoFocus aria-label="输入框" />
+        </Dialog>,
+      );
+      expect(document.activeElement).toBe(screen.getByLabelText("输入框"));
+      unmount();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
   });
 
   it("SearchableSelect 弹层标记 data-ss-pop，系统返回优先收起下拉不穿透到底层页面", () => {
@@ -245,6 +364,54 @@ describe("P1-D7b & P2-19: QrScanner、DecisionCards 与 EditableText", () => {
     }
   });
 
+  it("QrScanner 退后台再回前台后，陈旧 play 失败 catch 不误杀新活跃摄像头流", async () => {
+    const stop1 = vi.fn();
+    const stop2 = vi.fn();
+    const stream1 = { getTracks: () => [{ stop: stop1 }] } as unknown as MediaStream;
+    const stream2 = { getTracks: () => [{ stop: stop2 }] } as unknown as MediaStream;
+    const play1 = deferred<void>();
+    let playCall = 0;
+
+    const origMediaDevices = navigator.mediaDevices;
+    const getUserMedia = vi.fn().mockResolvedValueOnce(stream1).mockResolvedValueOnce(stream2);
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+      configurable: true,
+    });
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+      playCall += 1;
+      return playCall === 1 ? play1.promise : Promise.resolve();
+    });
+    let visState: DocumentVisibilityState = "visible";
+    const visSpy = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visState);
+
+    try {
+      const { unmount } = render(<QrScanner onScanned={() => {}} onClose={() => {}} />);
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+
+      visState = "hidden";
+      fireEvent(document, new Event("visibilitychange"));
+      visState = "visible";
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        play1.reject(new Error("aborted old play"));
+        await Promise.resolve();
+      });
+      expect(stop2).not.toHaveBeenCalled();
+      expect(screen.queryByText(/摄像头启动失败/)).toBeNull();
+      unmount();
+    } finally {
+      visSpy.mockRestore();
+      playSpy.mockRestore();
+      Object.defineProperty(navigator, "mediaDevices", {
+        value: origMediaDevices,
+        configurable: true,
+      });
+    }
+  });
+
   it("DecisionCards 异步提交期间禁用按钮防双击，结束后自动释放", async () => {
     const gate = deferred<void>();
     const onDecide = vi.fn(() => gate.promise);
@@ -268,10 +435,16 @@ describe("P1-D7b & P2-19: QrScanner、DecisionCards 与 EditableText", () => {
     expect(allowBtn.disabled).toBe(true);
     expect(denyBtn.disabled).toBe(true);
 
-    await act(async () => {
-      gate.reject(new Error("network"));
-      await Promise.resolve();
-    });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        gate.reject(new Error("network"));
+        await Promise.resolve();
+      });
+      expect(errSpy).toHaveBeenCalledWith(expect.objectContaining({ message: "network" }));
+    } finally {
+      errSpy.mockRestore();
+    }
     await waitFor(() => expect(allowBtn.disabled).toBe(false));
 
     const qGate = deferred<void>();

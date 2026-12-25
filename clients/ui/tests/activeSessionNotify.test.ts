@@ -8,26 +8,14 @@ import {
 } from "../src/state/notifyToast";
 import { useMesh } from "../src/state/store";
 import { createTestBridge } from "./fixtures/bridge";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
-const origMatchMedia = window.matchMedia;
+const origHasFocus = Object.getOwnPropertyDescriptor(document, "hasFocus");
 
 function setDocumentHidden(hidden: boolean) {
   Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
   document.dispatchEvent(new Event("visibilitychange"));
-}
-
-function setNarrow(matches: boolean) {
-  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-    matches,
-    media: query,
-    onchange: null,
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(),
-  }));
 }
 
 describe("bindActiveSessionSync", () => {
@@ -37,8 +25,17 @@ describe("bindActiveSessionSync", () => {
     } else {
       Reflect.deleteProperty(document, "hidden");
     }
-    window.matchMedia = origMatchMedia;
+    if (origHasFocus) {
+      Object.defineProperty(document, "hasFocus", origHasFocus);
+    } else {
+      Reflect.deleteProperty(document, "hasFocus");
+    }
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    setNotifyToastNavigator(null);
+    clearAllNotifyToasts();
     useMesh.setState({
+      toasts: [],
       hubId: null,
       activeId: null,
       mode: "chat",
@@ -63,7 +60,7 @@ describe("bindActiveSessionSync", () => {
   });
 
   it("移动端在切会话、切非聊天页、切后台与卸载时准确同步前台会话", () => {
-    setNarrow(true);
+    stubMatchMedia(true);
     setDocumentHidden(false);
     const calls: Array<{ hubId: string; sessionId: string } | null> = [];
     const syncActiveSession = vi.fn((target: { hubId: string; sessionId: string } | null) => {
@@ -125,18 +122,21 @@ describe("bindActiveSessionSync", () => {
   it("移动端 nativeBackgroundNotify 为真时不叠加应用内 Toast，bindNotifyToastCleanup 响应窄屏媒体查询变化", () => {
     let narrowMatches = true;
     const mediaListeners = new Set<() => void>();
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      get matches() {
-        return narrowMatches;
-      },
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn((_ev: string, fn: () => void) => mediaListeners.add(fn)),
-      removeEventListener: vi.fn((_ev: string, fn: () => void) => mediaListeners.delete(fn)),
-      dispatchEvent: vi.fn(),
-    }));
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        get matches() {
+          return narrowMatches;
+        },
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn((_ev: string, fn: () => void) => mediaListeners.add(fn)),
+        removeEventListener: vi.fn((_ev: string, fn: () => void) => mediaListeners.delete(fn)),
+        dispatchEvent: vi.fn(),
+      })),
+    );
     setDocumentHidden(false);
     Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
     clearAllNotifyToasts();

@@ -65,8 +65,11 @@ export function QuestionStepper(props: {
   const baseId = useId();
   const panelId = `${baseId}-panel`;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  tabRefs.current.length = total;
   const advanceTimerRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
   const [customFocused, setCustomFocused] = useState(false);
   const ime = useCompositionGuard();
 
@@ -78,6 +81,10 @@ export function QuestionStepper(props: {
   }, []);
 
   useEffect(() => clearAdvanceTimer, [clearAdvanceTimer]);
+
+  useEffect(() => {
+    if (submitting) clearAdvanceTimer();
+  }, [submitting, clearAdvanceTimer]);
 
   const goStep = useCallback(
     (nextStep: number) => {
@@ -117,7 +124,7 @@ export function QuestionStepper(props: {
       if (safeStep < total - 1) {
         advanceTimerRef.current = window.setTimeout(() => {
           advanceTimerRef.current = null;
-          onDraftChange({ step: safeStep + 1 });
+          onDraftChangeRef.current({ step: safeStep + 1 });
         }, autoAdvanceMs);
       }
     },

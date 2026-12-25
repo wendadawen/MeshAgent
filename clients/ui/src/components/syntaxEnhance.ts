@@ -30,13 +30,21 @@ export type SyntaxNode = SyntaxText | SyntaxElement | { type: string };
 
 const PASCAL_TYPE_RE = /^[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$/;
 const UPPER_CONST_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
-const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|[()[\]{}]|->|=>|::/g;
+const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|->|=>|::|[()[\]{}<>]/g;
 const BRACKET_RE = /[()[\]{}]/g;
 
+type OpenBracket = "(" | "[" | "{";
+
 interface EnhanceState {
-  bracketDepth: number;
+  /** 彩虹括号嵌套栈，区分圆括号/方括号/花括号，避免把 `{ x = 1; }` 误染为具名调用参数。 */
+  bracketStack: OpenBracket[];
+  parenDepth: number;
   inParams: boolean;
-  paramDepth: number;
+  paramStarted: boolean;
+  paramHadOuterParen: boolean;
+  paramParenDepth: number;
+  paramBracketDepth: number;
+  genericDepth: number;
   paramAfterColon: boolean;
 }
 
@@ -55,6 +63,33 @@ function getSelfSet(lang: string): ReadonlySet<string> | null {
   return null;
 }
 
+function pushBracket(state: EnhanceState, ch: OpenBracket): string {
+  const cls = `syn-brk-${state.bracketStack.length % 3}`;
+  state.bracketStack.push(ch);
+  if (ch === "(") state.parenDepth += 1;
+  return cls;
+}
+
+function popBracket(state: EnhanceState, close: ")" | "]" | "}"): string {
+  const expected: OpenBracket = close === ")" ? "(" : close === "]" ? "[" : "{";
+  const last = state.bracketStack[state.bracketStack.length - 1];
+  if (last === expected) {
+    state.bracketStack.pop();
+    if (expected === "(") state.parenDepth = Math.max(0, state.parenDepth - 1);
+  } else if (state.bracketStack.length > 0) {
+    const popped = state.bracketStack.pop();
+    if (popped === "(") state.parenDepth = Math.max(0, state.parenDepth - 1);
+  }
+  return `syn-brk-${state.bracketStack.length % 3}`;
+}
+
+function isAtParamTop(state: EnhanceState): boolean {
+  const baseParen = state.paramHadOuterParen ? 1 : 0;
+  return (
+    state.paramParenDepth === baseParen && state.paramBracketDepth === 0 && state.genericDepth === 0
+  );
+}
+
 function enhanceBracketsOnly(text: string, state: EnhanceState): SyntaxNode[] {
   const out: SyntaxNode[] = [];
   let last = 0;
@@ -64,12 +99,9 @@ function enhanceBracketsOnly(text: string, state: EnhanceState): SyntaxNode[] {
     if (m.index > last) out.push({ type: "text", value: text.slice(last, m.index) });
     const ch = m[0];
     if (ch === "(" || ch === "[" || ch === "{") {
-      const cls = `syn-brk-${state.bracketDepth % 3}`;
-      state.bracketDepth += 1;
-      out.push(makeSpan(cls, ch));
-    } else {
-      state.bracketDepth = Math.max(0, state.bracketDepth - 1);
-      out.push(makeSpan(`syn-brk-${state.bracketDepth % 3}`, ch));
+      out.push(makeSpan(pushBracket(state, ch), ch));
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      out.push(makeSpan(popBracket(state, ch), ch));
     }
     last = m.index + ch.length;
   }
@@ -93,10 +125,12 @@ function prevNonSpace(text: string, before: number): string {
 function updateParamGap(gap: string, state: EnhanceState) {
   if (!state.inParams || !gap) return;
   for (let gi = 0; gi < gap.length; gi += 1) {
-    const gch = gap[gi];
-    if (gch === "," && state.paramDepth <= 1) {
+    const gch = gap[gi]!;
+    if (!state.paramStarted && !/\s/.test(gch)) state.paramStarted = true;
+    if (!isAtParamTop(state)) continue;
+    if (gch === ",") {
       state.paramAfterColon = false;
-    } else if ((gch === ":" || gch === "=") && state.paramDepth <= 1) {
+    } else if (gch === ":" || gch === "=") {
       state.paramAfterColon = true;
     }
   }
@@ -120,26 +154,63 @@ function enhanceCodeText(
 
     let cls: string | null = null;
     if (token === "(" || token === "[" || token === "{") {
-      cls = `syn-brk-${state.bracketDepth % 3}`;
-      state.bracketDepth += 1;
-      if (state.inParams) state.paramDepth += 1;
-    } else if (token === ")" || token === "]" || token === "}") {
-      state.bracketDepth = Math.max(0, state.bracketDepth - 1);
-      if (state.inParams) {
-        state.paramDepth = Math.max(0, state.paramDepth - 1);
-        if (state.paramDepth === 0) state.paramAfterColon = false;
+      if (state.inParams && !state.paramStarted) {
+        state.paramStarted = true;
+        if (token === "(") state.paramHadOuterParen = true;
       }
-      cls = `syn-brk-${state.bracketDepth % 3}`;
+      cls = pushBracket(state, token);
+      if (state.inParams) {
+        if (token === "(") state.paramParenDepth += 1;
+        else state.paramBracketDepth += 1;
+      }
+    } else if (token === ")" || token === "]" || token === "}") {
+      cls = popBracket(state, token);
+      if (state.inParams) {
+        if (token === ")") {
+          state.paramParenDepth = Math.max(0, state.paramParenDepth - 1);
+          if (state.paramParenDepth === 0) {
+            state.paramAfterColon = false;
+            state.genericDepth = 0;
+          }
+        } else {
+          state.paramBracketDepth = Math.max(0, state.paramBracketDepth - 1);
+        }
+      }
+    } else if (token === "<") {
+      if (state.inParams) {
+        if (!state.paramStarted) state.paramStarted = true;
+        const prevCh = start > 0 ? (text[start - 1] ?? "") : "";
+        const nextCh = text[end] ?? "";
+        // 仅在紧贴泛型参数列表时增加泛型深度（允许 `<` 位于独立文本节点末尾、紧邻高亮类型 span），排除比较运算符 `a < b` / `<=` / `<<`。
+        if (
+          prevCh !== "<" &&
+          prevCh !== " " &&
+          prevCh !== "\t" &&
+          nextCh !== "<" &&
+          nextCh !== "=" &&
+          nextCh !== " " &&
+          nextCh !== "\t"
+        ) {
+          state.genericDepth += 1;
+        }
+      }
+    } else if (token === ">") {
+      if (state.inParams && state.genericDepth > 0) {
+        state.genericDepth -= 1;
+      }
     } else if (token === "->" || token === "=>" || token === "::") {
+      if (state.inParams && !state.paramStarted) state.paramStarted = true;
       cls = "syn-op";
     } else {
+      if (state.inParams && !state.paramStarted) state.paramStarted = true;
       const prevChar = start > 0 ? (text[start - 1] ?? "") : "";
       const immediateNext = text[end] ?? "";
       const next = nextNonSpace(text, end);
+      const topBracket = state.bracketStack[state.bracketStack.length - 1];
 
       if (selfSet?.has(token) && prevChar !== ".") {
         cls = "syn-self";
-      } else if (state.inParams && !state.paramAfterColon && state.paramDepth <= 1) {
+      } else if (state.inParams && !state.paramAfterColon && isAtParamTop(state)) {
         if (!CONTROL_WORDS.has(token) && prevChar !== ".") cls = "syn-param";
       } else if (immediateNext === "(" && !CONTROL_WORDS.has(token)) {
         cls =
@@ -147,7 +218,8 @@ function enhanceCodeText(
             ? "syn-type"
             : "syn-call";
       } else if (
-        state.bracketDepth > 0 &&
+        state.parenDepth > 0 &&
+        topBracket === "(" &&
         prevChar !== "." &&
         next.ch === "=" &&
         next.second !== "=" &&
@@ -201,25 +273,36 @@ function walkChildren(
       const el = node as SyntaxElement;
       const classes = el.properties?.className ?? [];
       if (classes.some((c) => SKIP_HLJS_CLASSES.has(c))) {
+        if (state.inParams && !state.paramStarted) state.paramStarted = true;
         out.push(el);
         continue;
       }
       const enteringParams = classes.includes("hljs-params");
-      const prevInParams = state.inParams;
-      const prevParamDepth = state.paramDepth;
-      const prevAfterColon = state.paramAfterColon;
+      const prevParams = enteringParams
+        ? {
+            inParams: state.inParams,
+            paramStarted: state.paramStarted,
+            paramHadOuterParen: state.paramHadOuterParen,
+            paramParenDepth: state.paramParenDepth,
+            paramBracketDepth: state.paramBracketDepth,
+            genericDepth: state.genericDepth,
+            paramAfterColon: state.paramAfterColon,
+          }
+        : null;
       if (enteringParams) {
         state.inParams = true;
-        state.paramDepth = 0;
+        state.paramStarted = false;
+        state.paramHadOuterParen = false;
+        state.paramParenDepth = 0;
+        state.paramBracketDepth = 0;
+        state.genericDepth = 0;
         state.paramAfterColon = false;
       }
       const nextChildren = el.children
         ? walkChildren(el.children, bracketsOnly, state, selfSet, builtinTypes)
         : el.children;
-      if (enteringParams) {
-        state.inParams = prevInParams;
-        state.paramDepth = prevParamDepth;
-        state.paramAfterColon = prevAfterColon;
+      if (prevParams) {
+        Object.assign(state, prevParams);
       }
       out.push({ ...el, children: nextChildren });
       continue;
@@ -241,9 +324,14 @@ export function enhanceSyntaxNodes(nodes: SyntaxNode[], lang: string | null): Sy
   const bracketsOnly = BRACKET_ONLY_LANGS.has(norm);
   if (!bracketsOnly && !CODE_SEMANTIC_LANGS.has(norm)) return nodes;
   const state: EnhanceState = {
-    bracketDepth: 0,
+    bracketStack: [],
+    parenDepth: 0,
     inParams: false,
-    paramDepth: 0,
+    paramStarted: false,
+    paramHadOuterParen: false,
+    paramParenDepth: 0,
+    paramBracketDepth: 0,
+    genericDepth: 0,
     paramAfterColon: false,
   };
   return walkChildren(
@@ -263,6 +351,7 @@ export function rehypeEnhanceSyntax() {
       const el = node as SyntaxElement;
       if (el.tagName === "code" && el.children) {
         const classes = el.properties?.className ?? [];
+        if (classes.includes("no-highlight") || classes.includes("nohighlight")) return;
         const langCls = classes.find((c) => typeof c === "string" && c.startsWith("language-"));
         if (langCls) {
           el.children = enhanceSyntaxNodes(el.children, langCls.slice("language-".length));

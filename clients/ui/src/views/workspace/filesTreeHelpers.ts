@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import type { FileEntry } from "../../state/types";
-export { runWithConcurrency } from "../../state/concurrency";
 
 export interface FileTreeFilter {
   dirtyOnly: boolean;
@@ -166,13 +165,6 @@ export function expandToTargetDir(
     }
   }
   return changed ? next : prev;
-}
-
-/** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */
-export function formatFileMention(path: string, line?: number, endLine?: number): string {
-  if (!line || line <= 0) return `@${path}`;
-  if (endLine && endLine > line) return `@${path}:L${line}-L${endLine}`;
-  return `@${path}:L${line}`;
 }
 
 type SymbolIconsMod = typeof import("@react-symbols/icons/utils");

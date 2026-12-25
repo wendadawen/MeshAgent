@@ -138,7 +138,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
       sessions: [
         makePinned("p-mesh", "MeshAgent开发", 3_000, "/Users/dev/code/MeshAgent"),
         {
-          ...makePinned("p-wait", "FluxLLM开发", 2_000, "/Users/dev/code/FluxLLM"),
+          ...makePinned("p-wait", "DemoApp开发", 2_000, "/Users/dev/code/DemoApp"),
           status: "waiting_approval",
           pending_summary: "等待审批：运行 cargo test",
         },
@@ -155,7 +155,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     expect(meshPin.querySelector('[title="/Users/dev/code/MeshAgent"]')).not.toBeNull();
 
     const waitPin = view.container.querySelector('[data-pin-id="p-wait"]') as HTMLElement;
-    expect(waitPin.textContent).toContain("FluxLLM");
+    expect(waitPin.textContent).toContain("DemoApp");
     expect(waitPin.textContent).toContain("等待审批：运行 cargo test");
 
     const nonePin = view.container.querySelector('[data-pin-id="p-none"]') as HTMLElement;

@@ -10,7 +10,7 @@ import type { FileContent, FileEntry, FileSearchMatch, Session } from "../src/st
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
-import { deferred, testFile as makeFile } from "./fixtures/domain";
+import { deferred, testFile as makeFile, testSession } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
 
 function makeEntry(path: string, isDir = false, size = 42): FileEntry {
@@ -20,10 +20,6 @@ function makeEntry(path: string, isDir = false, size = 42): FileEntry {
     is_dir: isDir,
     size: isDir ? 0 : size,
   };
-}
-
-function makeSession(base: Session, id: string, title: string): Session {
-  return { ...base, id, title, parent_id: null, archived: false };
 }
 
 describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () => {
@@ -99,8 +95,8 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
   });
 
   it("换会话时清空旧预览，延迟返回的旧目录、搜索与文件内容不得串入新会话", async () => {
-    const sessA = makeSession(baseSession, "sess-a", "会话 A");
-    const sessB = makeSession(baseSession, "sess-b", "会话 B");
+    const sessA = testSession({ id: "sess-a", title: "会话 A" });
+    const sessB = testSession({ id: "sess-b", title: "会话 B" });
     useMesh.setState({ sessions: [sessA, sessB] });
 
     const dirASub = deferred<{ path: string; entries: FileEntry[] }>();
@@ -154,7 +150,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
   });
 
   it("换 Hub 后即使会话 ID 相同也清空预览，旧 Hub 延迟响应不得串台", async () => {
-    const sharedSession = makeSession(baseSession, "same-session-id", "同名会话");
+    const sharedSession = testSession({ id: "same-session-id", title: "同名会话" });
     const hubA = useMesh.getState().hubId ?? "hub-a";
     const fileHubA = deferred<FileContent>();
     const dirHubAFail = deferred<{ path: string; entries: FileEntry[] }>();
@@ -259,8 +255,8 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
   });
 
   it("Markdown 本地插图按 Hub 与会话隔离，切会话后延迟图片响应不串入缓存", async () => {
-    const sessA = makeSession(baseSession, "md-a", "MD A");
-    const sessB = makeSession(baseSession, "md-b", "MD B");
+    const sessA = testSession({ id: "md-a", title: "MD A" });
+    const sessB = testSession({ id: "md-b", title: "MD B" });
     const imgA = deferred<FileContent>();
     const readSpy = vi.spyOn(workspace, "readWorkspaceFile").mockImplementation((sid) => {
       if (sid === sessA.id) return imgA.promise;
@@ -468,7 +464,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
   });
 
   it("长文件路径顶部栏支持横向滚动查看且切文件后重置位置", () => {
-    const longPath = "vllm/model_executor/layers/quantization/compressed_tensors/moe.py";
+    const longPath = "packages/core/src/modules/pipeline/stages/worker.py";
     const view = render(
       <FilePreviewPane
         sessionId={baseSession.id}
@@ -484,7 +480,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(pathEl?.getAttribute("title")).toBe(longPath);
     if (pathEl) pathEl.scrollLeft = 180;
 
-    const nextPath = "vllm/model_executor/layers/linear.py";
+    const nextPath = "packages/core/src/modules/pipeline/router.py";
     view.rerender(
       <FilePreviewPane
         sessionId={baseSession.id}
@@ -498,11 +494,11 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(nextPathEl?.scrollLeft).toBe(0);
 
     // 外部绝对路径同样展示完整路径并支持横向滚动查看，且打开时自动对齐到末尾便于一眼看到文件名。
-    const extPath = "/Users/dev/xflashinfer/csrc/xpu/rms_norm.cpp";
+    const extPath = "/Users/dev/demo-project/csrc/gpu/vector_add.cpp";
     view.rerender(
       <FilePreviewPane
         sessionId={baseSession.id}
-        file={makeFile(extPath, "namespace xpu {}\n")}
+        file={makeFile(extPath, "namespace demo_gpu {}\n")}
         onBack={() => {}}
         onRefresh={() => {}}
       />,
@@ -515,16 +511,16 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
 
   it("XPU / CUDA / CMake / Dockerfile 等文件在源码预览中均具备语法高亮", () => {
     const xpuCode = [
-      '#include "xpu/kernel/cluster.h"',
-      "namespace kl3 {",
+      '#include "device/kernel.h"',
+      "namespace demo_kernel {",
       "// 注释",
       "template <typename T>",
-      "static __device__ void ewadd(float32x16_t a) {}",
+      "static __device__ void vec_add(float* a) {}",
     ].join("\n");
     const view = render(
       <FilePreviewPane
         sessionId={baseSession.id}
-        file={makeFile("/Users/dev/csrc/rms_layer_norm_ns_st.xpu", xpuCode)}
+        file={makeFile("/Users/dev/demo-project/csrc/vector_add.xpu", xpuCode)}
         onBack={() => {}}
         onRefresh={() => {}}
       />,

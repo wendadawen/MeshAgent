@@ -7,13 +7,16 @@ import { StatusDot, type DotTone } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
-import { baseName, titleOf } from "../../state/format";
-import { sessionById, sessionGroups } from "../../state/selectors";
+import { baseName, titleOf } from "../../lib/format";
+import { sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
-import { searchMainSessions } from "./SessionList";
-import { useSessionContentSearch } from "./useSessionContentSearch";
+import {
+  mergeContentSearchHits,
+  searchMainSessions,
+  useSessionContentSearch,
+} from "./useSessionContentSearch";
 import styles from "./QuickSwitcher.module.css";
 
 const ATTENTION_RANK: Record<SessionAttention, number> = {
@@ -58,12 +61,17 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const ime = useCompositionGuard();
   const sessions = useMesh((s) => s.sessions);
   const currentId = useMesh((s) => s.activeId);
-  const { hits: ftsHits, loading: ftsLoading } = useSessionContentSearch(query, open, true, 16);
+  const {
+    hits: ftsHits,
+    loading: ftsLoading,
+    resultQuery,
+  } = useSessionContentSearch(query, open, true, 16);
 
   const { items, localCount } = useMemo(() => {
     if (!open) return { items: [] as QuickItem[], localCount: 0 };
     const { top, waitingParents, busyParents } = sessionGroups(sessions);
-    const q = query.trim().toLowerCase();
+    const trimmed = query.trim();
+    const q = trimmed.toLowerCase();
     const raw = q
       ? searchMainSessions(sessions, q)
       : top.map((session) => ({ session, note: undefined }));
@@ -84,30 +92,24 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
           b.session.updated_at - a.session.updated_at,
       );
 
-    if (!q || ftsHits.length === 0) {
+    if (!q || resultQuery !== trimmed || ftsHits.length === 0) {
       return { items: localItems, localCount: localItems.length };
     }
     const seen = new Set(localItems.map((it) => it.session.id));
-    const contentItems: QuickItem[] = [];
-    for (const hit of ftsHits) {
-      if (seen.has(hit.session_id)) continue;
-      const matched = sessionById(sessions, hit.session_id);
-      if (!matched || matched.parent_id) continue;
-      seen.add(matched.id);
-      const prefix = matched.archived ? "已归档 · " : "";
-      contentItems.push({
-        session: matched,
-        note: `${prefix}${hit.snippet || "对话内容命中"}`,
+    const contentItems: QuickItem[] = mergeContentSearchHits(sessions, ftsHits, seen).map(
+      ({ session, note }) => ({
+        session,
+        note,
         source: "content",
         attention: attentionOf(
-          matched,
-          !matched.archived && waitingParents.has(matched.id),
-          !matched.archived && busyParents.has(matched.id),
+          session,
+          !session.archived && waitingParents.has(session.id),
+          !session.archived && busyParents.has(session.id),
         ),
-      });
-    }
+      }),
+    );
     return { items: [...localItems, ...contentItems], localCount: localItems.length };
-  }, [open, query, sessions, ftsHits]);
+  }, [open, query, sessions, ftsHits, resultQuery]);
 
   const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
 

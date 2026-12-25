@@ -2,19 +2,16 @@
 
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import {
-  canOpenWorkspaceEditor,
-  isOnThisMachine,
-  openWorkspaceEditor,
-} from "../../state/connection";
+import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
+import { isOnThisMachine } from "../../state/localHub";
 import { useMesh } from "../../state/store";
 
 export function EditorOpenMenu(props: { sessionId: string }) {
   const { sessionId } = props;
-  const session = useMesh((s) => s.sessions.find((item) => item.id === sessionId));
+  const hasCwd = useMesh((s) => Boolean(s.sessions.find((item) => item.id === sessionId)?.cwd));
   const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
 
-  if (!session?.cwd || !canOpenWorkspaceEditor() || !isOnThisMachine(hub)) {
+  if (!hasCwd || !canOpenWorkspaceEditor() || !isOnThisMachine(hub)) {
     return null;
   }
   return (

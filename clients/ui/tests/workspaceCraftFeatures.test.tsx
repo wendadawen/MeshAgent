@@ -60,7 +60,7 @@ describe("核心交互与工作区能力回归", () => {
     render(
       <ToolCard name="Edit" input="Edit src/app.ts" output={diff} ok={true} duration="12ms" />,
     );
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(screen.getByRole("button", { name: /编辑.*src\/app\.ts/ }));
     expect(document.querySelector('[data-diff-file="src/app.ts"]')).not.toBeNull();
 
     const parts: Part[] = [
@@ -78,8 +78,8 @@ describe("核心交互与工作区能力回归", () => {
         kind: "tool",
         id: "t2",
         name: "edit_file",
-        input: "Edited /repo/vllm/envs.py (2 edits)",
-        output: "Made 2 replacements in /repo/vllm/envs.py starting at line 10 (+9/-5 lines).",
+        input: "Edited /repo/src/config.py (2 edits)",
+        output: "Made 2 replacements in /repo/src/config.py starting at line 10 (+9/-5 lines).",
         ok: true,
         startedAt: 2,
         durationMs: 6,
@@ -100,7 +100,7 @@ describe("核心交互与工作区能力回归", () => {
       summary.files.map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
     ).toEqual([
       { path: "src/app.ts", added: 2, removed: 1 },
-      { path: "vllm/envs.py", added: 9, removed: 5 },
+      { path: "src/config.py", added: 9, removed: 5 },
       { path: "README.md", added: 0, removed: 0 },
     ]);
     expect(summary.totalAdded).toBe(11);
@@ -112,7 +112,7 @@ describe("核心交互与工作区能力回归", () => {
     expect(screen.getByText("修改了 3 个文件")).toBeTruthy();
     fireEvent.click(screen.getByText("修改了 3 个文件"));
     expect(screen.getByText("app.ts")).toBeTruthy();
-    expect(screen.getByText("envs.py")).toBeTruthy();
+    expect(screen.getByText("config.py")).toBeTruthy();
     expect(screen.getByText("README.md")).toBeTruthy();
 
     // 点击文件行直达 Diff 审阅视图（附带本轮 fallbackDiff），点右侧源文件图标打开源码视图。
@@ -124,10 +124,10 @@ describe("核心交互与工作区能力回归", () => {
     });
     expect(useMesh.getState().fileOpenRequest?.fallbackDiff).toContain("+const c = 3;");
 
-    fireEvent.click(screen.getByTitle("查看源文件 vllm/envs.py"));
+    fireEvent.click(screen.getByTitle("查看源文件 src/config.py"));
     expect(useMesh.getState().fileOpenRequest).toMatchObject({
       sessionId: "s1",
-      path: "vllm/envs.py",
+      path: "src/config.py",
     });
     expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
     view.unmount();
@@ -219,15 +219,33 @@ describe("核心交互与工作区能力回归", () => {
     expect(parseCssColor("#fef08a")).toEqual([254, 240, 138]);
     expect(parseCssColor("rgb(16, 20, 24)")).toEqual([16, 20, 24]);
 
-    const doc = new DOMParser().parseFromString(
-      '<svg viewBox="0 0 200 100"><g><rect style="fill:#fef08a"/><text fill="#ffffff">浅底节点</text></g><g><rect fill="#111112"/><text fill="#111111">深底节点</text></g></svg>',
-      "image/svg+xml",
-    );
-    const svg = doc.documentElement;
+    const buildSvg = () =>
+      new DOMParser().parseFromString(
+        '<svg viewBox="0 0 200 100"><g><rect style="fill:#fef08a"/><text fill="#ffffff">浅底节点</text></g><g><rect fill="#111112"/><text fill="#111111">深底节点</text></g><g><rect fill="rgba(255, 255, 255, 0.1)"/><text fill="#f4f4f5">半透明蒙层</text></g></svg>',
+        "image/svg+xml",
+      ).documentElement;
+
+    const svg = buildSvg();
     fixMermaidDarkContrast(svg);
     const texts = svg.querySelectorAll("text");
     expect(texts[0]?.getAttribute("fill")).toBe("rgb(24, 24, 27)");
     expect(texts[1]?.getAttribute("fill")).toBe("rgb(236, 236, 238)");
+    expect(texts[2]?.getAttribute("fill")).toBe("#f4f4f5");
+
+    // 设置主题 CSS 变量时优先解析变量色值，并随用随清避免污染后续用例。
+    const root = document.documentElement;
+    root.style.setProperty("--color-on-primary", "#18181b");
+    root.style.setProperty("--color-text", "#f4f4f5");
+    try {
+      const themedSvg = buildSvg();
+      fixMermaidDarkContrast(themedSvg);
+      const themedTexts = themedSvg.querySelectorAll("text");
+      expect(themedTexts[0]?.getAttribute("fill")).toBe("#18181b");
+      expect(themedTexts[1]?.getAttribute("fill")).toBe("#f4f4f5");
+    } finally {
+      root.style.removeProperty("--color-on-primary");
+      root.style.removeProperty("--color-text");
+    }
 
     const dataUrl = svgElementToDataUrl(svg);
     expect(dataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);

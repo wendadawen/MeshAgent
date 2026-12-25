@@ -1,56 +1,34 @@
 // 工作区「任务」标签页：精简列表展示 Hub 托管后台任务/定时器与可折叠会话进程树，默认隐藏内置基础设施进程。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
 import { reportError, toError } from "../../state/errors";
-import { memorySize, titleOf } from "../../state/format";
+import { titleOf } from "../../lib/format";
 import { useTaskOwnerIds } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { BgTaskInfo, Session, SessionProcessEntry } from "../../state/types";
-import { copyText } from "../../state/ui";
+import type { Session, SessionProcessEntry } from "../../state/types";
 import {
   killSessionProcess,
   listBgTasks,
   listSessionProcessTree,
-  onWorkspaceEvent,
   stopBgTask,
 } from "../../state/workspace";
+import { onWorkspaceEvent } from "../../state/workspaceEvents";
 import { useConfirmAction, useNow } from "../hooks";
 import { openLocalUrlInWebTab } from "./openWebUrl";
-import { TaskLog } from "./TaskLog";
-import {
-  bgTimingText,
-  cpuText,
-  isInternalInfraProcess,
-  processDepths,
-  shortProcessName,
-} from "./taskHelpers";
+import { ProcessTreeCard, procKeyOf } from "./ProcessTreeCard";
+import { TaskItemRow, type OwnedBgTask } from "./TaskItemRow";
+import { isInternalInfraProcess, processDepths } from "./taskHelpers";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-function bgStatusMeta(task: BgTaskInfo): {
-  label: string;
-  dotCls: string | undefined;
-  err?: boolean;
-} {
-  if (task.status === "running") {
-    return task.kind === "timer"
-      ? { label: "定时中", dotCls: styles.dotTimer }
-      : { label: "运行中", dotCls: styles.dotRunning };
-  }
-  if (task.status === "completed") return { label: "已完成", dotCls: styles.dotDone };
-  if (task.status === "failed") return { label: "失败", dotCls: styles.dotFailed, err: true };
-  return { label: "已停止", dotCls: styles.dotStopped };
-}
-
-type Task = BgTaskInfo & { owner: string; key: string };
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
-const procKeyOf = (pid: number) => `proc:${pid}`;
 
-function sortTasks(items: Task[]): Task[] {
+function sortTasks(items: OwnedBgTask[]): OwnedBgTask[] {
   return items.sort(
     (a, b) =>
       Number(b.status === "running") - Number(a.status === "running") ||
@@ -77,8 +55,18 @@ export function TasksTab(props: { session: Session; active?: boolean }) {
 function TasksPane(props: { session: Session; connected: boolean; active: boolean }) {
   const { session, connected, active } = props;
   const owners = useTaskOwnerIds(session.id);
-  const sessions = useMesh((s) => s.sessions);
-  const [taskSnapshot, setTaskSnapshot] = useState<Task[]>([]);
+  const ownerTitles = useMesh(
+    useShallow((s) => {
+      const titles: Record<string, string> = {};
+      if (owners.length <= 1) return titles;
+      for (const owner of owners) {
+        if (owner === session.id) continue;
+        titles[owner] = titleOf(s.sessions.find((item) => item.id === owner));
+      }
+      return titles;
+    }),
+  );
+  const [taskSnapshot, setTaskSnapshot] = useState<OwnedBgTask[]>([]);
   const [list, setList] = useState<SessionProcessEntry[]>([]);
   const [treeOpen, setTreeOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -88,6 +76,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const [treeLoading, setTreeLoading] = useState(false);
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
   const [openLogKey, setOpenLogKey] = useState<string | null>(null);
+  const [ownerLogRevs, setOwnerLogRevs] = useState<Record<string, number>>({});
+  const [manualLogTick, setManualLogTick] = useState(0);
   const {
     armed: confirmArmed,
     trigger: triggerConfirm,
@@ -115,7 +105,11 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const guard = useSlotGuard();
   const ownersRef = useRef(owners);
   ownersRef.current = owners;
-  const snapshotRef = useRef<Task[]>([]);
+  const busyKeysRef = useRef(busyKeys);
+  busyKeysRef.current = busyKeys;
+  const treeOpenRef = useRef(treeOpen);
+  treeOpenRef.current = treeOpen;
+  const snapshotRef = useRef<OwnedBgTask[]>([]);
   const liveRef = useRef({
     confirmArmed,
     refresh: async () => undefined as void,
@@ -132,7 +126,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   );
 
   const syncTaskUi = useCallback(
-    (items: Task[]) => {
+    (items: OwnedBgTask[]) => {
       setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
       disarmMissing(
         "bg:",
@@ -142,6 +136,14 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     [disarmMissing],
   );
 
+  const invalidateTaskSlots = useCallback(
+    (targetOwners: readonly string[]) => {
+      guard.invalidate("tasks");
+      for (const owner of targetOwners) guard.invalidate(`owner:${owner}`);
+    },
+    [guard],
+  );
+
   const refresh = useCallback(async () => {
     if (!connected) return;
     const alive = guard.begin("tasks");
@@ -149,7 +151,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     const ownerAlive = new Map(targetOwners.map((owner) => [owner, guard.begin(`owner:${owner}`)]));
     setLoading(true);
     try {
-      const fetched = new Map<string, Task[]>();
+      const fetched = new Map<string, OwnedBgTask[]>();
       const errors: unknown[] = [];
       const seenErr = new Set<string>();
       // 限制多子会话并发扇出，避免一次性触发服务端单连接在途并发上限。
@@ -178,7 +180,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       if (!alive()) return;
       for (const err of errors) reportError(err);
       const prev = snapshotRef.current;
-      const next: Task[] = [];
+      const next: OwnedBgTask[] = [];
       for (const owner of targetOwners) {
         if (ownerAlive.get(owner)?.() && fetched.has(owner)) {
           next.push(...(fetched.get(owner) ?? []));
@@ -210,6 +212,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         ]);
         snapshotRef.current = merged;
         setTaskSnapshot(merged);
+        setOwnerLogRevs((prev) => ({ ...prev, [owner]: (prev[owner] ?? 0) + 1 }));
         syncTaskUi(merged);
       } catch (err) {
         if (alive()) reportError(err);
@@ -241,14 +244,33 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   liveRef.current.refreshOwner = refreshOwner;
   liveRef.current.refreshTree = refreshTree;
 
+  // 失活或重跑时同步作废进程树与各会话后台任务槽位，并复位加载态防刷新按钮永久卡死。
   useEffect(() => {
-    if (active) void refreshTree();
-  }, [active, refreshTree]);
+    if (!active) {
+      guard.invalidate("tree");
+      setTreeLoading(false);
+      return;
+    }
+    void refreshTree();
+    return () => {
+      guard.invalidate("tree");
+      setTreeLoading(false);
+    };
+  }, [active, refreshTree, guard]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      invalidateTaskSlots(ownersRef.current);
+      setLoading(false);
+      return;
+    }
     void refresh();
-    if (!connected) return;
+    if (!connected) {
+      return () => {
+        invalidateTaskSlots(owners);
+        setLoading(false);
+      };
+    }
     const off = onWorkspaceEvent((env) => {
       if (
         env.session_id &&
@@ -259,29 +281,29 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     });
     return () => {
       off();
-      guard.invalidate("tasks");
+      invalidateTaskSlots(owners);
+      setLoading(false);
     };
-  }, [active, connected, owners, refresh, refreshOwner, guard]);
+  }, [active, connected, owners, refresh, refreshOwner, invalidateTaskSlots]);
 
-  const runAction = async (
-    key: string,
-    action: () => Promise<void>,
-    onDone: () => Promise<void>,
-  ) => {
-    if (!connected) return;
-    setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
-    try {
-      await action();
-      if (guard.isMounted()) await onDone();
-    } catch (err) {
-      if (guard.isMounted()) reportError(err);
-    } finally {
-      if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
-    }
-  };
+  const runAction = useCallback(
+    async (key: string, action: () => Promise<void>, onDone: () => Promise<void>) => {
+      if (!connected) return;
+      setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
+      try {
+        await action();
+        if (guard.isMounted()) await onDone();
+      } catch (err) {
+        if (guard.isMounted()) reportError(err);
+      } finally {
+        if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
+      }
+    },
+    [connected, guard],
+  );
 
-  const toggleTree = () => {
-    if (treeOpen) {
+  const toggleTree = useCallback(() => {
+    if (treeOpenRef.current) {
       guard.invalidate("tree");
       setTreeLoading(false);
       setList([]);
@@ -292,34 +314,63 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       return;
     }
     setTreeOpen(true);
-  };
+  }, [guard, disarmMissing]);
 
-  const togglePid = (pid: number) => {
+  const togglePid = useCallback((pid: number) => {
     setExpandedPids((cur) => (cur.includes(pid) ? cur.filter((id) => id !== pid) : [...cur, pid]));
-  };
+  }, []);
 
-  const stopTask = (task: Task) =>
-    void runAction(
-      `bg:${task.key}`,
-      () => stopBgTask(task.owner, task.id),
-      () => liveRef.current.refreshOwner(task.owner),
-    );
+  const toggleInternal = useCallback(() => {
+    setShowInternal((v) => !v);
+  }, []);
 
-  const killProc = (pid: number) =>
-    void runAction(
-      procKeyOf(pid),
-      () => killSessionProcess(session.id, pid),
-      () => liveRef.current.refreshTree(),
-    );
+  const stopTask = useCallback(
+    (task: OwnedBgTask) =>
+      void runAction(
+        `bg:${task.key}`,
+        () => stopBgTask(task.owner, task.id),
+        () => liveRef.current.refreshOwner(task.owner),
+      ),
+    [runAction],
+  );
 
-  const openPort = (port: number) => {
-    const key = `port:${port}`;
-    if (!connected || busyKeys.includes(key)) return;
-    setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
-    void openLocalUrlInWebTab(session.id, `http://127.0.0.1:${port}`).finally(() => {
-      if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
-    });
-  };
+  const killProc = useCallback(
+    (pid: number) =>
+      void runAction(
+        procKeyOf(pid),
+        () => killSessionProcess(session.id, pid),
+        () => liveRef.current.refreshTree(),
+      ),
+    [runAction, session.id],
+  );
+
+  const confirmKillProc = useCallback(
+    (procKey: string, pid: number) => triggerConfirm(procKey, () => killProc(pid)),
+    [triggerConfirm, killProc],
+  );
+
+  const openPort = useCallback(
+    (port: number) => {
+      const key = `port:${port}`;
+      if (!connected || busyKeysRef.current.includes(key)) return;
+      setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
+      void openLocalUrlInWebTab(session.id, `http://127.0.0.1:${port}`).finally(() => {
+        if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
+      });
+    },
+    [connected, session.id, guard],
+  );
+
+  const toggleTaskLog = useCallback((key: string) => {
+    setOpenLogKey((cur) => (cur === key ? null : key));
+  }, []);
+
+  const confirmStopTask = useCallback(
+    (task: OwnedBgTask) => {
+      triggerConfirm(`bg:${task.key}`, () => stopTask(task));
+    },
+    [triggerConfirm, stopTask],
+  );
 
   const userProcs = useMemo(() => list.filter((p) => !isInternalInfraProcess(p.command)), [list]);
   const hiddenInternalCount = list.length - userProcs.length;
@@ -336,65 +387,32 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   if (treeOpen && listeningPortCount > 0) summaryParts.push(`${listeningPortCount} 个端口`);
   const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
 
-  const renderTaskItem = (task: Task) => {
-    const status = bgStatusMeta(task);
+  const renderTaskItem = (task: OwnedBgTask) => {
     const stopKey = `bg:${task.key}`;
-    const armed = confirmArmed === stopKey;
     const isOpen = openLogKey === task.key;
-    const isRunning = task.status === "running";
-    const stopLabel = task.kind === "timer" ? "取消" : "停止";
+    const ownerLabel =
+      owners.length > 1
+        ? task.owner === session.id
+          ? "本会话"
+          : (ownerTitles[task.owner] ?? "新会话")
+        : null;
+    const logSyncTick =
+      task.status === "running" ? (ownerLogRevs[task.owner] ?? 0) + manualLogTick : manualLogTick;
     return (
-      <div key={task.key} className={styles.taskItem}>
-        <div className={styles.taskRow}>
-          <span
-            className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
-            aria-hidden="true"
-          />
-          <span className={styles.taskName} title={task.command}>
-            {task.name}
-          </span>
-          <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
-          <div className={styles.actions}>
-            {task.kind === "command" ? (
-              <button
-                type="button"
-                className={isOpen ? `${styles.actionBtn} ${styles.actionBtnOn}` : styles.actionBtn}
-                disabled={!connected}
-                onClick={() => setOpenLogKey(isOpen ? null : task.key)}
-              >
-                {isOpen ? "收起" : "日志"}
-              </button>
-            ) : null}
-            {isRunning ? (
-              <button
-                type="button"
-                className={armed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn}
-                disabled={!connected || busyKeys.includes(stopKey)}
-                onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
-              >
-                {busyKeys.includes(stopKey) ? "处理中…" : armed ? `确认${stopLabel}` : stopLabel}
-              </button>
-            ) : null}
-          </div>
-        </div>
-        <div className={styles.taskSub}>
-          {owners.length > 1 ? (
-            <span className={styles.owner}>
-              {task.owner === session.id
-                ? "本会话"
-                : titleOf(sessions.find((s) => s.id === task.owner))}
-            </span>
-          ) : null}
-          <span className={status.err ? styles.statusErr : styles.statusText}>{status.label}</span>
-          {task.exit_code !== null && task.exit_code !== 0 ? (
-            <span className={styles.statusErr}>退出 {task.exit_code}</span>
-          ) : null}
-          <span className={styles.cmdSnippet} title={task.command}>
-            {task.command}
-          </span>
-        </div>
-        {isOpen ? <TaskLog task={task} active={active} /> : null}
-      </div>
+      <TaskItemRow
+        key={task.key}
+        task={task}
+        now={task.status === "running" || task.finished_at === null ? now : 0}
+        active={active}
+        connected={connected}
+        ownerLabel={ownerLabel}
+        logOpen={isOpen}
+        logSyncTick={logSyncTick}
+        confirmArmed={confirmArmed === stopKey}
+        stopBusy={busyKeys.includes(stopKey)}
+        onToggleLog={toggleTaskLog}
+        onStopClick={confirmStopTask}
+      />
     );
   };
 
@@ -406,6 +424,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           title="刷新"
           disabled={loading || !connected}
           onClick={() => {
+            setManualLogTick((n) => n + 1);
             void refresh();
             void refreshTree();
           }}
@@ -425,132 +444,24 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           </div>
         ) : null}
 
-        <div className={styles.card}>
-          <button
-            type="button"
-            aria-expanded={treeOpen}
-            onClick={toggleTree}
-            className={styles.treeToggle}
-          >
-            <Icon name={treeOpen ? "chevD" : "chevR"} size={13} />
-            <span>会话进程树</span>
-            {treeOpen && !treeLoading && visibleProcs.length > 0 ? (
-              <span className={styles.sectionCount}>{visibleProcs.length}</span>
-            ) : null}
-          </button>
-
-          {!treeOpen ? null : treeLoading && list.length === 0 ? (
-            <div className={styles.treeEmpty}>正在扫描…</div>
-          ) : list.length === 0 ? (
-            <div className={styles.treeEmpty}>暂无活跃进程</div>
-          ) : (
-            <div className={styles.procList}>
-              {visibleProcs.length === 0 ? (
-                <div className={styles.treeEmpty}>暂无用户进程</div>
-              ) : (
-                visibleProcs.map((p) => {
-                  const procKey = procKeyOf(p.pid);
-                  const armed = confirmArmed === procKey;
-                  const expanded = expandedPids.includes(p.pid);
-                  const depth = depths.get(p.pid) ?? 0;
-                  const depthCls = depth >= 2 ? styles.depth2 : depth === 1 ? styles.depth1 : "";
-                  return (
-                    <div
-                      key={p.pid}
-                      className={depthCls ? `${styles.procItem} ${depthCls}` : styles.procItem}
-                    >
-                      <div className={styles.procRow}>
-                        <button
-                          type="button"
-                          className={styles.procSummary}
-                          aria-expanded={expanded}
-                          onClick={() => togglePid(p.pid)}
-                        >
-                          <Icon
-                            name={expanded ? "chevD" : "chevR"}
-                            size={11}
-                            className={styles.procChev}
-                          />
-                          <span className={chrome.monoTrunc} title={p.command}>
-                            {shortProcessName(p.command)}
-                          </span>
-                          <span className={styles.procMetric}>
-                            {cpuText(p.cpu_percent_tenths)} · {memorySize(p.memory_bytes)}
-                          </span>
-                        </button>
-                        {!p.is_root ? (
-                          <button
-                            type="button"
-                            className={
-                              armed
-                                ? `${styles.actionBtn} ${styles.actionDanger}`
-                                : styles.actionBtn
-                            }
-                            disabled={!connected || busyKeys.includes(procKey)}
-                            onClick={() => triggerConfirm(procKey, () => killProc(p.pid))}
-                          >
-                            {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
-                          </button>
-                        ) : null}
-                      </div>
-                      {p.listening_ports && p.listening_ports.length > 0 ? (
-                        <div className={styles.portRow}>
-                          {p.listening_ports.map((port) => {
-                            const url = `http://127.0.0.1:${port}`;
-                            const opening = busyKeys.includes(`port:${port}`);
-                            return (
-                              <span key={port} className={styles.portChip}>
-                                <button
-                                  type="button"
-                                  className={styles.portOpen}
-                                  disabled={!connected || opening}
-                                  title={`在工作区网页打开 ${url}`}
-                                  onClick={() => openPort(port)}
-                                >
-                                  <Icon name="globe" size={11} />
-                                  <span>{opening ? "打开中…" : `:${port}`}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className={styles.portCopy}
-                                  title={`复制 ${url}`}
-                                  aria-label={`复制 ${url}`}
-                                  onClick={() => void copyText(url, `已复制 ${url}`)}
-                                >
-                                  <Icon name="copy" size={10} />
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      {expanded ? (
-                        <div className={styles.procDetail}>
-                          <div className={styles.procMeta}>
-                            <span>PID {p.pid}</span>
-                            <span>{p.elapsed}</span>
-                          </div>
-                          <div className={styles.procCmd}>{p.command}</div>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })
-              )}
-              {hiddenInternalCount > 0 ? (
-                <button
-                  type="button"
-                  className={styles.infraToggle}
-                  onClick={() => setShowInternal((v) => !v)}
-                >
-                  {showInternal
-                    ? `隐藏内置进程（${hiddenInternalCount}）`
-                    : `显示内置进程（${hiddenInternalCount}）`}
-                </button>
-              ) : null}
-            </div>
-          )}
-        </div>
+        <ProcessTreeCard
+          treeOpen={treeOpen}
+          treeLoading={treeLoading}
+          connected={connected}
+          totalCount={list.length}
+          visibleProcs={visibleProcs}
+          hiddenInternalCount={hiddenInternalCount}
+          showInternal={showInternal}
+          expandedPids={expandedPids}
+          depths={depths}
+          confirmArmed={confirmArmed}
+          busyKeys={busyKeys}
+          onToggleTree={toggleTree}
+          onTogglePid={togglePid}
+          onToggleInternal={toggleInternal}
+          onConfirmKill={confirmKillProc}
+          onOpenPort={openPort}
+        />
 
         {historyTasks.length > 0 ? (
           <div className={styles.card}>

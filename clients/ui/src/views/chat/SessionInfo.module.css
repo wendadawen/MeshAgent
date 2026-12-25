@@ -1,0 +1,102 @@
+/* 会话信息弹层内容样式：从 TopBar.module.css 解耦，独立承载上下文、用量与进程行。 */
+
+.uh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  padding: 4px 2px;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-4);
+}
+
+.uhTitle,
+.uhOnlyTitle {
+  min-width: 0;
+}
+
+.ur {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 26px;
+  padding: 2px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.ur > span:first-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ur b {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  color: var(--color-text);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.meter {
+  margin: 2px 2px 6px;
+}
+
+.upath {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 220px;
+  margin-right: -6px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .upath:hover {
+    background: var(--color-hover);
+  }
+}
+
+.upath span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upath svg {
+  color: var(--color-text-4);
+}
+
+.procAct {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+@media (max-width: 959px) {
+  .uhTitle,
+  .uhOnlyTitle {
+    display: none;
+  }
+
+  .uh {
+    justify-content: flex-end;
+  }
+}

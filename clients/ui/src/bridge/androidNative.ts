@@ -2,7 +2,7 @@
 // 底层经 `WebViewCompat.addWebMessageListener("MeshAndroidBridge", allowedOrigins)` 严格锁定主帧与可信 origin，
 // 彻底隔绝 `<iframe sandbox="allow-scripts">` 预览页的跨源访问。
 
-import type { HubConnectionState, SaveFileInput } from "./interface";
+import { localHostError, type HubConnectionState, type SaveFileInput } from "./interface";
 
 export interface AndroidWebMessageEvent {
   data: unknown;
@@ -54,7 +54,7 @@ function rejectAllPending(detail: string): void {
   for (const [id, entry] of pendingRequests) {
     window.clearTimeout(entry.timer);
     pendingRequests.delete(id);
-    entry.reject({ code: "transport", detail });
+    entry.reject(localHostError(detail, "本地设备桥接中断", "transport"));
   }
 }
 
@@ -89,7 +89,7 @@ function handleBridgeMessage(event: AndroidWebMessageEvent): void {
     typeof record.error === "string" && record.error.trim()
       ? record.error.trim()
       : "Android 原生桥接调用失败";
-  entry.reject({ code: "storage", detail });
+  entry.reject(localHostError(detail, "本地设备操作失败"));
 }
 
 function detachCurrentBridge(): void {
@@ -144,14 +144,18 @@ function callBridge<T>(
 ): Promise<T> {
   const bridge = ensureAttachedBridge();
   if (!bridge) {
-    return Promise.reject({ code: "unsupported", detail: "当前宿主未提供 Android 原生桥接" });
+    return Promise.reject(
+      localHostError("当前宿主未提供 Android 原生桥接", "当前设备不支持此本地操作"),
+    );
   }
   const id = ++nextRequestId;
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(() => {
       if (!pendingRequests.delete(id)) return;
       if (onLateOk) lateOkHandlers.set(id, onLateOk);
-      reject({ code: "timeout", detail: `Android 原生桥接调用超时（${method}）` });
+      reject(
+        localHostError(`Android 原生桥接调用超时（${method}）`, "本地设备响应超时", "timeout"),
+      );
     }, timeoutMs);
     pendingRequests.set(id, {
       resolve: (value) => resolve(value as T),
@@ -163,18 +167,21 @@ function callBridge<T>(
     } catch (err) {
       window.clearTimeout(timer);
       pendingRequests.delete(id);
-      reject({
-        code: "transport",
-        detail: err instanceof Error ? err.message : "发送原生桥接消息失败",
-      });
+      reject(
+        localHostError(
+          err instanceof Error ? err.message : "发送原生桥接消息失败",
+          "本地设备桥接异常",
+          "transport",
+        ),
+      );
     }
   });
 }
 
-/** 调起 Android 极简原生安装器校验包名/证书并拉起系统安装；需先授权未知来源时返回提示文案，出错时抛出标准 ErrorPayload。 */
+/** 调起 Android 极简原生安装器校验包名/证书并拉起系统安装；需先授权未知来源时返回提示文案，出错时抛出本地宿主错误。 */
 export async function installAndroidLocalApk(filePath: string): Promise<string | null> {
   if (!hasAndroidBridge()) {
-    throw { code: "unsupported", detail: "当前宿主未提供 APK 安装能力" };
+    throw localHostError("当前宿主未提供 APK 安装能力", "无法安装更新包");
   }
   const raw = await callBridge<unknown>("installLocalApk", { filePath }, HEAVY_BRIDGE_TIMEOUT_MS);
   const res = typeof raw === "string" ? raw.trim() : "";
@@ -182,7 +189,7 @@ export async function installAndroidLocalApk(filePath: string): Promise<string |
   if (res.startsWith("permission:")) {
     return res.slice("permission:".length).trim() || "请在系统设置中允许安装应用";
   }
-  throw { code: "storage", detail: res };
+  throw localHostError(res, "安装更新包失败");
 }
 
 interface AndroidKeepAliveTracker {
@@ -288,9 +295,10 @@ export async function isAndroidIgnoringBatteryOptimizations(): Promise<boolean> 
   }
 }
 
-/** 跳转 Android 系统电池优化设置页引导放行后台运行。 */
-export function requestAndroidIgnoreBatteryOptimizations(): void {
-  postBridgeNotice("requestIgnoreBatteryOptimizations");
+/** 跳转 Android 系统电池优化设置页引导放行后台运行；返回系统是否成功打开设置页。 */
+export async function requestAndroidIgnoreBatteryOptimizations(): Promise<boolean> {
+  if (!hasAndroidBridge()) return false;
+  return Boolean(await callBridge<boolean>("requestIgnoreBatteryOptimizations"));
 }
 
 /** 通过 Android 原生 ClipboardManager 写入文本（不受 WebView 手势超时或非 HTTPS 限制）。 */
@@ -306,7 +314,7 @@ export async function copyAndroidText(text: string): Promise<boolean> {
 /** 分片将 Base64 文件流式写入 Android 系统「下载」（MediaStore.Downloads），规避 WebView 忽略 blob `<a download>` 的限制。 */
 export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   if (!hasAndroidBridge()) {
-    throw { code: "unsupported", detail: "当前宿主未提供原生文件保存能力" };
+    throw localHostError("当前宿主未提供原生文件保存能力", "保存文件失败");
   }
   const startedRaw = await callBridge<unknown>(
     "beginSaveFile",
@@ -323,7 +331,7 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   const started = typeof startedRaw === "string" ? startedRaw : "";
   if (!started.startsWith("ok:")) {
     const detail = started.startsWith("err:") ? started.slice(4) : started || "创建下载文件失败";
-    throw { code: "storage", detail };
+    throw localHostError(detail, "保存文件失败");
   }
   const token = started.slice(3);
   try {
@@ -335,14 +343,14 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
       );
       const err = typeof writeRaw === "string" ? writeRaw.trim() : "";
       if (err) {
-        throw { code: "storage", detail: err };
+        throw localHostError(err, "保存文件失败");
       }
     }
     const doneRaw = await callBridge<unknown>("finishSaveFile", { token }, HEAVY_BRIDGE_TIMEOUT_MS);
     const done = typeof doneRaw === "string" ? doneRaw : "";
     if (!done.startsWith("ok:")) {
       const detail = done.startsWith("err:") ? done.slice(4) : done || "保存文件失败";
-      throw { code: "storage", detail };
+      throw localHostError(detail, "保存文件失败");
     }
     return done.slice(3) || input.fileName;
   } catch (err) {

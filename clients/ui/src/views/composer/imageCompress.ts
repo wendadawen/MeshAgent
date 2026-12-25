@@ -26,7 +26,7 @@ export function computeScaledSize(
   };
 }
 
-function encodeCanvasBlob(
+async function encodeCanvasBlob(
   bitmap: ImageBitmap,
   width: number,
   height: number,
@@ -34,27 +34,43 @@ function encodeCanvasBlob(
   quality: number,
 ): Promise<Blob | null> {
   if (typeof OffscreenCanvas !== "undefined") {
+    let canvas: OffscreenCanvas | null = null;
     try {
-      const canvas = new OffscreenCanvas(width, height);
+      canvas = new OffscreenCanvas(width, height);
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.drawImage(bitmap, 0, 0, width, height);
-        return canvas.convertToBlob({ type: mime, quality }).catch(() => null);
+        return await canvas.convertToBlob({ type: mime, quality }).catch(() => null);
       }
     } catch {
       // 部分旧版 WebView 虽暴露 OffscreenCanvas 但不支持 2D/WebP，回落 DOM Canvas。
+    } finally {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
   }
-  if (typeof document === "undefined") return Promise.resolve(null);
+  if (typeof document === "undefined") return null;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return Promise.resolve(null);
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), mime, quality);
-  });
+  try {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    return await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), mime, quality);
+    });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/** 判断当前运行环境与图片类型是否支持客户端缩放压缩（GIF 动图或无 createImageBitmap 时不重编码）。 */
+export function canCompressImage(mime: string): boolean {
+  return mime !== "image/gif" && typeof createImageBitmap === "function";
 }
 
 /** 必要时对静态大图执行异步压缩与等比缩放；任何环境不支持或压缩收益不足时无损回退原图。 */
@@ -62,11 +78,7 @@ export async function compressImageIfNeeded(
   file: File,
   mime: string,
 ): Promise<{ blob: Blob; mime: string }> {
-  if (
-    mime === "image/gif" ||
-    file.size <= COMPRESS_MIN_BYTES ||
-    typeof createImageBitmap !== "function"
-  ) {
+  if (!canCompressImage(mime) || file.size <= COMPRESS_MIN_BYTES) {
     return { blob: file, mime };
   }
 

@@ -11,8 +11,10 @@ import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { HubServicePage, NetworkPage } from "../src/views/settings/HubPages";
+import { HubsPage } from "../src/views/settings/LinkPages";
 import { formatShellArgs, parseShellArgs } from "../src/views/settings/mcpArgs";
-import { AboutPage, McpPage } from "../src/views/settings/MorePages";
+import { AboutPage } from "../src/views/settings/AboutPage";
+import { McpPage } from "../src/views/settings/McpPage";
 import { initUpdater } from "../src/state/updater";
 import { bumpHubEpoch } from "../src/state/rpc";
 import { createTestBridge, testConnectedState, testServerInfo } from "./fixtures/bridge";
@@ -65,6 +67,112 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
     // 点击重试按钮后加载成功
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await screen.findByText("Projects");
+    expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("DirPicker 切目录途中遇断线时记住目标目录，重连后自动补拉并选中", async () => {
+    const navGate = deferred<hubActions.DirListing>();
+    const listSpy = vi
+      .spyOn(hubActions, "listDirs")
+      .mockResolvedValueOnce({
+        type: "dirs",
+        current: "/Users/me",
+        parent: "/Users",
+        entries: [{ name: "Projects", path: "/Users/me/Projects" }],
+      })
+      .mockImplementationOnce(() => navGate.promise)
+      .mockResolvedValueOnce({
+        type: "dirs",
+        current: "/Users/me/Projects",
+        parent: "/Users/me",
+        entries: [],
+      });
+    const onChange = vi.fn();
+    useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), sessions: [] });
+
+    render(<DirPicker initial={null} selected={null} onChange={onChange} />);
+    await screen.findByText("Projects");
+    fireEvent.click(screen.getByRole("button", { name: "Projects" }));
+    expect(listSpy).toHaveBeenCalledWith("/Users/me/Projects");
+
+    // 导航在途时断线再重连，应自动补拉 /Users/me/Projects 并回传选中
+    act(() => {
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
+    });
+    act(() => {
+      useMesh.setState({ connection: makeConnected("h1") });
+    });
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(3));
+    expect(listSpy).toHaveBeenLastCalledWith("/Users/me/Projects");
+    expect(onChange).toHaveBeenLastCalledWith("/Users/me/Projects");
+    navGate.reject(new Error("aborted"));
+  });
+
+  it("HubsPage 切换中禁用全部移除按钮并取消已激活的二次确认，防止并发切与删", async () => {
+    const switchGate = deferred<void>();
+    vi.spyOn(hubActions, "switchHub").mockReturnValue(switchGate.promise);
+    useMesh.setState({
+      hubId: "h1",
+      hubName: "Hub 1",
+      connection: makeConnected("h1"),
+      sessions: [],
+      hubs: [
+        { hubId: "h1", name: "Hub 1", lanUrls: [], relayUrl: null, networkMode: "auto" },
+        { hubId: "h2", name: "Hub 2", lanUrls: [], relayUrl: null, networkMode: "auto" },
+      ],
+    });
+    render(<HubsPage />);
+    const removeBtns = screen.getAllByRole("button", { name: "移除" }) as HTMLButtonElement[];
+    fireEvent.click(removeBtns[0]!);
+    expect(screen.getByRole("button", { name: "确认移除" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "切换" }));
+    expect(screen.queryByRole("button", { name: "确认移除" })).toBeNull();
+    for (const btn of screen.getAllByRole("button", { name: "移除" }) as HTMLButtonElement[]) {
+      expect(btn.disabled).toBe(true);
+    }
+    await act(async () => {
+      switchGate.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      for (const btn of screen.getAllByRole("button", { name: "移除" }) as HTMLButtonElement[]) {
+        expect(btn.disabled).toBe(false);
+      }
+    });
+  });
+
+  it("DirPicker 非稳定 onChange 不引发请求风暴，且已有目录时失败的手动跳转断线重连不再重发", async () => {
+    const listSpy = vi
+      .spyOn(hubActions, "listDirs")
+      .mockResolvedValueOnce({
+        type: "dirs",
+        current: "/Users/me",
+        parent: "/Users",
+        entries: [{ name: "Projects", path: "/Users/me/Projects" }],
+      })
+      .mockRejectedValueOnce({ code: "not_found", detail: "目录不存在" });
+    useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), sessions: [] });
+
+    const { rerender } = render(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    await screen.findByText("Projects");
+    rerender(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    rerender(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    const filterInput = screen.getByPlaceholderText(/筛选子目录/);
+    fireEvent.change(filterInput, { target: { value: "/bad" } });
+    fireEvent.keyDown(filterInput, { key: "Enter" });
+    await screen.findByText(/内容不存在或已被删除/);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+
+    // 断线重连不应再次自动请求失败的 /bad
+    act(() => {
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
+    });
+    act(() => {
+      useMesh.setState({ connection: makeConnected("h1") });
+    });
     expect(listSpy).toHaveBeenCalledTimes(2);
   });
 

@@ -1,0 +1,208 @@
+/* 侧栏会话分组卡片、搜索空态与归档确认弹窗样式：从 Sidebar.module.css 拆出。 */
+
+.sec {
+  padding: 12px 6px 5px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--color-text-3);
+}
+
+.cardGroup {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
+}
+
+.groupCard {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 8px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px var(--color-line);
+  overflow: hidden;
+}
+
+.groupRows {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+}
+
+.empty {
+  padding: 28px 12px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-4);
+  text-align: center;
+}
+
+.group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 6px 0 10px;
+  border-radius: 0;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: background-color 0.16s var(--ease-spring);
+}
+
+.groupOpen {
+  color: var(--color-text-2);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.groupIco {
+  color: var(--color-text-4);
+}
+
+.groupName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--color-text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupCount {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
+.groupActs {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.groupAct {
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.more {
+  display: block;
+  width: 100%;
+  height: 30px;
+  padding-left: 10px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  text-align: left;
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.confirmBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: var(--fs-ui);
+  line-height: var(--lh);
+  color: var(--color-text-2);
+}
+
+.confirmList {
+  margin: 0;
+  padding-inline-start: var(--space-6);
+  color: var(--color-text);
+}
+
+.confirmNote {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .group:hover {
+    background: var(--color-hover);
+  }
+
+  .more:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .group:hover .groupName {
+    color: var(--color-text);
+  }
+
+  .group:hover .groupAct {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .groupAct {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 959px) {
+  .sec {
+    padding: 12px 6px 6px;
+    font-size: var(--fs-sm);
+  }
+
+  .cardGroup {
+    padding: 4px 6px;
+    border-radius: var(--radius-xl);
+  }
+
+  .groupCard {
+    margin-bottom: 10px;
+    border-radius: var(--radius-xl);
+  }
+
+  .group {
+    height: 44px;
+    padding: 0 8px 0 14px;
+  }
+
+  .groupName {
+    font-size: var(--fs-ui);
+  }
+
+  .groupRows {
+    padding: 4px 6px;
+  }
+
+  .groupAct {
+    width: 36px;
+    height: 36px;
+    border-radius: var(--radius-full);
+  }
+
+  .groupAct > svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .more {
+    height: 40px;
+    padding-left: 12px;
+    border-radius: var(--radius-md);
+  }
+}

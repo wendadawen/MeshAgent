@@ -2,7 +2,7 @@
 
 import type { ClientBridge } from "../bridge/interface";
 import type { StreamFilter } from "../protocol";
-import { NARROW_MEDIA_QUERY } from "./format";
+import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { isViewingSession, useMesh } from "./store";
 import {
   beginStreamSwitch,
@@ -10,6 +10,7 @@ import {
   confirmStreamWatch,
   confirmStreamWatchImmediate,
   finishStreamSwitch,
+  isSessionStreamWatched,
   setStreamUnwatched,
 } from "./streamWatch";
 import { clearPendingTimeline } from "./timelineCache";
@@ -20,7 +21,9 @@ function markStaleIfLoaded(sessionId: string) {
   useMesh.setState((s) => {
     const tl = s.timelines[sessionId];
     if (!tl?.loaded) return s;
-    return { timelines: { ...s.timelines, [sessionId]: { ...tl, loaded: false } } };
+    return {
+      timelines: { ...s.timelines, [sessionId]: { ...tl, loaded: false, loadingMore: false } },
+    };
   });
 }
 
@@ -34,7 +37,9 @@ function resolveWatchedSession(
   return active && s.mode === "chat" && s.narrowView !== "list" ? s.activeId : null;
 }
 
-export type FocusSyncCleanup = (() => void) & { onHostResume: () => void };
+type FocusSyncCleanup = (() => void) & { onHostResume: () => void };
+
+const RETRY_DELAYS_MS = [500, 1000, 2000] as const;
 
 /** 订阅连接状态、当前会话与页面可见性，去重上报 `Command::SetFocus` 与省流 `StreamFilter` 到 Hub。 */
 export function bindHubFocusSync(
@@ -48,7 +53,32 @@ export function bindHubFocusSync(
   let pageHidden = false;
   let watched: string | null = null;
   let hadRestrictionOnConn = false;
+  let pushSeq = 0;
+  let retryAttempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const unwatchedBaseline = new Map<string, number>();
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const scheduleRetry = (mySeq: number) => {
+    if (pushSeq !== mySeq) return;
+    const cur = useMesh.getState();
+    if (!cur.hubId || cur.connection.state !== "connected") return;
+    const delay = RETRY_DELAYS_MS[retryAttempt];
+    if (delay === undefined) return;
+    retryAttempt += 1;
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (pushSeq !== mySeq) return;
+      push(false, true);
+    }, delay);
+  };
 
   const recordUnwatched = (sessionId: string, updatedAt: number) => {
     if (!unwatchedBaseline.has(sessionId)) {
@@ -56,9 +86,12 @@ export function bindHubFocusSync(
     }
   };
 
-  const push = (forceInactive = false) => {
+  const push = (forceInactive = false, fromRetry = false) => {
+    clearRetryTimer();
+    if (!fromRetry) retryAttempt = 0;
     const s = useMesh.getState();
-    if (s.hubId !== lastHubId) {
+    const hubSwitched = s.hubId !== lastHubId;
+    if (hubSwitched) {
       lastHubId = s.hubId;
       unwatchedBaseline.clear();
     }
@@ -67,13 +100,18 @@ export function bindHubFocusSync(
         const cur = s.sessions.find((x) => x.id === watched);
         recordUnwatched(watched, cur?.updated_at ?? 0);
       }
+      pushSeq += 1;
+      retryAttempt = 0;
       lastKey = null;
       lastConnKey = null;
       watched = null;
       hadRestrictionOnConn = false;
-      clearWatchedStreamSession();
+      // 同 Hub 断线保持 filterActive=true/confirmedWatched=null，仅切 Hub 时清零，防重连期误折叠漏正文。
+      if (hubSwitched || !s.hubId) clearWatchedStreamSession();
+      else setStreamUnwatched();
       return;
     }
+    if (hubSwitched) clearWatchedStreamSession();
     const docVisible = typeof document === "undefined" || !document.hidden;
     const winFocused =
       !desktop || typeof document === "undefined" || typeof document.hasFocus !== "function"
@@ -90,6 +128,7 @@ export function bindHubFocusSync(
     const key = `${connKey}\0${sessionId ?? ""}\0${active ? "1" : "0"}\0${nextWatched ?? ""}`;
     if (lastKey === key) return;
 
+    const mySeq = (pushSeq += 1);
     const isFreshConn = lastConnKey !== connKey;
     const prevWatched = isFreshConn ? null : watched;
     if (isFreshConn) {
@@ -122,14 +161,20 @@ export function bindHubFocusSync(
       setStreamUnwatched();
       void bridge
         .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
+        .then(() => {
+          if (pushSeq === mySeq) retryAttempt = 0;
+        })
         .catch(() => {
-          if (lastKey === key) lastKey = null;
+          if (pushSeq === mySeq) {
+            lastKey = null;
+            scheduleRetry(mySeq);
+          }
         });
       return;
     }
 
-    // 仅当新连接从未启用过过滤且本次无需等待旧过滤流排空时才立即确认；否则必须等 Hub 确认 SetFocus 并刷空预聚焦事件后再放行。
-    const needsConfirm = hadRestrictionOnConn && nextWatched !== prevWatched;
+    // 基于已确认订阅态判断确认屏障，杜绝失焦/切窄屏面板重入 push() 时借乐观 watched 绕过等待。
+    const needsConfirm = hadRestrictionOnConn && !isSessionStreamWatched(nextWatched);
     if (!needsConfirm) {
       confirmStreamWatchImmediate(nextWatched);
       const baseline = unwatchedBaseline.get(nextWatched);
@@ -144,8 +189,17 @@ export function bindHubFocusSync(
       }
       void bridge
         .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
+        .then(() => {
+          if (pushSeq === mySeq) retryAttempt = 0;
+        })
         .catch(() => {
-          if (lastKey === key) lastKey = null;
+          if (pushSeq === mySeq) {
+            lastKey = null;
+            watched = prevWatched;
+            hadRestrictionOnConn = true;
+            setStreamUnwatched();
+            scheduleRetry(mySeq);
+          }
         });
       return;
     }
@@ -163,8 +217,11 @@ export function bindHubFocusSync(
     void bridge
       .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
       .then(() => {
+        if (pushSeq !== mySeq) return;
+        retryAttempt = 0;
         // 先以未确认态刷空 SetFocus 之前已入队的过滤事件，确保任何残缺回合一律标旧而非误折叠。
         flushPendingBatch?.();
+        if (pushSeq !== mySeq) return;
         const cur = useMesh.getState();
         const curConnKey =
           cur.hubId && cur.connection.state === "connected"
@@ -179,7 +236,12 @@ export function bindHubFocusSync(
         }
       })
       .catch(() => {
-        if (lastKey === key) lastKey = null;
+        // 仅最新一次推送失败时回滚并按有界退避自动重试，避免永久卡死未订阅态。
+        if (pushSeq === mySeq) {
+          lastKey = null;
+          watched = null;
+          scheduleRetry(mySeq);
+        }
       })
       .finally(() => {
         finishStreamSwitch(seq);
@@ -231,6 +293,9 @@ export function bindHubFocusSync(
   push();
 
   const cleanup = (() => {
+    pushSeq += 1;
+    retryAttempt = 0;
+    clearRetryTimer();
     clearWatchedStreamSession();
     offStore();
     if (typeof document !== "undefined")

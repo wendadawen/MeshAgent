@@ -1,12 +1,85 @@
 // 连接周期内的时间线与实时态恢复辅助（切 Hub、重连恢复、漏帧降级与序号回退重置）。
 
+import type { ClientBridge, HubConnectionState } from "../bridge/interface";
+import { alertBatch } from "./alertBatch";
 import type { CollabTurnEventsState } from "./collabModel";
 import { clearCollabRefreshes } from "./collabRefresh";
+import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { clearHubFlights } from "./hubSync";
+import { announceAlerts } from "./notify";
+import { dismissNotifyToastsForHub } from "./notifyToast";
+import { cancelHubCacheWrites } from "./offlineCache";
 import { clearQueueHeld } from "./queueMeta";
-import { clearSessionMergeState, EMPTY_LIVE_STATE, loadingBuffers, useMesh } from "./store";
+import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
+import { clearSessionMergeState } from "./sessionIndex";
+import {
+  createEmptyHubState,
+  EMPTY_LIVE_STATE,
+  isViewingSession,
+  loadingBuffers,
+  useMesh,
+  type MeshState,
+  type ReconnectGrace,
+} from "./store";
 import { forgetTimelines } from "./timelineCache";
-import type { Timeline } from "./types";
+import type { Alert, Timeline } from "./types";
+import { clearWebTargetSyncState } from "./ui";
+
+const CATCHUP_QUIET_MS = 1200;
+
+/** 弹出补齐或实时通知前按最新前台直视状态重算 away，避免用户已切入/切离会话后语义错位。 */
+export function refreshAlertAway(alerts: Alert[]): Alert[] {
+  if (alerts.length === 0) return alerts;
+  const s = useMesh.getState();
+  return alerts.map((alert) => {
+    const sid = alert.target?.sessionId;
+    return sid ? { ...alert, away: !isViewingSession(s, sid) } : alert;
+  });
+}
+
+/** 补齐静默收敛器：末条事件被 StreamFilter 跳过导致 seq 未达 catchupUntil 时，静默期满仅刷出未决决策并保持补齐水位防护。 */
+export function createCatchupFlushController(opts: {
+  isActive: (epoch: number) => boolean;
+  getBridge: () => ClientBridge | null;
+}) {
+  let timer = 0;
+  const cancel = () => {
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+  };
+  const schedule = (hubId: string | null, epoch: number) => {
+    cancel();
+    if (!hubId || !alertBatch.hasPendingCatchup(hubId)) return;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      if (!opts.isActive(epoch)) return;
+      const cur = useMesh.getState();
+      if (cur.hubId !== hubId || cur.connection.state !== "connected") return;
+      const flushed = alertBatch.flushCatchup(hubId);
+      if (flushed.length > 0) announceAlerts(opts.getBridge(), refreshAlertAway(flushed));
+    }, CATCHUP_QUIET_MS);
+  };
+  return { schedule, cancel };
+}
+
+/** 宿主回到前台时若当前活跃会话未加载或残留后台期失败态，立刻清错并递增加载代际触发恢复拉取。 */
+export function recoverActiveSessionOnResume() {
+  const { connection, activeId, timelines, sessionLoadErrors } = useMesh.getState();
+  if (
+    activeId &&
+    connection.state === "connected" &&
+    (typeof document === "undefined" || !document.hidden) &&
+    (!timelines[activeId]?.loaded || Boolean(sessionLoadErrors[activeId])) &&
+    !loadingBuffers.has(activeId)
+  ) {
+    useMesh.setState((s) => {
+      const { [activeId]: _cleared, ...restErrors } = s.sessionLoadErrors;
+      return { sessionLoadErrors: restErrors, sessionLoadGen: s.sessionLoadGen + 1 };
+    });
+  }
+}
 
 function mapTimelines(
   source: Record<string, Timeline>,
@@ -26,45 +99,74 @@ function mapTimelines(
   return changed ? next : null;
 }
 
+function clearInFlightLoadingPatch(s: MeshState): Partial<MeshState> {
+  const timelines = mapTimelines(s.timelines, (tl) =>
+    tl.loadingMore || tl.loadEarlierFailed
+      ? { ...tl, loadingMore: false, loadEarlierFailed: false }
+      : null,
+  );
+  let collabChanged = false;
+  const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
+  for (const [key, item] of Object.entries(s.collabTurnEvents)) {
+    if (item.loading) {
+      collabChanged = true;
+      collabTurnEvents[key] = { ...item, loading: false };
+    } else {
+      collabTurnEvents[key] = item;
+    }
+  }
+  return {
+    ...(timelines ? { timelines } : {}),
+    ...(collabChanged ? { collabTurnEvents } : {}),
+  };
+}
+
 /** 同 Hub 递增 epoch 时复位所有在途分页与协作事件加载态，避免旧请求因代际过期永久卡死。 */
 export function resetInFlightLoadingStates() {
   loadingBuffers.clear();
   useMesh.setState((s) => {
-    const timelines = mapTimelines(s.timelines, (tl) =>
-      tl.loadingMore || tl.loadEarlierFailed
-        ? { ...tl, loadingMore: false, loadEarlierFailed: false }
-        : null,
-    );
-    let collabChanged = false;
-    const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
-    for (const [key, item] of Object.entries(s.collabTurnEvents)) {
-      if (item.loading) {
-        collabChanged = true;
-        collabTurnEvents[key] = { ...item, loading: false };
-      } else {
-        collabTurnEvents[key] = item;
-      }
-    }
-    if (!timelines && !collabChanged) return s;
-    return {
-      ...(timelines ? { timelines } : {}),
-      ...(collabChanged ? { collabTurnEvents } : {}),
-    };
+    const patch = clearInFlightLoadingPatch(s);
+    return Object.keys(patch).length > 0 ? patch : s;
   });
 }
 
-/** 重连恢复时清除会话首屏与向前翻页失败标记，并递增加载代际号触发自动补拉。 */
-export function clearLoadFailuresOnReconnect() {
-  useMesh.setState((s) => {
-    const timelines = mapTimelines(s.timelines, (tl) =>
-      tl.loadEarlierFailed ? { ...tl, loadEarlierFailed: false } : null,
-    );
-    return {
-      ...(timelines ? { timelines } : {}),
-      sessionLoadErrors: {},
-      sessionLoadGen: s.sessionLoadGen + 1,
-    };
-  });
+/** 将建连/心跳后的连接态、游标、加载复位与握手元信息合并为单次状态补丁，减少订阅者重复重渲染。 */
+export function buildConnectedStatePatch(
+  s: MeshState,
+  opts: {
+    next: Extract<HubConnectionState, { state: "connected" }>;
+    nextGrace: ReconnectGrace | null;
+    enteredConnected: boolean;
+    clearIdentity: boolean;
+    resetLastSeq?: boolean;
+  },
+): Partial<MeshState> {
+  const patch: Partial<MeshState> = {
+    connection: opts.next,
+    reconnectGrace: opts.nextGrace,
+    lastSeq: opts.resetLastSeq ? opts.next.latestSeq : Math.max(s.lastSeq, opts.next.latestSeq),
+  };
+  if (opts.clearIdentity) {
+    patch.currentLink = null;
+    patch.links = [];
+    patch.externalMcps = [];
+  }
+  if (opts.enteredConnected) {
+    if (!opts.resetLastSeq) Object.assign(patch, clearInFlightLoadingPatch(s));
+    patch.sessionLoadErrors = {};
+    patch.sessionLoadGen = s.sessionLoadGen + 1;
+    patch.currentLink = opts.next.link ?? null;
+    const cleanName = opts.next.server.name.trim();
+    if (cleanName) {
+      if (s.hubName !== cleanName) patch.hubName = cleanName;
+      if (s.hubId && s.hubs.some((item) => item.hubId === s.hubId && item.name !== cleanName)) {
+        patch.hubs = s.hubs.map((item) =>
+          item.hubId === s.hubId ? { ...item, name: cleanName } : item,
+        );
+      }
+    }
+  }
+  return patch;
 }
 
 /** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并复位队列/计时瞬态，待后台静默重拉后原子替换。 */
@@ -99,7 +201,11 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
 /** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉。 */
 export function invalidateLiveState(
   discardPendingBatch: () => void,
-  options: { resetSessions?: boolean; nextLastSeq?: number } = {},
+  options: {
+    resetSessions?: boolean;
+    nextLastSeq?: number;
+    extraPatch?: (s: MeshState) => Partial<MeshState>;
+  } = {},
 ) {
   discardPendingBatch();
   clearCollabRefreshes();
@@ -113,5 +219,46 @@ export function invalidateLiveState(
     sessionLoadGen: s.sessionLoadGen + 1,
     ...(options.resetSessions ? { sessions: [] } : {}),
     ...(options.nextLastSeq !== undefined ? { lastSeq: options.nextLastSeq } : {}),
+    ...(options.extraPatch ? options.extraPatch(s) : {}),
+  }));
+}
+
+/** 原子清空归属当前 Hub 的状态切片并同步落定目标连接元信息（切离主机时保留按 Hub 隔离的内存草稿）。 */
+export function clearHubState(
+  prevHubId: string | null,
+  nextHubId: string | null,
+  dropHubId?: string,
+  meta?: {
+    hubId: string | null;
+    hubName: string;
+    connection: HubConnectionState;
+    reconnectGrace?: null;
+  },
+) {
+  loadingBuffers.clear();
+  clearWebTargetSyncState();
+  clearSessionMergeState();
+  if (prevHubId) {
+    alertBatch.leaveHub(prevHubId);
+    cancelHubCacheWrites(prevHubId);
+    dismissNotifyToastsForHub(prevHubId);
+    clearReviewAnnotationsForHub(prevHubId);
+  }
+  if (dropHubId && dropHubId !== prevHubId) clearReviewAnnotationsForHub(dropHubId);
+  useMesh.setState((s) => ({
+    ...createEmptyHubState(),
+    ...(dropHubId
+      ? {
+          hubs: s.hubs.filter((h) => h.hubId !== dropHubId),
+          drafts: {},
+          newChat: null,
+          hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId),
+        }
+      : switchHubDrafts(s, prevHubId, nextHubId)),
+    ...(meta ?? {}),
+    lightbox: null,
+    settingsPage: null,
+    dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
+    narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
   }));
 }

@@ -1,7 +1,7 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type { ExternalMcpServer, ProviderKind, Reply } from "../protocol";
+import type { ExternalMcpServer, ModelPrefs, ProviderKind, Reply } from "../protocol";
 import {
   connectHub,
   currentHubEpoch,
@@ -14,8 +14,9 @@ import {
   updateHubNetwork,
 } from "./connection";
 import { alertError, fail, reportError } from "./errors";
-import { normalizeRelayUrl } from "./format";
+import { normalizeRelayUrl } from "../lib/format";
 import { applyHubSettingsReply, claimSyncSeq, probeQuotas, nextSyncSeq } from "./hubSync";
+import { cleanIdMap, normalizeModelPrefs } from "./modelPrefs";
 import { expectReply, runEpoch } from "./rpc";
 import { useMesh } from "./store";
 import type { PendingItem } from "./types";
@@ -37,8 +38,14 @@ export const startHub = () => runSafe(startLocalHub);
 export const stopHub = () =>
   isConnected() ? runEpoch(() => invoke({ type: "stop_hub" }), undefined) : Promise.resolve();
 
-/** 重启同机 Hub 以切换到最新内嵌版本。 */
-export const upgradeLocalHub = () => runSafe(restartLocalHub);
+/** 重启同机 Hub 以切换到最新内嵌版本（停服或重拉超时/异常一律显式告警，不被连接静默集吞掉）。 */
+export async function upgradeLocalHub() {
+  try {
+    await restartLocalHub();
+  } catch (err) {
+    alertError(err);
+  }
+}
 
 /** 用配对码添加 Hub，成功返回 true。连不上新 Hub 时横幅不会体现，所以连接类错误也要提示。 */
 export async function addHub(code: string): Promise<boolean> {
@@ -95,20 +102,6 @@ export async function renameCurrentLink(name: string) {
   }, undefined);
 }
 
-/** 规范化全局派工授权表：去首尾空白、去重并移除空数组键（空对象表示全部拒绝）。 */
-function normalizeDelegatedModels(
-  raw: Partial<Record<ProviderKind, string[]>>,
-): Partial<Record<ProviderKind, string[]>> {
-  const out: Partial<Record<ProviderKind, string[]>> = {};
-  for (const key of Object.keys(raw) as ProviderKind[]) {
-    const ids = raw[key];
-    if (!Array.isArray(ids)) continue;
-    const deduped = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
-    if (deduped.length > 0) out[key] = deduped;
-  }
-  return out;
-}
-
 interface HubSettingsPatch {
   name?: string;
   idleMinutes?: number;
@@ -151,7 +144,7 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
         name: patch.name ?? null,
         idle_minutes: patch.idleMinutes ?? null,
         ...(patch.delegatedModels !== undefined
-          ? { delegated_models: normalizeDelegatedModels(patch.delegatedModels) }
+          ? { delegated_models: cleanIdMap(patch.delegatedModels) }
           : {}),
         relay_url: patch.relayUrl ?? null,
         ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
@@ -159,20 +152,25 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
           ? { browser_mcp_enabled: patch.browserMcpEnabled }
           : {}),
         ...(patch.hiddenModels !== undefined
-          ? { hidden_models: normalizeDelegatedModels(patch.hiddenModels) }
+          ? { hidden_models: cleanIdMap(patch.hiddenModels) }
           : {}),
         ...(patch.pinnedModels !== undefined
-          ? { pinned_models: normalizeDelegatedModels(patch.pinnedModels) }
+          ? { pinned_models: cleanIdMap(patch.pinnedModels) }
           : {}),
       });
       if (reply.type !== "hub_settings") return false;
-      if (patch.relayUrl !== undefined && targetHubId) {
-        // 同步剥离查询口令后的中继地址到请求发起时锁定的目标 Hub，防止切 Hub 后串写到另一台机器。
-        const clean = normalizeRelayUrl(reply.relay_url);
-        await updateHubNetwork(targetHubId, { relayUrl: clean });
+      if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) {
+        applyHubSettingsReply(targetHubId, reply, false, reqSeq);
       }
-      if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return true;
-      applyHubSettingsReply(targetHubId, reply, false, reqSeq);
+      if (patch.relayUrl !== undefined && targetHubId) {
+        // 同步剥离查询口令后的中继地址到目标 Hub；独立捕获错误，不回滚已提交的 Hub 设置。
+        const clean = normalizeRelayUrl(reply.relay_url);
+        try {
+          await updateHubNetwork(targetHubId, { relayUrl: clean });
+        } catch (err) {
+          if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) reportError(err);
+        }
+      }
       return true;
     },
     false,
@@ -187,10 +185,14 @@ export function updateHubSettings(patch: HubSettingsPatch): Promise<boolean> {
   return enqueueSettingsWrite(() => submitHubSettings(patch), false);
 }
 
-/** 整表字段在出队后重读已提交快照，不能用入队前的旧表恢复其他 Link 刚撤销的授权。 */
-function editSettings(
-  build: (state: ReturnType<typeof useMesh.getState>) => HubSettingsPatch,
-): Promise<boolean> {
+interface HubSettingsSnapshot {
+  delegatedModels: Partial<Record<ProviderKind, string[]>>;
+  autoCompact: Partial<Record<ProviderKind, string>>;
+  modelPrefs: ModelPrefs;
+}
+
+/** 整表字段直接基于本次 get_hub_settings 规范化后的最新回包构造补丁，杜绝并发 SyncScope 丢弃后覆写他端字段。 */
+function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch): Promise<boolean> {
   return enqueueSettingsWrite(
     () =>
       runEpoch(async (epoch) => {
@@ -201,7 +203,12 @@ function editSettings(
         if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
         applyHubSettingsReply(hubId, reply, false, seq);
         if (!isHubEpoch(epoch)) return false;
-        return submitHubSettings(build(useMesh.getState()));
+        const latest: HubSettingsSnapshot = {
+          delegatedModels: reply.delegated_models ?? {},
+          autoCompact: reply.auto_compact ?? {},
+          modelPrefs: normalizeModelPrefs(reply.model_prefs),
+        };
+        return submitHubSettings(build(latest));
       }, false),
     false,
   );
@@ -212,7 +219,7 @@ export function toggleDelegatedModel(provider: ProviderKind, modelId: string): P
   const id = modelId.trim();
   if (!id) return Promise.resolve(false);
   return editSettings(({ delegatedModels }) => {
-    const next = normalizeDelegatedModels(delegatedModels);
+    const next = cleanIdMap(delegatedModels);
     const list = next[provider] ?? [];
     const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
     if (rest.length > 0) next[provider] = rest;
@@ -283,7 +290,17 @@ export async function setProviderEnabledModels(
       if (hidden.length > 0) nextHidden[provider] = hidden;
       else delete nextHidden[provider];
     }
-    return { hiddenModels: nextHidden };
+    const hiddenSet = new Set(nextHidden[provider] ?? []);
+    const nextPinned: Partial<Record<ProviderKind, string[]>> = {
+      ...(modelPrefs.pinned_models ?? {}),
+    };
+    const curPinned = nextPinned[provider];
+    if (curPinned && hiddenSet.size > 0) {
+      const rest = curPinned.filter((id) => !hiddenSet.has(id));
+      if (rest.length > 0) nextPinned[provider] = rest;
+      else delete nextPinned[provider];
+    }
+    return { hiddenModels: nextHidden, pinnedModels: nextPinned };
   });
 }
 

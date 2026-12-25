@@ -54,6 +54,10 @@
   top: var(--macos-titlebar-h);
 }
 
+.app[data-platform="macos"]:not([data-narrow]) .sideDrag {
+  top: var(--macos-titlebar-h);
+}
+
 .side {
   position: absolute;
   top: 0;
@@ -86,7 +90,7 @@
 
 .sideDrag {
   position: absolute;
-  top: var(--macos-titlebar-h);
+  top: 0;
   right: 0;
   bottom: 0;
   z-index: var(--z-resize);
@@ -214,7 +218,7 @@
 .panelIn {
   /* 外层合成位移仅负责滑入滑出，内部始终按真实展开宽度排版，避免逐帧重排。 */
   width: calc(var(--panel-open-w) - 8px);
-  min-width: var(--panel-min-w, 280px);
+  min-width: calc(var(--panel-min-w, 280px) - 8px);
   height: 100%;
   opacity: 0;
   transition: opacity 0.2s var(--ease-spring);

@@ -29,8 +29,8 @@ import {
   ensureWebBrowser,
   getWebBrowserStatus,
   listCdpTargets,
-  onWorkspaceEvent,
 } from "../../state/workspace";
+import { onWorkspaceEvent } from "../../state/workspaceEvents";
 import { CollaborationTab } from "../chat/Collaboration";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
@@ -181,7 +181,7 @@ const Panel = memo(
       closeTab(session.id, item.id);
       if (item.cdpPort && targetId) {
         void closeCdpTab(item.cdpPort, targetId, session.id)
-          .catch(() => undefined)
+          .catch(reportError)
           .finally(() => {
             finishWebTargetClosing(session.id, targetId);
           });

@@ -1,4 +1,32 @@
-/* Agents 设置详情页局部样式：模型列表筛选与上下文自动压缩策略 */
+/* Agents 设置与协作授权局部样式：详情顶栏、厂商分组、模型筛选与上下文自动压缩策略 */
+
+.detailHead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 6px;
+  margin-left: -6px;
+  font-size: var(--fs-xl);
+  font-weight: 620;
+}
+
+.vendor {
+  border-top: 1px solid var(--color-line);
+}
+
+.vendorHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px 4px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--color-text-2);
+}
+
+.vendorList {
+  padding: 4px 6px 8px;
+}
 
 .modelSearch {
   display: flex;

@@ -1,189 +1,34 @@
 // 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览。
 
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { observeElementResize } from "./asyncHooks";
-import { Icon, type IconName } from "./Icon";
 import { Button } from "./controls";
-import { isNativeImeEvent } from "./keys";
+import { Icon, type IconName } from "./Icon";
+import {
+  POP_MARGIN,
+  clampToViewport,
+  getViewportRect,
+  registerEscapeHandler,
+  suppressNextClick,
+  useFocusTrap,
+  useNarrowSheet,
+  useViewportReposition,
+} from "./overlayCore";
 import layout from "./layout.module.css";
 import styles from "./overlays.module.css";
 
+export {
+  clampToViewport,
+  getViewportRect,
+  registerEscapeHandler,
+  suppressNextClick,
+  useFocusTrap,
+  useViewportReposition,
+};
+
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 
-const POP_MARGIN = 8;
 const POP_GAP = 6;
-
-type EscapeHandler = (e: KeyboardEvent) => boolean;
-
-const escapeStack: Array<{ id: number; priority: number; handler: EscapeHandler }> = [];
-let escapeSeq = 0;
-let escapeListening = false;
-
-function onGlobalEscape(e: KeyboardEvent) {
-  if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
-  const ordered = [...escapeStack].sort((a, b) => b.priority - a.priority || b.id - a.id);
-  for (const item of ordered) {
-    if (item.handler(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      return;
-    }
-  }
-}
-
-/** 按优先级 + LIFO 顺序分发 Escape：Popover（高优先级）始终先于 Dialog 关闭，即使同帧挂载也不反转。 */
-export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () => void {
-  const id = (escapeSeq += 1);
-  escapeStack.push({ id, priority, handler });
-  if (!escapeListening) {
-    window.addEventListener("keydown", onGlobalEscape);
-    escapeListening = true;
-  }
-  return () => {
-    const idx = escapeStack.findIndex((item) => item.id === id);
-    if (idx >= 0) escapeStack.splice(idx, 1);
-    if (escapeStack.length === 0 && escapeListening) {
-      window.removeEventListener("keydown", onGlobalEscape);
-      escapeListening = false;
-    }
-  };
-}
-
-/** 只消耗当前触摸/笔抬起后的合成点击；拖动取消、下一次按下和键盘激活不能被误吞。 */
-export function suppressNextClick(down: PointerEvent) {
-  if (down.pointerType !== "touch" && down.pointerType !== "pen") return;
-  const ac = new AbortController();
-  const options = { capture: true, signal: ac.signal };
-  let timer = 0;
-  const cleanup = () => {
-    window.clearTimeout(timer);
-    ac.abort();
-  };
-  document.addEventListener("pointerdown", cleanup, options);
-  document.addEventListener("pointercancel", cleanup, options);
-  window.addEventListener("blur", cleanup, options);
-  document.addEventListener(
-    "pointerup",
-    (up) => {
-      if (up.pointerId !== down.pointerId) return;
-      document.addEventListener(
-        "click",
-        (click) => {
-          // Android WebView 触摸合成的 click 可能携带 pointerId=-1，仅当为其他有效指针时放行。
-          if (
-            !click.detail ||
-            ("pointerId" in click &&
-              typeof click.pointerId === "number" &&
-              click.pointerId >= 0 &&
-              click.pointerId !== down.pointerId)
-          ) {
-            return;
-          }
-          cleanup();
-          click.preventDefault();
-          click.stopImmediatePropagation();
-        },
-        options,
-      );
-      timer = window.setTimeout(cleanup, 400);
-    },
-    options,
-  );
-}
-
-interface ViewportRect {
-  vx: number;
-  vy: number;
-  vw: number;
-  vh: number;
-}
-
-export function getViewportRect(): ViewportRect {
-  const vv = window.visualViewport;
-  return {
-    vx: vv?.offsetLeft ?? 0,
-    vy: vv?.offsetTop ?? 0,
-    vw: vv?.width ?? window.innerWidth,
-    vh: vv?.height ?? window.innerHeight,
-  };
-}
-
-export function clampToViewport(
-  value: number,
-  size: number,
-  origin: number,
-  extent: number,
-  margin = POP_MARGIN,
-): number {
-  return Math.max(origin + margin, Math.min(value, origin + extent - size - margin));
-}
-
-/** 监听尺寸变化、窗口滚动与可视视口变化并在 rAF 内合并重定位浮层。 */
-export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, place: () => void) {
-  useLayoutEffect(() => {
-    place();
-    const offResize = observeElementResize(targetRef.current, place);
-    let rafId = 0;
-    const schedulePlace = (ev?: Event) => {
-      if (
-        ev &&
-        targetRef.current &&
-        ev.target instanceof Node &&
-        targetRef.current.contains(ev.target)
-      ) {
-        return;
-      }
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        place();
-      });
-    };
-    window.addEventListener("resize", schedulePlace);
-    window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
-    const vv = window.visualViewport;
-    vv?.addEventListener("resize", schedulePlace);
-    vv?.addEventListener("scroll", schedulePlace);
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      offResize();
-      window.removeEventListener("resize", schedulePlace);
-      window.removeEventListener("scroll", schedulePlace, true);
-      vv?.removeEventListener("resize", schedulePlace);
-      vv?.removeEventListener("scroll", schedulePlace);
-    };
-  }, [targetRef, place]);
-}
-
-export const NARROW_SHEET_QUERY = "(max-width: 959px)";
-
-function useNarrowSheet(enabled: boolean): boolean {
-  const [narrow, setNarrow] = useState(
-    () => enabled && typeof window !== "undefined" && window.matchMedia(NARROW_SHEET_QUERY).matches,
-  );
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") {
-      setNarrow(false);
-      return;
-    }
-    const media = window.matchMedia(NARROW_SHEET_QUERY);
-    setNarrow(media.matches);
-    const onChange = () => setNarrow(media.matches);
-    media.addEventListener("change", onChange);
-    return () => media.removeEventListener("change", onChange);
-  }, [enabled]);
-  return narrow;
-}
 
 /** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位；开启 `mobileSheet` 时窄屏升级为全宽底部抽屉。 */
 export function Popover(props: {
@@ -208,17 +53,33 @@ export function Popover(props: {
     [contentRef],
   );
 
+  // 抽屉打开前若焦点在输入控件上则主动失焦，关闭时不回焦该输入控件防移动端软键盘二次弹出。
+  const blurredInputRef = useRef(false);
+  const wasSheetRef = useRef(false);
+  if (asSheet && !wasSheetRef.current) {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    blurredInputRef.current =
+      active instanceof HTMLElement &&
+      (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable);
+  } else if (!asSheet && wasSheetRef.current) {
+    blurredInputRef.current = false;
+  }
+  wasSheetRef.current = asSheet;
+
   useEffect(() => {
     if (!asSheet) return;
     // 打开底部抽屉前主动收起输入焦点，避免软键盘回落造成视口跳动与二次弹出感。
     const active = document.activeElement;
     if (
       active instanceof HTMLElement &&
-      (active.tagName === "TEXTAREA" || active.tagName === "INPUT")
+      (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)
     ) {
+      blurredInputRef.current = true;
       active.blur();
     }
   }, [asSheet]);
+
+  useFocusTrap(popRef, asSheet, () => !blurredInputRef.current);
 
   const place = useCallback(() => {
     if (asSheet) return;
@@ -237,11 +98,11 @@ export function Popover(props: {
     const spaceBelow = vy + vh - rect.bottom - POP_GAP - POP_MARGIN;
     const spaceAbove = rect.top - vy - POP_GAP - POP_MARGIN;
     const openAbove = placement === "above-start" || (rawH > spaceBelow && spaceAbove > spaceBelow);
-    const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
+    const availH = Math.max(120, vh - POP_MARGIN * 2);
+    const maxH = Math.min(availH, Math.max(120, openAbove ? spaceAbove : spaceBelow));
     const h = Math.min(rawH, maxH);
-    const top = openAbove
-      ? Math.max(vy + POP_MARGIN, rect.top - POP_GAP - h)
-      : Math.min(vy + vh - h - POP_MARGIN, rect.bottom + POP_GAP);
+    const rawTop = openAbove ? rect.top - POP_GAP - h : rect.bottom + POP_GAP;
+    const top = clampToViewport(rawTop, h, vy, vh);
 
     pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
     pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
@@ -274,7 +135,7 @@ export function Popover(props: {
               }
             }}
           >
-            <div ref={setPopRef} className={cx(styles.popSheet, props.className)}>
+            <div ref={setPopRef} tabIndex={-1} className={cx(styles.popSheet, props.className)}>
               <span className={styles.sheetHandle} aria-hidden="true" />
               {sheetTitle ? (
                 <div className={styles.popSheetHead}>
@@ -319,68 +180,6 @@ export function MenuTitle(props: { children: ReactNode }) {
 
 export function MenuSep() {
   return <div className={styles.sep} />;
-}
-
-const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
-const focusTrapStack: HTMLElement[] = [];
-
-function restoreFocus(el: Element | null) {
-  if (el instanceof HTMLElement && el.isConnected) {
-    el.focus({ preventScroll: true });
-  }
-}
-
-/** 共享焦点陷阱：激活时自动移入焦点、拦截 Tab 在容器内循环并在退出时按需归还焦点；多层叠放仅顶层生效。 */
-export function useFocusTrap(
-  containerRef: RefObject<HTMLElement | null>,
-  active = true,
-  shouldRestoreFocus?: () => boolean,
-) {
-  const shouldRestoreRef = useRef(shouldRestoreFocus);
-  shouldRestoreRef.current = shouldRestoreFocus;
-  useEffect(() => {
-    if (!active) return;
-    const container = containerRef.current;
-    if (!container) return;
-    const prevFocus = document.activeElement;
-    focusTrapStack.push(container);
-    if (!container.contains(prevFocus)) {
-      container.focus({ preventScroll: true });
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Tab" || e.defaultPrevented) return;
-      if (focusTrapStack[focusTrapStack.length - 1] !== container) return;
-      const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-      if (nodes.length === 0) {
-        e.preventDefault();
-        container.focus({ preventScroll: true });
-        return;
-      }
-      const first = nodes[0]!;
-      const last = nodes[nodes.length - 1]!;
-      const cur = document.activeElement;
-      if (e.shiftKey) {
-        if (cur === first || !container.contains(cur) || cur === container) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (cur === last || !container.contains(cur)) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      const idx = focusTrapStack.lastIndexOf(container);
-      if (idx >= 0) focusTrapStack.splice(idx, 1);
-      if (shouldRestoreRef.current ? shouldRestoreRef.current() : true) {
-        restoreFocus(prevFocus);
-      }
-    };
-  }, [containerRef, active]);
 }
 
 export function MenuItem(props: {

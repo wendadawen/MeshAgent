@@ -1,22 +1,18 @@
-// Git 提交变更文件面板（VSCode 风格就地展开）与单文件 / 未提交差异视图：支持选行引用、批量批注回流与一键跳原文件预览。
+// Git 提交拓扑轨道、未提交文件卡与就地展开的变更文件面板（差异详情视图见 GitDiffPanes.tsx）。
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
+import { memo, useCallback, useMemo } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
-import { relAgo } from "../../state/format";
-import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
+import { relAgo } from "../../lib/format";
 import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
-import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
+import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { formatFileMention, gitStatusLabel } from "./filesTreeHelpers";
-import { FilterInput } from "./FilterInput";
-import { PathBreadcrumbs } from "./PathBreadcrumbs";
-import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
+import { formatFileMention } from "../../lib/format";
+import { gitStatusLabel } from "./filesTreeHelpers";
+import { FilterInput } from "../../components/FilterInput";
 import type { GraphRow } from "./gitGraph";
-import styles from "./GitTab.module.css";
-import chrome from "./workspaceChrome.module.css";
+import styles from "./GitCommitDetail.module.css";
 
 const LANE_W = 12;
 const RAIL_BASE_H = 34;
@@ -85,7 +81,7 @@ export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
 });
 
 /** 拆分文件路径为文件名与所在目录（仿 VSCode 变更文件行：文件名清晰加粗、目录路径置灰）。 */
-export function splitDisplayPath(path: string): { name: string; dir: string } {
+function splitDisplayPath(path: string): { name: string; dir: string } {
   if (path.includes(" => ")) return { name: path, dir: "" };
   const slash = path.lastIndexOf("/");
   if (slash < 0) return { name: path, dir: "" };
@@ -161,116 +157,11 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   );
 });
 
-export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
-  sessionId: string;
-  title: string;
-  path: string | null;
-  staged?: boolean;
-  repoPrefix?: string;
-  diff: string;
-  truncated: boolean;
-  onClose: () => void;
-}) {
-  const { sessionId, path, staged, repoPrefix, diff, truncated } = props;
-  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
-    null,
-  );
-
-  useEffect(() => {
-    setSelection(null);
-  }, [path, diff]);
-
-  const handleLineClick = useCallback(
-    (info: DiffLineClickInfo) => {
-      const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
-      setSelection((prev) => {
-        const next = nextLineSelection(prev?.range ?? null, wsPath, info.line, info.shiftKey);
-        return next ? { range: next, rawPath: info.filePath } : null;
-      });
-    },
-    [repoPrefix],
-  );
-
-  const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
-    [sessionId, repoPrefix],
-  );
-
-  return (
-    <div className={chrome.root}>
-      <div className={chrome.paneHeader}>
-        <IconButton title="返回" onClick={props.onClose}>
-          <Icon name="back" size={14} />
-        </IconButton>
-        <PathBreadcrumbs
-          path={props.title}
-          onSelectDir={
-            path && props.title === path && !repoPrefix
-              ? (dir) => openWorkspaceDir(sessionId, dir)
-              : undefined
-          }
-        />
-        {staged ? <Tag accent>已暂存</Tag> : null}
-        {path ? (
-          <>
-            <Button size="xs" onClick={() => handleOpenFile(path)}>
-              打开文件
-            </Button>
-            <Button
-              size="xs"
-              onClick={() => {
-                const mention = formatFileMention(repoPathToWorkspacePath(path, repoPrefix));
-                insertToComposer(sessionId, mention);
-                toast(`已插入引用 ${mention}`, "check");
-              }}
-            >
-              引用
-            </Button>
-          </>
-        ) : null}
-      </div>
-      {selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection.range}
-          onClear={() => setSelection(null)}
-        />
-      ) : null}
-      <div className={styles.detailBody}>
-        {truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
-        {diff ? (
-          <DiffLines
-            diff={diff}
-            filePath={path ?? ""}
-            selectable
-            selectedRange={
-              selection
-                ? {
-                    filePath: selection.rawPath,
-                    startLine: selection.range.startLine,
-                    endLine: selection.range.endLine,
-                  }
-                : null
-            }
-            onLineClick={handleLineClick}
-            onOpenFile={handleOpenFile}
-          />
-        ) : (
-          <div className={chrome.paneEmpty}>无文本差异</div>
-        )}
-      </div>
-      <ReviewBatchDock sessionId={sessionId} />
-    </div>
-  );
-});
-
 /** 仿 VSCode 提交节点展开区：先展示完整提交说明、变更文件总数与逐文件清单，点选文件后再按需看 Diff。 */
 export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   sessionId: string;
   detail: GitCommitDetailData;
   repoPrefix?: string;
-  refs: readonly string[];
   now: number;
   selectedFile?: string | null;
   filter: string;
@@ -280,7 +171,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   onSelectFile: (path: string) => void;
   onClose?: () => void;
 }) {
-  const { sessionId, detail, repoPrefix, refs, now, selectedFile, filter, standalone, rowSubject } =
+  const { sessionId, detail, repoPrefix, now, selectedFile, filter, standalone, rowSubject } =
     props;
   const extraMessage = useMemo(() => {
     const full = detail.message.trim();
@@ -340,17 +231,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
       </div>
 
       {extraMessage ? <div className={styles.detailMsg}>{extraMessage}</div> : null}
-
-      {refs.length > 0 ? (
-        <div className={styles.refRow}>
-          {refs.map((ref) => (
-            <span key={ref} className={styles.refPill} title={ref}>
-              <Icon name="branch" size={11} />
-              <span>{ref}</span>
-            </span>
-          ))}
-        </div>
-      ) : null}
 
       <div className={styles.sectionLabel}>
         <span>修改了 {detail.files.length} 个文件</span>
@@ -437,125 +317,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
           })}
         </div>
       )}
-    </div>
-  );
-});
-
-/** 单个提交文件的差异详情页：按需加载单文件 Diff，支持选行批注、跳转原文件与返回已展开的提交列表。 */
-export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
-  sessionId: string;
-  sha: string;
-  filePath: string;
-  repoPrefix?: string;
-  diff: string | null;
-  truncated: boolean;
-  loading: boolean;
-  error: string | null;
-  onClose: () => void;
-  onRetry?: () => void;
-}) {
-  const { sessionId, sha, filePath, repoPrefix, diff, truncated, loading, error } = props;
-  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
-    null,
-  );
-
-  useEffect(() => {
-    setSelection(null);
-  }, [sha, filePath, diff]);
-
-  const handleLineClick = useCallback(
-    (info: DiffLineClickInfo) => {
-      const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
-      setSelection((prev) => {
-        const next = nextLineSelection(prev?.range ?? null, wsPath, info.line, info.shiftKey);
-        return next ? { range: next, rawPath: info.filePath } : null;
-      });
-    },
-    [repoPrefix],
-  );
-
-  const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
-    [sessionId, repoPrefix],
-  );
-
-  return (
-    <div className={chrome.root}>
-      <div className={chrome.paneHeader}>
-        <IconButton title="返回" onClick={props.onClose}>
-          <Icon name="back" size={14} />
-        </IconButton>
-        <PathBreadcrumbs
-          path={filePath}
-          onSelectDir={!repoPrefix ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
-        />
-        <button
-          type="button"
-          className={styles.detailSha}
-          title="复制完整 SHA"
-          onClick={() => copyText(sha, "已复制 SHA")}
-        >
-          {sha.slice(0, 8)}
-        </button>
-        <Button size="xs" onClick={() => handleOpenFile(filePath)}>
-          打开文件
-        </Button>
-        <Button
-          size="xs"
-          onClick={() => {
-            const mention = formatFileMention(repoPathToWorkspacePath(filePath, repoPrefix));
-            insertToComposer(sessionId, mention);
-            toast(`已插入引用 ${mention}`, "check");
-          }}
-        >
-          引用
-        </Button>
-      </div>
-      {selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection.range}
-          onClear={() => setSelection(null)}
-        />
-      ) : null}
-      <div className={styles.detailBody}>
-        {truncated ? <div className={styles.sectionLabel}>Diff（前 256 KB）</div> : null}
-        {loading && diff === null ? (
-          <div className={chrome.paneEmpty}>正在加载文件 Diff…</div>
-        ) : error && diff === null ? (
-          <div className={chrome.paneEmpty}>
-            <span>{error}</span>
-            {props.onRetry ? (
-              <Button size="xs" onClick={props.onRetry}>
-                重试
-              </Button>
-            ) : null}
-          </div>
-        ) : diff === null ? (
-          <div className={chrome.paneEmpty}>未找到该文件的文本差异</div>
-        ) : diff ? (
-          <DiffLines
-            diff={diff}
-            filePath={filePath}
-            selectable
-            selectedRange={
-              selection
-                ? {
-                    filePath: selection.rawPath,
-                    startLine: selection.range.startLine,
-                    endLine: selection.range.endLine,
-                  }
-                : null
-            }
-            onLineClick={handleLineClick}
-            onOpenFile={handleOpenFile}
-          />
-        ) : (
-          <div className={chrome.paneEmpty}>无文本差异</div>
-        )}
-      </div>
-      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });

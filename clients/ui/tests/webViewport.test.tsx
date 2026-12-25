@@ -117,7 +117,7 @@ describe("网页视口恢复", () => {
       />,
     );
     act(() =>
-      frameSinkRef.current?.({ src: "data:image/png;base64,old", width: 320, height: 900 }),
+      frameSinkRef.current?.({ base64: "old", mime: "image/png", width: 320, height: 900 }),
     );
     expect(view.queryByLabelText("浏览器实况")).toBeNull();
     expect(onFirstPaint).not.toHaveBeenCalled();
@@ -127,7 +127,7 @@ describe("网页视口恢复", () => {
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("320");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("900");
     act(() =>
-      frameSinkRef.current?.({ src: "data:image/png;base64,new", width: 895, height: 920 }),
+      frameSinkRef.current?.({ base64: "new", mime: "image/png", width: 895, height: 920 }),
     );
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("320");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("900");
@@ -142,7 +142,9 @@ describe("网页视口恢复", () => {
       class {
         src = "";
         decode() {
-          return this.src === "bad" ? Promise.reject(new Error("解码失败")) : Promise.resolve();
+          return this.src.endsWith(",bad")
+            ? Promise.reject(new Error("解码失败"))
+            : Promise.resolve();
         }
       },
     );
@@ -161,8 +163,10 @@ describe("网页视口恢复", () => {
         onFirstPaint={onFirstPaint}
       />,
     );
-    const push = (src: string) =>
-      act(async () => frameSinkRef.current?.({ src, width: 320, height: 600 }));
+    const push = (base64: string) =>
+      act(async () =>
+        frameSinkRef.current?.({ base64, mime: "image/png", width: 320, height: 600 }),
+      );
     await push("bad");
     expect(paint).not.toHaveBeenCalled();
     await push("zero-size");

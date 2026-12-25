@@ -18,6 +18,7 @@ import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
 import { Card, EmptyRow, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
+import linkStyles from "./LinkPages.module.css";
 import styles from "./Settings.module.css";
 
 const FONT_SCALES = [
@@ -48,8 +49,8 @@ export function GeneralPage() {
             <span
               className={
                 editingName
-                  ? `${styles.nameEditWrap} ${styles.nameEditWrapActive}`
-                  : styles.nameEditWrap
+                  ? `${linkStyles.nameEditWrap} ${linkStyles.nameEditWrapActive}`
+                  : linkStyles.nameEditWrap
               }
             >
               <EditableText
@@ -58,8 +59,10 @@ export function GeneralPage() {
                 onCommit={(name) => void renameCurrentLink(name)}
                 onEditingChange={setEditingName}
                 title={connected ? "点击改名" : undefined}
-                className={connected ? `${styles.nameValue} ${styles.editable}` : styles.nameValue}
-                inputClassName={styles.nameInput}
+                className={
+                  connected ? `${linkStyles.nameValue} ${styles.editable}` : linkStyles.nameValue
+                }
+                inputClassName={linkStyles.nameInput}
               />
               {connected && !editingName ? (
                 <button
@@ -174,7 +177,7 @@ export function HubsPage() {
   const hubName = useMesh((s) => s.hubName);
   const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
   const { current, meta } = useHubStatus();
-  const { armed, trigger } = useConfirmAction();
+  const { armed, trigger, disarm } = useConfirmAction();
   const { busyKeys: removingIds, run: runRemoveLock } = useKeyedLock();
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const switchLock = useSubmitLock();
@@ -182,6 +185,7 @@ export function HubsPage() {
   const runRemove = (hubId: string) => runRemoveLock(hubId, () => forgetHub(hubId));
 
   const runSwitch = (hubId: string) => {
+    disarm();
     switchLock.run(async () => {
       setSwitchingId(hubId);
       try {
@@ -194,19 +198,20 @@ export function HubsPage() {
 
   const renderRemove = (hubId: string) => {
     const removing = removingIds.has(hubId);
+    const disabled = removing || switchingId !== null;
     return armed === hubId ? (
       <Button
         size="xs"
         variant="danger"
-        disabled={removing}
+        disabled={disabled}
         onClick={() => trigger(hubId, () => runRemove(hubId))}
       >
-        {removing ? "移除中…" : "确认移除"}
+        确认移除
       </Button>
     ) : (
       <IconButton
         title="移除"
-        disabled={removing}
+        disabled={disabled}
         onClick={() => trigger(hubId, () => runRemove(hubId))}
       >
         <Icon name="trash" size={14} />

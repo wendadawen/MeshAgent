@@ -1,9 +1,18 @@
 // 回合内联性能摘要与逐次推理明细表：核心耗时、模型、TTFT/TPS、输入/输出与缓存命中率直接可见，免点击展开。
 
-import { memo, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
-import { compactDuration, formatCacheSummary, formatTokRate, tokens } from "../../state/format";
-import { calcFinishedTokRate } from "../../state/timelineHelpers";
+import {
+  compactDuration,
+  formatCacheSummary,
+  formatTokRate,
+  fullTime,
+  nextRelCompactDelayMs,
+  relAgo,
+  relCompact,
+  tokens,
+} from "../../lib/format";
+import { calcFinishedTokRate } from "../../state/timing";
 import {
   MAX_TURN_INFERENCES,
   calcTurnInferences,
@@ -12,12 +21,22 @@ import {
   formatTtft,
 } from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
+import { useScheduledText } from "../hooks";
 import styles from "./TurnTiming.module.css";
+
+/** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
+export const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
+  const { ts, active = true } = props;
+  const compute = useCallback((now: number) => relCompact(ts, now), [ts]);
+  const nextDelay = useCallback((now: number) => nextRelCompactDelayMs(ts, now), [ts]);
+  return <>{useScheduledText(compute, nextDelay, active)}</>;
+});
 
 export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   turn: TurnEntry;
   modelLabel?: string | null;
-  relativeTime: ReactNode;
+  finishedAt: number;
+  active?: boolean;
   statusText?: string;
   durationText: string;
   leadingTitle?: string;
@@ -39,6 +58,15 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       : null;
   const modelDisplay = props.modelLabel || turn.model;
   const rateText = rate ? formatTokRate(rate.rate, rate.estimated) : null;
+  const absTime = props.leadingTitle ?? fullTime(props.finishedAt);
+  const timeAriaLabel = [
+    relAgo(props.finishedAt, Date.now()),
+    absTime,
+    props.statusText,
+    props.durationText,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div
@@ -48,11 +76,15 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
     >
       <span
         className={props.tone === "error" ? `${styles.time} ${styles.timeErr}` : styles.time}
-        title={props.leadingTitle}
+        title={absTime}
+        aria-label={timeAriaLabel}
         data-turn-time=""
       >
-        {props.tone === "error" ? <Icon name="alert" size={12} /> : null}
-        {props.relativeTime}
+        <Icon
+          name={props.tone === "error" ? "alert" : "clock"}
+          size={props.tone === "error" ? 12 : 11}
+        />
+        <RelativeAgo ts={props.finishedAt} active={props.active} />
         {" · "}
         {props.statusText ? `${props.statusText} · ` : null}
         {props.durationText}

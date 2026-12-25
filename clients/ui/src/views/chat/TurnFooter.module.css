@@ -1,0 +1,149 @@
+/* 回合页脚与报错展开样式：从 Flow.module.css 拆出，保持对话流样式轻量单职责。 */
+
+.footWrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: var(--space-2);
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 22px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.footLatest {
+  opacity: 0.88;
+  transition: opacity 0.16s var(--ease);
+}
+
+.footQuiet {
+  opacity: 0.58;
+  transition: opacity 0.16s var(--ease);
+}
+
+.footLatest[data-open="true"],
+.footQuiet[data-open="true"] {
+  opacity: 1;
+}
+
+.footLive {
+  color: var(--color-text-3);
+}
+
+.footLiveText {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.footCopy {
+  flex: none;
+  margin-left: -4px;
+}
+
+.footAct {
+  flex: none;
+}
+
+.footErrTag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-err-fg);
+  white-space: nowrap;
+}
+
+.errorDetail {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--color-err);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  overflow-wrap: anywhere;
+}
+
+.errorDetail summary {
+  cursor: pointer;
+  color: var(--color-text-2);
+}
+
+.errorDetailBody {
+  margin-top: var(--space-1);
+  font-family: var(--font-mono);
+  line-height: 1.5;
+}
+
+.footErr {
+  flex-wrap: wrap;
+}
+
+.foot > .err {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-err-fg);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foot > .errOpen {
+  flex: 1 0 100%;
+  order: 3;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.run {
+  color: var(--color-accent);
+}
+
+@media (max-width: 959px) {
+  .foot {
+    gap: var(--space-2);
+    min-height: 28px;
+    font-size: var(--fs-sm);
+  }
+
+  .foot > .err {
+    flex: 1 0 100%;
+    order: 3;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .footQuiet,
+  .footLatest {
+    opacity: 0.72;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :global([data-turn-card]):hover .footQuiet,
+  :global([data-turn-card]):focus-within .footQuiet,
+  :global([data-turn-card]):hover .footLatest,
+  :global([data-turn-card]):focus-within .footLatest {
+    opacity: 1;
+  }
+}

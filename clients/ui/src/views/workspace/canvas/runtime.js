@@ -203,12 +203,13 @@
   ])
     sdk[component] = component;
 
-  // 仅提供 Canvas SDK 与等价的 React Hook。
+  // 仅提供 Canvas SDK（优先自有模块名 "meshagent/canvas"，兼容历史 "cursor/canvas"）与等价的 React Hook。
+  const frozenSdk = Object.freeze(sdk);
   globalThis.React = React;
   globalThis.module = { exports: {} };
   globalThis.exports = globalThis.module.exports;
   globalThis.require = (name) => {
-    if (name === "cursor/canvas") return Object.freeze(sdk);
+    if (name === "meshagent/canvas" || name === "cursor/canvas") return frozenSdk;
     if (name === "react") return React;
     throw new Error(`画布不支持导入 ${name}`);
   };

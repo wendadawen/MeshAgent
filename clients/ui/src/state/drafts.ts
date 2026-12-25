@@ -1,15 +1,8 @@
 // 按 Hub 隔离的草稿暂存与新建草稿保护（纯文字防抖落盘至 localStorage，不上传、不跨 Hub 混用）。
 
-import {
-  clearPersistedDraftsForHub,
-  flushPersistedDrafts,
-  loadPersistedHubDraft,
-  persistHubDraft,
-} from "./draftPersistence";
+import { clearPersistedDraftsForHub, persistHubDraft } from "./draftPersistence";
 import type { AgentModelSelection } from "./modelPrefs";
 import type { Draft, PermissionMode } from "./types";
-
-export { clearPersistedDraftsForHub, flushPersistedDrafts, loadPersistedHubDraft, persistHubDraft };
 
 export interface NewChatDraft {
   key: string;

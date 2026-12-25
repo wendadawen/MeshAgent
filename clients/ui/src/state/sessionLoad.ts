@@ -1,7 +1,7 @@
 // 会话历史加载与向前翻页：按单次请求缓冲身份与 Hub 代际号隔离过期回包，按序回放加载期事件。
 
 import type { EventEnvelope } from "../protocol";
-import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collaboration";
+import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
@@ -17,13 +17,8 @@ import {
   touchTimeline,
   trackPage,
 } from "./timelineCache";
-import {
-  EMPTY_TIMELINE,
-  foldEvents,
-  prependOlderEvents,
-  reconcilePending,
-  seedSessionStats,
-} from "./timeline";
+import { EMPTY_TIMELINE, foldEvents, prependOlderEvents, seedSessionStats } from "./timeline";
+import { reconcilePending } from "./timelineHelpers";
 import type { Timeline } from "./types";
 
 const MAX_STALE_RETRIES = 2;
@@ -78,17 +73,28 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
       });
     });
   }
+  if (s0.connection.state !== "connected") return;
   const buffer: LoadingBuffer = { events: [], stale: false };
-  // 若目标会话正等待 Hub 确认 SetFocus 切流，先占位等待确认再发 get_session，防止加载期缓冲收到过滤残缺事件。
-  const pendingWatch = pendingStreamWatchPromise(sessionId);
-  if (pendingWatch) {
+  // 若目标会话正等待 Hub 确认 SetFocus 切流，循环等待最新在途切流确认后再发 get_session，
+  // 防止等待期间触发新一轮切流导致早发 get_session 收到过滤残缺事件。
+  while (true) {
+    const pendingWatch = pendingStreamWatchPromise(sessionId);
+    if (!pendingWatch) break;
     loadingBuffers.set(sessionId, buffer);
     try {
       await pendingWatch;
     } finally {
       if (loadingBuffers.get(sessionId) === buffer) loadingBuffers.delete(sessionId);
     }
-    if (!isHubEpoch(epoch) || useMesh.getState().timelines[sessionId]?.loaded) return;
+    const cur = useMesh.getState();
+    if (
+      !isHubEpoch(epoch) ||
+      cur.connection.state !== "connected" ||
+      cur.timelines[sessionId]?.loaded ||
+      loadingBuffers.has(sessionId)
+    ) {
+      return;
+    }
     buffer.events.length = 0;
     buffer.stale = false;
   }
@@ -221,6 +227,7 @@ export async function loadEarlier(sessionId: string) {
   const current = state.timelines[sessionId];
   if (
     !targetHubId ||
+    state.connection.state !== "connected" ||
     !current ||
     !current.loaded ||
     !current.hasMore ||
@@ -260,7 +267,7 @@ export async function loadEarlier(sessionId: string) {
       throw unexpected(detail);
     }
     const latest = useMesh.getState().timelines[sessionId];
-    if (latest && latest.loadingMore && latest.firstSeq === beforeSeq) {
+    if (latest && latest.loaded && latest.loadingMore && latest.firstSeq === beforeSeq) {
       applied = true;
       const next = prependOlderEvents(detail.events, detail.has_more, latest);
       trackPage(
@@ -269,13 +276,13 @@ export async function loadEarlier(sessionId: string) {
       );
       useMesh.setState((s) => {
         const cur = s.timelines[sessionId];
-        if (!cur || !cur.loadingMore || cur.firstSeq !== beforeSeq) return s;
+        if (!cur || !cur.loaded || !cur.loadingMore || cur.firstSeq !== beforeSeq) return s;
         return { timelines: pruneTimelines({ ...s.timelines, [sessionId]: next }, s.activeId) };
       });
     }
   } catch (err) {
     failed = true;
-    if (ownsPage()) reportError(err);
+    if (ownsPage() && useMesh.getState().timelines[sessionId]?.loadingMore) reportError(err);
   } finally {
     const currentRequest = ownsPage();
     if (pageRequests.get(sessionId) === request) pageRequests.delete(sessionId);

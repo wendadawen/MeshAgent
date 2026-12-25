@@ -9,7 +9,7 @@ export function canvasCss(value: unknown, pixels = false): string | undefined {
   if (
     typeof value !== "string" ||
     value.length > 200 ||
-    /[;{}@\\:]|url\s*\(|expression\s*\(|image-set\s*\(/i.test(value)
+    /\/\*|\*\/|[;{}@\\:]|url\s*\(|expression\s*\(|image-set\s*\(/i.test(value)
   )
     return undefined;
   if (!/^[\w\s#.,%()+\-/*]+$/.test(value)) return undefined;
@@ -72,30 +72,45 @@ const STYLE_PROPS: Record<string, [string, boolean]> = {
   overflow: ["overflow", false],
 };
 
-const ALL_CSS_PROPS = [...new Set(Object.values(STYLE_PROPS).map(([prop]) => prop))];
+const appliedPropsByElement = new WeakMap<Element, Set<string>>();
 
 export function applyCanvasStyle(
   element: HTMLElement | SVGElement | null,
   props: Record<string, unknown>,
 ) {
   if (!element) return;
-  for (const prop of ALL_CSS_PROPS) element.style.removeProperty(prop);
-  const set = (prop: string, value: unknown, pixels = false) => {
+  const prevProps = appliedPropsByElement.get(element);
+  const nextProps = new Set<string>();
+  const entries: Array<readonly [string, string]> = [];
+  const collect = (prop: string, value: unknown, pixels = false) => {
     const valid = canvasCss(value, pixels);
-    if (valid !== undefined) element.style.setProperty(prop, valid);
+    if (valid !== undefined) {
+      nextProps.add(prop);
+      entries.push([prop, valid]);
+    }
   };
-  set("gap", props.gap, true);
-  set("align-items", props.align);
-  set("justify-content", props.justify);
-  set("flex-wrap", props.wrap ? "wrap" : undefined);
+  collect("gap", props.gap, true);
+  collect("align-items", props.align);
+  collect("justify-content", props.justify);
+  collect("flex-wrap", props.wrap ? "wrap" : undefined);
   if (typeof props.columns === "number") {
-    set(
+    collect(
       "grid-template-columns",
       `repeat(${Math.max(1, Math.min(12, Math.floor(props.columns)))},minmax(0,1fr))`,
     );
-  } else set("grid-template-columns", props.columns);
+  } else collect("grid-template-columns", props.columns);
   for (const [key, value] of Object.entries(recordOf(props.style))) {
     const entry = Object.hasOwn(STYLE_PROPS, key) ? STYLE_PROPS[key] : undefined;
-    if (entry) set(entry[0], value, entry[1]);
+    if (entry) collect(entry[0], value, entry[1]);
   }
+  if (prevProps) {
+    for (const prop of prevProps) {
+      if (!nextProps.has(prop)) element.style.removeProperty(prop);
+    }
+  }
+  for (const [prop, valid] of entries) {
+    element.style.setProperty(prop, valid);
+  }
+  if (nextProps.size > 0) appliedPropsByElement.set(element, nextProps);
+  else if (prevProps) appliedPropsByElement.delete(element);
 }

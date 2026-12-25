@@ -1,14 +1,4 @@
-/* 设置子页通用排版：分组标题、圆角卡片、设置行、表单与移动端分组底板层次。 */
-
-.detailHead {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 6px;
-  margin-left: -6px;
-  font-size: var(--fs-xl);
-  font-weight: 620;
-}
+/* 设置子页通用排版：分组标题、圆角卡片、设置行、内联改名提示、模型复选行与移动端分组底板层次。 */
 
 .group {
   display: flex;
@@ -52,10 +42,6 @@
   min-height: 50px;
   padding: 11px 14px;
   text-align: left;
-}
-
-.rowStacked {
-  gap: 12px;
 }
 
 .row + .row,
@@ -146,7 +132,7 @@
 }
 
 .ok {
-  color: var(--color-ok);
+  color: var(--color-ok-fg);
 }
 
 .off {
@@ -158,49 +144,6 @@
   font-size: var(--fs-sm);
   color: var(--color-text-4);
   text-align: center;
-}
-
-.hstat {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 14px;
-}
-
-.hubName {
-  min-width: 0;
-  margin-left: -6px;
-  padding: 1px 6px;
-  overflow: hidden;
-  border-radius: var(--radius-sm);
-  font-size: var(--fs-body);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nameEditWrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-  max-width: 65%;
-  min-width: 0;
-}
-
-.nameEditWrapActive {
-  width: min(220px, 65%);
-}
-
-.nameValue {
-  min-width: 0;
-  padding: 2px 6px;
-  overflow: hidden;
-  border-radius: var(--radius-sm);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .editCue {
@@ -230,16 +173,6 @@
   }
 }
 
-.nameInput {
-  width: 100%;
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
-  font-size: var(--fs-sm);
-  text-align: right;
-}
-
 .editable {
   cursor: text;
 }
@@ -248,102 +181,6 @@
   .editable:hover {
     background: var(--color-hover);
   }
-}
-
-.hubNameInput {
-  width: min(280px, 100%);
-  margin-left: -6px;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
-  font-size: var(--fs-body);
-  font-weight: 600;
-}
-
-.pairCard {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 16px;
-  padding: 14px;
-}
-
-.pairBody {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 220px;
-}
-
-.pairHead {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.pairMeta {
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.pairCode {
-  max-height: 76px;
-  padding: 8px 10px;
-  overflow-y: auto;
-  border-radius: var(--radius-md);
-  background: var(--color-code-bg);
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  line-height: 1.5;
-  color: var(--color-text-2);
-  word-break: break-all;
-  user-select: all;
-}
-
-.rowText .warnText {
-  color: var(--color-warn);
-}
-
-.linkActs {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.procLink {
-  padding: 0;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .procLink:hover {
-    color: var(--color-accent);
-    text-decoration: underline;
-  }
-}
-
-.vendor {
-  border-top: 1px solid var(--color-line);
-}
-
-.vendorHead {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px 4px;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text-2);
-}
-
-.vendorList {
-  padding: 4px 6px 8px;
 }
 
 .checkRowWrap {
@@ -403,45 +240,6 @@
   }
 }
 
-.logBar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.logMeta {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.logActs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.logFilter {
-  margin-bottom: 8px;
-}
-
-.logPre {
-  max-height: 60dvh;
-  margin: 0;
-  padding: 12px;
-  overflow: auto;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
 @media (max-width: 959px) {
   .group {
     margin: 18px 0 6px;
@@ -459,10 +257,6 @@
   .row {
     min-height: 48px;
     padding: 12px 14px;
-    flex-wrap: wrap;
-  }
-
-  .hstat {
     flex-wrap: wrap;
   }
 
@@ -488,22 +282,7 @@
     font-size: var(--fs-ui);
   }
 
-  .linkActs {
-    width: 100%;
-  }
-
-  .linkActs > button {
-    flex: 1 1 0;
-  }
-
   .checkRow {
     min-height: 42px;
-  }
-}
-
-@media (max-width: 959px), (pointer: coarse) {
-  .nameInput,
-  .hubNameInput {
-    font-size: var(--fs-input-touch);
   }
 }

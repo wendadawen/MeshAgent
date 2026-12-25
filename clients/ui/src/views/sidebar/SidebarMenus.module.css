@@ -1,4 +1,75 @@
-/* 侧栏待处理审批/提问收件箱弹层局部样式 */
+/* 侧栏顶部 Hub 切换与待处理审批/提问收件箱入口及弹层样式 */
+
+.anchor {
+  position: relative;
+  min-width: 0;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.host {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  transition: background-color 0.16s var(--ease-spring);
+}
+
+.hostOn {
+  background: var(--color-hover);
+}
+
+.hostName {
+  overflow: hidden;
+  font-size: var(--fs-ui);
+  font-weight: 620;
+  letter-spacing: var(--ls-tight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hostIco {
+  color: var(--color-text-3);
+}
+
+.inbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-lg);
+  background: var(--color-warn-soft);
+  box-shadow: inset 0 0 0 1px var(--color-warn-ring);
+  font-size: var(--fs-ui);
+  font-weight: 520;
+  color: var(--color-warn-fg);
+}
+
+.inboxIco {
+  color: var(--color-warn);
+}
+
+.badge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-warn);
+  color: var(--color-on-accent);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+}
 
 .ibx {
   width: 320px;
@@ -11,7 +82,7 @@
   min-width: 0;
   max-width: 100%;
   padding: 10px;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
 }
 
 .ibxItem + .ibxItem {
@@ -52,7 +123,7 @@
 .ibxCmd {
   margin: 6px 0 8px;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
@@ -129,6 +200,10 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .host:hover {
+    background: var(--color-hover);
+  }
+
   .ibxOpt:hover:not(:disabled) {
     background: var(--color-surface-hover);
     box-shadow:
@@ -138,6 +213,19 @@
 }
 
 @media (max-width: 959px) {
+  .host {
+    height: 40px;
+    border-radius: var(--radius-full);
+  }
+
+  .hostName {
+    font-size: var(--fs-lg);
+  }
+
+  .inbox {
+    height: 42px;
+  }
+
   .ibx {
     width: 100%;
     max-height: 78dvh;

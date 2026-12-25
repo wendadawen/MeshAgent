@@ -5,13 +5,13 @@ import type {
   ClientBridge,
   SetUpdateConfigInput,
   UpdateConfig,
-  UpdateMirrorMode,
   UpdateState,
 } from "../bridge/interface";
-export type { UpdateMirrorMode };
 import { reportError } from "./errors";
 import { toast } from "./store";
 import { isStatusBusy, type SessionStatus } from "./types";
+
+export type UpdateActionPhase = "check" | "download" | "install";
 
 interface UpdaterStore {
   supported: boolean;
@@ -19,6 +19,24 @@ interface UpdaterStore {
   config: UpdateConfig;
   dismissedVersion: string | null;
   installing: boolean;
+  /** 最近一次真正进入运行或写回新 error 态的更新操作阶段（单一真源，避免跨阶段串味）。 */
+  actionPhase: UpdateActionPhase | null;
+}
+
+function nextActionPhase(
+  prev: UpdateActionPhase | null,
+  update: UpdateState,
+  installing: boolean,
+): UpdateActionPhase | null {
+  if (update.status === "checking") return "check";
+  if (update.status === "downloading") return "download";
+  if (update.status === "installing") return "install";
+  if (update.status === "error") {
+    if (isInstallNotAppliedError(update)) return null;
+    if (prev) return prev;
+    return installing ? "download" : null;
+  }
+  return null;
 }
 
 /** 统计当前处于运行或等待审批状态的未归档会话数，用于重启更新前提醒。 */
@@ -53,16 +71,20 @@ export const useUpdater = create<UpdaterStore>(() => ({
   config: DEFAULT_CONFIG,
   dismissedVersion: null,
   installing: false,
+  actionPhase: null,
 }));
 
 export function onUpdateEvent(update: UpdateState) {
   eventSeq += 1;
   // 静默启动检查失败时不覆盖成错误横幅，但保留防循环「未生效」提示。
   if (silentCheckRunning && update.status === "error" && !isInstallNotAppliedError(update)) {
-    useUpdater.setState({ state: { status: "idle", current: update.current } });
+    useUpdater.setState({ state: { status: "idle", current: update.current }, actionPhase: null });
     return;
   }
-  useUpdater.setState({ state: update });
+  useUpdater.setState((s) => ({
+    state: update,
+    actionPhase: nextActionPhase(s.actionPhase, update, s.installing),
+  }));
 }
 
 export async function initUpdater(bridge: ClientBridge) {
@@ -82,6 +104,7 @@ export async function initUpdater(bridge: ClientBridge) {
       dismissedVersion: null,
       state: { status: "idle", current: "" },
       installing: false,
+      actionPhase: null,
     });
   } else {
     useUpdater.setState({ supported });
@@ -95,23 +118,32 @@ export async function initUpdater(bridge: ClientBridge) {
       configReady = true;
       useUpdater.setState({ config });
     });
-    configQueue = load.catch(() => undefined);
-    const [state] = await Promise.all([bridge.getUpdateState(), load]);
+    const loadSettled = load.catch(() => undefined);
+    configQueue = loadSettled;
+    const [state] = await Promise.all([bridge.getUpdateState(), loadSettled]);
     if (activeBridge !== bridge || seq !== checkSeq) return;
     await configQueue;
     if (activeBridge !== bridge || seq !== checkSeq) return;
-    if (eventSeq === seenEvents) useUpdater.setState({ state });
+    if (eventSeq === seenEvents) {
+      useUpdater.setState({ state, actionPhase: nextActionPhase(null, state, false) });
+    }
     const latestState: UpdateState = useUpdater.getState().state;
     const skipAutoCheck = latestState.status === "ready" || isInstallNotAppliedError(latestState);
-    if (supported && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
+    if (supported && configReady && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
       silentCheckRunning = true;
       try {
         const next: UpdateState = await bridge.checkUpdate();
         if (activeBridge !== bridge || seq !== checkSeq) return;
         if (next.status === "error" && !isInstallNotAppliedError(next)) {
-          useUpdater.setState({ state: { status: "idle", current: next.current } });
+          useUpdater.setState({
+            state: { status: "idle", current: next.current },
+            actionPhase: null,
+          });
         } else {
-          useUpdater.setState({ state: next });
+          useUpdater.setState((s) => ({
+            state: next,
+            actionPhase: nextActionPhase(s.actionPhase, next, s.installing),
+          }));
         }
       } finally {
         if (activeBridge === bridge && seq === checkSeq) silentCheckRunning = false;
@@ -131,8 +163,15 @@ export async function checkForUpdates() {
   try {
     const next = await b.checkUpdate();
     if (activeBridge !== b || seq !== checkSeq) return;
-    useUpdater.setState({ state: next });
+    useUpdater.setState((s) => ({
+      state: next,
+      actionPhase:
+        next.status === "error" && !isInstallNotAppliedError(next)
+          ? "check"
+          : nextActionPhase(s.actionPhase, next, s.installing),
+    }));
   } catch (err) {
+    // 若 checkUpdate 直接 reject 且未改写既有 error 态，绝不覆写 actionPhase 篡改原有下载错误归属。
     if (activeBridge === b && seq === checkSeq) reportError(err);
   }
 }
@@ -141,7 +180,7 @@ export async function installUpdate() {
   const bridge = activeBridge;
   if (!bridge || installBusy) return;
   installBusy = true;
-  useUpdater.setState({ installing: true });
+  useUpdater.setState({ installing: true, dismissedVersion: null });
   try {
     const notice = await bridge.installUpdate();
     if (activeBridge !== bridge) return;
@@ -151,8 +190,13 @@ export async function installUpdate() {
   } catch (err) {
     if (activeBridge === bridge) reportError(err);
   } finally {
-    installBusy = false;
-    if (activeBridge === bridge) useUpdater.setState({ installing: false });
+    if (activeBridge === bridge) {
+      installBusy = false;
+      useUpdater.setState((s) => ({
+        installing: false,
+        actionPhase: s.state.status === "error" ? s.actionPhase : null,
+      }));
+    }
   }
 }
 

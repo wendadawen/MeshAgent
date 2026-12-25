@@ -1,20 +1,98 @@
-// 对话虚拟窗口纯计算与视口锚点锁辅助：统一贴底/自由滚动切窗公式，消除估算高度跳动与双倍补偿。
+// 对话虚拟窗口纯计算、前缀和缓存与视口锚点锁辅助：零反向依赖，统一贴底/自由滚动切窗公式。
 
 import type { NotifyKind } from "../../bridge/interface";
 import type { Entry } from "../../state/types";
-import {
-  binaryFindEnd,
-  binaryFindStart,
-  createOffsetCache,
-  type OffsetCache,
-  type OffsetTable,
-} from "./chatScrollObserver";
 
 export const CHAT_VIRTUAL_THRESHOLD = 24;
 export const ESTIMATED_ENTRY_H = 160;
 const WIDE_OVERSCAN_PX = 900;
 const NARROW_MIN_OVERSCAN_PX = 480;
 const MAX_HEIGHT_CACHE = 2000;
+
+interface OffsetTable {
+  offsets: number[];
+  total: number;
+}
+
+interface OffsetCache {
+  firstSeq: number | null;
+  length: number;
+  headKey: string | null;
+  tailKey: string | null;
+  heightsVersion: number;
+  table: OffsetTable;
+}
+
+function createOffsetCache(): OffsetCache {
+  return {
+    firstSeq: null,
+    length: -1,
+    headKey: null,
+    tailKey: null,
+    heightsVersion: -1,
+    table: { offsets: [], total: 0 },
+  };
+}
+
+/** 计算并缓存条目纵坐标前缀和；按序列范围、首尾键与实测高度版本命中，避免流式增量每帧全量重建。 */
+export function getCachedOffsets(
+  cache: OffsetCache,
+  entries: readonly Entry[],
+  heights: ReadonlyMap<string, number>,
+  heightsVersion: number,
+  firstSeq: number | null = null,
+): OffsetTable {
+  const length = entries.length;
+  const headKey = length > 0 ? (entries[0]?.key ?? null) : null;
+  const tailKey = length > 0 ? (entries[length - 1]?.key ?? null) : null;
+  if (
+    cache.firstSeq === firstSeq &&
+    cache.length === length &&
+    cache.headKey === headKey &&
+    cache.tailKey === tailKey &&
+    cache.heightsVersion === heightsVersion
+  ) {
+    return cache.table;
+  }
+  const table = buildOffsets(entries, heights);
+  cache.firstSeq = firstSeq;
+  cache.length = length;
+  cache.headKey = headKey;
+  cache.tailKey = tailKey;
+  cache.heightsVersion = heightsVersion;
+  cache.table = table;
+  return table;
+}
+
+/** 二分查找首个底边 ≥ minTop 的条目索引（offsets 单调递增）。 */
+function binaryFindStart(
+  offsets: readonly number[],
+  entries: readonly Entry[],
+  heights: ReadonlyMap<string, number>,
+  minTop: number,
+): number {
+  let lo = 0;
+  let hi = entries.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const h = heights.get(entries[mid]!.key) ?? ESTIMATED_ENTRY_H;
+    if (offsets[mid]! + h < minTop) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 二分查找最后一个顶边 ≤ maxBottom 的条目索引。 */
+function binaryFindEnd(offsets: readonly number[], start: number, maxBottom: number): number {
+  let lo = start;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (offsets[mid]! <= maxBottom) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
 
 export function getOverscanPx(viewHeight: number, narrow = false): number {
   if (narrow)
@@ -64,7 +142,7 @@ interface ViewportAnchor {
   docTop: number;
 }
 
-export const escAttr = (v: string) =>
+const escAttr = (v: string) =>
   typeof CSS !== "undefined" && typeof CSS.escape === "function"
     ? CSS.escape(v)
     : v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -114,7 +192,13 @@ export const entryNodes = (flowEl: HTMLDivElement) =>
     (c): c is HTMLElement => c instanceof HTMLElement && Boolean(c.dataset.entryKey),
   );
 
-export function buildOffsets(entries: readonly Entry[], heights: ReadonlyMap<string, number>) {
+/** 按 data-entry-key 在消息流中精确查找已挂载条目节点，避免各模块重复拼接选择器。 */
+export function findEntryNode(flowEl: HTMLDivElement | null, key: string): HTMLElement | null {
+  if (!flowEl || !key) return null;
+  return flowEl.querySelector<HTMLElement>(`[data-entry-key="${escAttr(key)}"]`);
+}
+
+function buildOffsets(entries: readonly Entry[], heights: ReadonlyMap<string, number>) {
   const offsets = new Array<number>(entries.length);
   let y = 0;
   for (let i = 0; i < entries.length; i += 1) {
@@ -170,7 +254,7 @@ export function computeChatWindow(
   return { start, end, topPx, bottomPx };
 }
 
-export function buildRangeForBounds(
+function buildRangeForBounds(
   start: number,
   end: number,
   entries: readonly Entry[],
@@ -324,7 +408,7 @@ export function alignToViewportAnchor(
 ): boolean | null {
   // null 表示找不到锚点；false 表示节点上方无布局位移，无需改动 scrollTop。
   if (!flowEl || !anchor) return null;
-  const node = entryNodes(flowEl).find((n) => n.dataset.entryKey === anchor.key);
+  const node = findEntryNode(flowEl, anchor.key);
   if (!node) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
   const curTop = scrollEl.scrollTop;
@@ -373,10 +457,7 @@ export function computePrependDelta(
   anchor: PrependAnchor | null,
   lastScrollH: number,
 ) {
-  const node =
-    anchor?.key && flowEl
-      ? entryNodes(flowEl).find((n) => n.dataset.entryKey === anchor.key)
-      : null;
+  const node = anchor?.key ? findEntryNode(flowEl, anchor.key) : null;
   if (node && anchor) {
     return anchor.single
       ? node.offsetTop + node.offsetHeight - anchor.offsetBottom
@@ -393,8 +474,12 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     jumping: false,
     jumpTarget: 0,
     touch: "idle" as "idle" | "hold" | "deferred" | "scrolled",
+    touchX: null as number | null,
     touchY: null as number | null,
     touchStartTop: null as number | null,
+    topPullFired: false,
+    lastAutoFillKey: null as string | null,
+    prevLoaded: false,
     lastClientH: 0,
     lastScrollH: 0,
     lastScrollTop: 0,
@@ -415,6 +500,8 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     prevLastSeq: lastSeq,
     prevEntryCount: count,
     opened: false,
+    prevVisible: false,
+    resumedVisible: false,
     appliedTargetId: null as number | null,
     lastMatchKey: null as string | null,
     heights: new Map<string, number>(),

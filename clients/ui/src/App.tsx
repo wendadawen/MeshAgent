@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { loadBridge } from "./bridge";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { startConnection } from "./state/connection";
+import { reportError } from "./state/errors";
 import { useApplyPrefs } from "./state/prefs";
 import { useMesh } from "./state/store";
 import { AppShell } from "./views/AppShell";
@@ -17,9 +18,14 @@ export function App() {
   useEffect(() => {
     let active = true;
     let stop: (() => void) | undefined;
-    void loadBridge().then((bridge) => {
-      if (active) stop = startConnection(bridge);
-    });
+    void loadBridge().then(
+      (bridge) => {
+        if (active) stop = startConnection(bridge);
+      },
+      (err) => {
+        if (active) reportError(err);
+      },
+    );
     return () => {
       active = false;
       stop?.();

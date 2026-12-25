@@ -11,12 +11,10 @@ import {
 } from "react";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
-import { parseUnifiedDiff, type ParsedDiffLine } from "./diffParser";
+import { parseUnifiedDiff, type DiffFileBlock, type ParsedDiffLine } from "./diffParser";
 import { Icon } from "./Icon";
 import { commandOf, kindOf, toolSummary } from "./toolMeta";
 import styles from "./ToolCard.module.css";
-
-export { toolSummary };
 
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
@@ -33,8 +31,8 @@ function releaseStick(target: EventTarget | null) {
     target.dispatchEvent(new CustomEvent(RELEASE_STICK_EVENT, { bubbles: true }));
   }
 }
-const UNIFIED_HUNK_RE = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m;
-const DIFF_GIT_HEADER_RE = /^diff --git /m;
+const UNIFIED_HUNK_RE = /^@{2,}\s+(?:-\d+(?:,\d+)?\s+)+\+\d+(?:,\d+)?\s+@{2,}/m;
+const DIFF_GIT_HEADER_RE = /^diff --(?:git|cc|combined) /m;
 const UNIFIED_OLD_RE = /^--- /m;
 const UNIFIED_NEW_RE = /^\+\+\+ /m;
 
@@ -63,8 +61,7 @@ interface DiffPreviewData {
 }
 
 /** 为代码修改工具提取默认展开的一小段核心 Diff（聚焦首个增删变更并保留 1 行前导上下文）。 */
-function buildDiffPreview(diff: string, filePath: string): DiffPreviewData | null {
-  const blocks = parseUnifiedDiff(diff, filePath);
+function buildDiffPreview(blocks: DiffFileBlock[]): DiffPreviewData | null {
   if (blocks.length === 0) return null;
   let added = 0;
   let removed = 0;
@@ -139,7 +136,7 @@ export const ToolCard = memo(function ToolCard(props: {
   const [fullCmd, setFullCmd] = useState(false);
   const { copied, copy } = useCopyFeedback(props.onCopy);
   const kind = useMemo(() => kindOf(props.name, props.input), [props.name, props.input]);
-  const command = useMemo(() => commandOf(props.input), [props.input]);
+  const command = useMemo(() => commandOf(props.input, kind.label), [props.input, kind.label]);
   const output = props.output ?? "";
   const headSummary = useMemo(() => {
     const nl = command.indexOf("\n");
@@ -157,20 +154,26 @@ export const ToolCard = memo(function ToolCard(props: {
   const shown = truncated ? `${output.slice(0, capLimit)}…` : output;
   const editDiff = useMemo(
     () =>
-      props.ok !== null && kind.label === "编辑" ? extractInlineDiff(kind.label, output) : null,
+      props.ok === true && kind.label === "编辑" ? extractInlineDiff(kind.label, output) : null,
     [props.ok, kind.label, output],
   );
   const inlineDiff = useMemo(
     () => (open && props.ok !== null ? (editDiff ?? extractInlineDiff(kind.label, output)) : null),
     [open, props.ok, editDiff, kind.label, output],
   );
+  const diffSource = inlineDiff ?? editDiff;
   const diffFilePath = useMemo(
-    () => (editDiff || inlineDiff ? guessDiffFilePath(command) : ""),
-    [editDiff, inlineDiff, command],
+    () => (diffSource ? guessDiffFilePath(command) : ""),
+    [diffSource, command],
   );
+  const parsedDiffBlocks = useMemo(
+    () => (diffSource ? parseUnifiedDiff(diffSource, diffFilePath) : null),
+    [diffSource, diffFilePath],
+  );
+  const isMultiFileDiff = Boolean(inlineDiff && parsedDiffBlocks && parsedDiffBlocks.length > 1);
   const diffPreview = useMemo(
-    () => (editDiff ? buildDiffPreview(editDiff, diffFilePath) : null),
-    [editDiff, diffFilePath],
+    () => (editDiff && parsedDiffBlocks ? buildDiffPreview(parsedDiffBlocks) : null),
+    [editDiff, parsedDiffBlocks],
   );
   const showDiffPreview = !open && !previewDismissed && diffPreview !== null;
   const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
@@ -201,11 +204,12 @@ export const ToolCard = memo(function ToolCard(props: {
         className={styles.head}
         aria-expanded={open}
         onClick={(e) => {
-          if (!open) releaseStick(e.currentTarget);
-          setOpen((v) => {
-            if (v) setPreviewDismissed(true);
-            return !v;
-          });
+          if (open) {
+            setPreviewDismissed(true);
+          } else {
+            releaseStick(e.currentTarget);
+          }
+          setOpen((v) => !v);
           props.onToggle?.();
         }}
       >
@@ -231,10 +235,21 @@ export const ToolCard = memo(function ToolCard(props: {
         <div
           className={styles.diffPreview}
           data-edit-diff-preview
+          role="button"
+          tabIndex={0}
+          aria-label="展开完整 Diff"
           onClick={(e) => {
             releaseStick(e.currentTarget);
             setOpen(true);
             props.onToggle?.();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              releaseStick(e.currentTarget);
+              setOpen(true);
+              props.onToggle?.();
+            }
           }}
         >
           <pre className={styles.previewPre}>
@@ -301,9 +316,10 @@ export const ToolCard = memo(function ToolCard(props: {
             <div className={styles.diffWrap}>
               <DiffLines
                 diff={inlineDiff}
+                parsedBlocks={parsedDiffBlocks ?? undefined}
                 variant="card"
                 filePath={diffFilePath}
-                collapsibleFiles={false}
+                collapsibleFiles={isMultiFileDiff}
               />
             </div>
           ) : (

@@ -72,7 +72,7 @@ export function pendingStreamWatchPromise(sessionId: string): Promise<void> | nu
   return pendingTarget === sessionId ? pendingPromise : null;
 }
 
-function isStreamBodyEventType(type: Event["type"]): boolean {
+export function isStreamBodyEventType(type: Event["type"]): boolean {
   return (
     type === "text_delta" ||
     type === "thinking_delta" ||
@@ -80,6 +80,11 @@ function isStreamBodyEventType(type: Event["type"]): boolean {
     type === "tool_started" ||
     type === "tool_finished"
   );
+}
+
+/** 判断事件批次是否包含正文/工具流事件（服务端启用 StreamFilter 时非关注会话不会收到此类事件）。 */
+export function hasStreamBodyEvent(events: readonly EventEnvelope[]): boolean {
+  return events.some((env) => isStreamBodyEventType(env.event.type));
 }
 
 /**

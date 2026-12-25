@@ -12,14 +12,12 @@ import { QrScanner } from "../src/components/QrScanner";
 import { QuestionStepper } from "../src/components/QuestionStepper";
 import { ToolCard } from "../src/components/ToolCard";
 import { removeHub, startConnection } from "../src/state/connection";
+import { clearSentDraft, commitCreatedNewChatDraft, prependHubDraft } from "../src/state/drafts";
 import {
-  clearSentDraft,
-  commitCreatedNewChatDraft,
   flushPersistedDrafts,
   loadPersistedHubDraft,
   persistHubDraft,
-  prependHubDraft,
-} from "../src/state/drafts";
+} from "../src/state/draftPersistence";
 import {
   activeNotifyToastKeys,
   clearAllNotifyToasts,

@@ -5,14 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import {
-  compactDuration,
-  describeModel,
-  fullTime,
-  nextRelAgoDelayMs,
-  relAgo,
-  tick,
-} from "../../state/format";
+import { compactDuration, describeModel, fullTime, relAgo, tick } from "../../lib/format";
 import { useModels } from "../../state/selectors";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
@@ -20,19 +13,11 @@ import { assistantReplyText } from "../../state/timelineHelpers";
 import { calcTurnInferences } from "../../state/timing";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { useNow, useScheduledText } from "../hooks";
+import { useNow } from "../hooks";
 import layout from "../../components/layout.module.css";
-import styles from "./Flow.module.css";
+import styles from "./TurnFooter.module.css";
 import { releaseChatStick } from "./chatScrollInput";
-import { TurnInferenceTable, TurnMetricsInline } from "./TurnTiming";
-
-/** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
-const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
-  const { ts, active = true } = props;
-  const compute = useCallback((now: number) => relAgo(ts, now), [ts]);
-  const nextDelay = useCallback((now: number) => nextRelAgoDelayMs(ts, now), [ts]);
-  return <>{useScheduledText(compute, nextDelay, active)}</>;
-});
+import { RelativeAgo, TurnInferenceTable, TurnMetricsInline } from "./TurnTiming";
 
 const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; active?: boolean }) {
   const { turn } = props;
@@ -100,12 +85,16 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const retryingRef = useRef(false);
   const retryTokenRef = useRef(0);
 
+  // 仅在切换会话或复用至另一回合时收起展开态，绝不因新回合到达导致 isLast 翻转而误折叠用户正在查看的明细。
+  useEffect(() => {
+    setErrOpen(false);
+    setStepsOpen(false);
+  }, [props.sessionId, turn.key]);
+
   useEffect(() => {
     retryTokenRef.current += 1;
     retryingRef.current = false;
     setRetrying(false);
-    setErrOpen(false);
-    setStepsOpen(false);
     return () => {
       retryTokenRef.current += 1;
       retryingRef.current = false;
@@ -166,7 +155,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
         <TurnMetricsInline
           turn={turn}
           modelLabel={modelText}
-          relativeTime={<RelativeAgo ts={fin} active={props.active} />}
+          finishedAt={fin}
+          active={props.active}
           statusText={statusText}
           durationText={dur}
           leadingTitle={fullTime(fin)}
@@ -197,7 +187,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
             <TurnMetricsInline
               turn={turn}
               modelLabel={modelText}
-              relativeTime={<RelativeAgo ts={fin} active={props.active} />}
+              finishedAt={fin}
+              active={props.active}
               statusText="失败"
               durationText={dur}
               leadingTitle={fullTime(fin)}
@@ -206,7 +197,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
               onToggleSteps={toggleSteps}
             />
           ) : (
-            <span className={styles.footErrTag} title={fullTime(fin)} data-turn-time="">
+            <span
+              className={styles.footErrTag}
+              title={fullTime(fin)}
+              aria-label={`${relAgo(fin, Date.now())} · ${fullTime(fin)} · 失败 · ${dur}`}
+              data-turn-time=""
+            >
               <Icon name="alert" size={12} />
               <RelativeAgo ts={fin} active={props.active} />
               {` · 失败 · ${dur}`}

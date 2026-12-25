@@ -22,10 +22,10 @@ describe("流式草稿回滚与跨页缝合", () => {
   });
 
   it("复现多轮断流重试：撤回前 3 稿废稿，完整保留已提交播报、工具与第 4 稿", () => {
-    const draft1 = "# SGLang 动态\n## 1. KV Sizing ⭐⭐⭐⭐⭐\n🚀半截断";
-    const draft2 = "# SGLang 动态（二稿）\n## 1. 重写半截";
-    const draft3 = "# SGLang 动态（三稿）\n- **#566";
-    const finalDraft = "# SGLang 社区周末技术动态\n\n正式完整汇总。";
+    const draft1 = "# 周报草稿\n## 1. 本周进展 ⭐⭐⭐⭐⭐\n🚀半截断";
+    const draft2 = "# 周报草稿（二稿）\n## 1. 重写半截";
+    const draft3 = "# 周报草稿（三稿）\n- **#566";
+    const finalDraft = "# 每周项目进展汇总\n\n正式完整汇总。";
     const codePoints = (s: string) => Array.from(s).length;
 
     const tl = foldEvents([
@@ -35,7 +35,7 @@ describe("流式草稿回滚与跨页缝合", () => {
         type: "tool_started",
         call_id: "c1",
         name: "search",
-        input_summary: "sglang",
+        input_summary: "release notes",
       }),
       env(4, 1300, {
         type: "tool_finished",

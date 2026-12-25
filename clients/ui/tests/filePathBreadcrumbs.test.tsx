@@ -7,7 +7,7 @@ import type { FileEntry, Session } from "../src/state/types";
 import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { GitDirtyDiffPane } from "../src/views/workspace/GitCommitDetail";
+import { GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { splitPathBreadcrumbs } from "../src/views/workspace/PathBreadcrumbs";
 import { testFile as makeFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
@@ -40,19 +40,19 @@ describe("路径面包屑拆分与点击跳转目录", () => {
   });
 
   it("仅拆分工作区多级相对路径，根目录单文件与外部绝对路径保持原样", () => {
-    expect(splitPathBreadcrumbs("v1/worker/gpu/model_states/main.py")).toEqual({
+    expect(splitPathBreadcrumbs("src/core/runtime/workers/main.py")).toEqual({
       dirs: [
-        { name: "v1", path: "v1" },
-        { name: "worker", path: "v1/worker" },
-        { name: "gpu", path: "v1/worker/gpu" },
-        { name: "model_states", path: "v1/worker/gpu/model_states" },
+        { name: "src", path: "src" },
+        { name: "core", path: "src/core" },
+        { name: "runtime", path: "src/core/runtime" },
+        { name: "workers", path: "src/core/runtime/workers" },
       ],
       leaf: "main.py",
     });
     expect(splitPathBreadcrumbs("README.md")).toEqual({ dirs: [], leaf: "README.md" });
-    expect(splitPathBreadcrumbs("/Users/dev/xpu/rms_norm.cpp")).toEqual({
+    expect(splitPathBreadcrumbs("/Users/dev/demo/src/math_ops.cpp")).toEqual({
       dirs: [],
-      leaf: "/Users/dev/xpu/rms_norm.cpp",
+      leaf: "/Users/dev/demo/src/math_ops.cpp",
     });
     expect(splitPathBreadcrumbs("C:/repo/src/main.rs")).toEqual({
       dirs: [],
@@ -62,14 +62,17 @@ describe("路径面包屑拆分与点击跳转目录", () => {
 
   it("点击文件预览顶栏的任意中间目录会退出预览、级联加载展开并高亮定位目标目录", async () => {
     const dirMap: Record<string, FileEntry[]> = {
-      "": [dirEntry("v1", "v1"), fileEntry("README.md", "README.md")],
-      v1: [dirEntry("v1/worker", "worker"), fileEntry("v1/init.py", "init.py")],
-      "v1/worker": [dirEntry("v1/worker/gpu", "gpu"), fileEntry("v1/worker/base.py", "base.py")],
-      "v1/worker/gpu": [
-        dirEntry("v1/worker/gpu/model_states", "model_states"),
-        fileEntry("v1/worker/gpu/runner.py", "runner.py"),
+      "": [dirEntry("src", "src"), fileEntry("README.md", "README.md")],
+      src: [dirEntry("src/core", "core"), fileEntry("src/init.py", "init.py")],
+      "src/core": [
+        dirEntry("src/core/runtime", "runtime"),
+        fileEntry("src/core/base.py", "base.py"),
       ],
-      "v1/worker/gpu/model_states": [fileEntry("v1/worker/gpu/model_states/main.py", "main.py")],
+      "src/core/runtime": [
+        dirEntry("src/core/runtime/workers", "workers"),
+        fileEntry("src/core/runtime/runner.py", "runner.py"),
+      ],
+      "src/core/runtime/workers": [fileEntry("src/core/runtime/workers/main.py", "main.py")],
     };
     const listSpy = vi
       .spyOn(workspace, "listWorkspaceFiles")
@@ -78,54 +81,52 @@ describe("路径面包屑拆分与点击跳转目录", () => {
         entries: dirMap[rel ?? ""] ?? [],
       }));
     vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
-      makeFile("v1/worker/gpu/model_states/main.py", "print(1)\n"),
+      makeFile("src/core/runtime/workers/main.py", "print(1)\n"),
     );
 
     const view = render(<FilesTab session={baseSession} />);
     await waitFor(() => expect(view.getByText("README.md")).toBeTruthy());
 
     // 模拟从对话链接直接打开深层文件（此时文件树尚未展开过中间目录）。
-    openWorkspaceFile(baseSession.id, "v1/worker/gpu/model_states/main.py");
-    const gpuBtn = await view.findByRole("button", { name: "跳转到目录 v1/worker/gpu" });
+    openWorkspaceFile(baseSession.id, "src/core/runtime/workers/main.py");
+    const runtimeBtn = await view.findByRole("button", { name: "跳转到目录 src/core/runtime" });
 
     // 全路径 textContent 保持完整且末尾文件名不可点击。
     const pathBar = view.container.querySelector('[class*="monoScroll"]');
-    expect(pathBar?.textContent).toBe("v1/worker/gpu/model_states/main.py");
+    expect(pathBar?.textContent).toBe("src/core/runtime/workers/main.py");
     expect(view.queryByRole("button", { name: /main\.py/ })).toBeNull();
 
     // 切到全屏后再点中间路径，也应平滑退出全屏并落到目标目录。
     fireEvent.click(view.getByTitle("全屏阅读"));
     expect(view.container.querySelector('[data-fullscreen-overlay="true"]')).not.toBeNull();
 
-    fireEvent.click(gpuBtn);
+    fireEvent.click(runtimeBtn);
 
     await waitFor(() => {
       expect(view.container.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
       expect(view.getByText("runner.py")).toBeTruthy();
-      expect(view.getByText("model_states")).toBeTruthy();
+      expect(view.getByText("workers")).toBeTruthy();
     });
 
     // 目标目录行带高亮标记且其各级祖先均已请求加载。
     const focusedRow = view.container.querySelector('[data-focus-dir="true"]');
-    expect(focusedRow?.textContent).toContain("gpu");
-    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "v1");
-    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "v1/worker");
-    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "v1/worker/gpu");
+    expect(focusedRow?.textContent).toContain("runtime");
+    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "src");
+    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "src/core");
+    expect(listSpy).toHaveBeenCalledWith(baseSession.id, "src/core/runtime");
 
-    // 进一步展开 model_states 并打开 main.py，再点击更上层的 worker 时应自动收起更深子目录以便直观查看 worker 层。
-    fireEvent.click(view.getByText("model_states"));
+    // 进一步展开 workers 并打开 main.py，再点击更上层的 core 时应自动收起更深子目录以便直观查看 core 层。
+    fireEvent.click(view.getByText("workers"));
     fireEvent.click(await view.findByText("main.py"));
-    const workerBtn = await view.findByRole("button", { name: "跳转到目录 v1/worker" });
-    fireEvent.click(workerBtn);
+    const coreBtn = await view.findByRole("button", { name: "跳转到目录 src/core" });
+    fireEvent.click(coreBtn);
 
     await waitFor(() => {
       expect(view.getByText("base.py")).toBeTruthy();
       expect(view.queryByText("runner.py")).toBeNull();
       expect(view.queryByText("main.py")).toBeNull();
     });
-    expect(view.container.querySelector('[data-focus-dir="true"]')?.textContent).toContain(
-      "worker",
-    );
+    expect(view.container.querySelector('[data-focus-dir="true"]')?.textContent).toContain("core");
   });
 
   it("跳转到隐藏目录或开启仅看改动时会自动放开过滤确保目录可见", async () => {

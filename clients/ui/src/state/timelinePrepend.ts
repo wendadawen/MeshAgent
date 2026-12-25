@@ -1,7 +1,7 @@
 // 时间线跨页缝合与回合收尾纯函数：从 timeline.ts 拆出以控制单文件体量并保持无环单向依赖。
 
 import type { EventEnvelope } from "../protocol";
-import { tokens } from "./format";
+import { tokens } from "../lib/format";
 import {
   addUsage,
   applyDecision,

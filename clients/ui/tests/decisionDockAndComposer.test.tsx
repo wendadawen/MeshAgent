@@ -14,7 +14,7 @@ import {
   clearPersistedDraftsForHub,
   loadPersistedHubDraft,
   persistHubDraft,
-} from "../src/state/drafts";
+} from "../src/state/draftPersistence";
 import {
   getQuestionDraft,
   patchQuestionDraft,

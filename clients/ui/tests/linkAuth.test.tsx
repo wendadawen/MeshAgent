@@ -18,7 +18,8 @@ import { Composer } from "../src/views/composer/Composer";
 import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
-import { AboutPage, McpPage } from "../src/views/settings/MorePages";
+import { AboutPage } from "../src/views/settings/AboutPage";
+import { McpPage } from "../src/views/settings/McpPage";
 import { SettingsView } from "../src/views/settings/SettingsView";
 import { testCaps, testConnectedState, testHub, testLink } from "./fixtures/bridge";
 import { createMultiHubHarness } from "./fixtures/harness";
@@ -174,7 +175,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     const second = mockHub.currentLink();
     expect(second).not.toBeNull();
     expect(() => mockHub.answer({ type: "revoke_link", link_id: second?.id ?? "" })).toThrow(
-      expect.objectContaining({ code: "invalid_input" }),
+      expect.objectContaining({ code: "forbidden", detail: "不能撤销当前正在使用的 Link" }),
     );
     expect(mockHub.answer({ type: "revoke_link", link_id: first?.id ?? "" })).toEqual({
       type: "ok",
@@ -483,6 +484,44 @@ describe("设备配对、平等管理与身份安全边界", () => {
 
       render(<HubServicePage />);
       expect(screen.getByRole("combobox", { name: "空闲休眠" })).toBeTruthy();
+    } finally {
+      env.stop();
+    }
+  });
+
+  it("切 Hub 握手期间不踢出 host/links/mcp，连接落定离线无身份时再回退", async () => {
+    const self = makeLink({ id: "l-self", name: "Mac" });
+    const env = await setupMockBridge({
+      hub: LOCAL_HUB,
+      hubs: [LOCAL_HUB, REMOTE_HUB],
+      currentLink: self,
+      links: [self],
+    });
+    try {
+      useMesh.setState({ settingsPage: "links" });
+      render(<SettingsView narrow={false} collapsed={false} onExpand={() => {}} />);
+      expect(screen.getByRole("heading", { name: "Link" })).toBeTruthy();
+
+      // 切 Hub 握手瞬间 currentLink 暂为 null，不得踢回通用页，左侧 Hub 导航项也不闪烁消失
+      act(() => {
+        useMesh.setState({
+          hubId: REMOTE_HUB.hubId,
+          hubName: REMOTE_HUB.name,
+          currentLink: null,
+          connection: { state: "connecting" },
+        });
+      });
+      expect(screen.getByRole("heading", { name: "Link" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "扩展与 MCP" })).toBeTruthy();
+
+      // 连接落定为离线且无身份时才回退到通用页并隐藏依赖身份的导航项
+      act(() => {
+        useMesh.setState({ connection: { state: "disconnected", reason: null } });
+      });
+      expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
     } finally {
       env.stop();
     }

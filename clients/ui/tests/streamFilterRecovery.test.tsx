@@ -63,9 +63,9 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     setHidden(false);
     const s1 = makeSession({
       id: "s1",
-      title: "开源模型太极模板",
+      title: "移动端同步会话",
       provider: "agy",
-      model: "gemini-neon",
+      model: "gemini-2.5-pro",
       status: "idle",
     });
     const focusGate = deferred<Reply>();
@@ -116,13 +116,13 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
             env(4, "s1", testTurnFinished("t1", true, { duration_ms: 1000 })),
             env(10, "s1", {
               type: "user_message",
-              text: "--prefix-match-unit 512这个参数是做什么的?",
+              text: "请帮我总结这次同步改动的核心要点",
               images: [],
             }),
             env(11, "s1", { type: "turn_started", turn_id: "t2", kind: "chat" }),
             env(12, "s1", {
               type: "text_delta",
-              text: "该参数用于控制前缀匹配的最小块对齐粒度。",
+              text: "本次同步主要完成了状态恢复与防重复拉取优化。",
             }),
             env(13, "s1", testTurnFinished("t2", true, { duration_ms: 25_000 })),
           ]);
@@ -167,7 +167,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
         envelopes: [
           env(10, "s1", {
             type: "user_message",
-            text: "--prefix-match-unit 512这个参数是做什么的?",
+            text: "请帮我总结这次同步改动的核心要点",
             images: [],
           }),
           env(11, "s1", { type: "turn_started", turn_id: "t2", kind: "chat" }),
@@ -179,7 +179,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     // 残缺批次绝不能被折叠出空壳回合，且旧对话仍保留在屏幕上零白屏。
     expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
     expect(screen.getByText("旧回答正文")).toBeTruthy();
-    expect(screen.queryByText("--prefix-match-unit 512这个参数是做什么的?")).toBeNull();
+    expect(screen.queryByText("请帮我总结这次同步改动的核心要点")).toBeNull();
 
     // 3. Hub 确认 SetFocus 后，立即放行 get_session 拉回完整正文并渲染复制按钮与完整回答。
     await act(async () => {
@@ -187,7 +187,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
       await Promise.resolve();
     });
 
-    await screen.findByText("该参数用于控制前缀匹配的最小块对齐粒度。");
+    await screen.findByText("本次同步主要完成了状态恢复与防重复拉取优化。");
     expect(getSessionCalls).toBe(2);
     expect(isSessionStreamWatched("s1")).toBe(true);
     expect(useMesh.getState().timelines.s1?.loaded).toBe(true);

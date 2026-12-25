@@ -195,7 +195,8 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
     vi.stubGlobal("createImageBitmap", createBitmapSpy);
 
     const decoded = await decodeStageFrame({
-      src: "data:image/png;base64,iVBORw0KGgo=",
+      base64: "iVBORw0KGgo=",
+      mime: "image/png",
       width: 800,
       height: 600,
       frameId: 11,
@@ -208,7 +209,8 @@ describe("Phase 5-D1 网页实况控制锁、无头代理浮层、离屏解码�
     // 移除 createImageBitmap 后应平滑回落 Image。
     vi.stubGlobal("createImageBitmap", undefined);
     const fallback = await decodeStageFrame({
-      src: "data:image/png;base64,iVBORw0KGgo=",
+      base64: "iVBORw0KGgo=",
+      mime: "image/png",
       width: 640,
       height: 480,
     });

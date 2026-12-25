@@ -1,8 +1,10 @@
 // 仅给已发布、不可变的列表建索引，批内草稿不进入缓存。
 import { shallow } from "zustand/vanilla/shallow";
 import type { NotifyTarget } from "../bridge/interface";
-import { cleanId } from "./format";
-import type { Alert, ProviderKind, Session, Timeline, Toast } from "./types";
+import type { CollabChild } from "../protocol";
+import type { CollabTurnEventsState } from "./collabModel";
+import { cleanId } from "../lib/format";
+import type { Alert, ProviderKind, QueuedMessage, Session, Timeline, Toast } from "./types";
 
 const TOAST_MAX = 3;
 
@@ -237,22 +239,69 @@ export function mergeRestoredSessions(
   return { sessions: sortSessions(mergedList), droppedIds };
 }
 
-/** 对账重连后的会话列表与本地已缓存时间线，清理等待态或状态矛盾时间线并标记脏协作父会话。 */
+function omitIds<T>(record: Record<string, T>, ids: readonly string[]): Record<string, T> {
+  if (ids.length === 0) return record;
+  let next = record;
+  for (const id of ids) {
+    if (!(id in next)) continue;
+    if (next === record) next = { ...record };
+    delete next[id];
+  }
+  return next;
+}
+
+function omitCollabTurnEvents(
+  record: Record<string, CollabTurnEventsState>,
+  ids: readonly string[],
+): Record<string, CollabTurnEventsState> {
+  if (ids.length === 0) return record;
+  const dropped = new Set(ids);
+  let next = record;
+  for (const key of Object.keys(record)) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (
+        Array.isArray(parsed) &&
+        ((typeof parsed[1] === "string" && dropped.has(parsed[1])) ||
+          (typeof parsed[2] === "string" && dropped.has(parsed[2])))
+      ) {
+        if (next === record) next = { ...record };
+        delete next[key];
+      }
+    } catch {
+      // 忽略异常键
+    }
+  }
+  return next;
+}
+
+/** 对账重连后的权威会话列表与本地缓存时间线：仅按 nextSessions 判矛盾，清理已消失会话的关联切片并标记脏协作父会话。 */
 export function reconcileRestoredTimelines(
-  prevSessions: readonly Session[],
   nextSessions: readonly Session[],
+  droppedIds: readonly string[],
   prevTimelines: Record<string, Timeline>,
   prevCollabDirty: Record<string, true>,
-  prevCollabs: Record<string, unknown>,
+  prevCollabs: Record<string, CollabChild[]>,
+  prevCollabTurnEvents: Record<string, CollabTurnEventsState>,
+  prevQueues: Record<string, QueuedMessage[]>,
+  prevRunStartedAt: Record<string, number>,
 ): {
   timelines: Record<string, Timeline>;
   collabDirty: Record<string, true>;
+  collabs: Record<string, CollabChild[]>;
+  collabTurnEvents: Record<string, CollabTurnEventsState>;
+  queues: Record<string, QueuedMessage[]>;
+  runStartedAt: Record<string, number>;
   contradictedIds: string[];
 } {
-  const timelines = { ...prevTimelines };
-  const collabDirty = { ...prevCollabDirty };
+  const timelines = { ...omitIds(prevTimelines, droppedIds) };
+  const collabDirty = { ...omitIds(prevCollabDirty, droppedIds) };
+  const collabs = omitIds(prevCollabs, droppedIds);
+  const collabTurnEvents = omitCollabTurnEvents(prevCollabTurnEvents, droppedIds);
+  const queues = omitIds(prevQueues, droppedIds);
+  const runStartedAt = omitIds(prevRunStartedAt, droppedIds);
   const contradictedIds: string[] = [];
-  for (const session of [...prevSessions, ...nextSessions]) {
+  for (const session of nextSessions) {
     const existing = timelines[session.id];
     const contradicted = Boolean(
       existing &&
@@ -276,8 +325,16 @@ export function reconcileRestoredTimelines(
       collabDirty[session.parent_id] = true;
     }
   }
-  for (const parentId of Object.keys(prevCollabs)) {
+  for (const parentId of Object.keys(collabs)) {
     if (timelines[parentId]?.loaded) collabDirty[parentId] = true;
   }
-  return { timelines, collabDirty, contradictedIds };
+  return {
+    timelines,
+    collabDirty,
+    collabs,
+    collabTurnEvents,
+    queues,
+    runStartedAt,
+    contradictedIds,
+  };
 }

@@ -35,21 +35,35 @@ interface PendingSwap {
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
+const MAX_PREVIEW_HREF_LEN = 2048;
+const MAX_BLOCKED_HREF_LEN = 512;
 const SWAP_TIMEOUT_MS = 5000;
 const SCROLL_RESTORE_WAIT_MS = 120;
 
-/** 仅放行显式 `http:` / `https:` 绝对外链，彻底拒绝 `javascript:`、`vbscript:`、`data:`、`blob:` 与畸形输入。 */
+/** 仅放行显式 `http:` / `https:` 无凭据绝对外链，彻底拒绝凭据钓鱼链接、`javascript:`、`vbscript:`、`data:`、`blob:` 与超长/畸形输入。 */
 export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = raw.replace(CONTROL_CHAR_RE, "").trim();
-  if (!cleaned) return null;
+  if (!cleaned || cleaned.length > MAX_PREVIEW_HREF_LEN) return null;
   try {
     const parsed = new URL(cleaned);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password || !parsed.hostname.replace(/\.$/, "").trim()) {
+      return null;
+    }
     return parsed.href;
   } catch {
     return null;
   }
+}
+
+function clampBlockedHref(raw: unknown): string {
+  const cleaned = String(raw ?? "")
+    .replace(CONTROL_CHAR_RE, "")
+    .trim();
+  return cleaned.length > MAX_BLOCKED_HREF_LEN
+    ? `${cleaned.slice(0, MAX_BLOCKED_HREF_LEN)}…`
+    : cleaned;
 }
 
 function postToFrame(frame: HTMLIFrameElement | null, message: Record<string, unknown>) {
@@ -124,6 +138,7 @@ export function HtmlDoubleBuffer(props: {
         updated[oldIdx] = null;
         activeIdxRef.current = slotIdx;
         setActiveIdx(slotIdx);
+        setLoadError(null);
         writeSlots(updated);
         oldSlot?.resource.release();
       } else {
@@ -165,9 +180,21 @@ export function HtmlDoubleBuffer(props: {
 
     const handleAcquireFailure = () => {
       if (disposed || revisionRef.current !== rev) return;
-      if (!slotsRef.current[activeIdxRef.current]) {
+      const curSlots = slotsRef.current;
+      const curActive = activeIdxRef.current;
+      if (!curSlots[curActive]) {
         setLoadError("HTML 预览资源创建失败，请刷新重试");
+        return;
       }
+      const standbyIdx: 0 | 1 = curActive === 0 ? 1 : 0;
+      const staleStandby = curSlots[standbyIdx];
+      if (staleStandby) {
+        const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+        next[standbyIdx] = null;
+        writeSlots(next);
+        staleStandby.resource.release();
+      }
+      setStaleNotice("新内容预览创建失败，当前仍显示上一版预览");
     };
 
     const mountResource = (resource: HtmlPreviewResource) => {
@@ -224,6 +251,8 @@ export function HtmlDoubleBuffer(props: {
       else handleAcquireFailure();
       return () => {
         disposed = true;
+        cancelPendingTimers();
+        pendingSwapRef.current = null;
       };
     }
 
@@ -241,6 +270,8 @@ export function HtmlDoubleBuffer(props: {
 
     return () => {
       disposed = true;
+      cancelPendingTimers();
+      pendingSwapRef.current = null;
     };
   }, [html, reloadNonce, cancelPendingTimers, finalizeSwap, writeSlots]);
 
@@ -274,7 +305,13 @@ export function HtmlDoubleBuffer(props: {
         ? (frameRefs.current[pending.slotIdx]?.contentWindow ?? null)
         : null;
 
-      if (type === "mesh-preview-scroll-restored" && pending && event.source === standbyWin) {
+      if (
+        type === "mesh-preview-scroll-restored" &&
+        pending &&
+        pending.loaded &&
+        standbyWin &&
+        event.source === standbyWin
+      ) {
         scheduleTwoRafSwap(pending.slotIdx, pending.key);
         return;
       }
@@ -295,13 +332,13 @@ export function HtmlDoubleBuffer(props: {
         if (safeUrl) {
           setLinkPrompt({ kind: "external", url: safeUrl });
         } else {
-          setLinkPrompt({ kind: "blocked", url: String(data.href ?? "") });
+          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
         }
         return;
       }
 
       if (type === "mesh-preview-blocked-link") {
-        setLinkPrompt({ kind: "blocked", url: String(data.href ?? "") });
+        setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
       }
     };
     window.addEventListener("message", onMessage);
@@ -332,19 +369,29 @@ export function HtmlDoubleBuffer(props: {
       finalizeSwap(slotIdx, key, false, "新内容加载失败，当前仍显示上一版预览");
       return;
     }
-    if (activeIdxRef.current === slotIdx) {
+    const curSlots = slotsRef.current;
+    const target = curSlots[slotIdx];
+    if (activeIdxRef.current === slotIdx && target?.key === key) {
+      const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+      updated[slotIdx] = null;
+      writeSlots(updated);
+      target.resource.release();
       setLoadError("HTML 预览渲染失败，请刷新重试");
     }
   };
 
+  const activeSlot = slots[activeIdx];
   const hasAnySlot = Boolean(slots[0] || slots[1]);
 
   return (
     <div className={`${chrome.paneFlex} ${styles.root}`}>
       <div className={styles.stage}>
-        {loadError && !hasAnySlot ? (
-          <div className={chrome.paneEmpty} role="alert">
-            {loadError}
+        {loadError && !activeSlot ? (
+          <div className={`${chrome.paneEmpty} ${styles.errorState}`} role="alert">
+            <span>{loadError}</span>
+            <Button size="xs" variant="primary" onClick={() => setReloadNonce((n) => n + 1)}>
+              重试
+            </Button>
           </div>
         ) : !hasAnySlot ? (
           <div className={chrome.paneEmpty}>正在加载 HTML…</div>

@@ -9,6 +9,7 @@ import {
   useSyncExternalStore,
   type RefObject,
 } from "react";
+import { writeClipboardText } from "../lib/clipboard";
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -52,13 +53,17 @@ export function useSubmitLock(onError?: (err: unknown) => void) {
       if (busyRef.current) return;
       busyRef.current = true;
       setBusy(true);
+      const report = (err: unknown) => {
+        if (onErrorRef.current) onErrorRef.current(err);
+        else console.error(err);
+      };
       let result: void | Promise<unknown>;
       try {
         result = task();
       } catch (err) {
         busyRef.current = false;
         if (mountedRef.current) setBusy(false);
-        onErrorRef.current?.(err);
+        report(err);
         return;
       }
       if (!isPromiseLike(result)) {
@@ -67,9 +72,7 @@ export function useSubmitLock(onError?: (err: unknown) => void) {
         return;
       }
       void Promise.resolve(result)
-        .catch((err) => {
-          onErrorRef.current?.(err);
-        })
+        .catch(report)
         .finally(() => {
           busyRef.current = false;
           if (mountedRef.current) setBusy(false);
@@ -81,54 +84,56 @@ export function useSubmitLock(onError?: (err: unknown) => void) {
   return { busy, busyRef, mountedRef, run };
 }
 
-/** 按键防重入提交锁：用于列表多项独立并发操作，追踪进行中的键集合并在卸载后安全丢弃更新。 */
+/** 按键防重入提交锁：用于列表多项独立并发操作，追踪进行中的键集合，支持 reset 失效旧代并在卸载后安全丢弃更新。 */
 export function useKeyedLock(onError?: (err: unknown) => void) {
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef<Set<string>>(new Set());
+  const genRef = useRef(0);
   const mountedRef = useMountedRef();
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
+  const reset = useCallback(() => {
+    genRef.current += 1;
+    if (busyRef.current.size > 0) {
+      busyRef.current.clear();
+      if (mountedRef.current) setBusyKeys(new Set());
+    }
+  }, [mountedRef]);
+
   const run = useCallback(
-    (key: string, task: () => Promise<unknown>) => {
+    (key: string, task: () => void | Promise<unknown>) => {
       if (busyRef.current.has(key)) return;
+      const gen = genRef.current;
       busyRef.current.add(key);
       setBusyKeys(new Set(busyRef.current));
-      void task()
-        .catch((err) => {
-          onErrorRef.current?.(err);
-        })
-        .finally(() => {
-          busyRef.current.delete(key);
-          if (mountedRef.current) setBusyKeys(new Set(busyRef.current));
-        });
+      const release = () => {
+        if (genRef.current !== gen) return;
+        busyRef.current.delete(key);
+        if (mountedRef.current) setBusyKeys(new Set(busyRef.current));
+      };
+      const report = (err: unknown) => {
+        if (onErrorRef.current) onErrorRef.current(err);
+        else console.error(err);
+      };
+      let result: void | Promise<unknown>;
+      try {
+        result = task();
+      } catch (err) {
+        release();
+        report(err);
+        return;
+      }
+      if (!isPromiseLike(result)) {
+        release();
+        return;
+      }
+      void Promise.resolve(result).catch(report).finally(release);
     },
     [mountedRef],
   );
 
-  return { busyKeys, run };
-}
-
-/** 受限 WebView 下无 Clipboard API 时的隐藏 textarea 复制回退。 */
-function copyViaTextarea(text: string): boolean {
-  if (typeof document === "undefined") return false;
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  area.style.pointerEvents = "none";
-  document.body.appendChild(area);
-  try {
-    area.focus({ preventScroll: true });
-    area.select();
-    area.setSelectionRange(0, area.value.length);
-    return document.execCommand("copy");
-  } catch {
-    return false;
-  } finally {
-    area.remove();
-  }
+  return { busyKeys, run, reset };
 }
 
 /** 统一的复制 + 1600ms 成功回执 Hook（供代码块、Mermaid 与 ToolCard 共用，自动清理定时器与卸载态）。 */
@@ -146,14 +151,7 @@ export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
   const copy = useCallback(
     (text: string) => {
       if (!text) return;
-      const task: Promise<boolean> = onCopy
-        ? onCopy(text)
-        : navigator.clipboard?.writeText
-          ? navigator.clipboard.writeText(text).then(
-              () => true,
-              () => copyViaTextarea(text),
-            )
-          : Promise.resolve(copyViaTextarea(text));
+      const task: Promise<boolean> = onCopy ? onCopy(text) : writeClipboardText(text);
       void task.then(
         (ok) => {
           if (!ok || !mountedRef.current) return;
@@ -186,6 +184,7 @@ export interface SlotGuard<K extends string = string> {
 /** 分槽位异步防竞态守卫：替代组件内手工维护 seqRef / mountedRef。 */
 export function useSlotGuard<K extends string = string>(): SlotGuard<K> {
   const mountedRef = useMountedRef();
+  const seqCounterRef = useRef(0);
   const seqsRef = useRef<Map<K, number>>(new Map());
 
   useEffect(() => {
@@ -198,12 +197,12 @@ export function useSlotGuard<K extends string = string>(): SlotGuard<K> {
   return useMemo(
     () => ({
       begin: (slot: K) => {
-        const next = (seqsRef.current.get(slot) ?? 0) + 1;
+        const next = (seqCounterRef.current += 1);
         seqsRef.current.set(slot, next);
         return () => mountedRef.current && seqsRef.current.get(slot) === next;
       },
       invalidate: (slot: K) => {
-        seqsRef.current.set(slot, (seqsRef.current.get(slot) ?? 0) + 1);
+        seqsRef.current.delete(slot);
       },
       invalidateAll: () => {
         seqsRef.current.clear();
@@ -237,7 +236,7 @@ export function observeElementResize(
   };
 }
 
-export type DocumentTheme = "light" | "dark";
+type DocumentTheme = "light" | "dark";
 
 const themeListeners = new Set<() => void>();
 let themeObserver: MutationObserver | null = null;
@@ -274,4 +273,47 @@ function subscribeDocumentTheme(listener: () => void): () => void {
 /** 单例订阅根节点的 data-theme 属性，供 Mermaid / HTML 预览 / Canvas 共用。 */
 export function useDocumentTheme(): DocumentTheme {
   return useSyncExternalStore(subscribeDocumentTheme, readDocumentTheme, () => "light");
+}
+
+const fontScaleListeners = new Set<() => void>();
+let fontScaleObserver: MutationObserver | null = null;
+let cachedFontScale: number | null = null;
+
+function getFontScaleSnapshot(): number {
+  if (cachedFontScale === null) cachedFontScale = readFontScale();
+  return cachedFontScale;
+}
+
+function subscribeFontScale(listener: () => void): () => void {
+  fontScaleListeners.add(listener);
+  if (
+    !fontScaleObserver &&
+    typeof document !== "undefined" &&
+    typeof MutationObserver !== "undefined"
+  ) {
+    cachedFontScale = readFontScale();
+    fontScaleObserver = new MutationObserver(() => {
+      const next = readFontScale();
+      if (next === cachedFontScale) return;
+      cachedFontScale = next;
+      for (const fn of fontScaleListeners) fn();
+    });
+    fontScaleObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["style"],
+    });
+  }
+  return () => {
+    fontScaleListeners.delete(listener);
+    if (fontScaleListeners.size === 0 && fontScaleObserver) {
+      fontScaleObserver.disconnect();
+      fontScaleObserver = null;
+      cachedFontScale = null;
+    }
+  };
+}
+
+/** 单例订阅根节点 `--fz` 字号倍率，避免每份 Diff 各自挂载 MutationObserver。 */
+export function useFontScale(): number {
+  return useSyncExternalStore(subscribeFontScale, getFontScaleSnapshot, () => 1);
 }

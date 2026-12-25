@@ -12,8 +12,6 @@ import type {
   TurnEntry,
 } from "./types";
 
-export { calcTurnLlmMs, calcFinishedTokRate, calcLiveTokRate } from "./timing";
-
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
 

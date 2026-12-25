@@ -180,7 +180,7 @@ export interface ClientBridge {
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
   /** 同步移动端前台正在直视的会话 `(hubId, sessionId)`，切后台或非聊天视图时传 `null`。 */
   syncActiveSession?(target: { hubId: string; sessionId: string } | null): Promise<void>;
-  /** 撤回指定会话留在系统通知中心的提醒卡片（仅桌面端可用）。 */
+  /** 撤回指定会话留在系统通知中心的提醒卡片（桌面端与移动端均可用）。 */
   dismissSessionNotifications?(hubId: string, sessionId: string): Promise<void>;
   /** 查询当前应用是否已豁免系统电池优化（不支持平台返回 true）。 */
   isIgnoringBatteryOptimizations(): Promise<boolean>;
@@ -222,6 +222,26 @@ export interface HtmlPreviewHandle {
   url: string;
 }
 
+/** 本地宿主能力（非 Hub RPC）失败载荷：显式标记 localHost，不走 Hub 断线静默通道。 */
+export interface LocalHostErrorPayload extends ErrorPayload {
+  readonly localHost: true;
+  readonly message?: string;
+}
+
+/** 构造本地宿主失败载荷，避免把 Android/本机桥接错误误报为 Hub 故障或被连接静默集合吞掉。 */
+export function localHostError(
+  detail: string,
+  message?: string,
+  code: ErrorPayload["code"] = "unknown",
+): LocalHostErrorPayload {
+  return {
+    code,
+    detail,
+    localHost: true,
+    ...(message ? { message } : {}),
+  };
+}
+
 /** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），前缘立发+300ms 尾缘补调避免吞掉紧随其后的真实切网。 */
 export function registerHostResume(handler: () => void): () => void {
   const THROTTLE_MS = 300;
@@ -233,7 +253,7 @@ export function registerHostResume(handler: () => void): () => void {
   };
   const fire = () => {
     const elapsed = Date.now() - lastFired;
-    if (elapsed >= THROTTLE_MS) {
+    if (elapsed < 0 || elapsed >= THROTTLE_MS) {
       if (trailingTimer) {
         window.clearTimeout(trailingTimer);
         trailingTimer = 0;

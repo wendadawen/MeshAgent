@@ -11,7 +11,7 @@ import {
   isChildSettledAndHandled,
   mergeCollabSnapshot,
   partitionCollabChildren,
-} from "../src/state/collaboration";
+} from "../src/state/collabModel";
 import * as connection from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";

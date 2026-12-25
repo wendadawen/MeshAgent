@@ -1,4 +1,4 @@
-// 纯函数 unified diff 解析器：按文件切分、统计增删行数并计算旧/新双栏行号。
+// 纯函数 unified / combined diff 解析器：按文件切分、统计增删行数、解析 rename to 与三 `@` 合并 hunk 并计算旧/新双栏行号。
 
 type DiffLineKind = "add" | "del" | "ctx" | "hunk" | "meta";
 
@@ -23,6 +23,8 @@ export interface DiffFileBlock {
 }
 
 const HUNK_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
+const COMBINED_HUNK_RE = /^(@{3,})\s+((?:-\d+(?:,\d+)?\s+)+)\+(\d+)(?:,(\d+))?\s+\1/;
+const COMBINED_OLD_RANGE_RE = /-(\d+)(?:,(\d+))?/g;
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -187,7 +189,50 @@ function finalizeBlock(block: DiffFileBlock, fallbackIdx: number): DiffFileBlock
   return block;
 }
 
-/** 将 raw unified diff 解析为结构化文件块列表（保留双栏行号与每个文件的 +A/-D 统计）。 */
+interface ParsedHunkHeader {
+  oldNo: number;
+  parentRems: number[];
+  newNo: number;
+  newRem: number;
+  parentCols: number;
+}
+
+function parseHunkHeader(line: string): ParsedHunkHeader | null {
+  const std = HUNK_RE.exec(line);
+  if (std) {
+    const oldRem = std[2] !== undefined ? Number.parseInt(std[2], 10) : 1;
+    return {
+      oldNo: Number.parseInt(std[1] ?? "0", 10),
+      parentRems: [oldRem],
+      newNo: Number.parseInt(std[3] ?? "0", 10),
+      newRem: std[4] !== undefined ? Number.parseInt(std[4], 10) : 1,
+      parentCols: 1,
+    };
+  }
+  const combined = COMBINED_HUNK_RE.exec(line);
+  if (!combined) return null;
+  const atCount = combined[1]?.length ?? 3;
+  const parentCols = Math.max(2, atCount - 1);
+  const rangesRaw = combined[2] ?? "";
+  const parentRems: number[] = [];
+  let firstOldNo = 0;
+  COMBINED_OLD_RANGE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = COMBINED_OLD_RANGE_RE.exec(rangesRaw)) !== null) {
+    if (parentRems.length === 0) firstOldNo = Number.parseInt(m[1] ?? "0", 10);
+    parentRems.push(m[2] !== undefined ? Number.parseInt(m[2], 10) : 1);
+  }
+  while (parentRems.length < parentCols) parentRems.push(0);
+  return {
+    oldNo: firstOldNo,
+    parentRems,
+    newNo: Number.parseInt(combined[3] ?? "0", 10),
+    newRem: combined[4] !== undefined ? Number.parseInt(combined[4], 10) : 1,
+    parentCols,
+  };
+}
+
+/** 将 raw unified / combined diff 解析为结构化文件块列表（保留双栏行号与每个文件的 +A/-D 统计）。 */
 export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[] {
   if (!raw) return [];
   const normalized = raw.replace(/\r\n?/g, "\n");
@@ -198,11 +243,14 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
   let current: DiffFileBlock | null = null;
   let oldNo = 0;
   let newNo = 0;
-  let oldRem = 0;
+  let parentRems: number[] = [];
   let newRem = 0;
+  let parentCols = 1;
   let inHunk = false;
   let sawMinusHeader = false;
   let sawHunk = false;
+
+  const hasRemainingLines = () => newRem > 0 || parentRems.some((rem) => rem > 0);
 
   const ensureBlock = (path: string, hasHeader: boolean): DiffFileBlock => {
     if (!current) {
@@ -223,7 +271,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
   };
 
   const syncHunkEnd = (idx: number) => {
-    if (oldRem === 0 && newRem === 0 && !(rawLines[idx + 1] ?? "").startsWith("\\")) {
+    if (!hasRemainingLines() && !(rawLines[idx + 1] ?? "").startsWith("\\")) {
       inHunk = false;
     }
   };
@@ -247,12 +295,13 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       sawHunk = false;
       oldNo = 0;
       newNo = 0;
-      oldRem = 0;
+      parentRems = [];
       newRem = 0;
+      parentCols = 1;
       continue;
     }
 
-    const insideActiveHunk = inHunk && (oldRem > 0 || newRem > 0 || line.startsWith("\\"));
+    const insideActiveHunk = inHunk && (hasRemainingLines() || line.startsWith("\\"));
     if (!insideActiveHunk && line.startsWith("--- ")) {
       const p = stripPrefix(line.slice(4));
       // 仅当当前块已见过 `--- ` 或已进入过 hunk 时才封口开新块，避免 `diff --git a/old b/new` 重命名修改裂变成双卡片。
@@ -261,7 +310,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         current = null;
         inHunk = false;
         sawHunk = false;
-        oldRem = 0;
+        parentRems = [];
         newRem = 0;
       }
       ensureBlock(p || fallbackPath, true);
@@ -277,13 +326,14 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       continue;
     }
 
-    const hunk = !insideActiveHunk ? HUNK_RE.exec(line) : null;
+    const hunk = !insideActiveHunk ? parseHunkHeader(line) : null;
     if (hunk) {
       const b = ensureBlock(fallbackPath, false);
-      oldNo = Number.parseInt(hunk[1] ?? "0", 10);
-      oldRem = hunk[2] !== undefined ? Number.parseInt(hunk[2], 10) : 1;
-      newNo = Number.parseInt(hunk[3] ?? "0", 10);
-      newRem = hunk[4] !== undefined ? Number.parseInt(hunk[4], 10) : 1;
+      oldNo = hunk.oldNo;
+      parentRems = hunk.parentRems;
+      newNo = hunk.newNo;
+      newRem = hunk.newRem;
+      parentCols = hunk.parentCols;
       inHunk = true;
       sawHunk = true;
       b.lines.push({
@@ -312,6 +362,10 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         line.startsWith("GIT binary patch")
       ) {
         const b = ensureBlock(fallbackPath, true);
+        if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+          const target = unquoteGitPath(line.slice(line.indexOf(" to ") + 4));
+          if (target) b.path = target;
+        }
         b.lines.push({
           kind: "meta",
           oldLine: null,
@@ -325,7 +379,84 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     }
 
     const b = ensureBlock(fallbackPath, false);
-    if (inHunk && line.startsWith("+")) {
+    if (inHunk && line.startsWith("\\")) {
+      b.lines.push({
+        kind: "meta",
+        oldLine: null,
+        newLine: null,
+        text: line,
+        targetLine: null,
+      });
+      syncHunkEnd(i);
+    } else if (inHunk && parentCols >= 2) {
+      // Git 合并提交 `diff --cc` / `diff --combined` 的多父列前缀（每列为 ' ' / '+' / '-'）。
+      let hasMinus = false;
+      let hasPlus = false;
+      for (let p = 0; p < parentCols; p += 1) {
+        const ch = line[p] ?? " ";
+        if (ch === "-") hasMinus = true;
+        else if (ch === "+") hasPlus = true;
+      }
+      if (hasMinus) {
+        let curOld: number | null = null;
+        for (let p = 0; p < parentCols; p += 1) {
+          if ((line[p] ?? " ") === "-") {
+            if (p === 0) {
+              curOld = oldNo;
+              oldNo += 1;
+            }
+            if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
+          }
+        }
+        b.removed += 1;
+        b.lines.push({
+          kind: "del",
+          oldLine: curOld,
+          newLine: null,
+          text: line,
+          targetLine: curOld,
+        });
+      } else if (hasPlus) {
+        let curOld: number | null = null;
+        for (let p = 0; p < parentCols; p += 1) {
+          if ((line[p] ?? " ") === " ") {
+            if (p === 0) {
+              curOld = oldNo;
+              oldNo += 1;
+            }
+            if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
+          }
+        }
+        const curNew = newNo;
+        newNo += 1;
+        if (newRem > 0) newRem -= 1;
+        b.added += 1;
+        b.lines.push({
+          kind: "add",
+          oldLine: curOld,
+          newLine: curNew,
+          text: line,
+          targetLine: curNew,
+        });
+      } else {
+        const curOld = oldNo;
+        const curNew = newNo;
+        oldNo += 1;
+        newNo += 1;
+        for (let p = 0; p < parentCols; p += 1) {
+          if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
+        }
+        if (newRem > 0) newRem -= 1;
+        b.lines.push({
+          kind: "ctx",
+          oldLine: curOld,
+          newLine: curNew,
+          text: line,
+          targetLine: curNew,
+        });
+      }
+      syncHunkEnd(i);
+    } else if (inHunk && line.startsWith("+")) {
       const curNew = newNo;
       newNo += 1;
       if (newRem > 0) newRem -= 1;
@@ -341,7 +472,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     } else if (inHunk && line.startsWith("-")) {
       const curOld = oldNo;
       oldNo += 1;
-      if (oldRem > 0) oldRem -= 1;
+      if ((parentRems[0] ?? 0) > 0) parentRems[0] = parentRems[0]! - 1;
       b.removed += 1;
       b.lines.push({
         kind: "del",
@@ -351,21 +482,12 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         targetLine: curOld,
       });
       syncHunkEnd(i);
-    } else if (inHunk && line.startsWith("\\")) {
-      b.lines.push({
-        kind: "meta",
-        oldLine: null,
-        newLine: null,
-        text: line,
-        targetLine: null,
-      });
-      syncHunkEnd(i);
     } else if (inHunk) {
       const curOld = oldNo;
       const curNew = newNo;
       oldNo += 1;
       newNo += 1;
-      if (oldRem > 0) oldRem -= 1;
+      if ((parentRems[0] ?? 0) > 0) parentRems[0] = parentRems[0]! - 1;
       if (newRem > 0) newRem -= 1;
       b.lines.push({
         kind: "ctx",

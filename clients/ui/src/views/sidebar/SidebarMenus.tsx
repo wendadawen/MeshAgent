@@ -6,8 +6,9 @@ import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { relAgo, titleOf } from "../../state/format";
+import { relAgo, titleOf } from "../../lib/format";
 import { loadPending, switchHub } from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
@@ -16,8 +17,7 @@ import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
 import { SidebarActiveCtx } from "./SessionRow";
-import ibxStyles from "./SidebarMenus.module.css";
-import styles from "./Sidebar.module.css";
+import styles from "./SidebarMenus.module.css";
 
 export function HubMenu() {
   const [open, setOpen] = useState(false);
@@ -47,7 +47,7 @@ export function HubMenu() {
       </button>
       {open ? (
         <Popover placement="below-start" mobileSheet sheetTitle="切换 Hub" onDismiss={close}>
-          <div className={ibxStyles.desktopOnly}>
+          <div className={styles.desktopOnly}>
             <MenuTitle>Hub</MenuTitle>
           </div>
           {hubs.map((hub) =>
@@ -109,6 +109,12 @@ export function InboxMenu() {
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
+  // 切换 Hub 时立即清空旧 Hub 的待处理条目与展开态，杜绝跨 Hub 残影。
+  useEffect(() => {
+    setItems([]);
+    setOpen(false);
+  }, [hubId]);
+
   useEffect(() => {
     if (!hasWaiting) {
       setItems([]);
@@ -116,12 +122,15 @@ export function InboxMenu() {
       return;
     }
     if (!online) return;
+    const epoch = currentHubEpoch();
     let stale = false;
     loadPending()
       .then((list) => {
-        if (!stale) setItems(list);
+        if (!stale && isHubEpoch(epoch)) setItems(list);
       })
-      .catch(reportError);
+      .catch((err) => {
+        if (!stale && isHubEpoch(epoch)) reportError(err);
+      });
     return () => {
       stale = true;
     };
@@ -178,9 +187,9 @@ function InboxPopover(props: {
       mobileSheet
       sheetTitle={`待处理 · ${list.length}`}
       onDismiss={props.onDismiss}
-      className={ibxStyles.ibx}
+      className={styles.ibx}
     >
-      <div className={ibxStyles.desktopOnly}>
+      <div className={styles.desktopOnly}>
         <MenuTitle>待处理 · {list.length}</MenuTitle>
       </div>
       {list.map((item) => {
@@ -188,19 +197,19 @@ function InboxPopover(props: {
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
         const disabled = !props.online || busyIds.has(item.id);
         return (
-          <div key={item.id} className={ibxStyles.ibxItem}>
-            <div className={ibxStyles.ibxHead}>
+          <div key={item.id} className={styles.ibxItem}>
+            <div className={styles.ibxHead}>
               <StatusDot tone="waiting" />
               {s ? <VendorMark kind={s.provider} /> : null}
-              <span className={ibxStyles.ibxTitle}>{titleOf(s)}</span>
-              <span className={ibxStyles.ibxWhen}>{relAgo(item.ts, now)}</span>
+              <span className={styles.ibxTitle}>{titleOf(s)}</span>
+              <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
             </div>
-            {parent ? <div className={ibxStyles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
+            {parent ? <div className={styles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
             {item.kind === "approval" ? (
               <>
-                <div className={ibxStyles.ibxCmd}>{item.command}</div>
-                {item.reason ? <div className={ibxStyles.ibxSub}>{item.reason}</div> : null}
-                <div className={ibxStyles.ibxActs}>
+                <div className={styles.ibxCmd}>{item.command}</div>
+                {item.reason ? <div className={styles.ibxSub}>{item.reason}</div> : null}
+                <div className={styles.ibxActs}>
                   <Button
                     variant="primary"
                     size="xs"
@@ -228,15 +237,15 @@ function InboxPopover(props: {
               </>
             ) : (
               <>
-                <div className={ibxStyles.ibxQ}>{item.prompt}</div>
+                <div className={styles.ibxQ}>{item.prompt}</div>
                 {item.options.length > 0 ? (
-                  <div className={ibxStyles.ibxOpts}>
+                  <div className={styles.ibxOpts}>
                     {item.options.map((o) => (
                       <button
                         key={o.id}
                         type="button"
                         disabled={disabled}
-                        className={ibxStyles.ibxOpt}
+                        className={styles.ibxOpt}
                         onClick={() =>
                           submitItem(item.id, () => answer(item.sessionId, item.id, o.label))
                         }
@@ -246,7 +255,7 @@ function InboxPopover(props: {
                     ))}
                   </div>
                 ) : null}
-                <div className={ibxStyles.ibxActs}>
+                <div className={styles.ibxActs}>
                   <span className={styles.spacer} />
                   <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
                     查看

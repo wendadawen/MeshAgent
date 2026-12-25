@@ -1,4 +1,4 @@
-// 全屏二维码扫描纯展示组件：仅通过回调与上层交互，不直接依赖状态层或通信桥。
+// 全屏二维码扫描纯展示组件：仅通过回调与上层交互，退后台即时释放摄像头并做解码帧率节流。
 
 import jsQR from "jsqr";
 import { useEffect, useRef, useState } from "react";
@@ -7,6 +7,9 @@ import { Button } from "./controls";
 import { Icon } from "./Icon";
 import { registerEscapeHandler, useFocusTrap } from "./overlays";
 import styles from "./QrScanner.module.css";
+
+/** 二维码解码节流间隔（ms，约 5.5 FPS），降低移动端画布读回与 CPU/电耗占用。 */
+const SCAN_INTERVAL_MS = 180;
 
 export function QrScanner(props: {
   prepareCamera?: () => Promise<boolean>;
@@ -25,6 +28,13 @@ export function QrScanner(props: {
   onCloseRef.current = props.onClose;
   const [hint, setHint] = useState("对准配对二维码");
   const [error, setError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+
+  const handleRetry = () => {
+    setError(null);
+    setHint("对准配对二维码");
+    setRetrySeq((n) => n + 1);
+  };
 
   useEffect(() => {
     return registerEscapeHandler(() => {
@@ -34,10 +44,14 @@ export function QrScanner(props: {
   }, []);
 
   useEffect(() => {
-    let active = true;
+    let mounted = true;
+    let scanned = false;
+    let failed = false;
+    let runSeq = 0;
     let stream: MediaStream | null = null;
     let attachedVideo: HTMLVideoElement | null = null;
     let rafId = 0;
+    let lastScanAt = -SCAN_INTERVAL_MS;
 
     const releaseCamera = () => {
       if (stream) {
@@ -51,44 +65,116 @@ export function QrScanner(props: {
       attachedVideo = null;
     };
 
-    async function start() {
+    const stopScanner = () => {
+      runSeq += 1;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      releaseCamera();
+    };
+
+    function tick(now: number) {
+      if (!mounted || scanned || document.visibilityState === "hidden") {
+        rafId = 0;
+        return;
+      }
+      if (now - lastScanAt >= SCAN_INTERVAL_MS) {
+        lastScanAt = now;
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+        if (
+          video &&
+          canvas &&
+          video.readyState === video.HAVE_ENOUGH_DATA &&
+          video.videoWidth > 0
+        ) {
+          const width = Math.min(video.videoWidth, 640);
+          const height = Math.round((video.videoHeight / video.videoWidth) * width);
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, width, height);
+            const image = ctx.getImageData(0, 0, width, height);
+            const found = jsQR(image.data, image.width, image.height, {
+              inversionAttempts: "dontInvert",
+            });
+            if (found?.data) {
+              const text = found.data.trim();
+              if (text.startsWith("ma1-")) {
+                scanned = true;
+                stopScanner();
+                navigator.vibrate?.(30);
+                onScannedRef.current(text);
+                return;
+              }
+              setHint("无效配对码，需以 ma1- 开头");
+            }
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    async function startScanner() {
+      if (!mounted || scanned || failed || document.visibilityState === "hidden") return;
+      const mySeq = (runSeq += 1);
+      const isCurrent = () => mounted && !scanned && mySeq === runSeq;
+      let myStream: MediaStream | null = null;
+      const stopMyStream = () => {
+        if (!myStream) return;
+        myStream.getTracks().forEach((track) => track.stop());
+        if (stream === myStream) stream = null;
+        myStream = null;
+      };
       try {
         if (prepareRef.current) {
           const granted = await prepareRef.current();
-          if (!active) return;
+          if (!isCurrent()) return;
           if (!granted) {
+            failed = true;
             setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
             return;
           }
         }
         if (!navigator.mediaDevices?.getUserMedia) {
+          failed = true;
           setError("当前环境不支持扫码，请返回手动粘贴配对码。");
           return;
         }
-        stream = await navigator.mediaDevices.getUserMedia({
+        const nextStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" } },
           audio: false,
         });
-        if (!active) {
-          releaseCamera();
+        myStream = nextStream;
+        if (!isCurrent()) {
+          stopMyStream();
           return;
         }
+        stream = myStream;
         const video = videoRef.current;
         if (!video) {
           releaseCamera();
+          myStream = null;
           return;
         }
         attachedVideo = video;
         video.srcObject = stream;
         await video.play();
-        if (!active) {
-          releaseCamera();
+        if (!isCurrent()) {
+          stopMyStream();
           return;
         }
-        tick();
+        lastScanAt = -SCAN_INTERVAL_MS;
+        rafId = window.requestAnimationFrame(tick);
       } catch (err) {
+        stopMyStream();
+        if (!isCurrent()) return;
         releaseCamera();
-        if (!active) return;
+        failed = true;
         const raw = err instanceof Error ? err.message : String(err);
         const hintMsg = /denied|permission/i.test(raw)
           ? "未获得摄像头权限"
@@ -99,47 +185,32 @@ export function QrScanner(props: {
       }
     }
 
-    function tick() {
-      if (!active) return;
-      const video = videoRef.current;
-      const canvas = canvasRef.current;
-      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
-        const width = Math.min(video.videoWidth, 640);
-        const height = Math.round((video.videoHeight / video.videoWidth) * width);
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, width, height);
-          const image = ctx.getImageData(0, 0, width, height);
-          const found = jsQR(image.data, image.width, image.height, {
-            inversionAttempts: "dontInvert",
-          });
-          if (found?.data) {
-            const text = found.data.trim();
-            if (text.startsWith("ma1-")) {
-              active = false;
-              releaseCamera();
-              navigator.vibrate?.(30);
-              onScannedRef.current(text);
-              return;
-            }
-            setHint("无效配对码，需以 ma1- 开头");
-          }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopScanner();
+      } else if (mounted && !scanned && !stream) {
+        if (failed) {
+          // 从系统设置切回前台后自动重置并重新挂载 video 尝试重扫。
+          failed = false;
+          setError(null);
+          setHint("对准配对二维码");
+          setRetrySeq((n) => n + 1);
+        } else {
+          void startScanner();
         }
       }
-      rafId = window.requestAnimationFrame(tick);
-    }
-
-    void start();
-    return () => {
-      active = false;
-      window.cancelAnimationFrame(rafId);
-      releaseCamera();
     };
-  }, []);
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", stopScanner);
+    void startScanner();
+    return () => {
+      mounted = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", stopScanner);
+      stopScanner();
+    };
+  }, [retrySeq]);
 
   return createPortal(
     <div
@@ -166,9 +237,12 @@ export function QrScanner(props: {
           <div className={styles.errorBox}>
             <h3>无法调用摄像头</h3>
             <p>{error}</p>
-            <Button variant="primary" onClick={props.onClose}>
-              返回粘贴配对码
-            </Button>
+            <div className={styles.errorActs}>
+              <Button onClick={handleRetry}>重试</Button>
+              <Button variant="primary" onClick={props.onClose}>
+                返回粘贴配对码
+              </Button>
+            </div>
           </div>
         ) : (
           <>

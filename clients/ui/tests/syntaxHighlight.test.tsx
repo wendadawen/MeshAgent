@@ -9,7 +9,7 @@ describe("语法高亮语言识别与方言支持", () => {
   afterEach(cleanup);
 
   it("覆盖 XPU/CUDA/HIP/C++ 头文件、构建脚本、配置、Shebang 与未知核函数兜底", () => {
-    expect(detectCodeLanguage("csrc/rms_norm.xpu")).toBe("cpp");
+    expect(detectCodeLanguage("csrc/vector_add.xpu")).toBe("cpp");
     expect(detectCodeLanguage("csrc/flash_attn.cu")).toBe("cpp");
     expect(detectCodeLanguage("csrc/flash_attn.cuh")).toBe("cpp");
     expect(detectCodeLanguage("csrc/rocm_moe.hip")).toBe("cpp");
@@ -54,11 +54,11 @@ describe("语法高亮语言识别与方言支持", () => {
 
   it("Markdown 围栏代码块支持 xpu / dockerfile / cmake 等别名高亮，且 .xpu 路径可点击", () => {
     const md = [
-      "查看 `csrc/xpu/rms_norm.xpu:12`：",
+      "查看 `csrc/xpu/vector_add.xpu:12`：",
       "",
       "```xpu",
-      '#include "xpu/kernel/cluster.h"',
-      "namespace kl3 {}",
+      '#include "device/kernel.h"',
+      "namespace demo_kernel {}",
       "```",
       "",
       "```dockerfile",
@@ -69,8 +69,8 @@ describe("语法高亮语言识别与方言支持", () => {
     const view = render(<Markdown text={md} onOpenLink={onOpenLink} />);
     expect(view.container.querySelector(".hljs-keyword")).not.toBeNull();
     expect(view.container.querySelector(".hljs-string")).not.toBeNull();
-    const fileLink = view.getByRole("button", { name: /csrc\/xpu\/rms_norm\.xpu:12/ });
+    const fileLink = view.getByRole("button", { name: /csrc\/xpu\/vector_add\.xpu:12/ });
     fireEvent.click(fileLink);
-    expect(onOpenLink).toHaveBeenCalledWith("csrc/xpu/rms_norm.xpu:12");
+    expect(onOpenLink).toHaveBeenCalledWith("csrc/xpu/vector_add.xpu:12");
   });
 });

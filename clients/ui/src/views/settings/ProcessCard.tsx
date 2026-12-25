@@ -1,23 +1,17 @@
 // Hub 服务页的「后台进程」卡片：实时列出存活的 CLI 子进程（PID、内存、闲置时长），支持逐条休眠与手动启动。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { useMountedRef } from "../../components/asyncHooks";
+import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
 import { selectSession } from "../../state/actions";
-import * as conn from "../../state/connection";
-import {
-  idleCountdownText,
-  memorySize,
-  modelLabel,
-  titleOf,
-  VENDOR_NAME,
-} from "../../state/format";
+import { idleCountdownText, memorySize, modelLabel, titleOf, VENDOR_NAME } from "../../lib/format";
 import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
-import { isStatusBusy } from "../../state/selectors";
+import { isStatusBusy } from "../../state/types";
 import { useMesh } from "../../state/store";
-import { useNow } from "../hooks";
+import { useHubActionLock, useNow } from "../hooks";
 import { Card, EmptyRow, Group } from "./parts";
+import procStyles from "./ProcessCard.module.css";
 import styles from "./Settings.module.css";
 
 function ProcIdleMeta(props: {
@@ -47,21 +41,14 @@ export function ProcessCard(props: { online: boolean }) {
   const sessions = useMesh((s) => s.sessions);
   const providers = useMesh((s) => s.providers);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const [busyActions, setBusyActions] = useState<ReadonlyMap<string, "sleep" | "wake">>(
-    () => new Map(),
-  );
-  const busyRef = useRef<Map<string, "sleep" | "wake">>(new Map());
-  const [refreshing, setRefreshing] = useState(false);
-  const refreshingRef = useRef(false);
-  const mountedRef = useMountedRef();
+  const { busyKeys, run: runProc, reset: resetProc } = useKeyedLock();
+  const refreshLock = useHubActionLock<"refresh">();
   const [showSleeping, setShowSleeping] = useState(false);
 
   useEffect(() => {
-    busyRef.current.clear();
-    refreshingRef.current = false;
-    setBusyActions(new Map());
-    setRefreshing(false);
-  }, [hubId, props.online]);
+    resetProc();
+    refreshLock.reset();
+  }, [hubId, props.online, resetProc, refreshLock.reset]);
 
   useEffect(() => {
     if (!props.online) return;
@@ -76,38 +63,22 @@ export function ProcessCard(props: { online: boolean }) {
   );
 
   const handleRefresh = async () => {
-    if (!props.online || refreshingRef.current) return;
-    const epoch = conn.currentHubEpoch();
-    refreshingRef.current = true;
-    setRefreshing(true);
-    try {
-      await refreshProcesses();
-    } finally {
-      if (conn.isHubEpoch(epoch)) {
-        refreshingRef.current = false;
-        if (mountedRef.current) setRefreshing(false);
-      }
-    }
+    if (!props.online) return;
+    await refreshLock.run("refresh", refreshProcesses);
   };
 
-  const runOne = async (
+  const runOne = (
     sessionId: string,
     kind: "sleep" | "wake",
     action: (id: string) => Promise<void>,
   ) => {
-    if (busyRef.current.has(sessionId)) return;
-    const epoch = conn.currentHubEpoch();
-    busyRef.current.set(sessionId, kind);
-    setBusyActions(new Map(busyRef.current));
-    try {
-      await action(sessionId);
-    } finally {
-      if (conn.isHubEpoch(epoch)) {
-        busyRef.current.delete(sessionId);
-        if (mountedRef.current) setBusyActions(new Map(busyRef.current));
-      }
+    if (!props.online || busyKeys.has(`sleep:${sessionId}`) || busyKeys.has(`wake:${sessionId}`)) {
+      return;
     }
+    runProc(`${kind}:${sessionId}`, () => action(sessionId));
   };
+
+  const refreshing = refreshLock.busy;
 
   return (
     <>
@@ -131,7 +102,8 @@ export function ProcessCard(props: { online: boolean }) {
           processes.map((proc) => {
             const busy = isStatusBusy(proc.status);
             const title = proc.session_title || "新会话";
-            const actionKind = busyActions.get(proc.session_id);
+            const sleeping = busyKeys.has(`sleep:${proc.session_id}`);
+            const rowBusy = sleeping || busyKeys.has(`wake:${proc.session_id}`);
             return (
               <div key={proc.session_id} className={styles.row}>
                 <StatusDot tone={busy ? "running" : "online"} />
@@ -140,7 +112,7 @@ export function ProcessCard(props: { online: boolean }) {
                   <b>
                     <button
                       type="button"
-                      className={styles.procLink}
+                      className={procStyles.procLink}
                       onClick={() => selectSession(proc.session_id)}
                     >
                       {title}
@@ -158,11 +130,11 @@ export function ProcessCard(props: { online: boolean }) {
                 </div>
                 <Button
                   size="xs"
-                  disabled={!props.online || busy || actionKind !== undefined}
+                  disabled={!props.online || busy || rowBusy}
                   title={busy ? "运行中无法休眠" : "休眠进程"}
-                  onClick={() => void runOne(proc.session_id, "sleep", sleepSession)}
+                  onClick={() => runOne(proc.session_id, "sleep", sleepSession)}
                 >
-                  {actionKind === "sleep" ? "休眠中…" : "休眠"}
+                  {sleeping ? "休眠中…" : "休眠"}
                 </Button>
               </div>
             );
@@ -182,40 +154,44 @@ export function ProcessCard(props: { online: boolean }) {
           />
           {showSleeping ? (
             <Card>
-              {sleepingSessions.map((s) => (
-                <div key={s.id} className={styles.row}>
-                  <VendorMark kind={s.provider} title={VENDOR_NAME[s.provider]} />
-                  <div className={styles.rowText}>
-                    <b>
-                      <button
-                        type="button"
-                        className={styles.procLink}
-                        onClick={() => selectSession(s.id)}
-                      >
-                        {titleOf(s)}
-                      </button>
-                    </b>
-                    <small>
-                      {VENDOR_NAME[s.provider]} ·{" "}
-                      {modelLabel(
-                        providers.find((p) => p.kind === s.provider)?.models ?? [],
-                        s.model,
-                        s.effort,
-                        s.fast,
-                        s.thinking,
-                        s.context_tier,
-                      )}
-                    </small>
+              {sleepingSessions.map((s) => {
+                const waking = busyKeys.has(`wake:${s.id}`);
+                const rowBusy = waking || busyKeys.has(`sleep:${s.id}`);
+                return (
+                  <div key={s.id} className={styles.row}>
+                    <VendorMark kind={s.provider} title={VENDOR_NAME[s.provider]} />
+                    <div className={styles.rowText}>
+                      <b>
+                        <button
+                          type="button"
+                          className={procStyles.procLink}
+                          onClick={() => selectSession(s.id)}
+                        >
+                          {titleOf(s)}
+                        </button>
+                      </b>
+                      <small>
+                        {VENDOR_NAME[s.provider]} ·{" "}
+                        {modelLabel(
+                          providers.find((p) => p.kind === s.provider)?.models ?? [],
+                          s.model,
+                          s.effort,
+                          s.fast,
+                          s.thinking,
+                          s.context_tier,
+                        )}
+                      </small>
+                    </div>
+                    <Button
+                      size="xs"
+                      disabled={!props.online || rowBusy}
+                      onClick={() => runOne(s.id, "wake", wakeSession)}
+                    >
+                      {waking ? "启动中…" : "启动"}
+                    </Button>
                   </div>
-                  <Button
-                    size="xs"
-                    disabled={!props.online || busyActions.has(s.id)}
-                    onClick={() => void runOne(s.id, "wake", wakeSession)}
-                  >
-                    {busyActions.get(s.id) === "wake" ? "启动中…" : "启动"}
-                  </Button>
-                </div>
-              ))}
+                );
+              })}
             </Card>
           ) : null}
         </>

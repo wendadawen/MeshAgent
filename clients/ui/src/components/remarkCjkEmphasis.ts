@@ -62,7 +62,6 @@ const ASTERISK = 42;
 const UNDERSCORE = 95;
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const UNICODE_PUNCT_RE = /[\p{P}\p{S}]/u;
-const CJK_PUNCT_RE = /[\u3000-\u303F\uFF01-\uFF60\uFFE0-\uFFE6\u2018-\u201F\u2026\u2014]/;
 
 function isWhitespaceOrEof(code: number | null): boolean {
   if (code === null || code < 0) return true;
@@ -109,19 +108,15 @@ function isCjkIdeograph(code: number | null): boolean {
 }
 
 function isCjkPunct(code: number | null): boolean {
-  if (code === null || code < 0) return false;
-  if (code < 0x2014) return false;
-  if (
+  if (code === null || code < 0x2014) return false;
+  return (
     (code >= 0x3000 && code <= 0x303f) ||
     (code >= 0xff01 && code <= 0xff60) ||
     (code >= 0xffe0 && code <= 0xffe6) ||
     (code >= 0x2018 && code <= 0x201f) ||
     code === 0x2026 ||
     code === 0x2014
-  ) {
-    return true;
-  }
-  return code > 0xff60 ? CJK_PUNCT_RE.test(String.fromCodePoint(code)) : false;
+  );
 }
 
 const cjkAsteriskAttention: MicromarkConstruct = {

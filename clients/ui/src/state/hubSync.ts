@@ -3,12 +3,13 @@
 import type { HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
 import { refreshCollabIfDirty } from "./collabRefresh";
 import { reportError, toError } from "./errors";
-import { normalizeRelayUrl } from "./format";
+import { normalizeRelayUrl } from "../lib/format";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { readShellCache, readTimelineCache, scheduleShellCacheWrite } from "./offlineCache";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
-import { captureSessionListToken, restoreSessionList, useMesh } from "./store";
+import { captureSessionListToken } from "./sessionIndex";
+import { restoreSessionList, useMesh } from "./store";
 import { captureHydrationGen, isHydrationCurrent } from "./timelineCache";
 
 let syncSeq = 0;
@@ -30,18 +31,22 @@ export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
   return true;
 }
 
-/** 同步当前 Hub 名称到标题与已保存 Hub 列表，避免改名后侧栏/设置列表仍残留旧名。 */
+/** 同步当前 Hub 名称到标题与已保存 Hub 列表，无变化时返回原引用避免多余重渲染。 */
 export function applyHubName(hubId: string | null, name: string) {
   const clean = name.trim();
   if (!clean) return;
-  useMesh.setState((s) => ({
-    hubName: s.hubId === hubId ? clean : s.hubName,
-    hubs: hubId
-      ? s.hubs.map((item) =>
-          item.hubId === hubId && item.name !== clean ? { ...item, name: clean } : item,
-        )
-      : s.hubs,
-  }));
+  useMesh.setState((s) => {
+    const nextHubName = s.hubId === hubId ? clean : s.hubName;
+    const hubsChanged =
+      Boolean(hubId) && s.hubs.some((item) => item.hubId === hubId && item.name !== clean);
+    if (nextHubName === s.hubName && !hubsChanged) return s;
+    return {
+      hubName: nextHubName,
+      hubs: hubsChanged
+        ? s.hubs.map((item) => (item.hubId === hubId ? { ...item, name: clean } : item))
+        : s.hubs,
+    };
+  });
 }
 
 /** 将 Hub 下发的脱敏中继地址同步到本 Link 列表，确保手机离开局域网后可直接走中继。 */

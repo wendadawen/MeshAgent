@@ -4,15 +4,16 @@ import { useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { VENDOR_NAME } from "../../state/format";
+import { VENDOR_NAME } from "../../lib/format";
 import { useHubStatus } from "../../state/selectors";
 import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { useUpdater } from "../../state/updater";
+import { AboutPage } from "./AboutPage";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
-import { AboutPage, McpPage } from "./MorePages";
+import { McpPage } from "./McpPage";
 import { formatAppVersion, NETWORK_MODE_LABELS, NOTIFY_ROWS, THEME_LABELS } from "./parts";
 import navStyles from "./SettingsNav.module.css";
 
@@ -43,6 +44,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     (requested as Page | null) ?? (props.narrow ? null : "general"),
   );
   const [agent, setAgent] = useState<string | null>(null);
+  const hubId = useMesh((s) => s.hubId);
   const currentLink = useMesh((s) => s.currentLink);
   const hubName = useMesh((s) => s.hubName);
   const hubsCount = useMesh((s) => s.hubs.length);
@@ -52,6 +54,10 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   const notify = usePrefs((s) => s.notify);
   const updateCurrent = useUpdater((s) => s.state.current);
   const { current: currentHub, online, localStopped } = useHubStatus();
+
+  useEffect(() => {
+    setAgent(null);
+  }, [hubId]);
 
   useEffect(() => {
     if (!requested) return;
@@ -79,16 +85,25 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   }, [props.narrow]);
 
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
+  // 切 Hub 握手/重连期间暂不踢出已打开的 host/links/mcp，待连接落定离线或无 Hub 时再回退。
   const canOpenPage = (p: Page) =>
     !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
+  const handshaking =
+    hubId !== null && (connection.state === "connecting" || connection.state === "reconnecting");
   const pageAllowed = page === null || canOpenPage(page);
-  const activePage = page !== null && pageAllowed ? page : null;
+  const activePage = page !== null && (pageAllowed || handshaking) ? page : null;
   useEffect(() => {
-    if (page !== null && !pageAllowed) {
+    if (page !== null && !pageAllowed && !handshaking) {
       setPage(null);
     }
-  }, [page, pageAllowed]);
-  const visibleHubPages = HUB_PAGES.filter(([k]) => canOpenPage(k));
+  }, [page, pageAllowed, handshaking]);
+  const lastHubPagesRef = useRef<Set<Page>>(new Set());
+  if (!handshaking) {
+    lastHubPagesRef.current = new Set(HUB_PAGES.filter(([k]) => canOpenPage(k)).map(([k]) => k));
+  }
+  const visibleHubPages = HUB_PAGES.filter(
+    ([k]) => canOpenPage(k) || (handshaking && (k === page || lastHubPagesRef.current.has(k))),
+  );
   const current: Page = activePage ?? "general";
   const showContent = !props.narrow || activePage !== null;
 
@@ -141,9 +156,18 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     );
   };
 
+  const hubKey = hubId ?? "none";
+
   const content = () => {
     if (current === "agents" && agent)
-      return <AgentDetail kind={agent} narrow={props.narrow} onBack={() => setAgent(null)} />;
+      return (
+        <AgentDetail
+          key={hubKey}
+          kind={agent}
+          narrow={props.narrow}
+          onBack={() => setAgent(null)}
+        />
+      );
     switch (current) {
       case "general":
         return <GeneralPage />;
@@ -152,15 +176,15 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       case "hubs":
         return <HubsPage />;
       case "host":
-        return <HubServicePage />;
+        return <HubServicePage key={hubKey} />;
       case "links":
-        return <LinksPage />;
+        return <LinksPage key={hubKey} />;
       case "network":
-        return <NetworkPage />;
+        return <NetworkPage key={hubKey} />;
       case "agents":
-        return <AgentsPage onOpen={setAgent} />;
+        return <AgentsPage key={hubKey} onOpen={setAgent} />;
       case "mcp":
-        return <McpPage />;
+        return <McpPage key={hubKey} />;
       case "about":
         return <AboutPage />;
     }

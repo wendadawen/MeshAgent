@@ -1,6 +1,6 @@
 // 文件预览资源：按内容管理 Blob 与原生隔离 HTML 预览生命周期，按预览作用域隔离 Markdown 插图缓存。
 import { useEffect, useMemo, useState } from "react";
-import { base64ToBytes } from "../../state/bytes";
+import { base64ToBytes } from "../../lib/bytes";
 import {
   canNativeHtmlPreview,
   createNativeHtmlPreview,
@@ -36,10 +36,142 @@ export interface HtmlPreviewResource {
   release: () => void;
 }
 
-/** 同步构造 UTF-8 HTML Blob 预览资源（纯网页与测试环境零延迟回落）。 */
+const HTML_PREVIEW_BRIDGE_SCRIPT = [
+  '<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>',
+  '<script data-mesh-preview-bridge>(function(){"use strict";',
+  "var p=window.parent,raf=0,lastX=-1,lastY=-1;",
+  "var EXT=/^https?:\\/\\//i;",
+  'function clean(v){return String(v||"").replace(/[\\u0000-\\u001f\\u007f]/g,"").trim();}',
+  'function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;d.setAttribute("data-theme",t);d.style.colorScheme=t;}',
+  'function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}',
+  'function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}',
+  'window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});',
+  'window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;',
+  'if(d.type==="mesh-preview-theme"){applyTheme(d.theme);}',
+  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}',
+  "});",
+  'function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}',
+  'function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}',
+  'function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}',
+  'function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}',
+  'document.addEventListener("click",interceptNav,true);',
+  'document.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);',
+  'var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};',
+  'try{Object.defineProperty(window,"open",{value:openGuard,writable:false,configurable:false});}catch(_){try{window.open=openGuard;}catch(__){}}',
+  "})();</script>",
+].join("");
+
+function isAsciiWs(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function findCommentEnd(html: string, start: number): number | null {
+  for (let i = start; i + 2 < html.length; i += 1) {
+    if (html.startsWith("-->", i)) return i + 3;
+    if (html.startsWith("--!>", i)) return i + 4;
+  }
+  return null;
+}
+
+function skipWsAndComments(html: string, start: number): number {
+  let pos = start;
+  while (pos < html.length) {
+    while (pos < html.length && isAsciiWs(html[pos])) pos += 1;
+    if (!html.startsWith("<!--", pos)) return pos;
+    const body = pos + 4;
+    if (html.startsWith(">", body)) pos = body + 1;
+    else if (html.startsWith("->", body)) pos = body + 2;
+    else {
+      const end = findCommentEnd(html, body);
+      if (end === null) return html.length;
+      pos = end;
+    }
+  }
+  return pos;
+}
+
+function matchDoctype(html: string, pos: number): number | null {
+  if (html.length - pos < 9 || html.slice(pos, pos + 9).toLowerCase() !== "<!doctype") return null;
+  const next = html[pos + 9];
+  if (next !== undefined && !isAsciiWs(next) && next !== ">") return null;
+  const gt = html.indexOf(">", pos + 9);
+  return gt < 0 ? null : gt + 1;
+}
+
+function matchOpenTag(html: string, pos: number, name: string): number | null {
+  if (html[pos] !== "<" || html.length - pos <= name.length + 1) return null;
+  if (html.slice(pos + 1, pos + 1 + name.length).toLowerCase() !== name) return null;
+  const boundary = html[pos + 1 + name.length];
+  if (!isAsciiWs(boundary) && boundary !== "/" && boundary !== ">") return null;
+  type AttrState = "beforeName" | "name" | "afterName" | "beforeValue" | "quoted" | "unquoted";
+  let state: AttrState = "beforeName";
+  let quote = "";
+  for (let i = pos + 1 + name.length; i < html.length; i += 1) {
+    const ch = html[i]!;
+    if (state === "quoted") {
+      if (ch === quote) {
+        quote = "";
+        state = "beforeName";
+      }
+      continue;
+    }
+    if (ch === ">") return i + 1;
+    if (state === "beforeName") {
+      if (!isAsciiWs(ch) && ch !== "/") state = "name";
+    } else if (state === "name") {
+      if (isAsciiWs(ch)) state = "afterName";
+      else if (ch === "=") state = "beforeValue";
+      else if (ch === "/") state = "beforeName";
+    } else if (state === "afterName") {
+      if (ch === "=") state = "beforeValue";
+      else if (ch === "/") state = "beforeName";
+      else if (!isAsciiWs(ch)) state = "name";
+    } else if (state === "beforeValue") {
+      if (isAsciiWs(ch)) continue;
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        state = "quoted";
+      } else {
+        state = "unquoted";
+      }
+    } else if (isAsciiWs(ch)) {
+      state = "beforeName";
+    }
+  }
+  return null;
+}
+
+function findBridgeInsertPos(html: string): number {
+  let pos = html.startsWith("\uFEFF") ? 1 : 0;
+  let insertAt = pos;
+  pos = skipWsAndComments(html, pos);
+  const afterDoctype = matchDoctype(html, pos);
+  if (afterDoctype !== null) {
+    insertAt = afterDoctype;
+    pos = skipWsAndComments(html, afterDoctype);
+  }
+  const afterHtml = matchOpenTag(html, pos, "html");
+  if (afterHtml !== null) {
+    insertAt = afterHtml;
+    pos = skipWsAndComments(html, afterHtml);
+  }
+  const afterHead = matchOpenTag(html, pos, "head");
+  if (afterHead !== null) insertAt = afterHead;
+  return insertAt;
+}
+
+/** 将与 `meshpreview://` 一致的轻量桥接脚本注入 Blob HTML 头部，确保外链门控、主题同步与滚动保留全链路生效。 */
+export function injectPreviewBridge(html: string): string {
+  const insertAt = findBridgeInsertPos(html);
+  return `${html.slice(0, insertAt)}${HTML_PREVIEW_BRIDGE_SCRIPT}${html.slice(insertAt)}`;
+}
+
+/** 同步构造 UTF-8 HTML Blob 预览资源（纯网页与测试环境零延迟回落，同步注入安全外链/主题/滚动桥接脚本）。 */
 export function createBlobHtmlPreview(html: string): HtmlPreviewResource | null {
   try {
-    const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    const blobUrl = URL.createObjectURL(
+      new Blob([injectPreviewBridge(html)], { type: "text/html;charset=utf-8" }),
+    );
     let released = false;
     return {
       url: blobUrl,

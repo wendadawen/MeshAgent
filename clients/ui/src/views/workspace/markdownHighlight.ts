@@ -44,6 +44,36 @@ interface TextSegment {
   node: Text;
   start: number;
   end: number;
+  /** 仅当 `raw.toLowerCase().length !== raw.length` 时构建，将小写索引映射回原始 UTF-16 起止偏移。 */
+  startMap?: Int32Array;
+  endMap?: Int32Array;
+}
+
+function buildLowerOffsetMaps(
+  raw: string,
+  lowerLength: number,
+): { startMap: Int32Array; endMap: Int32Array } {
+  const startMap = new Int32Array(lowerLength);
+  const endMap = new Int32Array(lowerLength);
+  let lowerPos = 0;
+  for (let rawPos = 0; rawPos < raw.length && lowerPos < lowerLength;) {
+    const cp = raw.codePointAt(rawPos)!;
+    const rawStep = cp > 0xffff ? 2 : 1;
+    const rawEnd = rawPos + rawStep;
+    const chunkLower = raw.slice(rawPos, rawEnd).toLowerCase();
+    for (let j = 0; j < chunkLower.length && lowerPos < lowerLength; j += 1) {
+      startMap[lowerPos] = rawPos;
+      endMap[lowerPos] = rawEnd;
+      lowerPos += 1;
+    }
+    rawPos = rawEnd;
+  }
+  while (lowerPos < lowerLength) {
+    startMap[lowerPos] = raw.length;
+    endMap[lowerPos] = raw.length;
+    lowerPos += 1;
+  }
+  return { startMap, endMap };
 }
 
 function getCssHighlights(): {
@@ -135,10 +165,15 @@ export function collectCrossNodeMatches(
       } else if (fixedSep === undefined) {
         prevBlock = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? null;
       }
+      const lower = raw.toLowerCase();
       const start = cursor;
-      const end = start + raw.length;
-      segments.push({ node: textNode, start, end });
-      parts.push(raw.toLowerCase());
+      const end = start + lower.length;
+      segments.push(
+        lower.length !== raw.length
+          ? { node: textNode, start, end, ...buildLowerOffsetMaps(raw, lower.length) }
+          : { node: textNode, start, end },
+      );
+      parts.push(lower);
       cursor = end;
     }
     current = walker.nextNode();
@@ -162,11 +197,13 @@ export function collectCrossNodeMatches(
       for (let i = startSegIdx; i <= endSegIdx; i += 1) {
         nodes.push(segments[i]!.node);
       }
+      const localStart = idx - startSeg.start;
+      const localEnd = matchEnd - endSeg.start;
       matches.push({
         startNode: startSeg.node,
-        startOffset: idx - startSeg.start,
+        startOffset: startSeg.startMap ? startSeg.startMap[localStart]! : localStart,
         endNode: endSeg.node,
-        endOffset: matchEnd - endSeg.start,
+        endOffset: endSeg.endMap ? endSeg.endMap[localEnd - 1]! : localEnd,
         nodes,
       });
     }

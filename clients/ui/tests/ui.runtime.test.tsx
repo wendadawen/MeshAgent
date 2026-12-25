@@ -145,6 +145,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("核心页面与状态机运行时防回归", () => {
@@ -458,12 +460,12 @@ describe("核心页面与状态机运行时防回归", () => {
       // 整轮 7100ms 扣除 5200ms 工具执行耗时与 200ms 首字等待 => 1700ms 解码耗时，50 / 1.7s ≈ 29t/s
       expect(turn.genMs).toBe(1000);
       const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
-      expect(container.textContent).toContain("已执行 2 项操作");
+      expect(container.textContent).toContain("2 项操作");
       expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
       expect(container.textContent).toContain("29t/s");
       // 默认折叠，点击展开全部工具
       expect(container.textContent).not.toContain("a.ts");
-      fireEvent.click(screen.getByRole("button", { name: /已执行 2 项操作/ }));
+      fireEvent.click(screen.getByRole("button", { name: /2 项操作/ }));
       expect(container.textContent).toContain("a.ts");
     }
   });

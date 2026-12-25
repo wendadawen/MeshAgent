@@ -6,7 +6,12 @@ import { makeSession } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
 import { countActiveSessions, initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
-import { AboutPage } from "../src/views/settings/MorePages";
+import {
+  classifyUpdateError,
+  triggerCheckForUpdates,
+  triggerInstallUpdate,
+} from "../src/views/useUpdateAction";
+import { AboutPage } from "../src/views/settings/AboutPage";
 import { createTestBridge } from "./fixtures/bridge";
 
 afterEach(() => {
@@ -268,5 +273,49 @@ describe("updaterFlow", () => {
     expect(
       (screen.getByPlaceholderText("https://你的加速镜像域名/") as HTMLInputElement).value,
     ).toBe("https://mirror.example.com/");
+  });
+
+  it("resets lastActionPhase on available/ready transitions to prevent cross-phase error pollution", async () => {
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      installUpdate: async () => undefined,
+    });
+    await initUpdater(bridge);
+    onUpdateEvent({ status: "available", current: "0.7.0", version: "0.8.0", notes: null });
+
+    await triggerInstallUpdate();
+    // 安装收尾或状态切回 available/ready 后，后续无明确阶段标记的网络错误不应串味为 download。
+    onUpdateEvent({ status: "ready", current: "0.7.0", version: "0.8.0", notes: null });
+    onUpdateEvent({ status: "error", current: "0.7.0", message: "network timeout" });
+    expect(
+      classifyUpdateError({ status: "error", current: "0.7.0", message: "network timeout" }),
+    ).toBe("check");
+  });
+
+  it("keeps download error phase when checkForUpdates rejects without replacing existing error state", async () => {
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      checkUpdate: async () => {
+        throw new Error("ipc busy");
+      },
+    });
+    await initUpdater(bridge);
+    onUpdateEvent({ status: "downloading", current: "0.7.0", version: "0.8.0", percent: 40 });
+    onUpdateEvent({ status: "error", current: "0.7.0", message: "connection reset" });
+    expect(useUpdater.getState().actionPhase).toBe("download");
+    expect(
+      classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
+    ).toBe("download");
+
+    await triggerCheckForUpdates();
+    // checkUpdate 直接 reject 未改写既有 error 态时，不得把原有下载错误翻转为“检查更新失败”。
+    expect(useUpdater.getState().actionPhase).toBe("download");
+    expect(
+      classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
+    ).toBe("download");
   });
 });

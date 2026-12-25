@@ -3,10 +3,8 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "./Icon";
 import { IconButton } from "./controls";
-import { useCompositionGuard } from "./keys";
+import { hasBlockingOverlay, useCompositionGuard } from "./keys";
 import styles from "./InlineSearchBar.module.css";
-
-const OVERLAY_SELECTOR = '[data-mesh-popover], [data-ss-pop], [role="dialog"]';
 
 export function InlineSearchBar(props: {
   query: string;
@@ -25,6 +23,7 @@ export function InlineSearchBar(props: {
   onNext: () => void;
   onClose: () => void;
 }) {
+  const barRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const ime = useCompositionGuard();
   const boxed = props.variant === "boxed";
@@ -43,6 +42,7 @@ export function InlineSearchBar(props: {
 
   return (
     <div
+      ref={barRef}
       className={boxed ? `${styles.bar} ${styles.compact}` : styles.bar}
       role={props.barAriaLabel ? "search" : undefined}
       aria-label={props.barAriaLabel}
@@ -62,8 +62,8 @@ export function InlineSearchBar(props: {
           onKeyDown={(e) => {
             if (ime.shouldIgnoreKeyDown(e)) return;
             if (e.key === "Escape") {
-              // 顶层存在浮层或弹窗时优先交由其消费 Escape。
-              if (document.querySelector(OVERLAY_SELECTOR)) return;
+              // 顶层存在浮层或弹窗时优先交由其消费 Escape（自动排除自身祖先 role="dialog"）。
+              if (hasBlockingOverlay(barRef.current)) return;
               e.preventDefault();
               e.stopPropagation();
               props.onClose();

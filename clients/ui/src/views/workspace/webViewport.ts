@@ -1,7 +1,7 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
 import type { WebCdpInputEvent } from "../../protocol";
-import { isNarrowViewport } from "../../state/format";
+import { isNarrowViewport } from "../../lib/format";
 
 interface WebViewportSpec {
   width: number;
@@ -11,10 +11,12 @@ interface WebViewportSpec {
 }
 
 export interface StageFrame {
-  src: string;
+  base64: string;
+  mime: string;
   width: number;
   height: number;
   frameId?: number;
+  tabId?: string;
 }
 
 export type StageFrameSink = (frame: StageFrame | null) => void;
@@ -82,7 +84,14 @@ export function createContinuousInputQueue(
 
   const enqueuePointer = (tabId: string, input: Pointer) => {
     const tail = pointers.at(-1);
-    if (tail?.tabId === tabId && tail.input.kind === "mouse_move") pointers.pop();
+    if (
+      input.kind === "mouse_move" &&
+      tail?.tabId === tabId &&
+      tail.input.kind === "mouse_move" &&
+      tail.input.buttons === input.buttons
+    ) {
+      pointers.pop();
+    }
     pointers.push({ tabId, input });
     flushPointer();
   };
@@ -131,6 +140,7 @@ export interface WebScopeGuard {
 export interface WebAttachMeta {
   pendingTabId: string | null;
   hubId: string | null;
+  sessionId: string | null;
   targetId: string | null;
   waitingFrame: string | null;
   resizingTab: string | null;
@@ -142,6 +152,7 @@ export function emptyAttachMeta(): WebAttachMeta {
   return {
     pendingTabId: null,
     hubId: null,
+    sessionId: null,
     targetId: null,
     waitingFrame: null,
     resizingTab: null,
@@ -385,13 +396,12 @@ export function matchesWebTabEvent(
   return eventTabId === attachedTabId || eventTabId === pendingTabId;
 }
 
-export function dataUrlForFrame(base64: string): string {
-  const mime = base64.startsWith("iVBOR")
+export function mimeForFrame(base64: string): string {
+  return base64.startsWith("iVBOR")
     ? "image/png"
     : base64.startsWith("UklGR")
       ? "image/webp"
       : "image/jpeg";
-  return `data:${mime};base64,${base64}`;
 }
 
 export function clampStageZoom(

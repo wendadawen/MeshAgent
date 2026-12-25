@@ -1,7 +1,6 @@
 // 闪断静默宽限窗口：已连上后首次短断连在宽限期内隐藏重连横幅、稳住指示与发送交互，超时或重试升级后再显式提示。
 
 import type { HubConnectionState } from "../bridge/interface";
-import { currentHubEpoch, isHubEpoch } from "./rpc";
 import { useMesh, type MeshState, type ReconnectGrace } from "./store";
 
 /** 首次自动重连静默宽限时长（毫秒）：覆盖移动弱网 / 中继常规 0.5–2.5s 闪断恢复。 */
@@ -52,6 +51,7 @@ export function clearReconnectGrace() {
 export function transitionReconnectGrace(
   prevConn: HubConnectionState,
   nextConn: HubConnectionState,
+  isCurrent: () => boolean,
   onExpire?: () => void,
 ): { prevGrace: ReconnectGrace | null; nextGrace: ReconnectGrace | null } {
   const prevGrace = useMesh.getState().reconnectGrace;
@@ -60,10 +60,9 @@ export function transitionReconnectGrace(
       const viaLabel = prevConn.via === "relay" ? "中继" : "局域网";
       const meta = prevConn.latencyMs !== null ? `${viaLabel} · ${prevConn.latencyMs}ms` : viaLabel;
       clearGraceTimer();
-      const epoch = currentHubEpoch();
       graceTimer = window.setTimeout(() => {
         graceTimer = 0;
-        if (!isHubEpoch(epoch)) return;
+        if (!isCurrent()) return;
         const cur = useMesh.getState();
         if (cur.connection.state === "reconnecting" && cur.reconnectGrace !== null) {
           useMesh.setState({ reconnectGrace: null });
@@ -83,7 +82,7 @@ export function transitionReconnectGrace(
 }
 
 function waitForMeshState(
-  epoch: number,
+  isCurrent: () => boolean,
   decide: (s: ReturnType<typeof useMesh.getState>) => boolean | null,
   timeoutMs: number,
 ): Promise<boolean> {
@@ -100,7 +99,7 @@ function waitForMeshState(
     const abort = () => finish(false);
     waiters.add(abort);
     const unsub = useMesh.subscribe((s) => {
-      if (!isHubEpoch(epoch)) return finish(false);
+      if (!isCurrent()) return finish(false);
       const outcome = decide(s);
       if (outcome !== null) finish(outcome);
     });
@@ -110,15 +109,15 @@ function waitForMeshState(
 
 /** 若处于静默重连宽限期，短时等待连接恢复后再发出写操作，避免闪断瞬间误报红错。 */
 export function waitForReconnectIfQuiet(
-  epoch: number,
+  isCurrent: () => boolean,
   timeoutMs = RECONNECT_SEND_WAIT_MS,
 ): Promise<boolean> {
   const state = useMesh.getState();
-  if (!isHubEpoch(epoch)) return Promise.resolve(false);
+  if (!isCurrent()) return Promise.resolve(false);
   if (state.connection.state === "connected") return Promise.resolve(true);
   if (!isQuietReconnecting(state)) return Promise.resolve(false);
   return waitForMeshState(
-    epoch,
+    isCurrent,
     (s) =>
       s.connection.state === "connected"
         ? true
@@ -134,15 +133,15 @@ export function waitForReconnectIfQuiet(
  * 若此刻仍显示 `connected`，短等状态切入静默宽限后再等待恢复；非静默断连或超窗立即返回 `false`。
  */
 export async function awaitQuietReconnectAfterDisconnect(
-  epoch: number,
+  isCurrent: () => boolean,
   settleMs = DISCONNECT_STATE_SETTLE_MS,
 ): Promise<boolean> {
-  if (!isHubEpoch(epoch)) return false;
+  if (!isCurrent()) return false;
   const cur = useMesh.getState();
-  if (isQuietReconnecting(cur)) return waitForReconnectIfQuiet(epoch);
+  if (isQuietReconnecting(cur)) return waitForReconnectIfQuiet(isCurrent);
   if (cur.connection.state !== "connected") return false;
   const enteredQuiet = await waitForMeshState(
-    epoch,
+    isCurrent,
     (s) =>
       s.connection.state === "reconnecting"
         ? s.reconnectGrace !== null
@@ -151,6 +150,6 @@ export async function awaitQuietReconnectAfterDisconnect(
           : null,
     settleMs,
   );
-  if (!enteredQuiet || !isHubEpoch(epoch)) return false;
-  return waitForReconnectIfQuiet(epoch);
+  if (!enteredQuiet || !isCurrent()) return false;
+  return waitForReconnectIfQuiet(isCurrent);
 }

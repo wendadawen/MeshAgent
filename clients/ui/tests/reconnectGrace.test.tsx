@@ -11,7 +11,7 @@ import { RECONNECT_GRACE_MS } from "../src/state/reconnectGrace";
 import { useHubStatus } from "../src/state/selectors";
 import { useMesh } from "../src/state/store";
 import { setDraft } from "../src/state/ui";
-import { ConnBanner } from "../src/views/AppShell";
+import { ConnBanner } from "../src/views/ConnBanner";
 import { Composer } from "../src/views/composer/Composer";
 import { createTestBridge, testConnectedState, testHub, testLink } from "./fixtures/bridge";
 import { flushMicrotasks } from "./fixtures/domain";

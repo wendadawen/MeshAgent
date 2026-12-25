@@ -14,7 +14,7 @@ import type {
   Session,
 } from "../src/protocol";
 import { ensureLoaded } from "../src/state/actions";
-import { collabTurnKey } from "../src/state/collaboration";
+import { collabTurnKey } from "../src/state/collabModel";
 import * as connection from "../src/state/connection";
 import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";

@@ -2,7 +2,7 @@
 // 抵消已解决事项，在补齐期间抑制历史完成提醒，同时保留仍需真人决定的未解决审批/提问。
 
 import type { EventEnvelope } from "../protocol";
-import { cleanId } from "./format";
+import { cleanId } from "../lib/format";
 import type { Alert } from "./types";
 
 const MAX_DEDUP_KEYS = 512;
@@ -17,6 +17,8 @@ interface HubAlertState {
   lastSeenSeq: number;
   /** 补齐截止序号；为 null 时表示已进入实时模式。 */
   catchupUntil: number | null;
+  /** 进入本次补齐窗口前的已确认水位，用于未收敛离开 Hub 时安全回退游标。 */
+  catchupBaseSeq: number | null;
   /** 补齐窗口内仍未解决的真人决策（按 `sessionId\0requestId` 归并，有界 FIFO）。 */
   catchupPending: Map<string, PendingDecision>;
   /** 已知异步提问键，用于 `request_escalated` 继承 deferred 属性。 */
@@ -32,8 +34,10 @@ interface HubAlertState {
 interface AlertBatcher {
   onConnected(hubId: string | null, latestSeq: number, enteredConnected: boolean): void;
   processBatch(hubId: string | null, batch: EventEnvelope[], rawAlerts: Alert[]): Alert[];
+  hasActiveCatchup(hubId: string | null): boolean;
+  hasPendingCatchup(hubId: string | null): boolean;
   flushCatchup(hubId: string | null): Alert[];
-  discardCatchup(hubId: string | null): void;
+  discardCatchup(hubId: string | null, rollbackSeq?: boolean): void;
   leaveHub(hubId: string | null): void;
   clearHub(hubId: string | null): void;
   reset(): void;
@@ -42,6 +46,7 @@ interface AlertBatcher {
 const emptyHubState = (): HubAlertState => ({
   lastSeenSeq: 0,
   catchupUntil: null,
+  catchupBaseSeq: null,
   catchupPending: new Map(),
   deferredRequests: new Set(),
   handledTurns: new Set(),
@@ -129,6 +134,7 @@ function promoteCatchup(
   limit: number,
 ) {
   state.catchupUntil = null;
+  state.catchupBaseSeq = null;
   for (const [key, item] of state.catchupPending) {
     if (state.resolvedRequests.has(key) || state.notifiedRequests.has(key)) continue;
     setBounded(livePending, key, item, limit);
@@ -157,8 +163,13 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
         hubs.set(cleanHub, state);
       }
       if (!enteredConnected) return;
-      state.catchupUntil =
-        latestSeq > state.lastSeenSeq || state.catchupPending.size > 0 ? latestSeq : null;
+      if (latestSeq > state.lastSeenSeq || state.catchupPending.size > 0) {
+        if (state.catchupBaseSeq === null) state.catchupBaseSeq = state.lastSeenSeq;
+        state.catchupUntil = latestSeq;
+      } else {
+        state.catchupUntil = null;
+        state.catchupBaseSeq = null;
+      }
     },
 
     processBatch(hubId, batch, rawAlerts) {
@@ -260,21 +271,38 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       return out;
     },
 
+    hasActiveCatchup(hubId) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      return Boolean(state && state.catchupUntil !== null);
+    },
+
+    hasPendingCatchup(hubId) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      return Boolean(state && state.catchupUntil !== null && state.catchupPending.size > 0);
+    },
+
     flushCatchup(hubId) {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state || state.catchupUntil === null) return [];
-      state.catchupUntil = null;
+      // 仅刷出当前已攒到的未决审批/提问，保持 catchupUntil 水位防护直至收齐或新连接接管，
+      // 避免弱网静默超时提前放行后续迟到的历史 turn_finished 暴发。
       const out: Alert[] = [];
       flushPendingMap(state, state.catchupPending, out, limit);
       return out;
     },
 
-    discardCatchup(hubId) {
+    discardCatchup(hubId, rollbackSeq = true) {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
+      if (rollbackSeq && state.catchupUntil !== null && state.catchupBaseSeq !== null) {
+        state.lastSeenSeq = state.catchupBaseSeq;
+      }
       state.catchupUntil = null;
+      state.catchupBaseSeq = null;
       state.catchupPending.clear();
     },
 
@@ -282,8 +310,13 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
-      // 未投递的请求仍由同一 Hub 持有，重新连接时游标会跳过这段历史。
+      // 离开 Hub 时同步清空 catchupPending 防止切回弹出幽灵通知，并将未收敛补齐水位回退到进入补齐前。
+      if (state.catchupUntil !== null && state.catchupBaseSeq !== null) {
+        state.lastSeenSeq = state.catchupBaseSeq;
+      }
       state.catchupUntil = null;
+      state.catchupBaseSeq = null;
+      state.catchupPending.clear();
     },
 
     clearHub(hubId) {

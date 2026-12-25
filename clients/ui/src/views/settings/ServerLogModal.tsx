@@ -5,19 +5,20 @@ import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { formatBytes } from "../../state/format";
+import { formatBytes } from "../../lib/format";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { readServerLog } from "../../state/workspace";
 import { useHubSlotGuard, useModalBack } from "../hooks";
-import { FilterInput, filterLogLines } from "../workspace/FilterInput";
-import styles from "./Settings.module.css";
+import { FilterInput, filterLogLines } from "../../components/FilterInput";
+import styles from "./ServerLogModal.module.css";
 
 export function ServerLogModal(props: {
   logPath: string | null;
   canOpenLocal: boolean;
   onClose: () => void;
 }) {
+  const { logPath } = props;
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
@@ -91,8 +92,8 @@ export function ServerLogModal(props: {
           >
             复制
           </Button>
-          {props.canOpenLocal && props.logPath ? (
-            <Button size="xs" onClick={() => conn.openLocalPath(props.logPath!)}>
+          {props.canOpenLocal && logPath ? (
+            <Button size="xs" onClick={() => conn.openLocalPath(logPath)}>
               {conn.capabilities().platform === "macos" ? "访达显示" : "打开目录"}
             </Button>
           ) : null}

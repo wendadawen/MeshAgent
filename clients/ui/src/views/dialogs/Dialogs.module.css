@@ -17,7 +17,7 @@
 .fieldErr {
   margin-top: 6px;
   font-size: var(--fs-sm);
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .recentWrap {

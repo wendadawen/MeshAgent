@@ -11,10 +11,9 @@ import {
   type ReactNode,
 } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
+import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import {
-  computeLineIndents,
-  detectIndentStep,
   highlightDocumentLines,
   highlightLine,
   MAX_HIGHLIGHT_CHARS,
@@ -97,12 +96,17 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   useEffect(() => {
     setSelection(null);
   }, [filePath]);
+  useEffect(() => {
+    setSelection((prev) =>
+      !prev || (prev.startLine >= 1 && prev.endLine <= lines.length) ? prev : null,
+    );
+  }, [lines.length]);
   const handleSelectLine = useCallback(
     (lineNo: number, shiftKey: boolean) => {
-      if (!sessionId) return;
+      if (!sessionId || lineNo < 1 || lineNo > lines.length) return;
       setSelection((prev) => nextLineSelection(prev, filePath, lineNo, shiftKey));
     },
-    [sessionId, filePath],
+    [sessionId, filePath, lines.length],
   );
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
@@ -130,22 +134,23 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     if (wrapRef.current) wrapRef.current.scrollTop = 0;
   }, [filePath]);
 
-  // 监测滚动容器可视高度（ResizeObserver 不重复读行高；行高仅在文件切换/挂载时采一次）。
+  // 监测滚动容器可视高度与真实行高（从隐藏态恢复或字号/布局变化时同步重测行高）。
   useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    setViewHeight(el.clientHeight);
-    const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
-    if (firstLine) {
-      const h = firstLine.getBoundingClientRect().height;
-      if (h >= 12 && h <= 64) {
-        setRowHeight((prev) => (Math.abs(prev - h) < 0.01 ? prev : h));
-      }
-    }
-    return observeElementResize(el, () => {
+    const syncMetrics = () => {
       const ch = el.clientHeight;
       setViewHeight((prev) => (prev === ch ? prev : ch));
-    });
+      if (ch <= 0) return;
+      const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
+      if (!firstLine) return;
+      const h = firstLine.getBoundingClientRect().height;
+      if (h >= 12 && h <= 64) {
+        setRowHeight((prev) => (Math.abs(prev - h) < 0.05 ? prev : h));
+      }
+    };
+    syncMetrics();
+    return observeElementResize(el, syncMetrics);
   }, [filePath, lines.length]);
 
   useEffect(() => {
@@ -189,9 +194,10 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     if (done[kind] === mark) return;
 
     const hit = activeSearchLine ? searchHitRef.current : hitLineRef.current;
+    // 容器隐藏时 clientHeight 为 0，严禁沿用过期 viewHeight 或对不可见节点调用空转 scrollIntoView 后误标已完成。
+    const ch = el.clientHeight;
+    if (ch <= 0) return;
     if (lines.length > VIRTUAL_THRESHOLD) {
-      const ch = el.clientHeight > 0 ? el.clientHeight : viewHeight;
-      if (ch <= 0) return;
       const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
       const measuredH = firstLine?.getBoundingClientRect().height ?? 0;
       const effectiveRowH = measuredH >= 12 && measuredH <= 64 ? measuredH : rowHeight;

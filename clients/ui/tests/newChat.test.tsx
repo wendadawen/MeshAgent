@@ -158,16 +158,16 @@ it("无项目会话不暴露内部沙箱路径，且无 currentLink 时仍允许
 it("新建会话页支持直接切换 Agent 分段栏与一键点击最近项目直选目录", async () => {
   const projSession = makeSession({
     id: "s-proj",
-    title: "FluxLLM开发",
+    title: "DemoApp开发",
     provider: "agy",
     model: "gemini-2.5-pro",
-    cwd: "/repo/FluxLLM",
+    cwd: "/repo/DemoApp",
   });
   useMesh.setState({ sessions: [projSession] });
   openNewChat({ noDir: true });
   vi.mocked(connection.invoke).mockResolvedValueOnce({
     type: "dirs",
-    current: "/repo/FluxLLM",
+    current: "/repo/DemoApp",
     parent: "/repo",
     entries: [],
   });
@@ -181,12 +181,12 @@ it("新建会话页支持直接切换 Agent 分段栏与一键点击最近项目
   expect(codexTab.getAttribute("aria-checked")).toBe("true");
 
   // 2. 点击最近项目直选目录（经 Hub 校验后生效且不弹窗）
-  const fluxBtn = screen.getByRole("button", { name: "FluxLLM" });
-  fireEvent.click(fluxBtn);
+  const demoBtn = screen.getByRole("button", { name: "DemoApp" });
+  fireEvent.click(demoBtn);
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledWith({ type: "list_dirs", path: "/repo/FluxLLM" }),
+    expect(connection.invoke).toHaveBeenCalledWith({ type: "list_dirs", path: "/repo/DemoApp" }),
   );
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(useMesh.getState().newChat?.dir).toBe("/repo/FluxLLM");
+  expect(useMesh.getState().newChat?.dir).toBe("/repo/DemoApp");
   expect(useMesh.getState().newChat?.noDir).toBe(false);
 });

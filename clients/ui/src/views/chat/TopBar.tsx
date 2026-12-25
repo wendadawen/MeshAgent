@@ -3,13 +3,14 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { IconButton, ProgressBar } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
-import { limit, tailPath, titleOf, tokens } from "../../state/format";
-import { useSession, useTriageSummary } from "../../state/selectors";
+import { limit, tailPath, titleOf, tokens } from "../../lib/format";
+import { useSession } from "../../state/selectors";
+import { useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
@@ -24,10 +25,20 @@ export function contextText(session: Session): string {
 }
 
 export function contextPercent(session: Session): number | null {
-  return session.context_limit > 0 && session.context_used !== null
-    ? (session.context_used / session.context_limit) * 100
-    : null;
+  if (
+    session.context_used === null ||
+    !Number.isFinite(session.context_used) ||
+    !Number.isFinite(session.context_limit) ||
+    session.context_limit <= 0
+  ) {
+    return null;
+  }
+  const pct = (session.context_used / session.context_limit) * 100;
+  return Number.isFinite(pct) ? pct : null;
 }
+
+const CTX_RING_R = 5.2;
+const CTX_RING_C = 2 * Math.PI * CTX_RING_R;
 
 const ContextButton = memo(function ContextButton(props: {
   session: Session;
@@ -39,6 +50,13 @@ const ContextButton = memo(function ContextButton(props: {
   const ctx = contextText(session);
   const pct = contextPercent(session);
   const ctxTitle = `上下文 ${ctx}`;
+  const clamped = pct === null ? 0 : Math.max(0, Math.min(100, pct));
+  const ringTone =
+    pct !== null && pct >= 90
+      ? styles.ctxRingErr
+      : pct !== null && pct >= 75
+        ? styles.ctxRingWarn
+        : styles.ctxRingIdle;
 
   return (
     <button
@@ -50,9 +68,26 @@ const ContextButton = memo(function ContextButton(props: {
       onClick={props.onToggle}
     >
       {pct === null ? null : (
-        <span className={styles.ctxBar}>
-          <ProgressBar percent={pct} variant="thin" warnAt={75} />
-        </span>
+        <svg
+          className={`${styles.ctxRing} ${ringTone}`}
+          width={14}
+          height={14}
+          viewBox="0 0 14 14"
+          aria-hidden="true"
+        >
+          <circle className={styles.ctxRingTrack} cx="7" cy="7" r={CTX_RING_R} />
+          {clamped > 0 ? (
+            <circle
+              className={styles.ctxRingFill}
+              cx="7"
+              cy="7"
+              r={CTX_RING_R}
+              strokeDasharray={CTX_RING_C}
+              strokeDashoffset={CTX_RING_C * (1 - clamped / 100)}
+              transform="rotate(-90 7 7)"
+            />
+          ) : null}
+        </svg>
       )}
       <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
     </button>

@@ -3,42 +3,35 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
-import { isNativeImeEvent } from "../../components/keys";
-import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
-import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { detectCodeLanguage } from "../../components/syntax";
 import { loadCanvasData } from "../../state/canvas";
-import { useMesh } from "../../state/store";
 import { capabilities, openExternalUrl } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
-import { formatBytes } from "../../state/format";
-import { handleMarkdownLink, isAbsoluteFilePath } from "../../state/linkRouter";
+import { formatBytes } from "../../lib/format";
+import {
+  canOpenDownloadOnClient,
+  handleMarkdownLink,
+  isAbsoluteFilePath,
+} from "../../state/linkRouter";
+import { toast, useMesh } from "../../state/store";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
-import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
+import { fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
-import {
-  detectCodeLanguage,
-  fileExt,
-  fileName,
-  findMatchingLineNumbers,
-  parseDelimited,
-} from "./filePreviewHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
-import {
-  applyMarkdownSearchHighlight,
-  clearMarkdownSearchHighlight,
-  createHighlightOwner,
-} from "./markdownHighlight";
-import { VirtualCodeLines } from "./VirtualCodeLines";
 import { FullscreenExitContext } from "./ReviewQuoteBar";
+import { useFilePreviewSearch } from "./useFilePreviewSearch";
+import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
+import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
+
 export function FilePreviewPane(props: {
   sessionId: string;
   file: FileContent;
@@ -80,9 +73,6 @@ export function FilePreviewPane(props: {
   const isJson = ext === "json" && !file.binary;
   const isCanvas = file.path.toLowerCase().endsWith(".canvas.tsx") && !file.binary;
   const hubId = useMesh((s) => s.hubId);
-  const composerInsertTick = useMesh((s) =>
-    s.composerInsert?.sessionId === sessionId ? s.composerInsert.tick : null,
-  );
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
   const isImage = Boolean(
@@ -109,49 +99,42 @@ export function FilePreviewPane(props: {
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [activeHitIdx, setActiveHitIdx] = useState(0);
-  const [searchNavTick, setSearchNavTick] = useState(0);
-  const [mdSearchTotal, setMdSearchTotal] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
-  const highlightOwnerRef = useRef<symbol | null>(null);
-  if (highlightOwnerRef.current === null) {
-    highlightOwnerRef.current = createHighlightOwner();
-  }
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
-  const prevInsertTickRef = useRef(composerInsertTick);
-  const skipFocusRestoreRef = useRef(false);
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
-  const isFullscreen = fullscreen && active;
 
-  useEffect(() => {
-    if (isFullscreen) skipFocusRestoreRef.current = false;
-  }, [isFullscreen]);
-
-  useEffect(() => {
-    if (!active && fullscreen) setFullscreen(false);
-  }, [active, fullscreen]);
-
-  const exitFullscreenForComposer = useCallback(() => {
-    skipFocusRestoreRef.current = true;
-    setFullscreen(false);
-  }, []);
-
-  useEffect(() => {
-    const prev = prevInsertTickRef.current;
-    prevInsertTickRef.current = composerInsertTick;
-    if (composerInsertTick !== null && composerInsertTick !== prev && fullscreen) {
-      skipFocusRestoreRef.current = true;
-      setFullscreen(false);
+  const displayedSource = useMemo(() => {
+    if (!isJson || !prettyJson || file.binary) return file.content;
+    try {
+      return JSON.stringify(JSON.parse(file.content), null, 2);
+    } catch {
+      return file.content;
     }
-  }, [composerInsertTick, fullscreen]);
+  }, [file.content, file.binary, isJson, prettyJson]);
 
-  useFocusTrap(rootRef, isFullscreen, () => !skipFocusRestoreRef.current);
+  const lines = useMemo(
+    () => (file.binary ? [] : displayedSource.split("\n")),
+    [file.binary, displayedSource],
+  );
+
+  const switchToSourceMode = useCallback(() => setViewMode("source"), []);
+  const ctrl = useFilePreviewSearch({
+    sessionId,
+    active,
+    binary: file.binary,
+    deleted: props.deleted,
+    isMdPreview,
+    viewMode,
+    lines,
+    fileContent: file.content,
+    rootRef,
+    mdRootRef,
+    onSwitchToSourceForSearch: switchToSourceMode,
+    onBack: props.onBack,
+  });
 
   // 同文件重复点击行号链接或 Diff 审阅入口时不卸载重挂，按 jumpTick 平滑切到对应视图。
   useEffect(() => {
@@ -159,6 +142,10 @@ export function FilePreviewPane(props: {
     prevJumpTickRef.current = props.jumpTick;
     const prev = prevTargetLineRef.current;
     prevTargetLineRef.current = targetLine;
+    if (props.deleted && canDiff) {
+      if (viewMode !== "diff") setViewMode("diff");
+      return;
+    }
     if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
       if (props.initialDiff && canDiff) {
         setDiffAutoOpened(true);
@@ -175,7 +162,15 @@ export function FilePreviewPane(props: {
       return setViewMode(hasRichPreview ? "preview" : "source");
     }
     if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
-  }, [targetLine, viewMode, props.jumpTick, props.initialDiff, canDiff, hasRichPreview]);
+  }, [
+    targetLine,
+    viewMode,
+    props.jumpTick,
+    props.initialDiff,
+    props.deleted,
+    canDiff,
+    hasRichPreview,
+  ]);
 
   const handleEmptyDiffFallback = useCallback(() => {
     setDiffAutoOpened(false);
@@ -189,99 +184,8 @@ export function FilePreviewPane(props: {
     setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
   }, [hasRichPreview, targetLine]);
 
-  // 全屏态仅以 CSS 覆盖视口而不 Portal 重挂子树，同时通知宿主工作区面板解除 contain/transform 裁切。
-  useEffect(() => {
-    const panel = rootRef.current?.closest("[data-workspace-panel]");
-    if (!panel || panel === rootRef.current) return;
-    if (isFullscreen) panel.setAttribute("data-fullscreen-child", "true");
-    else panel.removeAttribute("data-fullscreen-child");
-    return () => panel.removeAttribute("data-fullscreen-child");
-  }, [isFullscreen]);
-
-  const onBackRef = useRef(props.onBack);
-  onBackRef.current = props.onBack;
-  const searchOpenRef = useRef(searchOpen);
-  searchOpenRef.current = searchOpen;
-  const isFullscreenRef = useRef(isFullscreen);
-  isFullscreenRef.current = isFullscreen;
-  const closeSearch = useCallback(() => {
-    setSearchOpen(false);
-    setSearchQuery("");
-    setMdSearchTotal(0);
-    clearMarkdownSearchHighlight(mdRootRef.current, highlightOwnerRef.current ?? undefined);
-  }, []);
-
-  useEffect(() => {
-    if (!active) return;
-    return registerBackHandler(() => {
-      if (searchOpenRef.current) {
-        closeSearch();
-        return true;
-      }
-      if (isFullscreenRef.current) {
-        setFullscreen(false);
-        return true;
-      }
-      onBackRef.current();
-      return true;
-    }, BACK_PRIORITY.view);
-  }, [active, closeSearch]);
-
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
-        if (
-          e.defaultPrevented ||
-          isNativeImeEvent(e) ||
-          file.binary ||
-          Array.from(document.querySelectorAll('[role="dialog"]')).some(
-            (el) => el !== rootRef.current,
-          )
-        )
-          return;
-        // 非全屏严格按焦点/事件归属接管 Cmd/Ctrl+F，避免误抢对话区快捷键。
-        const inPreview =
-          (e.target instanceof Node && Boolean(rootRef.current?.contains(e.target))) ||
-          (document.activeElement instanceof Node &&
-            Boolean(rootRef.current?.contains(document.activeElement)));
-        if (!isFullscreen && !inPreview) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        if (!isMdPreview && viewMode !== "source") {
-          setViewMode("source");
-        }
-        setSearchOpen(true);
-        return;
-      }
-    };
-    const offEscape = isFullscreen
-      ? registerEscapeHandler(() => {
-          if (searchOpen) closeSearch();
-          else setFullscreen(false);
-          return true;
-        }, 1)
-      : null;
-    window.addEventListener("keydown", onKey);
-    return () => {
-      offEscape?.();
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [isFullscreen, active, searchOpen, file.binary, isMdPreview, viewMode, closeSearch]);
-
   const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
   const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
-
-  const displayedSource = useMemo(() => {
-    if (!isJson || !prettyJson || file.binary) return file.content;
-    try {
-      return JSON.stringify(JSON.parse(file.content), null, 2);
-    } catch {
-      return file.content;
-    }
-  }, [file.content, file.binary, isJson, prettyJson]);
 
   const lang = useMemo(
     () => detectCodeLanguage(file.path, file.binary ? undefined : file.content),
@@ -290,47 +194,11 @@ export function FilePreviewPane(props: {
   const handleSelectDir = useCallback(
     (dirPath: string) => {
       if (!props.onSelectDir) return;
-      setFullscreen(false);
+      ctrl.setFullscreen(false);
       props.onSelectDir(dirPath);
     },
-    [props.onSelectDir],
+    [props.onSelectDir, ctrl.setFullscreen],
   );
-  const lines = useMemo(
-    () => (file.binary ? [] : displayedSource.split("\n")),
-    [file.binary, displayedSource],
-  );
-  const matchedLineNos = useMemo(
-    () =>
-      searchOpen && !file.binary && !isMdPreview ? findMatchingLineNumbers(lines, searchQuery) : [],
-    [searchOpen, file.binary, isMdPreview, lines, searchQuery],
-  );
-  const matchedLineSet = useMemo(() => new Set(matchedLineNos), [matchedLineNos]);
-  const safeHitIdx = matchedLineNos.length > 0 ? activeHitIdx % matchedLineNos.length : 0;
-  const activeSearchLine = matchedLineNos[safeHitIdx] ?? null;
-  const safeMdHitIdx = mdSearchTotal > 0 ? activeHitIdx % mdSearchTotal : 0;
-
-  useEffect(() => {
-    setActiveHitIdx(0);
-  }, [searchQuery]);
-
-  // Markdown 渲染态原地搜索高亮（零 DOM 撕裂、不踢回源码）。
-  useEffect(() => {
-    const owner = highlightOwnerRef.current ?? undefined;
-    if (!isMdPreview || !searchOpen) {
-      setMdSearchTotal(0);
-      clearMarkdownSearchHighlight(mdRootRef.current, owner);
-      return;
-    }
-    const result = applyMarkdownSearchHighlight(mdRootRef.current, searchQuery, activeHitIdx, {
-      owner,
-    });
-    setMdSearchTotal(result.total);
-  }, [isMdPreview, searchOpen, searchQuery, activeHitIdx, searchNavTick, file.content]);
-
-  useEffect(() => {
-    const owner = highlightOwnerRef.current ?? undefined;
-    return () => clearMarkdownSearchHighlight(mdRootRef.current, owner);
-  }, []);
 
   const tableRows = useMemo(
     () =>
@@ -367,15 +235,23 @@ export function FilePreviewPane(props: {
     copyText(url, "已复制链接");
   }, []);
 
+  const handleOpenPreviewExternal = useCallback((url: string) => {
+    if (!canOpenDownloadOnClient(url)) {
+      toast("该链接属于 Hub 本地地址，无法在当前 Link 打开", "alert", "", "error");
+      return;
+    }
+    openExternalUrl(url);
+  }, []);
+
   return (
     <div
       ref={rootRef}
       tabIndex={-1}
-      className={isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
-      data-fullscreen-overlay={isFullscreen || undefined}
-      role={isFullscreen ? "dialog" : undefined}
-      aria-modal={isFullscreen ? "true" : undefined}
-      aria-label={isFullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
+      className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
+      data-fullscreen-overlay={ctrl.isFullscreen || undefined}
+      role={ctrl.isFullscreen ? "dialog" : undefined}
+      aria-modal={ctrl.isFullscreen ? "true" : undefined}
+      aria-label={ctrl.isFullscreen ? `全屏预览：${fileName(file.path)}` : undefined}
     >
       <FilePreviewHeader
         sessionId={sessionId}
@@ -390,8 +266,8 @@ export function FilePreviewPane(props: {
         isJson={isJson}
         prettyJson={prettyJson}
         viewMode={viewMode}
-        searchOpen={searchOpen}
-        isFullscreen={isFullscreen}
+        searchOpen={ctrl.searchOpen}
+        isFullscreen={ctrl.isFullscreen}
         canStepBack={props.canStepBack}
         targetLine={targetLine}
         highlightEndLine={highlightEndLine}
@@ -399,21 +275,18 @@ export function FilePreviewPane(props: {
         review={props.review}
         onStepReview={props.onStepReview}
         onBack={props.onBack}
-        onExitFullscreen={() => setFullscreen(false)}
-        onEnterFullscreen={() => setFullscreen(true)}
+        onExitFullscreen={() => ctrl.setFullscreen(false)}
+        onExitFullscreenForComposer={ctrl.exitFullscreenForComposer}
+        onEnterFullscreen={() => ctrl.setFullscreen(true)}
         onSelectDir={props.onSelectDir ? handleSelectDir : undefined}
         onSetViewMode={(next) => {
           setDiffAutoOpened(false);
           setDiffFallbackNotice(false);
-          if (next !== "source") closeSearch();
+          if (next !== "source") ctrl.closeSearch();
           setViewMode(next);
         }}
         onTogglePrettyJson={() => setPrettyJson((v) => !v)}
-        onToggleSearch={() => {
-          if (searchOpen) return closeSearch();
-          if (!isMdPreview && viewMode !== "source") setViewMode("source");
-          setSearchOpen(true);
-        }}
+        onToggleSearch={ctrl.toggleSearch}
         onRefresh={() => {
           setRefreshTick((t) => t + 1);
           props.onRefresh();
@@ -421,11 +294,11 @@ export function FilePreviewPane(props: {
         onDownload={handleDownload}
       />
 
-      {searchOpen && !file.binary && !props.deleted ? (
+      {ctrl.searchOpen && !file.binary && !props.deleted ? (
         <InlineSearchBar
-          query={searchQuery}
-          total={isMdPreview ? mdSearchTotal : matchedLineNos.length}
-          activeIndex={isMdPreview ? safeMdHitIdx : safeHitIdx}
+          query={ctrl.searchQuery}
+          total={ctrl.searchTotal}
+          activeIndex={ctrl.searchActiveIndex}
           placeholder="在文件内查找…"
           inputAriaLabel={isMdPreview ? "在渲染正文内查找" : "在文件内查找"}
           barAriaLabel={isMdPreview ? "Markdown 渲染态搜索" : "文件内搜索"}
@@ -434,20 +307,10 @@ export function FilePreviewPane(props: {
           prevTitle="上一处（Shift+Enter）"
           nextTitle="下一处（Enter）"
           closeTitle="关闭搜索（Esc）"
-          onChange={setSearchQuery}
-          onPrev={() => {
-            const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
-            if (count <= 0) return;
-            setSearchNavTick((n) => n + 1);
-            setActiveHitIdx((i) => (i - 1 + count) % count);
-          }}
-          onNext={() => {
-            const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
-            if (count <= 0) return;
-            setSearchNavTick((n) => n + 1);
-            setActiveHitIdx((i) => (i + 1) % count);
-          }}
-          onClose={closeSearch}
+          onChange={ctrl.setSearchQuery}
+          onPrev={() => ctrl.stepSearch(-1)}
+          onNext={() => ctrl.stepSearch(1)}
+          onClose={ctrl.closeSearch}
         />
       ) : null}
 
@@ -465,7 +328,7 @@ export function FilePreviewPane(props: {
       ) : null}
 
       {canDiff && viewMode === "diff" ? (
-        <FullscreenExitContext.Provider value={exitFullscreenForComposer}>
+        <FullscreenExitContext.Provider value={ctrl.exitFullscreenForComposer}>
           <FileDiffView
             sessionId={sessionId}
             path={file.path}
@@ -522,7 +385,7 @@ export function FilePreviewPane(props: {
           <HtmlDoubleBuffer
             title={file.path}
             html={file.content}
-            onOpenExternal={openExternalUrl}
+            onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
           />
         )
@@ -561,7 +424,7 @@ export function FilePreviewPane(props: {
           </table>
         </div>
       ) : (
-        <FullscreenExitContext.Provider value={exitFullscreenForComposer}>
+        <FullscreenExitContext.Provider value={ctrl.exitFullscreenForComposer}>
           <VirtualCodeLines
             sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
             filePath={file.path}
@@ -571,9 +434,9 @@ export function FilePreviewPane(props: {
             targetLine={targetLine}
             endLine={endLine}
             jumpTick={props.jumpTick}
-            matchedLineSet={matchedLineSet}
-            activeSearchLine={activeSearchLine}
-            searchJumpKey={`${safeHitIdx}:${searchNavTick}`}
+            matchedLineSet={ctrl.matchedLineSet}
+            activeSearchLine={ctrl.activeSearchLine}
+            searchJumpKey={ctrl.searchJumpKey}
           />
         </FullscreenExitContext.Provider>
       )}

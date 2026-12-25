@@ -7,7 +7,7 @@ import { Button, Segmented, Switch } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
-import { formatContextTier, modelParams, VENDOR_NAME } from "../../state/format";
+import { formatContextTier, modelParams, VENDOR_NAME } from "../../lib/format";
 import {
   type AgentModelSelection,
   type ModelSelection,
@@ -21,7 +21,7 @@ import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, Session } from "../../state/types";
 import layout from "../../components/layout.module.css";
-import styles from "./Composer.module.css";
+import styles from "./ModelMenu.module.css";
 
 const MODEL_SEARCH_THRESHOLD = 8;
 

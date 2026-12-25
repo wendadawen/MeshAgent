@@ -414,7 +414,8 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     );
     await act(async () =>
       frameSinkRef.current?.({
-        src: "data:image/png;base64,iVBORw0KGgo=",
+        base64: "iVBORw0KGgo=",
+        mime: "image/png",
         width: 800,
         height: 600,
       }),

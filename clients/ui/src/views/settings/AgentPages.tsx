@@ -1,12 +1,10 @@
 // 「Agents」设置：厂商列表与单个厂商的模型显示控制、自动压缩策略与 CLI 维护。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { useMountedRef } from "../../components/asyncHooks";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import * as conn from "../../state/connection";
-import { clock, tokens, version, VENDOR_NAME } from "../../state/format";
+import { clock, tokens, version, VENDOR_NAME } from "../../lib/format";
 import {
   clearDelegatedModels,
   refreshProviders,
@@ -16,9 +14,10 @@ import {
   togglePinnedModel,
   toggleProviderModel,
 } from "../../state/hubActions";
-import { filterVisibleModels } from "../../state/selectors";
+import { filterVisibleModels } from "../../state/modelPrefs";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
+import { useHubActionLock } from "../hooks";
 import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./AgentPages.module.css";
@@ -99,32 +98,21 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   );
 }
 
-// 业务结果由 state 校验 Hub 代际；本地按钮只由发起请求的实例释放。
+// 统一复用单调 seq + hubEpoch 锁：切 Hub 或在线态变更立即失效旧锁，同 Hub 主动重连收尾释放各自按钮不死锁。
 function useAgentAction(enabled: boolean) {
   const hubId = useMesh((s) => s.hubId);
-  const [busy, setBusy] = useState(false);
-  const owner = useRef<symbol | null>(null);
+  const lock = useHubActionLock<"action">();
   useEffect(() => {
-    setBusy(false);
-    return () => {
-      owner.current = null;
-    };
-  }, [enabled, hubId]);
-  const run = async (task: () => Promise<unknown>) => {
-    if (!enabled || owner.current) return;
-    const id = Symbol();
-    owner.current = id;
-    setBusy(true);
-    try {
-      await task();
-    } finally {
-      if (owner.current === id) {
-        owner.current = null;
-        setBusy(false);
-      }
-    }
-  };
-  return [busy, run] as const;
+    lock.reset();
+  }, [enabled, hubId, lock.reset]);
+  const run = useCallback(
+    async (task: () => Promise<unknown>) => {
+      if (!enabled) return;
+      await lock.run("action", task);
+    },
+    [enabled, lock.run],
+  );
+  return [lock.busy, run] as const;
 }
 
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
@@ -165,7 +153,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   return (
     <>
       {props.narrow ? null : (
-        <div className={styles.detailHead}>
+        <div className={agentStyles.detailHead}>
           <IconButton title="返回" onClick={props.onBack}>
             <Icon name="back" />
           </IconButton>
@@ -299,20 +287,15 @@ function AutoCompactSection(props: {
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [edit, setDraft] = useState<string | null>(null);
   const draft = edit ?? saved;
-  const [saving, setSaving] = useState(false);
-  const savingRef = useRef(false);
-  const mountedRef = useMountedRef();
-  const commitSeqRef = useRef(0);
+  const saveLock = useHubActionLock<"save">();
   const ime = useCompositionGuard();
 
   // 仅在切换 Hub 或厂商时重置草稿，避免远端同步/重连回写覆盖正在编辑的自定义阈值。
   useEffect(() => {
-    commitSeqRef.current += 1;
-    savingRef.current = false;
+    saveLock.reset();
     ime.reset();
     setDraft(null);
-    setSaving(false);
-  }, [hubId, props.kind, ime.reset]);
+  }, [hubId, props.kind, saveLock.reset, ime.reset]);
 
   if (props.spec.mode === "fixed_default") {
     return (
@@ -336,24 +319,18 @@ function AutoCompactSection(props: {
     ? `如 ${supports_off ? "off / " : ""}85% / ${props.kind === "codex" ? "900K" : "800K"}`
     : `如 ${supports_off ? "off / " : ""}900K / 900000`;
 
+  const saving = saveLock.busy;
+
   const commit = async (value: string) => {
-    if (!props.canEdit || savingRef.current) return;
+    if (!props.canEdit) return;
     const trimmed = value.trim();
-    const epoch = conn.currentHubEpoch();
-    const seq = (commitSeqRef.current += 1);
-    savingRef.current = true;
-    setSaving(true);
-    try {
-      const ok = await setProviderAutoCompact(props.kind, trimmed);
-      if (ok && mountedRef.current && conn.isHubEpoch(epoch) && commitSeqRef.current === seq) {
-        setDraft(null);
-      }
-    } finally {
-      if (commitSeqRef.current === seq) {
-        savingRef.current = false;
-        if (mountedRef.current) setSaving(false);
-      }
-    }
+    await saveLock.run(
+      "save",
+      () => setProviderAutoCompact(props.kind, trimmed),
+      (ok) => {
+        if (ok) setDraft(null);
+      },
+    );
   };
 
   const dirty = draft.trim() !== saved;

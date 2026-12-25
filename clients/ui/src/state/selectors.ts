@@ -3,21 +3,12 @@
 import { useShallow } from "zustand/react/shallow";
 import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
-import { capabilities, isOnThisMachine } from "./connection";
-import { compareSemver } from "./format";
+import { capabilities } from "./connection";
+import { isOnThisMachine } from "./localHub";
+import { compareSemver } from "../lib/format";
 import { filterVisibleModels } from "./modelPrefs";
 import { useMesh } from "./store";
 import { sessionById, sessionGroups } from "./sessionIndex";
-export { sessionById, sessionGroups };
-export {
-  attentionOf,
-  computeTriageQueue,
-  getNextTriageSession,
-  useTriageSummary,
-  type SessionAttention,
-  type TriageItem,
-  type TriageLevel,
-} from "./triage";
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
 import {
@@ -28,7 +19,6 @@ import {
   type Session,
   type Timeline,
 } from "./types";
-export { isStatusBusy };
 
 interface HubStatus {
   current: HubEntry | undefined;
@@ -108,8 +98,6 @@ export function useSession(sessionId: string | null): Session | null {
 export function useModels(kind: ProviderKind | undefined): ModelInfo[] {
   return useMesh((s) => s.providers.find((p) => p.kind === kind)?.models ?? NO_MODELS);
 }
-
-export { filterVisibleModels };
 
 export function useVisibleModels(
   kind: ProviderKind | undefined,

@@ -3,15 +3,15 @@ import { memo, useMemo, useState, type MouseEvent } from "react";
 import { releaseChatStick } from "./chatScrollInput";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
-import { clock, fullTime } from "../../state/format";
+import { clock, fullTime } from "../../lib/format";
 import {
   parseSystemWakeMessage,
   type SystemWakeMessage,
   type SystemWakeTone,
-} from "../../state/systemMessage";
+} from "../../lib/systemMessage";
 import type { Draft } from "../../state/types";
 import { copyText, openLightbox } from "../../state/ui";
-import styles from "./Flow.module.css";
+import styles from "./UserMessage.module.css";
 import wakeStyles from "./SystemWake.module.css";
 
 const LONG_MSG_CHARS = 600;

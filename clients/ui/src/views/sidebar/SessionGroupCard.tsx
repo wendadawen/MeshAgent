@@ -1,0 +1,162 @@
+// 侧栏项目分组卡片：承载分组折叠头、待处理优先级计数、整组归档与 PREVIEW=3 展开收起。
+
+import type { ReactNode } from "react";
+import { Icon } from "../../components/Icon";
+import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { openNewChat } from "../../state/actions";
+import { attentionOf } from "../../state/triage";
+import type { Session } from "../../state/types";
+import styles from "./SessionList.module.css";
+
+const PREVIEW = 3;
+
+export interface SessionGroup {
+  key: string;
+  name: string;
+  dir: string | null;
+  sessions: Session[];
+}
+
+function summarizeGroupAttention(
+  sessions: readonly Session[],
+  waitingCollabParents: ReadonlySet<string>,
+  busyCollabParents: ReadonlySet<string>,
+): { tone: DotTone | null; count: number; title: string } {
+  let waitCount = 0;
+  let errCount = 0;
+  let unreadCount = 0;
+  let runCount = 0;
+  for (const s of sessions) {
+    const att = attentionOf(s, waitingCollabParents.has(s.id), busyCollabParents.has(s.id));
+    if (att === "waiting") waitCount += 1;
+    else if (att === "error") errCount += 1;
+    else if (att === "unread") unreadCount += 1;
+    else if (att === "running") runCount += 1;
+  }
+  const parts: string[] = [];
+  if (waitCount > 0) parts.push(`${waitCount} 个待处理`);
+  if (errCount > 0) parts.push(`${errCount} 个失败未读`);
+  if (unreadCount > 0) parts.push(`${unreadCount} 个未读`);
+  if (runCount > 0) parts.push(`${runCount} 个运行中`);
+  const title = parts.join(" · ");
+  if (waitCount > 0) return { tone: "waiting", count: waitCount, title };
+  if (errCount > 0) return { tone: "error", count: errCount, title };
+  if (unreadCount > 0) return { tone: "unread", count: unreadCount, title };
+  if (runCount > 0) return { tone: "running", count: runCount, title };
+  return { tone: null, count: 0, title: "" };
+}
+
+export function SessionGroupCard(props: {
+  group: SessionGroup;
+  closed: boolean;
+  expanded: boolean;
+  narrow: boolean;
+  online: boolean;
+  checkingArchive: boolean;
+  armed: boolean;
+  activeId: string | null;
+  waitingCollabParents: ReadonlySet<string>;
+  busyCollabParents: ReadonlySet<string>;
+  onToggleClosed: (key: string, nextClosed: boolean) => void;
+  onToggleExpanded: (key: string, nextExpanded: boolean) => void;
+  onTriggerArchive: (group: SessionGroup) => void;
+  renderRow: (session: Session) => ReactNode;
+}) {
+  const {
+    group: g,
+    closed: isClosed,
+    expanded: isExpanded,
+    waitingCollabParents,
+    busyCollabParents,
+  } = props;
+  const mustKeep = (s: Session) =>
+    s.status === "waiting_approval" ||
+    waitingCollabParents.has(s.id) ||
+    s.status === "running" ||
+    busyCollabParents.has(s.id) ||
+    s.unread ||
+    s.id === props.activeId;
+  const shown = isExpanded
+    ? g.sessions
+    : g.sessions.filter((s, idx) => idx < PREVIEW || mustKeep(s));
+  const hasToggle = isExpanded ? g.sessions.length > PREVIEW : shown.length < g.sessions.length;
+  const groupAttention = isClosed
+    ? summarizeGroupAttention(g.sessions, waitingCollabParents, busyCollabParents)
+    : { tone: null as DotTone | null, count: 0, title: "" };
+
+  return (
+    <div className={styles.groupCard}>
+      <div
+        role="button"
+        tabIndex={0}
+        aria-expanded={!isClosed}
+        className={isClosed ? styles.group : `${styles.group} ${styles.groupOpen}`}
+        title={g.dir ?? undefined}
+        onClick={() => props.onToggleClosed(g.key, !isClosed)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            props.onToggleClosed(g.key, !isClosed);
+          }
+        }}
+      >
+        <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
+        <span className={styles.groupName}>{g.name}</span>
+        {groupAttention.tone ? (
+          <span className={styles.groupCount} title={groupAttention.title}>
+            <StatusDot tone={groupAttention.tone} />
+            <span>{groupAttention.count}</span>
+          </span>
+        ) : null}
+        <span className={styles.groupActs} onClick={(e) => e.stopPropagation()}>
+          {!props.narrow ? (
+            props.armed ? (
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={!props.online || props.checkingArchive}
+                onClick={() => props.onTriggerArchive(g)}
+              >
+                归档 {g.sessions.length}
+              </Button>
+            ) : (
+              <IconButton
+                size="row"
+                className={styles.groupAct}
+                disabled={!props.online || props.checkingArchive}
+                title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
+                onClick={() => props.onTriggerArchive(g)}
+              >
+                <Icon name="archive" size={14} />
+              </IconButton>
+            )
+          ) : null}
+          <IconButton
+            size="row"
+            className={styles.groupAct}
+            disabled={!props.online}
+            title="新建会话"
+            onClick={() => openNewChat({ dir: g.dir, noDir: g.dir === null })}
+          >
+            <Icon name="plus" size={15} />
+          </IconButton>
+        </span>
+      </div>
+      {isClosed ? null : (
+        <div className={styles.groupRows}>
+          {shown.map((s) => props.renderRow(s))}
+          {hasToggle ? (
+            <button
+              type="button"
+              className={styles.more}
+              onClick={() => props.onToggleExpanded(g.key, !isExpanded)}
+            >
+              {isExpanded ? "收起" : `更多 (${g.sessions.length - shown.length})`}
+            </button>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}

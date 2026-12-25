@@ -4,7 +4,7 @@ import { VendorMark } from "../../components/Icon";
 import { Button, Tag } from "../../components/controls";
 import type { ProviderInfo, ProviderKind } from "../../protocol";
 import { Card, EmptyRow, Group, ModelCheckRow, Row } from "./parts";
-import styles from "./Settings.module.css";
+import agentStyles from "./AgentPages.module.css";
 
 interface DelegationProps {
   providers: readonly ProviderInfo[];
@@ -109,13 +109,13 @@ export function Delegation(props: DelegationProps) {
                 const selected = props.delegatedModels[provider.kind] ?? [];
                 const vendorLabel = props.vendorNames[provider.kind] ?? provider.kind;
                 return (
-                  <div key={provider.kind} className={styles.vendor}>
-                    <div className={styles.vendorHead}>
+                  <div key={provider.kind} className={agentStyles.vendor}>
+                    <div className={agentStyles.vendorHead}>
                       <VendorMark kind={provider.kind} title={vendorLabel} />
                       <span>{vendorLabel}</span>
                       {selected.length > 0 ? <Tag accent>已选 {selected.length}</Tag> : null}
                     </div>
-                    <div className={styles.vendorList}>
+                    <div className={agentStyles.vendorList}>
                       {provider.models.map((m) => (
                         <ModelCheckRow
                           key={m.id}

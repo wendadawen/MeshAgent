@@ -12,12 +12,9 @@ import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { FilterInput } from "../src/views/workspace/FilterInput";
-import {
-  GitCommitDetailPane,
-  GitCommitFilesPanel,
-  GitDirtyDiffPane,
-} from "../src/views/workspace/GitCommitDetail";
+import { FilterInput } from "../src/components/FilterInput";
+import { GitCommitFilesPanel } from "../src/views/workspace/GitCommitDetail";
+import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { testConnectedState } from "./fixtures/bridge";
@@ -92,7 +89,6 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
         sessionId="s-sub"
         detail={detail}
         repoPrefix="packages/web"
-        refs={["HEAD -> main"]}
         now={1_700_000_060_000}
         filter=""
         onFilterChange={() => undefined}
@@ -198,26 +194,20 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
 
     const graphGate = deferred<workspace.GitGraphResult>();
     vi.spyOn(workspace, "loadGitGraph").mockImplementation(() => graphGate.promise);
-    vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
-      sha: "abcdef1234567890",
+    vi.spyOn(workspace, "loadGitCommit").mockImplementation(async (_sid, sha, file) => ({
+      sha,
       author: "dev",
       timestamp: 1_700_000_000_000,
       message: "fix: match workspace focusFile",
-      files: [
-        { path: "packages/other/a.ts", status: "M", additions: 1, deletions: 0 },
-        { path: "packages/web/src/index.ts", status: "M", additions: 2, deletions: 0 },
-      ],
-      diff: [
-        "diff --git a/packages/other/a.ts b/packages/other/a.ts",
-        "--- a/packages/other/a.ts",
-        "+++ b/packages/other/a.ts",
-        "@@ -1 +1 @@",
-        "-oldOther",
-        "+newOther",
-        SUBDIR_DIFF,
-      ].join("\n"),
+      files: file
+        ? []
+        : [
+            { path: "packages/other/a.ts", status: "M", additions: 1, deletions: 0 },
+            { path: "packages/web/src/index.ts", status: "M", additions: 2, deletions: 0 },
+          ],
+      diff: file === "packages/web/src/index.ts" ? SUBDIR_DIFF : "",
       truncated: false,
-    });
+    }));
 
     render(<GitTab session={session} active />);
     openWorkspaceCommit(session.id, "abcdef1234567890", "src/index.ts");

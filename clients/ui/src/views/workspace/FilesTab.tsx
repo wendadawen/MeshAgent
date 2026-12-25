@@ -1,19 +1,13 @@
 // 工作区「文件」标签页：VS Code 风格目录树（Git 状态着色/冒泡、忽略置灰、单子目录合并、隐藏文件切换、缩进引导线与路径引用）。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { reportError, toError } from "../../state/errors";
-import { FileTree } from "./FileTree";
 import { toast, useMesh } from "../../state/store";
-import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
-import { copyText, clearFileOpenRequest, insertToComposer } from "../../state/ui";
-import {
-  listWorkspaceFiles,
-  loadGitGraph,
-  readWorkspaceFile,
-  searchWorkspaceFiles,
-} from "../../state/workspace";
+import type { FileContent, FileEntry, Session } from "../../state/types";
+import { clearFileOpenRequest, copyText, insertToComposer } from "../../state/ui";
+import { readWorkspaceFile } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
@@ -25,25 +19,27 @@ import {
   type OpenFileOptions,
   type PreviewEntry,
 } from "./fileReviewHelpers";
-import {
-  ancestorDirPaths,
-  expandToTargetDir,
-  filterVisibleEntries,
-  findTreeEntry,
-  formatFileMention,
-  markDirsExpanded,
-  pruneRecordByPrefix,
-  pruneTreeToKeys,
-  runWithConcurrency,
-} from "./filesTreeHelpers";
-import { FilterInput } from "./FilterInput";
+import { formatFileMention } from "../../lib/format";
+import { findTreeEntry } from "./filesTreeHelpers";
+import { FileTree } from "./FileTree";
+import { FilterInput } from "../../components/FilterInput";
+import { useFilesTree } from "./useFilesTree";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-const MAX_DIRTY_AUTO_DEPTH = 4;
-const MAX_DIRTY_AUTO_FETCH = 20;
-const MAX_COMPACT_EXPAND_HOPS = 5;
-const REFRESH_CONCURRENCY = 4;
+const MAX_HISTORY_CONTENT_CHARS = 256 * 1024;
+
+type PreviewHistoryItem = PreviewEntry & { needsReload?: boolean };
+
+function toHistoryItem(entry: PreviewEntry): PreviewHistoryItem {
+  const payloadChars = entry.file.content.length + (entry.file.data_base64?.length ?? 0);
+  if (payloadChars <= MAX_HISTORY_CONTENT_CHARS) return entry;
+  return {
+    ...entry,
+    file: { ...entry.file, content: "", data_base64: null },
+    needsReload: true,
+  };
+}
 
 /** 外壳按 Hub、会话与工作目录设 key，切换会话或目录变更时由 React 卸载重挂，天然丢弃旧目录树与在途请求。 */
 export function FilesTab(props: { session: Session; active?: boolean }) {
@@ -62,259 +58,49 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const { session, hubId, active } = props;
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
-  const treeRef = useRef(tree);
-  treeRef.current = tree;
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const [dirtyOnly, setDirtyOnly] = useState(false);
-  const [showHidden, setShowHidden] = useState(true);
-  const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
-  const [query, setQuery] = useState("");
-  const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [preview, setPreview] = useState<PreviewEntry | null>(null);
-  const [history, setHistory] = useState<PreviewEntry[]>([]);
-  const [loadingFile, setLoadingFile] = useState(false);
-  const [focusDir, setFocusDir] = useState<{ path: string; tick: number } | null>(null);
-  const focusTickRef = useRef(0);
-  const focusTimerRef = useRef<number | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const guard = useHubSlotGuard(hubId);
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
-  const filterRef = useRef({ dirtyOnly, showHidden });
-  filterRef.current = { dirtyOnly, showHidden };
 
-  const clearFocusDir = useCallback(() => {
-    if (focusTimerRef.current !== null) {
-      window.clearTimeout(focusTimerRef.current);
-      focusTimerRef.current = null;
-    }
-    setFocusDir(null);
+  const [preview, setPreview] = useState<PreviewEntry | null>(null);
+  const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
+  const historyRef = useRef<PreviewHistoryItem[]>([]);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
+  const previewRef = useRef<PreviewEntry | null>(null);
+  previewRef.current = preview;
+
+  const updateHistory = useCallback((next: PreviewHistoryItem[]) => {
+    historyRef.current = next;
+    setHistory(next);
   }, []);
 
-  useEffect(() => clearFocusDir, [clearFocusDir]);
+  const fs = useFilesTree({ session, connected, guard });
 
   useEffect(() => {
     if (!active) setCtxMenu(null);
   }, [active]);
-
-  const loadDir = useCallback(
-    async (rel: string, opts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
-      const alive = guard.begin(`dir:${rel}`);
-      setLoadingDir((prev) => ({ ...prev, [rel]: true }));
-      try {
-        const res = await listWorkspaceFiles(session.id, rel || null);
-        if (!alive()) return null;
-        setTree((prev) => ({ ...prev, [rel]: res.entries }));
-        return res.entries;
-      } catch (err) {
-        if (alive()) {
-          if (opts?.silentMissing && rel !== "" && toError(err).code === "path_not_found") {
-            setExpanded((prev) => pruneRecordByPrefix(prev, rel));
-            setTree((prev) => pruneRecordByPrefix(prev, rel));
-          } else {
-            reportError(err);
-          }
-        }
-        return null;
-      } finally {
-        if (alive()) setLoadingDir((prev) => ({ ...prev, [rel]: false }));
-      }
-    },
-    [session.id, guard],
-  );
-
-  const refreshOpenDirs = useCallback(() => {
-    const alive = guard.begin("refresh");
-    const openDirs = Object.entries(expandedRef.current)
-      .filter(([dir, open]) => dir !== "" && open)
-      .map(([dir]) => dir);
-    // 同步清理非展开目录的旧缓存，避免后续再次展开时展示过期文件或 Git 状态。
-    setTree((prev) => pruneTreeToKeys(prev, new Set(["", ...openDirs])));
-    runWithConcurrency(
-      ["", ...openDirs],
-      REFRESH_CONCURRENCY,
-      async (dir) => {
-        if (dir !== "" && !expandedRef.current[dir]) return;
-        await loadDir(dir, { silentMissing: dir !== "" });
-      },
-      alive,
-    );
-  }, [guard, loadDir]);
-
-  useEffect(() => {
-    if (connected) refreshOpenDirs();
-  }, [refreshOpenDirs, connected]);
-
-  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时静默刷新文件树。
-  const liveStatus = useMesh(
-    (s) => s.sessions.find((x) => x.id === session.id)?.status ?? session.status,
-  );
-  const isSessionBusy = liveStatus === "running" || liveStatus === "waiting_approval";
-  const prevBusyRef = useRef(isSessionBusy);
-  useEffect(() => {
-    const wasBusy = prevBusyRef.current;
-    prevBusyRef.current = isSessionBusy;
-    if (wasBusy && !isSessionBusy && connected) refreshOpenDirs();
-  }, [isSessionBusy, connected, refreshOpenDirs]);
-
-  // 开启「仅看改动」时优先直接消费后端 dirty_dirs 一次性展开全部嵌套脏目录（零 4 层上限）；非 Git 目录回落有界 BFS。
-  const expandDirtyDirs = useCallback(async () => {
-    const alive = guard.begin("dirty");
-    try {
-      const graph = await loadGitGraph(session.id, 1, null, null);
-      if (!alive()) return;
-      const rootEntries = treeRef.current[""];
-      const topDirtySet = rootEntries
-        ? new Set(rootEntries.filter((e) => e.is_dir && e.git_status).map((e) => e.path))
-        : null;
-      const dirtyDirs = (graph.dirty_dirs ?? []).filter((dir) => {
-        if (!topDirtySet) return true;
-        const top = dir.split("/")[0] ?? dir;
-        return topDirtySet.has(top);
-      });
-      if (dirtyDirs.length > 0 && (!topDirtySet || dirtyDirs.length >= topDirtySet.size)) {
-        const ordered = [...dirtyDirs].sort(
-          (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
-        );
-        await runWithConcurrency(
-          ordered,
-          REFRESH_CONCURRENCY,
-          async (dir) => {
-            if (!treeRef.current[dir]) await loadDir(dir, { silentMissing: true });
-          },
-          alive,
-        );
-        if (alive()) setExpanded((prev) => markDirsExpanded(prev, ordered));
-        return;
-      }
-    } catch {
-      // 非 Git 仓库时静默回退至有界 BFS
-    }
-    let fetched = 0;
-    const queue: Array<{ dir: string; depth: number }> = [{ dir: "", depth: 0 }];
-    const visited = new Set<string>([""]);
-    const toExpand: string[] = [];
-
-    while (queue.length > 0) {
-      if (!alive()) return;
-      const cur = queue.shift();
-      if (!cur) break;
-      let entries: FileEntry[] | undefined = treeRef.current[cur.dir];
-      if (!entries) {
-        if (fetched >= MAX_DIRTY_AUTO_FETCH) continue;
-        fetched += 1;
-        const loaded = await loadDir(cur.dir);
-        if (!alive()) return;
-        if (!loaded) continue;
-        entries = loaded;
-      }
-      if (cur.dir !== "") toExpand.push(cur.dir);
-      if (cur.depth >= MAX_DIRTY_AUTO_DEPTH) continue;
-      for (const entry of entries) {
-        if (entry.is_dir && entry.git_status && !visited.has(entry.path)) {
-          visited.add(entry.path);
-          queue.push({ dir: entry.path, depth: cur.depth + 1 });
-        }
-      }
-    }
-
-    if (toExpand.length > 0 && alive()) setExpanded((prev) => markDirsExpanded(prev, toExpand));
-  }, [guard, loadDir, session.id]);
-
-  useEffect(() => {
-    const q = query.trim();
-    if (!q) {
-      guard.invalidate("search");
-      setMatches(null);
-      setSearching(false);
-      return;
-    }
-    const alive = guard.begin("search");
-    const timer = window.setTimeout(() => {
-      if (!alive()) return;
-      setSearching(true);
-      void searchWorkspaceFiles(session.id, q)
-        .then((res) => {
-          if (alive()) setMatches(res);
-        })
-        .catch((err) => {
-          if (alive()) reportError(err);
-        })
-        .finally(() => {
-          if (alive()) setSearching(false);
-        });
-    }, 220);
-    return () => {
-      window.clearTimeout(timer);
-      guard.invalidate("search");
-    };
-  }, [query, session.id, guard]);
-
-  const hasExpanded = useMemo(() => Object.values(expanded).some(Boolean), [expanded]);
-
-  const expandSingleChain = useCallback(
-    async (startPath: string, alive: () => boolean, ancestors: Set<string>) => {
-      const visited = new Set<string>(ancestors);
-      if (visited.has(startPath)) return;
-      visited.add(startPath);
-      let curPath = startPath;
-      for (let hop = 0; hop < MAX_COMPACT_EXPAND_HOPS; hop += 1) {
-        const entries = treeRef.current[curPath] ?? (await loadDir(curPath));
-        if (!entries || !alive()) return;
-        const visible = filterVisibleEntries(entries, filterRef.current);
-        const only = visible.length === 1 ? visible[0] : undefined;
-        if (!only || !only.is_dir || only.git_ignored || visited.has(only.path)) return;
-        visited.add(only.path);
-        setExpanded((prev) => (prev[only.path] ? prev : { ...prev, [only.path]: true }));
-        curPath = only.path;
-      }
-      if (!treeRef.current[curPath] && alive()) await loadDir(curPath);
-    },
-    [loadDir],
-  );
-
-  const toggleDirChain = (chain: FileEntry[], ancestors: Set<string>) => {
-    const head = chain[0];
-    if (!head) return;
-    clearFocusDir();
-    const alive = guard.begin("chain");
-    if (expanded[head.path]) {
-      setExpanded((prev) => {
-        const next = { ...prev };
-        for (const item of chain) next[item.path] = false;
-        return next;
-      });
-      return;
-    }
-    setExpanded((prev) => ({ ...prev, [head.path]: true }));
-    void expandSingleChain(head.path, alive, ancestors);
-  };
 
   const handleInsertRef = (path: string) => {
     insertToComposer(session.id, formatFileMention(path));
     toast("已插入路径到输入框", "check");
   };
 
-  const previewRef = useRef<PreviewEntry | null>(null);
-  previewRef.current = preview;
-
   const openFile = useCallback(
-    async (rel: string, opts?: OpenFileOptions) => {
+    async (rel: string, opts?: OpenFileOptions): Promise<"ok" | "failed" | "aborted"> => {
       const alive = guard.begin("file");
-      clearFocusDir();
+      fs.clearFocusDir();
       setLoadingFile(true);
+      const samePrev =
+        opts?.keepHistory && previewRef.current?.file.path === rel ? previewRef.current : null;
       const applyPreview = (file: FileContent, deleted = false) => {
         const prev = previewRef.current;
         if (opts?.pushHistory && prev && prev.file.path !== file.path) {
-          setHistory((stack) => [...stack.slice(-19), prev]);
+          updateHistory([...historyRef.current.slice(-19), toHistoryItem(prev)]);
         } else if (!opts?.pushHistory && !opts?.keepHistory) {
-          setHistory([]);
+          updateHistory([]);
         }
-        const meta = opts?.entry ?? findTreeEntry(treeRef.current, file.path);
-        const samePrev = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
+        const meta = opts?.entry ?? findTreeEntry(fs.treeRef.current, file.path);
+        const curSame = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
         setPreview({
           file,
           deleted,
@@ -323,73 +109,52 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           gitStatus: file.git_status ?? meta?.git_status,
           gitPath: file.git_path ?? meta?.git_path,
           gitStaged: Boolean(file.git_staged || meta?.git_staged),
-          gitBaseSha: opts?.gitBaseSha ?? samePrev?.gitBaseSha,
-          gitHeadSha: opts?.gitHeadSha ?? samePrev?.gitHeadSha,
-          initialDiff: deleted ? true : (opts?.initialDiff ?? samePrev?.initialDiff),
-          fallbackDiff: opts?.fallbackDiff ?? samePrev?.fallbackDiff,
-          review: opts?.review ?? samePrev?.review,
+          gitBaseSha: opts?.gitBaseSha ?? curSame?.gitBaseSha,
+          gitHeadSha: opts?.gitHeadSha ?? curSame?.gitHeadSha,
+          initialDiff: deleted ? true : (opts?.initialDiff ?? curSame?.initialDiff),
+          fallbackDiff: opts?.fallbackDiff ?? curSame?.fallbackDiff,
+          review: opts?.review ?? curSame?.review,
           jumpTick: opts?.jumpTick,
         });
       };
       try {
         const file = await readWorkspaceFile(session.id, rel);
-        if (alive()) applyPreview(file);
+        if (!alive()) return "aborted";
+        applyPreview(file);
+        return "ok";
       } catch (err) {
-        if (!alive()) return;
-        const canReviewDeleted = Boolean(opts?.initialDiff || opts?.fallbackDiff || opts?.review);
+        if (!alive()) return "aborted";
+        const canReviewDeleted = Boolean(
+          opts?.initialDiff ||
+          opts?.fallbackDiff ||
+          opts?.review ||
+          samePrev?.deleted ||
+          samePrev?.initialDiff ||
+          samePrev?.fallbackDiff ||
+          samePrev?.review,
+        );
         if (canReviewDeleted && toError(err).code === "path_not_found") {
           applyPreview(makeDeletedPreviewFile(rel), true);
-        } else {
-          reportError(err);
+          return "ok";
         }
+        reportError(err);
+        return "failed";
       } finally {
         if (alive()) setLoadingFile(false);
       }
     },
-    [session.id, guard, clearFocusDir],
+    [session.id, guard, fs.clearFocusDir, fs.treeRef, updateHistory],
   );
 
   const revealDir = useCallback(
     async (dirPath: string) => {
-      const chainDirs = ancestorDirPaths(dirPath);
-      const target = chainDirs[chainDirs.length - 1];
-      if (!target) return;
-      const alive = guard.begin("reveal");
       guard.invalidate("file");
-      guard.invalidate("search");
-      guard.invalidate("dirty");
-      guard.invalidate("chain");
-      clearFocusDir();
       setPreview(null);
-      setHistory([]);
+      updateHistory([]);
       setLoadingFile(false);
-      setQuery("");
-      setMatches(null);
-      setSearching(false);
-      setDirtyOnly(false);
-      if (target.split("/").some((part) => part.startsWith("."))) setShowHidden(true);
-      const tick = (focusTickRef.current += 1);
-      setExpanded((prev) => expandToTargetDir(prev, chainDirs));
-      setFocusDir({ path: target, tick });
-
-      const missing = ["", ...chainDirs].filter((dir) => !treeRef.current[dir]);
-      if (missing.length > 0) {
-        await runWithConcurrency(
-          missing,
-          REFRESH_CONCURRENCY,
-          async (dir) => {
-            await loadDir(dir);
-          },
-          alive,
-        );
-      }
-      if (!alive()) return;
-      focusTimerRef.current = window.setTimeout(() => {
-        focusTimerRef.current = null;
-        setFocusDir((prev) => (prev?.tick === tick ? null : prev));
-      }, 2400);
+      await fs.revealDir(dirPath);
     },
-    [guard, loadDir, clearFocusDir],
+    [guard, fs.revealDir, updateHistory],
   );
 
   useEffect(() => {
@@ -434,16 +199,38 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const handlePreviewBack = () => {
     guard.invalidate("file");
     setLoadingFile(false);
-    if (history.length === 0) {
+    const stack = historyRef.current;
+    if (stack.length === 0) {
       setPreview(null);
       return;
     }
-    const prev = history[history.length - 1] ?? null;
-    setHistory((stack) => stack.slice(0, -1));
+    const prev = stack[stack.length - 1] ?? null;
+    const nextStack = stack.slice(0, -1);
+    updateHistory(nextStack);
+    if (!prev) {
+      setPreview(null);
+      return;
+    }
+    if (prev.needsReload) {
+      void openFile(prev.file.path, {
+        line: prev.line,
+        endLine: prev.endLine,
+        initialDiff: prev.initialDiff,
+        fallbackDiff: prev.fallbackDiff,
+        gitBaseSha: prev.gitBaseSha,
+        gitHeadSha: prev.gitHeadSha,
+        review: prev.review,
+        jumpTick: prev.jumpTick,
+        keepHistory: true,
+      }).then((status) => {
+        if (status === "failed" && historyRef.current === nextStack && previewRef.current) {
+          updateHistory([...nextStack, prev]);
+        }
+      });
+      return;
+    }
     setPreview(prev);
   };
-
-  const filter = useMemo(() => ({ dirtyOnly, showHidden }), [dirtyOnly, showHidden]);
 
   const handleOpenEntry = useCallback(
     (entry: FileEntry) => {
@@ -454,6 +241,11 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   return (
     <>
+      {loadingFile && preview ? (
+        <div className={styles.diffNotice} role="status" aria-live="polite">
+          正在读取文件…
+        </div>
+      ) : null}
       {preview ? (
         <FilePreviewPane
           key={`${preview.file.path}:${Boolean(preview.initialDiff)}:${Boolean(preview.deleted)}`}
@@ -480,6 +272,11 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             void openFile(preview.file.path, {
               line: preview.line,
               endLine: preview.endLine,
+              gitBaseSha: preview.gitBaseSha,
+              gitHeadSha: preview.gitHeadSha,
+              initialDiff: preview.deleted ? true : preview.initialDiff,
+              fallbackDiff: preview.fallbackDiff,
+              review: preview.review,
               keepHistory: true,
             })
           }
@@ -489,74 +286,61 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         <div className={`${chrome.paneHeader} ${styles.treeHeader}`}>
           <FilterInput
             grow
-            value={query}
+            value={fs.query}
             placeholder="搜索文件或内容…"
             clearLabel="清空搜索"
-            onChange={setQuery}
+            onChange={fs.setQuery}
           />
           {session.cwd ? (
             <IconButton
-              active={dirtyOnly}
-              aria-pressed={dirtyOnly}
-              title={dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
-              onClick={() => {
-                const next = !dirtyOnly;
-                setDirtyOnly(next);
-                if (next) void expandDirtyDirs();
-                else guard.invalidate("dirty");
-              }}
+              active={fs.dirtyOnly}
+              aria-pressed={fs.dirtyOnly}
+              title={fs.dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
+              onClick={fs.toggleDirtyOnly}
             >
               <Icon name="branch" size={14} />
             </IconButton>
           ) : null}
           <IconButton
-            active={showHidden}
-            aria-pressed={showHidden}
-            title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
-            onClick={() => setShowHidden((v) => !v)}
+            active={fs.showHidden}
+            aria-pressed={fs.showHidden}
+            title={fs.showHidden ? "隐藏点文件" : "显示隐藏文件"}
+            onClick={() => fs.setShowHidden((v) => !v)}
           >
-            <Icon name={showHidden ? "eye" : "eyeOff"} size={14} />
+            <Icon name={fs.showHidden ? "eye" : "eyeOff"} size={14} />
           </IconButton>
-          {hasExpanded && !matches ? (
-            <IconButton
-              title="折叠全部目录"
-              onClick={() => {
-                clearFocusDir();
-                guard.invalidate("dirty");
-                guard.invalidate("chain");
-                setExpanded({});
-              }}
-            >
+          {fs.hasExpanded && !fs.matches ? (
+            <IconButton title="折叠全部目录" onClick={fs.collapseAllDirs}>
               <Icon name="collapseAll" size={14} />
             </IconButton>
           ) : null}
           {!preview ? <EditorOpenMenu sessionId={session.id} /> : null}
-          <IconButton title="刷新目录" onClick={refreshOpenDirs}>
+          <IconButton title="刷新目录" onClick={fs.refreshOpenDirs}>
             <Icon name="refresh" size={14} />
           </IconButton>
         </div>
 
         <div ref={listScrollRef} className={`${chrome.paneList} ${styles.list}`}>
           <div className={styles.treeCard}>
-            {loadingFile ? <div className={chrome.paneEmpty}>正在读取文件…</div> : null}
-            {searching ? (
+            {loadingFile && !preview ? <div className={chrome.paneEmpty}>正在读取文件…</div> : null}
+            {fs.searching ? (
               <div className={chrome.paneEmpty}>正在搜索…</div>
-            ) : matches ? (
+            ) : fs.matches ? (
               <FileSearchResults
-                matches={matches}
-                tree={tree}
+                matches={fs.matches}
+                tree={fs.tree}
                 onOpen={(path, line, entry) => void openFile(path, { line, entry })}
               />
             ) : (
               <FileTree
-                tree={tree}
-                expanded={expanded}
-                loadingDir={loadingDir}
-                filter={filter}
+                tree={fs.tree}
+                expanded={fs.expanded}
+                loadingDir={fs.loadingDir}
+                filter={fs.filter}
                 visible={!preview}
-                focusDir={focusDir}
+                focusDir={fs.focusDir}
                 scrollRef={listScrollRef}
-                onToggle={toggleDirChain}
+                onToggle={fs.toggleDirChain}
                 onOpen={handleOpenEntry}
                 onInsert={handleInsertRef}
                 onContextMenu={(entry, x, y) => setCtxMenu({ entry, x, y })}

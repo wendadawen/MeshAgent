@@ -32,6 +32,7 @@ export interface ActiveWebFileChooser {
 
 interface WebOverlayDialogsProps {
   active?: boolean;
+  busy?: boolean;
   dialog: ActiveWebDialog | null;
   selectMenu: ActiveWebSelect | null;
   fileChooser: ActiveWebFileChooser | null;
@@ -40,6 +41,16 @@ interface WebOverlayDialogsProps {
   onCloseSelect: () => void;
   onSubmitFiles: (paths: string[]) => void;
   onCancelFiles: () => void;
+}
+
+function parseFilePaths(raw: string, multiple: boolean): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (!multiple) return [trimmed];
+  return raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
 }
 
 const DIALOG_LABELS: Record<WebDialogKind, string> = {
@@ -52,6 +63,7 @@ const DIALOG_LABELS: Record<WebDialogKind, string> = {
 export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   const {
     active = true,
+    busy = false,
     dialog,
     selectMenu,
     fileChooser,
@@ -81,6 +93,8 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
     setFilePathInput("");
   }, [fileChooser]);
 
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const handlersRef = useRef({ onRespondDialog, onCancelFiles, onCloseSelect });
   handlersRef.current = { onRespondDialog, onCancelFiles, onCloseSelect };
 
@@ -90,6 +104,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   useEffect(() => {
     if (!active || !activeKind) return;
     const dismiss = () => {
+      if (busyRef.current) return true;
       if (activeKind === "dialog") {
         handlersRef.current.onRespondDialog(dialogType === "alert");
         return true;
@@ -131,20 +146,26 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (busy || ime.shouldIgnoreKeyDown(e)) return;
               if (e.key === "Enter") onRespondDialog(true, promptValue);
             }}
           />
         ) : null}
         <div className={chrome.actionsEnd}>
           {dialog.dialogType !== "alert" ? (
-            <Button size="sm" variant="ghost" onClick={() => onRespondDialog(false)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => onRespondDialog(false)}
+            >
               取消
             </Button>
           ) : null}
           <Button
             size="sm"
             variant="primary"
+            disabled={busy}
             onClick={() =>
               onRespondDialog(true, dialog.dialogType === "prompt" ? promptValue : undefined)
             }
@@ -179,29 +200,23 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
           onCompositionStart={ime.onCompositionStart}
           onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
-            if (ime.shouldIgnoreKeyDown(e)) return;
+            if (busy || ime.shouldIgnoreKeyDown(e)) return;
             if (e.key === "Enter") {
-              const paths = filePathInput
-                .split(",")
-                .map((p) => p.trim())
-                .filter(Boolean);
+              const paths = parseFilePaths(filePathInput, fileChooser.mode === "multiple");
               if (paths.length > 0) onSubmitFiles(paths);
             }
           }}
         />
         <div className={chrome.actionsEnd}>
-          <Button size="sm" variant="ghost" onClick={onCancelFiles}>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onCancelFiles}>
             取消
           </Button>
           <Button
             size="sm"
             variant="primary"
-            disabled={!filePathInput.trim()}
+            disabled={busy || !filePathInput.trim()}
             onClick={() => {
-              const paths = filePathInput
-                .split(",")
-                .map((p) => p.trim())
-                .filter(Boolean);
+              const paths = parseFilePaths(filePathInput, fileChooser.mode === "multiple");
               if (paths.length > 0) onSubmitFiles(paths);
             }}
           >
@@ -217,7 +232,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
       <div className={styles.overlayBar} role="listbox" aria-label="下拉选项">
         <div className={styles.headerRow}>
           <span className={styles.badge}>{selectMenu.multiple ? "多选列表" : "下拉菜单"}</span>
-          <Button size="sm" variant="ghost" onClick={onCloseSelect}>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onCloseSelect}>
             关闭
           </Button>
         </div>
@@ -230,9 +245,10 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
                 type="button"
                 role="option"
                 aria-selected={checked}
-                disabled={opt.disabled}
+                disabled={busy || opt.disabled}
                 className={`${styles.optionBtn} ${checked ? styles.optionBtnSelected : ""}`}
                 onClick={() => {
+                  if (busy) return;
                   if (!selectMenu.multiple) {
                     onSubmitSelect([opt.index]);
                     return;
@@ -252,7 +268,12 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
         </div>
         {selectMenu.multiple ? (
           <div className={chrome.actionsEnd}>
-            <Button size="sm" variant="primary" onClick={() => onSubmitSelect(selectedSet)}>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => onSubmitSelect(selectedSet)}
+            >
               应用选择
             </Button>
           </div>

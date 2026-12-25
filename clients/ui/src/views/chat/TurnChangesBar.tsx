@@ -8,7 +8,8 @@ import {
   normalizeRelativePath,
   resolveRelativeFromDir,
 } from "../../state/linkRouter";
-import { useSession } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
+import { useMesh } from "../../state/store";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
 import { releaseChatStick } from "./chatScrollInput";
@@ -26,7 +27,7 @@ const OUTPUT_EDIT_STATS_RE =
 const OUTPUT_PATH_RE =
   /(?:Made\s+\d+\s+replacement\w*\s+in|Applied\s+\d+\s+edit\w*[^/\n]*\bin|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited)\s+`?([^\s`'",;()]+)`?/i;
 
-export interface TurnFileChange {
+interface TurnFileChange {
   path: string;
   added: number;
   removed: number;
@@ -34,7 +35,7 @@ export interface TurnFileChange {
   diff?: string;
 }
 
-export interface TurnChangesSummary {
+interface TurnChangesSummary {
   files: TurnFileChange[];
   totalAdded: number;
   totalRemoved: number;
@@ -251,7 +252,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   gitHeadSha?: string;
 }) {
   const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
-  const sessionCwd = useSession(sessionId)?.cwd ?? null;
+  const sessionCwd = useMesh((s) => sessionById(s.sessions, sessionId)?.cwd ?? null);
   const [open, setOpen] = useState(false);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
 

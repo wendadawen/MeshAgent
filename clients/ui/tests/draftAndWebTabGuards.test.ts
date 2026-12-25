@@ -3,13 +3,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { HubEntry, UpdateConfig, UpdateState } from "../src/bridge/interface";
-import { splitStreamingBlocks } from "../src/components/Markdown";
-import { base64ToBytes } from "../src/state/bytes";
+import { splitStreamingBlocks } from "../src/components/markdownBlocks";
+import { base64ToBytes } from "../src/lib/bytes";
 import { isOnThisMachine, refreshLocalHubStatus, restartLocalHubWith } from "../src/state/localHub";
 import {
   canOpenDownloadOnClient,
   handleMarkdownLink,
-  resolveRelativeWorkspacePath,
   resolveWorkspaceImageRef,
 } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
@@ -20,8 +19,7 @@ import {
   saveUpdateConfig,
   useUpdater,
 } from "../src/state/updater";
-import { runWithConcurrency } from "../src/views/workspace/filesTreeHelpers";
-import { filterDiffByFile } from "../src/views/workspace/gitGraph";
+import { runWithConcurrency } from "../src/lib/concurrency";
 import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
 import { normalizeWebUrl } from "../src/views/workspace/webViewport";
 import { createTestBridge } from "./fixtures/bridge";
@@ -132,7 +130,10 @@ describe("第 4 轮前端守卫", () => {
   });
 
   it("链接解码后再拦控制字符，跨目录相对路径还原绝对路径交 Hub 校验，非本机 file 不透传", () => {
-    expect(resolveRelativeWorkspacePath("notes/%00evil", "README.md")).toBeNull();
+    expect(resolveWorkspaceImageRef("notes/%00evil", "README.md")).toBeNull();
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s1", "notes/%00evil", "README.md");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
     handleMarkdownLink("s1", "/proj/../shared/p900_exec.py");
     expect(useMesh.getState().fileOpenRequest?.path).toBe("/shared/p900_exec.py");
 
@@ -152,7 +153,7 @@ describe("第 4 轮前端守卫", () => {
     expect(canOpenDownloadOnClient("http://[::ffff:8.8.8.8]/a.zip")).toBe(true);
   });
 
-  it("Base64 非法字符失败，Git 八进制路径与基础设施进程匹配收紧", () => {
+  it("Base64 非法字符失败，工作区图片路径与基础设施进程匹配收紧", () => {
     expect(Array.from(base64ToBytes("YQ=="))).toEqual([97]);
     expect(() => base64ToBytes("!!!!")).toThrow(/Base64/);
     expect(() => base64ToBytes("abc")).toThrow(/Base64/);
@@ -166,30 +167,6 @@ describe("第 4 轮前端守卫", () => {
       "docs/assets/a%20b.jpg",
     );
     expect(resolveWorkspaceImageRef("file:///tmp/%E5%9B%BE%20A.png")).toBe("/tmp/图 A.png");
-    const spaced =
-      "diff --git a/foo b/foo\n--- a/foo\n+++ b/foo\n@@\n+first\ndiff --git a/foo bar b/foo bar\n--- a/foo bar\n+++ b/foo bar\n@@\n+other";
-    expect(filterDiffByFile(spaced, "foo")).toContain("+first");
-    expect(filterDiffByFile(spaced, "foo")).not.toContain("+other");
-    expect(filterDiffByFile(spaced, "foo bar")).toContain("+other");
-    expect(filterDiffByFile('diff --git "a/é🚲.txt" "b/é🚲.txt"\n@@\n+ok', "é🚲.txt")).toContain(
-      "+ok",
-    );
-    const octal = [
-      'diff --git "a/docs/\\345\\267\\245\\344\\275\\234.md" "b/docs/\\345\\267\\245\\344\\275\\234.md"',
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-    ].join("\n");
-    expect(filterDiffByFile(octal, "docs/工作.md")).toContain("+new");
-
-    const quoted = [
-      'diff --git "a/src/my b/file.ts" "b/src/my b/file.ts"',
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-    ].join("\n");
-    expect(filterDiffByFile(quoted, "src/my b/file.ts")).toContain("+new");
-    expect(filterDiffByFile(quoted, "src/other.ts")).toBeNull();
 
     expect(isInternalInfraProcess("echo mcp-bridge")).toBe(false);
     expect(isInternalInfraProcess("node /opt/bg-mcp/index.js")).toBe(true);

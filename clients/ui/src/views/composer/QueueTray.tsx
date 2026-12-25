@@ -1,9 +1,11 @@
-// 无缝贴合输入舱顶部的排队消息托盘：支持原地编辑、删除不污染草稿、立即发送、搁置态一键续队与移动端折叠。
+// 无缝贴合输入舱顶部的排队消息托盘：支持多行原地编辑、按条目互斥锁操作、立即发送、搁置态一键续队与移动端折叠。
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { useMountedRef } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
+import { capabilities } from "../../state/connection";
 import type { QueuedMessage } from "../../state/types";
 import styles from "./QueueTray.module.css";
 
@@ -13,19 +15,35 @@ export const QueueTray = memo(function QueueTray(props: {
   held: boolean;
   interactive: boolean;
   archived: boolean;
+  isBusy?: (queueId: string) => boolean;
   onSendNow?: (item: QueuedMessage) => void;
   onEdit: (queueId: string, text: string) => Promise<boolean>;
   onDelete: (item: QueuedMessage) => void;
   onResume: () => Promise<boolean>;
 }) {
-  const { sessionId, queue, held, interactive, archived, onSendNow, onEdit, onDelete, onResume } =
-    props;
+  const {
+    sessionId,
+    queue,
+    held,
+    interactive,
+    archived,
+    isBusy,
+    onSendNow,
+    onEdit,
+    onDelete,
+    onResume,
+  } = props;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
-  const editInputRef = useRef<HTMLInputElement>(null);
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
+  const mountedRef = useMountedRef();
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const editingIdRef = useRef<string | null>(editingId);
+  editingIdRef.current = editingId;
   const ime = useCompositionGuard();
 
   useEffect(() => {
@@ -53,6 +71,16 @@ export const QueueTray = memo(function QueueTray(props: {
     el.setSelectionRange(el.value.length, el.value.length);
   }, [editingId]);
 
+  // 多行编辑框按内容自动增高，保留换行符并避免单行挤压。
+  useLayoutEffect(() => {
+    const el = editInputRef.current;
+    if (!editingId || !el) return;
+    el.style.setProperty("--q-ta-h", "0px");
+    const sh = el.scrollHeight;
+    if (sh > 0) el.style.setProperty("--q-ta-h", `${sh}px`);
+    else el.style.removeProperty("--q-ta-h");
+  }, [editingId, draftText]);
+
   if (queue.length === 0) return null;
 
   const canMutate = interactive && !archived;
@@ -60,7 +88,7 @@ export const QueueTray = memo(function QueueTray(props: {
   const collapseMobile = queue.length > 1 && !mobileExpanded && editingId === null;
 
   const beginEdit = (item: QueuedMessage) => {
-    if (!canMutate) return;
+    if (!canMutate || isBusy?.(item.id)) return;
     setEditingId(item.id);
     setDraftText(item.text);
     setMobileExpanded(true);
@@ -73,29 +101,47 @@ export const QueueTray = memo(function QueueTray(props: {
   };
 
   const commitEdit = async (item: QueuedMessage) => {
-    if (saving || !canMutate) return;
+    if (saving || !canMutate || isBusy?.(item.id)) return;
     const trimmed = draftText.trim();
     if (!trimmed && item.images.length === 0) return;
     if (trimmed === item.text.trim()) {
       cancelEdit();
       return;
     }
+    const expectedSid = sessionId;
+    const expectedEditId = item.id;
     setSaving(true);
     try {
       const ok = await onEdit(item.id, trimmed);
+      if (
+        !mountedRef.current ||
+        sessionIdRef.current !== expectedSid ||
+        editingIdRef.current !== expectedEditId
+      ) {
+        return;
+      }
       if (ok) cancelEdit();
     } finally {
-      setSaving(false);
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === expectedSid &&
+        editingIdRef.current === expectedEditId
+      ) {
+        setSaving(false);
+      }
     }
   };
 
   const handleResume = async () => {
     if (resuming || !canMutate) return;
+    const expectedSid = sessionId;
     setResuming(true);
     try {
       await onResume();
     } finally {
-      setResuming(false);
+      if (mountedRef.current && sessionIdRef.current === expectedSid) {
+        setResuming(false);
+      }
     }
   };
 
@@ -139,17 +185,18 @@ export const QueueTray = memo(function QueueTray(props: {
       >
         {queue.map((item) => {
           const isEditing = editingId === item.id;
+          const itemBusy = Boolean(isBusy?.(item.id));
           const hasImages = item.images.length > 0;
           const label = item.text || item.images[0]?.name || "图片消息";
           if (isEditing) {
             return (
               <div key={item.id} className={`${styles.row} ${styles.rowEdit}`}>
-                <input
+                <textarea
                   ref={editInputRef}
-                  type="text"
+                  rows={1}
                   className={styles.editInput}
                   value={draftText}
-                  disabled={saving}
+                  disabled={saving || itemBusy}
                   aria-label="编辑排队消息"
                   placeholder={hasImages ? "补充文字说明…" : "输入消息内容…"}
                   onChange={(e) => setDraftText(e.target.value)}
@@ -157,7 +204,14 @@ export const QueueTray = memo(function QueueTray(props: {
                   onCompositionEnd={ime.onCompositionEnd}
                   onKeyDown={(e) => {
                     if (ime.shouldIgnoreKeyDown(e)) return;
-                    if (e.key === "Enter") {
+                    if (
+                      e.key === "Enter" &&
+                      capabilities().hasHardwareKeyboard &&
+                      !e.shiftKey &&
+                      !e.metaKey &&
+                      !e.ctrlKey &&
+                      !e.altKey
+                    ) {
                       e.preventDefault();
                       void commitEdit(item);
                     } else if (e.key === "Escape") {
@@ -170,7 +224,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   size="row"
                   title="保存"
                   aria-label="保存"
-                  disabled={saving || (!draftText.trim() && !hasImages)}
+                  disabled={saving || itemBusy || (!draftText.trim() && !hasImages)}
                   onClick={() => void commitEdit(item)}
                 >
                   <Icon name="check" size={13} />
@@ -179,7 +233,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   size="row"
                   title="取消编辑"
                   aria-label="取消编辑"
-                  disabled={saving}
+                  disabled={saving || itemBusy}
                   onClick={cancelEdit}
                 >
                   <Icon name="x" size={13} />
@@ -211,6 +265,7 @@ export const QueueTray = memo(function QueueTray(props: {
                     size="row"
                     title="立即发送"
                     aria-label="立即发送"
+                    disabled={!canMutate || itemBusy}
                     onClick={() => onSendNow(item)}
                   >
                     <Icon name="up" size={13} />
@@ -220,7 +275,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   size="row"
                   title="编辑排队消息"
                   aria-label="编辑排队消息"
-                  disabled={!canMutate}
+                  disabled={!canMutate || itemBusy}
                   onClick={() => beginEdit(item)}
                 >
                   <Icon name="compose" size={13} />
@@ -229,7 +284,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   size="row"
                   title="删除排队消息"
                   aria-label="删除排队消息"
-                  disabled={!canMutate}
+                  disabled={!canMutate || itemBusy}
                   onClick={() => onDelete(item)}
                 >
                   <Icon name="trash" size={13} />

@@ -13,13 +13,12 @@ import {
 import { Icon } from "../../components/Icon";
 import { readFontScale } from "../../components/asyncHooks";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
-import { formatBytes, NARROW_MEDIA_QUERY } from "../../state/format";
+import { formatBytes, formatFileMention, NARROW_MEDIA_QUERY } from "../../lib/format";
 import { usePrefs } from "../../state/prefs";
 import type { FileEntry } from "../../state/types";
 import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
 import {
   filterVisibleEntries,
-  formatFileMention,
   gitStatusTitle,
   resolveCompactFolderChain,
   useSymbolIcons,
@@ -210,11 +209,11 @@ export function FileTree(props: {
     if (!scroller) return;
     const target = scroller.querySelector<HTMLElement>('[data-focus-dir="true"]');
     if (!target) return;
-    alignedTickRef.current = focusDir.tick;
     const raf = window.requestAnimationFrame(() => {
       const scrollerRect = scroller.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
       if (scrollerRect.height <= 0 || targetRect.height <= 0) return;
+      alignedTickRef.current = focusDir.tick;
       const desiredOffset = focusIdx > 0 ? targetRect.height : 0;
       const delta = targetRect.top - scrollerRect.top - desiredOffset;
       if (Math.abs(delta) > 4) {

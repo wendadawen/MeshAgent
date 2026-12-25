@@ -7,7 +7,7 @@ import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { connectHub, pairHub, removeHub, startConnection } from "../src/state/connection";
-import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/drafts";
+import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/draftPersistence";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";

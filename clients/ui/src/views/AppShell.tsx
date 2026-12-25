@@ -2,20 +2,14 @@
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
-import { Icon } from "../components/Icon";
-import { useSubmitLock } from "../components/asyncHooks";
-import { Button } from "../components/controls";
 import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
 import { openNewChat, selectSession } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
-import { errorText, reportError } from "../state/errors";
-import { setHubNetwork, startHub } from "../state/hubActions";
 import { SIZE, usePrefs } from "../state/prefs";
 import { isInteractive } from "../state/reconnectGrace";
-import { useHubStatus } from "../state/selectors";
 import { dismissToast, useMesh } from "../state/store";
 import {
   getNextTriageSession,
@@ -25,13 +19,13 @@ import {
 } from "../state/triage";
 import { closeDialog, openLightbox, setNarrowView, togglePanelMaximized } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
+import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
 import { Dialogs } from "./dialogs/AddHubDialog";
 import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
 import { QuickSwitcher } from "./sidebar/QuickSwitcher";
 import { Sidebar } from "./sidebar/Sidebar";
 import styles from "./AppShell.module.css";
-import bannerStyles from "./Banner.module.css";
 
 const SettingsView = lazy(() =>
   import("./settings/SettingsView").then((m) => ({ default: m.SettingsView })),
@@ -78,6 +72,7 @@ export function AppShell() {
 
   useEffect(() => {
     resetMruSessions();
+    hydratedPanelRef.current = false;
   }, [hubId]);
 
   useEffect(() => {
@@ -93,7 +88,7 @@ export function AppShell() {
         panels: { ...s.panels, [activeId]: { open: true, tab: "files", tabs: [] } },
       }));
     }
-  }, [narrow, activeId, panelExpandedPref]);
+  }, [narrow, hubId, activeId, panelExpandedPref]);
 
   useEffect(() => {
     return registerBackHandler(() => {
@@ -215,6 +210,7 @@ export function AppShell() {
         sideRafRef.current = null;
       }
       const next = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
+      document.documentElement.style.setProperty("--side-w", `${next}px`);
       appRef.current?.style.removeProperty("--side-w");
       setPrefs({ sideWidth: next });
     },
@@ -224,7 +220,10 @@ export function AppShell() {
     sign: -1,
     get: () => {
       const actual = panelRef.current?.getBoundingClientRect().width ?? 0;
-      return actual >= SIZE.panel.min ? Math.round(actual) : usePrefs.getState().panelWidth;
+      const outerWidth = Math.round(actual) + 8;
+      return actual > 0 && outerWidth >= SIZE.panel.min
+        ? outerWidth
+        : usePrefs.getState().panelWidth;
     },
     apply: (w) => {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
@@ -244,6 +243,7 @@ export function AppShell() {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
       const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - MAIN_SAFE_MIN_WIDTH);
       const next = clamp(Math.round(w), SIZE.panel.min, max);
+      document.documentElement.style.setProperty("--panel-w", `${next}px`);
       appRef.current?.style.removeProperty("--panel-w");
       setPrefs({ panelWidth: next });
     },
@@ -310,7 +310,6 @@ export function AppShell() {
               >
                 <Suspense fallback={null}>
                   <SettingsView
-                    key={hubId ?? "none"}
                     narrow={narrow}
                     collapsed={sideCollapsed}
                     onExpand={() => setCollapsed(false)}
@@ -355,7 +354,19 @@ export function AppShell() {
             onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
           />
           <div className={styles.panelIn}>
-            <ErrorBoundary onReset={() => setNarrowView("chat")}>
+            <ErrorBoundary
+              onReset={() => {
+                setNarrowView("chat");
+                useMesh.setState((s) => {
+                  if (!s.activeId) return s;
+                  const existing = s.panels[s.activeId];
+                  if (!existing?.open) return s;
+                  return {
+                    panels: { ...s.panels, [s.activeId]: { ...existing, open: false } },
+                  };
+                });
+              }}
+            >
               {panelMount ? (
                 <Suspense fallback={null}>
                   <Workspace narrow={narrow} />
@@ -393,62 +404,6 @@ export function AppShell() {
           }
         />
       ) : null}
-    </div>
-  );
-}
-
-/** 连接横幅：同机 Hub 停止时提供启动入口，断线时展示原因或重连进度。 */
-export function ConnBanner() {
-  const connection = useMesh((s) => s.connection);
-  const reconnectGrace = useMesh((s) => s.reconnectGrace);
-  const hubName = useMesh((s) => s.hubName);
-  const busy = useMesh((s) => s.localHubBusy);
-  const { localStopped, current } = useHubStatus();
-  const switchLock = useSubmitLock(reportError);
-  const startLock = useSubmitLock(reportError);
-
-  if (busy || connection.state === "connected" || connection.state === "connecting") return null;
-  if (localStopped) {
-    return (
-      <div className={`${bannerStyles.banner} ${bannerStyles.warn}`}>
-        <Icon name="power" size={13} />
-        Hub 服务已停止
-        <Button
-          size="xs"
-          variant="primary"
-          disabled={startLock.busy}
-          onClick={() => startLock.run(startHub)}
-        >
-          {startLock.busy ? "启动中…" : "启动"}
-        </Button>
-      </div>
-    );
-  }
-  const reset =
-    current && current.networkMode !== "auto" ? (
-      <Button
-        size="xs"
-        disabled={switchLock.busy}
-        onClick={() => switchLock.run(() => setHubNetwork({ networkMode: "auto" }))}
-      >
-        {switchLock.busy ? "切换中…" : "切回自动"}
-      </Button>
-    ) : null;
-  if (connection.state === "disconnected" && connection.reason) {
-    return (
-      <div className={`${bannerStyles.banner} ${bannerStyles.warn}`}>
-        <Icon name="alert" size={13} />
-        无法连接 {hubName}：{errorText(connection.reason)}
-        {reset}
-      </div>
-    );
-  }
-  if (connection.state !== "reconnecting" || reconnectGrace !== null) return null;
-  return (
-    <div className={`${bannerStyles.banner} ${bannerStyles.warn}`}>
-      <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}
-      {connection.attempt} 次）
-      {reset}
     </div>
   );
 }

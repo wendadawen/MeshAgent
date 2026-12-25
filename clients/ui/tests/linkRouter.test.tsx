@@ -7,8 +7,10 @@ import { openExternalUrl, startConnection } from "../src/state/connection";
 import {
   canOpenDownloadOnClient,
   handleMarkdownLink,
+  isAbsoluteFilePath,
   normalizeRelativePath,
-  resolveRelativeWorkspacePath,
+  resolveRelativeFromDir,
+  resolveWorkspaceImageRef,
 } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
@@ -208,9 +210,9 @@ describe("linkRouter", () => {
 
   it("Markdown 相对路径解析阻断工作区逃逸，同时允许项目外报告与相对插图直达文件预览", () => {
     expect(normalizeRelativePath(["notes", ".", "sub", "..", "a.html"])).toBe("notes/a.html");
-    expect(resolveRelativeWorkspacePath("../README.md", "notes/guide.md")).toBe("README.md");
-    expect(resolveRelativeWorkspacePath("../../etc/passwd", "notes/guide.md")).toBeNull();
-    expect(resolveRelativeWorkspacePath("./chart.png", "/Users/me/reports/c1/report.md")).toBe(
+    expect(resolveWorkspaceImageRef("../README.md", "notes/guide.md")).toBe("README.md");
+    expect(resolveWorkspaceImageRef("../../etc/passwd", "notes/guide.md")).toBeNull();
+    expect(resolveWorkspaceImageRef("./chart.png", "/Users/me/reports/c1/report.md")).toBe(
       "/Users/me/reports/c1/chart.png",
     );
 
@@ -269,5 +271,58 @@ describe("linkRouter", () => {
       line: 5,
       endLine: undefined,
     });
+  });
+
+  it("正确识别 Windows 盘符根、反斜杠与 ~/ 根目录，拦截绝对 relPath 与 >=224 保留 IPv4", () => {
+    expect(isAbsoluteFilePath("C:\\Users\\me\\a.ts")).toBe(true);
+    expect(isAbsoluteFilePath("C:/")).toBe(true);
+    expect(isAbsoluteFilePath("~/docs/a.md")).toBe(true);
+    expect(isAbsoluteFilePath("~\\docs\\a.md")).toBe(true);
+    expect(isAbsoluteFilePath("\\\\server\\share\\a.txt")).toBe(false);
+    expect(isAbsoluteFilePath("//host/share/a.txt")).toBe(false);
+
+    // 根目录解析不产生 C:/:/foo.txt，保留 ~/ 根且拒绝绝对 relPath
+    expect(resolveRelativeFromDir("foo.txt", "C:/")).toBe("C:/foo.txt");
+    expect(resolveRelativeFromDir("sub\\bar.txt", "C:\\")).toBe("C:/sub/bar.txt");
+    expect(resolveRelativeFromDir("foo.txt", "~/")).toBe("~/foo.txt");
+    expect(resolveRelativeFromDir("foo.txt", "~///")).toBe("~/foo.txt");
+    expect(resolveRelativeFromDir("/etc/passwd", "/Users/me/app")).toBeNull();
+    expect(resolveRelativeFromDir("C:\\Windows\\win.ini", "C:/Users/me")).toBeNull();
+    expect(resolveRelativeFromDir("~/secret", "/Users/me/app")).toBeNull();
+    expect(resolveWorkspaceImageRef("./bar.txt", "C:/foo.txt")).toBe("C:/bar.txt");
+
+    // 组播/保留/广播 IPv4 段（>= 224）均按本地非公网拦截
+    const remoteHub = {
+      hubId: "hub-r",
+      name: "Remote",
+      lanUrls: ["ws://192.168.1.5:39771/ws"],
+      relayUrl: null,
+      networkMode: "lan_only" as const,
+    };
+    useMesh.setState({ hubId: "hub-r", hubs: [remoteHub] });
+    expect(canOpenDownloadOnClient("http://224.0.0.1/mcast")).toBe(false);
+    expect(canOpenDownloadOnClient("http://240.0.0.1/reserved")).toBe(false);
+    expect(canOpenDownloadOnClient("http://255.255.255.255/bcast")).toBe(false);
+
+    // R3-E P2-1: file:///C%3A/a.ts 解码后再剥盘符前导 /；拒绝 C:foo.txt 与 ~/../ 根逃逸；绝对 baseFilePath 越界不回退 cwd
+    useMesh.setState({ fileOpenRequest: null, toasts: [] });
+    handleMarkdownLink("s1", "file:///C%3A/work/a.ts");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "C:/work/a.ts",
+    });
+
+    expect(resolveRelativeFromDir("C:foo.txt", "/Users/me/app")).toBeNull();
+    expect(resolveWorkspaceImageRef("C:foo.txt", "notes/a.md")).toBeNull();
+
+    useMesh.setState({ fileOpenRequest: null, toasts: [] });
+    handleMarkdownLink("s1", "~/../etc/passwd");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
+
+    useMesh.setState({ fileOpenRequest: null, toasts: [] });
+    handleMarkdownLink("s1", "../../../../etc/passwd", "/Users/me/reports/a.md");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
   });
 });

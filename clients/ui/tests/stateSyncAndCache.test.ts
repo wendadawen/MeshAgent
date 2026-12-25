@@ -8,10 +8,9 @@ import { createAlertBatcher } from "../src/state/alertBatch";
 import { BACK_PRIORITY, dispatchBack, registerBackHandler } from "../src/state/back";
 import { startConnection } from "../src/state/connection";
 import { activeNotifyToastKeys, clearAllNotifyToasts } from "../src/state/notifyToast";
+import { CACHE_SCHEMA_VERSION, compactTimelineForCache } from "../src/state/offlineCacheCodec";
 import {
-  CACHE_SCHEMA_VERSION,
   cancelAllCacheWrites,
-  compactTimelineForCache,
   flushOfflineCacheWrites,
   readShellCache,
   readTimelineCache,
@@ -22,12 +21,8 @@ import { clearQueueHeld, getQueueSeq, setQueueHeld, useQueueHeld } from "../src/
 import { bumpHubEpoch, setBridge } from "../src/state/rpc";
 import { resumeQueue } from "../src/state/sessionOps";
 import { ingest, loadingBuffers, resumeVisibleTimeline, useMesh } from "../src/state/store";
-import {
-  EMPTY_TIMELINE,
-  foldEvents,
-  prependOlderEvents,
-  reconcilePending,
-} from "../src/state/timeline";
+import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
+import { reconcilePending } from "../src/state/timelineHelpers";
 import { forgetTimelines } from "../src/state/timelineCache";
 import { applyDecision } from "../src/state/timelineHelpers";
 import { togglePanel } from "../src/state/ui";

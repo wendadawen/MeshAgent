@@ -1,6 +1,8 @@
-// 输入框 `@` 文件提及弹层：复用 searchWorkspaceFiles，支持键盘方向键导航、Enter/Tab 插入与 Esc 关闭。
+// 输入框 `@` 文件提及弹层：复用 searchWorkspaceFiles，支持键盘导航、视口钳位防遮挡与防旧查询误选。
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
+import { useMesh } from "../../state/store";
 import type { FileSearchMatch } from "../../state/types";
 import { searchWorkspaceFiles } from "../../state/workspace";
 import styles from "./FileMentionPopover.module.css";
@@ -14,6 +16,7 @@ export interface MentionMatch {
 const VALID_PREFIX_RE = /(?:^|[\s([{"'，。；：、,!！?？])$/;
 const MENTION_DEBOUNCE_MS = 120;
 const MAX_RESULTS = 8;
+const EMPTY_MATCHES: FileSearchMatch[] = [];
 
 /** 解析光标前正在输入的 `@路径` 片段；忽略邮箱等中间带字符的 `@`。 */
 export function detectAtMention(text: string, cursor: number): MentionMatch | null {
@@ -81,49 +84,75 @@ export function handleMentionKeyDown(
   return false;
 }
 
-/** 轻量 Hook：驱动工作区 `@` 文件搜索与防抖，自动丢弃过期异步响应。 */
+/** 轻量 Hook：驱动工作区 `@` 文件搜索与防抖；查询变化即清旧项并校对 resultQuery 与 Hub 代际，防 Enter 误选。 */
 export function useFileMentionResults(
   sessionId: string,
   mention: MentionMatch | null,
   enabled: boolean,
 ) {
-  const [matches, setMatches] = useState<FileSearchMatch[]>([]);
-  const [loading, setLoading] = useState(false);
+  const hubId = useMesh((s) => s.hubId);
+  const [state, setState] = useState<{
+    matches: FileSearchMatch[];
+    resultQuery: string | null;
+    loading: boolean;
+  }>({ matches: EMPTY_MATCHES, resultQuery: null, loading: false });
   const [activeIndex, setActiveIndex] = useState(0);
   const reqIdRef = useRef(0);
   const query = mention?.query ?? "";
   const active = Boolean(enabled && mention);
 
   useEffect(() => {
-    if (!active) {
-      reqIdRef.current += 1;
-      setMatches([]);
-      setLoading(false);
-      setActiveIndex(0);
-      return;
-    }
     const reqId = (reqIdRef.current += 1);
-    setLoading(true);
+    if (!active) {
+      setState({ matches: EMPTY_MATCHES, resultQuery: null, loading: false });
+      setActiveIndex(0);
+      return () => {
+        reqIdRef.current += 1;
+      };
+    }
+    const epoch = currentHubEpoch();
+    const expectedHub = hubId;
+    setState({ matches: EMPTY_MATCHES, resultQuery: null, loading: true });
+    setActiveIndex(0);
     const timer = window.setTimeout(() => {
       void searchWorkspaceFiles(sessionId, query)
         .then((res) => {
-          if (reqIdRef.current !== reqId) return;
-          setMatches(res.slice(0, MAX_RESULTS));
+          if (
+            reqIdRef.current !== reqId ||
+            !isHubEpoch(epoch) ||
+            useMesh.getState().hubId !== expectedHub
+          ) {
+            return;
+          }
+          setState({ matches: res.slice(0, MAX_RESULTS), resultQuery: query, loading: false });
           setActiveIndex(0);
         })
         .catch(() => {
-          if (reqIdRef.current !== reqId) return;
-          setMatches([]);
+          if (
+            reqIdRef.current !== reqId ||
+            !isHubEpoch(epoch) ||
+            useMesh.getState().hubId !== expectedHub
+          ) {
+            return;
+          }
+          setState({ matches: EMPTY_MATCHES, resultQuery: query, loading: false });
           setActiveIndex(0);
-        })
-        .finally(() => {
-          if (reqIdRef.current === reqId) setLoading(false);
         });
     }, MENTION_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [active, sessionId, query]);
+    return () => {
+      reqIdRef.current += 1;
+      window.clearTimeout(timer);
+    };
+  }, [active, sessionId, query, hubId]);
 
-  return { matches, loading, activeIndex, setActiveIndex };
+  const fresh = active && state.resultQuery === query;
+  return {
+    matches: fresh ? state.matches : EMPTY_MATCHES,
+    resultQuery: fresh ? state.resultQuery : null,
+    loading: active && state.loading,
+    activeIndex: fresh ? activeIndex : 0,
+    setActiveIndex,
+  };
 }
 
 function splitPath(path: string): { name: string; dir: string } {
@@ -139,8 +168,20 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   activeIndex: number;
   onHoverIndex: (idx: number) => void;
   onSelect: (path: string) => void;
+  onDismiss?: () => void;
+  onInteractStart?: () => void;
 }) {
-  const { query, matches, loading, activeIndex, onHoverIndex, onSelect } = props;
+  const {
+    query,
+    matches,
+    loading,
+    activeIndex,
+    onHoverIndex,
+    onSelect,
+    onDismiss,
+    onInteractStart,
+  } = props;
+  const popRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -150,12 +191,60 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
     }
   }, [activeIndex]);
 
+  // 按输入框上方可用可视高度动态钳位弹层上限，避免高输入框或移动端软键盘顶出视口上沿。
+  useLayoutEffect(() => {
+    const pop = popRef.current;
+    if (!pop) return;
+    const clampHeight = () => {
+      const parent = pop.parentElement;
+      if (!parent) return;
+      const parentRect = parent.getBoundingClientRect();
+      if (parentRect.top <= 0 && parentRect.height <= 0) return;
+      const vpTop = window.visualViewport?.offsetTop ?? 0;
+      const availAbove = Math.max(88, Math.floor(parentRect.top - vpTop - 12));
+      pop.style.setProperty("--mention-max-h", `${Math.min(260, availAbove)}px`);
+    };
+    clampHeight();
+    window.addEventListener("resize", clampHeight);
+    window.visualViewport?.addEventListener("resize", clampHeight);
+    window.visualViewport?.addEventListener("scroll", clampHeight);
+    return () => {
+      window.removeEventListener("resize", clampHeight);
+      window.visualViewport?.removeEventListener("resize", clampHeight);
+      window.visualViewport?.removeEventListener("scroll", clampHeight);
+    };
+  }, [matches.length]);
+
   return (
     <div
+      ref={popRef}
+      tabIndex={-1}
       className={styles.popover}
       role="listbox"
       aria-label="提及工作区文件"
       data-file-mention="true"
+      onPointerDownCapture={onInteractStart}
+      onTouchStartCapture={onInteractStart}
+      onPointerDown={(e) => {
+        // 桌面端点击弹层头部/选项保持输入框焦点；触屏与滚动条保持原生交互不吞点击。
+        if (
+          e.pointerType !== "touch" &&
+          e.target instanceof Element &&
+          e.target.closest('[role="option"]')
+        ) {
+          e.preventDefault();
+        }
+      }}
+      onBlur={(e) => {
+        const next = e.relatedTarget;
+        if (
+          next instanceof Element &&
+          (e.currentTarget.contains(next) || next.tagName === "TEXTAREA")
+        ) {
+          return;
+        }
+        onDismiss?.();
+      }}
     >
       <div className={styles.head}>
         <span className={styles.title}>@{query || "文件"}</span>

@@ -152,6 +152,11 @@
 }
 
 @media (max-width: 959px) {
+  .dock {
+    gap: var(--space-1);
+    margin-bottom: var(--space-1);
+  }
+
   .pill {
     min-height: var(--touch-target);
   }

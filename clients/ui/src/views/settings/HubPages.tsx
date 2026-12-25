@@ -4,7 +4,6 @@ import { create as createQr } from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { useMountedRef } from "../../components/asyncHooks";
 import {
   Button,
   IconButton,
@@ -16,17 +15,18 @@ import {
 } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import * as conn from "../../state/connection";
-import { normalizeRelayUrl, relAgo } from "../../state/format";
+import { normalizeRelayUrl, relAgo } from "../../lib/format";
 import * as hubActions from "../../state/hubActions";
+import { isOnThisMachine } from "../../state/localHub";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { useConfirmAction, useNow } from "../hooks";
+import { useConfirmAction, useHubActionLock, useNow } from "../hooks";
 import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
-import moreStyles from "./MorePages.module.css";
+import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
 
 function QrCode(props: { value: string; label?: string }) {
@@ -47,13 +47,13 @@ function QrCode(props: { value: string; label?: string }) {
   }, [props.value]);
   if (!qr) return null;
   return (
-    <div className={moreStyles.qrBox} role="img" aria-label={props.label ?? "二维码"}>
+    <div className={hubStyles.qrBox} role="img" aria-label={props.label ?? "二维码"}>
       <svg
-        className={moreStyles.qrSvg}
+        className={hubStyles.qrSvg}
         viewBox={`0 0 ${qr.size} ${qr.size}`}
         xmlns="http://www.w3.org/2000/svg"
       >
-        <path className={moreStyles.qrFg} d={qr.path} />
+        <path className={hubStyles.qrFg} d={qr.path} />
       </svg>
     </div>
   );
@@ -79,7 +79,7 @@ export function HubServicePage() {
   const { current, online, localStopped, localOutdated, meta, tone: dotTone } = useHubStatus();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
   const server = connection.state === "connected" ? connection.server : null;
-  const isLocal = conn.isOnThisMachine(current);
+  const isLocal = isOnThisMachine(current);
   const canLocalStart = conn.capabilities().canStartLocalHub;
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
@@ -100,7 +100,7 @@ export function HubServicePage() {
   return (
     <>
       <Card>
-        <div className={styles.hstat}>
+        <div className={hubStyles.hstat}>
           <StatusDot tone={dotTone} large />
           <div className={styles.rowText}>
             <b>
@@ -110,8 +110,8 @@ export function HubServicePage() {
                 disabled={!online}
                 onEditingChange={setEditingName}
                 title={online ? "点击改名" : undefined}
-                className={online ? `${styles.hubName} ${styles.editable}` : styles.hubName}
-                inputClassName={styles.hubNameInput}
+                className={online ? `${hubStyles.hubName} ${styles.editable}` : hubStyles.hubName}
+                inputClassName={hubStyles.hubNameInput}
               />
               {online && !editingName ? (
                 <button
@@ -133,7 +133,7 @@ export function HubServicePage() {
                 : meta}
             </small>
             {stopArmed === "stop_hub" ? (
-              <small role="alert" className={canRestartLocal ? undefined : styles.warnText}>
+              <small role="alert" className={canRestartLocal ? undefined : hubStyles.warnText}>
                 {canRestartLocal
                   ? "停止后将断开所有已连接 Link，可在当前机器重新启动。"
                   : "停止后将断开所有 Link，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
@@ -141,7 +141,7 @@ export function HubServicePage() {
             ) : null}
           </div>
           {localOutdated || online || canStartHere ? (
-            <div className={styles.linkActs}>
+            <div className={hubStyles.linkActs}>
               {localOutdated ? (
                 <Button
                   variant="primary"
@@ -227,9 +227,7 @@ export function LinksPage() {
   const online = useMesh((s) => s.connection.state === "connected");
   const interactive = useMesh(isInteractive);
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const busyKeyRef = useRef<string | null>(null);
-  const mountedRef = useMountedRef();
+  const actionLock = useHubActionLock<string>();
   const wasOnlineRef = useRef(online);
   const linksLenRef = useRef(links.length);
   linksLenRef.current = links.length;
@@ -242,11 +240,10 @@ export function LinksPage() {
   }, [pair, left]);
 
   useEffect(() => {
-    busyKeyRef.current = null;
+    actionLock.reset();
     setPair(null);
-    setBusyKey(null);
     disarm();
-  }, [hubId, interactive, disarm]);
+  }, [hubId, interactive, actionLock.reset, disarm]);
 
   // 仅在列表尚未同步或刚从离线恢复时补拉，避免直达已同步的 LinksPage 重复发送 list_links。
   useEffect(() => {
@@ -258,20 +255,11 @@ export function LinksPage() {
   }, [online, currentLink?.id]);
 
   const run = async <T,>(key: string, task: () => Promise<T>, onDone?: (res: T) => void) => {
-    if (busyKeyRef.current || !online) return;
-    const epoch = conn.currentHubEpoch();
-    busyKeyRef.current = key;
-    setBusyKey(key);
-    try {
-      const res = await task();
-      if (mountedRef.current && conn.isHubEpoch(epoch)) onDone?.(res);
-    } finally {
-      if (busyKeyRef.current === key) busyKeyRef.current = null;
-      if (mountedRef.current && conn.isHubEpoch(epoch)) setBusyKey(null);
-    }
+    if (!online) return;
+    await actionLock.run(key, task, onDone);
   };
 
-  const busy = busyKey !== null;
+  const { busyKey, busy } = actionLock;
   const act = (key: string, task: () => Promise<unknown>) => trigger(key, () => run(key, task));
 
   return (
@@ -279,11 +267,11 @@ export function LinksPage() {
       <Group title="配对" />
       <Card>
         {pair && left > 0 ? (
-          <div className={styles.pairCard}>
+          <div className={hubStyles.pairCard}>
             <QrCode value={pair.code} label="Hub 配对二维码" />
-            <div className={styles.pairBody}>
-              <div className={styles.pairHead}>
-                <span className={styles.pairMeta}>
+            <div className={hubStyles.pairBody}>
+              <div className={hubStyles.pairHead}>
+                <span className={hubStyles.pairMeta}>
                   剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
                 </span>
                 <span className={styles.spacer} />
@@ -295,7 +283,7 @@ export function LinksPage() {
                   <Icon name="x" size={14} />
                 </IconButton>
               </div>
-              <div className={styles.pairCode} title={pair.code}>
+              <div className={hubStyles.pairCode} title={pair.code}>
                 {pair.code}
               </div>
             </div>
@@ -361,33 +349,25 @@ export function NetworkPage() {
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
   const [draftRelay, setDraftRelay] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const savingRef = useRef(false);
-  const mountedRef = useMountedRef();
-  const saveSeqRef = useRef(0);
+  const saveLock = useHubActionLock<"save">();
   const ime = useCompositionGuard();
 
   // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
   useEffect(() => {
-    saveSeqRef.current += 1;
-    savingRef.current = false;
+    saveLock.reset();
     ime.reset();
     setDraftRelay(null);
-    setSaving(false);
-  }, [hubId, ime.reset]);
+  }, [hubId, saveLock.reset, ime.reset]);
 
+  const saving = saveLock.busy;
   const inputValue = draftRelay ?? savedRelay;
   const dirty = draftRelay !== null && draftRelay.trim() !== savedRelay;
 
   const saveRelay = async () => {
-    if (!dirty || draftRelay === null || savingRef.current) return;
+    if (!dirty || draftRelay === null) return;
     const next = draftRelay.trim();
     const normalized = normalizeRelayUrl(next);
-    const epoch = conn.currentHubEpoch();
     const targetHubId = hubId;
-    const seq = (saveSeqRef.current += 1);
-    savingRef.current = true;
-    setSaving(true);
     const settleSavedDraft = () => {
       const s = useMesh.getState();
       const hub = s.hubs.find((h) => h.hubId === s.hubId);
@@ -395,28 +375,23 @@ export function NetworkPage() {
         s.connection.state === "connected" ? (s.relayUrl ?? "") : (hub?.relayUrl ?? "");
       setDraftRelay(latestSaved === normalized ? null : normalized);
     };
-    try {
-      if (online) {
-        const ok = await hubActions.updateHubSettings({ relayUrl: next });
-        if (ok && mountedRef.current && conn.isHubEpoch(epoch) && saveSeqRef.current === seq) {
-          settleSavedDraft();
-        }
-      } else {
-        const ok = Boolean(await hubActions.setHubNetwork({ relayUrl: next }));
-        if (
-          ok &&
-          mountedRef.current &&
-          useMesh.getState().hubId === targetHubId &&
-          saveSeqRef.current === seq
-        ) {
-          settleSavedDraft();
-        }
-      }
-    } finally {
-      if (saveSeqRef.current === seq) {
-        savingRef.current = false;
-        if (mountedRef.current) setSaving(false);
-      }
+    if (online) {
+      await saveLock.run(
+        "save",
+        () => hubActions.updateHubSettings({ relayUrl: next }),
+        (ok) => {
+          if (ok) settleSavedDraft();
+        },
+      );
+    } else {
+      await saveLock.run(
+        "save",
+        async () => Boolean(await hubActions.setHubNetwork({ relayUrl: next })),
+        (ok) => {
+          if (ok && useMesh.getState().hubId === targetHubId) settleSavedDraft();
+        },
+        { guardEpoch: false },
+      );
     }
   };
 

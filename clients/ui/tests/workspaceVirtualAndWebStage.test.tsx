@@ -18,7 +18,6 @@ import { CanvasChart } from "../src/views/workspace/canvas/CanvasCharts";
 import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { filterDiffByFile } from "../src/views/workspace/gitGraph";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
 import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
@@ -105,7 +104,7 @@ describe("P1-D3: WebStage 单槽背压合并防连续帧冻结", () => {
     const attachedTabRef = { current: "tab-1" };
     const frameSinkRef: { current: webViewport.StageFrameSink | null } = { current: null };
     const push = (id: string) =>
-      frameSinkRef.current?.({ src: `data:image/jpeg;base64,${id}`, width: 800, height: 600 });
+      frameSinkRef.current?.({ base64: id, mime: "image/jpeg", width: 800, height: 600 });
     const stage = (scopeKey: string) => (
       <WebStage
         stageRef={stageRef}
@@ -229,34 +228,7 @@ describe("P1-D5: 工作区关闭网页标签三路竞态隔离", () => {
 });
 
 describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览", () => {
-  it("filterDiffByFile 支持重命名路径、合并提交头且无匹配时返回 null", () => {
-    const patch = [
-      "diff --git a/src/a.ts b/src/b.ts",
-      "similarity index 90%",
-      "rename from src/a.ts",
-      "rename to src/b.ts",
-      "--- a/src/a.ts",
-      "+++ b/src/b.ts",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-      "diff --cc src/merge.ts",
-      "index 111,222..333",
-      "@@ -1,1 -1,1 +1,1 @@",
-      "++resolved",
-      "diff --combined src/octo.ts",
-      "index 1,2,3..4",
-      "+++merged",
-    ].join("\n");
-
-    expect(filterDiffByFile(patch, "src/{a.ts => b.ts}")).toContain("rename to src/b.ts");
-    expect(filterDiffByFile(patch, "src/a.ts => src/b.ts")).toContain("rename from src/a.ts");
-    expect(filterDiffByFile(patch, "src/merge.ts")).toContain("diff --cc src/merge.ts");
-    expect(filterDiffByFile(patch, "src/octo.ts")).toContain("diff --combined src/octo.ts");
-    expect(filterDiffByFile(patch, "src/not-in-patch.ts")).toBeNull();
-  });
-
-  it("GitTab 未命中文件 Diff 显示明确提示，且 GitTab 与 FilesTab 断线重连后自动恢复加载", async () => {
+  it("GitTab 空单文件 Diff 显示明确提示，且 GitTab 与 FilesTab 断线重连后自动恢复加载", async () => {
     const session = makeSession({
       id: "sess-reconn",
       title: "重连测试",
@@ -295,15 +267,15 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
         ],
       };
     });
-    vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
-      sha: "abc12345",
+    vi.spyOn(workspace, "loadGitCommit").mockImplementation(async (_sid, sha, file) => ({
+      sha,
       message: "重命名提交",
       author: "tester",
       timestamp: 1,
-      files: [{ path: "missing.ts", status: "M", additions: 1, deletions: 0 }],
-      diff: "diff --git a/other.ts b/other.ts\n+only-other",
+      files: file ? [] : [{ path: "missing.ts", status: "M", additions: 1, deletions: 0 }],
+      diff: "",
       truncated: false,
-    });
+    }));
 
     render(
       <>
@@ -324,7 +296,7 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
     fireEvent.click(commitBtn);
     const missingRow = await screen.findByText("missing.ts");
     fireEvent.click(missingRow);
-    expect(screen.getByText("未找到该文件的文本差异")).toBeTruthy();
+    expect(await screen.findByText("无文本差异")).toBeTruthy();
     expect(screen.queryByText("+only-other")).toBeNull();
   });
 

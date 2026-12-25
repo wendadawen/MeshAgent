@@ -464,18 +464,29 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   useMesh.setState({ toasts: [] });
   const view = render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
+  const drain = async (expectedTotal: number) => {
+    let done = 0;
+    while (done < expectedTotal) {
+      await until(() => pending.length > 0);
+      expect(pending.length).toBeLessThanOrEqual(2);
+      const batch = pending.splice(0);
+      done += batch.length;
+      batch.forEach((finish) => finish());
+    }
+  };
   fireEvent.paste(input, {
     clipboardData: { files: Array.from({ length: 18 }, (_, i) => imageFile(`a-${i}.png`, 32)) },
   });
   fireEvent.paste(input, {
     clipboardData: { files: Array.from({ length: 5 }, (_, i) => imageFile(`b-${i}.png`, 32)) },
   });
-  expect(pending).toHaveLength(18);
+  // 单批内部并发解码上限为 2，且第二批排队等待第一批落盘后才校验剩余张数。
+  expect(pending).toHaveLength(2);
 
-  pending.splice(0).forEach((finish) => finish());
+  await drain(18);
   await until(() => pending.length === 2);
   expect(pending).toHaveLength(2);
-  pending.splice(0).forEach((finish) => finish());
+  await drain(2);
   await until(() => (useMesh.getState().drafts[session.id]?.images.length ?? 0) === 20);
   expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20);
   expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
@@ -496,11 +507,11 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
     clipboardData: { files: [0, 1, 2].map((i) => imageFile(`big-${i}.png`, mb6)) },
   });
   fireEvent.paste(input, { clipboardData: { files: [imageFile("overflow.png", mb6)] } });
-  await until(() => pending.length >= 3);
-  expect(pending).toHaveLength(3);
+  await until(() => pending.length === 2);
+  expect(pending).toHaveLength(2);
   view.unmount();
 
-  pending.splice(0).forEach((finish) => finish());
+  await drain(3);
   await until(() =>
     useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB")),
   );

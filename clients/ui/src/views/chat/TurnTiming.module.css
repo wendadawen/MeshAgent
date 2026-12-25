@@ -84,14 +84,10 @@
 }
 
 .hitBadge {
-  padding: 0 5px;
-  border-radius: var(--radius-full);
-  background: var(--color-ok-soft);
+  flex: none;
   font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
+  font-weight: 560;
   color: var(--color-ok-fg);
-  line-height: 1.45;
   white-space: nowrap;
 }
 
@@ -101,10 +97,10 @@
   align-items: center;
   gap: 3px;
   min-height: 22px;
-  padding: 0 7px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-2xs);
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: inherit;
   color: var(--color-text-3);
   white-space: nowrap;
   transition:
@@ -113,11 +109,8 @@
 }
 
 .stepsBtnOpen {
-  background: var(--color-surface);
+  background: var(--color-surface-sub);
   color: var(--color-text);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
 }
 
 .chev {
@@ -201,7 +194,7 @@
   padding-right: 0;
 }
 
-.num {
+.table .num {
   text-align: right;
 }
 
@@ -247,6 +240,7 @@
   .strip {
     min-height: 30px;
     gap: 6px;
+    font-size: var(--fs-sm);
   }
 
   .tokenPair {

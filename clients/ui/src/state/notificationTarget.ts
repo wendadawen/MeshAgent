@@ -3,8 +3,9 @@
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
 import { toError } from "./errors";
-import { cleanId } from "./format";
+import { cleanId } from "../lib/format";
 import { dismissNotifyToastsForSession } from "./notifyToast";
+import { usePrefs } from "./prefs";
 import { markSessionRead } from "./sessionRead";
 import { useMesh } from "./store";
 
@@ -16,6 +17,11 @@ const PERMANENT_CONNECT_ERRORS = new Set([
   "protocol_mismatch",
   "hub_key_mismatch",
 ]);
+
+/** 判断断连错误码是否属于不可自动恢复的永久鉴权/协议拒绝（瞬时断网/超时返回 false）。 */
+export function isPermanentConnectError(code: string): boolean {
+  return PERMANENT_CONNECT_ERRORS.has(code);
+}
 
 interface PendingTarget {
   id: number;
@@ -228,7 +234,11 @@ function routeTarget(
       resolvePendingOnCurrentHub(cur, true);
       return true;
     }
-    if (state.connection.state === "disconnected" && state.connection.reason !== null) {
+    if (
+      state.connection.state === "disconnected" &&
+      state.connection.reason !== null &&
+      isPermanentConnectError(state.connection.reason.code)
+    ) {
       pending = null;
       return false;
     }
@@ -265,7 +275,7 @@ function startSwitch(
     if (pending?.id !== item.id) return;
     // 瞬时断网/超时保留 pending 等自动重连；仅在未切入目标主机或永久鉴权/协议拒绝时清除。
     const switched = useMesh.getState().hubId === item.target.hubId;
-    if (!switched || PERMANENT_CONNECT_ERRORS.has(toError(err).code)) {
+    if (!switched || isPermanentConnectError(toError(err).code)) {
       pending = null;
     }
   });
@@ -299,8 +309,11 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     return null;
   }
   pending = null;
-  // 点击通知主动进入目标会话时与侧栏点选一致：撤回该会话通知条并标已读，绝不自动审批、提问或发言。
+  // 点击通知主动进入目标会话时与侧栏点选一致：撤回该会话通知条、退出最大化工作区并标已读，绝不自动审批、提问或发言。
   dismissNotifyToastsForSession(target.hubId, session.id);
+  if (usePrefs.getState().panelMaximized) {
+    usePrefs.getState().set({ panelMaximized: false });
+  }
   useMesh.setState((s) => ({
     ...stashCurrentNewChat(s),
     activeId: session.id,

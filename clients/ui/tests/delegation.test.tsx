@@ -11,7 +11,7 @@ import type {
   Reply,
 } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
-import { VENDOR_NAME } from "../src/state/format";
+import { VENDOR_NAME } from "../src/lib/format";
 import { switchHub, updateHubSettings } from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { AgentsPage } from "../src/views/settings/AgentPages";

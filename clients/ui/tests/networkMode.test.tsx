@@ -4,7 +4,7 @@ import { createMockBridge } from "../src/bridge/mock";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { NetworkPage } from "../src/views/settings/HubPages";
-import { ConnBanner } from "../src/views/AppShell";
+import { ConnBanner } from "../src/views/ConnBanner";
 
 afterEach(cleanup);
 

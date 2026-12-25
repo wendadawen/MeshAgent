@@ -3,12 +3,13 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import { RPC_FANOUT_CONCURRENCY } from "../src/state/concurrency";
+import { RPC_FANOUT_CONCURRENCY } from "../src/lib/concurrency";
 import { errorText, fail } from "../src/state/errors";
 import { useMesh } from "../src/state/store";
 import type { EventEnvelope } from "../src/protocol";
 import type { Session } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
+import * as workspaceEvents from "../src/state/workspaceEvents";
 import { buildArchivePlan } from "../src/views/sidebar/archiveConfirm";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { testTask } from "./fixtures/domain";
@@ -48,7 +49,7 @@ describe("多子会话并发扇出限流与增量刷新回归", () => {
     let active = 0;
     let maxActive = 0;
     let wsListener: ((env: EventEnvelope) => void) | null = null;
-    vi.spyOn(workspace, "onWorkspaceEvent").mockImplementation((fn) => {
+    vi.spyOn(workspaceEvents, "onWorkspaceEvent").mockImplementation((fn) => {
       wsListener = fn;
       return () => {
         if (wsListener === fn) wsListener = null;

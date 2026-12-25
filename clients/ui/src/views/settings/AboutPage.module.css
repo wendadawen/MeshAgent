@@ -1,0 +1,39 @@
+/* 关于页局部样式：更新说明折叠区与重启确认告警文案 */
+
+.updateNotes {
+  padding: 0 14px 12px;
+}
+
+.updateNotesHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.updateNotesBody {
+  padding: 8px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-code-bg);
+  color: var(--color-text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.updateNotesClamp {
+  max-height: 96px;
+  overflow: hidden;
+}
+
+.updateWarn {
+  color: var(--color-warn-fg);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}

@@ -1,5 +1,6 @@
 // 错误码到界面文案：统一复用 crates/protocol 自动生成的 ERROR_MESSAGES 单一真源。
 
+import type { LocalHostErrorPayload } from "../bridge/interface";
 import { ERROR_MESSAGES, type ErrorCode, type ErrorPayload, type Reply } from "../protocol";
 import { toast } from "./store";
 
@@ -22,6 +23,14 @@ function isErrorPayload(value: unknown): value is ErrorPayload {
   );
 }
 
+function isLocalHostError(value: unknown): value is LocalHostErrorPayload {
+  return (
+    isErrorPayload(value) &&
+    "localHost" in value &&
+    (value as { localHost?: unknown }).localHost === true
+  );
+}
+
 /** 构造一个可抛出的错误载荷（与通信桥拒绝时的形状一致）。 */
 export function fail(code: ErrorCode, detail = ""): ErrorPayload {
   return { code, detail };
@@ -39,24 +48,26 @@ export function toError(err: unknown): ErrorPayload {
 }
 
 export function errorText(err: unknown): string {
+  if (isLocalHostError(err) && typeof err.message === "string" && err.message.trim()) {
+    return err.message.trim();
+  }
   return ERROR_MESSAGES[toError(err).code];
 }
 
 /** 文案后附原始说明（对话流里的错误直接展示，不需要展开）。 */
 export function errorLine(err: unknown): string {
   const error = toError(err);
-  return error.detail
-    ? `${ERROR_MESSAGES[error.code]}：${error.detail}`
-    : ERROR_MESSAGES[error.code];
+  const title = errorText(err);
+  return error.detail ? `${title}：${error.detail}` : title;
 }
 
 /** 弹出错误提示（独立错误视觉样式），有原始说明时可展开查看。 */
 export function alertError(err: unknown) {
   const error = toError(err);
-  toast(ERROR_MESSAGES[error.code], "alert", error.detail, "error");
+  toast(errorText(err), "alert", error.detail, "error");
 }
 
-/** 同 `alertError`，但当前 Hub 的连接类错误静默（已体现在横幅与侧栏状态里）。 */
+/** 同 `alertError`，但当前 Hub 的连接类错误静默（本地宿主桥接错误一律如实提示，不走 Hub 断线静默）。 */
 export function reportError(err: unknown) {
-  if (!SILENT.has(toError(err).code)) alertError(err);
+  if (isLocalHostError(err) || !SILENT.has(toError(err).code)) alertError(err);
 }

@@ -4,7 +4,7 @@ import { Children, cloneElement, isValidElement, type ReactElement, type ReactNo
 import { Icon, type IconName } from "./Icon";
 import styles from "./MarkdownCallout.module.css";
 
-export type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
+type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
 
 const CALLOUT_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n)?([\s\S]*)$/i;
 

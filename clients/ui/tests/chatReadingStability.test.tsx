@@ -1,11 +1,13 @@
 // 阅读与定位防跳动回归：覆盖尾部新消息、跨虚拟化阈值、折叠夹底、跨帧回合收尾、微幅跟底、发信回底、折叠展开与搜索居中。
 
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { createRef } from "react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { ingest, useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import type { Entry } from "../src/state/types";
+import { Flow } from "../src/views/chat/Flow";
 import { releaseChatStick } from "../src/views/chat/chatScrollInput";
 import {
   alignToViewportAnchor,
@@ -31,17 +33,29 @@ function makeEntries(count: number): Entry[] {
   }));
 }
 
-function Harness(props: { entries: Entry[]; lastSeq: number; activeMatchKey?: string | null }) {
+function Harness(props: {
+  entries: Entry[];
+  lastSeq: number;
+  firstSeq?: number | null;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  connected?: boolean;
+  loadEarlierFailed?: boolean;
+  onLoadEarlier?: () => void;
+  activeMatchKey?: string | null;
+}) {
   const ctrl = useChatScroll({
     entries: props.entries,
-    firstSeq: props.entries.length > 0 ? 1 : null,
+    firstSeq: props.firstSeq !== undefined ? props.firstSeq : props.entries.length > 0 ? 1 : null,
     lastSeq: props.lastSeq,
     loaded: true,
-    hasMore: false,
-    loadingMore: false,
+    hasMore: props.hasMore ?? false,
+    loadingMore: props.loadingMore ?? false,
+    connected: props.connected ?? true,
+    loadEarlierFailed: props.loadEarlierFailed ?? false,
     visible: true,
     activeMatchKey: props.activeMatchKey ?? null,
-    onLoadEarlier: () => undefined,
+    onLoadEarlier: props.onLoadEarlier ?? (() => undefined),
   });
   const visible = props.entries.slice(ctrl.range.start, ctrl.range.end + 1);
   return (
@@ -423,5 +437,142 @@ describe("阅读上文时下方跑任务与新消息防跳动", () => {
     expect(target).toBeTruthy();
     const rect = target!.getBoundingClientRect();
     expect(Math.abs(rect.top + rect.height / 2 - 300)).toBeLessThan(2);
+  });
+
+  it("回合折叠收缩至不足一屏时自动续拉（防重入），断网重连后恢复自动续拉", () => {
+    const geo = createGeometry(600);
+    geo.setHeight("e-0", 120, false);
+    geo.setHeight("e-1", 1200, false);
+    const loadEarlier = vi.fn();
+    const base = {
+      entries: makeEntries(2),
+      firstSeq: 50,
+      lastSeq: 60,
+      hasMore: true,
+      onLoadEarlier: loadEarlier,
+    };
+    const view = render(<Harness {...base} />);
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    geo.setHeight("e-1", 180, true);
+    geo.flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    geo.setHeight("e-1", 170, true);
+    geo.flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // 断网重连后清零防重入键，自动恢复续拉更早历史。
+    view.rerender(<Harness {...base} connected={false} />);
+    view.rerender(<Harness {...base} connected />);
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+  });
+
+  it("scrollTop 为 0 时向上滚轮与移动端下拉超 24px 直接加载更早历史；1-36px 溢出微滚无死区", () => {
+    const geo = createGeometry(600);
+    geo.setHeight("e-0", 200, false);
+    geo.setHeight("e-1", 420, false);
+    const loadEarlier = vi.fn();
+    const base = {
+      entries: makeEntries(2),
+      firstSeq: 50,
+      lastSeq: 60,
+      hasMore: true,
+      onLoadEarlier: loadEarlier,
+    };
+    const view = render(<Harness {...base} loadingMore />);
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+    expect(box.scrollTop).toBe(20);
+    view.rerender(<Harness {...base} loadingMore={false} />);
+    loadEarlier.mockClear();
+
+    geo.scrollTo(box, 5);
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    geo.scrollTo(box, 0);
+    loadEarlier.mockClear();
+    fireEvent.wheel(box, { deltaY: -40 });
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    loadEarlier.mockClear();
+    fireEvent.touchStart(box, { touches: [{ clientY: 100 }] });
+    fireEvent.touchMove(box, { touches: [{ clientY: 118 }] });
+    expect(loadEarlier).not.toHaveBeenCalled();
+    fireEvent.touchMove(box, { touches: [{ clientY: 130 }] });
+    fireEvent.touchMove(box, { touches: [{ clientY: 150 }] });
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    fireEvent.touchEnd(window);
+  });
+
+  it("Flow 顶部在 hasMore 空闲态提供「加载更早消息」兜底按钮，断连态禁用防误点", () => {
+    const loadEarlier = vi.fn();
+    const base = {
+      session: makeSession({ id: "s-flow", title: "测试", provider: "codex", model: "gpt-5" }),
+      entries: makeEntries(2),
+      loaded: true,
+      hasMore: true,
+      loadingMore: false,
+      onLoadEarlier: loadEarlier,
+      range: { start: 0, end: 1, topPx: 0, bottomPx: 0 },
+      topSpacerRef: createRef<HTMLDivElement>(),
+      bottomSpacerRef: createRef<HTMLDivElement>(),
+    };
+    const btn = (name: string | RegExp) =>
+      screen.getByRole("button", { name }) as HTMLButtonElement;
+    const view = render(<Flow {...base} />);
+    expect(btn("加载更早消息").disabled).toBe(false);
+    fireEvent.click(btn("加载更早消息"));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    view.rerender(<Flow {...base} connected={false} />);
+    expect(btn("加载更早消息").disabled).toBe(true);
+    view.rerender(<Flow {...base} connected={false} loadEarlierFailed />);
+    expect(btn(/加载更早消息失败/).disabled).toBe(true);
+    view.rerender(<Flow {...base} loadingMore />);
+    expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull();
+  });
+
+  it("贴底收缩夹底不误拉历史；嵌套可滚容器、横向滑动与多指触控不误触发顶部翻页", () => {
+    let scrollH = 740;
+    const loadEarlier = vi.fn();
+    const view = render(
+      <Harness
+        entries={makeEntries(6)}
+        firstSeq={20}
+        lastSeq={26}
+        hasMore
+        onLoadEarlier={loadEarlier}
+      />,
+    );
+    const box = view.getByTestId("scroll") as HTMLDivElement;
+    Object.defineProperty(box, "clientHeight", { configurable: true, get: () => 500 });
+    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => scrollH });
+    box.scrollTop = 240;
+    fireEvent.scroll(box);
+    loadEarlier.mockClear();
+    scrollH = 600;
+    box.scrollTop = 100;
+    fireEvent.scroll(box);
+    expect(loadEarlier).not.toHaveBeenCalled();
+    box.scrollTop = 0;
+    fireEvent.scroll(box);
+    loadEarlier.mockClear();
+    fireEvent.wheel(box, { deltaX: -60, deltaY: -20 });
+    const pt = (x: number, y: number) => ({ clientX: x, clientY: y });
+    const swipe = (el: HTMLElement, s: ReturnType<typeof pt>[], m: ReturnType<typeof pt>[]) => {
+      fireEvent.touchStart(el, { touches: s });
+      fireEvent.touchMove(el, { touches: m });
+      fireEvent.touchEnd(window);
+    };
+    swipe(box, [pt(100, 100)], [pt(160, 135)]);
+    swipe(box, [pt(100, 100), pt(140, 100)], [pt(100, 160), pt(140, 160)]);
+
+    const nested = document.createElement("div");
+    nested.style.overflowY = "auto";
+    Object.defineProperty(nested, "scrollHeight", { configurable: true, get: () => 300 });
+    Object.defineProperty(nested, "clientHeight", { configurable: true, get: () => 120 });
+    nested.scrollTop = 50;
+    box.appendChild(nested);
+    fireEvent.wheel(nested, { deltaY: -40 });
+    swipe(nested, [pt(50, 50)], [pt(50, 110)]);
+    expect(loadEarlier).not.toHaveBeenCalled();
   });
 });

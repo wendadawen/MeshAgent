@@ -109,6 +109,13 @@
   transition: box-shadow 0.14s var(--ease);
 }
 
+.diffPreview:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 1px var(--color-line-strong),
+    inset 0 0 0 2px var(--color-accent-ring);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .diffPreview:hover {
     box-shadow: 0 0 0 1px var(--color-line-strong);

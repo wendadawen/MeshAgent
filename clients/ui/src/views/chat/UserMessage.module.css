@@ -1,0 +1,72 @@
+/* 用户消息气泡与元信息操作条：从 Flow.module.css 拆出以独立维护气泡与悬停显隐逻辑。 */
+
+/* 用户消息到助手回复紧连，去掉 .umeta 空行占位。 */
+.user {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  margin-bottom: 16px;
+}
+
+.bubble {
+  max-width: 82%;
+  padding: 10px 16px;
+  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-xs) var(--radius-xl);
+  background: var(--color-bubble);
+  box-shadow:
+    var(--shadow-1),
+    inset 0 0 0 1px var(--color-line);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.umeta {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s var(--ease);
+}
+
+.steer {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+@media (max-width: 959px) {
+  .bubble {
+    max-width: 88%;
+  }
+
+  .umeta {
+    gap: var(--space-2);
+    min-height: 28px;
+    font-size: var(--fs-sm);
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .umeta {
+    position: static;
+    margin-top: 2px;
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .user:hover .umeta,
+  .user:focus-within .umeta {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}

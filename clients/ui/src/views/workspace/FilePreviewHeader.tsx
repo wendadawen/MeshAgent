@@ -4,16 +4,14 @@ import { memo, useCallback, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import {
-  canOpenWorkspaceEditor,
-  isOnThisMachine,
-  openWorkspaceEditor,
-} from "../../state/connection";
+import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
+import { isOnThisMachine } from "../../state/localHub";
 import { toast, useMesh } from "../../state/store";
 import { copyText, insertToComposer } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
-import { formatFileMention, gitStatusLabel } from "./filesTreeHelpers";
+import { formatFileMention } from "../../lib/format";
+import { gitStatusLabel } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
@@ -42,6 +40,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onStepReview?: (delta: -1 | 1) => void;
   onBack: () => void;
   onExitFullscreen: () => void;
+  onExitFullscreenForComposer?: () => void;
   onEnterFullscreen: () => void;
   onSelectDir?: (dirPath: string) => void;
   onSetViewMode: (mode: "preview" | "source" | "diff") => void;
@@ -178,7 +177,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               label="插入路径到输入框"
               onClick={() => {
                 closeMore();
-                props.onExitFullscreen();
+                (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
                 insertToComposer(
                   props.sessionId,
                   formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),

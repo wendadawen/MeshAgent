@@ -1,16 +1,7 @@
-// 输入舱的附属部分：待发图片与图片 MIME 解析。
+// 输入舱图片 MIME 解析与异步读取编码（直连轻量压缩管线）。
 
-import { memo } from "react";
-import { ImageAttachments } from "../../components/controls";
 import type { ImageAttachment } from "../../state/types";
 import { compressImageIfNeeded } from "./imageCompress";
-
-export const Attachments = memo(function Attachments(props: {
-  images: ImageAttachment[];
-  onRemove: (index: number) => void;
-}) {
-  return <ImageAttachments images={props.images} align="composer" onRemove={props.onRemove} />;
-});
 
 const EXT_IMAGE_MIME: Record<string, string> = {
   png: "image/png",

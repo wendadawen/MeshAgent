@@ -55,10 +55,10 @@ describe("搜索与筛选能力", () => {
         options: [
           { value: "main", label: "main", meta: "当前" },
           {
-            value: "backup/nvfp4-before-regroup-20261112",
-            label: "backup/nvfp4-before-regroup-20261112",
+            value: "backup/release-prep-v1",
+            label: "backup/release-prep-v1",
           },
-          { value: "backup/perf-before-cutlass", label: "backup/perf-before-cutlass" },
+          { value: "backup/perf-baseline", label: "backup/perf-baseline" },
         ],
       },
     ];
@@ -74,11 +74,11 @@ describe("搜索与筛选能力", () => {
 
     fireEvent.click(getByTitle("切换分支视图"));
     const input = getByPlaceholderText("搜索分支…");
-    fireEvent.change(input, { target: { value: "backup regroup" } });
-    expect(queryByText("backup/nvfp4-before-regroup-20261112")).toBeTruthy();
-    expect(queryByText("backup/perf-before-cutlass")).toBeNull();
+    fireEvent.change(input, { target: { value: "backup prep" } });
+    expect(queryByText("backup/release-prep-v1")).toBeTruthy();
+    expect(queryByText("backup/perf-baseline")).toBeNull();
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(onChange).toHaveBeenCalledWith("backup/nvfp4-before-regroup-20261112");
+    expect(onChange).toHaveBeenCalledWith("backup/release-prep-v1");
   });
 
   it("GitTab 支持按关键词搜索并切换分支视图", async () => {

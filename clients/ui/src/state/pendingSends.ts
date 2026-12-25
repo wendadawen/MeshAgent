@@ -4,7 +4,7 @@
 import { create } from "zustand";
 import type { ImageAttachment } from "./types";
 
-export interface PendingSendItem {
+interface PendingSendItem {
   key: string;
   sessionId: string;
   text: string;
@@ -41,6 +41,11 @@ function clearTimer(sessionId: string, key: string) {
 
 export function usePendingSends(sessionId: string): readonly PendingSendItem[] {
   return usePendingSendsStore((s) => s.bySession[sessionId] ?? EMPTY_PENDING);
+}
+
+/** 判断指定会话当前是否存在尚未消除的乐观发送气泡。 */
+export function hasPendingSends(sessionId: string): boolean {
+  return Boolean(usePendingSendsStore.getState().bySession[sessionId]?.length);
 }
 
 export function addPendingSend(item: PendingSendItem) {

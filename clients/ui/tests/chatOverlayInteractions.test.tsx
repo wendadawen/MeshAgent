@@ -31,7 +31,7 @@ import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
-import { McpPage } from "../src/views/settings/MorePages";
+import { McpPage } from "../src/views/settings/McpPage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
@@ -494,7 +494,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
 
   it("InboxMenu 长选项使用独立多行选项按钮而非通用单行 xs Button，点击即可提交回答", async () => {
     const longOpt =
-      "(Recommended) 确认停止 2 个 PaddleOCR-VL 服务: 1223-paddleocr-vl-prod-gpu-cluster-01";
+      "(Recommended) 确认停止 2 个示例推理服务: demo-inference-service-prod-cluster-01";
     const answerSpy = vi.spyOn(actions, "answer").mockResolvedValue(true);
     vi.spyOn(hubActions, "loadPending").mockResolvedValue([
       {
@@ -525,7 +525,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       sessions: [
         makeSession({
           id: "s-q-long",
-          title: "开源模型太极模板",
+          title: "示例模型部署模板",
           provider: "agy",
           model: "gemini-3",
           status: "waiting_approval",

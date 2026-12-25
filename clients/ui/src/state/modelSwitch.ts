@@ -6,9 +6,10 @@ import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { sessionById } from "./sessionIndex";
-import { upsertFreshSession, useMesh } from "./store";
+import { upsertFreshSession } from "./sessionIndex";
+import { useMesh } from "./store";
 
-export interface PendingModelSelection {
+interface PendingModelSelection {
   model: string;
   effort: string | null;
   fast: boolean;

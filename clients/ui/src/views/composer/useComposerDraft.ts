@@ -3,7 +3,7 @@
 // 并在 200ms 停顿、IME 结束、失焦、发送前与切会话时同步到全局 store，根治打字“慢半拍”。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { loadPersistedHubDraft } from "../../state/drafts";
+import { loadPersistedHubDraft } from "../../state/draftPersistence";
 import { useMesh } from "../../state/store";
 import type { Draft } from "../../state/types";
 import { syncDraftText, syncDraftTextForHub } from "../../state/ui";
@@ -61,6 +61,7 @@ export function useComposerDraft(opts: {
   const [hasText, setHasText] = useState(() => initialText.trim().length > 0);
   const textRef = useRef(initialText);
   const dirtyRef = useRef(false);
+  const initializedRef = useRef(false);
   const prevScopeRef = useRef({ sid, hubId });
   const lastSyncedStoreRef = useRef<Draft | undefined>(storeDraft);
   const draftTimerRef = useRef<number | null>(null);
@@ -93,8 +94,8 @@ export function useComposerDraft(opts: {
           }
           return;
         }
-        // 正向输入且未溢出当前高度时零样式写入，避免每敲一字先缩成 0px 再双倍强制回流。
-        if (!needShrink) {
+        // 正向输入或尚未写入 --ta-h（如空框切多行草稿）时跳过 0px 收缩探测，仍测量增长防卡死单行。
+        if (!needShrink || lastTaHRef.current === 0) {
           const sh = el.scrollHeight;
           if (sh <= el.clientHeight + 1) return;
           if (sh > 0 && sh !== lastTaHRef.current) {
@@ -103,7 +104,6 @@ export function useComposerDraft(opts: {
           }
           return;
         }
-        if (lastTaHRef.current === 0) return;
         el.style.setProperty("--ta-h", "0px");
         const nextH = Math.max(0, el.scrollHeight);
         if (nextH > 0) {
@@ -169,56 +169,58 @@ export function useComposerDraft(opts: {
     [sid, hubId, scheduleResize, flushText, clearDraftTimer],
   );
 
-  // 首次挂载确保原生 textarea 载入初始草稿文本；若内存为空则尝试从按 Hub 分桶缓存恢复。
+  // 合并首次挂载、切会话/Hub 恢复与外部草稿同步为单一 useLayoutEffect，消除恢复草稿首帧被旧 prop 清零闪烁。
   useLayoutEffect(() => {
-    const scope = prevScopeRef.current;
-    if (!textRef.current && scope.hubId && useMesh.getState().hubId === scope.hubId) {
-      const restored = loadPersistedHubDraft(scope.hubId, scope.sid);
-      if (restored) {
-        syncDraftText(scope.sid, restored);
-        lastSyncedStoreRef.current = useMesh.getState().drafts[scope.sid];
-        applyDomText(restored, false);
-        return;
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      prevScopeRef.current = { sid, hubId };
+      if (!textRef.current && hubId && useMesh.getState().hubId === hubId) {
+        const restored = loadPersistedHubDraft(hubId, sid);
+        if (restored) {
+          syncDraftText(sid, restored);
+          lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
+          applyDomText(restored, false);
+          return;
+        }
       }
+      const el = inputRef.current;
+      if (el && el.value !== textRef.current) el.value = textRef.current;
+      scheduleResize(false);
+      return;
     }
-    const el = inputRef.current;
-    if (el && el.value !== textRef.current) el.value = textRef.current;
-    scheduleResize(false);
-  }, [inputRef, scheduleResize, applyDomText]);
 
-  // 切会话/Hub 时先将待写文本刷回旧归属 Hub 与会话（已移除 Hub 自动忽略），再把新会话草稿写入原生 textarea。
-  useLayoutEffect(() => {
     const prev = prevScopeRef.current;
-    if (prev.sid === sid && prev.hubId === hubId) return;
-    clearDraftTimer();
-    if (dirtyRef.current) {
-      dirtyRef.current = false;
-      syncDraftTextForHub(prev.hubId, prev.sid, textRef.current);
-    }
-    prevScopeRef.current = { sid, hubId };
-    let fresh = useMesh.getState().drafts[sid];
-    if (!fresh?.text && hubId && useMesh.getState().hubId === hubId) {
-      const restored = loadPersistedHubDraft(hubId, sid);
-      if (restored) {
-        syncDraftText(sid, restored);
-        fresh = useMesh.getState().drafts[sid];
+    if (prev.sid !== sid || prev.hubId !== hubId) {
+      clearDraftTimer();
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        syncDraftTextForHub(prev.hubId, prev.sid, textRef.current);
       }
+      prevScopeRef.current = { sid, hubId };
+      let fresh = useMesh.getState().drafts[sid];
+      if (!fresh?.text && hubId && useMesh.getState().hubId === hubId) {
+        const restored = loadPersistedHubDraft(hubId, sid);
+        if (restored) {
+          syncDraftText(sid, restored);
+          fresh = useMesh.getState().drafts[sid];
+        }
+      }
+      lastSyncedStoreRef.current = fresh;
+      // 切会话时强制允许收缩高度，避免短多行草稿切到长单行草稿后残留多余空白。
+      applyDomText(fresh?.text ?? "", true);
+      return;
     }
-    lastSyncedStoreRef.current = fresh;
-    // 切会话时强制允许收缩高度，避免短多行草稿切到长单行草稿后残留多余空白。
-    applyDomText(fresh?.text ?? "", true);
-  }, [sid, hubId, clearDraftTimer, applyDomText]);
 
-  // 监听外部写入（fillComposer、撤回排队回填、发送失败回填或发送后清空），在绘制前同步 DOM 零闪烁。
-  useLayoutEffect(() => {
-    if (prevScopeRef.current.sid !== sid || prevScopeRef.current.hubId !== hubId) return;
-    if (storeDraft === lastSyncedStoreRef.current) return;
+    const liveDraft =
+      useMesh.getState().hubId === hubId ? useMesh.getState().drafts[sid] : storeDraft;
+    const effectiveDraft = storeDraft === lastSyncedStoreRef.current ? storeDraft : liveDraft;
+    if (effectiveDraft === lastSyncedStoreRef.current) return;
     const prevSynced = lastSyncedStoreRef.current?.text ?? "";
-    const storeText = storeDraft?.text ?? "";
+    const storeText = effectiveDraft?.text ?? "";
     const localText = textRef.current;
     // 仅图片列表变更（草稿文本未变化）时绝不覆盖 DOM 中尚未落盘的防抖输入。
     if (storeText === prevSynced) {
-      lastSyncedStoreRef.current = storeDraft;
+      lastSyncedStoreRef.current = effectiveDraft;
       return;
     }
     // 异步发送失败触发 prependHubDraft 时，若本地仍有 200ms 内未落库的输入，保留前置回填并拼接本地尾巴。
@@ -231,11 +233,11 @@ export function useComposerDraft(opts: {
     }
     clearDraftTimer();
     dirtyRef.current = false;
-    lastSyncedStoreRef.current = storeDraft;
+    lastSyncedStoreRef.current = effectiveDraft;
     if (localText !== storeText || (inputRef.current && inputRef.current.value !== storeText)) {
       applyDomText(storeText, true);
     }
-  }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef]);
+  }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef, scheduleResize]);
 
   // 容器宽度变化（缩放窗口、收起侧栏、开关工作区）时重算自适应高度，避免换行裁切或底部留白。
   useEffect(() => {

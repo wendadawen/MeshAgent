@@ -2,7 +2,7 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseSystemWakeMessage } from "../src/state/systemMessage";
+import { parseSystemWakeMessage } from "../src/lib/systemMessage";
 import { UserMessage } from "../src/views/chat/UserMessage";
 
 const SAMPLE_BG_OK = [

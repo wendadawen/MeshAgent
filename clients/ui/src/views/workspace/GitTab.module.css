@@ -1,3 +1,5 @@
+/* 工作区 Git 标签页主列表与顶栏样式（拓扑轨道与文件详情已拆至 GitCommitDetail.module.css）。 */
+
 .gitRoot {
   container-type: inline-size;
   background: var(--color-bg-grouped);
@@ -45,10 +47,6 @@
   box-shadow: 0 0 0 1px var(--color-warn);
 }
 
-.inlineFilter {
-  margin-bottom: 6px;
-}
-
 .list {
   display: flex;
   flex-direction: column;
@@ -71,26 +69,6 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-}
-
-.dirtyBox {
-  flex: none;
-  padding: 10px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-}
-
-.dirtyHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-  font-size: var(--fs-sm);
-  font-weight: 560;
-  color: var(--color-text-2);
 }
 
 .commitRow {
@@ -148,65 +126,6 @@
 .commitRowOpen .commitChev {
   color: var(--color-accent);
   opacity: 1;
-}
-
-.railSlot {
-  position: relative;
-  display: block;
-  flex: none;
-  align-self: stretch;
-}
-
-.railSizer {
-  display: block;
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.graphSvg {
-  position: absolute;
-  inset: 0;
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-  color: var(--git-blue);
-}
-
-.graphSvg [data-track="1"] {
-  color: var(--git-gold);
-}
-.graphSvg [data-track="2"] {
-  color: var(--git-pink);
-}
-.graphSvg [data-track="3"] {
-  color: var(--git-copper);
-}
-.graphSvg [data-track="4"] {
-  color: var(--git-teal);
-}
-.graphSvg [data-track="5"] {
-  color: var(--git-violet);
-}
-
-.graphSvg path,
-.graphSvg line {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.4;
-}
-
-.node {
-  fill: currentColor;
-  stroke: var(--color-surface);
-  stroke-width: 1.5;
-  paint-order: stroke;
-}
-
-.merge {
-  fill: var(--color-surface);
-  stroke: currentColor;
-  stroke-width: 1.45;
 }
 
 .commitText,
@@ -270,217 +189,12 @@
   }
 }
 
-.expandedPanel {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 2px 6px 6px 11px;
-  padding: 8px 10px;
-  border-left: 2px solid var(--color-accent-ring);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  background: var(--color-surface-sub);
-}
-
-.standalonePanel {
-  margin: 0;
-  border-left: none;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-}
-
-.expandedHead {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.expandedAuthor {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .expandedLoading {
   margin: 2px 6px 8px 18px;
   padding: 8px 10px;
   border-left: 2px solid var(--color-line-strong);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
-}
-
-.emptyFiles {
-  padding: 6px 2px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.detailSha {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-accent);
-}
-
-.detailBody {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 10px 12px;
-}
-
-.detailMsg {
-  font-size: var(--fs-sm);
-  font-weight: 560;
-  line-height: 1.45;
-  color: var(--color-text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.sectionLabel {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 2px 0;
-  font-size: var(--fs-2xs);
-  font-weight: 560;
-  color: var(--color-text-3);
-}
-
-.totalStats {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.fileList {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.fileRow {
-  display: flex;
-  gap: 7px;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  font-size: var(--fs-sm);
-  text-align: left;
-  transition: background-color 0.14s var(--ease-spring);
-}
-
-.dirtyBox .fileRow {
-  background: var(--color-surface-sub);
-}
-
-.fileRowOn {
-  box-shadow: 0 0 0 1px var(--color-accent);
-  background: var(--color-accent-soft);
-}
-
-.fileStatus {
-  flex: none;
-  width: 14px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: 700;
-  text-align: center;
-  color: var(--color-text-3);
-}
-
-.fileStatus[data-st="M"] {
-  color: var(--color-warn);
-}
-
-.fileStatus[data-st="A"],
-.fileStatus[data-st="U"],
-.fileStatus[data-st="?"] {
-  color: var(--color-ok);
-}
-
-.fileStatus[data-st="D"],
-.fileStatus[data-st="C"] {
-  color: var(--color-err);
-}
-
-.fileStatus[data-st="R"] {
-  color: var(--color-accent);
-}
-
-.fileNameWrap {
-  display: flex;
-  flex: 1;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.fileName {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-weight: 540;
-  color: var(--color-text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.fileDir {
-  flex: 1 2 auto;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.fileStat {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-}
-
-.statAdd {
-  color: var(--color-ok-fg);
-}
-
-.statDel {
-  color: var(--color-err-fg);
-}
-
-.fileRowWrap {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.fileRowWrap .fileRow {
-  flex: 1;
-  min-width: 0;
 }
 
 .moreBar {
@@ -492,10 +206,6 @@
 
 @media (hover: hover) and (pointer: fine) {
   .commitRow:hover {
-    background: var(--color-hover);
-  }
-
-  .fileRow:hover {
     background: var(--color-hover);
   }
 }

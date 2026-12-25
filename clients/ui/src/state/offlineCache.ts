@@ -1,254 +1,24 @@
 // IndexedDB 分层离线缓存：按 hubId 保存会话列表壳，按 (hubId, sessionId) 保存精简时间线快照。
 // 内置 schemaVersion 校验与损坏自愈、有界 LRU 淘汰、体积截断与无 IndexedDB 环境静默降级。
 
-import { cleanId } from "./format";
+import { cleanId } from "../lib/format";
 import {
-  CACHE_DB_NAME,
   CACHE_SCHEMA_VERSION,
   MAX_SESSIONS_IN_SHELL,
   MAX_TIMELINES_PER_HUB,
   MAX_TOTAL_TIMELINES,
-  OFFLINE_CACHE_LIMITS,
   compactTimelineForCache,
-  hasSettledTimelineCacheEvent,
   isValidShellSnapshot,
   isValidTimelineSnapshot,
   normalizeOfflineTimeline,
   type HubShellSnapshot,
   type TimelineSnapshot,
-  type TimelineSnapshotMeta,
 } from "./offlineCacheCodec";
+import { createIndexedDbBackend, timelineKey, type OfflineCacheBackend } from "./offlineCacheIdb";
 import type { Session, Timeline } from "./types";
-
-export {
-  CACHE_DB_NAME,
-  CACHE_SCHEMA_VERSION,
-  OFFLINE_CACHE_LIMITS,
-  compactTimelineForCache,
-  hasSettledTimelineCacheEvent,
-  normalizeOfflineTimeline,
-  type HubShellSnapshot,
-  type TimelineSnapshot,
-  type TimelineSnapshotMeta,
-};
-
-const SHELL_STORE = "shells";
-const TIMELINE_STORE = "timelines";
-const TIMELINE_META_STORE = "timeline_meta";
 
 const SHELL_WRITE_DEBOUNCE_MS = 250;
 const TIMELINE_WRITE_DEBOUNCE_MS = 350;
-
-export interface OfflineCacheBackend {
-  readShell(hubId: string): Promise<HubShellSnapshot | null>;
-  writeShell(snapshot: HubShellSnapshot): Promise<void>;
-  readTimeline(hubId: string, sessionId: string): Promise<TimelineSnapshot | null>;
-  writeTimeline(snapshot: TimelineSnapshot): Promise<void>;
-  listTimelineMeta(hubId?: string): Promise<TimelineSnapshotMeta[]>;
-  deleteTimeline(key: string): Promise<void>;
-  deleteShell(hubId: string): Promise<void>;
-  deleteHub(hubId: string): Promise<void>;
-  clearAll(): Promise<void>;
-}
-
-const timelineKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
-
-const noop = async () => undefined;
-const NOOP_BACKEND: OfflineCacheBackend = {
-  readShell: async () => null,
-  writeShell: noop,
-  readTimeline: async () => null,
-  writeTimeline: noop,
-  listTimelineMeta: async () => [],
-  deleteTimeline: noop,
-  deleteShell: noop,
-  deleteHub: noop,
-  clearAll: noop,
-};
-
-function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((res, rej) => {
-    req.onsuccess = () => res(req.result);
-    req.onerror = () => rej(req.error ?? new Error("IndexedDB request failed"));
-  });
-}
-
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((res, rej) => {
-    tx.oncomplete = () => res();
-    tx.onerror = tx.onabort = () => rej(tx.error ?? new Error("IndexedDB transaction failed"));
-  });
-}
-
-function deleteDatabase(factory: IDBFactory, name: string): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      const req = factory.deleteDatabase(name);
-      req.onsuccess = req.onerror = req.onblocked = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-class IndexedDbBlockedError extends Error {
-  constructor() {
-    super("IndexedDB open blocked");
-    this.name = "IndexedDbBlockedError";
-  }
-}
-
-function openIndexedDb(factory: IDBFactory, name: string, version: number): Promise<IDBDatabase> {
-  return new Promise((res, rej) => {
-    const req = factory.open(name, version);
-    let settled = false;
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s);
-      db.createObjectStore(SHELL_STORE, { keyPath: "hubId" });
-      const tl = db.createObjectStore(TIMELINE_STORE, { keyPath: "key" });
-      tl.createIndex("hubId", "hubId", { unique: false });
-      const meta = db.createObjectStore(TIMELINE_META_STORE, { keyPath: "key" });
-      meta.createIndex("hubId", "hubId", { unique: false });
-      meta.createIndex("updatedAt", "updatedAt", { unique: false });
-    };
-    req.onsuccess = () => {
-      if (settled) {
-        req.result.close();
-        return;
-      }
-      settled = true;
-      res(req.result);
-    };
-    req.onerror = () => {
-      if (settled) return;
-      settled = true;
-      rej(req.error ?? new Error("IndexedDB open failed"));
-    };
-    req.onblocked = () => {
-      if (settled) return;
-      settled = true;
-      rej(new IndexedDbBlockedError());
-    };
-  });
-}
-
-/** 创建基于浏览器原生 IndexedDB 的后端；区分临时阻断与真实损坏，损坏时清库重建一次，失败静默降级。 */
-export function createIndexedDbBackend(
-  factory?: IDBFactory,
-  dbName = CACHE_DB_NAME,
-  version = CACHE_SCHEMA_VERSION,
-): OfflineCacheBackend {
-  const idb = factory ?? (typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined);
-  if (!idb) return NOOP_BACKEND;
-  let dbPromise: Promise<IDBDatabase | null> | null = null;
-  let disabled = false;
-
-  const openOnce = async () => {
-    const db = await openIndexedDb(idb, dbName, version);
-    db.onversionchange = () => {
-      db.close();
-      dbPromise = null;
-    };
-    return db;
-  };
-  const ensureDb = async (): Promise<IDBDatabase | null> => {
-    if (disabled) return null;
-    if (!dbPromise) {
-      const pending = openOnce().catch(async (err) => {
-        if (err instanceof IndexedDbBlockedError) {
-          if (dbPromise === pending) dbPromise = null;
-          return null;
-        }
-        await deleteDatabase(idb, dbName);
-        return openOnce().catch((retryErr) => {
-          if (dbPromise === pending) dbPromise = null;
-          if (!(retryErr instanceof IndexedDbBlockedError)) disabled = true;
-          return null;
-        });
-      });
-      dbPromise = pending;
-    }
-    return dbPromise;
-  };
-  const withDb = async <T>(fallback: T, run: (db: IDBDatabase) => Promise<T>): Promise<T> => {
-    try {
-      const db = await ensureDb();
-      return db ? await run(db) : fallback;
-    } catch {
-      return fallback;
-    }
-  };
-  const get = <T>(store: string, key: string) =>
-    withDb<T | null>(null, async (db) => {
-      const val = await requestToPromise(
-        db.transaction(store, "readonly").objectStore(store).get(key),
-      );
-      return (val as T | undefined) ?? null;
-    });
-  const rw = (stores: string[], run: (tx: IDBTransaction) => Promise<void> | void) =>
-    withDb<void>(undefined, async (db) => {
-      const tx = db.transaction(stores, "readwrite");
-      await run(tx);
-      await txDone(tx);
-    });
-
-  return {
-    readShell: (hubId) => get<HubShellSnapshot>(SHELL_STORE, hubId),
-    writeShell: (snapshot) =>
-      rw([SHELL_STORE], (tx) => void tx.objectStore(SHELL_STORE).put(snapshot)),
-    readTimeline: (hubId, sid) => get<TimelineSnapshot>(TIMELINE_STORE, timelineKey(hubId, sid)),
-    writeTimeline: (s) =>
-      rw([TIMELINE_STORE, TIMELINE_META_STORE], (tx) => {
-        tx.objectStore(TIMELINE_STORE).put(s);
-        tx.objectStore(TIMELINE_META_STORE).put({
-          key: s.key,
-          hubId: s.hubId,
-          sessionId: s.sessionId,
-          updatedAt: s.updatedAt,
-        });
-      }),
-    listTimelineMeta: (hubId) =>
-      withDb<TimelineSnapshotMeta[]>([], async (db) => {
-        const s = db.transaction(TIMELINE_META_STORE, "readonly").objectStore(TIMELINE_META_STORE);
-        const rows = (await requestToPromise(
-          hubId ? s.index("hubId").getAll(hubId) : s.getAll(),
-        )) as TimelineSnapshotMeta[];
-        return rows.map((r) => ({
-          key: r.key,
-          hubId: r.hubId,
-          sessionId: r.sessionId,
-          updatedAt: r.updatedAt,
-        }));
-      }),
-    deleteTimeline: (key) =>
-      rw([TIMELINE_STORE, TIMELINE_META_STORE], (tx) => {
-        tx.objectStore(TIMELINE_STORE).delete(key);
-        tx.objectStore(TIMELINE_META_STORE).delete(key);
-      }),
-    deleteShell: (hubId) =>
-      rw([SHELL_STORE], (tx) => {
-        tx.objectStore(SHELL_STORE).delete(hubId);
-      }),
-    deleteHub: (hubId) =>
-      rw([SHELL_STORE, TIMELINE_STORE, TIMELINE_META_STORE], async (tx) => {
-        tx.objectStore(SHELL_STORE).delete(hubId);
-        for (const name of [TIMELINE_STORE, TIMELINE_META_STORE]) {
-          const store = tx.objectStore(name);
-          for (const k of await requestToPromise(store.index("hubId").getAllKeys(hubId))) {
-            store.delete(k);
-          }
-        }
-      }),
-    clearAll: async () => {
-      const prev = dbPromise;
-      dbPromise = null;
-      disabled = false;
-      if (prev) (await prev.catch(() => null))?.close();
-      await deleteDatabase(idb, dbName);
-    },
-  };
-}
 
 interface DebouncedWrite {
   hubId: string;
@@ -414,12 +184,16 @@ export async function writeTimelineCacheNow(
   const cleanSid = cleanId(sessionId);
   if (!cleanHub || !cleanSid || !timeline.loaded) return;
   const compact = compactTimelineForCache(timeline);
-  if (!compact) return;
+  const key = timelineKey(cleanHub, cleanSid);
   await trackHubWrite(cleanHub, async (isCurrent) => {
     if (!isCurrent()) return;
+    if (!compact) {
+      await backend().deleteTimeline(key);
+      return;
+    }
     await backend().writeTimeline({
       schemaVersion: CACHE_SCHEMA_VERSION,
-      key: timelineKey(cleanHub, cleanSid),
+      key,
       hubId: cleanHub,
       sessionId: cleanSid,
       timeline: compact,

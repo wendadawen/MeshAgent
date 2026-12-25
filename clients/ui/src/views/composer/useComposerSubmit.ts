@@ -1,0 +1,240 @@
+// 输入舱提交、停止中断、空框回车提权冷却与键盘事件编排 Hook（从 Composer.tsx 拆出保持主组件精简）。
+
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import { interrupt, send } from "../../state/actions";
+import type { SendKey } from "../../state/prefs";
+import type { Draft, QueuedMessage } from "../../state/types";
+import { draftOf } from "../../state/ui";
+import { useActionCooldown } from "./ComposerActions";
+import { handleMentionKeyDown, type MentionMatch } from "./FileMentionPopover";
+import type { FileSearchMatch } from "../../state/types";
+
+export function useComposerSubmit(opts: {
+  sid: string;
+  provider: string;
+  hubId: string | null;
+  archived: boolean;
+  interactive: boolean;
+  ready: boolean;
+  busy: boolean;
+  canSteer: boolean;
+  imagesOk: boolean;
+  sendKey: SendKey;
+  hasKeyboard: boolean;
+  queue: readonly QueuedMessage[];
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  textRef: RefObject<string>;
+  composingRef: RefObject<boolean>;
+  shouldIgnoreImeKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  flushText: (sid?: string, nextText?: string, expectedHub?: string | null) => void;
+  syncDraftFromDom: (value: string, forceFlush?: boolean) => void;
+  focusInput: () => void;
+  showMention: boolean;
+  mention: MentionMatch | null;
+  mentionMatches: readonly FileSearchMatch[];
+  mentionResultQuery: string | null;
+  mentionActiveIndex: number;
+  setMentionActiveIndex: (fn: (idx: number) => number) => void;
+  pickMention: (path: string) => void;
+  closeMention: () => void;
+  modelOpen: boolean;
+  closeModel: () => void;
+  sendQueuedItem: (item: QueuedMessage) => void;
+  onStartSend?: (draft: Draft) => Promise<boolean>;
+  onSent?: () => void;
+}) {
+  const {
+    sid,
+    provider,
+    hubId,
+    archived,
+    interactive,
+    ready,
+    busy,
+    canSteer,
+    imagesOk,
+    sendKey,
+    hasKeyboard,
+    queue,
+    inputRef,
+    textRef,
+    composingRef,
+    shouldIgnoreImeKeyDown,
+    flushText,
+    syncDraftFromDom,
+    focusInput,
+    showMention,
+    mention,
+    mentionMatches,
+    mentionResultQuery,
+    mentionActiveIndex,
+    setMentionActiveIndex,
+    pickMention,
+    closeMention,
+    modelOpen,
+    closeModel,
+    sendQueuedItem,
+    onStartSend,
+    onSent,
+  } = opts;
+
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const cooldownKey = `${sid}:${provider}`;
+  const stopCooldown = useActionCooldown(cooldownKey);
+  const sendCooldown = useActionCooldown(cooldownKey);
+  const promoteCooldown = useActionCooldown(cooldownKey);
+  const lastSubmittedDraftRef = useRef<Draft | null>(null);
+
+  useEffect(() => {
+    lastSubmittedDraftRef.current = null;
+  }, [sid]);
+
+  const submit = async (inline = canSteer, fromClick = false) => {
+    if (fromClick && sendCooldown.isCooling()) return;
+    flushText(sid, inputRef.current?.value ?? textRef.current, hubId);
+    const current = draftOf(sid);
+    const liveInput = current.text.trim().length > 0 || current.images.length > 0;
+    const canSubmit =
+      !archived && interactive && ready && liveInput && (imagesOk || current.images.length === 0);
+    if (!canSubmit) return;
+    closeMention();
+    if (onStartSend) {
+      if (sendingRef.current) return;
+      sendingRef.current = true;
+      setSending(true);
+      try {
+        await onStartSend(current);
+      } finally {
+        sendingRef.current = false;
+        setSending(false);
+      }
+      return;
+    }
+    // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
+    if (lastSubmittedDraftRef.current === current) return;
+    lastSubmittedDraftRef.current = current;
+    if (fromClick) sendCooldown.trigger();
+    // 刚发出消息后触发空框提权冷却，避免连按两次 Enter 紧接着把队首消息误提权打断当前轮次。
+    promoteCooldown.trigger();
+    const pending = send(sid, current.text, current.images, inline, current);
+    onSent?.();
+    try {
+      await pending;
+    } finally {
+      if (lastSubmittedDraftRef.current === current) lastSubmittedDraftRef.current = null;
+    }
+  };
+
+  const stopNow = useCallback(
+    (fromClick = false) => {
+      if (
+        stopCooldown.isCooling() ||
+        (fromClick && sendCooldown.isCooling()) ||
+        !interactive ||
+        archived
+      ) {
+        return;
+      }
+      stopCooldown.trigger();
+      void interrupt(sid);
+      if (hasKeyboard) focusInput();
+    },
+    [
+      stopCooldown.isCooling,
+      sendCooldown.isCooling,
+      stopCooldown.trigger,
+      interactive,
+      archived,
+      sid,
+      hasKeyboard,
+      focusInput,
+    ],
+  );
+  const stopFromClick = useCallback(() => stopNow(true), [stopNow]);
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.defaultPrevented) return;
+    if (shouldIgnoreImeKeyDown(e)) return;
+    composingRef.current = false;
+    // 分层 Esc：先关 @ 提及菜单 → 再关模型菜单 → 最后中断正在运行的会话。
+    if (e.key === "Escape") {
+      if (showMention) {
+        e.preventDefault();
+        closeMention();
+        return;
+      }
+      if (modelOpen) {
+        e.preventDefault();
+        closeModel();
+        return;
+      }
+      if (busy && !archived && interactive && !stopCooldown.cooling) {
+        e.preventDefault();
+        stopNow();
+      }
+      return;
+    }
+    if (
+      showMention &&
+      mention &&
+      mentionResultQuery === mention.query &&
+      handleMentionKeyDown(
+        e,
+        mentionMatches,
+        mentionActiveIndex,
+        setMentionActiveIndex,
+        pickMention,
+      )
+    ) {
+      return;
+    }
+    // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
+    syncDraftFromDom(e.currentTarget.value);
+    if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
+    const mod = e.metaKey || e.ctrlKey;
+    const wantsAltMode =
+      canSteer &&
+      (sendKey === "enter" ? mod && !e.shiftKey && !e.altKey : mod && e.shiftKey && !e.altKey);
+    const wantsSend =
+      sendKey === "mod" ? mod && !e.shiftKey && !e.altKey : !mod && !e.shiftKey && !e.altKey;
+    if (!wantsSend && !wantsAltMode) return;
+    e.preventDefault();
+    flushText(sid, e.currentTarget.value, hubId);
+    const current = draftOf(sid);
+    if (current.text.trim().length > 0 || current.images.length > 0) {
+      // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
+      void submit(wantsAltMode ? false : canSteer);
+    } else if (
+      current.text.length === 0 &&
+      current.images.length === 0 &&
+      !wantsAltMode &&
+      !onStartSend &&
+      !archived &&
+      interactive &&
+      queue.length > 0 &&
+      !promoteCooldown.isCooling() &&
+      !sendCooldown.isCooling()
+    ) {
+      // 仅严格空框（不含空白字符）且非冷却期才允许 Enter 提权队首消息，防误连击打断当前轮次。
+      promoteCooldown.trigger();
+      sendQueuedItem(queue[0]!);
+    }
+  };
+
+  return {
+    sending,
+    stopCooling: stopCooldown.cooling,
+    sendCooling: sendCooldown.cooling,
+    submit,
+    stopFromClick,
+    onKeyDown,
+  };
+}

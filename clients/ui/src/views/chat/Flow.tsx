@@ -4,13 +4,7 @@ import { memo, useCallback, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
-import {
-  dayLabel,
-  modelLabel,
-  nextDayLabelDelayMs,
-  tailPath,
-  VENDOR_NAME,
-} from "../../state/format";
+import { dayLabel, modelLabel, nextDayLabelDelayMs, tailPath, VENDOR_NAME } from "../../lib/format";
 import { usePendingSends } from "../../state/pendingSends";
 import { useModels } from "../../state/selectors";
 import type { Entry, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
@@ -35,9 +29,11 @@ interface FlowProps {
   loaded: boolean;
   loadError?: string | null;
   onRetryLoad?: () => void;
+  connected?: boolean;
+  hasMore?: boolean;
+  onLoadEarlier?: () => void;
   loadingMore: boolean;
   loadEarlierFailed?: boolean;
-  onRetryLoadEarlier?: () => void;
   range: ChatWindowRange;
   topSpacerRef: RefObject<HTMLDivElement | null>;
   bottomSpacerRef: RefObject<HTMLDivElement | null>;
@@ -52,9 +48,11 @@ function sameFlowProps(prev: FlowProps, next: FlowProps): boolean {
     prev.loaded !== next.loaded ||
     prev.loadError !== next.loadError ||
     prev.onRetryLoad !== next.onRetryLoad ||
+    prev.connected !== next.connected ||
+    prev.hasMore !== next.hasMore ||
+    prev.onLoadEarlier !== next.onLoadEarlier ||
     prev.loadingMore !== next.loadingMore ||
     prev.loadEarlierFailed !== next.loadEarlierFailed ||
-    prev.onRetryLoadEarlier !== next.onRetryLoadEarlier ||
     prev.range.start !== next.range.start ||
     prev.range.end !== next.range.end ||
     prev.range.topPx !== next.range.topPx ||
@@ -127,6 +125,7 @@ export const Flow = memo(function Flow(props: FlowProps) {
   }
   const last = entries.length - 1;
   const visibleEntries = entries.slice(range.start, range.end + 1);
+  const canLoadEarlier = props.connected !== false;
   return (
     <>
       {props.loadingMore ? (
@@ -136,11 +135,27 @@ export const Flow = memo(function Flow(props: FlowProps) {
             加载更早消息…
           </span>
         </div>
-      ) : props.loadEarlierFailed && props.onRetryLoadEarlier ? (
+      ) : props.loadEarlierFailed && props.onLoadEarlier ? (
         <div className={styles.moreWrap}>
-          <button type="button" className={styles.moreRetry} onClick={props.onRetryLoadEarlier}>
+          <button
+            type="button"
+            className={styles.moreRetry}
+            disabled={!canLoadEarlier}
+            onClick={props.onLoadEarlier}
+          >
             <Icon name="refresh" size={12} />
             加载更早消息失败，点击重试
+          </button>
+        </div>
+      ) : props.hasMore && props.onLoadEarlier ? (
+        <div className={styles.moreWrap}>
+          <button
+            type="button"
+            className={styles.moreBtn}
+            disabled={!canLoadEarlier}
+            onClick={props.onLoadEarlier}
+          >
+            加载更早消息
           </button>
         </div>
       ) : null}

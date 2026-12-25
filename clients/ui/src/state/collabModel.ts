@@ -242,13 +242,14 @@ export function commitCollabSnapshot(
   return { collab, collabTurnEvents };
 }
 
-/** 收到 `session_updated` 时增量同步子会话元数据；进出待审批时作废运行中轮次明细。 */
+/** 收到 `session_updated` 时增量同步子会话元数据；拦截旧 updated_at 倒灌复活已终态子会话，进出待审批时作废运行中轮次明细。 */
 export function patchCollabOnSessionUpdated(
   collabs: Record<string, CollabChild[]>,
   timelines: Record<string, { loaded: boolean }>,
   session: Session,
   hubId: string | null = null,
   collabTurnEvents: Record<string, CollabTurnEventsState> = {},
+  prevUpdatedAt?: number,
 ): {
   collabs: Record<string, CollabChild[]>;
   collabTurnEvents: Record<string, CollabTurnEventsState>;
@@ -256,6 +257,7 @@ export function patchCollabOnSessionUpdated(
   const same = { collabs, collabTurnEvents };
   const pid = session.parent_id;
   if (!pid) return same;
+  if (prevUpdatedAt !== undefined && session.updated_at < prevUpdatedAt) return same;
   const list = collabs[pid];
   if (!list && !timelines[pid]?.loaded) return same;
   const base = list ?? [];
@@ -270,17 +272,32 @@ export function patchCollabOnSessionUpdated(
     };
   }
   const cur = base[idx]!;
+  // 已终态（全部轮次均已结束且当前非活跃）的子会话拒绝更旧或同刻度的忙碌状态倒灌复活。
+  const settled =
+    cur.turns.length > 0 &&
+    cur.turns.every((t) => t.status !== "running") &&
+    !isStatusBusy(cur.status);
+  const latestActivity = childLastActivityAt(cur);
+  const status =
+    settled &&
+    !session.archived &&
+    isStatusBusy(session.status) &&
+    latestActivity > 0 &&
+    session.updated_at <= latestActivity
+      ? cur.status
+      : session.status;
+  const nextSession = status === session.status ? session : { ...session, status };
   if (
-    cur.title === session.title &&
-    cur.provider === session.provider &&
-    cur.model === session.model &&
-    cur.status === session.status &&
-    cur.archived === session.archived
+    cur.title === nextSession.title &&
+    cur.provider === nextSession.provider &&
+    cur.model === nextSession.model &&
+    cur.status === nextSession.status &&
+    cur.archived === nextSession.archived
   ) {
     return same;
   }
-  const nextChild = sessionChild(session, cur.turns);
-  const crossed = (cur.status === "waiting_approval") !== (session.status === "waiting_approval");
+  const nextChild = sessionChild(nextSession, cur.turns);
+  const crossed = (cur.status === "waiting_approval") !== (nextChild.status === "waiting_approval");
   return {
     collabs: { ...collabs, [pid]: base.map((c, i) => (i === idx ? nextChild : c)) },
     collabTurnEvents: crossed

@@ -112,7 +112,8 @@
 }
 
 .rowEdit {
-  padding: 3px 6px 3px 10px;
+  align-items: flex-end;
+  padding: 4px 6px 4px 10px;
   background: var(--color-surface);
 }
 
@@ -163,15 +164,23 @@
 }
 
 .editInput {
+  display: block;
   flex: 1;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
+  height: var(--q-ta-h, auto);
+  min-height: 26px;
+  max-height: 120px;
+  padding: 4px 8px;
+  overflow-y: auto;
+  resize: none;
   border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
   box-shadow: inset 0 0 0 1px var(--color-accent-ring);
   font-size: var(--fs-sm);
+  line-height: 1.45;
   color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .editInput::placeholder {
@@ -201,7 +210,7 @@
 
 @media (max-width: 959px), (pointer: coarse) {
   .editInput {
-    height: 30px;
+    min-height: 30px;
     font-size: var(--fs-input-touch);
   }
 }

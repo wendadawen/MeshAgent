@@ -1,6 +1,6 @@
 // 会话阅读滚动位置 32 条内存 LRU：仅记忆非贴底会话的阅读位置，切回时原位恢复；贴底会话始终跟底。
 
-import { entryNodes, escAttr } from "./chatWindow";
+import { captureViewportAnchor, findEntryNode } from "./chatWindow";
 
 export interface SavedScrollPosition {
   top: number;
@@ -46,28 +46,17 @@ export function clearScrollMemory() {
   scrollPositions.clear();
 }
 
-/** 采集当前可见首条消息的锚点快照，供切换会话时持久化阅读位置。 */
+/** 采集当前可见首条消息的锚点快照，复用视口锚点原语供切换会话持久化阅读位置。 */
 export function captureSavedScrollPosition(
   box: HTMLDivElement,
   area: HTMLDivElement | null,
 ): SavedScrollPosition {
-  let anchorKey: string | null = null;
-  let anchorOffset = 0;
-  if (area) {
-    const boxRect = box.getBoundingClientRect();
-    const boxTop = boxRect.top;
-    const boxBottom = boxRect.height > 0 ? boxRect.bottom : boxTop + box.clientHeight;
-    for (const node of entryNodes(area)) {
-      const rect = node.getBoundingClientRect();
-      if (rect.bottom > boxTop + 1 && node.dataset.entryKey) {
-        if (boxBottom > boxTop && rect.top >= boxBottom) break;
-        anchorKey = node.dataset.entryKey;
-        anchorOffset = rect.top - boxTop;
-        break;
-      }
-    }
-  }
-  return { top: box.scrollTop, anchorKey, anchorOffset };
+  const anchor = captureViewportAnchor(box, area);
+  return {
+    top: box.scrollTop,
+    anchorKey: anchor?.key ?? null,
+    anchorOffset: anchor ? anchor.docTop - box.scrollTop : 0,
+  };
 }
 
 /** 根据已记忆快照计算恢复目标 scrollTop（优先按锚点对齐，缺锚点时回落到像素坐标）。 */
@@ -78,9 +67,7 @@ export function computeRestoredScrollTop(
 ): number {
   const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
   if (saved.anchorKey) {
-    const anchorNode = area.querySelector<HTMLElement>(
-      `[data-entry-key="${escAttr(saved.anchorKey)}"]`,
-    );
+    const anchorNode = findEntryNode(area, saved.anchorKey);
     if (anchorNode) {
       const curOffset = anchorNode.getBoundingClientRect().top - box.getBoundingClientRect().top;
       return Math.max(0, Math.min(maxTop, box.scrollTop + (curOffset - saved.anchorOffset)));

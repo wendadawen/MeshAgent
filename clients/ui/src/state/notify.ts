@@ -2,7 +2,7 @@
 
 import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
-import { NARROW_MEDIA_QUERY } from "./format";
+import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { usePrefs } from "./prefs";
 import {
   dismissNotifyToastsForSession,

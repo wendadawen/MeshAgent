@@ -96,7 +96,7 @@ export default function CanvasPreview(props: {
             setTree(result.tree);
             setView(result.view);
             setReady(true);
-            if (result.state === "") {
+            if (result.state === "" || result.state === "{}") {
               try {
                 localStorage.removeItem(storageKey);
               } catch {

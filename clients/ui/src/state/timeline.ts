@@ -1,14 +1,13 @@
 // 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
 import type { Event, EventEnvelope, SessionStats } from "../protocol";
-import { VENDOR_NAME } from "./format";
+import { VENDOR_NAME } from "../lib/format";
 import {
   EMPTY_USAGE,
   addUsage,
   appendStream,
   applyDecision,
   pushContextPoint,
-  reconcilePending,
   rollbackTurn,
   emptyTurn,
   upsertApprovalPart,
@@ -16,7 +15,6 @@ import {
   upsertToolStarted,
 } from "./timelineHelpers";
 import { closeOpen, finalizeEntry, openTurn, prependOlderPage } from "./timelinePrepend";
-export { reconcilePending };
 import { markPreBlocked, recordStreamTiming } from "./timing";
 import type { Entry, Part, Timeline, TurnEntry, OrphanDecision } from "./types";
 
@@ -377,10 +375,10 @@ function finishTurn(
   ev: Extract<Event, { type: "turn_finished" }>,
 ): Timeline {
   const turn = openTurn(t);
+  // 已存在同 turnId 的历史回合（含 open === null 时）幂等返回，避免重复记账或误将时间线标旧。
   if (
-    turn?.turnId &&
-    turn.turnId !== ev.turn_id &&
-    t.entries.some((e) => e.kind === "turn" && e.turnId === ev.turn_id)
+    ev.turn_id &&
+    t.entries.some((e) => e !== turn && e.kind === "turn" && e.turnId === ev.turn_id)
   )
     return t;
   if (env.seq > t.statsSeq) {
@@ -397,7 +395,7 @@ function finishTurn(
     }
     // 已加载会话收到无匹配进行中回合的正常 TurnFinished，说明此前漏掉了回合事件，标脏触发静默对账自愈。
     if (t.loaded && !ev.interrupted) {
-      return { ...t, loaded: false, userPending: false };
+      return { ...t, loaded: false, loadingMore: false, userPending: false };
     }
     return t;
   }

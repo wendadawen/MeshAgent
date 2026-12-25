@@ -96,12 +96,12 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   height: 28px;
-  padding: 0 11px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  box-shadow: inset 0 0 0 1px var(--color-line);
+  padding: 0 6px;
+  border-radius: var(--radius-md);
+  background: transparent;
+  box-shadow: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
@@ -111,17 +111,42 @@
 }
 
 .ctxOn {
-  background: var(--color-active);
+  background: var(--color-hover);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .ctx:hover {
-    background: var(--color-active);
+    background: var(--color-hover);
   }
 }
 
-.ctxBar {
-  display: flex;
+.ctxRing {
+  flex: none;
+}
+
+.ctxRingTrack {
+  fill: none;
+  stroke: var(--color-line-strong);
+  stroke-width: 1.6;
+}
+
+.ctxRingFill {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.ctxRingIdle {
+  color: var(--color-text-3);
+}
+
+.ctxRingWarn {
+  color: var(--color-warn-fg);
+}
+
+.ctxRingErr {
+  color: var(--color-err-fg);
 }
 
 .triagePill {
@@ -131,22 +156,23 @@
   align-items: center;
   justify-content: center;
   padding: 0;
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-md);
   background: transparent;
-  transition: opacity 0.14s var(--ease-spring);
 }
 
 .triageChip {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 5px;
   height: 26px;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-full);
+  padding: 0 6px;
+  border-radius: var(--radius-md);
+  background: transparent;
   font-size: var(--fs-2xs);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: background-color 0.14s var(--ease-spring);
 }
 
 .triageDot {
@@ -158,23 +184,20 @@
 }
 
 .triageWait {
-  background: var(--color-warn-soft);
   color: var(--color-warn-fg);
 }
 
 .triageErr {
-  background: var(--color-err-soft);
   color: var(--color-err-fg);
 }
 
 .triageUnread {
-  background: var(--color-accent-soft);
   color: var(--color-accent);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .triagePill:hover {
-    opacity: 0.86;
+  .triagePill:hover .triageChip {
+    background: var(--color-hover);
   }
 }
 
@@ -183,94 +206,8 @@
   padding: 10px 14px 12px;
 }
 
-.uh {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 28px;
-  padding: 4px 2px;
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-4);
-}
-
-.ur {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-height: 26px;
-  padding: 2px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.ur > span:first-child {
-  flex: none;
-  white-space: nowrap;
-}
-
-.ur b {
-  min-width: 0;
-  overflow: hidden;
-  font-weight: 500;
-  color: var(--color-text);
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mono {
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-}
-
-.meter {
-  margin: 2px 2px 6px;
-}
-
-.upath {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 220px;
-  margin-right: -6px;
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .upath:hover {
-    background: var(--color-hover);
-  }
-}
-
-.upath span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.upath svg {
-  color: var(--color-text-4);
-}
-
-.procAct {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-}
-
 @container (max-width: 620px) {
-  .path,
-  .ctxBar {
+  .path {
     display: none;
   }
 }
@@ -298,20 +235,27 @@
     gap: 4px;
   }
 
+  .triagePill {
+    margin-left: -4px;
+  }
+
   .triageChip {
-    gap: var(--space-2);
-    height: 30px;
-    padding: 0 10px;
+    gap: 4px;
+    height: 28px;
+    padding: 0 4px 0 2px;
+    background: transparent;
+    font-family: var(--font-mono);
     font-size: var(--fs-sm);
+    font-weight: 600;
   }
 
   .ctx {
     gap: 5px;
-    height: 32px;
-    padding: 0 11px;
-    border-radius: var(--radius-full);
-    background: var(--color-surface-sub);
-    box-shadow: inset 0 0 0 1px var(--color-line);
+    height: 30px;
+    padding: 0 6px;
+    border-radius: var(--radius-md);
+    background: transparent;
+    box-shadow: none;
     font-size: var(--fs-sm);
     font-weight: 500;
   }
@@ -333,22 +277,14 @@
     font-weight: 600;
   }
 
-  .path,
-  .ctxBar,
-  .uhTitle,
-  .uhOnlyTitle {
+  .path {
     display: none;
   }
 
-  .uh {
-    justify-content: flex-end;
-  }
-
+  /* 窄屏移动端 Popover(mobileSheet) 已统一留出安全区底距，此处不再叠加 env(safe-area-inset-bottom)。 */
   .info {
     width: 100%;
     max-width: 100%;
-    padding-top: 0;
-    padding-inline: 0;
-    padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+    padding: 0;
   }
 }

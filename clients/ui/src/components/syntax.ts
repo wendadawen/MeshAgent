@@ -31,6 +31,7 @@ import vhdl from "highlight.js/lib/languages/vhdl";
 import vim from "highlight.js/lib/languages/vim";
 import x86asm from "highlight.js/lib/languages/x86asm";
 import { common, createLowlight, type LanguageFn } from "lowlight";
+import { SYNTAX_ALIASES } from "./syntaxVocab";
 
 export const SYNTAX_LANGUAGES: Record<string, LanguageFn> = {
   ...common,
@@ -64,81 +65,6 @@ export const SYNTAX_LANGUAGES: Record<string, LanguageFn> = {
   vhdl,
   vim,
   x86asm,
-};
-
-/** 供文件预览与 Markdown 代码块共用的方言别名映射（覆盖 XPU/CUDA/HIP/Metal/Triton/MLIR/PTX/TOML 等）。 */
-export const SYNTAX_ALIASES: Record<string, string[]> = {
-  cpp: [
-    "xpu",
-    "xh",
-    "cuda",
-    "cu",
-    "cuh",
-    "hip",
-    "opencl",
-    "cl",
-    "metal",
-    "sycl",
-    "npu",
-    "mlu",
-    "kpu",
-    "ascend",
-    "mm",
-    "cxx",
-    "hxx",
-    "hh",
-    "ipp",
-    "tpp",
-    "inl",
-    "ixx",
-    "cppm",
-  ],
-  python: [
-    "triton",
-    "mojo",
-    "cython",
-    "pyx",
-    "pxd",
-    "pyi",
-    "pyw",
-    "bzl",
-    "bazel",
-    "star",
-    "starlark",
-  ],
-  glsl: ["wgsl", "hlsl", "vert", "frag", "comp", "geom", "tesc", "tese", "shader"],
-  llvm: ["mlir", "tablegen", "td", "ll"],
-  x86asm: ["ptx", "asm", "nasm", "s"],
-  armasm: ["arm", "aarch64"],
-  ini: ["toml", "cfg", "conf", "editorconfig", "gitconfig", "hcl", "tf", "tfvars"],
-  json: ["jsonc", "json5", "jsonl", "ndjson", "webmanifest"],
-  xml: [
-    "vue",
-    "svelte",
-    "astro",
-    "plist",
-    "xaml",
-    "xhtml",
-    "svg",
-    "csproj",
-    "fsproj",
-    "vbproj",
-    "props",
-    "targets",
-    "pom",
-  ],
-  bash: ["zsh", "fish", "ksh", "csh", "dotenv", "env"],
-  dockerfile: ["containerfile"],
-  makefile: ["just", "justfile", "mk", "mak", "ninja"],
-  protobuf: ["proto"],
-  verilog: ["systemverilog", "sv", "svh"],
-  vhdl: ["vhd"],
-  latex: ["tex", "sty", "cls", "bib"],
-  powershell: ["ps1", "psm1", "psd1", "pwsh"],
-  dos: ["bat", "cmd"],
-  rust: ["zig"],
-  javascript: ["mjs", "cjs", "jsx", "sol"],
-  typescript: ["mts", "cts", "tsx"],
 };
 
 export const syntaxLowlight = createLowlight(SYNTAX_LANGUAGES);

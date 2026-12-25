@@ -5,10 +5,10 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { errorText } from "../../state/errors";
-import { baseName, homePath } from "../../state/format";
+import { baseName, homePath } from "../../lib/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
-import { FilterInput } from "../workspace/FilterInput";
+import { FilterInput } from "../../components/FilterInput";
 import layout from "../../components/layout.module.css";
 import styles from "./Dialogs.module.css";
 
@@ -37,43 +37,47 @@ export function DirPicker(props: {
   const reqIdRef = useRef(0);
   const crumbRef = useRef<HTMLSpanElement | null>(null);
   const lastPathRef = useRef<string | null>(props.initial);
+  const pendingTargetRef = useRef<{ path: string | null; initial: boolean } | null>(null);
   const didInitRef = useRef(false);
   const prevScopeRef = useRef({ hubId, initial: props.initial });
   const listingRef = useRef<DirListing | null>(listing);
   listingRef.current = listing;
-  const errorRef = useRef<string | null>(error);
-  errorRef.current = error;
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
-  const enter = useCallback(
-    async function load(path: string | null, initial = false): Promise<void> {
-      // 离线时不发起请求，也不清空当前已选目录以免打断用户草稿。
-      if (!connectedRef.current) return;
-      lastPathRef.current = path;
-      const reqId = ++reqIdRef.current;
-      // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
-      onChange(null);
-      setFilter("");
-      setError(null);
-      setLoading(true);
-      try {
-        const next = await listDirs(path);
-        if (reqId !== reqIdRef.current) return;
-        setListing(next);
-        if (path && !next.selection_error) {
-          onChange(next.current);
-        }
-      } catch (err) {
-        if (reqId !== reqIdRef.current) return;
-        if (initial && path) return load(null);
-        setError(errorText(err));
-      } finally {
-        if (reqId === reqIdRef.current) setLoading(false);
+  const enter = useCallback(async function load(
+    path: string | null,
+    initial = false,
+  ): Promise<void> {
+    // 离线时不发起请求，也不清空当前已选目录以免打断用户草稿。
+    if (!connectedRef.current) return;
+    lastPathRef.current = path;
+    pendingTargetRef.current = { path, initial };
+    const reqId = ++reqIdRef.current;
+    // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
+    onChangeRef.current(null);
+    setFilter("");
+    setError(null);
+    setLoading(true);
+    try {
+      const next = await listDirs(path);
+      if (reqId !== reqIdRef.current) return;
+      pendingTargetRef.current = null;
+      setListing(next);
+      if (path && !next.selection_error) {
+        onChangeRef.current(next.current);
       }
-    },
-    [onChange],
-  );
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      if (initial && path) return load(null);
+      pendingTargetRef.current = null;
+      setError(errorText(err));
+    } finally {
+      if (reqId === reqIdRef.current) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     const scopeChanged =
@@ -85,13 +89,14 @@ export function DirPicker(props: {
     if (scopeChanged) {
       reqIdRef.current += 1;
       lastPathRef.current = props.initial;
+      pendingTargetRef.current = null;
       setListing(null);
       setError(null);
       setLoading(false);
       if (connected) {
         void enter(props.initial, true);
       } else {
-        onChange(null);
+        onChangeRef.current(null);
       }
       return;
     }
@@ -100,10 +105,13 @@ export function DirPicker(props: {
       setLoading(false);
       return;
     }
-    if (!listingRef.current || errorRef.current !== null) {
+    const pending = pendingTargetRef.current;
+    if (pending) {
+      void enter(pending.path, pending.initial);
+    } else if (!listingRef.current) {
       void enter(lastPathRef.current, lastPathRef.current === props.initial);
     }
-  }, [enter, hubId, props.initial, connected, onChange]);
+  }, [enter, hubId, props.initial, connected]);
 
   useEffect(
     () => () => {
@@ -115,10 +123,23 @@ export function DirPicker(props: {
   const crumbs = useMemo(() => {
     if (!listing) return [];
     const cur = listing.current;
-    // 兼容 macOS (/Users/x)、Linux (/home/x) 与 Windows (C:\...) 路径面包屑。
+    // 兼容 macOS (/Users/x)、Linux (/home/x) 与 Windows (C:\Users\x / C:\...) 路径面包屑。
     const winRoot = cur.match(/^[A-Za-z]:[\\/]?/)?.[0];
     if (winRoot) {
       const sep = cur.includes("\\") ? "\\" : "/";
+      const winHome = cur.match(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i)?.[0];
+      if (winHome) {
+        let acc = winHome;
+        const parts = cur
+          .slice(winHome.length)
+          .split(/[\\/]+/)
+          .filter(Boolean)
+          .map((part) => {
+            acc = `${acc}${sep}${part}`;
+            return { label: part, path: acc };
+          });
+        return [{ label: "~", path: winHome }, ...parts];
+      }
       const rootPath = winRoot.endsWith(sep) ? winRoot : `${winRoot}${sep}`;
       let acc = rootPath.replace(/[\\/]+$/, "");
       const parts = cur

@@ -5,7 +5,6 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -23,12 +22,13 @@ import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { subscribeHostResume } from "../../state/connection";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
 import { usePrefs } from "../../state/prefs";
-import { sessionById, useActiveSession, useTimeline } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
+import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
-import { ChatSearchBar, findMatchingEntryKeys } from "./ChatSearchBar";
+import { ChatSearchBar, useChatSearchMatches } from "./ChatSearchBar";
 import { Collaboration } from "./Collaboration";
 import { DecisionDock } from "./DecisionDock";
 import { Flow } from "./Flow";
@@ -119,8 +119,6 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   );
 }
 
-const EMPTY_MATCHED_SET: ReadonlySet<string> = new Set();
-
 function ActiveChatView(props: {
   session: Session;
   narrow: boolean;
@@ -134,29 +132,15 @@ function ActiveChatView(props: {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [searchNavTick, setSearchNavTick] = useState(0);
-  // 仅在搜索栏展开时订阅时间线条目，并用 useDeferredValue 延后流式重扫，避免每帧阻塞主线程。
+  // 仅在搜索栏展开时订阅时间线条目，结合 useDeferredValue 与流式 250ms 节流避免每帧阻塞主线程。
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
   const deferredEntries = useDeferredValue(searchEntries);
   const deferredQuery = useDeferredValue(searchQuery);
-  const prevMatchRef = useRef<{ keys: string[]; set: ReadonlySet<string> }>({
-    keys: [],
-    set: EMPTY_MATCHED_SET,
-  });
-
-  const { matchedKeys, matchedSet } = useMemo(() => {
-    const nextKeys =
-      searchOpen && deferredEntries ? findMatchingEntryKeys(deferredEntries, deferredQuery) : [];
-    const prev = prevMatchRef.current;
-    if (
-      prev.keys.length === nextKeys.length &&
-      prev.keys.every((key, idx) => key === nextKeys[idx])
-    ) {
-      return { matchedKeys: prev.keys, matchedSet: prev.set };
-    }
-    const nextSet = nextKeys.length > 0 ? new Set(nextKeys) : EMPTY_MATCHED_SET;
-    prevMatchRef.current = { keys: nextKeys, set: nextSet };
-    return { matchedKeys: nextKeys, matchedSet: nextSet };
-  }, [searchOpen, deferredEntries, deferredQuery]);
+  const { matchedKeys, matchedSet } = useChatSearchMatches(
+    deferredEntries,
+    deferredQuery,
+    searchOpen,
+  );
   const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
   const activeMatchKey = matchedKeys[safeIdx] ?? null;
 
@@ -276,7 +260,6 @@ function ChatScroll(props: {
   const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
   const narrowView = useMesh((s) => s.narrowView);
   const prevNarrowViewRef = useRef(narrowView);
-  const visible = !props.narrow || narrowView !== "list";
   const pageActive = !props.narrow || narrowView === "chat";
 
   // 窄屏从当前可见对话返回会话列表（如系统返回手势）时主动消读，防止列表页残留未读绿点。
@@ -338,6 +321,7 @@ function ChatScroll(props: {
     away,
     fresh,
     onScroll,
+    loadEarlier: triggerLoadEarlier,
     jump,
     followOnSend,
   } = useChatScroll({
@@ -349,7 +333,7 @@ function ChatScroll(props: {
     loadingMore: timeline.loadingMore,
     loadEarlierFailed: timeline.loadEarlierFailed,
     connected,
-    visible,
+    visible: pageActive,
     narrow: props.narrow,
     memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
@@ -377,9 +361,11 @@ function ChatScroll(props: {
                 loaded={timeline.loaded}
                 loadError={loadError}
                 onRetryLoad={onRetryLoad}
+                connected={connected}
+                hasMore={timeline.hasMore}
+                onLoadEarlier={triggerLoadEarlier}
                 loadingMore={timeline.loadingMore}
                 loadEarlierFailed={timeline.loadEarlierFailed}
-                onRetryLoadEarlier={onLoadEarlier}
                 range={range}
                 topSpacerRef={topSpacerRef}
                 bottomSpacerRef={bottomSpacerRef}
@@ -387,7 +373,9 @@ function ChatScroll(props: {
                 activeMatchKey={props.activeMatchKey}
                 active={pageActive}
               />
-              {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
+              {!props.session.parent_id ? (
+                <Collaboration session={props.session} active={pageActive} />
+              ) : null}
             </div>
           </div>
         </div>

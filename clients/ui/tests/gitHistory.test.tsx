@@ -34,7 +34,7 @@ afterEach(() => {
 });
 
 it("列表以单行标题为主，完整展示长分支名不截断，分支经过其他提交时不断线，点击就地展开变更文件面板", async () => {
-  const longBranch = "personal/wendadawen/feature-qwen4-mtp-decode";
+  const longBranch = "feature/team/very-long-workspace-branch-name";
   const richHistory = [{ ...history[0]!, refs: [longBranch, "origin/main"] }, ...history.slice(1)];
   vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
     branch: longBranch,

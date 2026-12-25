@@ -3,7 +3,7 @@
 import { Icon, VendorMark } from "../../components/Icon";
 import { QuotaBuckets } from "../../components/QuotaBuckets";
 import { Button, Tag } from "../../components/controls";
-import { clock, formatResetIn, VENDOR_NAME } from "../../state/format";
+import { clock, formatResetIn, VENDOR_NAME } from "../../lib/format";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { useNow } from "../hooks";

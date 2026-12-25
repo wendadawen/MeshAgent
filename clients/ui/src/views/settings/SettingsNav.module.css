@@ -47,10 +47,7 @@
   white-space: nowrap;
 }
 
-.navGroup {
-  display: contents;
-}
-
+.navGroup,
 .navAboutGroup {
   display: contents;
 }
@@ -98,8 +95,6 @@
 @media (hover: hover) and (pointer: fine) {
   .navOn:hover {
     background: var(--color-active);
-    font-weight: 500;
-    color: var(--color-text);
   }
 }
 
@@ -167,13 +162,10 @@
   .top {
     gap: 8px;
     padding: 0 12px 0 8px;
-    background: var(--color-bg);
-    border-bottom: 1px solid var(--color-line);
   }
 
   .topTitle {
     font-size: var(--fs-lg);
-    font-weight: 600;
     letter-spacing: var(--ls-tight);
   }
 
@@ -187,7 +179,6 @@
   .navHead {
     padding: 16px 4px 6px;
     font-size: var(--fs-sm);
-    font-weight: 500;
     color: var(--color-text-3);
   }
 
@@ -215,7 +206,6 @@
   .navBtn {
     height: auto;
     min-height: 48px;
-    gap: 10px;
     padding: 12px 14px;
     border-radius: 0;
     font-size: var(--fs-body);
@@ -241,7 +231,6 @@
 
   .content {
     padding: 12px 16px 60px;
-    background: var(--color-bg-grouped);
   }
 
   .body .content,

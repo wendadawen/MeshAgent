@@ -6,7 +6,7 @@ import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
 import type { NewChatDraft } from "../../state/drafts";
-import { baseName, homePath, VENDOR_NAME } from "../../state/format";
+import { baseName, homePath, VENDOR_NAME } from "../../lib/format";
 import { listDirs } from "../../state/hubActions";
 import {
   filterVisibleModels,
@@ -55,10 +55,12 @@ export function NewChat(props: {
   const [pickerOpen, setPickerOpen] = useState(false);
   const dirRef = useRef<string | null>(dir);
   dirRef.current = dir;
-  const quickReqRef = useRef(0);
+  const dirReqRef = useRef(0);
 
   const commitDir = useCallback(
     (path: string) => {
+      dirReqRef.current += 1;
+      setValidatingDir(null);
       setPickerInitial(path);
       setDir(path);
       updateNewChat(key, { noDir: false, dir: path });
@@ -72,11 +74,12 @@ export function NewChat(props: {
       setValidatingDir(null);
       return;
     }
-    let stale = false;
+    const reqId = ++dirReqRef.current;
+    const expectedHub = hubId;
     setValidatingDir(initial);
     listDirs(initial)
       .then((next) => {
-        if (stale) return;
+        if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
         setValidatingDir(null);
         if (!next.selection_error) {
           commitDir(next.current);
@@ -86,19 +89,19 @@ export function NewChat(props: {
         }
       })
       .catch(() => {
-        if (stale) return;
+        if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
         setValidatingDir(null);
         setPickerInitial(null);
         updateNewChat(key, { noDir: true, dir: null });
       });
     return () => {
-      stale = true;
+      if (dirReqRef.current === reqId) dirReqRef.current += 1;
     };
   }, [noDir, connected, hubId, initial, pickerOpen, commitDir, key]);
 
   useEffect(
     () => () => {
-      quickReqRef.current += 1;
+      dirReqRef.current += 1;
     },
     [],
   );
@@ -158,12 +161,13 @@ export function NewChat(props: {
   const handleQuickDir = useCallback(
     async (targetPath: string) => {
       if (!connected) return;
-      const reqId = ++quickReqRef.current;
+      const reqId = ++dirReqRef.current;
+      const expectedHub = hubId;
       setPickerInitial(targetPath);
       setValidatingDir(targetPath);
       try {
         const next = await listDirs(targetPath);
-        if (reqId !== quickReqRef.current) return;
+        if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
         if (!next.selection_error) {
           commitDir(next.current);
         } else {
@@ -171,15 +175,17 @@ export function NewChat(props: {
           setPickerOpen(true);
         }
       } catch {
-        if (reqId !== quickReqRef.current) return;
+        if (dirReqRef.current !== reqId) return;
+        const cur = useMesh.getState();
+        if (cur.connection.state !== "connected" || cur.hubId !== expectedHub) return;
         setPickerInitial(null);
         setPickerDir(null);
         setPickerOpen(true);
       } finally {
-        if (reqId === quickReqRef.current) setValidatingDir(null);
+        if (dirReqRef.current === reqId) setValidatingDir(null);
       }
     },
-    [connected, commitDir],
+    [connected, hubId, commitDir],
   );
 
   const subtitle = choice
@@ -282,6 +288,8 @@ export function NewChat(props: {
               title={dir ?? "选择项目目录"}
               aria-expanded={pickerOpen}
               onClick={() => {
+                dirReqRef.current += 1;
+                setValidatingDir(null);
                 setPickerDir(dir);
                 setPickerOpen((v) => !v);
               }}
@@ -318,7 +326,7 @@ export function NewChat(props: {
                 }
                 aria-pressed={effectiveNoDir}
                 onClick={() => {
-                  quickReqRef.current += 1;
+                  dirReqRef.current += 1;
                   setValidatingDir(null);
                   updateNewChat(key, { noDir: true, dir: null });
                   setDir(null);

@@ -110,6 +110,13 @@
   font-size: var(--fs-sm);
 }
 
+.errorActs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 @media (pointer: coarse) {
   .closeBtn {
     min-width: var(--touch-target);

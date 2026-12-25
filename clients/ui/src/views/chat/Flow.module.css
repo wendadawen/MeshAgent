@@ -1,12 +1,9 @@
 .moreWrap {
-  position: absolute;
-  top: var(--space-1);
-  left: 50%;
-  z-index: 2;
   display: flex;
+  align-items: center;
   justify-content: center;
-  transform: translateX(-50%);
-  pointer-events: none;
+  min-height: 24px;
+  margin-bottom: var(--space-2);
 }
 
 /* 子项的外边距必须算入虚拟窗口实测高度，不能折叠到条目外。 */
@@ -28,6 +25,17 @@
   color: var(--color-text-4);
 }
 
+.moreBtn {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  transition: color 0.14s var(--ease);
+}
+
 .moreRetry {
   display: inline-flex;
   align-items: center;
@@ -37,7 +45,12 @@
   background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
   color: var(--color-err-fg);
-  pointer-events: auto;
+}
+
+.moreBtn:disabled,
+.moreRetry:disabled {
+  opacity: 0.45;
+  pointer-events: none;
 }
 
 .loadErr {
@@ -70,49 +83,10 @@
 .divider {
   width: fit-content;
   margin: var(--space-2) auto var(--space-5);
-  padding: 2px 10px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  text-align: center;
-}
-
-/* 用户消息到助手回复紧连，去掉 .umeta 空行占位。 */
-.user {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: var(--space-2);
-  margin-bottom: 16px;
-}
-
-.bubble {
-  max-width: 82%;
-  padding: 10px 16px;
-  border-radius: 20px 20px 6px 20px;
-  background: var(--color-bubble);
-  box-shadow:
-    var(--shadow-1),
-    inset 0 0 0 1px var(--color-line);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.umeta {
-  position: absolute;
-  top: calc(100% + 2px);
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  height: 18px;
-  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-4);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s var(--ease);
+  text-align: center;
 }
 
 .note {
@@ -312,122 +286,6 @@
   min-width: 0;
 }
 
-.footWrap {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  margin-top: var(--space-2);
-}
-
-.foot {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  min-height: 22px;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-}
-
-.footLatest {
-  opacity: 0.88;
-  transition: opacity 0.16s var(--ease);
-}
-
-.footQuiet {
-  opacity: 0.58;
-  transition: opacity 0.16s var(--ease);
-}
-
-.footLatest[data-open="true"],
-.footQuiet[data-open="true"] {
-  opacity: 1;
-}
-
-.footLive {
-  color: var(--color-text-3);
-}
-
-.footLiveText {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.footCopy {
-  flex: none;
-  margin-left: -4px;
-}
-
-.footAct {
-  flex: none;
-}
-
-.footErrTag {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-err-fg);
-  white-space: nowrap;
-}
-
-.errorDetail {
-  margin-top: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-left: 2px solid var(--color-err);
-  border-radius: var(--radius-xs);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  overflow-wrap: anywhere;
-}
-
-.errorDetail summary {
-  cursor: pointer;
-  color: var(--color-text-2);
-}
-
-.errorDetailBody {
-  margin-top: var(--space-1);
-  font-family: var(--font-mono);
-  line-height: 1.5;
-}
-
-.footErr {
-  flex-wrap: wrap;
-}
-
-.foot > .err {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--color-err-fg);
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.foot > .errOpen {
-  flex: 1 0 100%;
-  order: 3;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.run {
-  color: var(--color-accent);
-}
-
 .empty {
   display: flex;
   flex-direction: column;
@@ -462,43 +320,12 @@
 }
 
 @media (max-width: 959px) {
-  .bubble {
-    max-width: 88%;
-  }
-
   .turn > * + * {
     margin-top: var(--space-2);
-  }
-
-  .umeta,
-  .foot {
-    gap: var(--space-2);
-    min-height: 28px;
-    font-size: var(--fs-sm);
-  }
-
-  .foot > .err {
-    flex: 1 0 100%;
-    order: 3;
-    line-height: 1.45;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .umeta {
-    position: static;
-    margin-top: 2px;
-    opacity: 0.72;
-    pointer-events: auto;
-  }
-
-  .footQuiet,
-  .footLatest {
-    opacity: 0.72;
-  }
-
   .steps,
   button.thinkHead {
     position: relative;
@@ -510,6 +337,21 @@
     content: "";
     position: absolute;
     inset: -4px 0;
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .moreBtn,
+  .moreRetry {
+    position: relative;
+    min-height: 32px;
+  }
+
+  .moreBtn::before,
+  .moreRetry::before {
+    content: "";
+    position: absolute;
+    inset: -4px -8px;
   }
 }
 
@@ -533,25 +375,16 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .moreBtn:hover {
+    color: var(--color-text-2);
+  }
+
   .moreRetry:hover {
     background: var(--color-active);
   }
 
-  .user:hover .umeta,
-  .user:focus-within .umeta {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
   button.thinkHead:hover {
     color: var(--color-text-2);
-  }
-
-  .turn:hover .footQuiet,
-  .turn:focus-within .footQuiet,
-  .turn:hover .footLatest,
-  .turn:focus-within .footLatest {
-    opacity: 1;
   }
 
   .steps:hover {
@@ -564,11 +397,6 @@
   text-overflow: ellipsis;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
-}
-
-.steer {
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
 }
 
 @media (prefers-reduced-motion: reduce) {

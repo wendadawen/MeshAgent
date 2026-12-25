@@ -1,5 +1,6 @@
 // 仅缓存同一 Hub 的已加载时间线。挂起正文不参与提醒和控制状态的第二次结算。
 import type { EventEnvelope } from "../protocol";
+import { hasStreamBodyEvent, isSessionStreamWatched, isStreamBodyEventType } from "./streamWatch";
 import { foldEvents } from "./timeline";
 import type { Timeline } from "./types";
 
@@ -173,16 +174,108 @@ export function pruneTimelines(timelines: Timelines, activeId: string | null): T
   return next;
 }
 
-export function resumeTimeline(id: string, tl: Timeline): Timeline {
+/** 判断指定会话当前挂起缓冲中是否携带正文/工具流事件（用于判断恢复折叠后能否安全写入离线缓存）。 */
+export function hasPendingStreamBody(id: string): boolean {
+  const entry = recent.get(id);
+  return Boolean(entry && hasStreamBodyEvent(entry.pending));
+}
+
+/**
+ * 未确认态下检测真正可能漏正文/工具流的风险信号（不依赖全局单调 env.seq 连续性）：
+ * - 已有进行中回合（open !== null）期间收到无正文流的回合内控制事件；
+ * - 收到未经历完整正文流的 turn_finished / user_steered；
+ * - 收到属于进行中回合的 approval_requested / question_requested（无正文流且非后台首段纯控制）。
+ */
+function hasUnwatchedBodyGapRisk(
+  tl: Timeline,
+  events: readonly EventEnvelope[],
+  allowInitialTurnControl = false,
+): boolean {
+  let turnOpen = tl.open !== null;
+  let sawBodyInTurn = false;
+  let freshTurnInBatch = false;
+  for (const env of events) {
+    const type = env.event.type;
+    // 跳过不进入正文流的纯元事件，防止独立元事件批次在未确认态触发假阳性整段重拉风暴。
+    if (type === "session_updated" || type === "queue_updated" || type === "context_updated") {
+      continue;
+    }
+    if (isStreamBodyEventType(type)) {
+      turnOpen = true;
+      sawBodyInTurn = true;
+      freshTurnInBatch = false;
+      continue;
+    }
+    if (type === "turn_started") {
+      if (turnOpen && !sawBodyInTurn) return true;
+      turnOpen = true;
+      sawBodyInTurn = false;
+      freshTurnInBatch = true;
+      continue;
+    }
+    if (type === "turn_finished") {
+      if (!sawBodyInTurn) return true;
+      turnOpen = false;
+      sawBodyInTurn = false;
+      freshTurnInBatch = false;
+      continue;
+    }
+    if (type === "user_steered") {
+      if (!sawBodyInTurn) return true;
+      turnOpen = true;
+      continue;
+    }
+    if (type === "approval_requested" || type === "question_requested") {
+      if (sawBodyInTurn) {
+        turnOpen = true;
+        continue;
+      }
+      if (allowInitialTurnControl && freshTurnInBatch) continue;
+      return true;
+    }
+    if (turnOpen && !sawBodyInTurn) {
+      if (allowInitialTurnControl && freshTurnInBatch && decision(env)) continue;
+      return true;
+    }
+    if (type === "user_message") {
+      turnOpen = false;
+      sawBodyInTurn = false;
+      freshTurnInBatch = false;
+    }
+  }
+  return false;
+}
+
+function markEntryStale(entry: Usage, tl: Timeline): Timeline {
+  entry.pending = [];
+  entry.pendingBytes = 0;
+  entry.stale = true;
+  return { ...tl, loaded: false, loadingMore: false };
+}
+
+export function resumeTimeline(
+  id: string,
+  tl: Timeline,
+  allowInitialTurnControl = false,
+): Timeline {
   if (!tl.loaded) return tl;
   const entry = recent.get(id);
   if (!entry) return tl;
   // 超限后拒绝在有缺口的时间线上继续推进游标，保留原快照直至首页重载完成。
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
   if (!entry.pending.length) return tl;
-  const next = foldEvents(entry.pending, tl);
+  const fresh = entry.pending.filter((env) => env.seq > tl.lastSeq);
+  if (!fresh.length) {
+    entry.pending = [];
+    entry.pendingBytes = 0;
+    return tl;
+  }
+  if (!isSessionStreamWatched(id) && hasUnwatchedBodyGapRisk(tl, fresh, allowInitialTurnControl)) {
+    return markEntryStale(entry, tl);
+  }
+  const next = foldEvents(fresh, tl);
   if (next !== tl) {
-    entry.count += entry.pending.length;
+    entry.count += fresh.length;
     entry.bytes += entry.pendingBytes;
   }
   entry.pending = [];
@@ -219,11 +312,25 @@ export function applyTimelineBatch(
 ): Timeline {
   if (!tl.loaded) return tl;
   const entry = usage(id);
+  const watched = isSessionStreamWatched(id);
   if (visible) {
-    const base = resumeTimeline(id, tl);
-    if (entry.stale) return base;
-    const next = foldEvents(events, base);
-    if (next !== base) trackPage(id, events);
+    if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
+    const pendingFresh = entry.pending.filter((env) => env.seq > tl.lastSeq);
+    const minSeq = pendingFresh.at(-1)?.seq ?? tl.lastSeq;
+    const incomingFresh = events.filter((env) => env.seq > minSeq);
+    if (pendingFresh.length === 0 && incomingFresh.length === 0) {
+      entry.pending = [];
+      entry.pendingBytes = 0;
+      return tl;
+    }
+    const combined = pendingFresh.length > 0 ? [...pendingFresh, ...incomingFresh] : incomingFresh;
+    if (!watched && hasUnwatchedBodyGapRisk(tl, combined)) {
+      return markEntryStale(entry, tl);
+    }
+    entry.pending = [];
+    entry.pendingBytes = 0;
+    const next = foldEvents(combined, tl);
+    if (next !== tl) trackPage(id, combined);
     return next;
   }
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
@@ -240,6 +347,12 @@ export function applyTimelineBatch(
     entry.pending.push(env);
   }
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
-  if (events.some(decision) && entry.pending.every(controlOnly)) return resumeTimeline(id, tl);
+  if (events.some(decision) && entry.pending.every(controlOnly)) {
+    if (watched || !hasUnwatchedBodyGapRisk(tl, entry.pending, true)) {
+      return resumeTimeline(id, tl, true);
+    }
+    // 过滤受限态下存在漏正文风险：拒绝提前折叠推进 lastSeq，标旧等待切回权威重拉。
+    return markEntryStale(entry, tl);
+  }
   return tl;
 }

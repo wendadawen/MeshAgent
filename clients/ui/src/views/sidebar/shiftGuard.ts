@@ -1,4 +1,4 @@
-// 侧栏列表重排防误点位移锁：后台事件触发行换位或纵向跳动时，500ms 内抑制误击。
+// 侧栏列表重排防误点位移锁：后台重排或光标下插行时锁定 500ms，虚拟滚动平移不误锁可见行。
 
 export const SHIFT_GUARD_MS = 500;
 const DEFAULT_MIN_SHIFT_PX = 12;
@@ -32,7 +32,7 @@ interface SidebarShiftGuardOptions {
 }
 
 interface SidebarShiftGuard {
-  /** 记录最新渲染的可见行顺序与纵向偏移；非用户触发且发生位移的行锁定 500ms。 */
+  /** 记录最新渲染的可见行顺序与纵向偏移；非用户触发且发生位移或光标下插行时锁定 500ms。 */
   record: (entries: readonly ShiftGuardEntry[], userInitiated?: boolean) => void;
   /** 判断指定行当前是否处于位移防误点锁定期内。 */
   isLocked: (id: string) => boolean;
@@ -42,6 +42,24 @@ interface SidebarShiftGuard {
   clearLocks: () => void;
   /** 清空快照与锁定。 */
   reset: () => void;
+}
+
+function hasRealLayoutCoords(
+  prev: ReadonlyMap<string, { index: number; top: number }>,
+  entries: readonly ShiftGuardEntry[],
+): boolean {
+  let first: number | null = null;
+  for (const { top } of prev.values()) {
+    if (top !== 0) return true;
+    if (first === null) first = top;
+    else if (top !== first) return true;
+  }
+  for (const entry of entries) {
+    if (entry.top !== 0) return true;
+    if (first === null) first = entry.top;
+    else if (entry.top !== first) return true;
+  }
+  return false;
 }
 
 export function createSidebarShiftGuard(options: SidebarShiftGuardOptions = {}): SidebarShiftGuard {
@@ -58,6 +76,16 @@ export function createSidebarShiftGuard(options: SidebarShiftGuardOptions = {}):
     }
   };
 
+  const checkLocked = (id: string): boolean => {
+    const until = lockedUntil.get(id);
+    if (until === undefined) return false;
+    if (now() >= until) {
+      lockedUntil.delete(id);
+      return false;
+    }
+    return true;
+  };
+
   return {
     record(entries, userInitiated = false) {
       const ts = now();
@@ -67,40 +95,78 @@ export function createSidebarShiftGuard(options: SidebarShiftGuardOptions = {}):
         const entry = entries[i]!;
         next.set(entry.id, { index: i, top: entry.top });
       }
-      if (userInitiated) {
-        lockedUntil.clear();
+      if (userInitiated || prev.size === 0) {
+        if (userInitiated) lockedUntil.clear();
         prev = next;
         return;
       }
+
+      const realCoords = hasRealLayoutCoords(prev, entries);
+      // 仅检查仍在窗口内的存活条目之间是否发生相对次序倒置，虚拟滚动整体平移切片不会误判换位。
+      const surviving: Array<{ id: string; oldIdx: number }> = [];
+      for (const entry of entries) {
+        const old = prev.get(entry.id);
+        if (old) surviving.push({ id: entry.id, oldIdx: old.index });
+      }
+      const orderInverted = new Set<string>();
+      let maxOldSeen = -1;
+      for (const item of surviving) {
+        if (item.oldIdx < maxOldSeen) orderInverted.add(item.id);
+        else maxOldSeen = item.oldIdx;
+      }
+      let minOldSeen = Number.POSITIVE_INFINITY;
+      for (let i = surviving.length - 1; i >= 0; i -= 1) {
+        const item = surviving[i]!;
+        if (item.oldIdx > minOldSeen) orderInverted.add(item.id);
+        else minOldSeen = item.oldIdx;
+      }
+
+      let anyExistingShifted = false;
+      const prevTops: number[] = [];
+      let minPrevTop = Number.POSITIVE_INFINITY;
+      let maxPrevTop = Number.NEGATIVE_INFINITY;
+      for (const { top } of prev.values()) {
+        prevTops.push(top);
+        if (top < minPrevTop) minPrevTop = top;
+        if (top > maxPrevTop) maxPrevTop = top;
+      }
+
       for (const [id, cur] of next) {
         const old = prev.get(id);
         if (!old) continue;
-        const shiftedPx = cur.top !== old.top && Math.abs(cur.top - old.top) >= minShiftPx;
-        const shiftedIndex = cur.index !== old.index;
-        if (shiftedPx || shiftedIndex) {
+        const shiftedPx =
+          realCoords && cur.top !== old.top && Math.abs(cur.top - old.top) >= minShiftPx;
+        if (shiftedPx || orderInverted.has(id)) {
+          lockedUntil.set(id, ts + lockMs);
+          anyExistingShifted = true;
+        }
+      }
+
+      // 锁定落入旧行坐标或挤压旧行的新插行，防止后台插入光标下方立即被误击；虚拟滚动窗外新挂载行不误锁。
+      for (const [id, cur] of next) {
+        if (prev.has(id)) continue;
+        if (realCoords) {
+          const overlapsOldSpot = prevTops.some((t) => Math.abs(cur.top - t) < minShiftPx);
+          const insideShiftedSpan =
+            anyExistingShifted &&
+            cur.top >= minPrevTop - minShiftPx &&
+            cur.top <= maxPrevTop + minShiftPx;
+          if (overlapsOldSpot || insideShiftedSpan) {
+            lockedUntil.set(id, ts + lockMs);
+          }
+        } else if (cur.index < prev.size) {
           lockedUntil.set(id, ts + lockMs);
         }
       }
+
       prev = next;
     },
     isLocked(id) {
-      const until = lockedUntil.get(id);
-      if (until === undefined) return false;
-      if (now() >= until) {
-        lockedUntil.delete(id);
-        return false;
-      }
-      return true;
+      return checkLocked(id);
     },
     shouldBlockClick(id, detail = 1) {
       if (detail === 0) return false;
-      const until = lockedUntil.get(id);
-      if (until === undefined) return false;
-      if (now() >= until) {
-        lockedUntil.delete(id);
-        return false;
-      }
-      return true;
+      return checkLocked(id);
     },
     clearLocks() {
       lockedUntil.clear();

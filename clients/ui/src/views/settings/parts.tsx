@@ -23,7 +23,7 @@ export const NETWORK_MODE_OPTIONS = [
   ["relay_only", "仅中继"],
 ] as const;
 
-export type NetworkModeKey = (typeof NETWORK_MODE_OPTIONS)[number][0];
+type NetworkModeKey = (typeof NETWORK_MODE_OPTIONS)[number][0];
 
 export const NETWORK_MODE_LABELS: Record<NetworkModeKey, string> = Object.fromEntries(
   NETWORK_MODE_OPTIONS,

@@ -1,7 +1,8 @@
 // 统一链接路由：普通网页与直接下载经安全校验后交由本机系统浏览器打开；本地文件直达「文件」标签页。
 
-import { isOnThisMachine, openExternalUrl } from "./connection";
-import { parseSafeHttpUrl } from "./format";
+import { isOnThisMachine } from "./localHub";
+import { openExternalUrl } from "./connection";
+import { parseSafeHttpUrl } from "../lib/format";
 import { toast, useMesh } from "./store";
 import { copyText, openWorkspaceFile } from "./ui";
 
@@ -27,34 +28,81 @@ function isPrivateV4(first: number, second: number): boolean {
     first === 0 ||
     first === 10 ||
     first === 127 ||
+    first >= 224 ||
+    (first === 100 && second >= 64 && second <= 127) ||
     (first === 169 && second === 254) ||
     (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168)
   );
 }
 
-/** `::ffff:` 仅在后面是私网或回环 IPv4 时视为本机地址。 */
-function mappedV4Local(host: string): boolean | null {
-  const dotted = /^\[::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\]$/i.exec(host);
-  if (dotted) {
-    const nums = [1, 2, 3, 4].map((i) => Number(dotted[i]));
-    if (nums.some((n) => n > 255)) return false;
-    return isPrivateV4(nums[0] ?? 0, nums[1] ?? 0);
+/** 解析方括号包裹的 IPv6 地址为 8 组 16 位整数（支持 :: 压缩与末段点分 IPv4）。 */
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.startsWith("[") || !host.endsWith("]")) return null;
+  let inner = host.slice(1, -1).split("%")[0] ?? "";
+  const v4Match = /:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(inner);
+  let v4Tail: number[] = [];
+  if (v4Match) {
+    const octets = [1, 2, 3, 4].map((i) => Number(v4Match[i]));
+    if (octets.some((n) => n > 255)) return null;
+    v4Tail = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
+    inner = inner.slice(0, v4Match.index);
   }
-  const hex = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(host);
-  if (!hex?.[1] || !hex[2]) return null;
-  const hi = Number.parseInt(hex[1], 16);
-  return isPrivateV4(hi >> 8, hi & 0xff);
+  const parts = inner.split("::");
+  if (parts.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const nums: number[] = [];
+    for (const seg of side.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return null;
+      nums.push(Number.parseInt(seg, 16));
+    }
+    return nums;
+  };
+  const left = parseSide(parts[0] ?? "");
+  const right = parts.length === 2 ? parseSide(parts[1] ?? "") : [];
+  if (!left || !right) return null;
+  const total = left.length + right.length + v4Tail.length;
+  if (parts.length === 1) return total === 8 ? [...left, ...v4Tail] : null;
+  if (total >= 8) return null;
+  return [...left, ...Array<number>(8 - total).fill(0), ...right, ...v4Tail];
+}
+
+/** 检测本地、内网及各类 IPv6 过渡地址（mapped / compatible / SIIT / NAT64 / 6to4 / Teredo）。 */
+function isLocalIpv6(g: number[]): boolean {
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = g;
+  const zeroHead5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (zeroHead5 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  if (zeroHead5 && (g5 === 0xffff || g5 === 0)) return isPrivateV4(g6 >> 8, g6 & 0xff);
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return isPrivateV4(g6 >> 8, g6 & 0xff);
+  }
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0x0001) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return isPrivateV4(g6 >> 8, g6 & 0xff);
+  }
+  if (g0 === 0x2002) return isPrivateV4(g1 >> 8, g1 & 0xff);
+  if (g0 === 0x2001 && g1 === 0) {
+    const clientHi = g6 ^ 0xffff;
+    return isPrivateV4(clientHi >> 8, clientHi & 0xff);
+  }
+  return (
+    (g0 & 0xfe00) === 0xfc00 ||
+    (g0 & 0xffc0) === 0xfe80 ||
+    (g0 & 0xffc0) === 0xfec0 ||
+    (g0 & 0xff00) === 0xff00
+  );
 }
 
 function hubLocalHost(hostname: string): boolean {
   const host = hostname.replace(/\.$/, "").toLowerCase();
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
     return true;
-  const mapped = mappedV4Local(host);
-  if (mapped !== null) return mapped;
-  if (/^\[(?:::\]|::1\]|f[cd]|fe[89ab])/.test(host)) return true;
-  if (!host.includes(".") && !host.startsWith("[")) return true;
+  if (host.startsWith("[")) {
+    const groups = parseIpv6Groups(host);
+    return groups ? isLocalIpv6(groups) : true;
+  }
+  if (!host.includes(".")) return true;
   const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
   if (!ip) return false;
   return isPrivateV4(Number(ip[1]), Number(ip[2]));
@@ -85,24 +133,53 @@ export function normalizeRelativePath(parts: string[]): string | null {
   return stack.length > 0 ? stack.join("/") : null;
 }
 
-/** 判断路径是否为宿主机绝对路径或 `~/` 主目录路径。 */
+/** 去除目录尾部多余斜杠，同时保留 Unix 根目录 `/`、`~/` 主目录根与 Windows 盘符根 `C:/`。 */
+function trimTrailingDirSlashes(dir: string): string {
+  const norm = dir.replace(/\\/g, "/").trim();
+  if (norm === "/") return "/";
+  if (/^~\/+$/.test(norm)) return "~/";
+  if (/^[a-zA-Z]:\/+$/.test(norm)) return `${norm.slice(0, 2)}/`;
+  return norm.replace(/\/+$/, "");
+}
+
+/** 判断路径是否为宿主机绝对路径或 `~/` 主目录路径（拦截协议相对路径 `//host` 与 Windows UNC `\\host`）。 */
 export function isAbsoluteFilePath(path: string): boolean {
-  const s = path.trim();
+  const s = path.replace(/\\/g, "/").trim();
+  if (s.startsWith("//")) return false;
   return s.startsWith("/") || s.startsWith("~/") || /^[a-zA-Z]:\//.test(s);
 }
 
-/** 将相对路径（允许 `../` 向上跳出）基于宿主机绝对目录解析为规范化绝对路径。 */
+function splitAbsoluteBase(absNorm: string): { prefix: string; body: string } {
+  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(absNorm);
+  if (driveMatch) return { prefix: `${driveMatch[1]!}/`, body: driveMatch[2]! };
+  if (absNorm.startsWith("~/")) return { prefix: "~/", body: absNorm.slice(2) };
+  return { prefix: "/", body: absNorm.slice(1) };
+}
+
+/** 规范化绝对/主目录路径并拦截越出 `/`、`~/` 或盘符根的 `..` 逃逸。 */
+function normalizeAbsoluteFilePath(rawPath: string): string | null {
+  const norm = rawPath.replace(/\\/g, "/").trim();
+  if (!isAbsoluteFilePath(norm)) return null;
+  const { prefix, body } = splitAbsoluteBase(norm);
+  const resolved = normalizeRelativePath(body ? body.split("/") : []);
+  return resolved ? `${prefix}${resolved}` : null;
+}
+
+/** 将相对路径（允许 `../` 向上跳出，拒绝绝对路径与 Windows 盘符相对路径）基于宿主机绝对目录解析为规范化绝对路径。 */
 export function resolveRelativeFromDir(relPath: string, absDir: string): string | null {
-  const baseNorm = absDir.replace(/\\/g, "/").replace(/\/+$/, "").trim();
+  const baseNorm = trimTrailingDirSlashes(absDir);
   const cleaned = relPath.replace(/\\/g, "/").trim();
-  if (!cleaned || !baseNorm || !isAbsoluteFilePath(baseNorm)) return null;
-  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(baseNorm);
-  const prefix = driveMatch?.[1] ? `${driveMatch[1]}/` : baseNorm.startsWith("~/") ? "~/" : "/";
-  const body = driveMatch?.[2]
-    ? driveMatch[2]
-    : baseNorm.startsWith("~/")
-      ? baseNorm.slice(2)
-      : baseNorm.slice(1);
+  if (
+    !cleaned ||
+    cleaned.startsWith("//") ||
+    /^[a-zA-Z]:/.test(cleaned) ||
+    isAbsoluteFilePath(cleaned) ||
+    !baseNorm ||
+    !isAbsoluteFilePath(baseNorm)
+  ) {
+    return null;
+  }
+  const { prefix, body } = splitAbsoluteBase(baseNorm);
   const baseParts = body ? body.split("/") : [];
   const resolved = normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
   return resolved ? `${prefix}${resolved}` : null;
@@ -111,18 +188,17 @@ export function resolveRelativeFromDir(relPath: string, absDir: string): string 
 /** 解析已完成解码且已剥离查询/锚点的相对路径（不再二次拆 `[?#]`，保留字面 `#`/`?` 文件名）。 */
 function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string): string | null {
   const cleaned = decodedPath.replace(/\\/g, "/").trim();
-  if (!cleaned || isAbsoluteFilePath(cleaned)) {
+  if (
+    !cleaned ||
+    cleaned.startsWith("//") ||
+    /^[a-zA-Z]:/.test(cleaned) ||
+    isAbsoluteFilePath(cleaned)
+  ) {
     return null;
   }
   const baseNorm = baseFilePath?.replace(/\\/g, "/").trim() ?? "";
   if (baseNorm && isAbsoluteFilePath(baseNorm)) {
-    const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(baseNorm);
-    const prefix = driveMatch?.[1] ? `${driveMatch[1]}/` : baseNorm.startsWith("~/") ? "~/" : "/";
-    const body = driveMatch?.[2]
-      ? driveMatch[2]
-      : baseNorm.startsWith("~/")
-        ? baseNorm.slice(2)
-        : baseNorm.slice(1);
+    const { prefix, body } = splitAbsoluteBase(baseNorm);
     const dirParts = body.split("/").slice(0, -1);
     const resolved = normalizeRelativePath([...dirParts, ...cleaned.split("/")]);
     return resolved ? `${prefix}${resolved}` : null;
@@ -131,20 +207,12 @@ function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string):
   return normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
 }
 
-/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径（外部绝对基路径下则解析为绝对路径）。 */
-export function resolveRelativeWorkspacePath(
-  rawPath: string,
-  baseFilePath?: string,
-): string | null {
-  const decoded = safeDecode(rawPath.split(/[?#]/)[0] ?? "");
-  if (decoded === null) return null;
-  return resolveDecodedRelativePath(decoded, baseFilePath);
-}
-
 /** URL 的查询和片段必须在解码前剥离，保留文件名中的字面 #、? 与 %。 */
 function decodeLocalPath(text: string): string | null {
   if (!text || CONTROL_CHAR_RE.test(text)) return null;
+  let isFileUrl = false;
   if (/^file:/i.test(text)) {
+    isFileUrl = true;
     let parsed: URL;
     try {
       parsed = new URL(text);
@@ -154,18 +222,26 @@ function decodeLocalPath(text: string): string | null {
     const host = parsed.hostname.toLowerCase();
     if (host && host !== "localhost") return null;
     text = parsed.pathname;
-    if (/^\/[a-zA-Z]:\//.test(text)) text = text.slice(1);
   }
 
   const decodedPath = safeDecode(text);
   if (decodedPath === null) return null;
-  return decodedPath.replace(/\\/g, "/");
+  let normalized = decodedPath.replace(/\\/g, "/");
+  // 在 safeDecode 之后剥离 file:// 产生的 Windows 盘符前导 `/`（兼容 file:///C%3A/a.ts）。
+  if (isFileUrl && /^\/[a-zA-Z]:\//.test(normalized)) {
+    normalized = normalized.slice(1);
+  }
+  // 拦截协议相对路径 `//host/path`、Windows UNC `\\host\share` 与盘符相对路径 `C:foo.txt`。
+  if (normalized.startsWith("//") || /^[a-zA-Z]:(?!\/)/.test(normalized)) return null;
+  return normalized;
 }
 
 export function resolveWorkspaceImageRef(src: string, baseFilePath?: string): string | null {
   const path = decodeLocalPath(src.trim().split(/[?#]/)[0] ?? "");
   if (!path) return null;
-  return isAbsoluteFilePath(path) ? path : resolveDecodedRelativePath(path, baseFilePath);
+  return isAbsoluteFilePath(path)
+    ? normalizeAbsoluteFilePath(path)
+    : resolveDecodedRelativePath(path, baseFilePath);
 }
 
 function parseFileTarget(rawHref: string): {
@@ -225,7 +301,13 @@ function parseFileTarget(rawHref: string): {
 /** 统一处理对话或 Markdown 文件预览中的任意链接点击。 */
 export function handleMarkdownLink(sessionId: string, rawHref: string, baseFilePath?: string) {
   const href = rawHref.trim();
-  if (!href || CONTROL_CHAR_RE.test(href) || DANGEROUS_SCHEME_RE.test(href)) return;
+  if (
+    !href ||
+    CONTROL_CHAR_RE.test(href) ||
+    DANGEROUS_SCHEME_RE.test(href) ||
+    /^(?:\/\/|\\\\)/.test(href)
+  )
+    return;
 
   // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
   if (href.startsWith("#")) return;
@@ -262,12 +344,18 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   if (!target.path) return;
 
   const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
-  const cwd = session?.cwd?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
+  const cwd = session?.cwd ? trimTrailingDirSlashes(session.cwd) : "";
+  const cwdPrefix = cwd ? (cwd.endsWith("/") ? cwd : `${cwd}/`) : "";
   const isAbs = isAbsoluteFilePath(target.path);
 
   if (isAbs) {
-    if (cwd && target.path.startsWith(`${cwd}/`)) {
-      const tail = target.path.slice(cwd.length + 1);
+    const normalizedAbs = normalizeAbsoluteFilePath(target.path);
+    if (!normalizedAbs) {
+      toast("文件路径无效", "alert", "", "error");
+      return;
+    }
+    if (cwdPrefix && normalizedAbs.startsWith(cwdPrefix)) {
+      const tail = normalizedAbs.slice(cwdPrefix.length);
       const rel = normalizeRelativePath(tail.split("/"));
       if (rel) {
         openWorkspaceFile(sessionId, rel, target.line, target.endLine);
@@ -280,7 +368,7 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
       }
     }
     // 项目外绝对路径直交 Hub 敏感凭据校验后只读预览。
-    openWorkspaceFile(sessionId, target.path, target.line, target.endLine);
+    openWorkspaceFile(sessionId, normalizedAbs, target.line, target.endLine);
     return;
   }
 
@@ -295,12 +383,12 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     openWorkspaceFile(sessionId, resolved, target.line, target.endLine);
     return;
   }
-  // 相对路径含 `../` 跳出当前项目根时，基于当前会话工作目录还原为宿主机绝对路径交给 Hub 校验。
-  const baseDir =
-    baseFilePath && !hasAbsBase && cwd
-      ? `${cwd}/${baseFilePath.replace(/\\/g, "/").split("/").slice(0, -1).join("/")}`.replace(
-          /\/+$/,
-          "",
+  // 相对路径含 `../` 跳出当前项目根时，仅对项目内相对基路径基于 cwd 还原；绝对基路径越界绝不回退 cwd。
+  const baseDir = hasAbsBase
+    ? ""
+    : baseFilePath && cwd
+      ? trimTrailingDirSlashes(
+          `${cwdPrefix}${baseFilePath.replace(/\\/g, "/").split("/").slice(0, -1).join("/")}`,
         )
       : cwd;
   const externalAbs = baseDir ? resolveRelativeFromDir(target.path, baseDir) : null;

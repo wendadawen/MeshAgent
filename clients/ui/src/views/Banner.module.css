@@ -16,7 +16,7 @@
 
 .warn {
   background: var(--color-warn-soft);
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .accent {
@@ -56,6 +56,6 @@
 }
 
 .confirmNote {
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
   font-weight: 500;
 }

@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Event, EventEnvelope, TurnInference, TurnUsage } from "../src/protocol";
-import { compactDuration } from "../src/state/format";
+import { compactDuration } from "../src/lib/format";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { addUsage } from "../src/state/timelineHelpers";
 import {
@@ -83,8 +83,10 @@ describe("turn timing", () => {
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const strip = screen.getByRole("group", { name: "本轮性能摘要" });
     expect(strip.textContent).toContain("4m14s");
-    // 展示距完成相对时间，但不出现「完成于」「用时」「TPOT」等啰嗦前缀
-    expect(strip.textContent).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
+    // 展示紧凑相对时间符号，完整相对与绝对时间保留于 aria-label，无「完成于」「用时」「TPOT」等啰嗦前缀
+    expect(strip.textContent).toMatch(/(<1m|\d+(m|h|d|mo))/);
+    const timeEl = container.querySelector("[data-turn-time]");
+    expect(timeEl?.getAttribute("aria-label")).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
     expect(strip.textContent).toContain("claude-4");
     expect(strip.textContent).toContain("TTFT");
     expect(strip.textContent).toContain("600ms");

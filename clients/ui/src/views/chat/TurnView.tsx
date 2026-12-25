@@ -8,11 +8,11 @@ import {
   ToolCard,
   ToolGroup,
   computeFade,
-  toolSummary,
   type FadeState,
   type ToolGroupItem,
 } from "../../components/ToolCard";
-import { compactDuration, tick, toolDuration } from "../../state/format";
+import { toolSummary } from "../../components/toolMeta";
+import { tick, toolDuration } from "../../lib/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
@@ -138,10 +138,12 @@ export const TurnView = memo(function TurnView(props: {
     [foldable, turn.parts],
   );
   const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
-  const stepMeta = useMemo(() => {
-    const dur = turn.durationMs !== null ? `已耗时 ${compactDuration(turn.durationMs)}` : null;
-    return [dur, summary?.breakdown].filter(Boolean).join(" · ");
-  }, [turn.durationMs, summary]);
+  const stepTitle = useMemo(() => {
+    if (tools.length === 0) return null;
+    const failed = tools.filter((t) => t.ok === false).length;
+    return failed > 0 ? `${tools.length} 项操作 · ${failed} 失败` : `${tools.length} 项操作`;
+  }, [tools]);
+  const stepMeta = summary?.breakdown ?? "";
 
   const stepParts = useMemo(
     () =>
@@ -185,7 +187,7 @@ export const TurnView = memo(function TurnView(props: {
   }, []);
 
   return (
-    <article className={styles.turn} data-turn-id={turn.turnId || undefined}>
+    <article className={styles.turn} data-turn-card="" data-turn-id={turn.turnId || undefined}>
       {turn.parts.length === 0 && live ? (
         <div className={styles.waiting}>
           <Icon name="spark" size={14} className={styles.thinkSpin} />
@@ -197,7 +199,7 @@ export const TurnView = memo(function TurnView(props: {
           type="button"
           className={styles.steps}
           aria-expanded={expanded}
-          aria-label={[expanded ? "收起执行过程" : "查看执行过程", summary?.title]
+          aria-label={[expanded ? "收起执行过程" : "查看执行过程", stepTitle]
             .filter(Boolean)
             .join(" · ")}
           onClick={(e) => {
@@ -206,7 +208,7 @@ export const TurnView = memo(function TurnView(props: {
           }}
         >
           <Icon name={expanded ? "chevD" : "chevR"} size={13} />
-          <span>{expanded ? "收起执行过程" : (summary?.title ?? "查看执行过程")}</span>
+          <span>{expanded ? "收起执行过程" : (stepTitle ?? "查看执行过程")}</span>
           {stepMeta && !expanded ? <span className={styles.stepsMeta}>{stepMeta}</span> : null}
         </button>
       ) : null}
@@ -404,7 +406,8 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
   );
 });
 
-const LIVE_THINK_WINDOW_CHARS = 1800;
+// 限制在 Markdown 增量分块阈值（320）内，实时滑窗直接走单块 light 渲染，彻底避免 60fps 重复分块与冲刷全局缓存。
+const LIVE_THINK_WINDOW_CHARS = 318;
 
 function tailWindow(text: string): string {
   if (text.length <= LIVE_THINK_WINDOW_CHARS) return text;
@@ -441,7 +444,7 @@ const Thinking = memo(function Thinking(props: {
           <div className={styles.thinkLiveWrap}>
             <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
               <div className={styles.thinkMd}>
-                <Markdown text={liveTail} onCopy={writeClipboard} />
+                <Markdown text={liveTail} streaming onCopy={writeClipboard} />
               </div>
             </div>
           </div>

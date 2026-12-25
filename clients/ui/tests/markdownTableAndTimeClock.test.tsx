@@ -4,8 +4,15 @@ import { createRef } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "../src/components/Markdown";
-import * as format from "../src/state/format";
-import { dayLabel, nextDayLabelDelayMs, nextRelAgoDelayMs, relAgo } from "../src/state/format";
+import * as format from "../src/lib/format";
+import {
+  dayLabel,
+  nextDayLabelDelayMs,
+  nextRelAgoDelayMs,
+  nextRelCompactDelayMs,
+  relAgo,
+  relCompact,
+} from "../src/lib/format";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import * as timelineHelpers from "../src/state/timelineHelpers";
 import type { TurnEntry } from "../src/state/types";
@@ -23,10 +30,10 @@ afterEach(() => {
 describe("Markdown 宽表结构与横滑边缘提示", () => {
   it("渲染带外框容器的 GFM 表格并在溢出横滑时切换左右边缘提示", () => {
     const md = [
-      "| 模块 | LUT | FF | BRAM | URAM |",
+      "| 组件 | P50 | P95 | QPS | 内存 |",
       "| :--- | ---: | ---: | ---: | ---: |",
-      "| 专题 3：16 路满速 `FP32` 向量 | 12,480 | 18,920 | 24 | 4 |",
-      "| 新版单核总计 | 42,100 | 58,400 | 64 | 16 |",
+      "| 网关路由：16 并发 `HTTP/2` 池 | 12.4ms | 18.9ms | 24,000 | 128MB |",
+      "| 单节点汇总 | 42.1ms | 58.4ms | 64,000 | 512MB |",
     ].join("\n");
 
     const { container } = render(<Markdown text={md} />);
@@ -63,8 +70,8 @@ describe("Markdown 宽表结构与横滑边缘提示", () => {
 
     // 保留 GFM 列对齐属性与表内行内代码
     const headers = Array.from(container.querySelectorAll("th"));
-    expect(headers.map((h) => h.textContent)).toEqual(["模块", "LUT", "FF", "BRAM", "URAM"]);
-    expect(container.querySelector("td code")?.textContent).toBe("FP32");
+    expect(headers.map((h) => h.textContent)).toEqual(["组件", "P50", "P95", "QPS", "内存"]);
+    expect(container.querySelector("td code")?.textContent).toBe("HTTP/2");
   });
 
   it("支持 GFM 任务清单复选框与多段落引用渲染", () => {
@@ -105,9 +112,21 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
       const now = base + offset;
       const before = relAgo(base, now);
       const delay = nextRelAgoDelayMs(base, now);
-      expect(delay).toBeGreaterThanOrEqual(50);
-      expect(relAgo(base, now + delay)).not.toBe(before);
+      expect(delay).not.toBeNull();
+      expect(delay!).toBeGreaterThanOrEqual(50);
+      expect(relAgo(base, now + delay!)).not.toBe(before);
     }
+
+    for (const offset of [0, 60_000, 3_600_000, 86_400_000]) {
+      const now = base + offset;
+      const before = relCompact(base, now);
+      const delay = nextRelCompactDelayMs(base, now);
+      expect(delay).not.toBeNull();
+      expect(delay!).toBeGreaterThanOrEqual(50);
+      expect(relCompact(base, now + delay!)).not.toBe(before);
+    }
+    // 跨月延迟超过 32 位 setTimeout 上限，须封顶防溢出。
+    expect(nextRelCompactDelayMs(base, base + 30 * 86_400_000)).toBeLessThanOrEqual(2_147_483_647);
 
     // 今天/昨天分隔线只在本地次日零点跳变，两天前永不调度定时器
     const todayTs = new Date(2026, 5, 10, 9, 30, 0).getTime();
@@ -136,33 +155,36 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
 
     const { container, rerender } = render(<TurnFooter sessionId="s1" turn={turn} isLast active />);
     const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
-    expect(timeEl().textContent).toBe("刚刚 · 11s");
+    expect(timeEl().textContent).toBe("<1m · 11s");
+    expect(timeEl().querySelector("svg")).not.toBeNull();
+    expect(timeEl().getAttribute("title")).toBe(format.fullTime(base));
+    expect(timeEl().getAttribute("aria-label")).toContain(format.fullTime(base));
 
     act(() => {
-      vi.advanceTimersByTime(46_000);
+      vi.advanceTimersByTime(61_000);
     });
-    expect(timeEl().textContent).toBe("1 分钟前 · 11s");
+    expect(timeEl().textContent).toBe("1m · 11s");
 
     act(() => {
       vi.advanceTimersByTime(60 * 60_000);
     });
-    expect(timeEl().textContent).toBe("1 小时前 · 11s");
+    expect(timeEl().textContent).toBe("1h · 11s");
 
     act(() => {
       vi.advanceTimersByTime(3 * 60 * 60_000);
     });
-    expect(timeEl().textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4h · 11s");
 
-    // 切离屏 active=false 时冻结当前文案，绝不回跳到挂载时的「刚刚」
+    // 切离屏 active=false 时冻结当前文案，绝不回跳到挂载时的「<1m」
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active={false} />);
-    expect(timeEl().textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4h · 11s");
 
-    // 切回前台且时间已推进 1 小时时立刻校准为「5 小时前」
+    // 切回前台且时间已推进 1 小时时立刻校准为「5h」
     act(() => {
       vi.setSystemTime(base + 5 * 60 * 60_000 + 5_000);
     });
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active />);
-    expect(timeEl().textContent).toBe("5 小时前 · 11s");
+    expect(timeEl().textContent).toBe("5h · 11s");
   });
 
   it("时间跳变与无关会话元数据变更不触发 Flow 整条消息流重绘", () => {
@@ -210,15 +232,15 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     const initialReplyCalls = replySpy.mock.calls.length;
     const initialSliceCalls = sliceSpy.mock.calls.length;
     const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
-    expect(timeEl().textContent).toBe("刚刚 · 11s");
+    expect(timeEl().textContent).toBe("<1m · 11s");
 
-    // 推进 4 小时：相对时间从「刚刚」逐级跳变到「4 小时前」，仅叶节点文本更新，Flow / TurnView / TurnFooter 全程零重绘
-    for (const stepMs of [46_000, 60_000, 60 * 60_000, 3 * 60 * 60_000]) {
+    // 推进 4 小时：相对时间从「<1m」逐级跳变到「4h」，仅叶节点文本更新，Flow / TurnView / TurnFooter 全程零重绘
+    for (const stepMs of [61_000, 60_000, 60 * 60_000, 3 * 60 * 60_000]) {
       act(() => {
         vi.advanceTimersByTime(stepMs);
       });
     }
-    expect(timeEl().textContent).toBe("4 小时前 · 11s");
+    expect(timeEl().textContent).toBe("4h · 11s");
     expect(sliceSpy).toHaveBeenCalledTimes(initialSliceCalls);
     expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
     expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);

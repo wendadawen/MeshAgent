@@ -17,22 +17,22 @@ describe("VS Code 级语义语法高亮、跨行状态与缩进参考线", () =>
       '"""',
       "self.ignored_in_docstring = FakeClass()",
       '"""',
-      "class ModelRunner:",
-      "    def update_max_model_len(self, max_model_len: int) -> None:",
-      "        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)",
-      "        self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR",
-      "        set_offloader(create_offloader(self.vllm_config.offload_config))",
+      "class TaskRunner:",
+      "    def update_max_batch_size(self, max_batch_size: int) -> None:",
+      "        self.cache_state = CacheState(max_num_reqs=self.max_num_reqs)",
+      "        self.store_connector: StoreConnector = NO_OP_STORE_CONNECTOR",
+      "        set_offloader(create_offloader(self.runner_config.offload_config))",
       "",
       "    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:",
       "        tasks: list[SupportedTask] = []",
-      '        if self.model_config.runner_type == "generate":',
-      "            tasks.extend(self.model_state.get_supported_generation_tasks())",
+      '        if self.runner_config.runner_type == "batch":',
+      "            tasks.extend(self.runner_state.get_supported_batch_tasks())",
     ].join("\n");
 
     const view = render(
       <FilePreviewPane
         sessionId="s-py"
-        file={makeFile("vllm/v1/worker/gpu/model_runner.py", py)}
+        file={makeFile("src/engine/runner.py", py)}
         onBack={() => {}}
         onRefresh={() => {}}
       />,
@@ -49,18 +49,18 @@ describe("VS Code 级语义语法高亮、跨行状态与缩进参考线", () =>
       Array.from(view.container.querySelectorAll(selector)).map((el) => el.textContent);
 
     expect(texts(".syn-self")).toContain("self");
-    expect(texts(".syn-param")).toContain("max_model_len");
+    expect(texts(".syn-param")).toContain("max_batch_size");
     expect(texts(".syn-param")).toContain("max_num_reqs");
     expect(texts(".syn-type")).toEqual(
-      expect.arrayContaining(["LoraState", "KVConnector", "SupportedTask"]),
+      expect.arrayContaining(["CacheState", "StoreConnector", "SupportedTask"]),
     );
-    expect(texts(".syn-const")).toContain("NO_OP_KV_CONNECTOR");
+    expect(texts(".syn-const")).toContain("NO_OP_STORE_CONNECTOR");
     expect(texts(".syn-call")).toEqual(
       expect.arrayContaining([
         "set_offloader",
         "create_offloader",
         "extend",
-        "get_supported_generation_tasks",
+        "get_supported_batch_tasks",
       ]),
     );
 

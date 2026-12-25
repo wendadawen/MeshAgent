@@ -2,11 +2,8 @@
 
 import type { HubEntry } from "../../src/bridge/interface";
 import type { Command, EventEnvelope, Reply, Session } from "../../src/protocol";
-import type {
-  HubShellSnapshot,
-  OfflineCacheBackend,
-  TimelineSnapshot,
-} from "../../src/state/offlineCache";
+import type { HubShellSnapshot, TimelineSnapshot } from "../../src/state/offlineCacheCodec";
+import type { OfflineCacheBackend } from "../../src/state/offlineCacheIdb";
 import { testConnectedState, testHub } from "./bridge";
 import { deferred, testDetail, testEnvelope, testSession } from "./domain";
 import { createMultiHubHarness } from "./harness";

@@ -2,7 +2,7 @@
 
 import type { SaveFileInput } from "../bridge/interface";
 import type { FileChunk } from "../protocol";
-import { base64ToBytes, isCanonicalBase64 } from "./bytes";
+import { base64ToBytes, isCanonicalBase64 } from "../lib/bytes";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
 import { errorLine, fail, reportError } from "./errors";
 import { expectReply } from "./rpc";

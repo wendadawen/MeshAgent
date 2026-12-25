@@ -4,7 +4,7 @@ import { createContext, memo, useCallback, useContext, useEffect, useRef, useSta
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../state/format";
+import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../lib/format";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
@@ -168,6 +168,7 @@ export const SessionRow = memo(function SessionRow(props: {
       <button
         type="button"
         className={styles.rowMain}
+        data-row-main=""
         onClick={(e) => {
           if (props.onRowClickGuard?.(session.id, e.detail)) {
             e.preventDefault();

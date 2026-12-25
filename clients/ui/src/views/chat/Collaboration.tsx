@@ -1,74 +1,33 @@
-// 主对话协作区：紧凑极简卡片，默认聚焦当前活跃批次并自动收纳已结清历史，支持单项停止与跳转。
+// 主对话协作区与工作区协作页：默认聚焦当前活跃批次并自动收纳已结清历史，支持单项停止与跳转。
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Icon, VendorMark } from "../../components/Icon";
+import { Icon } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
-import { Button, IconButton, Tag } from "../../components/controls";
-import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
+import type { CollabChild } from "../../protocol";
 import { interrupt, selectSession } from "../../state/actions";
 import {
-  canInterruptChild,
-  childState,
-  collabTurnKey,
   EMPTY_COLLAB,
-  EMPTY_TURN_EVENTS,
   isCollabAllSettledAndHandled,
-  loadCollabTurnEvents,
   partitionCollabChildren,
-  refreshCollabIfDirty,
   summarizeCollab,
-  type ChildState,
-} from "../../state/collaboration";
-import { compactDuration, modelLabel } from "../../state/format";
-import { useModels, useSession } from "../../state/selectors";
+} from "../../state/collabModel";
+import { refreshCollabIfDirty } from "../../state/collabRefresh";
+import { useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import { foldEvents } from "../../state/timeline";
 import type { Session } from "../../state/types";
-import { useNow } from "../hooks";
-import { ReadOnlyEntry } from "./CollabTurnBody";
+import { ChildRow, resolveChildState } from "./CollabRows";
 import { releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
-const STATE_VIEW: Record<
-  ChildState | CollabTurnStatus,
-  [string, "active" | "ok" | "error" | "warn"]
-> = {
-  preparing: ["准备中", "active"],
-  running: ["进行中", "active"],
-  waiting: ["待处理", "warn"],
-  done: ["已完成", "ok"],
-  error: ["出错", "error"],
-  interrupted: ["已中断", "warn"],
-};
-
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
 
-/** 计算子会话展示耗时：活跃轮次显示实时运行时长，已结束显示末轮耗时。 */
-function childElapsedLabel(child: CollabChild, state: ChildState, now: number): string | null {
-  const lastTurn = child.turns.at(-1);
-  if (!lastTurn) return null;
-  if (state === "running" || state === "waiting" || state === "preparing") {
-    const start = lastTurn.created_at;
-    return start > 0 ? compactDuration(Math.max(0, now - start)) : null;
-  }
-  if (lastTurn.finished_at && lastTurn.finished_at >= lastTurn.created_at) {
-    return compactDuration(lastTurn.finished_at - lastTurn.created_at);
-  }
-  return null;
-}
-
-/** 提取子会话单行进展摘要或错误信息（优先暴露错误）。 */
-function childPreview(child: CollabChild): { text: string; isError: boolean } | null {
-  const lastTurn = child.turns.at(-1);
-  const err = lastTurn?.error?.trim();
-  if (err) return { text: err, isError: true };
-  const summary = lastTurn?.summary?.trim();
-  if (summary) return { text: summary, isError: false };
-  return null;
-}
-
 /** 协作列表交互态（主对话底部卡片与工作区协作页共用）：脏快照刷新、展开态、停止锁与跳转。 */
-function useCollabListState(session: Session, children: readonly CollabChild[], pageActive = true) {
+function useCollabListState(
+  session: Session,
+  children: readonly CollabChild[],
+  pageActive = true,
+  metadataOnly = false,
+) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
@@ -85,18 +44,19 @@ function useCollabListState(session: Session, children: readonly CollabChild[], 
       void refreshCollabIfDirty(session.id);
   }, [pageActive, connected, dirty, session.id, session.parent_id]);
 
-  const { active, history } = useMemo(() => partitionCollabChildren(children), [children]);
+  const { active, history } = useMemo(() => {
+    if (!metadataOnly) return partitionCollabChildren(children);
+    const act: CollabChild[] = [];
+    const hist: CollabChild[] = [];
+    for (const child of children) {
+      const st = resolveChildState(child, true);
+      if (st === "done") hist.push(child);
+      else act.push(child);
+    }
+    return { active: act, history: hist };
+  }, [children, metadataOnly]);
   const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
   const hasActiveBatch = active.length > 0;
-  const hasLiveChild = useMemo(
-    () =>
-      active.some((c) => {
-        const st = childState(c);
-        return st === "running" || st === "waiting" || st === "preparing";
-      }),
-    [active],
-  );
-  const liveNow = useNow(pageActive && hasLiveChild ? 1000 : null);
 
   const handleToggleChild = useCallback((childId: string) => {
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
@@ -123,12 +83,13 @@ function useCollabListState(session: Session, children: readonly CollabChild[], 
           hubId={hubId}
           parent={session}
           child={child}
+          metadataOnly={metadataOnly}
           open={Boolean(openChild[child.child_id])}
           openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
           stopping={stoppingChild.has(child.child_id)}
           canOpen={sessionIds.has(child.child_id)}
-          liveNow={liveNow}
+          pageActive={pageActive}
           onToggleChild={handleToggleChild}
           onToggleTurn={handleToggleTurn}
           onStopChild={handleStopChild}
@@ -148,20 +109,28 @@ function useCollabListState(session: Session, children: readonly CollabChild[], 
   };
 }
 
-export const Collaboration = memo(function Collaboration({ session }: { session: Session }) {
+export const Collaboration = memo(function Collaboration(props: {
+  session: Session;
+  active?: boolean;
+}) {
+  const { session } = props;
   const children = useMesh((s) =>
     session.parent_id ? EMPTY_COLLAB : (s.collabs[session.id] ?? EMPTY_COLLAB),
   );
   if (session.parent_id || children.length === 0) {
     return null;
   }
-  return <CollaborationPanel session={session} childrenList={children} />;
+  return <CollaborationPanel session={session} childrenList={children} active={props.active} />;
 });
 
-function CollaborationPanel(props: { session: Session; childrenList: readonly CollabChild[] }) {
+function CollaborationPanel(props: {
+  session: Session;
+  childrenList: readonly CollabChild[];
+  active?: boolean;
+}) {
   const { session, childrenList: children } = props;
   const [open, setOpen] = useState(false);
-  const ctrl = useCollabListState(session, children);
+  const ctrl = useCollabListState(session, children, props.active ?? true);
   const stats = useMemo(
     () => summarizeCollab(ctrl.hasActiveBatch ? ctrl.active : children),
     [ctrl.hasActiveBatch, ctrl.active, children],
@@ -284,10 +253,11 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
   const session = liveSession ?? props.session;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
   const sessions = useMesh((s) => s.sessions);
+  const metadataOnly = !(storedCollab && storedCollab.length > 0);
 
-  // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示避免空窗。
+  // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示（按真实状态展示，不误标准备中）。
   const children = useMemo<readonly CollabChild[]>(() => {
-    if (storedCollab && storedCollab.length > 0) return storedCollab;
+    if (!metadataOnly) return storedCollab;
     const direct = sessions.filter((s) => s.parent_id === session.id);
     if (direct.length === 0) return EMPTY_COLLAB;
     return direct.map((s) => ({
@@ -299,11 +269,18 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
       archived: s.archived,
       turns: [],
     }));
-  }, [storedCollab, sessions, session.id]);
+  }, [metadataOnly, storedCollab, sessions, session.id]);
 
-  const ctrl = useCollabListState(session, children, pageActive);
+  const ctrl = useCollabListState(session, children, pageActive, metadataOnly);
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
-  const stats = useMemo(() => summarizeCollab(children), [children]);
+  const stats = useMemo(() => {
+    if (!metadataOnly) return summarizeCollab(children);
+    let done = 0;
+    for (const child of children) {
+      if (resolveChildState(child, true) === "done") done += 1;
+    }
+    return { done, total: children.length };
+  }, [children, metadataOnly]);
 
   return (
     <div className={styles.paneWrap} aria-label="协作列表视图">
@@ -319,231 +296,5 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
         <CollabListBody ctrl={ctrl} primaryList={primaryList} emptyText="暂无协作" carded />
       </div>
     </div>
-  );
-});
-
-const ChildRow = memo(function ChildRow(props: {
-  hubId: string | null;
-  parent: Session;
-  child: CollabChild;
-  open: boolean;
-  openTurns: Readonly<Record<string, boolean>>;
-  connected: boolean;
-  stopping: boolean;
-  canOpen: boolean;
-  liveNow: number;
-  onToggleChild: (childId: string) => void;
-  onToggleTurn: (childId: string, turnId: string) => void;
-  onStopChild: (childId: string) => void;
-  onOpenChild: (childId: string) => void;
-}) {
-  const { child, parent } = props;
-  const models = useModels(child.provider);
-  const state = childState(child);
-  const [badgeText, badgeCls] = STATE_VIEW[state];
-  const modelText = modelLabel(models, child.model, null, false);
-  const titleText = child.title || "未命名协作";
-  const elapsed = childElapsedLabel(child, state, props.liveNow);
-  const preview = childPreview(child);
-  const canStop = canInterruptChild(parent, child);
-
-  return (
-    <li className={styles.item} data-collab-child={child.child_id} data-child-state={state}>
-      <div className={styles.childRowHead}>
-        <button
-          type="button"
-          className={styles.childBtn}
-          aria-expanded={props.open}
-          onClick={(e) => {
-            if (!props.open) releaseChatStick(e.currentTarget);
-            props.onToggleChild(child.child_id);
-          }}
-        >
-          <span className={styles.childTop}>
-            <span className={styles.chev}>
-              <Icon name={props.open ? "chevD" : "chevR"} size={12} />
-            </span>
-            <VendorMark kind={child.provider} size="mark" />
-            <span className={styles.name}>{titleText}</span>
-            {elapsed ? <span className={styles.elapsed}>{elapsed}</span> : null}
-            <span className={`${styles.badge} ${styles[badgeCls]}`}>{badgeText}</span>
-          </span>
-          <span className={styles.childSub}>
-            <span className={styles.model}>{modelText}</span>
-            {child.turns.length > 0 ? (
-              <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
-            ) : null}
-            {child.archived ? <Tag>已归档</Tag> : null}
-          </span>
-          {preview ? (
-            <span
-              className={
-                preview.isError
-                  ? `${styles.childPreview} ${styles.childPreviewErr}`
-                  : styles.childPreview
-              }
-              title={preview.text}
-            >
-              {preview.text}
-            </span>
-          ) : null}
-        </button>
-        {props.canOpen || canStop ? (
-          <div className={styles.childActions}>
-            {props.canOpen ? (
-              <IconButton
-                size="sm"
-                className={styles.childActionBtn}
-                aria-label="打开协作完整对话"
-                title="打开协作完整对话"
-                onClick={() => props.onOpenChild(child.child_id)}
-              >
-                <Icon name="external" size={12} />
-              </IconButton>
-            ) : null}
-            {canStop ? (
-              <IconButton
-                size="sm"
-                className={styles.childStopBtn}
-                disabled={!props.connected || props.stopping}
-                aria-label={`停止 ${titleText}`}
-                title="停止此协作项"
-                onClick={() => props.onStopChild(child.child_id)}
-              >
-                <Icon name="stop" size={11} />
-              </IconButton>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-
-      {props.open ? (
-        child.turns.length === 0 ? (
-          <div className={styles.emptyNote}>暂无分轮记录</div>
-        ) : (
-          <ul className={styles.rounds} aria-label={`${child.title || "协作"}轮次列表`}>
-            {child.turns.map((turn) => (
-              <TurnRow
-                key={turn.turn_id}
-                hubId={props.hubId}
-                parentId={parent.id}
-                child={child}
-                turn={turn}
-                open={Boolean(props.openTurns[turn.turn_id])}
-                connected={props.connected}
-                snapshot={child.archived || parent.archived}
-                onToggleTurn={props.onToggleTurn}
-              />
-            ))}
-          </ul>
-        )
-      ) : null}
-    </li>
-  );
-});
-
-const TurnRow = memo(function TurnRow(props: {
-  hubId: string | null;
-  parentId: string;
-  child: CollabChild;
-  turn: CollabTurn;
-  open: boolean;
-  connected: boolean;
-  snapshot: boolean;
-  onToggleTurn: (childId: string, turnId: string) => void;
-}) {
-  const { hubId, parentId, child, turn } = props;
-  const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
-  const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
-  const [statusText, statusCls] = STATE_VIEW[turn.status];
-  const preview = turn.summary?.trim() || turn.error?.trim() || "";
-
-  useEffect(() => {
-    if (
-      props.open &&
-      props.connected &&
-      hubId &&
-      !state?.loaded &&
-      !state?.loading &&
-      !state?.error
-    ) {
-      void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id);
-    }
-  }, [
-    props.open,
-    props.connected,
-    hubId,
-    parentId,
-    child.child_id,
-    turn.turn_id,
-    state?.loaded,
-    state?.loading,
-    state?.error,
-  ]);
-
-  const events = state?.events ?? EMPTY_TURN_EVENTS;
-  const folded = useMemo(() => (props.open ? foldEvents(events) : null), [props.open, events]);
-
-  return (
-    <li className={styles.turn}>
-      <button
-        type="button"
-        className={styles.turnToggle}
-        aria-expanded={props.open}
-        onClick={(e) => {
-          if (!props.open) releaseChatStick(e.currentTarget);
-          props.onToggleTurn(child.child_id, turn.turn_id);
-        }}
-      >
-        <span className={styles.chev}>
-          <Icon name={props.open ? "chevD" : "chevR"} size={11} />
-        </span>
-        <span className={styles.turnTitle}>第 {turn.round} 轮</span>
-        <span className={`${styles.badge} ${styles[statusCls]}`}>{statusText}</span>
-        {preview ? <span className={styles.preview}>{preview}</span> : null}
-      </button>
-
-      {props.open ? (
-        <div className={styles.body} data-collab-turn={turn.turn_id} data-readonly="true">
-          {props.snapshot ? <div className={styles.note}>只读快照</div> : null}
-          {state?.loading && events.length === 0 ? (
-            <div className={styles.note}>加载中…</div>
-          ) : state?.error ? (
-            <div className={styles.errRow}>
-              <span className={styles.error}>加载失败：{state.error}</span>
-              <Button
-                size="xs"
-                onClick={() =>
-                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { force: true })
-                }
-              >
-                重试
-              </Button>
-            </div>
-          ) : folded && folded.entries.length > 0 ? (
-            folded.entries.map((entry) => (
-              <ReadOnlyEntry key={entry.key} parentId={parentId} entry={entry} />
-            ))
-          ) : (
-            <div className={styles.note}>
-              {preview || (state?.loaded ? "暂无明细" : "连接后查看")}
-            </div>
-          )}
-          {state?.hasMore ? (
-            <div>
-              <Button
-                size="xs"
-                disabled={!props.connected || state.loading}
-                onClick={() =>
-                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { more: true })
-                }
-              >
-                {state.loading ? "加载中…" : "加载更多过程"}
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-    </li>
   );
 });

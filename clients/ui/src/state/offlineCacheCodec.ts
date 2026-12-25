@@ -1,5 +1,6 @@
 // 离线缓存快照结构、体量上限、时间线精简压缩与读取期损坏校验（纯逻辑模块）。
 
+import { sliceUtf16Safe } from "../lib/format";
 import type { EventEnvelope } from "../protocol";
 import type { Entry, ImageAttachment, Part, Session, Timeline, TurnEntry } from "./types";
 
@@ -9,9 +10,9 @@ export const CACHE_SCHEMA_VERSION = 2;
 export const MAX_SESSIONS_IN_SHELL = 200;
 export const MAX_TIMELINES_PER_HUB = 16;
 export const MAX_TOTAL_TIMELINES = 32;
-export const MAX_TIMELINE_ENTRIES = 60;
-export const MAX_IMAGE_BASE64_CHARS = 1024;
-export const MAX_TEXT_CHARS = 8192;
+const MAX_TIMELINE_ENTRIES = 60;
+const MAX_IMAGE_BASE64_CHARS = 1024;
+const MAX_TEXT_CHARS = 8192;
 const MAX_SERIALIZED_BYTES = 256 * 1024;
 
 export interface HubShellSnapshot {
@@ -48,7 +49,7 @@ export const OFFLINE_CACHE_LIMITS = {
 } as const;
 
 const truncateText = (text: string, limit = MAX_TEXT_CHARS) =>
-  text.length > limit ? `${text.slice(0, limit)}…` : text;
+  text.length > limit ? `${sliceUtf16Safe(text, limit)}…` : text;
 
 const compactImages = (images: ImageAttachment[]) =>
   images.filter(
@@ -183,10 +184,10 @@ function firstSeqOf(entries: Entry[]): number | null {
   return null;
 }
 
-/** 精简时间线以便安全落盘：保留最近 N 条、剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并静态收尾。 */
+/** 精简时间线以便安全落盘：先截取最近 N 条再压缩条目，剔除超大图片与冗长输出、裁头时同步更新 firstSeq 并静态收尾。 */
 export function compactTimelineForCache(timeline: Timeline): Timeline | null {
-  const compacted = timeline.entries.map(compactEntry);
-  let sliced = sliceTimelineTail(compacted, MAX_TIMELINE_ENTRIES);
+  const tail = sliceTimelineTail(timeline.entries, MAX_TIMELINE_ENTRIES);
+  let sliced = { entries: tail.entries.map(compactEntry), trimmed: tail.trimmed };
   const lastUser = timeline.lastUser
     ? {
         text: truncateText(timeline.lastUser.text),

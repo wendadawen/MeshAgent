@@ -1,9 +1,9 @@
 // 通用轻量过滤输入框与多关键词日志行过滤工具。
 
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
-import { Icon } from "../../components/Icon";
-import { useCompositionGuard } from "../../components/keys";
-import layout from "../../components/layout.module.css";
+import { Icon } from "./Icon";
+import { useCompositionGuard } from "./keys";
+import layout from "./layout.module.css";
 import styles from "./FilterInput.module.css";
 
 interface FilteredLogResult {

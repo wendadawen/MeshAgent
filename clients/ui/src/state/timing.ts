@@ -1,7 +1,7 @@
 // 对话性能 TTFT / TPS 计算与格式化：复用已有 genMs、genEstTokens 与事件时间戳，不伪造推理边界。
 
 import type { TurnInference } from "../protocol";
-import { estimateTokens, toolDuration } from "./format";
+import { estimateTokens, toolDuration } from "../lib/format";
 import type { Part, StreamSample, TurnEntry, TurnTimingData } from "./types";
 
 /** 单轮协议最多保留的逐次推理步数上限（与协议 MAX_TURN_INFERENCES 一致）。 */

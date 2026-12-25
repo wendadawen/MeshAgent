@@ -1,0 +1,332 @@
+// 工作区目录树状态 Hook：目录加载、刷新、脏目录自动展开、单子目录链展开、搜索防抖与目录定位高亮。
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SlotGuard } from "../../components/asyncHooks";
+import { runWithConcurrency } from "../../lib/concurrency";
+import { reportError, toError } from "../../state/errors";
+import { useMesh } from "../../state/store";
+import type { FileEntry, FileSearchMatch, Session } from "../../state/types";
+import { listWorkspaceFiles, loadGitGraph, searchWorkspaceFiles } from "../../state/workspace";
+import {
+  ancestorDirPaths,
+  expandToTargetDir,
+  filterVisibleEntries,
+  markDirsExpanded,
+  pruneRecordByPrefix,
+  pruneTreeToKeys,
+} from "./filesTreeHelpers";
+
+const MAX_DIRTY_AUTO_DEPTH = 4;
+const MAX_DIRTY_AUTO_FETCH = 20;
+const MAX_COMPACT_EXPAND_HOPS = 5;
+const REFRESH_CONCURRENCY = 4;
+
+export function useFilesTree(opts: {
+  session: Session;
+  connected: boolean;
+  guard: SlotGuard<string>;
+}) {
+  const { session, connected, guard } = opts;
+  const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const [dirtyOnly, setDirtyOnly] = useState(false);
+  const [showHidden, setShowHidden] = useState(true);
+  const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [focusDir, setFocusDir] = useState<{ path: string; tick: number } | null>(null);
+  const focusTickRef = useRef(0);
+  const focusTimerRef = useRef<number | null>(null);
+  const filterRef = useRef({ dirtyOnly, showHidden });
+  filterRef.current = { dirtyOnly, showHidden };
+
+  const clearFocusDir = useCallback(() => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+    setFocusDir(null);
+  }, []);
+
+  useEffect(() => clearFocusDir, [clearFocusDir]);
+
+  const loadDir = useCallback(
+    async (rel: string, loadOpts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
+      const alive = guard.begin(`dir:${rel}`);
+      setLoadingDir((prev) => ({ ...prev, [rel]: true }));
+      try {
+        const res = await listWorkspaceFiles(session.id, rel || null);
+        if (!alive()) return null;
+        setTree((prev) => ({ ...prev, [rel]: res.entries }));
+        return res.entries;
+      } catch (err) {
+        if (alive()) {
+          if (loadOpts?.silentMissing && rel !== "" && toError(err).code === "path_not_found") {
+            setExpanded((prev) => pruneRecordByPrefix(prev, rel));
+            setTree((prev) => pruneRecordByPrefix(prev, rel));
+          } else {
+            reportError(err);
+          }
+        }
+        return null;
+      } finally {
+        if (alive()) setLoadingDir((prev) => ({ ...prev, [rel]: false }));
+      }
+    },
+    [session.id, guard],
+  );
+
+  const refreshOpenDirs = useCallback(() => {
+    const alive = guard.begin("refresh");
+    const openDirs = Object.entries(expandedRef.current)
+      .filter(([dir, open]) => dir !== "" && open)
+      .map(([dir]) => dir);
+    // 同步清理非展开目录的旧缓存，避免后续再次展开时展示过期文件或 Git 状态。
+    setTree((prev) => pruneTreeToKeys(prev, new Set(["", ...openDirs])));
+    void runWithConcurrency(
+      ["", ...openDirs],
+      REFRESH_CONCURRENCY,
+      async (dir) => {
+        if (dir !== "" && !expandedRef.current[dir]) return;
+        await loadDir(dir, { silentMissing: dir !== "" });
+      },
+      alive,
+    );
+  }, [guard, loadDir]);
+
+  useEffect(() => {
+    if (connected) refreshOpenDirs();
+  }, [refreshOpenDirs, connected]);
+
+  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时静默刷新文件树。
+  const liveStatus = useMesh(
+    (s) => s.sessions.find((x) => x.id === session.id)?.status ?? session.status,
+  );
+  const isSessionBusy = liveStatus === "running" || liveStatus === "waiting_approval";
+  const prevBusyRef = useRef(isSessionBusy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = isSessionBusy;
+    if (wasBusy && !isSessionBusy && connected) refreshOpenDirs();
+  }, [isSessionBusy, connected, refreshOpenDirs]);
+
+  // 开启「仅看改动」时优先直接消费后端 dirty_dirs 一次性展开全部嵌套脏目录；非 Git 目录回落有界 BFS。
+  const expandDirtyDirs = useCallback(async () => {
+    const alive = guard.begin("dirty");
+    try {
+      const graph = await loadGitGraph(session.id, 1, null, null);
+      if (!alive()) return;
+      const rootEntries = treeRef.current[""];
+      const topDirtySet = rootEntries
+        ? new Set(rootEntries.filter((e) => e.is_dir && e.git_status).map((e) => e.path))
+        : null;
+      const dirtyDirs = (graph.dirty_dirs ?? []).filter((dir) => {
+        if (!topDirtySet) return true;
+        const top = dir.split("/")[0] ?? dir;
+        return topDirtySet.has(top);
+      });
+      const coveredTops = new Set(dirtyDirs.map((dir) => dir.split("/")[0] ?? dir));
+      const allTopCovered = !topDirtySet || [...topDirtySet].every((top) => coveredTops.has(top));
+      if (dirtyDirs.length > 0 && allTopCovered) {
+        const ordered = [...dirtyDirs].sort(
+          (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
+        );
+        await runWithConcurrency(
+          ordered,
+          REFRESH_CONCURRENCY,
+          async (dir) => {
+            if (!treeRef.current[dir]) await loadDir(dir, { silentMissing: true });
+          },
+          alive,
+        );
+        if (alive()) setExpanded((prev) => markDirsExpanded(prev, ordered));
+        return;
+      }
+    } catch {
+      // 非 Git 仓库时静默回退至有界 BFS
+    }
+    let fetched = 0;
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: "", depth: 0 }];
+    const visited = new Set<string>([""]);
+    const toExpand: string[] = [];
+
+    while (queue.length > 0) {
+      if (!alive()) return;
+      const cur = queue.shift();
+      if (!cur) break;
+      let entries: FileEntry[] | undefined = treeRef.current[cur.dir];
+      if (!entries) {
+        if (fetched >= MAX_DIRTY_AUTO_FETCH) continue;
+        fetched += 1;
+        const loaded = await loadDir(cur.dir);
+        if (!alive()) return;
+        if (!loaded) continue;
+        entries = loaded;
+      }
+      if (cur.dir !== "") toExpand.push(cur.dir);
+      if (cur.depth >= MAX_DIRTY_AUTO_DEPTH) continue;
+      for (const entry of entries) {
+        if (entry.is_dir && entry.git_status && !visited.has(entry.path)) {
+          visited.add(entry.path);
+          queue.push({ dir: entry.path, depth: cur.depth + 1 });
+        }
+      }
+    }
+
+    if (toExpand.length > 0 && alive()) setExpanded((prev) => markDirsExpanded(prev, toExpand));
+  }, [guard, loadDir, session.id]);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      guard.invalidate("search");
+      setMatches(null);
+      setSearching(false);
+      return;
+    }
+    const alive = guard.begin("search");
+    const timer = window.setTimeout(() => {
+      if (!alive()) return;
+      setSearching(true);
+      void searchWorkspaceFiles(session.id, q)
+        .then((res) => {
+          if (alive()) setMatches(res);
+        })
+        .catch((err) => {
+          if (alive()) reportError(err);
+        })
+        .finally(() => {
+          if (alive()) setSearching(false);
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      guard.invalidate("search");
+    };
+  }, [query, session.id, guard]);
+
+  const expandSingleChain = useCallback(
+    async (startPath: string, alive: () => boolean, ancestors: Set<string>) => {
+      const visited = new Set<string>(ancestors);
+      if (visited.has(startPath)) return;
+      visited.add(startPath);
+      let curPath = startPath;
+      for (let hop = 0; hop < MAX_COMPACT_EXPAND_HOPS; hop += 1) {
+        const entries = treeRef.current[curPath] ?? (await loadDir(curPath));
+        if (!entries || !alive()) return;
+        const visible = filterVisibleEntries(entries, filterRef.current);
+        const only = visible.length === 1 ? visible[0] : undefined;
+        if (!only || !only.is_dir || only.git_ignored || visited.has(only.path)) return;
+        visited.add(only.path);
+        setExpanded((prev) => (prev[only.path] ? prev : { ...prev, [only.path]: true }));
+        curPath = only.path;
+      }
+      if (!treeRef.current[curPath] && alive()) await loadDir(curPath);
+    },
+    [loadDir],
+  );
+
+  const toggleDirChain = useCallback(
+    (chain: FileEntry[], ancestors: Set<string>) => {
+      const head = chain[0];
+      if (!head) return;
+      clearFocusDir();
+      const alive = guard.begin("chain");
+      if (expandedRef.current[head.path]) {
+        setExpanded((prev) => {
+          const next = { ...prev };
+          for (const item of chain) next[item.path] = false;
+          return next;
+        });
+        return;
+      }
+      setExpanded((prev) => ({ ...prev, [head.path]: true }));
+      void expandSingleChain(head.path, alive, ancestors);
+    },
+    [clearFocusDir, expandSingleChain, guard],
+  );
+
+  const revealDir = useCallback(
+    async (dirPath: string) => {
+      const chainDirs = ancestorDirPaths(dirPath);
+      const target = chainDirs[chainDirs.length - 1];
+      if (!target) return;
+      const alive = guard.begin("reveal");
+      guard.invalidate("search");
+      guard.invalidate("dirty");
+      guard.invalidate("chain");
+      clearFocusDir();
+      setQuery("");
+      setMatches(null);
+      setSearching(false);
+      setDirtyOnly(false);
+      if (target.split("/").some((part) => part.startsWith("."))) setShowHidden(true);
+      const tick = (focusTickRef.current += 1);
+      setExpanded((prev) => expandToTargetDir(prev, chainDirs));
+      setFocusDir({ path: target, tick });
+
+      const missing = ["", ...chainDirs].filter((dir) => !treeRef.current[dir]);
+      if (missing.length > 0) {
+        await runWithConcurrency(
+          missing,
+          REFRESH_CONCURRENCY,
+          async (dir) => {
+            await loadDir(dir);
+          },
+          alive,
+        );
+      }
+      if (!alive()) return;
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        setFocusDir((prev) => (prev?.tick === tick ? null : prev));
+      }, 2400);
+    },
+    [guard, loadDir, clearFocusDir],
+  );
+
+  const collapseAllDirs = useCallback(() => {
+    clearFocusDir();
+    guard.invalidate("dirty");
+    guard.invalidate("chain");
+    setExpanded({});
+  }, [clearFocusDir, guard]);
+
+  const toggleDirtyOnly = useCallback(() => {
+    const next = !filterRef.current.dirtyOnly;
+    setDirtyOnly(next);
+    if (next) void expandDirtyDirs();
+    else guard.invalidate("dirty");
+  }, [expandDirtyDirs, guard]);
+
+  const hasExpanded = useMemo(() => Object.values(expanded).some(Boolean), [expanded]);
+  const filter = useMemo(() => ({ dirtyOnly, showHidden }), [dirtyOnly, showHidden]);
+
+  return {
+    tree,
+    treeRef,
+    expanded,
+    loadingDir,
+    dirtyOnly,
+    showHidden,
+    setShowHidden,
+    query,
+    setQuery,
+    matches,
+    searching,
+    focusDir,
+    clearFocusDir,
+    hasExpanded,
+    filter,
+    refreshOpenDirs,
+    toggleDirChain,
+    revealDir,
+    collapseAllDirs,
+    toggleDirtyOnly,
+  };
+}

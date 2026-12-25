@@ -2,13 +2,13 @@
 
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../state/concurrency";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { listBgTasks } from "../../state/workspace";
 import { useModalBack } from "../hooks";
-import styles from "./Sidebar.module.css";
+import styles from "./SessionList.module.css";
 
 export interface ArchivePlan {
   title: string;

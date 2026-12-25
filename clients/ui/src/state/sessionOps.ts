@@ -4,7 +4,8 @@ import { invoke, isHubEpoch } from "./connection";
 import { reportError } from "./errors";
 import { getQueueSeq, setQueueHeld } from "./queueMeta";
 import { expectReply, runEpoch } from "./rpc";
-import { upsertFreshSession, useMesh } from "./store";
+import { upsertFreshSession } from "./sessionIndex";
+import { useMesh } from "./store";
 import type { SessionSearchHit } from "./types";
 
 /** 原地更新排队中的消息正文，不改变原排队位置与图片附件。 */
@@ -85,7 +86,8 @@ export function reorderPinned(sessionIds: string[]) {
     },
     undefined,
     (err, epoch) => {
-      if (isHubEpoch(epoch) && prevPinnedAt.size > 0) {
+      if (!isHubEpoch(epoch)) return;
+      if (prevPinnedAt.size > 0) {
         useMesh.setState((s) => ({
           sessions: s.sessions.map((item) =>
             prevPinnedAt.has(item.id)

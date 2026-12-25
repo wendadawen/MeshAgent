@@ -117,9 +117,6 @@ function resetStore() {
   resetMeshState({ narrowView: "chat" });
 }
 
-const stubUa = (ua: string) =>
-  Object.defineProperty(navigator, "userAgent", { configurable: true, value: ua });
-
 describe("通知点击定位与跨主机导航", () => {
   let stopConn: (() => void) | null = null;
   const boot = (fixtures: HubFixture[], options?: Parameters<typeof createHarness>[1]) => {
@@ -144,9 +141,9 @@ describe("通知点击定位与跨主机导航", () => {
 
   it("tauri 桥在桌面透传 target 并兼容普通通知，移动端 notify 为空操作且支持 takePendingNotification", async () => {
     tauriInvokeMock.mockResolvedValue(null);
-    const origUa = navigator.userAgent;
-
-    stubUa("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    const uaSpy = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
     const macBridge = createTauriBridge();
     const target: NotifyTarget = {
       hubId: "hub-mac",
@@ -174,7 +171,7 @@ describe("通知点击定位与跨主机导航", () => {
     expect(tauriInvokeMock).not.toHaveBeenCalled();
 
     tauriInvokeMock.mockClear();
-    stubUa("Mozilla/5.0 (Linux; Android 14; Pixel 8)");
+    uaSpy.mockReturnValue("Mozilla/5.0 (Linux; Android 14; Pixel 8)");
     const androidBridge = createTauriBridge();
     await androidBridge.notify("标题", "等待审批", {
       hubId: "hub-mob",
@@ -206,7 +203,6 @@ describe("通知点击定位与跨主机导航", () => {
     });
     await androidBridge.takePendingNotification?.();
     expect(tauriInvokeMock).toHaveBeenCalledWith("mesh_take_pending_notification");
-    stubUa(origUa);
   });
 
   it("按 turnId/requestId 精准定位、退化且支持再次点开，定位不置已读也不在重连重放", async () => {

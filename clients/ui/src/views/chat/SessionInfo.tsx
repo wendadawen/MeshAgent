@@ -7,8 +7,9 @@ import { Icon } from "../../components/Icon";
 import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { compact, selectSession } from "../../state/actions";
-import { EMPTY_COLLAB, summarizeCollab } from "../../state/collaboration";
+import { EMPTY_COLLAB, summarizeCollab } from "../../state/collabModel";
 import {
+  compactDuration,
   formatCacheSummary,
   fullTime,
   idleCountdownText,
@@ -20,7 +21,7 @@ import {
   titleOf,
   tokens,
   VENDOR_NAME,
-} from "../../state/format";
+} from "../../lib/format";
 import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
 import { isBusy, useModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -29,7 +30,7 @@ import type { Session } from "../../state/types";
 import { copyText, openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
 import { contextPercent, contextText } from "./TopBar";
-import styles from "./TopBar.module.css";
+import styles from "./SessionInfo.module.css";
 
 function CreatedAgo({ ts }: { ts: number }) {
   const now = useNow(20_000);
@@ -62,13 +63,9 @@ function PromptCacheRow(props: { finishedAt: number | null }) {
   const leftMs = PROMPT_CACHE_WINDOW_MS - (now - finishedAt);
   if (leftMs <= 0) return null;
   const secs = Math.ceil(leftMs / 1000);
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
   return (
     <Row label="缓存保鲜">
-      <span className={styles.mono}>
-        剩余 {mins > 0 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${rem}s`}
-      </span>
+      <span className={styles.mono}>剩余 {compactDuration(secs * 1000)}</span>
     </Row>
   );
 }

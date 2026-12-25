@@ -91,7 +91,8 @@ function cleanModelPref(raw: Partial<ModelPref> | null | undefined): ModelPref |
   };
 }
 
-function cleanIdMap(
+/** 规范化按厂商归属的模型 ID 表：去首尾空白、去重并移除空数组键。 */
+export function cleanIdMap(
   raw: Partial<Record<ProviderKind, string[]>> | null | undefined,
 ): Partial<Record<ProviderKind, string[]>> {
   const out: Partial<Record<ProviderKind, string[]>> = {};

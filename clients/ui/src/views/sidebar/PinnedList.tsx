@@ -81,6 +81,13 @@ export function PinnedList(props: {
 }) {
   const { items, enabled, renderItem, onReorder } = props;
   const canDrag = enabled && items.length >= 2;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const onReorderRef = useRef(onReorder);
+  onReorderRef.current = onReorder;
+  const canDragRef = useRef(canDrag);
+  canDragRef.current = canDrag;
+
   const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const [drag, setDrag] = useState<ActiveDrag | null>(null);
@@ -88,6 +95,7 @@ export function PinnedList(props: {
   dragRef.current = drag;
 
   const suppressClickUntilRef = useRef(0);
+  const detachListenersRef = useRef<(() => void) | null>(null);
   const sessionRef = useRef<{
     id: string;
     pointerId: number;
@@ -109,40 +117,43 @@ export function PinnedList(props: {
     }
   }, []);
 
-  const measure = useCallback(
-    (index: number, startY: number): DragMetrics | null => {
-      const tops: number[] = [];
-      const heights: number[] = [];
-      for (const item of items) {
-        const node = itemRefs.current.get(item.id);
-        if (!node) return null;
-        const rect = node.getBoundingClientRect();
-        tops.push(rect.top);
-        heights.push(rect.height);
-      }
-      const centers = tops.map((t, i) => t + heights[i]! / 2);
-      const step =
-        tops.length >= 2
-          ? Math.max(24, Math.round(tops[1]! - tops[0]!))
-          : Math.max(32, heights[0]!);
-      const firstTop = tops[0]!;
-      const lastBottom = tops[tops.length - 1]! + heights[heights.length - 1]!;
-      const myTop = tops[index]!;
-      const myHeight = heights[index]!;
-      return {
-        index,
-        startY,
-        minDy: firstTop - myTop,
-        maxDy: lastBottom - myHeight - myTop,
-        step,
-        centers,
-      };
-    },
-    [items],
-  );
+  const detachWindowListeners = useCallback(() => {
+    const cleanup = detachListenersRef.current;
+    detachListenersRef.current = null;
+    cleanup?.();
+  }, []);
+
+  const measure = useCallback((index: number, startY: number): DragMetrics | null => {
+    const curItems = itemsRef.current;
+    const tops: number[] = [];
+    const heights: number[] = [];
+    for (const item of curItems) {
+      const node = itemRefs.current.get(item.id);
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      tops.push(rect.top);
+      heights.push(rect.height);
+    }
+    const centers = tops.map((t, i) => t + heights[i]! / 2);
+    const step =
+      tops.length >= 2 ? Math.max(24, Math.round(tops[1]! - tops[0]!)) : Math.max(32, heights[0]!);
+    const firstTop = tops[0]!;
+    const lastBottom = tops[tops.length - 1]! + heights[heights.length - 1]!;
+    const myTop = tops[index]!;
+    const myHeight = heights[index]!;
+    return {
+      index,
+      startY,
+      minDy: firstTop - myTop,
+      maxDy: lastBottom - myHeight - myTop,
+      step,
+      centers,
+    };
+  }, []);
 
   const finishDrag = useCallback(
     (commit: boolean) => {
+      detachWindowListeners();
       clearHoldTimer();
       const s = sessionRef.current;
       sessionRef.current = null;
@@ -164,21 +175,19 @@ export function PinnedList(props: {
       }
       setDrag(null);
       if (commit && activeDrag && activeDrag.fromIndex !== activeDrag.overIndex) {
-        const nextIds = moveItem(
-          items.map((x) => x.id),
-          activeDrag.fromIndex,
-          activeDrag.overIndex,
-        );
-        onReorder(nextIds);
+        const curIds = itemsRef.current.map((x) => x.id);
+        if (curIds[activeDrag.fromIndex] === activeDrag.id) {
+          onReorderRef.current(moveItem(curIds, activeDrag.fromIndex, activeDrag.overIndex));
+        }
       }
     },
-    [clearHoldTimer, items, onReorder],
+    [clearHoldTimer, detachWindowListeners],
   );
 
   const activateDrag = useCallback(
     (index: number) => {
       const s = sessionRef.current;
-      if (!s || s.active) return;
+      if (!s || s.active || !canDragRef.current) return;
       const metrics = measure(index, s.startY);
       if (!metrics) return;
       s.active = true;
@@ -205,7 +214,9 @@ export function PinnedList(props: {
     [measure],
   );
 
-  useEffect(() => {
+  // 仅在 pointerdown 触发拖拽会话后按需挂载非 passive 监听，避免移动端正常滚动常驻阻塞主线程。
+  const attachWindowListeners = useCallback(() => {
+    detachWindowListeners();
     const onMove = (e: PointerEvent) => {
       const s = sessionRef.current;
       if (!s || e.pointerId !== s.pointerId) return;
@@ -215,7 +226,7 @@ export function PinnedList(props: {
       if (!s.active) {
         if (s.fromHandle) {
           if (Math.hypot(dx, dy) >= HANDLE_DRAG_THRESHOLD) {
-            const idx = items.findIndex((x) => x.id === s.id);
+            const idx = itemsRef.current.findIndex((x) => x.id === s.id);
             if (idx >= 0) activateDrag(idx);
           }
         } else if (s.pointerType === "touch") {
@@ -223,7 +234,7 @@ export function PinnedList(props: {
             finishDrag(false);
           }
         } else if (Math.abs(dy) >= MOUSE_DRAG_THRESHOLD) {
-          const idx = items.findIndex((x) => x.id === s.id);
+          const idx = itemsRef.current.findIndex((x) => x.id === s.id);
           if (idx >= 0) activateDrag(idx);
         }
       }
@@ -257,19 +268,33 @@ export function PinnedList(props: {
       if (sessionRef.current?.active && e.cancelable) e.preventDefault();
     };
 
+    const onBlur = () => {
+      if (sessionRef.current || dragRef.current) finishDrag(false);
+    };
+
     window.addEventListener("pointermove", onMove, { passive: false });
     window.addEventListener("touchmove", onTouchMove, { passive: false });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
-    return () => {
+    window.addEventListener("blur", onBlur);
+    detachListenersRef.current = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
     };
-  }, [activateDrag, finishDrag, items]);
+  }, [activateDrag, detachWindowListeners, finishDrag]);
 
-  useEffect(() => () => clearHoldTimer(), [clearHoldTimer]);
+  const itemsSignature = items.map((x) => x.id).join("\0");
+  // 拖拽中途列表长度/顺序变化或拖拽权限失效时立刻中止，避免按过期索引错排提交。
+  useEffect(() => {
+    if (sessionRef.current || dragRef.current) {
+      finishDrag(false);
+    }
+  }, [itemsSignature, canDrag, finishDrag]);
+
+  useEffect(() => () => finishDrag(false), [finishDrag]);
 
   const handlePointerDown = (
     e: ReactPointerEvent<HTMLElement>,
@@ -283,11 +308,11 @@ export function PinnedList(props: {
       // 点击右侧操作按钮（置顶/归档/更多菜单）时不触发行拖拽。
       if (target?.closest('[aria-haspopup], [data-menu-open], [role="menu"]')) return;
       const btn = target?.closest("button");
-      if (btn && !btn.matches('[class*="rowMain"]')) return;
+      if (btn && !btn.hasAttribute("data-row-main")) return;
     }
     if (fromHandle) e.stopPropagation();
 
-    clearHoldTimer();
+    finishDrag(false);
     sessionRef.current = {
       id: session.id,
       pointerId: e.pointerId,
@@ -300,6 +325,7 @@ export function PinnedList(props: {
       holdTimer: null,
       captureEl: e.currentTarget,
     };
+    attachWindowListeners();
 
     if (!fromHandle && e.pointerType === "touch") {
       sessionRef.current.holdTimer = window.setTimeout(() => {

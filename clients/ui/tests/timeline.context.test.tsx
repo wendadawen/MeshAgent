@@ -12,10 +12,10 @@ import {
   prependOlderEvents,
   seedSessionStats,
 } from "../src/state/timeline";
-import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timelineHelpers";
+import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timing";
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
-import { TopBar } from "../src/views/chat/TopBar";
+import { contextPercent, TopBar } from "../src/views/chat/TopBar";
 import { testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
 import { sampleQuotas } from "./fixtures/stubs";
 
@@ -452,5 +452,23 @@ describe("timeline contextHistory & cross-page stitching", () => {
     expect(depletedBtn.textContent).toContain("126.5k / 1M");
     expect(depletedView.container.textContent).not.toContain("当前0%");
     depletedView.unmount();
+
+    // 非有限数值返回 null 防 NaN%，0% 仅渲染底轨圆环不画圆头残点。
+    expect(contextPercent(mkSession({ context_used: Number.NaN, context_limit: 1000 }))).toBeNull();
+    expect(
+      contextPercent(mkSession({ context_used: 100, context_limit: Number.POSITIVE_INFINITY })),
+    ).toBeNull();
+    const zeroView = render(
+      <TopBar
+        session={mkSession({ context_used: 0, context_limit: 1_000_000 })}
+        narrow={true}
+        collapsed={false}
+        onExpand={() => {}}
+      />,
+    );
+    expect(
+      zeroView.container.querySelectorAll("button[aria-label^='会话信息'] circle"),
+    ).toHaveLength(1);
+    zeroView.unmount();
   });
 });

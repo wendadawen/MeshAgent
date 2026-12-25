@@ -31,7 +31,7 @@ function rowClass(line: ParsedDiffLine, selected: boolean, selectable: boolean):
   return parts.join(" ");
 }
 
-function isLineSelected(
+export function isLineSelected(
   filePath: string,
   line: ParsedDiffLine,
   selectedRange: DiffSelectedRange | null | undefined,

@@ -1,7 +1,7 @@
 // 文件预览纯辅助函数：CSV/TSV 解析、整文件跨行状态语法高亮与语义增强。
 
 import type { ReactNode } from "react";
-import { detectCodeLanguage, syntaxLowlight } from "../../components/syntax";
+import { syntaxLowlight } from "../../components/syntax";
 import {
   enhanceSyntaxNodes,
   splitSyntaxNodesByLine,
@@ -9,9 +9,6 @@ import {
   type SyntaxNode,
   type SyntaxText,
 } from "../../components/syntaxEnhance";
-
-export { detectCodeLanguage };
-export { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
 
 export const MAX_HIGHLIGHT_CHARS = 200_000;
 export const MAX_LINE_HIGHLIGHT_LEN = 2000;

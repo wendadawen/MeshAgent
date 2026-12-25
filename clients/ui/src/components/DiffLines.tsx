@@ -1,24 +1,35 @@
-// 纯展示结构化 Diff 视图：旧/新双栏行号、按文件折叠与统计、可选行引用回调；单文件超 200 行自动虚拟滚动。
+// 纯展示结构化 Diff 视图：旧/新双栏行号、按文件折叠与统计、可选行引用回调；单文件与多文件超 200 行均自动虚拟滚动。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { readFontScale } from "./asyncHooks";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useFontScale } from "./asyncHooks";
 import {
   DiffFileHeader,
   DiffFileSection,
   DiffRow,
+  isLineSelected,
   type DiffLineClickInfo,
   type DiffSelectedRange,
 } from "./DiffFileSection";
-import { hasStructuredHeaders, parseUnifiedDiff } from "./diffParser";
+import {
+  hasStructuredHeaders,
+  parseUnifiedDiff,
+  type DiffFileBlock,
+  type ParsedDiffLine,
+} from "./diffParser";
 import { useVirtualWindow } from "./useVirtualWindow";
 import styles from "./DiffLines.module.css";
 
-export type { DiffLineClickInfo, DiffSelectedRange } from "./DiffFileSection";
+export type { DiffLineClickInfo } from "./DiffFileSection";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
+const HEADER_ROW_H = 32;
+
+type FlatDiffRow =
+  | { kind: "header"; key: string; block: DiffFileBlock }
+  | { kind: "line"; key: string; filePath: string; line: ParsedDiffLine };
 
 function findScrollContainer(el: HTMLElement, selfScroll: boolean): HTMLElement {
   if (selfScroll) return el;
@@ -33,6 +44,8 @@ function findScrollContainer(el: HTMLElement, selfScroll: boolean): HTMLElement 
 
 export const DiffLines = memo(function DiffLines(props: {
   diff: string;
+  /** 可选预解析块（供 ToolCard 复用，避免重复执行 parseUnifiedDiff）。 */
+  parsedBlocks?: DiffFileBlock[];
   variant?: "card" | "pane";
   /** 当 raw diff 不含文件头时作为默认路径传入（用于选行引用与批注归属）。 */
   filePath?: string;
@@ -44,6 +57,7 @@ export const DiffLines = memo(function DiffLines(props: {
 }) {
   const {
     diff,
+    parsedBlocks,
     variant = "card",
     filePath = "",
     collapsibleFiles = true,
@@ -53,7 +67,11 @@ export const DiffLines = memo(function DiffLines(props: {
     onOpenFile,
   } = props;
 
-  const blocks = useMemo(() => parseUnifiedDiff(diff, filePath), [diff, filePath]);
+  const blocks = useMemo(
+    () => parsedBlocks ?? parseUnifiedDiff(diff, filePath),
+    [parsedBlocks, diff, filePath],
+  );
+  const hasBlocks = blocks.length > 0;
   const showFileHeaders = collapsibleFiles && hasStructuredHeaders(blocks);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
 
@@ -80,70 +98,119 @@ export const DiffLines = memo(function DiffLines(props: {
     setCollapsedMap(next);
   }, [allCollapsed, blocks]);
 
-  // 单文件超长 patch 保持虚拟滚动，行高随 `--fz` 动态缩放防放大字号错位。
-  const singleBlock = blocks.length === 1 ? blocks[0]! : null;
-  const virtualCandidateLines = singleBlock ? singleBlock.lines : [];
-  const [fontScale, setFontScale] = useState(readFontScale);
-  useEffect(() => {
-    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
-    const sync = () => setFontScale(readFontScale());
-    const mo = new MutationObserver(sync);
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
-    return () => mo.disconnect();
-  }, []);
+  // 按未折叠总行数决定是否启用统一虚拟化布局，避免折叠跨越 200 行阈值时容器结构突变。
+  const totalUncollapsedRows = useMemo(
+    () => blocks.reduce((acc, b) => acc + (showFileHeaders ? 1 : 0) + b.lines.length, 0),
+    [blocks, showFileHeaders],
+  );
+  const useUnifiedLayout = totalUncollapsedRows > VIRTUAL_THRESHOLD;
+
+  // 展平全部文件头与未折叠行为单列表，并构建两档行高前缀和表彻底消除多文件头累积偏移。
+  const flatRows = useMemo<FlatDiffRow[]>(() => {
+    if (!useUnifiedLayout) return [];
+    const out: FlatDiffRow[] = [];
+    for (const block of blocks) {
+      if (showFileHeaders) {
+        out.push({ kind: "header", key: `h:${block.key}`, block });
+      }
+      if (!collapsedMap[block.key]) {
+        for (let i = 0; i < block.lines.length; i += 1) {
+          out.push({
+            kind: "line",
+            key: `l:${block.key}:${i}`,
+            filePath: block.path,
+            line: block.lines[i]!,
+          });
+        }
+      }
+    }
+    return out;
+  }, [useUnifiedLayout, blocks, showFileHeaders, collapsedMap]);
+
+  const fontScale = useFontScale();
   const rowHeight = Math.round((variant === "pane" ? PANE_ROW_H : CARD_ROW_H) * fontScale);
+  const headerHeight = Math.round(HEADER_ROW_H * fontScale);
+  const offsets = useMemo<number[] | undefined>(() => {
+    if (!useUnifiedLayout || flatRows.length === 0) return undefined;
+    const table = new Array<number>(flatRows.length + 1);
+    let acc = 0;
+    table[0] = 0;
+    for (let i = 0; i < flatRows.length; i += 1) {
+      acc += flatRows[i]!.kind === "header" ? headerHeight : rowHeight;
+      table[i + 1] = acc;
+    }
+    return table;
+  }, [useUnifiedLayout, flatRows, headerHeight, rowHeight]);
+
   const rootRef = useRef<HTMLPreElement | null>(null);
-  const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
-    useVirtualWindow({
-      count: singleBlock && !collapsedMap[singleBlock.key] ? virtualCandidateLines.length : 0,
-      rowHeight,
-      threshold: VIRTUAL_THRESHOLD,
-      overscan: OVERSCAN_LINES,
-      resolveScroller: () =>
-        rootRef.current ? findScrollContainer(rootRef.current, variant === "pane") : null,
-      anchorRef: rootRef,
-      resetKey: diff,
-    });
+  useLayoutEffect(() => {
+    if (!hasBlocks) return;
+    rootRef.current?.style.setProperty("--diff-row-h", `${rowHeight}px`);
+    rootRef.current?.style.setProperty("--diff-header-h", `${headerHeight}px`);
+  }, [rowHeight, headerHeight, hasBlocks]);
+
+  const { start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } = useVirtualWindow({
+    count: flatRows.length,
+    rowHeight,
+    offsets,
+    threshold: VIRTUAL_THRESHOLD,
+    overscan: OVERSCAN_LINES,
+    resolveScroller: () =>
+      rootRef.current ? findScrollContainer(rootRef.current, variant === "pane") : null,
+    anchorRef: rootRef,
+    resetKey: diff,
+  });
 
   const cls = variant === "pane" ? `${styles.root} ${styles.pane}` : styles.root;
 
-  if (blocks.length === 0) return null;
+  if (!hasBlocks) return null;
 
-  if (singleBlock && virtualized && !collapsedMap[singleBlock.key]) {
+  const toolbar =
+    showFileHeaders && blocks.length >= 2 ? (
+      <div className={styles.toolbar}>
+        <span className={styles.toolbarMeta}>共 {blocks.length} 个文件</span>
+        <button type="button" className={styles.toolbarBtn} onClick={toggleAll}>
+          {allCollapsed ? "全部展开" : "全部折叠"}
+        </button>
+      </div>
+    ) : null;
+
+  if (useUnifiedLayout) {
     const rows = [];
-    const s = Math.min(selectedRange?.startLine ?? -1, selectedRange?.endLine ?? -1);
-    const e = Math.max(selectedRange?.startLine ?? -1, selectedRange?.endLine ?? -1);
-    const rangeMatchesFile = selectedRange?.filePath === singleBlock.path;
     for (let i = start; i <= end; i += 1) {
-      const line = singleBlock.lines[i];
-      if (!line) continue;
-      const selected =
-        rangeMatchesFile &&
-        line.targetLine !== null &&
-        line.targetLine >= s &&
-        line.targetLine <= e;
-      rows.push(
-        <DiffRow
-          key={i}
-          filePath={singleBlock.path}
-          line={line}
-          selectable={selectable}
-          selected={selected}
-          onLineClick={onLineClick}
-        />,
-      );
-    }
-    return (
-      <pre ref={rootRef} className={cls}>
-        <section className={styles.fileSection} data-diff-file={singleBlock.path}>
-          {showFileHeaders ? (
+      const item = flatRows[i];
+      if (!item) continue;
+      if (item.kind === "header") {
+        rows.push(
+          <div key={item.key} className={styles.virtualHeaderWrap} data-diff-file={item.block.path}>
             <DiffFileHeader
-              block={singleBlock}
-              collapsed={false}
+              block={item.block}
+              collapsed={Boolean(collapsedMap[item.block.key])}
               onToggle={toggleFile}
               onOpenFile={onOpenFile}
             />
-          ) : null}
+          </div>,
+        );
+      } else {
+        rows.push(
+          <DiffRow
+            key={item.key}
+            filePath={item.filePath}
+            line={item.line}
+            selectable={selectable}
+            selected={isLineSelected(item.filePath, item.line, selectedRange)}
+            onLineClick={onLineClick}
+          />,
+        );
+      }
+    }
+    return (
+      <pre ref={rootRef} className={cls}>
+        {toolbar}
+        <section
+          className={styles.fileSection}
+          data-diff-file={blocks.length === 1 && !showFileHeaders ? blocks[0]!.path : undefined}
+        >
           <div className={styles.fileBody}>
             {topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
             {rows}
@@ -156,14 +223,7 @@ export const DiffLines = memo(function DiffLines(props: {
 
   return (
     <pre ref={rootRef} className={cls}>
-      {showFileHeaders && blocks.length >= 2 ? (
-        <div className={styles.toolbar}>
-          <span className={styles.toolbarMeta}>共 {blocks.length} 个文件</span>
-          <button type="button" className={styles.toolbarBtn} onClick={toggleAll}>
-            {allCollapsed ? "全部展开" : "全部折叠"}
-          </button>
-        </div>
-      ) : null}
+      {toolbar}
       {blocks.map((block) => (
         <DiffFileSection
           key={block.key}

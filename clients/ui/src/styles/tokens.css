@@ -12,7 +12,6 @@
   /* 整像素标准字阶。 */
   --fs-2xs: calc(11px * var(--fz));
   --fs-sm: calc(12px * var(--fz));
-  --fs-code: calc(12.5px * var(--fz));
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
@@ -97,8 +96,6 @@
 
   --color-accent: #1a6ef0;
   --color-accent-bg: #1a6ef0;
-  --color-accent-hover: #145dd1;
-  --color-accent-active: #0f4fb6;
   --color-on-accent: #ffffff;
   --color-accent-soft: rgba(26, 110, 240, 0.085);
   --color-accent-ring: rgba(26, 110, 240, 0.38);
@@ -198,8 +195,6 @@
 
   --color-accent: #5b9dff;
   --color-accent-bg: #2a6de0;
-  --color-accent-hover: #225cc4;
-  --color-accent-active: #1c4ea8;
   --color-accent-soft: rgba(91, 157, 255, 0.14);
   --color-accent-ring: rgba(91, 157, 255, 0.48);
 

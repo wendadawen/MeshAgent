@@ -4,7 +4,7 @@ import { memo, useCallback } from "react";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
 import { errorLine } from "../../state/errors";
-import { toolDuration } from "../../state/format";
+import { toolDuration } from "../../lib/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part } from "../../state/types";

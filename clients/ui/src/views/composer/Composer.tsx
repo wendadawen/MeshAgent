@@ -1,22 +1,11 @@
-// 输入舱：排队胶囊、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
+// 输入舱：排队胶囊、待发图片、自动增高的输入框、@ 文件提及与底部工具栏。
 
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type DragEvent,
-  type KeyboardEvent,
-} from "react";
-import { Icon, VendorMark } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { ImageAttachments } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
-import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
-import { modelLabel, VENDOR_NAME } from "../../state/format";
+import { VENDOR_NAME } from "../../lib/format";
 import { usePendingModel } from "../../state/modelSwitch";
 import { usePrefs } from "../../state/prefs";
 import { useQueueHeld } from "../../state/queueMeta";
@@ -24,34 +13,23 @@ import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Draft, PermissionMode, Session } from "../../state/types";
-import {
-  clearComposerInsert,
-  draftOf,
-  FILE_MENTION_DRAG_MIME,
-  insertToComposer,
-  setDraft,
-  updateDraftImages,
-} from "../../state/ui";
+import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
-import { Attachments } from "./ComposerParts";
-import { ComposerActions, sameComposerSession, useActionCooldown } from "./ComposerActions";
-import {
-  addComposerImages,
-  insertClipboardTextAndImages,
-  useSingleImagePicker,
-} from "./composerImages";
+import { sameComposerSession } from "./ComposerActions";
+import { ComposerToolbar } from "./ComposerToolbar";
+import { useComposerAttachments } from "./composerImages";
 import {
   applyAtMention,
   detectAtMention,
   FileMentionPopover,
-  handleMentionKeyDown,
   type MentionMatch,
   useFileMentionResults,
 } from "./FileMentionPopover";
-import { type AgentSelection, ModelMenu } from "./ModelMenu";
+import { type AgentSelection } from "./ModelMenu";
 import { QueueTray } from "./QueueTray";
 import { useComposerDraft, useComposerHeightDrag } from "./useComposerDraft";
 import { useComposerQueue } from "./useComposerQueue";
+import { useComposerSubmit } from "./useComposerSubmit";
 import styles from "./Composer.module.css";
 
 type FirstMessage = {
@@ -85,21 +63,39 @@ export const Composer = memo(
     const archived = props.session?.archived ?? false;
     const ready = props.start?.ready ?? true;
     const [focused, setFocused] = useState(false);
-    const [dropping, setDropping] = useState(false);
     const [modelOpen, setModelOpen] = useState(false);
-    const [sending, setSending] = useState(false);
     const [mention, setMention] = useState<MentionMatch | null>(null);
-    const sendingRef = useRef(false);
-    const stopCooldown = useActionCooldown(`${sid}:${session.provider}`);
-    const sendCooldown = useActionCooldown(`${sid}:${session.provider}`);
-    const lastSubmittedDraftRef = useRef<Draft | null>(null);
     const composingRef = useRef(false);
+    const mentionPointerRef = useRef(false);
+    const mentionPointerTimerRef = useRef<number | null>(null);
     const boxRef = useRef<HTMLDivElement>(null);
     const ime = useCompositionGuard();
     const input = useRef<HTMLTextAreaElement>(null);
     const file = useRef<HTMLInputElement>(null);
     const modelRef = useRef<HTMLDivElement>(null);
+    const clearMentionPointer = useCallback(() => {
+      mentionPointerRef.current = false;
+      if (mentionPointerTimerRef.current !== null) {
+        window.clearTimeout(mentionPointerTimerRef.current);
+        mentionPointerTimerRef.current = null;
+      }
+    }, []);
+    const markMentionPointer = useCallback(() => {
+      mentionPointerRef.current = true;
+      if (mentionPointerTimerRef.current !== null) {
+        window.clearTimeout(mentionPointerTimerRef.current);
+      }
+      // 兜底覆盖 iOS Safari touchstart -> touchend -> blur(relatedTarget=null) -> click 链路，防止提前卸载弹层。
+      mentionPointerTimerRef.current = window.setTimeout(() => {
+        mentionPointerTimerRef.current = null;
+        mentionPointerRef.current = false;
+      }, 350);
+    }, []);
     const closeModel = useCallback(() => setModelOpen(false), []);
+    const closeMention = useCallback(() => {
+      clearMentionPointer();
+      setMention(null);
+    }, [clearMentionPointer]);
     useDismiss(modelRef, modelOpen, closeModel);
     const { hasText, textRef, flushText, commitLocalText } = useComposerDraft({
       sid,
@@ -125,6 +121,7 @@ export const Composer = memo(
     const hasInput = hasText || draftImages.length > 0;
     const canMention = Boolean(!props.start && !archived && props.session?.cwd);
     const showMention = Boolean(canMention && mention);
+    useDismiss(boxRef, showMention, closeMention);
     const mentionState = useFileMentionResults(sid, mention, showMention);
 
     const focusInput = useCallback(() => {
@@ -137,35 +134,15 @@ export const Composer = memo(
 
     useEffect(() => {
       setModelOpen(false);
-      setMention(null);
-      lastSubmittedDraftRef.current = null;
+      closeMention();
       composingRef.current = false;
       ime.reset();
       return () => {
+        clearMentionPointer();
         composingRef.current = false;
         ime.reset();
       };
-    }, [sid, ime.reset]);
-
-    useEffect(() => {
-      if (!showMention) return;
-      return registerBackHandler(() => {
-        setMention(null);
-        return true;
-      }, BACK_PRIORITY.overlay);
-    }, [showMention]);
-
-    // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
-    useEffect(() => {
-      if (!dropping) return;
-      const clearDrop = () => setDropping(false);
-      window.addEventListener("dragend", clearDrop);
-      window.addEventListener("drop", clearDrop);
-      return () => {
-        window.removeEventListener("dragend", clearDrop);
-        window.removeEventListener("drop", clearDrop);
-      };
-    }, [dropping]);
+    }, [sid, ime.reset, closeMention, clearMentionPointer]);
 
     useEffect(() => {
       if (!composerInsert || composerInsert.sessionId !== sid) return;
@@ -212,173 +189,77 @@ export const Composer = memo(
         el.value = nextText;
         el.setSelectionRange(nextCursor, nextCursor);
         commitLocalText(nextText, true);
-        setMention(null);
+        closeMention();
         el.focus({ preventScroll: true });
       },
-      [mention, commitLocalText],
+      [mention, commitLocalText, closeMention],
     );
+
+    const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy } =
+      useComposerQueue(sid);
 
     const canSend =
       !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
-    const submit = async (inline = canSteer, fromClick = false) => {
-      if (fromClick && sendCooldown.isCooling()) return;
-      flushText(sid, input.current?.value ?? textRef.current, hubId);
-      const current = draftOf(sid);
-      const liveInput = current.text.trim().length > 0 || current.images.length > 0;
-      const canSubmit =
-        !archived && interactive && ready && liveInput && (imagesOk || current.images.length === 0);
-      if (!canSubmit) return;
-      setMention(null);
-      if (props.start) {
-        if (sendingRef.current) return;
-        sendingRef.current = true;
-        setSending(true);
-        try {
-          await props.start.onSend(current);
-        } finally {
-          sendingRef.current = false;
-          setSending(false);
-        }
-        return;
-      }
-      // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
-      if (lastSubmittedDraftRef.current === current) return;
-      lastSubmittedDraftRef.current = current;
-      if (fromClick) sendCooldown.trigger();
-      const pending = send(sid, current.text, current.images, inline, current);
-      props.onSent?.();
-      try {
-        await pending;
-      } finally {
-        if (lastSubmittedDraftRef.current === current) lastSubmittedDraftRef.current = null;
-      }
-    };
 
-    const stopNow = useCallback(
-      (fromClick = false) => {
-        if (
-          stopCooldown.isCooling() ||
-          (fromClick && sendCooldown.isCooling()) ||
-          !interactive ||
-          archived
-        ) {
-          return;
-        }
-        stopCooldown.trigger();
-        void interrupt(sid);
-        if (hasKeyboard) focusInput();
-      },
-      [
-        stopCooldown.isCooling,
-        sendCooldown.isCooling,
-        stopCooldown.trigger,
-        interactive,
-        archived,
+    const { sending, stopCooling, sendCooling, submit, stopFromClick, onKeyDown } =
+      useComposerSubmit({
         sid,
+        provider: session.provider,
+        hubId,
+        archived,
+        interactive,
+        ready,
+        busy,
+        canSteer,
+        imagesOk,
+        sendKey,
         hasKeyboard,
+        queue,
+        inputRef: input,
+        textRef,
+        composingRef,
+        shouldIgnoreImeKeyDown: ime.shouldIgnoreKeyDown,
+        flushText,
+        syncDraftFromDom,
         focusInput,
-      ],
-    );
-    const stopFromClick = useCallback(() => stopNow(true), [stopNow]);
-
-    const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.defaultPrevented) return;
-      if (ime.shouldIgnoreKeyDown(e)) return;
-      composingRef.current = false;
-      // 分层 Esc：先关 @ 提及菜单 → 再关模型菜单 → 最后中断正在运行的会话。
-      if (e.key === "Escape") {
-        if (showMention) {
-          e.preventDefault();
-          setMention(null);
-          return;
-        }
-        if (modelOpen) {
-          e.preventDefault();
-          setModelOpen(false);
-          return;
-        }
-        if (busy && !archived && interactive && !stopCooldown.cooling) {
-          e.preventDefault();
-          stopNow();
-        }
-        return;
-      }
-      if (
-        showMention &&
-        handleMentionKeyDown(
-          e,
-          mentionState.matches,
-          mentionState.activeIndex,
-          mentionState.setActiveIndex,
-          pickMention,
-        )
-      ) {
-        return;
-      }
-      // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
-      syncDraftFromDom(e.currentTarget.value);
-      if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
-      const mod = e.metaKey || e.ctrlKey;
-      const wantsAltMode =
-        canSteer &&
-        (sendKey === "enter" ? mod && !e.shiftKey && !e.altKey : mod && e.shiftKey && !e.altKey);
-      const wantsSend =
-        sendKey === "mod" ? mod && !e.shiftKey && !e.altKey : !mod && !e.shiftKey && !e.altKey;
-      if (!wantsSend && !wantsAltMode) return;
-      e.preventDefault();
-      flushText(sid, e.currentTarget.value, hubId);
-      const current = draftOf(sid);
-      if (current.text.trim().length > 0 || current.images.length > 0) {
-        // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
-        void submit(wantsAltMode ? false : canSteer);
-      } else if (!wantsAltMode && !props.start && !archived && interactive && queue.length > 0) {
-        // 输入框为空且已有排队消息时，再按发送键立即发送队首消息（忙态由 Hub 先打断再发）。
-        void sendQueuedNow(sid, queue[0]!);
-      }
-    };
-
-    const addImages = (files: File[]) => {
-      flushText(sid, input.current?.value ?? textRef.current, hubId);
-      addComposerImages({
-        sessionId: sid,
-        files,
-        allowImages: imagesOk,
-        modelName: model?.label ?? activeModel,
+        showMention,
+        mention,
+        mentionMatches: mentionState.matches,
+        mentionResultQuery: mentionState.resultQuery,
+        mentionActiveIndex: mentionState.activeIndex,
+        setMentionActiveIndex: mentionState.setActiveIndex,
+        pickMention,
+        closeMention,
+        modelOpen,
+        closeModel,
+        sendQueuedItem,
+        onStartSend: props.start?.onSend,
+        onSent: props.onSent,
       });
-    };
-    const { picking, openPicker, onInputChange } = useSingleImagePicker(file, addImages);
 
-    const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-      if (archived) return;
-      insertClipboardTextAndImages({
-        clipboardData: e.clipboardData,
-        target: input.current ?? e.currentTarget,
-        onText: (v) => commitLocalText(v, true),
-        onFiles: addImages,
-        preventDefault: () => e.preventDefault(),
-      });
-    };
-    const onDrop = (e: DragEvent) => {
-      e.preventDefault();
-      setDropping(false);
-      if (archived) return;
-      const mention = e.dataTransfer.getData(FILE_MENTION_DRAG_MIME);
-      if (mention) {
-        insertToComposer(sid, mention);
-        return;
-      }
-      addImages(Array.from(e.dataTransfer.files));
-    };
+    const {
+      dropping,
+      picking,
+      openPicker,
+      onInputChange,
+      onPaste,
+      onDragOver,
+      onDragLeave,
+      onDrop,
+      removeImage,
+    } = useComposerAttachments({
+      sid,
+      hubId,
+      archived,
+      imagesOk,
+      modelName: model?.label ?? activeModel,
+      inputRef: input,
+      fileRef: file,
+      textRef,
+      flushText,
+      commitLocalText,
+    });
     const dragHeight = useComposerHeightDrag(input, boxRef, (inputMin) => setPrefs({ inputMin }));
-    const removeImage = useCallback(
-      (index: number) => {
-        updateDraftImages(sid, (images) => images.filter((_, j) => j !== index));
-      },
-      [sid],
-    );
-
-    const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue } =
-      useComposerQueue(sid);
 
     const boxClass = [
       styles.box,
@@ -389,6 +270,7 @@ export const Composer = memo(
       .filter(Boolean)
       .join(" ");
     const permDisabled = archived || (!props.start && !interactive);
+
     return (
       <>
         <QueueTray
@@ -397,6 +279,7 @@ export const Composer = memo(
           held={queueHeld}
           interactive={interactive}
           archived={archived}
+          isBusy={isQueueItemBusy}
           onSendNow={!archived && interactive ? sendQueuedItem : undefined}
           onEdit={editQueuedItem}
           onDelete={deleteQueuedItem}
@@ -406,18 +289,8 @@ export const Composer = memo(
           ref={boxRef}
           className={boxClass}
           data-empty={!hasInput}
-          onDragOver={(e) => {
-            if (
-              e.dataTransfer.types.includes("Files") ||
-              e.dataTransfer.types.includes(FILE_MENTION_DRAG_MIME)
-            ) {
-              e.preventDefault();
-              setDropping(true);
-            }
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
-          }}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
           onDrop={onDrop}
         >
           {showMention && mention ? (
@@ -428,6 +301,8 @@ export const Composer = memo(
               activeIndex={mentionState.activeIndex}
               onHoverIndex={mentionState.setActiveIndex}
               onSelect={pickMention}
+              onDismiss={closeMention}
+              onInteractStart={markMentionPointer}
             />
           ) : null}
           <div
@@ -436,7 +311,7 @@ export const Composer = memo(
             onPointerDown={dragHeight}
             onDoubleClick={() => setPrefs({ inputMin: 0 })}
           />
-          <Attachments images={draftImages} onRemove={removeImage} />
+          <ImageAttachments images={draftImages} align="composer" onRemove={removeImage} />
           <div className={styles.grow}>
             <textarea
               ref={input}
@@ -449,7 +324,9 @@ export const Composer = memo(
               }
               onChange={(e) => {
                 commitLocalText(e.target.value);
-                syncMention(e.target.value, e.target.selectionStart);
+                if (!composingRef.current) {
+                  syncMention(e.target.value, e.target.selectionStart);
+                }
               }}
               onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart)}
               onSelect={(e) => {
@@ -474,112 +351,63 @@ export const Composer = memo(
               onBlur={(e) => {
                 composingRef.current = false;
                 setFocused(false);
-                setMention(null);
+                const next = e.relatedTarget;
+                const intoMention =
+                  mentionPointerRef.current ||
+                  (next instanceof Element && Boolean(next.closest("[data-file-mention]")));
+                if (!intoMention) closeMention();
                 syncDraftFromDom(e.currentTarget.value, true);
               }}
             />
           </div>
-          <div className={styles.ctl}>
-            <div className={styles.tools}>
-              <IconButton
-                disabled={archived || !imagesOk || picking}
-                title={
-                  archived
-                    ? "已归档会话"
-                    : imagesOk
-                      ? "添加图片"
-                      : `${model?.label ?? activeModel} 不支持图片`
-                }
-                onClick={openPicker}
-              >
-                <Icon name="image" size={16} />
-              </IconButton>
-              <input
-                ref={file}
-                type="file"
-                accept="image/*"
-                multiple
-                hidden
-                onChange={onInputChange}
-              />
-              <div className={styles.modelAnchor} ref={modelRef}>
-                <button
-                  type="button"
-                  disabled={archived}
-                  className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
-                  onClick={() => setModelOpen((v) => !v)}
-                >
-                  <VendorMark kind={session.provider} size="mark" />
-                  <span className={styles.chipLabel}>
-                    {modelLabel(
-                      models,
-                      activeModel,
-                      activeEffort,
-                      activeFast,
-                      activeThinking,
-                      activeContextTier,
-                    )}
-                  </span>
-                  <span className={styles.chipLabelShort}>{shortModelName}</span>
-                  <Icon name="chevD" size={12} />
-                </button>
-                {modelOpen && !archived ? (
-                  <ModelMenu
-                    session={session}
-                    busy={busy}
-                    onChoose={props.start?.onChoose}
-                    onClose={closeModel}
-                  />
-                ) : null}
-              </div>
-              <button
-                type="button"
-                disabled={permDisabled}
-                className={
-                  session.permission === "ask"
-                    ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
-                    : `${styles.chip} ${styles.perm}`
-                }
-                aria-label={
-                  session.permission === "ask"
-                    ? "当前权限：需审批，点击切换全自动"
-                    : "当前权限：全自动，点击切换需审批"
-                }
-                title={session.permission === "ask" ? "需审批" : "全自动"}
-                onMouseDown={(e) => {
-                  if (hasKeyboard) e.preventDefault();
-                }}
-                onClick={() => {
-                  const next = session.permission === "ask" ? "auto" : "ask";
-                  if (props.start) props.start.onPermission(next);
-                  else void setPermission(sid, next);
-                }}
-              >
-                <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
-                <span className={styles.permLabel}>
-                  {session.permission === "ask" ? "需审批" : "全自动"}
-                </span>
-              </button>
-            </div>
-            <ComposerActions
-              busy={busy}
-              archived={archived}
-              interactive={interactive}
-              hasInput={hasInput}
-              canSend={canSend}
-              sending={sending}
-              stopCooling={stopCooldown.cooling}
-              sendCooling={sendCooldown.cooling}
-              canSteer={canSteer}
-              sendKey={sendKey}
-              hasKeyboard={hasKeyboard}
-              onStop={stopFromClick}
-              onSend={() => {
-                void submit(canSteer, true);
-                if (hasKeyboard) focusInput();
-              }}
-            />
-          </div>
+          <ComposerToolbar
+            session={session}
+            models={models}
+            activeModel={activeModel}
+            activeEffort={activeEffort}
+            activeFast={activeFast}
+            activeThinking={activeThinking}
+            activeContextTier={activeContextTier}
+            shortModelName={shortModelName}
+            modelDisplayName={model?.label ?? activeModel}
+            imagesOk={imagesOk}
+            picking={picking}
+            archived={archived}
+            busy={busy}
+            interactive={interactive}
+            hasInput={hasInput}
+            canSend={canSend}
+            sending={sending}
+            stopCooling={stopCooling}
+            sendCooling={sendCooling}
+            canSteer={canSteer}
+            sendKey={sendKey}
+            hasKeyboard={hasKeyboard}
+            permDisabled={permDisabled}
+            modelOpen={modelOpen}
+            fileRef={file}
+            modelRef={modelRef}
+            onOpenPicker={() => {
+              closeMention();
+              openPicker();
+            }}
+            onInputChange={onInputChange}
+            onToggleModel={() => {
+              closeMention();
+              setModelOpen((v) => !v);
+            }}
+            onCloseModel={closeModel}
+            onChooseModel={props.start?.onChoose}
+            onTogglePermission={(next) => {
+              if (props.start) props.start.onPermission(next);
+              else void setPermission(sid, next);
+            }}
+            onStop={stopFromClick}
+            onSend={() => {
+              void submit(canSteer, true);
+              if (hasKeyboard) focusInput();
+            }}
+          />
         </div>
       </>
     );

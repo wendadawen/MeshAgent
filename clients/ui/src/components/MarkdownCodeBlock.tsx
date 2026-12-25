@@ -14,7 +14,7 @@ import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
 import layout from "./layout.module.css";
-import styles from "./Markdown.module.css";
+import styles from "./MarkdownCodeBlock.module.css";
 import syntaxStyles from "./syntax.module.css";
 
 export interface HastNode {
@@ -35,6 +35,63 @@ export interface MarkdownRuntime {
 }
 
 const SLIDE_SPLIT_RE = /^\s*<!--\s*slide\s*-->\s*$/im;
+const MAX_CODE_HIGHLIGHT_CHARS = 40_000;
+const MAX_CODE_HIGHLIGHT_LINE_CHARS = 4_000;
+
+function exceedsHighlightBudget(node: HastNode): boolean {
+  let total = 0;
+  let lineLen = 0;
+  const walk = (cur: HastNode): boolean => {
+    if (cur.type === "text" && typeof cur.value === "string") {
+      const val = cur.value;
+      total += val.length;
+      if (total > MAX_CODE_HIGHLIGHT_CHARS) return true;
+      let pos = 0;
+      while (pos < val.length) {
+        const nl = val.indexOf("\n", pos);
+        if (nl === -1) {
+          lineLen += val.length - pos;
+          if (lineLen > MAX_CODE_HIGHLIGHT_LINE_CHARS) return true;
+          break;
+        }
+        lineLen += nl - pos;
+        if (lineLen > MAX_CODE_HIGHLIGHT_LINE_CHARS) return true;
+        lineLen = 0;
+        pos = nl + 1;
+      }
+      return false;
+    }
+    if (Array.isArray(cur.children)) {
+      for (const child of cur.children) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(node);
+}
+
+/** 对超大代码块或巨型压缩单行（如压缩 JSON）打上 `no-highlight`，避免同步语法高亮阻塞主线程。 */
+export function rehypeLimitCodeHighlight() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode, inPre: boolean) => {
+      if (node.type === "element" && node.tagName === "code" && inPre) {
+        if (exceedsHighlightBudget(node)) {
+          const prev = Array.isArray(node.properties?.className) ? node.properties.className : [];
+          if (!prev.includes("no-highlight")) {
+            node.properties = { ...node.properties, className: [...prev, "no-highlight"] };
+          }
+        }
+        return;
+      }
+      if (Array.isArray(node.children)) {
+        const nextInPre = node.type === "element" && node.tagName === "pre";
+        for (const child of node.children) visit(child, nextInPre);
+      }
+    };
+    visit(tree, false);
+  };
+}
 
 export const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
 export const InPreCtx = createContext(false);
@@ -53,7 +110,7 @@ function langOf(node: HastNode | undefined): string {
 }
 
 export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
-  const { streaming, onCopy, onPreviewImage, renderSlide } = useContext(MarkdownCtx);
+  const { streaming, onCopy, onPreviewImage, onOpenLink, renderSlide } = useContext(MarkdownCtx);
   const { copied, copy } = useCopyFeedback(onCopy);
   const [wrap, setWrap] = useState(false);
 
@@ -67,6 +124,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
         streaming={streaming}
         onCopy={onCopy}
         onPreviewImage={onPreviewImage}
+        onOpenLink={onOpenLink}
       />
     );
   }

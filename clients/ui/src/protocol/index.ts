@@ -46,7 +46,6 @@ export type { SessionStatus } from "./generated/SessionStatus";
 export type { StreamChannel } from "./generated/StreamChannel";
 export type { StreamFilter } from "./generated/StreamFilter";
 export type { TurnInference } from "./generated/TurnInference";
-export type { TurnKind } from "./generated/TurnKind";
 export type { TurnUsage } from "./generated/TurnUsage";
 export type { CdpTargetInfo } from "./generated/CdpTargetInfo";
 export type { FileChunk } from "./generated/FileChunk";

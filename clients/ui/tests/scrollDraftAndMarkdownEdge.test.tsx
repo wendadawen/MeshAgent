@@ -4,9 +4,10 @@ import { createRef } from "react";
 import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffLines } from "../src/components/DiffLines";
+import { Markdown } from "../src/components/Markdown";
 import { scanDetailsDepth } from "../src/components/markdownBlocks";
-import { useCopyFeedback } from "../src/components/MermaidBlock";
-import { flushPersistedDrafts, persistHubDraft } from "../src/state/drafts";
+import { useCopyFeedback } from "../src/components/asyncHooks";
+import { flushPersistedDrafts, persistHubDraft } from "../src/state/draftPersistence";
 import { usePrefs } from "../src/state/prefs";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import {
@@ -507,5 +508,35 @@ describe("markdown, mermaid, virtual lists and timeline cache fixes", () => {
     ];
     expect(applyTimelineBatch("live", base, dupBatch, false)).toBe(base);
     expect(resumeTimeline("live", base)).toBe(base);
+  });
+
+  it("DiffLines 支持多文件虚拟化且空转非空时同步写入 --diff-row-h，Markdown 无跨块定义流式结稿原地定稿", () => {
+    const fileA = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,1 +1,150 @@",
+      ...Array.from({ length: 150 }, (_, i) => `+a-${i}`),
+    ].join("\n");
+    const fileB = [
+      "diff --git a/b.ts b/b.ts",
+      "--- a/b.ts",
+      "+++ b/b.ts",
+      "@@ -1,1 +1,150 @@",
+      ...Array.from({ length: 150 }, (_, i) => `+b-${i}`),
+    ].join("\n");
+    const { container, rerender } = render(<DiffLines diff="" />);
+    expect(container.querySelector("pre")).toBeNull();
+    rerender(<DiffLines diff={`${fileA}\n${fileB}`} />);
+    const pre = container.querySelector("pre") as HTMLElement;
+    expect(pre.style.getPropertyValue("--diff-row-h")).toBe("17px");
+    // 300+ 行多文件 diff 必须走虚拟窗口，渲染行数远低于全量
+    expect(pre.querySelectorAll("[data-diff-kind]").length).toBeLessThan(240);
+
+    const longMd = `${"第一段正文".repeat(80)}\n\n${"第二段正文".repeat(20)}`;
+    const mdView = render(<Markdown text={longMd} streaming />);
+    const firstP = mdView.container.querySelector("p");
+    mdView.rerender(<Markdown text={longMd} />);
+    expect(mdView.container.querySelector("p")).toBe(firstP);
   });
 });

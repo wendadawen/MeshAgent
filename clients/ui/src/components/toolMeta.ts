@@ -2,7 +2,7 @@
 
 import type { IconName } from "./Icon";
 
-export interface ToolKindMeta {
+interface ToolKindMeta {
   label: string;
   prompt: string;
   icon: IconName;
@@ -11,29 +11,33 @@ export interface ToolKindMeta {
 const GENERIC_TOOL_NAME_RE =
   /^(?:other|tool|mcp|unknown|default|function|call_mcp_tool|call|run|invoke|use)$/i;
 
-const FILLER_PREFIX_RE = /^(?:run|call|invoke|use|execute|mcp|tool)(?:\s+(?:mcp|tool))?\s+/i;
+const FILLER_PREFIX_RE =
+  /^(?:(?:run|call|invoke|use|execute|mcp|tool):?(?:\s+(?:mcp|tool):?)?\s+)+/i;
 
 const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] = [
   {
-    match: /(?:fetch|webfetch|browser|playwright|navigate|read_url_content)/i,
+    match: /(?:fetch|webfetch|browser|playwright|navigate|read_url_content|open_browser_url)/i,
     label: "浏览器",
     prompt: "◎",
     icon: "globe",
   },
   {
-    match: /(?:mesh_team|subagent|swarm|run_workflow|send_message)|^(?:agent|task|team)$/i,
+    match:
+      /(?:mesh_team|subagent|swarm|run_workflow|send_message|collab_agent|teamcreate|teamdelete|spawn_agent|close_agent)|^(?:agent|task|team)$/i,
     label: "协作",
     prompt: "◈",
     icon: "branch",
   },
   {
-    match: /(?:mesh_bg|schedule|manage_task|background)/i,
+    match:
+      /(?:mesh_bg|schedule|manage_task|background|taskoutput|taskstop|task_status|killshell|bashoutput)/i,
     label: "后台",
     prompt: "⏱",
     icon: "server",
   },
   {
-    match: /(?:update_steps|todowrite|todoread|task_boundary|enterplanmode|exitplanmode)|^todo$/i,
+    match:
+      /(?:update_steps|update_plan|todowrite|todoread|task_boundary|enterplanmode|exitplanmode|taskcreate|taskupdate|tasklist|taskget)|^todo$/i,
     label: "计划",
     prompt: "✓",
     icon: "check",
@@ -46,28 +50,28 @@ const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] 
   },
   {
     match:
-      /^(?:shell|execute|bash|terminal|command|run_command|command_status|send_command_input|zsh|sh)$/i,
+      /^(?:shell|shell_command|local_shell|exec_command|write_stdin|command_execution|commandexecution|execute|bash|terminal|command|run_command|command_status|send_command_input|read_terminal|zsh|sh)$/i,
     label: "终端",
     prompt: "$",
     icon: "cpu",
   },
   {
     match:
-      /^(?:edit|write|edit_file|write_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change|write_to_file)$/i,
+      /^(?:edit|write|edit_file|write_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change|filechange|write_to_file)$/i,
     label: "编辑",
     prompt: "±",
     icon: "compose",
   },
   {
     match:
-      /^(?:read|view|cat|ls|read_file|view_file|view_file_outline|view_code_item|list_dir|list_resources|read_resource|notebookread)$/i,
+      /^(?:read|view|cat|ls|read_file|read_file_chunk|view_file|view_file_outline|view_code_item|view_image|list_dir|list_resources|read_resource|list_mcp_resources|read_mcp_resource|notebookread)$/i,
     label: "读取",
     prompt: "›",
     icon: "folder",
   },
   {
     match:
-      /^(?:search|grep|glob|websearch|search_web|find|find_by_name|grep_search|toolsearch|ctx_search|ctx_batch)$/i,
+      /^(?:search|grep|glob|rg|websearch|web_search|search_web|find|find_by_name|find_files|grep_search|search_files|list_files|toolsearch|ctx_search|ctx_batch|ctx_index|ctx_execute|ctx_stats|ctx_doctor)$/i,
     label: "搜索",
     prompt: "⌕",
     icon: "search",
@@ -79,7 +83,7 @@ const KINDS: { match: RegExp; label: string; prompt: string; icon: IconName }[] 
     icon: "spark",
   },
   {
-    match: /^(?:mcp[_:-]|call_mcp_tool|mcp$)|^[a-z0-9_-]+:[a-z0-9_.-]+$/i,
+    match: /^(?:mcp[_:-]|call_mcp_tool|mcp_tool_call|mcptoolcall|mcp$)|^[a-z0-9_-]+:[a-z0-9_.-]+$/i,
     label: "MCP",
     prompt: "⚡",
     icon: "plug",
@@ -93,7 +97,8 @@ function extractToolHint(input?: string): string {
   line = line.replace(/^`([^`]*)`$/, "$1").trim();
   const stripped = line.replace(FILLER_PREFIX_RE, "").trim();
   const token = stripped.split(/\s+/)[0]?.replace(/^[`"'(:[]+|[`"'):,\]]+$/g, "") ?? "";
-  if (/^update\s+steps$/i.test(stripped)) return "update_steps";
+  if (/^update\s+(?:steps|plan)$/i.test(stripped))
+    return stripped.toLowerCase().replace(/\s+/, "_");
   return token;
 }
 
@@ -126,7 +131,7 @@ export function kindOf(name: string, input?: string): ToolKindMeta {
 }
 
 function tidyToolToken(token: string): string {
-  // 简化 `mcp__server__tool` 与 `mcp_server_tool` 重复前缀，保留核心可读工具名。
+  // 简化 `mcp__server__tool`、`mcp_server_tool` 与 `server:server_tool` 重复前缀，保留核心可读工具名。
   const doubleMatch = /^mcp__([a-z0-9-]+)__(.+)$/i.exec(token);
   if (doubleMatch?.[1] && doubleMatch[2]) {
     const server = doubleMatch[1];
@@ -141,11 +146,17 @@ function tidyToolToken(token: string): string {
     const tool = genericMcp[2];
     return tool.toLowerCase().startsWith(`${server.toLowerCase()}_`) ? tool : `${server}:${tool}`;
   }
+  const colonMatch = /^([a-z0-9_-]+):(.+)$/i.exec(token);
+  if (colonMatch?.[1] && colonMatch[2]) {
+    const server = colonMatch[1];
+    const tool = colonMatch[2];
+    return tool.toLowerCase().startsWith(`${server.toLowerCase()}_`) ? tool : `${server}:${tool}`;
+  }
   return token;
 }
 
-/** 去掉各家标题里与类别重复的英文动词、`Run mcp_*` 噪声、反引号与 `zsh -lc '…' / "…"` 外壳，只留核心命令。 */
-export function commandOf(input: string): string {
+/** 去掉各家标题里与类别重复的英文动词、`MCP:`/`Tool:`/`Run mcp_*` 噪声、反引号与 `zsh -lc` 外壳，只留核心命令。 */
+export function commandOf(input: string, kindLabel?: string): string {
   let unwrapped = input.trim().replace(/^`([^`]*)`$/s, "$1");
   const shellMatch = /^\/bin\/(?:zsh|bash|sh) -l?c ([\s\S]+)$/.exec(unwrapped);
   if (shellMatch?.[1]) {
@@ -156,8 +167,14 @@ export function commandOf(input: string): string {
   } else if (unwrapped.length >= 2 && unwrapped.startsWith('"') && unwrapped.endsWith('"')) {
     unwrapped = unwrapped.slice(1, -1).replace(/\\"/g, '"');
   }
+  const labeledToolMatch = /^(?:MCP|Tool):\s*`?([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)`?([\s\S]*)$/i.exec(
+    unwrapped,
+  );
+  if (labeledToolMatch?.[1]) {
+    return `${tidyToolToken(labeledToolMatch[1])}${labeledToolMatch[2] ?? ""}`;
+  }
   const runToolMatch =
-    /^(?:Run|Call|Invoke)\s+((?:mcp[_:][a-z0-9_.:-]+|[a-z][a-z0-9-]*_[a-z0-9_-]+)(?::[a-z0-9_.-]+)?)([\s\S]*)$/i.exec(
+    /^(?:Run|Call|Invoke)\s+`?((?:mcp[_:][a-z0-9_.:-]+|[a-z][a-z0-9-]*_[a-z0-9_-]+)(?::[a-z0-9_.-]+)?)`?([\s\S]*)$/i.exec(
       unwrapped,
     );
   if (runToolMatch?.[1]) {
@@ -167,11 +184,15 @@ export function commandOf(input: string): string {
   if (bareMcpMatch?.[1]) {
     return `${tidyToolToken(bareMcpMatch[1])}${bareMcpMatch[2] ?? ""}`;
   }
-  const rest = unwrapped.replace(
-    /^(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?\s+/i,
-    "",
-  );
-  return rest || unwrapped;
+  // 终端命令与小写 shell 命令（grep / find / read 等）绝不剥离首词；仅剥离非终端卡片的首字母大写冗余英文标题前缀。
+  if (kindLabel !== "终端" && !shellMatch) {
+    const rest = unwrapped.replace(
+      /^(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?\s+/,
+      "",
+    );
+    if (rest) return rest;
+  }
+  return unwrapped;
 }
 
 /** 同一套计数用于进行中的工具组与完成后的整轮摘要。 */

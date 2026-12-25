@@ -13,8 +13,8 @@ import {
   flushPersistedDrafts,
   loadPersistedHubDraft,
   persistHubDraft,
-} from "../src/state/drafts";
-import { idleCountdownText } from "../src/state/format";
+} from "../src/state/draftPersistence";
+import { idleCountdownText } from "../src/lib/format";
 import { loadPending } from "../src/state/hubActions";
 import { hydrateHubOffline } from "../src/state/hubSync";
 import { bindActiveSessionSync } from "../src/state/notify";
@@ -24,11 +24,10 @@ import {
   setNotifyToastNavigator,
   showNotifyToast,
 } from "../src/state/notifyToast";
+import { CACHE_SCHEMA_VERSION } from "../src/state/offlineCacheCodec";
 import {
-  CACHE_SCHEMA_VERSION,
   cancelAllCacheWrites,
   clearAllOfflineCache,
-  createIndexedDbBackend,
   readShellCache,
   readTimelineCache,
   scheduleShellCacheWrite,
@@ -36,6 +35,7 @@ import {
   writeShellCacheNow,
   writeTimelineCacheNow,
 } from "../src/state/offlineCache";
+import { createIndexedDbBackend } from "../src/state/offlineCacheIdb";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
 import { createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
 import { loadingBuffers, restoreSessionList, toast, useMesh } from "../src/state/store";

@@ -8,10 +8,11 @@ import { hydrateHubOffline } from "../src/state/hubSync";
 import {
   CACHE_SCHEMA_VERSION,
   OFFLINE_CACHE_LIMITS,
+  compactTimelineForCache,
+} from "../src/state/offlineCacheCodec";
+import {
   cancelAllCacheWrites,
   clearHubOfflineCache,
-  compactTimelineForCache,
-  createIndexedDbBackend,
   flushOfflineCacheWrites,
   readShellCache,
   readTimelineCache,
@@ -20,6 +21,7 @@ import {
   writeShellCacheNow,
   writeTimelineCacheNow,
 } from "../src/state/offlineCache";
+import { createIndexedDbBackend } from "../src/state/offlineCacheIdb";
 import { currentHubEpoch } from "../src/state/rpc";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";

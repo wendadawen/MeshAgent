@@ -275,15 +275,15 @@
 }
 
 .ok {
-  color: var(--color-ok);
+  color: var(--color-ok-fg);
 }
 
 .warn {
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .error {
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .rounds {
@@ -417,7 +417,7 @@
   }
 
   .childStopBtn:not(:disabled):hover {
-    color: var(--color-err);
+    color: var(--color-err-fg);
     background: var(--color-err-soft);
   }
 }

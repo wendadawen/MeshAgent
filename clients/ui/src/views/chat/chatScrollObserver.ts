@@ -1,93 +1,21 @@
-// 对话虚拟滚动辅助：前缀和缓存（二分定位）与单例增量条目 ResizeObserver，避免滚动与流式阶段反复全量测量。
+// 对话虚拟滚动观察器与滞回判定：单向依赖 chatWindow，托管 ResizeObserver、宿主恢复与输入绑定。
 
+import type { Dispatch, RefObject, SetStateAction } from "react";
+import { subscribeHostResume } from "../../state/connection";
 import type { Entry } from "../../state/types";
+import { bindChatScrollInput } from "./chatScrollInput";
 import {
+  captureViewportAnchor,
   CHAT_VIRTUAL_THRESHOLD,
   ESTIMATED_ENTRY_H,
   entryNodes,
   getOverscanPx,
   measureEntryHeights,
   recordEntryHeight,
+  type ChatScrollOptions,
+  type ChatScrollState,
   type ChatWindowRange,
 } from "./chatWindow";
-
-export interface OffsetTable {
-  offsets: number[];
-  total: number;
-}
-
-export interface OffsetCache {
-  entries: readonly Entry[] | null;
-  length: number;
-  heightsVersion: number;
-  table: OffsetTable;
-}
-
-export function createOffsetCache(): OffsetCache {
-  return {
-    entries: null,
-    length: 0,
-    heightsVersion: -1,
-    table: { offsets: [], total: 0 },
-  };
-}
-
-/** 计算并缓存条目纵坐标前缀和；仅在条目引用、长度或实测高度版本变化时重建。 */
-export function getCachedOffsets(
-  cache: OffsetCache,
-  entries: readonly Entry[],
-  heights: ReadonlyMap<string, number>,
-  heightsVersion: number,
-  build: (list: readonly Entry[], h: ReadonlyMap<string, number>) => OffsetTable,
-): OffsetTable {
-  if (
-    cache.entries === entries &&
-    cache.length === entries.length &&
-    cache.heightsVersion === heightsVersion
-  ) {
-    return cache.table;
-  }
-  const table = build(entries, heights);
-  cache.entries = entries;
-  cache.length = entries.length;
-  cache.heightsVersion = heightsVersion;
-  cache.table = table;
-  return table;
-}
-
-/** 二分查找首个底边 ≥ minTop 的条目索引（offsets 单调递增）。 */
-export function binaryFindStart(
-  offsets: readonly number[],
-  entries: readonly Entry[],
-  heights: ReadonlyMap<string, number>,
-  minTop: number,
-): number {
-  let lo = 0;
-  let hi = entries.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const h = heights.get(entries[mid]!.key) ?? ESTIMATED_ENTRY_H;
-    if (offsets[mid]! + h < minTop) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-/** 二分查找最后一个顶边 ≤ maxBottom 的条目索引。 */
-export function binaryFindEnd(
-  offsets: readonly number[],
-  start: number,
-  maxBottom: number,
-): number {
-  let lo = start;
-  let hi = offsets.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >>> 1;
-    if (offsets[mid]! <= maxBottom) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
 
 function readObservedHeight(entry: ResizeObserverEntry): number {
   const borderBox = entry.borderBoxSize;
@@ -150,7 +78,7 @@ export function hasUnmeasuredEntries(
   return false;
 }
 
-/** 虚拟窗口滞回判断：视口距当前已挂载边界仍有足够缓冲时绝不切窗，消除反复挂载卸载与双向抖动。 */
+/** 虚拟窗口滞回判断：视口距当前已挂载边界仍有足够缓冲、或超长边界条目尚未完全滚出 overscan 时绝不切窗。 */
 export function needsWindowShift(
   range: ChatWindowRange,
   entries: readonly Entry[],
@@ -167,16 +95,26 @@ export function needsWindowShift(
   const margin = Math.max(240, Math.round(overscan * 0.35));
   const pruneLimit = overscan * 2.5;
   const mountedTop = offsets[range.start] ?? 0;
+  const startH = heights.get(entries[range.start]!.key) ?? ESTIMATED_ENTRY_H;
+  const endTop = offsets[range.end] ?? 0;
   const endH = heights.get(entries[range.end]!.key) ?? ESTIMATED_ENTRY_H;
-  const mountedBottom = (offsets[range.end] ?? 0) + endH;
+  const mountedBottom = endTop + endH;
   const viewBottom = scrollTop + viewHeight;
   const topBuf = scrollTop - mountedTop;
   const botBuf = mountedBottom - viewBottom;
   if (range.start > 0 && topBuf < margin) return true;
   if (range.end < n - 1 && botBuf < margin) return true;
-  // 已触及首/尾边界时不再因超大条目触发裁剪重算，消除滚动帧内无效回流。
-  if (range.start > 0 && topBuf > pruneLimit) return true;
-  if (range.end < n - 1 && botBuf > pruneLimit) return true;
+  // 仅当边界条目本身已彻底落出 overscan 之外可被 computeChatWindow 真实裁剪时才收缩，杜绝超长条目在视口内反复抖动。
+  if (
+    range.start < range.end &&
+    topBuf > pruneLimit &&
+    scrollTop - (mountedTop + startH) > overscan
+  ) {
+    return true;
+  }
+  if (range.start < range.end && botBuf > pruneLimit && endTop - viewBottom > overscan) {
+    return true;
+  }
   return false;
 }
 
@@ -213,7 +151,7 @@ export function createSpacerWriter() {
   };
 }
 
-interface EntryObserverController {
+export interface EntryObserverController {
   sync(flowEl: HTMLDivElement | null, active: boolean): void;
   disconnect(): void;
 }
@@ -224,7 +162,7 @@ interface EntryObserverController {
  * - 真实浏览器直接从 roEntries.borderBoxSize 读取高度（零 forced reflow）；
  * - 兼容 jsdom mock 无参数/空数组回调，退回轻量测量。
  */
-export function createEntryResizeObserver(opts: {
+function createEntryResizeObserver(opts: {
   getFlow: () => HTMLDivElement | null;
   heights: Map<string, number>;
   onHeightChanged: () => void;
@@ -312,5 +250,134 @@ export function createEntryResizeObserver(opts: {
       observer = null;
       observed.clear();
     },
+  };
+}
+
+/** 挂载容器/条目 ResizeObserver、宿主前台恢复与用户输入手势，返回统一卸载清理函数。 */
+export function bindChatScrollRuntime(deps: {
+  state: ChatScrollState;
+  optsRef: RefObject<ChatScrollOptions>;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  flowRef: RefObject<HTMLDivElement | null>;
+  dockRef: RefObject<HTMLDivElement | null>;
+  entryObserverRef: RefObject<EntryObserverController | null>;
+  bottomEpsilon: number;
+  showJump: number;
+  setPill: Dispatch<SetStateAction<"none" | "jump" | "fresh">>;
+  setWin: Dispatch<
+    SetStateAction<{ vh: number; top: number; epoch: number; released: string | null }>
+  >;
+  syncMetrics: (box: HTMLDivElement) => void;
+  alignViewport: (box: HTMLDivElement) => boolean | null;
+  followBottom: (box: HTMLDivElement) => boolean;
+  settleJump: (box: HTMLDivElement) => void;
+  syncWindowTop: (box: HTMLDivElement, opts?: { captureAnchor?: boolean; force?: boolean }) => void;
+  maybeAutoFill: (box: HTMLDivElement) => boolean;
+  onPullTopLoadEarlier: () => void;
+  cancelRafs: () => void;
+}) {
+  const { state: s, optsRef, scrollRef, flowRef, dockRef, setPill, setWin } = deps;
+  const el = scrollRef.current;
+  const entryObserver = createEntryResizeObserver({
+    getFlow: () => flowRef.current,
+    heights: s.heights,
+    onHeightChanged: () => {
+      s.heightsVersion += 1;
+    },
+    onMeasure: () => {
+      const scrollEl = scrollRef.current;
+      if (!scrollEl) return;
+      if (s.opened && !s.stick && !s.jumping && s.viewAnchor && s.focusIndex === null) {
+        deps.alignViewport(scrollEl);
+      }
+      deps.maybeAutoFill(scrollEl);
+    },
+  });
+  deps.entryObserverRef.current = entryObserver;
+
+  const syncViewH = (box: HTMLDivElement) => {
+    const ch = box.clientHeight;
+    if (ch <= 0) return;
+    if (s.opened && !s.stick && !s.jumping && s.vh !== ch) {
+      const freshAnchor = captureViewportAnchor(box, flowRef.current);
+      if (freshAnchor) s.viewAnchor = freshAnchor;
+    }
+    // 尚未完成首屏定位前只同步视口高度，绝不用初始 scrollTop=0 覆盖已恢复的记忆坐标。
+    const top = Math.round(box.scrollTop);
+    setWin((w) => (w.vh === ch ? w : s.opened ? { ...w, vh: ch, top } : { ...w, vh: ch }));
+  };
+
+  if (el) {
+    deps.syncMetrics(el);
+    syncViewH(el);
+  }
+  let observer: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    observer = new ResizeObserver(() => {
+      if (s.resizeRaf !== null) return;
+      s.resizeRaf = window.requestAnimationFrame(() => {
+        s.resizeRaf = null;
+        const box = scrollRef.current;
+        if (!box) return;
+        syncViewH(box);
+        if (!deps.followBottom(box)) {
+          s.lastClientH = box.clientHeight;
+          s.lastScrollH = box.scrollHeight;
+        }
+        deps.maybeAutoFill(box);
+      });
+    });
+    for (const node of [el, flowRef.current, dockRef.current]) if (node) observer.observe(node);
+  }
+
+  const offResume = subscribeHostResume(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    const box = scrollRef.current;
+    if (!box) return;
+    syncViewH(box);
+    if (s.stick && !s.jumping) {
+      deps.followBottom(box);
+      deps.syncWindowTop(box, { force: true });
+    } else {
+      const freshAnchor = captureViewportAnchor(box, flowRef.current);
+      if (freshAnchor) s.viewAnchor = freshAnchor;
+      deps.syncWindowTop(box, { force: !freshAnchor });
+    }
+  });
+
+  const unbind =
+    el &&
+    bindChatScrollInput(el, s, {
+      interact: () => optsRef.current.onUserInteract?.(),
+      releaseFocus: () => {
+        const key = s.focusKey;
+        if (key) setWin((w) => (w.released === key ? w : { ...w, released: key }));
+      },
+      syncWindowTop: (box) => {
+        if (!s.stick) s.viewAnchor = captureViewportAnchor(box, flowRef.current);
+        deps.syncWindowTop(box, { force: true });
+      },
+      followBottom: deps.followBottom,
+      settleJump: deps.settleJump,
+      onExpandSettled: (box) => {
+        if (!s.stick) return;
+        const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+        if (dist > deps.bottomEpsilon) {
+          s.stick = false;
+          s.viewAnchor = captureViewportAnchor(box, flowRef.current);
+          if (dist > deps.showJump) setPill((p) => (p === "none" ? "jump" : p));
+          deps.syncWindowTop(box);
+        }
+      },
+      onPullTopLoadEarlier: deps.onPullTopLoadEarlier,
+    });
+
+  return () => {
+    offResume();
+    unbind?.();
+    observer?.disconnect();
+    entryObserver.disconnect();
+    deps.entryObserverRef.current = null;
+    deps.cancelRafs();
   };
 }

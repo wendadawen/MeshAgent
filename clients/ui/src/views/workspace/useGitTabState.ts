@@ -1,0 +1,420 @@
+// Git 标签页数据与竞态槽位 Hook：四槽位严格隔离（graph/commit/dirty/fileDiff），消除加载卡死与刷新残留。
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { reportError } from "../../state/errors";
+import { useMesh } from "../../state/store";
+import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
+import { clearGitCommitRequest } from "../../state/ui";
+import {
+  loadGitCommit,
+  loadGitDiff,
+  loadGitGraph,
+  type GitGraphResult,
+} from "../../state/workspace";
+import { useHubSlotGuard } from "../hooks";
+import { repoPathToWorkspacePath } from "./fileReviewHelpers";
+import { buildBranchGroups, layoutGitGraph } from "./gitGraph";
+
+export const fileDiffKey = (sha: string, path: string) => `${sha}\0${path}`;
+
+const MAX_GIT_CACHE_ENTRIES = 24;
+
+function touchLruMap<T>(prev: ReadonlyMap<string, T>, key: string): Map<string, T> | null {
+  if (!prev.has(key)) return null;
+  let lastKey: string | undefined;
+  for (const k of prev.keys()) lastKey = k;
+  if (lastKey === key) return null;
+  const next = new Map(prev);
+  const val = next.get(key)!;
+  next.delete(key);
+  next.set(key, val);
+  return next;
+}
+
+function putLruMap<T>(
+  prev: ReadonlyMap<string, T>,
+  entries: ReadonlyArray<readonly [string, T]>,
+): Map<string, T> {
+  const next = new Map(prev);
+  for (const [key, value] of entries) {
+    next.delete(key);
+    next.set(key, value);
+  }
+  while (next.size > MAX_GIT_CACHE_ENTRIES) {
+    const oldest = next.keys().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  return next;
+}
+
+export function useGitTabState(session: Session, active: boolean) {
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const [graph, setGraph] = useState<GitGraphResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [selectedBranch, setSelectedBranch] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [limit, setLimit] = useState(80);
+  const [dirtyOpen, setDirtyOpen] = useState(false);
+  const [dirtyFilter, setDirtyFilter] = useState("");
+  const [dirtyDiff, setDirtyDiff] = useState<{
+    title: string;
+    path: string | null;
+    staged: boolean;
+    diff: string;
+    truncated: boolean;
+  } | null>(null);
+
+  const [expandedSha, setExpandedSha] = useState<string | null>(null);
+  const [commitDetails, setCommitDetails] = useState<ReadonlyMap<string, GitCommitDetail>>(
+    () => new Map(),
+  );
+  const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
+  const [detailFileFilter, setDetailFileFilter] = useState("");
+  const [activeFileDiff, setActiveFileDiff] = useState<{ sha: string; path: string } | null>(null);
+  const [fileDiffCache, setFileDiffCache] = useState<
+    ReadonlyMap<string, { diff: string | null; truncated: boolean }>
+  >(() => new Map());
+  const [loadingFileDiff, setLoadingFileDiff] = useState(false);
+  const [fileDiffErr, setFileDiffErr] = useState<string | null>(null);
+  const [loadingDirty, setLoadingDirty] = useState(false);
+
+  const guard = useHubSlotGuard<"graph" | "commit" | "dirty" | "fileDiff">();
+  const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
+  const prevConnectedRef = useRef(connected);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const commitDetailsRef = useRef(commitDetails);
+  commitDetailsRef.current = commitDetails;
+  const fileDiffCacheRef = useRef(fileDiffCache);
+  fileDiffCacheRef.current = fileDiffCache;
+  const pendingFocusRef = useRef<{ sha: string; file: string } | null>(null);
+
+  const reload = useCallback(
+    async (branchVal: string, queryVal: string, limitVal: number) => {
+      if (useMesh.getState().connection.state !== "connected") return;
+      const alive = guard.begin("graph");
+      setLoading(true);
+      try {
+        const data = await loadGitGraph(
+          session.id,
+          limitVal,
+          branchVal || null,
+          queryVal.trim() || null,
+        );
+        if (alive()) setGraph(data);
+      } catch (err) {
+        if (alive()) reportError(err);
+      } finally {
+        if (alive()) setLoading(false);
+      }
+    },
+    [session.id, guard],
+  );
+
+  useEffect(() => {
+    const justDisconnected = prevConnectedRef.current && !connected;
+    prevConnectedRef.current = connected;
+    if (!connected) {
+      if (justDisconnected) {
+        guard.invalidate("graph");
+        setLoading(false);
+      }
+      return;
+    }
+    if (!searchText) {
+      void reload(selectedBranch, "", limit);
+      return () => {
+        guard.invalidate("graph");
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void reload(selectedBranch, searchText, limit);
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      guard.invalidate("graph");
+    };
+  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard]);
+
+  const closeDirtyDiff = useCallback(() => {
+    guard.invalidate("dirty");
+    setLoadingDirty(false);
+    setDirtyDiff(null);
+  }, [guard]);
+
+  const closeActiveFileDiff = useCallback(() => {
+    guard.invalidate("fileDiff");
+    pendingFocusRef.current = null;
+    setLoadingFileDiff(false);
+    setFileDiffErr(null);
+    setActiveFileDiff(null);
+  }, [guard]);
+
+  const fetchSingleFileDiff = useCallback(
+    (sha: string, filePath: string) => {
+      const key = fileDiffKey(sha, filePath);
+      setActiveFileDiff({ sha, path: filePath });
+      setFileDiffErr(null);
+      if (fileDiffCacheRef.current.has(key)) {
+        setFileDiffCache((prev) => touchLruMap(prev, key) ?? prev);
+        guard.invalidate("fileDiff");
+        setLoadingFileDiff(false);
+        return;
+      }
+      const fileAlive = guard.begin("fileDiff");
+      setLoadingFileDiff(true);
+      void (async () => {
+        try {
+          const res = await loadGitCommit(session.id, sha, filePath);
+          if (fileAlive()) {
+            setFileDiffCache((prev) =>
+              putLruMap(prev, [[key, { diff: res.diff, truncated: res.truncated }]]),
+            );
+          }
+        } catch (err) {
+          if (fileAlive()) {
+            reportError(err);
+            setFileDiffErr("加载该文件 Diff 失败，可点击重试");
+          }
+        } finally {
+          if (fileAlive()) setLoadingFileDiff(false);
+        }
+      })();
+    },
+    [guard, session.id],
+  );
+
+  const openCommit = useCallback(
+    async (sha: string, focusFile?: string, toggle = false) => {
+      if (toggle && !focusFile && expandedSha === sha) {
+        guard.invalidate("commit");
+        setLoadingCommitSha(null);
+        setExpandedSha(null);
+        setDetailFileFilter("");
+        return;
+      }
+      setExpandedSha(sha);
+      setDetailFileFilter("");
+      pendingFocusRef.current = focusFile ? { sha, file: focusFile } : null;
+
+      const cached = commitDetailsRef.current.get(sha);
+      if (cached) {
+        setCommitDetails((prev) => touchLruMap(prev, sha) ?? prev);
+        // 命中缓存时也作废在途 commit 槽并清掉旧加载态，避免早先慢提交回包反写。
+        guard.invalidate("commit");
+        setLoadingCommitSha(null);
+        if (focusFile) {
+          const curGraph = graphRef.current;
+          const matched = cached.files.find(
+            (f) =>
+              f.path === focusFile ||
+              repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
+          )?.path;
+          if (matched) {
+            pendingFocusRef.current = null;
+            fetchSingleFileDiff(cached.sha, matched);
+          } else if (curGraph) {
+            pendingFocusRef.current = null;
+          }
+        }
+        return;
+      }
+
+      const alive = guard.begin("commit");
+      setLoadingCommitSha(sha);
+      try {
+        const detail = await loadGitCommit(session.id, sha);
+        if (!alive()) return;
+        setCommitDetails((prev) =>
+          putLruMap(
+            prev,
+            detail.sha === sha
+              ? [[sha, detail]]
+              : [
+                  [sha, detail],
+                  [detail.sha, detail],
+                ],
+          ),
+        );
+        if (focusFile) {
+          const curGraph = graphRef.current;
+          const matched = detail.files.find(
+            (f) =>
+              f.path === focusFile ||
+              repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
+          )?.path;
+          if (matched) {
+            pendingFocusRef.current = null;
+            fetchSingleFileDiff(detail.sha, matched);
+          } else if (curGraph) {
+            pendingFocusRef.current = null;
+          }
+        }
+      } catch (err) {
+        if (alive()) {
+          pendingFocusRef.current = null;
+          setExpandedSha((cur) => (cur === sha ? null : cur));
+          reportError(err);
+        }
+      } finally {
+        if (alive()) setLoadingCommitSha((cur) => (cur === sha ? null : cur));
+      }
+    },
+    [expandedSha, fetchSingleFileDiff, guard, session.id],
+  );
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending || !graph) return;
+    const detail = commitDetails.get(pending.sha);
+    if (!detail) return;
+    pendingFocusRef.current = null;
+    const matched = detail.files.find(
+      (f) =>
+        f.path === pending.file ||
+        repoPathToWorkspacePath(f.path, graph.repo_prefix) === pending.file,
+    )?.path;
+    if (!matched) return;
+    fetchSingleFileDiff(detail.sha, matched);
+  }, [graph, commitDetails, fetchSingleFileDiff]);
+
+  useEffect(() => {
+    if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
+    clearGitCommitRequest(gitCommitRequest.tick);
+    closeDirtyDiff();
+    closeActiveFileDiff();
+    void openCommit(gitCommitRequest.sha, gitCommitRequest.filePath, false);
+  }, [gitCommitRequest, session.id, closeDirtyDiff, closeActiveFileDiff, openCommit]);
+
+  const openDirtyDiff = useCallback(
+    async (file: GitStatusFile | null) => {
+      const alive = guard.begin("dirty");
+      setLoadingDirty(true);
+      try {
+        const res = await loadGitDiff(session.id, file?.path ?? null, {
+          scope: file ? (file.staged ? "staged" : "unstaged") : "head",
+          pathInRepo: true,
+        });
+        if (alive()) {
+          setDirtyDiff({
+            title: file ? file.path : "全部未提交改动",
+            path: file?.path ?? null,
+            staged: Boolean(file?.staged),
+            diff: res.diff,
+            truncated: res.truncated,
+          });
+        }
+      } catch (err) {
+        if (alive()) reportError(err);
+      } finally {
+        if (alive()) setLoadingDirty(false);
+      }
+    },
+    [guard, session.id],
+  );
+
+  useEffect(() => {
+    if (!active || (!dirtyDiff && !activeFileDiff)) return;
+    return registerBackHandler(() => {
+      if (dirtyDiff) {
+        closeDirtyDiff();
+        return true;
+      }
+      if (activeFileDiff) {
+        closeActiveFileDiff();
+        return true;
+      }
+      return false;
+    }, BACK_PRIORITY.view);
+  }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
+
+  const dirtyCount = graph?.dirty_files.length ?? 0;
+  useEffect(() => {
+    if (dirtyCount < 6 && dirtyFilter) setDirtyFilter("");
+  }, [dirtyCount, dirtyFilter]);
+
+  const dirtyKeyword = dirtyCount >= 6 ? dirtyFilter.trim().toLowerCase() : "";
+  const visibleDirtyFiles = useMemo(() => {
+    const files = graph?.dirty_files ?? [];
+    if (!dirtyKeyword) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(dirtyKeyword));
+  }, [graph?.dirty_files, dirtyKeyword]);
+
+  const branchGroups = useMemo(() => buildBranchGroups(graph?.branches ?? []), [graph?.branches]);
+  const rows = useMemo(() => layoutGitGraph(graph?.commits ?? []), [graph?.commits]);
+
+  const selectBranch = useCallback(
+    (nextBranch: string) => {
+      guard.invalidate("commit");
+      guard.invalidate("fileDiff");
+      pendingFocusRef.current = null;
+      setLoadingCommitSha(null);
+      setLoadingFileDiff(false);
+      setFileDiffErr(null);
+      setExpandedSha(null);
+      setActiveFileDiff(null);
+      setDetailFileFilter("");
+      commitDetailsRef.current = new Map();
+      fileDiffCacheRef.current = new Map();
+      setCommitDetails(new Map());
+      setFileDiffCache(new Map());
+      setSelectedBranch(nextBranch);
+      setLimit(80);
+    },
+    [guard],
+  );
+
+  const refreshGraph = useCallback(() => {
+    guard.invalidate("commit");
+    guard.invalidate("fileDiff");
+    pendingFocusRef.current = null;
+    setLoadingCommitSha(null);
+    setLoadingFileDiff(false);
+    setFileDiffErr(null);
+    setExpandedSha(null);
+    setDetailFileFilter("");
+    commitDetailsRef.current = new Map();
+    fileDiffCacheRef.current = new Map();
+    setCommitDetails(new Map());
+    setFileDiffCache(new Map());
+    void reload(selectedBranch, searchText, limit);
+  }, [guard, reload, selectedBranch, searchText, limit]);
+
+  return {
+    graph,
+    loading,
+    selectedBranch,
+    selectBranch,
+    searchText,
+    setSearchText,
+    limit,
+    setLimit,
+    dirtyOpen,
+    setDirtyOpen,
+    dirtyFilter,
+    setDirtyFilter,
+    dirtyDiff,
+    loadingDirty,
+    expandedSha,
+    setExpandedSha,
+    commitDetails,
+    loadingCommitSha,
+    detailFileFilter,
+    setDetailFileFilter,
+    activeFileDiff,
+    fileDiffCache,
+    loadingFileDiff,
+    fileDiffErr,
+    branchGroups,
+    visibleDirtyFiles,
+    rows,
+    openCommit,
+    openDirtyDiff,
+    closeDirtyDiff,
+    closeActiveFileDiff,
+    fetchSingleFileDiff,
+    refreshGraph,
+  };
+}

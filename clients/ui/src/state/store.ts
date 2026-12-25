@@ -1,65 +1,34 @@
-// Hub 数据与界面状态的唯一仓库，以及把实时事件批量合并进仓库的入口。
+// Hub 数据与界面状态的唯一仓库，以及 Toast、可见时间线恢复与实时事件入库入口。
 
 import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
-import {
-  applyCollabTurnUpdated,
-  dropRunningCollabDetails,
-  isCollabChild,
-  patchCollabOnSessionUpdated,
-  type CollabTurnEventsState,
-} from "./collabModel";
+import type { CollabTurnEventsState } from "./collabModel";
 import type { HubDraftCache, NewChatDraft } from "./drafts";
-import { isNarrowViewport, titleOf } from "./format";
+import { isNarrowViewport } from "../lib/format";
+import { runIngest, runRestoreSessionList, type DeferredPendingItem } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
+import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
+import { clearAllPendingSends, consumePendingSend, hasPendingSends } from "./pendingSends";
+import { clearQueueHeld } from "./queueMeta";
+import { appendCappedToast } from "./sessionIndex";
+import { isSessionStreamWatched } from "./streamWatch";
 import {
-  hasSettledTimelineCacheEvent,
-  scheduleShellCacheWrite,
-  scheduleTimelineCacheWrite,
-} from "./offlineCache";
-import { clearAllPendingSends, consumePendingSend } from "./pendingSends";
-import {
-  applyQueueHeldUpdates,
-  clearQueueHeld,
-  isFreshQueueSeq,
-  recordQueueSeq,
-} from "./queueMeta";
-import { shouldMarkUnwatchedStale } from "./streamWatch";
-import {
-  applyTimelineBatch,
-  clearPendingTimeline,
   forgetTimelines,
-  invalidateSessionHydration,
+  hasPendingStreamBody,
   pruneTimelines,
   resumeTimeline,
   touchTimeline,
 } from "./timelineCache";
-import {
-  appendCappedToast,
-  applyContextWatermark,
-  buildAlertTarget,
-  mergeRestoredSessions,
-  reconcileRestoredTimelines,
-  recordLocalSessionCreated,
-  SessionBatch,
-} from "./sessionIndex";
-export {
-  captureSessionListToken,
-  clearSessionMergeState,
-  recordLocalSessionCreated,
-  upsertFreshSession,
-} from "./sessionIndex";
-import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   ActiveNotificationTarget,
   Alert,
+  Draft,
   ExternalMcpServer,
   FileOpenRequest,
   GitCommitRequest,
   LinkInfo,
   ModelPrefs,
-  Draft,
   NarrowView,
   PanelState,
   ProviderInfo,
@@ -252,47 +221,10 @@ export function toast(
 }
 
 export function dismissToast(id: number) {
-  useMesh.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-}
-
-/** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并让等待态或状态矛盾会话重拉详情。 */
-export function restoreSessionList(list: Session[], listToken?: number) {
-  const invalidatedIds = new Set<string>();
-  const currentHubId = useMesh.getState().hubId;
   useMesh.setState((s) => {
-    const { sessions, droppedIds } = mergeRestoredSessions(s.sessions, list, listToken);
-    for (const id of droppedIds) invalidatedIds.add(id);
-    const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
-    const { timelines, collabDirty, contradictedIds } = reconcileRestoredTimelines(
-      s.sessions,
-      sessions,
-      s.timelines,
-      s.collabDirty,
-      s.collabs,
-    );
-    for (const id of contradictedIds) {
-      invalidatedIds.add(id);
-      const pending = loadingBuffers.get(id);
-      if (pending) pending.stale = true;
-    }
-    return {
-      sessions,
-      timelines,
-      collabDirty,
-      sessionLoadErrors: {},
-      sessionLoadGen: s.sessionLoadGen + 1,
-      pendingVersion: s.pendingVersion + 1,
-      activeId:
-        keepActive || s.newChat
-          ? s.activeId
-          : (sessions.find((x) => !x.archived && !x.parent_id)?.id ?? null),
-    };
+    if (!s.toasts.some((t) => t.id === id)) return s;
+    return { toasts: s.toasts.filter((t) => t.id !== id) };
   });
-  for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
-  const next = useMesh.getState();
-  if (next.hubId && next.sessions.length > 0) {
-    scheduleShellCacheWrite(next.hubId, next.sessions, next.activeId);
-  }
 }
 
 export interface LoadingBuffer {
@@ -324,17 +256,24 @@ export function resumeVisibleTimeline() {
   const tl = s.timelines[id];
   if (!tl) return;
   touchTimeline(id);
+  const canPersist = isSessionStreamWatched(id) || hasPendingStreamBody(id);
   const next = resumeTimeline(id, tl);
   const timelines = pruneTimelines(next === tl ? s.timelines : { ...s.timelines, [id]: next }, id);
   if (timelines !== s.timelines) useMesh.setState({ timelines });
   const kept = timelines[id];
-  if (s.hubId && next !== tl && kept?.loaded) {
+  if (s.hubId && canPersist && next !== tl && kept?.loaded) {
     scheduleTimelineCacheWrite(s.hubId, id, kept);
   }
 }
 
-/** 未加载完成期间到达的实时 user_message 暂存，待时间线 loaded 后补消乐观发送气泡。 */
-const deferredPendingConsumes = new Map<string, Array<{ text: string; imageCount: number }>>();
+/** 仅对存在本地待消乐观发送的会话暂存未加载完成期的 user_message，待时间线 loaded 后补消气泡。 */
+const deferredPendingConsumes = new Map<string, DeferredPendingItem[]>();
+
+function deferPendingConsume(sid: string, item: DeferredPendingItem) {
+  const list = deferredPendingConsumes.get(sid);
+  if (list) list.push(item);
+  else deferredPendingConsumes.set(sid, [item]);
+}
 
 useMesh.subscribe((s, prev) => {
   if (s.hubId !== prev.hubId) {
@@ -346,6 +285,10 @@ useMesh.subscribe((s, prev) => {
     if (s.timelines !== prev.timelines) {
       forgetTimelines(s.timelines);
       for (const [sid, list] of deferredPendingConsumes) {
+        if (!hasPendingSends(sid)) {
+          deferredPendingConsumes.delete(sid);
+          continue;
+        }
         if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
         deferredPendingConsumes.delete(sid);
         for (const item of list) consumePendingSend(sid, item.text, item.imageCount);
@@ -369,220 +312,14 @@ useMesh.subscribe((s, prev) => {
     resumeVisibleTimeline();
 });
 
+/** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并让等待态或状态矛盾会话重拉详情。 */
+export function restoreSessionList(list: Session[], listToken?: number) {
+  runRestoreSessionList(useMesh, loadingBuffers, list, listToken);
+}
+
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
-  const alerts: Alert[] = [];
-  if (batch.length === 0) return alerts;
-  const regular: EventEnvelope[] = [];
-  for (const env of batch) {
-    if (isEphemeralWorkspaceEvent(env)) {
-      emitWorkspaceEvent(env);
-    } else {
-      regular.push(env);
-    }
-  }
-  if (regular.length === 0) return alerts;
-  const activeHubId = useMesh.getState().hubId;
-  const consumedPending: Array<{ sid: string; text: string; imageCount: number }> = [];
-  const heldUpdates: Array<{ sid: string; held: boolean }> = [];
-  const settledTimelines: string[] = [];
-  let sessionsChanged = false;
-  for (const env of regular) {
-    if (
-      env.event.type === "session_updated" &&
-      (env.event.session.status === "waiting_approval" || env.event.session.archived)
-    ) {
-      invalidateSessionHydration(activeHubId, env.event.session.id);
-    }
-  }
-  useMesh.setState((s) => {
-    const batchSessions = new SessionBatch(s.sessions);
-    let {
-      queues,
-      runStartedAt,
-      timelines,
-      collabs,
-      collabDirty,
-      collabTurnEvents,
-      lastSeq,
-      pendingVersion,
-      sessionLoadGen,
-    } = s;
-    const bySession = new Map<string, EventEnvelope[]>();
-    const pushAlert = (
-      sid: string,
-      kind: Alert["kind"],
-      error: Alert["error"],
-      ids: { turnId?: string; requestId?: string },
-    ) => {
-      alerts.push({
-        title: titleOf(batchSessions.get(sid)),
-        kind,
-        error,
-        away: !isViewingSession(s, sid),
-        target: buildAlertTarget(s.hubId, sid, kind, ids),
-      });
-    };
-    for (const env of regular) {
-      if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
-      const ev = env.event;
-      const sid = env.session_id;
-      if (ev.type === "session_updated") {
-        if (batchSessions.upsert(ev.session)) {
-          recordLocalSessionCreated(ev.session.id);
-        }
-        const patched = patchCollabOnSessionUpdated(
-          collabs,
-          timelines,
-          ev.session,
-          s.hubId,
-          collabTurnEvents,
-        );
-        collabs = patched.collabs;
-        collabTurnEvents = patched.collabTurnEvents;
-        if (ev.session.archived) {
-          heldUpdates.push({ sid: ev.session.id, held: false });
-          if (queues[ev.session.id]?.length) {
-            const { [ev.session.id]: _cleared, ...restQueues } = queues;
-            queues = restQueues;
-          }
-        }
-      }
-      if (ev.type === "collab_turn_updated") {
-        if (sid) loadingBuffers.get(sid)?.events.push(env);
-        const updated = applyCollabTurnUpdated(
-          {
-            hubId: s.hubId,
-            sessions: batchSessions.sessions,
-            collabs,
-            collabDirty,
-            collabTurnEvents,
-            findSession: batchSessions.get,
-          },
-          sid,
-          ev.turn,
-        );
-        collabs = updated.collabs;
-        collabDirty = updated.collabDirty;
-        collabTurnEvents = updated.collabTurnEvents;
-        continue;
-      }
-      if (!sid) continue;
-      const loadingBuf = loadingBuffers.get(sid);
-      if (loadingBuf) {
-        loadingBuf.events.push(env);
-        if (shouldMarkUnwatchedStale(sid, [env])) loadingBuf.stale = true;
-      }
-      const tl = timelines[sid];
-      if (tl?.loaded) {
-        const pending = bySession.get(sid);
-        if (pending) pending.push(env);
-        else bySession.set(sid, [env]);
-      }
-      if (ev.type === "user_message") {
-        if (tl?.loaded) consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
-        else {
-          const item = { text: ev.text, imageCount: ev.images.length };
-          const list = deferredPendingConsumes.get(sid);
-          if (list) list.push(item);
-          else deferredPendingConsumes.set(sid, [item]);
-        }
-      } else if (ev.type === "queue_updated") {
-        if (isFreshQueueSeq(sid, env.seq)) {
-          recordQueueSeq(sid, env.seq);
-          queues = { ...queues, [sid]: ev.queue };
-          heldUpdates.push({ sid, held: Boolean(ev.held && ev.queue.length > 0) });
-        }
-      } else if (ev.type === "context_updated") {
-        const session = batchSessions.get(sid);
-        if (session) batchSessions.upsert(applyContextWatermark(session, ev));
-      } else if (ev.type === "turn_started") {
-        if (!(tl?.loaded && env.seq > 0 && env.seq <= tl.lastSeq)) {
-          runStartedAt = { ...runStartedAt, [sid]: env.ts };
-        }
-      } else if (ev.type === "turn_finished") {
-        const { [sid]: _done, ...rest } = runStartedAt;
-        runStartedAt = rest;
-        pendingVersion += 1;
-        if (
-          !ev.interrupted &&
-          !isCollabChild(batchSessions.sessions, collabs, sid, batchSessions.get) &&
-          (!ev.ok ||
-            (!ev.suppress_notify && !queues[sid]?.length && !batchSessions.hasBusyChild(sid)))
-        ) {
-          pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
-        }
-      } else if (ev.type === "approval_requested") {
-        collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
-        pendingVersion += 1;
-        pushAlert(sid, "approval", null, { requestId: ev.request.id });
-      } else if (ev.type === "question_requested") {
-        pendingVersion += 1;
-        if (!ev.request.awaiting_parent) {
-          pushAlert(sid, "question", null, { requestId: ev.request.id });
-        }
-      } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
-        if (ev.type === "approval_resolved") {
-          collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
-        }
-        pendingVersion += 1;
-      } else if (ev.type === "request_escalated") {
-        pendingVersion += 1;
-        pushAlert(sid, "question", null, { requestId: ev.request_id });
-      }
-    }
-    let invalidatedAny = false;
-    for (const [id, events] of bySession) {
-      const tl = timelines[id];
-      if (!tl) continue;
-      if (shouldMarkUnwatchedStale(id, events)) {
-        clearPendingTimeline(id);
-        if (timelines === s.timelines) timelines = { ...timelines };
-        timelines[id] = { ...tl, loaded: false };
-        invalidatedAny = true;
-        continue;
-      }
-      const next = applyTimelineBatch(id, tl, events, isViewingSession(s, id));
-      if (next === tl) continue;
-      if (timelines === s.timelines) timelines = { ...timelines };
-      timelines[id] = next;
-      if (tl.loaded && !next.loaded) invalidatedAny = true;
-      else if (next.loaded && hasSettledTimelineCacheEvent(events)) settledTimelines.push(id);
-    }
-    if (invalidatedAny) sessionLoadGen += 1;
-    if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
-    const sessions = batchSessions.finish();
-    sessionsChanged = sessions !== s.sessions;
-    const patch = {
-      sessions,
-      queues,
-      runStartedAt,
-      timelines,
-      collabs,
-      collabDirty,
-      collabTurnEvents,
-      lastSeq,
-      pendingVersion,
-      sessionLoadGen,
-    };
-    const changed = (Object.keys(patch) as (keyof typeof patch)[]).some((k) => patch[k] !== s[k]);
-    return changed ? patch : s;
-  });
-  applyQueueHeldUpdates(heldUpdates);
-  for (const item of consumedPending) {
-    consumePendingSend(item.sid, item.text, item.imageCount);
-  }
-  const after = useMesh.getState();
-  if (after.hubId && after.hubId === activeHubId) {
-    if (sessionsChanged && after.sessions.length > 0) {
-      scheduleShellCacheWrite(after.hubId, after.sessions, after.activeId);
-    }
-    for (const sid of settledTimelines) {
-      const tl = after.timelines[sid];
-      if (tl?.loaded) scheduleTimelineCacheWrite(after.hubId, sid, tl);
-    }
-  }
-  return alerts;
+  return runIngest(useMesh, loadingBuffers, isViewingSession, deferPendingConsume, batch);
 }
 
 // 状态仓库被热更新替换会丢掉已建立的连接与状态，开发模式下直接整页刷新重连。

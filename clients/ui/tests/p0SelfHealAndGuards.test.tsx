@@ -33,7 +33,7 @@ function testSession(extra: Partial<Parameters<typeof makeSession>[0]> = {}) {
     id: "s1",
     title: "测试会话",
     provider: "agy",
-    model: "gemini-4-neon",
+    model: "gemini-2.5-pro",
     ...extra,
   });
 }
@@ -273,9 +273,9 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
 
   it("TurnChangesBar 忽略 execute/read 输出的只读 git show/diff，不误报修改了文件", () => {
     const gitShowOut = [
-      "diff --git a/vllm/fastbf16.py b/vllm/fastbf16.py",
-      "--- a/vllm/fastbf16.py",
-      "+++ b/vllm/fastbf16.py",
+      "diff --git a/src/math_utils.py b/src/math_utils.py",
+      "--- a/src/math_utils.py",
+      "+++ b/src/math_utils.py",
       "@@ -1,2 +1,2 @@",
       "-old()",
       "+new()",
@@ -286,7 +286,7 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
           kind: "tool",
           id: "cmd-1",
           name: "execute",
-          input: "git show 11fcea9067e",
+          input: "git show 0123456789a",
           output: gitShowOut,
           ok: true,
           startedAt: 100,

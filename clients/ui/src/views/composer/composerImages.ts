@@ -1,13 +1,30 @@
 // 输入舱图片附件校验、读取、单次选择器防重入与按会话串行合并队列（从 Composer.tsx 拆出以保持体量精简）。
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type RefObject,
+} from "react";
+import { runWithConcurrency } from "../../lib/concurrency";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment } from "../../state/types";
-import { draftOf, updateDraftImages } from "../../state/ui";
+import {
+  draftOf,
+  FILE_MENTION_DRAG_MIME,
+  insertToComposer,
+  updateDraftImages,
+} from "../../state/ui";
 import { readImage, resolveImageMime } from "./ComposerParts";
+import { canCompressImage } from "./imageCompress";
 
 const MAX_IMAGES = 20;
+const MAX_RAW_IMAGE_BYTES = 50 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
 
@@ -60,7 +77,7 @@ function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
 }
 
 /** 处理混合剪贴板（富文本/文字 + 图片）：保留纯文本插入光标处并附加图片，防误吞文字。 */
-export function insertClipboardTextAndImages(opts: {
+function insertClipboardTextAndImages(opts: {
   clipboardData: DataTransfer;
   target: HTMLTextAreaElement;
   onText: (value: string) => void;
@@ -87,7 +104,7 @@ export function insertClipboardTextAndImages(opts: {
   opts.onFiles(files);
 }
 
-export function addComposerImages(opts: {
+function addComposerImages(opts: {
   sessionId: string;
   files: File[];
   allowImages: boolean;
@@ -96,7 +113,9 @@ export function addComposerImages(opts: {
   const { sessionId, files, allowImages, modelName } = opts;
   const epoch = currentHubEpoch();
   const originHubId = useMesh.getState().hubId;
-  enqueueImageAdd(sessionId, async () => {
+  const queueKey = `${originHubId ?? ""}:${sessionId}`;
+  enqueueImageAdd(queueKey, async () => {
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) return;
     const resolved = files.map((f) => ({ file: f, info: resolveImageMime(f) }));
     const supported = resolved.filter(
       (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
@@ -111,8 +130,28 @@ export function addComposerImages(opts: {
       toast(`${modelName} 不支持图片`, "alert");
       return;
     }
-    const valid = supported.filter((x) => x.file.size <= MAX_IMAGE_BYTES);
-    if (valid.length < supported.length) {
+    let rawExceeded = false;
+    let singleExceeded = false;
+    const valid = supported.filter(({ file, info }) => {
+      // 可压缩原图先仅按 50 MB 防解码 OOM 拦截，压缩后再按实际字节做 10 MB / 20 MB 精确校验；
+      // 不可压缩格式（GIF 或无 createImageBitmap 环境）原图大小即最终大小，直接提前拦截省内存。
+      if (canCompressImage(info.mime)) {
+        if (file.size > MAX_RAW_IMAGE_BYTES) {
+          rawExceeded = true;
+          return false;
+        }
+        return true;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        singleExceeded = true;
+        return false;
+      }
+      return true;
+    });
+    if (rawExceeded) {
+      toast("单张原图不能超过 50 MB", "alert");
+    }
+    if (singleExceeded) {
       toast("单张图片不能超过 10 MB", "alert");
     }
     if (valid.length === 0) return;
@@ -126,19 +165,49 @@ export function addComposerImages(opts: {
     const accepted: typeof withinCount = [];
     let totalExceeded = false;
     for (const item of withinCount) {
-      if (usedBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
-        totalExceeded = true;
-        continue;
+      if (!canCompressImage(item.info.mime)) {
+        if (usedBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
+          totalExceeded = true;
+          continue;
+        }
+        usedBytes += item.file.size;
       }
-      usedBytes += item.file.size;
       accepted.push(item);
     }
     if (totalExceeded) {
       toast("图片总大小不能超过 20 MB", "alert");
     }
     if (accepted.length === 0) return;
-    const read = await Promise.all(accepted.map(({ file: f, info }) => readImage(f, info.mime)));
-    const added = read.filter((x): x is ImageAttachment => x !== null);
+    const read: Array<ImageAttachment | null> = new Array(accepted.length).fill(null);
+    const indexed = accepted.map((item, idx) => ({ item, idx }));
+    await runWithConcurrency(
+      indexed,
+      2,
+      async ({ item, idx }) => {
+        read[idx] = await readImage(item.file, item.info.mime);
+      },
+      () => isHubEpoch(epoch) && useMesh.getState().hubId === originHubId,
+    );
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) return;
+    let postSingleExceeded = false;
+    let failedCount = 0;
+    const added = read.filter((x): x is ImageAttachment => {
+      if (x === null) {
+        failedCount += 1;
+        return false;
+      }
+      if (imageByteSize(x) > MAX_IMAGE_BYTES) {
+        postSingleExceeded = true;
+        return false;
+      }
+      return true;
+    });
+    if (failedCount > 0) {
+      toast("部分图片读取失败，请重试", "alert");
+    }
+    if (postSingleExceeded && !singleExceeded) {
+      toast("单张图片不能超过 10 MB", "alert");
+    }
     if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) {
       return;
     }
@@ -271,4 +340,111 @@ export function useSingleImagePicker(
   );
 
   return { picking, openPicker, onInputChange };
+}
+
+/** 统一管理输入舱图片选择、粘贴、拖拽导入与拖拽高亮复位，避免在 Composer 主组件堆叠事件细节。 */
+export function useComposerAttachments(opts: {
+  sid: string;
+  hubId: string | null;
+  archived: boolean;
+  imagesOk: boolean;
+  modelName: string;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  fileRef: RefObject<HTMLInputElement | null>;
+  textRef: RefObject<string>;
+  flushText: (sid: string, value: string, hubId: string | null) => void;
+  commitLocalText: (value: string, immediate?: boolean) => void;
+}) {
+  const {
+    sid,
+    hubId,
+    archived,
+    imagesOk,
+    modelName,
+    inputRef,
+    fileRef,
+    textRef,
+    flushText,
+    commitLocalText,
+  } = opts;
+  const [dropping, setDropping] = useState(false);
+
+  // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
+  useEffect(() => {
+    if (!dropping) return;
+    const clearDrop = () => setDropping(false);
+    window.addEventListener("dragend", clearDrop);
+    window.addEventListener("drop", clearDrop);
+    return () => {
+      window.removeEventListener("dragend", clearDrop);
+      window.removeEventListener("drop", clearDrop);
+    };
+  }, [dropping]);
+
+  const addImages = (files: File[]) => {
+    flushText(sid, inputRef.current?.value ?? textRef.current, hubId);
+    addComposerImages({
+      sessionId: sid,
+      files,
+      allowImages: imagesOk,
+      modelName,
+    });
+  };
+  const { picking, openPicker, onInputChange } = useSingleImagePicker(fileRef, addImages);
+
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (archived) return;
+    insertClipboardTextAndImages({
+      clipboardData: e.clipboardData,
+      target: inputRef.current ?? e.currentTarget,
+      onText: (v) => commitLocalText(v, true),
+      onFiles: addImages,
+      preventDefault: () => e.preventDefault(),
+    });
+  };
+
+  const onDragOver = (e: DragEvent) => {
+    if (
+      e.dataTransfer.types.includes("Files") ||
+      e.dataTransfer.types.includes(FILE_MENTION_DRAG_MIME)
+    ) {
+      e.preventDefault();
+      setDropping(true);
+    }
+  };
+
+  const onDragLeave = (e: DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+  };
+
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDropping(false);
+    if (archived) return;
+    const draggedMention = e.dataTransfer.getData(FILE_MENTION_DRAG_MIME);
+    if (draggedMention) {
+      insertToComposer(sid, draggedMention);
+      return;
+    }
+    addImages(Array.from(e.dataTransfer.files));
+  };
+
+  const removeImage = useCallback(
+    (index: number) => {
+      updateDraftImages(sid, (images) => images.filter((_, j) => j !== index));
+    },
+    [sid],
+  );
+
+  return {
+    dropping,
+    picking,
+    openPicker,
+    onInputChange,
+    onPaste,
+    onDragOver,
+    onDragLeave,
+    onDrop,
+    removeImage,
+  };
 }

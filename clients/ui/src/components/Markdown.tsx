@@ -25,8 +25,6 @@ import { extractLatexSelectionText } from "./katexCopy";
 import {
   createStreamingBlockCache,
   hasCrossBlockDefinitions,
-  hasMermaidBlock,
-  splitStreamingBlocks,
   updateStreamingBlocks,
 } from "./markdownBlocks";
 import { MarkdownBlockquote } from "./markdownCallout";
@@ -35,16 +33,16 @@ import {
   InPreCtx,
   MarkdownCtx,
   MarkdownTable,
+  rehypeLimitCodeHighlight,
   type HastNode,
   type MarkdownRuntime,
 } from "./MarkdownCodeBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
-import { SYNTAX_ALIASES, SYNTAX_LANGUAGES } from "./syntax";
+import { SYNTAX_LANGUAGES } from "./syntax";
 import { rehypeEnhanceSyntax } from "./syntaxEnhance";
+import { SYNTAX_ALIASES } from "./syntaxVocab";
 import styles from "./Markdown.module.css";
-
-export { splitStreamingBlocks };
 
 const InLinkCtx = createContext(false);
 
@@ -60,24 +58,11 @@ const BARE_COMPOUND_EXT_RE =
 // 无扩展名工作区常见根文件白名单（已剔除被扩展名规则覆盖的冗余项）。
 const BARE_KNOWN_NAMES = new Set(["Makefile", "Dockerfile", "LICENSE"]);
 // 使用歧义后缀（`.json`/`.lock`/`.html`）但高置信度属于项目根目录清单的文件名。
-const BARE_ROOT_MANIFESTS = new Set([
-  "package.json",
-  "package-lock.json",
-  "tsconfig.json",
-  "Cargo.lock",
-  "yarn.lock",
-  "poetry.lock",
-  "uv.lock",
-  "Gemfile.lock",
-  "flake.lock",
-  "composer.json",
-  "deno.json",
-  "biome.json",
-  "turbo.json",
-  "vercel.json",
-  "tauri.conf.json",
-  "index.html",
-]);
+const BARE_ROOT_MANIFESTS = new Set(
+  "package.json package-lock.json tsconfig.json Cargo.lock yarn.lock poetry.lock uv.lock Gemfile.lock flake.lock composer.json deno.json biome.json turbo.json vercel.json tauri.conf.json index.html".split(
+    " ",
+  ),
+);
 const COLON_LINE_SRC = ":L?\\d+(?::\\d+|-L?\\d+)?";
 const LINE_SUFFIX_RE = new RegExp(`(?:${COLON_LINE_SRC}|#L?\\d+(?:-L?\\d+)?)$`, "i");
 
@@ -124,7 +109,10 @@ const LOCAL_FILE_URI_RE = /^file:\/\/(?:localhost)?\//i;
 const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const LOCAL_HREF_PREFIX = "file://mesh-local/";
 const LOCAL_HREF_PREFIX_RE = /^file:\/\/mesh-local\//i;
-const LOCAL_HREF_RE = new RegExp(`^(?:[a-zA-Z]:[\\\\/]|[^:/?#]+${COLON_LINE_SRC}$)`, "i");
+const LOCAL_HREF_RE = new RegExp(
+  `^(?:[a-zA-Z]:[\\\\/][^\\s<>|"'?*]+|(?:Makefile|Dockerfile|LICENSE|[\\p{L}\\p{N}._-]*[\\p{L}\\p{N}_]\\.[A-Za-z0-9]+)${COLON_LINE_SRC})$`,
+  "iu",
+);
 
 function stripControlAndTrim(value: string): string {
   return value.replace(CONTROL_CHAR_RE, "").trim();
@@ -184,7 +172,7 @@ function safeUrlTransform(url: string): string {
     const local = stripControlAndTrim(cleaned.replace(LOCAL_HREF_PREFIX_RE, ""));
     return isProtectedLocalHref(local) ? `${LOCAL_HREF_PREFIX}${local}` : "";
   }
-  if (LOCAL_FILE_URI_RE.test(cleaned) || isProtectedLocalHref(cleaned)) {
+  if (LOCAL_FILE_URI_RE.test(cleaned) || isProtectedLocalHref(cleaned) || /^tel:/i.test(cleaned)) {
     return cleaned;
   }
   return defaultUrlTransform(cleaned);
@@ -195,21 +183,23 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
   const clean = resolveSafeHref(props.href);
   const isSafe = clean !== null;
   const isHttp = Boolean(clean && /^https?:\/\//i.test(clean));
+  const intercept = (e: { preventDefault: () => void }) => {
+    if (!isSafe) {
+      e.preventDefault();
+    } else if (onOpenLink) {
+      e.preventDefault();
+      onOpenLink(clean);
+    }
+  };
   return (
     <a
       href={clean ?? undefined}
       title={clean ?? undefined}
       target={isHttp && !onOpenLink ? "_blank" : undefined}
       rel={isHttp && !onOpenLink ? "noreferrer" : undefined}
-      onClick={(e) => {
-        if (!isSafe) {
-          e.preventDefault();
-          return;
-        }
-        if (onOpenLink) {
-          e.preventDefault();
-          onOpenLink(clean);
-        }
+      onClick={intercept}
+      onAuxClick={(e) => {
+        if (e.button === 1) intercept(e);
       }}
     >
       <InLinkCtx.Provider value={true}>{props.children}</InLinkCtx.Provider>
@@ -231,9 +221,13 @@ function SafeImage(props: { src?: string; alt?: string }) {
     setResolved(null);
     if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw)) return;
     let alive = true;
-    void onResolveImage(raw).then((url) => {
-      if (alive) setResolved(url);
-    });
+    void onResolveImage(raw)
+      .then((url) => {
+        if (alive) setResolved(url);
+      })
+      .catch(() => {
+        if (alive) setResolved(null);
+      });
     return () => {
       alive = false;
     };
@@ -370,6 +364,7 @@ function getRehypePlugins(
     }
     if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
     if (needHighlight) {
+      plugins.push(rehypeLimitCodeHighlight);
       plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
       plugins.push(rehypeEnhanceSyntax);
     }
@@ -379,7 +374,9 @@ function getRehypePlugins(
 }
 
 const MAX_BLOCK_CACHE = 120;
+const MAX_BLOCK_CACHE_CHARS = 512 * 1024;
 const completedBlockCache = new Map<string, ReactNode>();
+let completedBlockCacheChars = 0;
 
 function getCachedMarkdownNode(
   source: string,
@@ -401,16 +398,27 @@ function getCachedMarkdownNode(
     components: MARKDOWN_COMPONENTS,
     children: source,
   });
-  if (completedBlockCache.size >= MAX_BLOCK_CACHE) {
+  if (source.length > MAX_BLOCK_CACHE_CHARS) return rendered;
+  while (
+    completedBlockCache.size >= MAX_BLOCK_CACHE ||
+    completedBlockCacheChars + source.length > MAX_BLOCK_CACHE_CHARS
+  ) {
     const oldest = completedBlockCache.keys().next().value;
-    if (oldest !== undefined) completedBlockCache.delete(oldest);
+    if (oldest === undefined) break;
+    completedBlockCache.delete(oldest);
+    completedBlockCacheChars -= oldest.length;
   }
   completedBlockCache.set(source, rendered);
+  completedBlockCacheChars += source.length;
   return rendered;
 }
 
-const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light?: boolean }) {
-  const { source, light = false } = props;
+const MarkdownBlock = memo(function MarkdownBlock(props: {
+  source: string;
+  light?: boolean;
+  allowCache?: boolean;
+}) {
+  const { source, light = false, allowCache = true } = props;
   const { remarkPlugins, rehypePlugins, cacheable } = useMemo(() => {
     const hasStar = source.includes("*");
     const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
@@ -419,9 +427,9 @@ const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light
     return {
       remarkPlugins: getRemarkPlugins(hasStar, hasMath),
       rehypePlugins: getRehypePlugins(hasHtml, hasMath, !light && hasFence),
-      cacheable: !light && (source.length >= 120 || hasFence || hasMath),
+      cacheable: allowCache && !light && (source.length >= 120 || hasFence || hasMath),
     };
-  }, [source, light]);
+  }, [source, light, allowCache]);
   return useMemo(() => {
     if (cacheable) {
       return getCachedMarkdownNode(source, remarkPlugins, rehypePlugins);
@@ -459,25 +467,29 @@ export const Markdown = memo(function Markdown(props: {
   const blockCacheRef = useRef(createStreamingBlockCache());
   const stickyBlocksRef = useRef<string[] | null>(null);
 
-  const { blocks, fullSource } = useMemo(() => {
+  const { blocks, fullSource, allowCache } = useMemo(() => {
     if (streaming && props.text.length > 320) {
       const next = updateStreamingBlocks(blockCacheRef.current, props.text);
       stickyBlocksRef.current = next;
-      return { blocks: next, fullSource: "" };
+      // 流式态严禁写入全局定稿缓存，避免高频重写冲刷已定稿历史消息的 LRU 缓存。
+      return { blocks: next, fullSource: "", allowCache: false };
     }
     if (
       !streaming &&
       stickyBlocksRef.current &&
       stickyBlocksRef.current.length > 1 &&
       props.text === blockCacheRef.current.rawSource &&
-      hasMermaidBlock(props.text) &&
       !hasCrossBlockDefinitions(props.text)
     ) {
-      // 回复结束且含已挂载 Mermaid 图表（又无跨块定义或松散列表）时原地保留定稿块，其余情况收敛单树定稿。
-      return { blocks: stickyBlocksRef.current, fullSource: "" };
+      // 无跨块引用定义/松散列表时一律原地定稿（仅末块切 light=false），保持前序块 props 稳定零重解析。
+      return { blocks: stickyBlocksRef.current, fullSource: "", allowCache: false };
     }
     stickyBlocksRef.current = null;
-    return { blocks: null, fullSource: normalizeMathDelimiters(props.text) };
+    return {
+      blocks: null,
+      fullSource: normalizeMathDelimiters(props.text),
+      allowCache: !streaming,
+    };
   }, [streaming, props.text]);
 
   const slideRuntime = useMemo<MarkdownRuntime>(
@@ -489,7 +501,11 @@ export const Markdown = memo(function Markdown(props: {
       ...slideRuntime,
       renderSlide: (slide: string) => (
         <MarkdownCtx.Provider value={slideRuntime}>
-          <MarkdownBlock source={normalizeMathDelimiters(slide)} light={streaming} />
+          <MarkdownBlock
+            source={normalizeMathDelimiters(slide)}
+            light={streaming}
+            allowCache={!streaming}
+          />
         </MarkdownCtx.Provider>
       ),
     }),
@@ -516,10 +532,15 @@ export const Markdown = memo(function Markdown(props: {
               key={idx}
               source={block}
               light={streaming && idx === blocks.length - 1}
+              allowCache={allowCache}
             />
           ))
         ) : (
-          <MarkdownBlock source={blocks ? (blocks[0] ?? "") : fullSource} light={streaming} />
+          <MarkdownBlock
+            source={blocks ? (blocks[0] ?? "") : fullSource}
+            light={streaming}
+            allowCache={allowCache}
+          />
         )}
       </div>
     </MarkdownCtx.Provider>

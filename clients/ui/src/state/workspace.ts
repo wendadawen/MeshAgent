@@ -22,7 +22,6 @@ import type {
 } from "../protocol";
 import { invoke } from "./connection";
 import { expectReply } from "./rpc";
-export { onWorkspaceEvent } from "./workspaceEvents";
 
 export interface GitGraphResult {
   branch: string | null;
@@ -33,7 +32,7 @@ export interface GitGraphResult {
   commits: GitCommitInfo[];
 }
 
-export interface GitDiffResult {
+interface GitDiffResult {
   diff: string;
   truncated: boolean;
   source: GitDiffSource;
@@ -42,7 +41,7 @@ export interface GitDiffResult {
   commit?: GitDiffCommitRef;
 }
 
-export interface GitDiffQueryOptions {
+interface GitDiffQueryOptions {
   scope?: GitDiffScope;
   pathInRepo?: boolean;
   baseSha?: string;

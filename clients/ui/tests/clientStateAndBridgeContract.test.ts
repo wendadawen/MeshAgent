@@ -15,11 +15,9 @@ import type {
   Session,
 } from "../src/protocol";
 import { decide, ensureLoaded, interrupt, send, setModel } from "../src/state/actions";
-import {
-  collabTurnKey,
-  loadCollabTurnEvents,
-  refreshCollabIfDirty,
-} from "../src/state/collaboration";
+import { collabTurnKey } from "../src/state/collabModel";
+import { loadCollabTurnEvents } from "../src/state/collaboration";
+import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { connectHub, removeHub, startConnection } from "../src/state/connection";
 import {
   setProviderAutoCompact,

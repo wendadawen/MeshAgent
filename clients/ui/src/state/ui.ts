@@ -1,7 +1,9 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { EMPTY_DRAFT, persistHubDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
-import { isNarrowViewport } from "./format";
+import { writeClipboardText } from "../lib/clipboard";
+import { EMPTY_DRAFT, syncHubDraftText, type NewChatDraft } from "./drafts";
+import { persistHubDraft } from "./draftPersistence";
+import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
 import { toast, useMesh, type Dialog } from "./store";
@@ -314,38 +316,8 @@ export function fillComposer(sessionId: string, text: string) {
 }
 
 /** 跨端剪贴板写入：Android 优先走原生 ClipboardManager，其余平台走 Clipboard API 并自动回退到隐藏 textarea。 */
-export async function writeClipboard(text: string): Promise<boolean> {
-  try {
-    const native = await writeNativeClipboard(text);
-    if (native !== null) return native;
-  } catch {
-    // 原生桥异常时回退到 Web 剪贴板链路
-  }
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // 部分 WebView 在失焦或权限受限时拒绝 Clipboard API，走回退路径。
-    }
-  }
-  const box = document.createElement("textarea");
-  box.value = text;
-  box.setAttribute("readonly", "");
-  box.style.position = "fixed";
-  box.style.opacity = "0";
-  box.style.pointerEvents = "none";
-  document.body.appendChild(box);
-  try {
-    box.focus({ preventScroll: true });
-    box.select();
-    box.setSelectionRange(0, box.value.length);
-    return document.execCommand("copy");
-  } catch {
-    return false;
-  } finally {
-    document.body.removeChild(box);
-  }
+export function writeClipboard(text: string): Promise<boolean> {
+  return writeClipboardText(text, writeNativeClipboard);
 }
 
 export async function copyText(text: string, message = "已复制"): Promise<boolean> {

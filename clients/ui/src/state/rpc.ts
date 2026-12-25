@@ -8,8 +8,13 @@ import {
   type SaveFileInput,
 } from "../bridge/interface";
 import type { Command, Reply } from "../protocol";
-import { fail, reportError, unexpected } from "./errors";
-import { parseSafeHttpUrl } from "./format";
+import { fail, reportError, toError, unexpected } from "./errors";
+import { parseSafeHttpUrl } from "../lib/format";
+import {
+  awaitQuietReconnectAfterDisconnect,
+  isQuietReconnecting,
+  waitForReconnectIfQuiet,
+} from "./reconnectGrace";
 import { useMesh } from "./store";
 
 const DEFAULT_CAPABILITIES = {
@@ -67,6 +72,50 @@ export function invoke(command: Command): Promise<Reply> {
   return bridge.invoke(hubId, command);
 }
 
+/** 按键防重入锁：同一键在飞期间直接返回回落值，结束时自动释放。 */
+export async function withLock<T>(
+  set: Set<string>,
+  key: string,
+  fallback: T,
+  task: () => Promise<T>,
+): Promise<T> {
+  if (set.has(key)) return fallback;
+  set.add(key);
+  try {
+    return await task();
+  } finally {
+    set.delete(key);
+  }
+}
+
+/** 在静默重连宽限期内自动等待恢复再发出指令；可选在临界断线竞态下幂等补发一次（支持透传外层 invoke 保持测试 spy）。 */
+export async function invokeWithQuietWait(
+  command: Command,
+  retryOnDisconnect = false,
+  invokeFn: (command: Command) => Promise<Reply> = invoke,
+): Promise<Reply> {
+  const epoch = currentHubEpoch();
+  const isCurrent = () => isHubEpoch(epoch);
+  if (isQuietReconnecting(useMesh.getState())) {
+    const recovered = await waitForReconnectIfQuiet(isCurrent);
+    if (!recovered || !isCurrent()) throw fail("disconnected");
+  }
+  try {
+    return await invokeFn(command);
+  } catch (err) {
+    // 幂等操作撞上断线临界竞态（RPC 拒绝早于 state_changed 到达 JS）：若进入静默宽限并恢复则无感补发一次。
+    if (
+      retryOnDisconnect &&
+      toError(err).code === "disconnected" &&
+      (await awaitQuietReconnectAfterDisconnect(isCurrent)) &&
+      isCurrent()
+    ) {
+      return await invokeFn(command);
+    }
+    throw err;
+  }
+}
+
 /** 按判别联合校验预期响应类型，失配时统一抛协议异常（配合外层 invoke 调用可保持测试 spy 透传）。 */
 export function expectReply<T extends Reply["type"]>(
   reply: Reply,
@@ -108,7 +157,11 @@ export const isIgnoringBatteryOptimizations = () =>
   bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
 
 export const requestIgnoreBatteryOptimizations = () =>
-  bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
+  bridge
+    ? bridge.requestIgnoreBatteryOptimizations().catch((err) => {
+        reportError(err);
+      })
+    : Promise.resolve();
 
 export const subscribeHostResume = (handler: () => void) =>
   bridge ? bridge.onHostResume(handler) : registerHostResume(handler);

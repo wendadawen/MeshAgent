@@ -1,0 +1,173 @@
+// 会话进程树可折叠卡片：从 TasksTab.tsx 拆出保持单文件精简，展示层级、资源占用、监听端口与二次确认终止。
+
+import { memo } from "react";
+import { Icon } from "../../components/Icon";
+import { memorySize } from "../../lib/format";
+import type { SessionProcessEntry } from "../../state/types";
+import { copyText } from "../../state/ui";
+import { cpuText, shortProcessName } from "./taskHelpers";
+import styles from "./TasksTab.module.css";
+import chrome from "./workspaceChrome.module.css";
+
+export const procKeyOf = (pid: number) => `proc:${pid}`;
+
+export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
+  treeOpen: boolean;
+  treeLoading: boolean;
+  connected: boolean;
+  totalCount: number;
+  visibleProcs: readonly SessionProcessEntry[];
+  hiddenInternalCount: number;
+  showInternal: boolean;
+  expandedPids: readonly number[];
+  depths: ReadonlyMap<number, number>;
+  confirmArmed: string | null;
+  busyKeys: readonly string[];
+  onToggleTree: () => void;
+  onTogglePid: (pid: number) => void;
+  onToggleInternal: () => void;
+  onConfirmKill: (procKey: string, pid: number) => void;
+  onOpenPort: (port: number) => void;
+}) {
+  const {
+    treeOpen,
+    treeLoading,
+    connected,
+    totalCount,
+    visibleProcs,
+    hiddenInternalCount,
+    showInternal,
+    expandedPids,
+    depths,
+    confirmArmed,
+    busyKeys,
+    onToggleTree,
+    onTogglePid,
+    onToggleInternal,
+    onConfirmKill,
+    onOpenPort,
+  } = props;
+
+  return (
+    <div className={styles.card}>
+      <button
+        type="button"
+        aria-expanded={treeOpen}
+        onClick={onToggleTree}
+        className={styles.treeToggle}
+      >
+        <Icon name={treeOpen ? "chevD" : "chevR"} size={13} />
+        <span>会话进程树</span>
+        {treeOpen && !treeLoading && visibleProcs.length > 0 ? (
+          <span className={styles.sectionCount}>{visibleProcs.length}</span>
+        ) : null}
+      </button>
+
+      {!treeOpen ? null : treeLoading && totalCount === 0 ? (
+        <div className={styles.treeEmpty}>正在扫描…</div>
+      ) : totalCount === 0 ? (
+        <div className={styles.treeEmpty}>暂无活跃进程</div>
+      ) : (
+        <div className={styles.procList}>
+          {visibleProcs.length === 0 ? (
+            <div className={styles.treeEmpty}>暂无用户进程</div>
+          ) : (
+            visibleProcs.map((p) => {
+              const procKey = procKeyOf(p.pid);
+              const armed = confirmArmed === procKey;
+              const expanded = expandedPids.includes(p.pid);
+              const depth = depths.get(p.pid) ?? 0;
+              const depthCls = depth >= 2 ? styles.depth2 : depth === 1 ? styles.depth1 : "";
+              return (
+                <div
+                  key={p.pid}
+                  className={depthCls ? `${styles.procItem} ${depthCls}` : styles.procItem}
+                >
+                  <div className={styles.procRow}>
+                    <button
+                      type="button"
+                      className={styles.procSummary}
+                      aria-expanded={expanded}
+                      onClick={() => onTogglePid(p.pid)}
+                    >
+                      <Icon
+                        name={expanded ? "chevD" : "chevR"}
+                        size={11}
+                        className={styles.procChev}
+                      />
+                      <span className={chrome.monoTrunc} title={p.command}>
+                        {shortProcessName(p.command)}
+                      </span>
+                      <span className={styles.procMetric}>
+                        {cpuText(p.cpu_percent_tenths)} · {memorySize(p.memory_bytes)}
+                      </span>
+                    </button>
+                    {!p.is_root ? (
+                      <button
+                        type="button"
+                        className={
+                          armed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn
+                        }
+                        disabled={!connected || busyKeys.includes(procKey)}
+                        onClick={() => onConfirmKill(procKey, p.pid)}
+                      >
+                        {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
+                      </button>
+                    ) : null}
+                  </div>
+                  {p.listening_ports && p.listening_ports.length > 0 ? (
+                    <div className={styles.portRow}>
+                      {p.listening_ports.map((port) => {
+                        const url = `http://127.0.0.1:${port}`;
+                        const opening = busyKeys.includes(`port:${port}`);
+                        return (
+                          <span key={port} className={styles.portChip}>
+                            <button
+                              type="button"
+                              className={styles.portOpen}
+                              disabled={!connected || opening}
+                              title={`在工作区网页打开 ${url}`}
+                              onClick={() => onOpenPort(port)}
+                            >
+                              <Icon name="globe" size={11} />
+                              <span>{opening ? "打开中…" : `:${port}`}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={styles.portCopy}
+                              title={`复制 ${url}`}
+                              aria-label={`复制 ${url}`}
+                              onClick={() => void copyText(url, `已复制 ${url}`)}
+                            >
+                              <Icon name="copy" size={10} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  {expanded ? (
+                    <div className={styles.procDetail}>
+                      <div className={styles.procMeta}>
+                        <span>PID {p.pid}</span>
+                        <span>{p.elapsed}</span>
+                      </div>
+                      <div className={styles.procCmd}>{p.command}</div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
+          )}
+          {hiddenInternalCount > 0 ? (
+            <button type="button" className={styles.infraToggle} onClick={onToggleInternal}>
+              {showInternal
+                ? `隐藏内置进程（${hiddenInternalCount}）`
+                : `显示内置进程（${hiddenInternalCount}）`}
+            </button>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+});

@@ -1,10 +1,10 @@
-// 每个展开的任务独占日志状态；轮询和列表刷新串行，卸载后不再发起后续读取。
+// 每个展开的任务独占日志状态；按任务稳定字段与刷新信号触发读取，轮询与补读串行，卸载后不再发起后续读取。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { reportError } from "../../state/errors";
 import type { BgTaskInfo } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
-import { FilterInput, filterLogLines } from "./FilterInput";
+import { FilterInput, filterLogLines } from "../../components/FilterInput";
 import styles from "./TasksTab.module.css";
 
 const LOG_POLL_INTERVAL_MS = 2000;
@@ -12,10 +12,13 @@ const LOG_POLL_INTERVAL_MS = 2000;
 export function TaskLog({
   task,
   active = true,
+  syncTick = 0,
 }: {
   task: BgTaskInfo & { owner: string };
   active?: boolean;
+  syncTick?: number;
 }) {
+  const { owner, id, status, finished_at: finishedAt, exit_code: exitCode } = task;
   const [log, setLog] = useState({ text: "", truncated: false });
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
@@ -24,12 +27,17 @@ export function TaskLog({
   const filteredLog = useMemo(() => filterLogLines(log.text, logFilter), [log.text, logFilter]);
 
   useEffect(() => {
+    setLog({ text: "", truncated: false });
+    setLoading(true);
+  }, [owner, id]);
+
+  useEffect(() => {
     if (!active) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = async (silent: boolean) => {
       try {
-        const res = await readBgTaskLog(task.owner, task.id);
+        const res = await readBgTaskLog(owner, id);
         if (!disposed)
           setLog((prev) =>
             prev.text === res.log && prev.truncated === res.truncated
@@ -41,8 +49,7 @@ export function TaskLog({
       } finally {
         if (!disposed) {
           setLoading(false);
-          if (task.status === "running")
-            timer = setTimeout(() => schedule(true), LOG_POLL_INTERVAL_MS);
+          if (status === "running") timer = setTimeout(() => schedule(true), LOG_POLL_INTERVAL_MS);
         }
       }
     };
@@ -60,7 +67,8 @@ export function TaskLog({
       disposed = true;
       clearTimeout(timer);
     };
-  }, [active, task, refresh]);
+  }, [active, owner, id, status, finishedAt, exitCode, syncTick, refresh]);
+
   return (
     <div className={styles.logBox}>
       <div className={styles.logBar}>

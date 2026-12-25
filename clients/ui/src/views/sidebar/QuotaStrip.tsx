@@ -4,7 +4,7 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { VENDOR_NAME } from "../../state/format";
+import { VENDOR_NAME } from "../../lib/format";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
@@ -46,7 +46,7 @@ function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket
   );
 }
 
-export interface StripEntry {
+interface StripEntry {
   provider: ProviderKind;
   remaining: number | null;
   label: string;

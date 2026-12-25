@@ -1,6 +1,6 @@
 // 声明式画布图表：仅使用已校验的有限数值和 SVG 图形，不执行画布提供的代码。
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { observeElementResize } from "../../../components/asyncHooks";
 import { array, recordOf, text } from "./types";
 import styles from "./CanvasPreview.module.css";
@@ -21,7 +21,13 @@ function svgLen(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function chartReadingKey(type: string, props: Record<string, unknown>): string {
+function chartReadingKey(
+  type: string,
+  categories: unknown,
+  series: unknown,
+  data: unknown,
+  referenceLines: unknown,
+): string {
   const brief = (value: unknown, limit: number) => {
     try {
       return JSON.stringify(value)?.slice(0, limit) ?? "";
@@ -31,10 +37,10 @@ function chartReadingKey(type: string, props: Record<string, unknown>): string {
   };
   return [
     type,
-    brief(props.categories, 240),
-    brief(props.series, 480),
-    brief(props.data, 240),
-    brief(props.referenceLines, 120),
+    brief(categories, 240),
+    brief(series, 480),
+    brief(data, 240),
+    brief(referenceLines, 120),
   ].join("\u0001");
 }
 
@@ -86,7 +92,10 @@ export function CanvasChart({
     measure();
     return observeElementResize(containerEl, measure);
   }, [containerEl]);
-  const readingKey = chartReadingKey(type, props);
+  const readingKey = useMemo(
+    () => chartReadingKey(type, props.categories, props.series, props.data, props.referenceLines),
+    [type, props.categories, props.series, props.data, props.referenceLines],
+  );
   useEffect(() => {
     setReading("");
   }, [readingKey]);

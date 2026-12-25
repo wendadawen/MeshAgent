@@ -10,7 +10,7 @@ describe("toolMeta 工具分类与摘要", () => {
     expect(kindOf("other", "Run mcp_mesh_bg_mesh_bg_run").label).toBe("后台");
     expect(kindOf("other", "Run update_steps").label).toBe("计划");
     expect(kindOf("other", "Run ask_question").label).toBe("提问");
-    expect(kindOf("other", "Run mcp_gongfeng_list_mrs").label).toBe("MCP");
+    expect(kindOf("other", "Run mcp_forge_list_prs").label).toBe("MCP");
     expect(kindOf("other", "查看当前页面").label).toBe("工具");
     expect(kindOf("other").label).toBe("工具");
     expect(kindOf("unknown").label).toBe("工具");
@@ -21,7 +21,7 @@ describe("toolMeta 工具分类与摘要", () => {
     expect(commandOf("Run mcp_browser_browser_run_code_unsafe")).toBe("browser_run_code_unsafe");
     expect(commandOf("Run mcp_mesh_team_mesh_team_spawn_child")).toBe("mesh_team_spawn_child");
     expect(commandOf("Run mcp_mesh_bg_mesh_bg_run")).toBe("mesh_bg_run");
-    expect(commandOf("Run mcp_gongfeng_list_mrs")).toBe("gongfeng:list_mrs");
+    expect(commandOf("Run mcp_forge_list_prs")).toBe("forge:list_prs");
     expect(commandOf("Run update_steps")).toBe("update_steps");
     expect(commandOf("cargo test --lib")).toBe("cargo test --lib");
   });

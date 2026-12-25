@@ -7,7 +7,7 @@ import type { BridgeEvent, HubConnectionState } from "../src/bridge/interface";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { CollabChild, Command, Event, ProviderKind, Reply } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
-import { childState, collabTurnKey, commitCollabSnapshot } from "../src/state/collaboration";
+import { childState, collabTurnKey, commitCollabSnapshot } from "../src/state/collabModel";
 import {
   loadPending,
   refreshQuotas,

@@ -219,8 +219,7 @@ export function createMockHub(
         };
       case "revoke_link": {
         if (!self()) throw mockError("unauthorized");
-        if (command.link_id === selfId)
-          throw mockError("invalid_input", "不能踢掉当前正在使用的 Link");
+        if (command.link_id === selfId) throw mockError("forbidden", "不能撤销当前正在使用的 Link");
         if (!links.some((l) => l.id === command.link_id))
           throw mockError("not_found", command.link_id);
         links = links.filter((l) => l.id !== command.link_id);

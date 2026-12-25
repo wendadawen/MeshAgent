@@ -1,0 +1,15 @@
+/* 后台进程卡片局部样式：会话标题跳转链接 */
+
+.procLink {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .procLink:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
+  }
+}

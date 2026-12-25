@@ -4,11 +4,12 @@
 
 import type { NotifyTarget } from "../bridge/interface";
 import type { EventEnvelope } from "../protocol";
-import { cleanId } from "./format";
+import { cleanId } from "../lib/format";
 import { dismissToast, toast, useMesh } from "./store";
 import type { Alert } from "./types";
 
 const MAX_NOTIFY_TOASTS = 3;
+const MAX_DEFERRED_KEYS = 512;
 const DONE_TOAST_MS = 8000;
 
 interface TrackedNotifyToast {
@@ -163,6 +164,16 @@ function deferredKey(hubId: string, sessionId: string, requestId: string) {
   return `${hubId}\0${sessionId}\0${requestId}`;
 }
 
+/** 有界 FIFO 记录异步提问键，防止长时间运行无界增长。 */
+function rememberDeferredRequest(key: string) {
+  if (deferredRequests.has(key)) return;
+  deferredRequests.add(key);
+  if (deferredRequests.size > MAX_DEFERRED_KEYS) {
+    const oldest = deferredRequests.values().next().value;
+    if (oldest !== undefined) deferredRequests.delete(oldest);
+  }
+}
+
 /** 批量检查实时事件，自动撤回已解决审批/提问、已结束回合挂起决策或已归档会话的通知 Toast。 */
 export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEnvelope[]) {
   const cleanHub = cleanId(hubId);
@@ -172,7 +183,7 @@ export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEn
     if (ev.type === "question_requested" && env.session_id) {
       const reqId = cleanId(ev.request.id);
       if (reqId && ev.request.deferred) {
-        deferredRequests.add(deferredKey(cleanHub, env.session_id, reqId));
+        rememberDeferredRequest(deferredKey(cleanHub, env.session_id, reqId));
       }
     } else if (ev.type === "approval_resolved") {
       dismissNotifyToastForRequest(cleanHub, env.session_id, ev.approval_id);

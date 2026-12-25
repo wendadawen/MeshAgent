@@ -1,5 +1,6 @@
 // 离屏帧解码（优先 createImageBitmap + 及时 close 释放内存，不支持时平滑回落 Image）与 AI 光标 160ms 波纹绘制。
 
+import { base64ToBytes } from "../../lib/bytes";
 import type { WebPointerAction } from "../../protocol";
 import type { StageFrame } from "./webViewport";
 
@@ -19,20 +20,9 @@ export interface AiCursorPulse {
   startedAt: number;
 }
 
-function dataUrlToBlob(src: string): Blob | null {
-  const comma = src.indexOf(",");
-  if (comma < 0) return null;
-  const header = src.slice(0, comma);
-  const body = src.slice(comma + 1);
-  const mimeMatch = /^data:([^;,]+)/i.exec(header);
-  const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+function frameToBlob(frame: StageFrame): Blob | null {
   try {
-    const bin = atob(body);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return new Blob([bytes], { type: mime });
+    return new Blob([base64ToBytes(frame.base64)], { type: frame.mime });
   } catch {
     return null;
   }
@@ -42,6 +32,7 @@ function decodeViaImage(frame: StageFrame): Promise<DecodedStageImage | null> {
   return new Promise((resolve) => {
     const img = new Image();
     img.decoding = "async";
+    const src = `data:${frame.mime};base64,${frame.base64}`;
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
@@ -58,7 +49,7 @@ function decodeViaImage(frame: StageFrame): Promise<DecodedStageImage | null> {
       });
     };
     if (typeof img.decode === "function") {
-      img.src = frame.src;
+      img.src = src;
       void img.decode().then(
         () => finish(true),
         () => finish(img.complete && img.naturalWidth > 0),
@@ -66,7 +57,7 @@ function decodeViaImage(frame: StageFrame): Promise<DecodedStageImage | null> {
     } else {
       img.onload = () => finish(true);
       img.onerror = () => finish(false);
-      img.src = frame.src;
+      img.src = src;
     }
   });
 }
@@ -74,7 +65,7 @@ function decodeViaImage(frame: StageFrame): Promise<DecodedStageImage | null> {
 /** 优先使用 `createImageBitmap` 离屏异步解码；不可用或失败时平滑回落 `Image`。 */
 export async function decodeStageFrame(frame: StageFrame): Promise<DecodedStageImage | null> {
   if (typeof globalThis.createImageBitmap === "function") {
-    const blob = dataUrlToBlob(frame.src);
+    const blob = frameToBlob(frame);
     if (blob) {
       try {
         const bitmap = await globalThis.createImageBitmap(blob);

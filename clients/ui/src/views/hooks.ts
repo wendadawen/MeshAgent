@@ -11,35 +11,125 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { useSlotGuard, type SlotGuard } from "../components/asyncHooks";
+import { useMountedRef, useSlotGuard, type SlotGuard } from "../components/asyncHooks";
 import { registerEscapeHandler, suppressNextClick } from "../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { currentHubEpoch, isHubEpoch } from "../state/connection";
-import { NARROW_MEDIA_QUERY } from "../state/format";
+import { reportError } from "../state/errors";
+import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { useMesh } from "../state/store";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
 
-/** 绑定当前 Hub 代际（及可选 hubId）的分槽位防竞态守卫，切 Hub 后在途回包自动失效。 */
+/** 绑定当前 Hub 代际（及可选 hubId）的分槽位防竞态守卫，切 Hub 或全量失效后在途回包自动失效。 */
 export function useHubSlotGuard<K extends string = string>(hubId?: string | null): SlotGuard<K> {
   const base = useSlotGuard<K>();
   const hubRef = useRef(hubId);
   hubRef.current = hubId;
+  const genRef = useRef(0);
   return useMemo(
     () => ({
       ...base,
       begin: (slot: K) => {
         const isCurrent = base.begin(slot);
+        const gen = genRef.current;
         const epoch = currentHubEpoch();
         const pinnedHub = hubRef.current;
         return () =>
+          genRef.current === gen &&
           isCurrent() &&
           isHubEpoch(epoch) &&
           (pinnedHub === undefined || useMesh.getState().hubId === pinnedHub);
       },
+      invalidateAll: () => {
+        genRef.current += 1;
+        base.invalidateAll();
+      },
     }),
     [base],
+  );
+}
+
+interface HubActionLock<K extends string = string> {
+  /** 当前持锁动作键（空闲为 null）。 */
+  busyKey: K | null;
+  /** 是否存在进行中的动作。 */
+  busy: boolean;
+  /** 实时持锁键 Ref（供同步重入判断）。 */
+  busyKeyRef: RefObject<K | null>;
+  /** 串行执行异步动作：单调 seq 防被动重连旧回包解新锁，默认由 hubEpoch 守卫业务回调不串写表单。 */
+  run: <T>(
+    key: K,
+    task: () => Promise<T>,
+    onDone?: (res: T) => void,
+    opts?: { guardEpoch?: boolean },
+  ) => Promise<void>;
+  /** 递增序号并立刻清空当前锁状态（切 Hub 或连接重置时调用）。 */
+  reset: () => void;
+}
+
+/** 单槽异步防重入与代际守卫锁：兼顾被动重连（不递增 hubEpoch）隔离与同 Hub 主动重连不死锁按钮。 */
+export function useHubActionLock<K extends string = string>(
+  onError: (err: unknown) => void = reportError,
+): HubActionLock<K> {
+  const [busyKey, setBusyKey] = useState<K | null>(null);
+  const busyKeyRef = useRef<K | null>(null);
+  const seqRef = useRef(0);
+  const mountedRef = useMountedRef();
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  useEffect(
+    () => () => {
+      seqRef.current += 1;
+      busyKeyRef.current = null;
+    },
+    [],
+  );
+
+  const reset = useCallback(() => {
+    seqRef.current += 1;
+    busyKeyRef.current = null;
+    setBusyKey(null);
+  }, []);
+
+  const run = useCallback(
+    async <T>(
+      key: K,
+      task: () => Promise<T>,
+      onDone?: (res: T) => void,
+      opts?: { guardEpoch?: boolean },
+    ) => {
+      if (busyKeyRef.current !== null) return;
+      const seq = (seqRef.current += 1);
+      const epoch = currentHubEpoch();
+      busyKeyRef.current = key;
+      setBusyKey(key);
+      try {
+        const res = await task();
+        const epochOk = opts?.guardEpoch === false || isHubEpoch(epoch);
+        if (mountedRef.current && seqRef.current === seq && epochOk) {
+          onDone?.(res);
+        }
+      } catch (err) {
+        const epochOk = opts?.guardEpoch === false || isHubEpoch(epoch);
+        if (mountedRef.current && seqRef.current === seq && epochOk) {
+          onErrorRef.current(err);
+        }
+      } finally {
+        if (seqRef.current === seq && busyKeyRef.current === key) {
+          busyKeyRef.current = null;
+          if (mountedRef.current) setBusyKey(null);
+        }
+      }
+    },
+    [mountedRef],
+  );
+
+  return useMemo(
+    () => ({ busyKey, busy: busyKey !== null, busyKeyRef, run, reset }),
+    [busyKey, run, reset],
   );
 }
 
@@ -88,10 +178,11 @@ export function useNow(ms: number | null): number {
     },
     [ms],
   );
-  const getSnapshot = useCallback(
-    () => (ms === null || ms <= 0 ? lastNow.current : getSharedClock(ms).now),
-    [ms],
-  );
+  // 渲染期快照保持纯只读，不向模块级 clocks 写入条目，避免并发中断渲染或 SSR 泄漏空时钟。
+  const getSnapshot = useCallback(() => {
+    if (ms === null || ms <= 0) return lastNow.current;
+    return clocks.get(ms)?.now ?? lastNow.current;
+  }, [ms]);
   const now = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   lastNow.current = now;
   return now;
@@ -346,11 +437,27 @@ export function useDragSize(opts: {
   sign: 1 | -1;
 }) {
   const stopRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => stopRef.current?.(), []);
+  const releaseRafRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      const owned = stopRef.current !== null || releaseRafRef.current !== null;
+      if (releaseRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseRafRef.current);
+        releaseRafRef.current = null;
+      }
+      stopRef.current?.();
+      if (owned) delete document.body.dataset.dragging;
+    },
+    [],
+  );
 
   return (event: ReactPointerEvent) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     event.preventDefault();
+    if (releaseRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseRafRef.current);
+      releaseRafRef.current = null;
+    }
     stopRef.current?.();
     const target = event.currentTarget instanceof Element ? event.currentTarget : null;
     const pointerId = event.pointerId;
@@ -364,30 +471,44 @@ export function useDragSize(opts: {
     let latest = base;
     let moved = false;
     const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
       const pos = opts.axis === "x" ? e.clientX : e.clientY;
       latest = base + opts.sign * (pos - start);
       moved = true;
       opts.apply(latest);
     };
-    const finish = () => {
+    const cleanup = (deferClearDragging: boolean) => {
       document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", finish);
-      document.removeEventListener("pointercancel", finish);
-      window.removeEventListener("blur", finish);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onBlur);
       try {
         target?.releasePointerCapture?.(pointerId);
       } catch {
         // 忽略已释放的指针
       }
-      delete document.body.dataset.dragging;
       stopRef.current = null;
       if (moved) opts.commit?.(latest);
+      if (deferClearDragging) {
+        // 延后一帧移除 data-dragging，让同步落盘的 :root CSS 变量先生效再恢复过渡动画。
+        releaseRafRef.current = window.requestAnimationFrame(() => {
+          releaseRafRef.current = null;
+          delete document.body.dataset.dragging;
+        });
+      } else {
+        delete document.body.dataset.dragging;
+      }
     };
-    stopRef.current = finish;
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      cleanup(true);
+    };
+    const onBlur = () => cleanup(true);
+    stopRef.current = () => cleanup(false);
     document.body.dataset.dragging = opts.axis;
     document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", finish);
-    document.addEventListener("pointercancel", finish);
-    window.addEventListener("blur", finish);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onBlur);
   };
 }

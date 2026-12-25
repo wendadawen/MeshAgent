@@ -57,15 +57,15 @@
 }
 
 .ok {
-  color: var(--color-ok);
+  color: var(--color-ok-fg);
 }
 
 .error {
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .warn {
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .info {

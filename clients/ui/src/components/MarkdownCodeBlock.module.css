@@ -1,0 +1,183 @@
+/* Markdown 代码块、幻灯片画廊与响应式宽表容器样式。 */
+
+/* 带清晰外框、淡色表头、纵横网格线与左右横滑边缘提示的响应式宽表。 */
+.tableFrame {
+  position: relative;
+  max-width: 100%;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.tableFrame::before,
+.tableFrame::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 24px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s var(--ease);
+}
+
+.tableFrame::before {
+  left: 0;
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-text) 12%, transparent),
+    transparent
+  );
+}
+
+.tableFrame::after {
+  right: 0;
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--color-text) 12%, transparent),
+    transparent
+  );
+}
+
+.tableFrame[data-scroll-left="true"]::before,
+.tableFrame[data-scroll-right="true"]::after {
+  opacity: 1;
+}
+
+.tableWrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.carousel {
+  display: flex;
+  gap: var(--space-3);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  padding: var(--space-1) 0 var(--space-2);
+}
+
+@media (hover: hover) {
+  .carousel {
+    scrollbar-width: thin;
+  }
+}
+
+.carouselSlide {
+  position: relative;
+  flex: 0 0 min(86%, 420px);
+  min-width: 0;
+  scroll-snap-align: start;
+  padding: var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+}
+
+.carouselSingle {
+  flex: 1 1 100%;
+}
+
+.carouselMeta {
+  margin-bottom: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
+.carouselBody > :first-child {
+  margin-top: 0;
+}
+
+.carouselBody > * + * {
+  margin-top: var(--space-2);
+}
+
+.cbHead {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2) 0 var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.cbLang {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cbActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-left: auto;
+}
+
+.cbAct {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  transition:
+    background 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.cbActOn {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.cbAct:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cbAct:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .cbActOn:hover {
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+}
+
+.cbDone {
+  color: var(--color-ok-fg);
+}
+
+.pre {
+  padding: var(--space-1) var(--space-4) var(--space-4);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  font-size: var(--fs-ui);
+  font-variant-ligatures: none;
+  line-height: 1.6;
+  white-space: pre;
+  color: var(--color-text);
+}
+
+.preWrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

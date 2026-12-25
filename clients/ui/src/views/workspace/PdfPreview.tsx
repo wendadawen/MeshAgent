@@ -1,6 +1,6 @@
 // PDF.js 离线预览：离屏画布双缓冲渲染、透明可选文本层（拖选复制）、跨页关键词搜索高亮与目录大纲抽屉。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getDocument,
   GlobalWorkerOptions,
@@ -13,18 +13,20 @@ import { Icon } from "../../components/Icon";
 import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
-import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { base64ToBytes } from "../../state/bytes";
-import { collectCrossNodeMatches } from "./markdownHighlight";
+import { base64ToBytes } from "../../lib/bytes";
+import {
+  acquirePage,
+  cleanupIdlePage,
+  flattenOutline,
+  type OutlineNode,
+  releasePage,
+  usePdfNavigation,
+} from "./usePdfNavigation";
 import styles from "./PdfPreview.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const MAX_RENDER_PIXELS = 12_000_000;
 const MAX_RENDER_EDGE = 4096;
-const MAX_OUTLINE_ITEMS = 200;
-const MAX_SEARCH_CACHE_CHARS = 4_000_000;
-const MAX_SEARCH_HITS = 2000;
-const SEARCH_DEBOUNCE_MS = 180;
 GlobalWorkerOptions.workerSrc = workerUrl;
 
 function resourceUrl(directory: string) {
@@ -32,98 +34,10 @@ function resourceUrl(directory: string) {
   return new URL(`${root}${directory}/`, document.baseURI).href;
 }
 
-interface OutlineNode {
-  title: string;
-  dest: unknown;
-  items?: OutlineNode[];
-}
-
 type DestroyablePdfDoc = PDFDocumentProxy & { destroy?: () => Promise<void> };
-
-interface FlatOutlineItem {
-  id: string;
-  title: string;
-  level: number;
-  dest: unknown;
-}
-
-interface PdfSearchHit {
-  page: number;
-  matchIndexInPage: number;
-}
-
-function flattenOutline(nodes: OutlineNode[] | null | undefined): FlatOutlineItem[] {
-  if (!nodes || nodes.length === 0) return [];
-  const out: FlatOutlineItem[] = [];
-  const walk = (list: OutlineNode[], level: number) => {
-    for (const node of list) {
-      if (out.length >= MAX_OUTLINE_ITEMS) return;
-      const title = (node.title ?? "").trim();
-      if (title) {
-        out.push({ id: `${out.length}-${level}`, title, level, dest: node.dest });
-      }
-      if (node.items && node.items.length > 0) {
-        walk(node.items, level + 1);
-      }
-    }
-  };
-  walk(nodes, 0);
-  return out;
-}
-
-async function resolveOutlinePage(pdf: PDFDocumentProxy, dest: unknown): Promise<number | null> {
-  try {
-    const resolved =
-      typeof dest === "string" ? await pdf.getDestination(dest) : Array.isArray(dest) ? dest : null;
-    if (!resolved || resolved.length === 0) return null;
-    const ref = resolved[0] as Parameters<PDFDocumentProxy["getPageIndex"]>[0];
-    if (typeof ref === "number" && Number.isFinite(ref)) {
-      return Math.min(pdf.numPages, Math.max(1, ref + 1));
-    }
-    const idx = await pdf.getPageIndex(ref);
-    return Math.min(pdf.numPages, Math.max(1, idx + 1));
-  } catch {
-    return null;
-  }
-}
 
 const OUTLINE_LEVELS = [styles.outlineL0, styles.outlineL1, styles.outlineL2, styles.outlineL3];
 const outlineLevelClass = (level: number) => OUTLINE_LEVELS[Math.min(3, Math.max(0, level))] ?? "";
-
-function applyTextLayerHighlights(
-  container: HTMLDivElement | null,
-  query: string,
-  activeMatchIndexInPage: number | null,
-) {
-  if (!container) return;
-  const hitCls = styles.textHit ?? "";
-  const activeCls = styles.textHitActive ?? "";
-  const spans = container.querySelectorAll("span");
-  spans.forEach((span) => {
-    if (hitCls) span.classList.remove(hitCls);
-    if (activeCls) span.classList.remove(activeCls);
-  });
-  if (!query.trim()) return;
-  // 与跨页文本提取保持一致的 `" "` 节点拼接策略，确保跨 span 短语与同 span 多命中精确映射。
-  const matches = collectCrossNodeMatches(container, query, { separatorBetweenNodes: " " });
-  let activeSpan: HTMLElement | null = null;
-  for (let i = 0; i < matches.length; i += 1) {
-    const match = matches[i]!;
-    const isTarget = activeMatchIndexInPage !== null && i === activeMatchIndexInPage;
-    for (const textNode of match.nodes) {
-      const span = textNode.parentElement?.closest("span") ?? textNode.parentElement;
-      if (!span) continue;
-      if (hitCls) span.classList.add(hitCls);
-      if (isTarget) {
-        if (activeCls) span.classList.add(activeCls);
-        if (!activeSpan) activeSpan = span;
-      }
-    }
-  }
-  if (activeSpan) {
-    activeSpan.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }
-}
 
 export default function PdfPreview(props: { base64: string; active?: boolean }) {
   const active = props.active ?? true;
@@ -131,17 +45,11 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   pdfRef.current = pdf;
-  const outlineSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState(0);
-  const [outline, setOutline] = useState<FlatOutlineItem[]>([]);
-  const [outlineOpen, setOutlineOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<PdfSearchHit[]>([]);
-  const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [rendered, setRendered] = useState<{
     pdf: PDFDocumentProxy;
     page: number;
@@ -157,31 +65,50 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     rendered.width !== width ||
     rendered.zoom !== zoom;
 
+  const bodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
   const currentPageRef = useRef(page);
   currentPageRef.current = page;
-  const pageTextCacheRef = useRef<Map<number, string>>(new Map());
-  const searchCacheCharsRef = useRef(0);
+
+  const selectPageWithScroll = useCallback((next: number) => {
+    setPage(next);
+    scrollRef.current?.scrollTo?.({ top: 0 });
+  }, []);
+
+  const nav = usePdfNavigation({
+    pdf,
+    pdfRef,
+    page,
+    currentPageRef,
+    active,
+    rendering,
+    textLayerTick,
+    textLayerRef,
+    onSelectPage: selectPageWithScroll,
+    onJumpPage: setPage,
+  });
+  const resetNavigation = nav.resetForDocument;
+  const setOutline = nav.setOutline;
+  const bumpOutlineSeq = nav.bumpOutlineSeq;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 加载 PDF 文档与目录大纲（切换文件时重置搜索态）。
   useEffect(() => {
     let disposed = false;
-    outlineSeqRef.current += 1;
+    resetNavigation();
     setLoaded(null);
     setRendered(null);
     setPage(1);
     setError(null);
-    setOutline([]);
-    setOutlineOpen(false);
-    setSearchOpen(false);
-    setSearchQuery("");
-    setSearchHits([]);
-    setActiveHitIdx(0);
-    pageTextCacheRef.current = new Map();
-    searchCacheCharsRef.current = 0;
 
     let task: ReturnType<typeof getDocument>;
     let resolvedDoc: DestroyablePdfDoc | null = null;
@@ -224,14 +151,14 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     );
     return () => {
       disposed = true;
-      outlineSeqRef.current += 1;
+      bumpOutlineSeq();
       pdfRef.current = null;
       const docToDestroy = resolvedDoc;
       resolvedDoc = null;
       void docToDestroy?.destroy?.().catch(() => undefined);
       void task.destroy().catch(() => undefined);
     };
-  }, [props.base64]);
+  }, [props.base64, resetNavigation, setOutline, bumpOutlineSeq]);
 
   const bindCanvas = useCallback((el: HTMLCanvasElement | null) => {
     if (!el && canvasRef.current) {
@@ -249,10 +176,18 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     return observeElementResize(el, measure);
   }, []);
 
+  // 仅在切页、切文档或组件卸载且无在途引用时释放旧展示页缓存，避免与缩放或并发搜索冲突。
+  useEffect(() => {
+    return () => {
+      cleanupIdlePage(pdf, page);
+    };
+  }, [pdf, page]);
+
   // 离屏 Canvas 渲染 + 叠加透明可选文本层。
   useEffect(() => {
     if (!pdf || width <= 0) return;
     let disposed = false;
+    let acquired = false;
     let renderTask: RenderTask | undefined;
     let textLayer: TextLayer | undefined;
     let offscreen: HTMLCanvasElement | null = null;
@@ -262,11 +197,12 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
       offscreen.height = 0;
       offscreen = null;
     };
+
     setError(null);
     void (async () => {
-      let pdfPage: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | undefined;
       try {
-        pdfPage = await pdf.getPage(page);
+        const pdfPage = await acquirePage(pdf, page);
+        acquired = true;
         if (disposed) return;
         const natural = pdfPage.getViewport({ scale: 1 });
         if (!(natural.width > 0) || !(natural.height > 0)) {
@@ -329,7 +265,11 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
         }
       } finally {
         releaseOffscreen();
-        pdfPage?.cleanup();
+        if (acquired) {
+          const stillSamePage =
+            mountedRef.current && pdfRef.current === pdf && currentPageRef.current === page;
+          releasePage(pdf, page, stillSamePage);
+        }
       }
     })();
     return () => {
@@ -340,121 +280,15 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     };
   }, [pdf, page, width, zoom]);
 
-  // 跨页关键词搜索（带 180ms 防抖、4MB 缓存上限，且不清理当前展示页资源）。
-  useEffect(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    if (!pdf || !searchOpen || !needle) {
-      setSearchHits([]);
-      setActiveHitIdx(0);
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        const hits: PdfSearchHit[] = [];
-        for (let p = 1; p <= pdf.numPages; p += 1) {
-          if (cancelled || hits.length >= MAX_SEARCH_HITS) break;
-          let text = pageTextCacheRef.current.get(p);
-          if (text === undefined) {
-            try {
-              const pdfPage = await pdf.getPage(p);
-              const content = await pdfPage.getTextContent();
-              // 跳过当前展示页的 cleanup，避免释放正在渲染或显示的页面资源。
-              if (p !== currentPageRef.current) pdfPage.cleanup();
-              text = content.items
-                .map((item) => ("str" in item ? item.str : ""))
-                .filter((str) => str.length > 0)
-                .join(" ")
-                .toLowerCase();
-              if (searchCacheCharsRef.current + text.length <= MAX_SEARCH_CACHE_CHARS) {
-                pageTextCacheRef.current.set(p, text);
-                searchCacheCharsRef.current += text.length;
-              }
-            } catch {
-              text = "";
-            }
-          }
-          if (cancelled) return;
-          let offset = 0;
-          let matchIndexInPage = 0;
-          while (offset <= text.length - needle.length && hits.length < MAX_SEARCH_HITS) {
-            const idx = text.indexOf(needle, offset);
-            if (idx < 0) break;
-            hits.push({ page: p, matchIndexInPage });
-            matchIndexInPage += 1;
-            offset = idx + Math.max(1, needle.length);
-          }
-        }
-        if (!cancelled) {
-          setSearchHits(hits);
-          setActiveHitIdx(0);
-          const firstHit = hits[0];
-          if (firstHit) {
-            outlineSeqRef.current += 1;
-            setPage(firstHit.page);
-          }
-        }
-      })();
-    }, SEARCH_DEBOUNCE_MS);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [pdf, searchOpen, searchQuery]);
-
-  const safeHitIdx = searchHits.length > 0 ? activeHitIdx % searchHits.length : 0;
-  const activeHit = searchHits[safeHitIdx] ?? null;
-
-  // 当前页渲染完成或搜索状态变化时刷新文本层命中高亮。
-  useEffect(() => {
-    if (rendering) return;
-    if (!searchOpen || !searchQuery.trim()) {
-      applyTextLayerHighlights(textLayerRef.current, "", null);
-      return;
-    }
-    const pageHit = activeHit && activeHit.page === page ? activeHit.matchIndexInPage : null;
-    applyTextLayerHighlights(textLayerRef.current, searchQuery, pageHit);
-  }, [rendering, searchOpen, searchQuery, activeHit, page, textLayerTick]);
-
-  const closeSearch = useCallback(() => {
-    setSearchOpen(false);
-    setSearchQuery("");
-  }, []);
-
-  useEffect(() => {
-    if (!active || (!searchOpen && !outlineOpen)) return;
-    return registerBackHandler(() => {
-      if (searchOpen) {
-        closeSearch();
-        return true;
-      }
-      setOutlineOpen(false);
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [active, searchOpen, outlineOpen, closeSearch]);
-
-  const changePage = useCallback((next: number) => {
-    outlineSeqRef.current += 1;
-    setPage(next);
-    scrollRef.current?.scrollTo?.({ top: 0 });
-  }, []);
-
-  const jumpToHit = useCallback(
-    (nextIdx: number) => {
-      if (searchHits.length === 0) return;
-      const wrapped = ((nextIdx % searchHits.length) + searchHits.length) % searchHits.length;
-      setActiveHitIdx(wrapped);
-      const hit = searchHits[wrapped];
-      if (hit && hit.page !== page) {
-        outlineSeqRef.current += 1;
-        setPage(hit.page);
-      }
+  const changePage = useCallback(
+    (next: number) => {
+      bumpOutlineSeq();
+      selectPageWithScroll(next);
     },
-    [searchHits, page],
+    [bumpOutlineSeq, selectPageWithScroll],
   );
 
-  const hasOutline = outline.length > 0;
-  const outlineTitle = useMemo(() => `目录 (${outline.length})`, [outline.length]);
+  const hasOutline = nav.outline.length > 0;
 
   return (
     <div className={chrome.paneFlex}>
@@ -463,10 +297,10 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
           {hasOutline ? (
             <Button
               size="xs"
-              variant={outlineOpen ? "primary" : "ghost"}
+              variant={nav.outlineOpen ? "primary" : "ghost"}
               title="文档目录"
-              aria-pressed={outlineOpen}
-              onClick={() => setOutlineOpen((v) => !v)}
+              aria-pressed={nav.outlineOpen}
+              onClick={() => nav.setOutlineOpen((v) => !v)}
             >
               <Icon name="sidebar" size={13} />
               目录
@@ -517,50 +351,42 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
           <IconButton
             size="sm"
             title="搜索 PDF"
-            active={searchOpen}
-            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+            active={nav.searchOpen}
+            onClick={() => (nav.searchOpen ? nav.closeSearch() : nav.setSearchOpen(true))}
           >
             <Icon name="search" size={13} />
           </IconButton>
         </div>
       ) : null}
 
-      {pdf && searchOpen ? (
+      {pdf && nav.searchOpen ? (
         <InlineSearchBar
-          query={searchQuery}
-          total={searchHits.length}
-          activeIndex={safeHitIdx}
+          query={nav.searchQuery}
+          total={nav.searchHits.length}
+          activeIndex={nav.safeHitIdx}
           placeholder="在 PDF 中查找…"
           inputAriaLabel="在 PDF 中查找"
           barAriaLabel="PDF 搜索"
           variant="boxed"
           clearable
-          onChange={setSearchQuery}
-          onPrev={() => jumpToHit(safeHitIdx - 1)}
-          onNext={() => jumpToHit(safeHitIdx + 1)}
-          onClose={closeSearch}
+          onChange={nav.setSearchQuery}
+          onPrev={() => nav.jumpToHit(nav.safeHitIdx - 1)}
+          onNext={() => nav.jumpToHit(nav.safeHitIdx + 1)}
+          onClose={nav.closeSearch}
         />
       ) : null}
 
-      <div className={styles.body}>
-        {hasOutline && outlineOpen ? (
+      <div ref={bodyRef} className={styles.body}>
+        {hasOutline && nav.outlineOpen ? (
           <nav className={styles.outline} aria-label="PDF 目录大纲">
-            <div className={styles.outlineTitle}>{outlineTitle}</div>
-            {outline.map((item) => (
+            <div className={styles.outlineTitle}>{nav.outlineTitle}</div>
+            {nav.outline.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 className={`${styles.outlineItem} ${outlineLevelClass(item.level)}`}
                 title={item.title}
-                onClick={() => {
-                  if (!pdf) return;
-                  const seq = ++outlineSeqRef.current;
-                  void resolveOutlinePage(pdf, item.dest).then((targetPage) => {
-                    if (outlineSeqRef.current === seq && pdfRef.current === pdf && targetPage) {
-                      changePage(targetPage);
-                    }
-                  });
-                }}
+                onClick={() => nav.selectOutlineItem(item, bodyRef.current?.clientWidth || width)}
               >
                 {item.title}
               </button>

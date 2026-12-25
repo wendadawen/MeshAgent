@@ -1,33 +1,45 @@
 // 对话内协作按轮只读回放与全量中断动作（纯域归约位于 collabModel.ts，避免与 store.ts 形成循环依赖）。
 
-import { collabTurnKey, EMPTY_TURN_EVENTS } from "./collabModel";
-import { errorText, toError } from "./errors";
+import { collabTurnKey, EMPTY_TURN_EVENTS, type CollabTurnEventsState } from "./collabModel";
+import { errorText, reportError, toError } from "./errors";
 import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { useMesh } from "./store";
 import { cacheCollabPage } from "./timeline";
 
-export {
-  applyCollabTurnUpdated,
-  canInterruptChild,
-  childState,
-  collabTurnKey,
-  commitCollabSnapshot,
-  dropRunningCollabDetails,
-  EMPTY_COLLAB,
-  EMPTY_TURN_EVENTS,
-  isChildSettledAndHandled,
-  isCollabAllSettledAndHandled,
-  isCollabChild,
-  mergeCollabSnapshot,
-  partitionCollabChildren,
-  patchCollabOnSessionUpdated,
-  summarizeCollab,
-  type ChildState,
-  type CollabTurnEventsState,
-} from "./collabModel";
-export { refreshCollabIfDirty } from "./collabRefresh";
-
+const MAX_COLLAB_TURN_EVENTS = 32;
 let reqSeq = 0;
+let accessClock = 0;
+const accessSeq = new Map<string, number>();
+
+/** 刷新指定协作轮次缓存的最近访问序（不触发 Zustand 重渲染，供展开命中与视图按需保活）。 */
+export function touchCollabTurnKey(key: string) {
+  accessSeq.set(key, (accessClock += 1));
+}
+
+/** 按真 LRU 访问序写入协作轮次过程事件缓存，超出 32 键上限时优先淘汰访问序最小的非加载中条目。 */
+function putCollabTurnEvents(
+  prev: Record<string, CollabTurnEventsState>,
+  key: string,
+  value: CollabTurnEventsState,
+): Record<string, CollabTurnEventsState> {
+  touchCollabTurnKey(key);
+  const next: Record<string, CollabTurnEventsState> = { ...prev, [key]: value };
+  for (const k of accessSeq.keys()) {
+    if (!(k in next)) accessSeq.delete(k);
+  }
+  const keys = Object.keys(next);
+  const overflow = keys.length - MAX_COLLAB_TURN_EVENTS;
+  if (overflow > 0) {
+    const candidates = keys
+      .filter((k) => k !== key && !next[k]?.loading)
+      .sort((a, b) => (accessSeq.get(a) ?? 0) - (accessSeq.get(b) ?? 0));
+    for (const dropKey of candidates.slice(0, overflow)) {
+      delete next[dropKey];
+      accessSeq.delete(dropKey);
+    }
+  }
+  return next;
+}
 
 /** 展开轮次时按 Hub+父子+轮次只读拉取过程事件（绝不消费 handled_at 或触发命令）。 */
 export async function loadCollabTurnEvents(
@@ -43,29 +55,35 @@ export async function loadCollabTurnEvents(
   const key = collabTurnKey(hubId, parentId, childId, turnId);
   const existing = state.collabTurnEvents[key];
   if (existing?.loading) return;
+  const staleAppend = Boolean(
+    !options.more && !options.force && existing && !existing.loaded && existing.events.length > 0,
+  );
+  const appendMode = Boolean(options.more || staleAppend);
   const afterSeq = options.more
     ? existing?.hasMore
       ? (existing.events.at(-1)?.seq ?? null)
       : null
-    : null;
-  if (options.more ? afterSeq === null : !options.force && existing?.loaded) return;
+    : staleAppend
+      ? (existing?.events.at(-1)?.seq ?? null)
+      : null;
+  if (options.more ? afterSeq === null : !options.force && existing?.loaded) {
+    if (existing) touchCollabTurnKey(key);
+    return;
+  }
 
   const reqId = (reqSeq += 1);
   useMesh.setState((s) => {
     const cur = s.collabTurnEvents[key];
     return {
-      collabTurnEvents: {
-        ...s.collabTurnEvents,
-        [key]: {
-          events: cur?.events ?? [],
-          hasMore: cur?.hasMore ?? false,
-          loading: true,
-          loaded: cur?.loaded ?? false,
-          error: null,
-          reqId,
-          stale: false,
-        },
-      },
+      collabTurnEvents: putCollabTurnEvents(s.collabTurnEvents, key, {
+        events: cur?.events ?? [],
+        hasMore: cur?.hasMore ?? false,
+        loading: true,
+        loaded: cur?.loaded ?? false,
+        error: null,
+        reqId,
+        stale: false,
+      }),
     };
   });
   try {
@@ -82,7 +100,7 @@ export async function loadCollabTurnEvents(
     useMesh.setState((s) => {
       const cur = s.collabTurnEvents[key];
       if (cur?.reqId !== reqId) return s;
-      const previous = options.more ? cur.events : EMPTY_TURN_EVENTS;
+      const previous = appendMode ? cur.events : EMPTY_TURN_EVENTS;
       const cursor = previous.at(-1)?.seq ?? 0;
       // Hub 按序返回增量；仅在新页自身乱序时做局部排序。重复游标不重放。
       if (owned.some((e, i) => i > 0 && e.seq < owned[i - 1]!.seq))
@@ -91,33 +109,45 @@ export async function loadCollabTurnEvents(
       const events = extra.length ? previous.concat(extra) : previous;
       if (extra.length) cacheCollabPage(events, previous, extra);
       return {
-        collabTurnEvents: {
-          ...s.collabTurnEvents,
-          [key]: {
-            events,
-            hasMore: reply.has_more && extra.length > 0,
-            loading: false,
-            loaded: !cur.stale,
-            error: null,
-            reqId,
-            stale: false,
-          },
-        },
+        collabTurnEvents: putCollabTurnEvents(s.collabTurnEvents, key, {
+          events,
+          hasMore:
+            options.more && cur.stale
+              ? cur.hasMore || reply.has_more
+              : reply.has_more && extra.length > 0,
+          loading: false,
+          loaded: !cur.stale,
+          error: null,
+          reqId,
+          stale: false,
+        }),
       };
     });
   } catch (err) {
     if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
     const message = errorText(toError(err));
+    const hasLoadedPages = Boolean(
+      appendMode && useMesh.getState().collabTurnEvents[key]?.events.length,
+    );
+    if (hasLoadedPages) reportError(err);
     useMesh.setState((s) => {
       const cur = s.collabTurnEvents[key];
-      return cur?.reqId === reqId
-        ? {
-            collabTurnEvents: {
-              ...s.collabTurnEvents,
-              [key]: { ...cur, loading: false, error: message },
-            },
-          }
-        : s;
+      if (cur?.reqId !== reqId) return s;
+      if (appendMode && cur.events.length > 0) {
+        // 加载更多或脏补齐失败时保留已加载页，不以整块失败文案覆写已有内容。
+        return {
+          collabTurnEvents: {
+            ...s.collabTurnEvents,
+            [key]: { ...cur, loading: false, error: null },
+          },
+        };
+      }
+      return {
+        collabTurnEvents: {
+          ...s.collabTurnEvents,
+          [key]: { ...cur, loading: false, error: message },
+        },
+      };
     });
   } finally {
     useMesh.setState((s) => {

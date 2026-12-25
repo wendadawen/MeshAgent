@@ -16,7 +16,8 @@ import {
   startChat,
   switchSessionAgent,
 } from "../src/state/actions";
-import { collabTurnKey, loadCollabTurnEvents } from "../src/state/collaboration";
+import { collabTurnKey } from "../src/state/collabModel";
+import { loadCollabTurnEvents } from "../src/state/collaboration";
 import { connectHub, startConnection } from "../src/state/connection";
 import { commitCreatedNewChatDraft } from "../src/state/drafts";
 import {
@@ -29,12 +30,9 @@ import { usePrefs } from "../src/state/prefs";
 import {
   captureSessionListToken,
   clearSessionMergeState,
-  ingest,
-  loadingBuffers,
   recordLocalSessionCreated,
-  restoreSessionList,
-  useMesh,
-} from "../src/state/store";
+} from "../src/state/sessionIndex";
+import { ingest, loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import {
   bumpWebSyncGen,
