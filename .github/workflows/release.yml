@@ -410,7 +410,7 @@ jobs:
           APK_SHA256=$(sha256sum "$SIGNED" | awk '{print $1}')
           APK_SIZE=$(stat -c%s "$SIGNED")
           APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${APK_NAME}"
-          MANIFEST="dist-apk/android-latest.json"
+          MANIFEST="$PWD/dist-apk/android-latest.json"
           node -e '
             const fs = require("node:fs");
             fs.writeFileSync(process.argv[6], JSON.stringify({
