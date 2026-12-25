@@ -52,8 +52,8 @@ async fn merge_commit_detail_returns_files_and_diff_including_single_file_query(
             .iter()
             .any(|f| f.path == "README.md" && f.status == "M" && f.additions == 1)
     );
-    assert!(detail.diff.contains("+alpha"));
-    assert!(detail.diff.contains("+from feat"));
+    // 不传 path 时仅返回元信息与变更文件统计，避免点开提交立即下载全量 Patch
+    assert!(detail.diff.is_empty());
 
     let single = load_git_commit_detail(root, data_dir, merge_sha, Some("feature.txt")).await?;
     assert!(
@@ -63,6 +63,10 @@ async fn merge_commit_detail_returns_files_and_diff_including_single_file_query(
     );
     assert!(single.diff.contains("+alpha"));
     assert!(!single.diff.contains("from feat"));
+
+    let readme = load_git_commit_detail(root, data_dir, merge_sha, Some("README.md")).await?;
+    assert!(readme.diff.contains("+from feat"));
+    assert!(!readme.diff.contains("+alpha"));
     Ok(())
 }
 

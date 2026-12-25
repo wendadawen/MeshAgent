@@ -30,6 +30,7 @@ export function SearchableSelect(props: {
   sheetTitle?: string;
   icon?: IconName;
   wide?: boolean;
+  wrapOptions?: boolean;
   disabled?: boolean;
 }) {
   const {
@@ -43,6 +44,7 @@ export function SearchableSelect(props: {
     sheetTitle,
     icon,
     wide,
+    wrapOptions,
     disabled,
   } = props;
 
@@ -281,7 +283,9 @@ export function SearchableSelect(props: {
                           onMouseEnter={() => setActiveIdx(idx)}
                           onClick={() => commit(o.value)}
                         >
-                          <span className={layout.truncateFlex}>{o.label}</span>
+                          <span className={wrapOptions ? styles.optWrapLabel : layout.truncateFlex}>
+                            {o.label}
+                          </span>
                           {o.meta ? <span className={styles.optMeta}>{o.meta}</span> : null}
                           <span className={styles.optCheck}>
                             {selected ? <Icon name="check" size={13} /> : null}

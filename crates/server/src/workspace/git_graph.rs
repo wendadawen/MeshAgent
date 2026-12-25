@@ -336,23 +336,6 @@ pub(super) async fn filtered_diff(
     .await
 }
 
-pub(super) async fn load_patch_with_files(
-    repo_root: &Path,
-    data_dir: &Path,
-    status_out: String,
-    numstat_out: String,
-    raw_diff: String,
-) -> Result<(Vec<mesh_protocol::GitFileChange>, String, bool), WorkspaceError> {
-    let (files, (diff, truncated)) = with_repo_paths(repo_root, data_dir, move |paths| {
-        (
-            parse_commit_files(paths, &status_out, &numstat_out),
-            truncate_diff(filter_sensitive_diff(paths, raw_diff)),
-        )
-    })
-    .await?;
-    Ok((files, diff, truncated))
-}
-
 fn compute_repo_prefix(repo_root: &Path, dir: &Path) -> Option<String> {
     let canon_repo = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -464,22 +447,10 @@ pub(super) async fn load_git_commit_detail(
         "--format=",
         sha,
     ];
-    let diff_args = [
-        "show",
-        "-m",
-        "--first-parent",
-        "-M",
-        "--format=",
-        "--patch",
-        "--no-ext-diff",
-        "--no-textconv",
-        sha,
-    ];
-    let (meta_res, status_res, numstat_res, diff_res) = tokio::join!(
+    let (meta_res, status_res, numstat_res) = tokio::join!(
         run_git(&repo_root, &meta_args),
         run_git_bounded(&repo_root, &status_args),
         run_git_bounded(&repo_root, &numstat_args),
-        run_git_bounded(&repo_root, &diff_args),
     );
     let meta_out = meta_res?;
     let fields: Vec<&str> = meta_out.splitn(4, '\x1f').collect();
@@ -493,10 +464,10 @@ pub(super) async fn load_git_commit_detail(
 
     let (status_out, status_capped) = status_res?;
     let (numstat_out, numstat_capped) = numstat_res?;
-    let (raw_diff, diff_capped) = diff_res?;
-    let (files, diff, truncated) =
-        load_patch_with_files(&repo_root, data_dir, status_out, numstat_out, raw_diff).await?;
-    let truncated = truncated || diff_capped || status_capped || numstat_capped;
+    let files = with_repo_paths(&repo_root, data_dir, move |paths| {
+        parse_commit_files(paths, &status_out, &numstat_out)
+    })
+    .await?;
 
     Ok(GitCommitDetail {
         sha: full_sha,
@@ -504,8 +475,8 @@ pub(super) async fn load_git_commit_detail(
         timestamp,
         message,
         files,
-        diff,
-        truncated,
+        diff: String::new(),
+        truncated: status_capped || numstat_capped,
     })
 }
 

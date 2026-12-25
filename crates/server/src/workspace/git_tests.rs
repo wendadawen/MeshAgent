@@ -81,7 +81,11 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
             .iter()
             .any(|f| f.path == "note.txt" && f.additions == 2)
     );
-    assert!(detail.diff.contains("+line1"));
+    assert!(detail.diff.is_empty());
+    let single = ops
+        .git_commit_detail(root, &head.sha, Some("note.txt"))
+        .await?;
+    assert!(single.diff.contains("+line1"));
     Ok(())
 }
 
@@ -347,13 +351,13 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_in
         .first()
         .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
 
-    // 整次提交被前排大 HTML 截断在 256 KB，尾部小文件不在整包 diff 中。
+    // 不传 path 时仅返回变更文件清单，不拉取大 HTML 整包 diff；Hub 内部路径自动过滤。
     let whole = ops.git_commit_detail(root, &head.sha, None).await?;
-    assert!(whole.truncated);
+    assert!(!whole.truncated);
+    assert!(whole.diff.is_empty());
     assert!(whole.files.iter().any(|f| f.path == "z_中文日志.md"));
     assert!(whole.files.iter().any(|f| f.path == ".env"));
     assert!(whole.files.iter().all(|f| f.path != "secrets/hub.key"));
-    assert!(!whole.diff.contains("第一行"));
 
     // 按单文件拉取时，直接得到该文件的完整未截断 diff；Hub 内部路径依然拦截。
     let tail = ops

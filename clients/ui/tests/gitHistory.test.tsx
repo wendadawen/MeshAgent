@@ -33,12 +33,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("列表以单行标题为主，分支经过其他提交时不断线，点击后仍可看完整详情", async () => {
+it("列表以单行标题为主，完整展示长分支名不截断，分支经过其他提交时不断线，点击就地展开变更文件面板", async () => {
+  const longBranch = "personal/wendadawen/feature-qwen4-mtp-decode";
+  const richHistory = [{ ...history[0]!, refs: [longBranch, "origin/main"] }, ...history.slice(1)];
   vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
-    branch: "main",
+    branch: longBranch,
     branches: [],
     dirty_files: [],
-    commits: history,
+    commits: richHistory,
   });
   const open = vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
     ...commit("topic", "root"),
@@ -56,17 +58,24 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
   render(<GitTab session={session} />);
   const topic = await screen.findByRole("button", { name: /提交 topic/ });
   expect(screen.queryByText("干净")).toBeNull();
+  // 完整展示多个长分支名，不截断也不折叠为 +1
+  expect(screen.getByText(longBranch)).toBeTruthy();
+  expect(screen.getByText("origin/main")).toBeTruthy();
+  expect(screen.queryByText("+1")).toBeNull();
   expect(topic.title).toContain("测试作者");
   expect(topic.querySelectorAll("svg path").length).toBeGreaterThan(1);
   const merge = screen.getByRole("button", { name: /提交 merge/ });
-  expect(merge.querySelectorAll("circle")).toHaveLength(2);
+  expect(merge.querySelector("svg")?.querySelectorAll("circle")).toHaveLength(2);
   fireEvent.click(topic);
   const detailMsg = await screen.findByText("主题分支完整说明");
   expect(open).toHaveBeenCalledWith("git-view", "topic");
-  const detailRoot = detailMsg.closest('[class*="root"]');
-  expect(detailRoot).toBeTruthy();
-  expect(detailRoot?.hasAttribute("hidden")).toBe(false);
-  expect(within(detailRoot as HTMLElement).getByText(/测试作者/)).toBeTruthy();
+  const panel = detailMsg.closest('[data-commit-files="topic"]');
+  expect(panel).toBeTruthy();
+  expect(within(panel as HTMLElement).getByText(/测试作者/)).toBeTruthy();
+  expect(within(panel as HTMLElement).getByText("修改了 0 个文件")).toBeTruthy();
+  // 再次点击同一提交行收起展开面板
+  fireEvent.click(topic);
+  expect(screen.queryByText("主题分支完整说明")).toBeNull();
 });
 
 it("主线直通，支线颜色跨行保持到共同父节点", () => {
@@ -99,7 +108,7 @@ it("筛选缺失第一父提交时不误连主线，其他父提交独立分叉"
   expect(third.lane).toBe(2);
 });
 
-it("整次提交 Diff 被前排大文件截断时，点选后续文件按单文件单独拉取并缓存", async () => {
+it("点击提交先就地展示变更文件数量与清单，点选文件再按需拉取单文件 Diff 并缓存", async () => {
   vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
     branch: "main",
     branches: [],
@@ -124,8 +133,8 @@ it("整次提交 Diff 被前排大文件截断时，点选后续文件按单文�
           { path: "docs/report.html", status: "M", additions: 199, deletions: 283 },
           { path: "docs/dev/工作日志.md", status: "M", additions: 6, deletions: 0 },
         ],
-        diff: "diff --git a/docs/report.html b/docs/report.html\n+<html>huge...",
-        truncated: true,
+        diff: "",
+        truncated: false,
       };
     });
   const session = makeSession({
@@ -136,19 +145,21 @@ it("整次提交 Diff 被前排大文件截断时，点选后续文件按单文�
   });
   render(<GitTab session={session} />);
   fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));
-  expect(await screen.findByText("Diff（前 256 KB）")).toBeTruthy();
+  expect(await screen.findByText("修改了 2 个文件")).toBeTruthy();
+  expect(screen.getByText("report.html")).toBeTruthy();
+  expect(screen.getByText("工作日志.md")).toBeTruthy();
+  expect(screen.queryByText("+新增日志行")).toBeNull();
 
-  fireEvent.click(screen.getByRole("button", { name: /工作日志\.md/ }));
+  fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
   expect(await screen.findByText("+新增日志行")).toBeTruthy();
   expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
   // 单文件本身未截断时，不显示误导性的“前 256 KB”标签。
-  expect(screen.getByText("Diff")).toBeTruthy();
   expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
 
-  // 切回查看全部再点同一文件，直接命中缓存不重复请求。
-  fireEvent.click(screen.getByRole("button", { name: "查看全部" }));
-  expect(screen.getByText("Diff（前 256 KB）")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /工作日志\.md/ }));
+  // 返回提交图列表后该提交仍保持展开，再次点选同一文件直接命中缓存不重复请求。
+  fireEvent.click(screen.getByTitle("返回"));
+  expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
+  fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
   expect(await screen.findByText("+新增日志行")).toBeTruthy();
   expect(loadCommit).toHaveBeenCalledTimes(2);
 });

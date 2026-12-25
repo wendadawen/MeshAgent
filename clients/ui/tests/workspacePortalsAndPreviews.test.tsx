@@ -363,8 +363,8 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
     expect(view.queryByRole("button", { name: "忽略空白" })).toBeNull();
 
     fireEvent.click(view.getByText("feat: demo"));
-    const fileItems = await view.findAllByText("src/a.ts");
-    fireEvent.click(fileItems[0]!);
+    const fileBtn = await view.findByTitle("src/a.ts");
+    fireEvent.click(fileBtn);
     await waitFor(() => {
       expect(commitSpy).toHaveBeenCalledWith("s-git", "aaaa1111bbbb2222", "src/a.ts");
     });

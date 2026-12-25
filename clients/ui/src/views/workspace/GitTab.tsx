@@ -1,8 +1,8 @@
-// 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
+// 工作区「Git」标签页（只读增强）：完整分支名展示、未提交改动、提交搜索、无缝拓扑图、仿 VSCode 点选提交先展文件列表再按需看单文件 Diff。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { reportError } from "../../state/errors";
@@ -14,55 +14,25 @@ import {
   loadGitGraph,
   type GitGraphResult,
 } from "../../state/workspace";
-import { clearGitCommitRequest, openWorkspaceFile } from "../../state/ui";
+import { clearGitCommitRequest } from "../../state/ui";
 import { useMesh } from "../../state/store";
 import { useHubSlotGuard, useNow } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { gitStatusLabel } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
-import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitCommitDetail";
-import { buildBranchGroups, layoutGitGraph, type GraphRow } from "./gitGraph";
-import layout from "../../components/layout.module.css";
+import {
+  CommitRail,
+  GitCommitDetailPane,
+  GitCommitFilesPanel,
+  GitDirtyDiffPane,
+  GitDirtyFilesBox,
+} from "./GitCommitDetail";
+import { buildBranchGroups, filterDiffByFile, layoutGitGraph } from "./gitGraph";
 import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const EMPTY_REFS: readonly string[] = [];
-const LANE_W = 12;
-const ROW_VIEW_H = 24;
-const laneX = (lane: number) => 6 + lane * LANE_W;
 
-const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
-  const width = row.columns * LANE_W;
-  const x = laneX(row.lane);
-  const merge = row.commit.parents.length > 1;
-  return (
-    <svg
-      className={styles.graphSvg}
-      width={width}
-      height={ROW_VIEW_H}
-      viewBox={`0 0 ${width} ${ROW_VIEW_H}`}
-      aria-hidden="true"
-    >
-      {row.edges.map(({ from, to, color, part }, i) => {
-        const a = laneX(from);
-        const b = laneX(to);
-        const start = part === "out" ? 12 : 0;
-        const end = part === "in" ? 12 : ROW_VIEW_H;
-        const d =
-          a === b
-            ? `M${a} ${start}V${end}`
-            : part === "in"
-              ? `M${a} 0 Q${a} 12 ${b} 12`
-              : `M${a} 12 Q${b} 12 ${b} ${ROW_VIEW_H}`;
-        return <path key={i} d={d} data-track={color} />;
-      })}
-      <g data-track={row.color}>
-        <circle cx={x} cy={12} r={merge ? 4.5 : 4} className={merge ? styles.merge : styles.node} />
-        {merge ? <circle cx={x} cy={12} r={1.9} fill="currentColor" /> : null}
-      </g>
-    </svg>
-  );
-});
+const fileDiffKey = (sha: string, path: string) => `${sha}\0${path}`;
 
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
@@ -82,21 +52,29 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     diff: string;
     truncated: boolean;
   } | null>(null);
-  const [detail, setDetail] = useState<GitCommitDetail | null>(null);
-  const [detailFile, setDetailFile] = useState<string | null>(null);
+
+  const [expandedSha, setExpandedSha] = useState<string | null>(null);
+  const [commitDetails, setCommitDetails] = useState<Record<string, GitCommitDetail>>({});
+  const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
   const [detailFileFilter, setDetailFileFilter] = useState("");
-  const [detailFileDiffs, setDetailFileDiffs] = useState<
-    Record<string, { diff: string; truncated: boolean }>
+  const [activeFileDiff, setActiveFileDiff] = useState<{ sha: string; path: string } | null>(null);
+  const [fileDiffCache, setFileDiffCache] = useState<
+    Record<string, { diff: string | null; truncated: boolean }>
   >({});
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
-  const [detailFileErr, setDetailFileErr] = useState<string | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [fileDiffErr, setFileDiffErr] = useState<string | null>(null);
+  const [loadingDirty, setLoadingDirty] = useState(false);
+
   const guard = useHubSlotGuard<"graph" | "detail" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
   const graphRef = useRef(graph);
   graphRef.current = graph;
-  const pendingFocusRef = useRef<string | null>(null);
+  const commitDetailsRef = useRef(commitDetails);
+  commitDetailsRef.current = commitDetails;
+  const fileDiffCacheRef = useRef(fileDiffCache);
+  fileDiffCacheRef.current = fileDiffCache;
+  const pendingFocusRef = useRef<{ sha: string; file: string } | null>(null);
 
   const reload = useCallback(
     async (branchVal: string, queryVal: string, limitVal: number) => {
@@ -130,12 +108,15 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       }
       return;
     }
-    const timer = window.setTimeout(
-      () => {
-        void reload(selectedBranch, searchText, limit);
-      },
-      searchText ? 220 : 0,
-    );
+    if (!searchText) {
+      void reload(selectedBranch, "", limit);
+      return () => {
+        guard.invalidate("graph");
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void reload(selectedBranch, searchText, limit);
+    }, 220);
     return () => {
       window.clearTimeout(timer);
       guard.invalidate("graph");
@@ -144,40 +125,54 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   const closeDirtyDiff = useCallback(() => {
     guard.invalidate("detail");
-    setLoadingDetail(false);
+    setLoadingDirty(false);
     setDirtyDiff(null);
   }, [guard]);
 
-  const closeDetail = useCallback(() => {
-    guard.invalidate("detail");
+  const closeActiveFileDiff = useCallback(() => {
     guard.invalidate("fileDiff");
     pendingFocusRef.current = null;
-    setLoadingDetail(false);
     setLoadingFileDiff(false);
-    setDetail(null);
-    setDetailFile(null);
-    setDetailFileDiffs({});
-    setDetailFileErr(null);
-    setDetailFileFilter("");
+    setFileDiffErr(null);
+    setActiveFileDiff(null);
   }, [guard]);
 
-  const loadTruncatedCommitFile = useCallback(
-    (sha: string, filePath: string) => {
+  const fetchSingleFileDiff = useCallback(
+    (sha: string, filePath: string, preloaded?: GitCommitDetail | null) => {
+      const key = fileDiffKey(sha, filePath);
+      setActiveFileDiff({ sha, path: filePath });
+      setFileDiffErr(null);
+      if (fileDiffCacheRef.current[key]) {
+        guard.invalidate("fileDiff");
+        setLoadingFileDiff(false);
+        return;
+      }
+      // 兼容单测或非截断预加载的整包 diff：若已自带完整 diff 且未截断则直接本地切分，否则按单文件按需拉取。
+      if (preloaded && preloaded.diff && !preloaded.truncated) {
+        const extracted = filterDiffByFile(preloaded.diff, filePath);
+        setFileDiffCache((prev) => ({
+          ...prev,
+          [key]: { diff: extracted, truncated: false },
+        }));
+        guard.invalidate("fileDiff");
+        setLoadingFileDiff(false);
+        return;
+      }
       const fileAlive = guard.begin("fileDiff");
       setLoadingFileDiff(true);
       void (async () => {
         try {
           const res = await loadGitCommit(session.id, sha, filePath);
           if (fileAlive()) {
-            setDetailFileDiffs((prev) => ({
+            setFileDiffCache((prev) => ({
               ...prev,
-              [filePath]: { diff: res.diff, truncated: res.truncated },
+              [key]: { diff: res.diff, truncated: res.truncated },
             }));
           }
         } catch (err) {
           if (fileAlive()) {
             reportError(err);
-            setDetailFileErr("加载该文件 Diff 失败，可再次点击重试");
+            setFileDiffErr("加载该文件 Diff 失败，可点击重试");
           }
         } finally {
           if (fileAlive()) setLoadingFileDiff(false);
@@ -188,85 +183,96 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   );
 
   const openCommit = useCallback(
-    async (sha: string, focusFile?: string) => {
-      const alive = guard.begin("detail");
-      guard.invalidate("fileDiff");
-      pendingFocusRef.current = focusFile ?? null;
-      setLoadingDetail(true);
-      setLoadingFileDiff(false);
-      setDetailFileDiffs({});
-      setDetailFileErr(null);
-      try {
-        const d = await loadGitCommit(session.id, sha);
-        if (alive()) {
-          setDetail(d);
+    async (sha: string, focusFile?: string, toggle = false) => {
+      if (toggle && !focusFile && expandedSha === sha) {
+        guard.invalidate("detail");
+        setLoadingCommitSha(null);
+        setExpandedSha(null);
+        setDetailFileFilter("");
+        return;
+      }
+      setExpandedSha(sha);
+      setDetailFileFilter("");
+      pendingFocusRef.current = focusFile ? { sha, file: focusFile } : null;
+
+      const cached = commitDetailsRef.current[sha];
+      if (cached) {
+        if (focusFile) {
           const curGraph = graphRef.current;
-          const matched = focusFile
-            ? d.files.find(
-                (f) =>
-                  f.path === focusFile ||
-                  repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
-              )?.path
-            : undefined;
-          if (matched || curGraph) pendingFocusRef.current = null;
-          setDetailFile(matched ?? null);
-          if (matched && d.truncated) {
-            loadTruncatedCommitFile(sha, matched);
+          const matched = cached.files.find(
+            (f) =>
+              f.path === focusFile ||
+              repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
+          )?.path;
+          if (matched) {
+            pendingFocusRef.current = null;
+            fetchSingleFileDiff(cached.sha, matched, cached);
+          } else if (curGraph) {
+            pendingFocusRef.current = null;
+          }
+        }
+        return;
+      }
+
+      const alive = guard.begin("detail");
+      setLoadingCommitSha(sha);
+      try {
+        const detail = await loadGitCommit(session.id, sha);
+        if (!alive()) return;
+        setCommitDetails((prev) => ({ ...prev, [sha]: detail, [detail.sha]: detail }));
+        if (focusFile) {
+          const curGraph = graphRef.current;
+          const matched = detail.files.find(
+            (f) =>
+              f.path === focusFile ||
+              repoPathToWorkspacePath(f.path, curGraph?.repo_prefix) === focusFile,
+          )?.path;
+          if (matched) {
+            pendingFocusRef.current = null;
+            fetchSingleFileDiff(detail.sha, matched, detail);
+          } else if (curGraph) {
+            pendingFocusRef.current = null;
           }
         }
       } catch (err) {
         if (alive()) {
           pendingFocusRef.current = null;
+          setExpandedSha((cur) => (cur === sha ? null : cur));
           reportError(err);
         }
       } finally {
-        if (alive()) setLoadingDetail(false);
+        if (alive()) setLoadingCommitSha((cur) => (cur === sha ? null : cur));
       }
     },
-    [guard, session.id, loadTruncatedCommitFile],
+    [expandedSha, fetchSingleFileDiff, guard, session.id],
   );
 
   useEffect(() => {
     const pending = pendingFocusRef.current;
-    if (!pending || !detail || !graph) return;
+    if (!pending || !graph) return;
+    const detail = commitDetails[pending.sha];
+    if (!detail) return;
     pendingFocusRef.current = null;
     const matched = detail.files.find(
-      (f) => f.path === pending || repoPathToWorkspacePath(f.path, graph.repo_prefix) === pending,
+      (f) =>
+        f.path === pending.file ||
+        repoPathToWorkspacePath(f.path, graph.repo_prefix) === pending.file,
     )?.path;
     if (!matched) return;
-    setDetailFile(matched);
-    if (detail.truncated && !detailFileDiffs[matched]) {
-      loadTruncatedCommitFile(detail.sha, matched);
-    }
-  }, [graph, detail, detailFileDiffs, loadTruncatedCommitFile]);
+    fetchSingleFileDiff(detail.sha, matched, detail);
+  }, [graph, commitDetails, fetchSingleFileDiff]);
 
   useEffect(() => {
     if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
     clearGitCommitRequest(gitCommitRequest.tick);
     setDirtyDiff(null);
-    void openCommit(gitCommitRequest.sha, gitCommitRequest.filePath);
+    setActiveFileDiff(null);
+    void openCommit(gitCommitRequest.sha, gitCommitRequest.filePath, false);
   }, [gitCommitRequest, session.id, openCommit]);
-
-  // 整次提交被截断时，点击具体文件按单文件单独拉取其 256 KB Diff，避免被前排大文件挤掉。
-  const selectDetailFile = useCallback(
-    (path: string | null) => {
-      pendingFocusRef.current = null;
-      const next = path !== null && detailFile === path ? null : path;
-      setDetailFile(next);
-      setDetailFileErr(null);
-      if (!next || !detail || !detail.truncated || detailFileDiffs[next]) {
-        guard.invalidate("fileDiff");
-        setLoadingFileDiff(false);
-        return;
-      }
-      loadTruncatedCommitFile(detail.sha, next);
-    },
-    [detail, detailFile, detailFileDiffs, guard, loadTruncatedCommitFile],
-  );
 
   const openDirtyDiff = async (file: GitStatusFile | null) => {
     const alive = guard.begin("detail");
-    setLoadingDetail(true);
+    setLoadingDirty(true);
     try {
       const res = await loadGitDiff(session.id, file?.path ?? null, {
         scope: file ? (file.staged ? "staged" : "unstaged") : "head",
@@ -284,26 +290,26 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     } catch (err) {
       if (alive()) reportError(err);
     } finally {
-      if (alive()) setLoadingDetail(false);
+      if (alive()) setLoadingDirty(false);
     }
   };
 
   const branchGroups = useMemo(() => buildBranchGroups(graph?.branches ?? []), [graph?.branches]);
 
   useEffect(() => {
-    if (!active || (!dirtyDiff && !detail)) return;
+    if (!active || (!dirtyDiff && !activeFileDiff)) return;
     return registerBackHandler(() => {
       if (dirtyDiff) {
         closeDirtyDiff();
         return true;
       }
-      if (detail) {
-        closeDetail();
+      if (activeFileDiff) {
+        closeActiveFileDiff();
         return true;
       }
       return false;
     }, BACK_PRIORITY.view);
-  }, [active, dirtyDiff, detail, closeDirtyDiff, closeDetail]);
+  }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
 
   const dirtyCount = graph?.dirty_files.length ?? 0;
   useEffect(() => {
@@ -318,12 +324,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   }, [graph?.dirty_files, dirtyKeyword]);
 
   const rows = useMemo(() => layoutGitGraph(graph?.commits ?? []), [graph?.commits]);
-  const detailRefs = useMemo(
-    () =>
-      detail ? (graph?.commits.find((c) => c.sha === detail.sha)?.refs ?? EMPTY_REFS) : EMPTY_REFS,
-    [detail, graph?.commits],
+  const expandedInGraph = useMemo(
+    () => Boolean(expandedSha && rows.some((r) => r.commit.sha === expandedSha)),
+    [expandedSha, rows],
   );
-  const showingSub = Boolean(dirtyDiff || detail);
+  const standaloneDetail =
+    expandedSha && !expandedInGraph ? (commitDetails[expandedSha] ?? null) : null;
+  const activeDiffEntry = activeFileDiff
+    ? fileDiffCache[fileDiffKey(activeFileDiff.sha, activeFileDiff.path)]
+    : undefined;
+  const showingSub = Boolean(dirtyDiff || activeFileDiff);
 
   return (
     <>
@@ -338,23 +348,27 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           truncated={dirtyDiff.truncated}
           onClose={closeDirtyDiff}
         />
-      ) : detail ? (
+      ) : activeFileDiff ? (
         <GitCommitDetailPane
           sessionId={session.id}
-          detail={detail}
+          sha={activeFileDiff.sha}
+          filePath={activeFileDiff.path}
           repoPrefix={graph?.repo_prefix}
-          refs={detailRefs}
-          now={now}
-          detailFile={detailFile}
-          detailFileFilter={detailFileFilter}
-          detailFileDiffs={detailFileDiffs}
-          loadingFileDiff={loadingFileDiff}
-          detailFileErr={detailFileErr}
-          onClose={closeDetail}
-          onSelectFile={selectDetailFile}
-          onFileFilterChange={setDetailFileFilter}
+          diff={activeDiffEntry ? activeDiffEntry.diff : null}
+          truncated={Boolean(activeDiffEntry?.truncated)}
+          loading={loadingFileDiff}
+          error={fileDiffErr}
+          onClose={closeActiveFileDiff}
+          onRetry={() =>
+            fetchSingleFileDiff(
+              activeFileDiff.sha,
+              activeFileDiff.path,
+              commitDetails[activeFileDiff.sha],
+            )
+          }
         />
       ) : null}
+
       <div hidden={showingSub} className={`${chrome.root} ${styles.gitRoot}`}>
         <div className={`${chrome.paneHeader} ${styles.gitHeader}`}>
           <div className={styles.branchSelect}>
@@ -364,11 +378,13 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               icon="branch"
               sheetTitle="切换分支"
               wide
+              wrapOptions
               searchPlaceholder="搜索分支…"
               emptyText="没有匹配的分支"
               onChange={(v) => {
                 guard.invalidate("detail");
-                setLoadingDetail(false);
+                setLoadingCommitSha(null);
+                setExpandedSha(null);
                 setSelectedBranch(v);
                 setLimit(80);
               }}
@@ -378,7 +394,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             variant="box"
             className={styles.searchInput}
             value={searchText}
-            placeholder="搜索提交信息或 SHA…"
+            placeholder="搜索提交或 SHA"
             clearLabel="清空"
             onChange={setSearchText}
           />
@@ -394,6 +410,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           <IconButton
             title="刷新"
             onClick={() => {
+              setCommitDetails({});
+              setFileDiffCache({});
               void reload(selectedBranch, searchText, limit);
             }}
           >
@@ -403,89 +421,117 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
         <div className={`${chrome.paneList} ${styles.list}`}>
           {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
-            <div className={styles.dirtyBox}>
-              <div className={styles.dirtyHead}>
-                <span>未提交改动 ({graph.dirty_files.length})</span>
-                <Button size="xs" onClick={() => void openDirtyDiff(null)}>
-                  全部 Diff
-                </Button>
-              </div>
-              {graph.dirty_files.length >= 6 ? (
-                <FilterInput
-                  variant="compact"
-                  className={styles.inlineFilter}
-                  value={dirtyFilter}
-                  placeholder="筛选未提交文件…"
-                  clearLabel="清空未提交文件筛选"
-                  onChange={setDirtyFilter}
-                />
-              ) : null}
-              {visibleDirtyFiles.map((f, i) => (
-                <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
-                  <button
-                    type="button"
-                    className={styles.fileRow}
-                    onClick={() => void openDirtyDiff(f)}
-                  >
-                    <span
-                      className={styles.fileStatus}
-                      data-st={f.status}
-                      title={gitStatusLabel(f.status, f.staged)}
-                      aria-label={gitStatusLabel(f.status, f.staged)}
-                    >
-                      {f.status}
-                    </span>
-                    <span className={layout.truncateFlex}>{f.path}</span>
-                    {f.staged ? <Tag accent>暂存</Tag> : null}
-                  </button>
-                  <IconButton
-                    title="在文件面板打开"
-                    onClick={() =>
-                      openWorkspaceFile(
-                        session.id,
-                        repoPathToWorkspacePath(f.path, graph?.repo_prefix),
-                      )
-                    }
-                  >
-                    <Icon name="external" size={12} />
-                  </IconButton>
-                </div>
-              ))}
-            </div>
+            <GitDirtyFilesBox
+              sessionId={session.id}
+              files={visibleDirtyFiles}
+              totalCount={graph.dirty_files.length}
+              repoPrefix={graph.repo_prefix}
+              filter={dirtyFilter}
+              onFilterChange={setDirtyFilter}
+              onOpenDiff={(file) => void openDirtyDiff(file)}
+            />
           ) : null}
 
-          {loadingDetail ? <div className={chrome.paneEmpty}>正在加载…</div> : null}
+          {loadingDirty ? <div className={chrome.paneEmpty}>正在加载…</div> : null}
+
+          {standaloneDetail ? (
+            <GitCommitFilesPanel
+              sessionId={session.id}
+              detail={standaloneDetail}
+              repoPrefix={graph?.repo_prefix}
+              refs={EMPTY_REFS}
+              now={now}
+              selectedFile={
+                activeFileDiff?.sha === standaloneDetail.sha ? activeFileDiff.path : null
+              }
+              filter={detailFileFilter}
+              standalone
+              onFilterChange={setDetailFileFilter}
+              onSelectFile={(path) =>
+                fetchSingleFileDiff(standaloneDetail.sha, path, standaloneDetail)
+              }
+              onClose={() => setExpandedSha(null)}
+            />
+          ) : expandedSha && !expandedInGraph && loadingCommitSha === expandedSha ? (
+            <div className={chrome.paneEmpty}>正在加载提交文件…</div>
+          ) : null}
+
           {loading && !graph ? (
             <div className={chrome.paneEmpty}>正在读取 Git…</div>
           ) : rows.length === 0 ? (
-            <div className={chrome.paneEmpty}>暂无提交记录</div>
+            standaloneDetail ? null : (
+              <div className={chrome.paneEmpty}>暂无提交记录</div>
+            )
           ) : (
             <div className={styles.commitCard}>
               {rows.map((row) => {
                 const { commit } = row;
                 const age = relAgo(commit.timestamp, now);
                 const summary = [commit.short_sha, commit.author, age].join(" · ");
+                const isExpanded = expandedSha === commit.sha;
+                const expandedDetail = isExpanded ? commitDetails[commit.sha] : undefined;
                 return (
-                  <button
-                    key={commit.sha}
-                    type="button"
-                    className={styles.commitRow}
-                    title={[commit.message, summary, ...commit.refs].join("\n")}
-                    onClick={() => void openCommit(commit.sha)}
-                  >
-                    <CommitRail row={row} />
-                    <span className={styles.commitText}>{commit.message}</span>
-                    {commit.refs.length > 0 && (
-                      <span className={styles.refPill} title={commit.refs.join(" · ")}>
-                        <Icon name="branch" size={12} />
-                        <span>{commit.refs[0]}</span>
-                        {commit.refs.length > 1 && <span>+{commit.refs.length - 1}</span>}
-                      </span>
-                    )}
-                    <span className={styles.commitMeta}>
-                      {commit.author} · {age}
-                    </span>
-                  </button>
+                  <div key={commit.sha} className={styles.commitItem}>
+                    <button
+                      type="button"
+                      className={
+                        isExpanded
+                          ? `${styles.commitRow} ${styles.commitRowOpen}`
+                          : styles.commitRow
+                      }
+                      aria-expanded={isExpanded}
+                      title={[commit.message, summary, ...commit.refs].join("\n")}
+                      onClick={() => void openCommit(commit.sha, undefined, true)}
+                    >
+                      <CommitRail row={row} />
+                      <div className={styles.commitContent}>
+                        <div className={styles.commitMain}>
+                          <span className={styles.commitText}>{commit.message}</span>
+                          <span className={styles.commitMeta}>
+                            {commit.author} · {age}
+                          </span>
+                          <Icon
+                            name={isExpanded ? "chevD" : "chevR"}
+                            size={12}
+                            className={styles.commitChev}
+                          />
+                        </div>
+                        {commit.refs.length > 0 ? (
+                          <div className={styles.refRow}>
+                            {commit.refs.map((ref) => (
+                              <span key={ref} className={styles.refPill} title={ref}>
+                                <Icon name="branch" size={11} />
+                                <span>{ref}</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </button>
+
+                    {isExpanded ? (
+                      expandedDetail ? (
+                        <GitCommitFilesPanel
+                          sessionId={session.id}
+                          detail={expandedDetail}
+                          repoPrefix={graph?.repo_prefix}
+                          refs={EMPTY_REFS}
+                          now={now}
+                          rowSubject={commit.message}
+                          selectedFile={
+                            activeFileDiff?.sha === expandedDetail.sha ? activeFileDiff.path : null
+                          }
+                          filter={detailFileFilter}
+                          onFilterChange={setDetailFileFilter}
+                          onSelectFile={(path) =>
+                            fetchSingleFileDiff(expandedDetail.sha, path, expandedDetail)
+                          }
+                        />
+                      ) : loadingCommitSha === commit.sha ? (
+                        <div className={styles.expandedLoading}>正在读取变更文件…</div>
+                      ) : null
+                    ) : null}
+                  </div>
                 );
               })}
               {rows.length >= limit && limit < 200 ? (

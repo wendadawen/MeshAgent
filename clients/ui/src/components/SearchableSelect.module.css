@@ -128,6 +128,14 @@
   color: var(--color-accent);
 }
 
+.optWrapLabel {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .optCheck {
   display: grid;
   place-items: center;

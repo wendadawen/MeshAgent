@@ -64,9 +64,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
   it("GitTab 支持查看未提交改动 Diff 以及单次提交详情", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText } = render(<GitTab session={session} />);
+    const { findByText, findByTitle } = render(<GitTab session={session} />);
     fireEvent.click(await findByText("1 项未提交"));
-    fireEvent.click(await findByText("crates/server/src/lib.rs"));
+    fireEvent.click(await findByTitle("crates/server/src/lib.rs"));
     await findByText('+println!("updated");');
     fireEvent.click(await findByText("引用"));
     expect(useMesh.getState().composerInsert?.text).toBe("@crates/server/src/lib.rs");

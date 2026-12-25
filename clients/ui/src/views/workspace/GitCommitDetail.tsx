@@ -1,4 +1,4 @@
-// Git 提交详情与未提交差异视图：支持选行引用、批量批注回流与一键跳原文件预览。
+// Git 提交变更文件面板（VSCode 风格就地展开）与单文件 / 未提交差异视图：支持选行引用、批量批注回流与一键跳原文件预览。
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
@@ -7,17 +7,149 @@ import { Button, IconButton, Tag } from "../../components/controls";
 import { relAgo } from "../../state/format";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { toast } from "../../state/store";
-import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
+import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
 import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { formatFileMention, gitStatusLabel } from "./filesTreeHelpers";
 import { FilterInput } from "./FilterInput";
-import { filterDiffByFile } from "./gitGraph";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
-import layout from "../../components/layout.module.css";
+import type { GraphRow } from "./gitGraph";
 import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
+
+const LANE_W = 12;
+const RAIL_BASE_H = 36;
+const RAIL_NODE_Y = 18;
+const laneX = (lane: number) => 6 + lane * LANE_W;
+
+/** 提交拓扑轨道：自适应行高，避免移动端与多行分支标签出现竖线断缝。 */
+export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
+  const width = row.columns * LANE_W;
+  const x = laneX(row.lane);
+  const merge = row.commit.parents.length > 1;
+  const bottomExtensions = useMemo(() => {
+    const seen = new Set<number>();
+    const list: { lane: number; color: number }[] = [];
+    for (const edge of row.edges) {
+      if (edge.part !== "out" && edge.part !== "through") continue;
+      if (seen.has(edge.to)) continue;
+      seen.add(edge.to);
+      list.push({ lane: edge.to, color: edge.color });
+    }
+    return list;
+  }, [row.edges]);
+
+  return (
+    <svg className={styles.graphSvg} width={width} height="100%" aria-hidden="true">
+      {row.edges.map(({ from, to, color, part }, i) => {
+        const a = laneX(from);
+        const b = laneX(to);
+        const start = part === "out" ? RAIL_NODE_Y : 0;
+        const end = part === "in" ? RAIL_NODE_Y : RAIL_BASE_H;
+        const d =
+          a === b
+            ? `M${a} ${start}V${end}`
+            : part === "in"
+              ? `M${a} 0 Q${a} ${RAIL_NODE_Y} ${b} ${RAIL_NODE_Y}`
+              : `M${a} ${RAIL_NODE_Y} Q${b} ${RAIL_NODE_Y} ${b} ${RAIL_BASE_H}`;
+        return <path key={i} d={d} data-track={color} />;
+      })}
+      {bottomExtensions.map(({ lane, color }) => {
+        const bx = laneX(lane);
+        return (
+          <line key={`ext-${lane}`} x1={bx} y1={RAIL_BASE_H} x2={bx} y2="100%" data-track={color} />
+        );
+      })}
+      <g data-track={row.color}>
+        <circle
+          cx={x}
+          cy={RAIL_NODE_Y}
+          r={merge ? 4.5 : 4}
+          className={merge ? styles.merge : styles.node}
+        />
+        {merge ? <circle cx={x} cy={RAIL_NODE_Y} r={1.9} fill="currentColor" /> : null}
+      </g>
+    </svg>
+  );
+});
+
+/** 拆分文件路径为文件名与所在目录（仿 VSCode 变更文件行：文件名清晰加粗、目录路径置灰）。 */
+export function splitDisplayPath(path: string): { name: string; dir: string } {
+  if (path.includes(" => ")) return { name: path, dir: "" };
+  const slash = path.lastIndexOf("/");
+  if (slash < 0) return { name: path, dir: "" };
+  return { name: path.slice(slash + 1), dir: path.slice(0, slash) };
+}
+
+/** 未提交改动文件列表卡片（与提交文件列表共享 VSCode 文件名/目录拆分视觉）。 */
+export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
+  sessionId: string;
+  files: readonly GitStatusFile[];
+  totalCount: number;
+  repoPrefix?: string;
+  filter: string;
+  onFilterChange: (value: string) => void;
+  onOpenDiff: (file: GitStatusFile | null) => void;
+}) {
+  const { sessionId, files, totalCount, repoPrefix, filter } = props;
+  return (
+    <div className={styles.dirtyBox}>
+      <div className={styles.dirtyHead}>
+        <span>未提交改动 ({totalCount})</span>
+        <Button size="xs" onClick={() => props.onOpenDiff(null)}>
+          全部 Diff
+        </Button>
+      </div>
+      {totalCount >= 6 ? (
+        <FilterInput
+          variant="compact"
+          className={styles.inlineFilter}
+          value={filter}
+          placeholder="筛选未提交文件…"
+          clearLabel="清空未提交文件筛选"
+          onChange={props.onFilterChange}
+        />
+      ) : null}
+      {files.map((f, i) => {
+        const { name, dir } = splitDisplayPath(f.path);
+        return (
+          <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
+            <button
+              type="button"
+              className={styles.fileRow}
+              title={f.path}
+              onClick={() => props.onOpenDiff(f)}
+            >
+              <span
+                className={styles.fileStatus}
+                data-st={f.status}
+                title={gitStatusLabel(f.status, f.staged)}
+                aria-label={gitStatusLabel(f.status, f.staged)}
+              >
+                {f.status}
+              </span>
+              <span className={styles.fileNameWrap}>
+                <span className={styles.fileName}>{name}</span>
+                {dir ? <span className={styles.fileDir}>{dir}</span> : null}
+              </span>
+              {f.staged ? <Tag accent>暂存</Tag> : null}
+            </button>
+            <IconButton
+              size="sm"
+              title="在文件面板打开"
+              onClick={() =>
+                openWorkspaceFile(sessionId, repoPathToWorkspacePath(f.path, repoPrefix))
+              }
+            >
+              <Icon name="external" size={12} />
+            </IconButton>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   sessionId: string;
@@ -123,55 +255,203 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   );
 });
 
-export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
+/** 仿 VSCode 提交节点展开区：先展示完整提交说明、变更文件总数与逐文件清单，点选文件后再按需看 Diff。 */
+export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   sessionId: string;
   detail: GitCommitDetailData;
   repoPrefix?: string;
   refs: readonly string[];
   now: number;
-  detailFile: string | null;
-  detailFileFilter: string;
-  detailFileDiffs: Record<string, { diff: string; truncated: boolean }>;
-  loadingFileDiff: boolean;
-  detailFileErr: string | null;
-  onClose: () => void;
-  onSelectFile: (path: string | null) => void;
-  onFileFilterChange: (value: string) => void;
+  selectedFile?: string | null;
+  filter: string;
+  standalone?: boolean;
+  rowSubject?: string;
+  onFilterChange: (value: string) => void;
+  onSelectFile: (path: string) => void;
+  onClose?: () => void;
 }) {
-  const {
-    sessionId,
-    detail,
-    repoPrefix,
-    refs,
-    now,
-    detailFile,
-    detailFileFilter,
-    detailFileDiffs,
-    loadingFileDiff,
-    detailFileErr,
-  } = props;
+  const { sessionId, detail, repoPrefix, refs, now, selectedFile, filter, standalone, rowSubject } =
+    props;
+  const extraMessage = useMemo(() => {
+    const full = detail.message.trim();
+    if (!full) return "";
+    if (standalone || !rowSubject) return full;
+    const head = rowSubject.trim();
+    if (full === head) return "";
+    if (full.startsWith(head)) return full.slice(head.length).trim();
+    return full;
+  }, [detail.message, rowSubject, standalone]);
+  const keyword = filter.trim().toLowerCase();
+  const visibleFiles = useMemo(() => {
+    if (!keyword) return detail.files;
+    return detail.files.filter((f) => f.path.toLowerCase().includes(keyword));
+  }, [detail.files, keyword]);
+
+  const totals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const f of detail.files) {
+      additions += f.additions;
+      deletions += f.deletions;
+    }
+    return { additions, deletions };
+  }, [detail.files]);
+
+  const handleOpenFile = useCallback(
+    (targetPath: string) =>
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    [sessionId, repoPrefix],
+  );
+
+  return (
+    <div
+      className={
+        standalone ? `${styles.expandedPanel} ${styles.standalonePanel}` : styles.expandedPanel
+      }
+      data-commit-files={detail.sha}
+    >
+      <div className={styles.expandedHead}>
+        <button
+          type="button"
+          className={styles.detailSha}
+          title="复制完整 SHA"
+          onClick={() => copyText(detail.sha, "已复制 SHA")}
+        >
+          {detail.sha.slice(0, 8)}
+        </button>
+        <span className={styles.expandedAuthor}>
+          {detail.author} · {relAgo(detail.timestamp, now)}
+        </span>
+        {standalone && props.onClose ? (
+          <IconButton size="sm" title="收起提交" onClick={props.onClose}>
+            <Icon name="x" size={12} />
+          </IconButton>
+        ) : null}
+      </div>
+
+      {extraMessage ? <div className={styles.detailMsg}>{extraMessage}</div> : null}
+
+      {refs.length > 0 ? (
+        <div className={styles.refRow}>
+          {refs.map((ref) => (
+            <span key={ref} className={styles.refPill} title={ref}>
+              <Icon name="branch" size={11} />
+              <span>{ref}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className={styles.sectionLabel}>
+        <span>修改了 {detail.files.length} 个文件</span>
+        {totals.additions > 0 || totals.deletions > 0 ? (
+          <span className={styles.totalStats}>
+            {totals.additions > 0 ? (
+              <span className={styles.statAdd}>+{totals.additions}</span>
+            ) : null}
+            {totals.deletions > 0 ? (
+              <span className={styles.statDel}>-{totals.deletions}</span>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
+
+      {detail.files.length >= 6 ? (
+        <FilterInput
+          variant="compact"
+          className={styles.inlineFilter}
+          value={filter}
+          placeholder="筛选变更文件…"
+          clearLabel="清空文件筛选"
+          onChange={props.onFilterChange}
+        />
+      ) : null}
+
+      {detail.files.length === 0 ? (
+        <div className={styles.emptyFiles}>本次提交无文件变更</div>
+      ) : visibleFiles.length === 0 ? (
+        <div className={styles.emptyFiles}>无匹配的变更文件</div>
+      ) : (
+        <div className={styles.fileList}>
+          {visibleFiles.map((f) => {
+            const { name, dir } = splitDisplayPath(f.path);
+            return (
+              <div key={f.path} className={styles.fileRowWrap}>
+                <button
+                  type="button"
+                  className={
+                    selectedFile === f.path
+                      ? `${styles.fileRow} ${styles.fileRowOn}`
+                      : styles.fileRow
+                  }
+                  title={f.path}
+                  onClick={() => props.onSelectFile(f.path)}
+                >
+                  <span
+                    className={styles.fileStatus}
+                    data-st={f.status}
+                    title={gitStatusLabel(f.status)}
+                    aria-label={gitStatusLabel(f.status)}
+                  >
+                    {f.status}
+                  </span>
+                  <span className={styles.fileNameWrap}>
+                    <span className={styles.fileName}>{name}</span>
+                    {dir ? <span className={styles.fileDir}>{dir}</span> : null}
+                  </span>
+                  <span className={styles.fileStat}>
+                    {f.additions > 0 ? (
+                      <span className={styles.statAdd}>+{f.additions}</span>
+                    ) : null}
+                    {f.deletions > 0 ? (
+                      <span className={styles.statDel}>-{f.deletions}</span>
+                    ) : null}
+                  </span>
+                </button>
+                <IconButton size="sm" title="在文件面板打开" onClick={() => handleOpenFile(f.path)}>
+                  <Icon name="external" size={12} />
+                </IconButton>
+                <IconButton
+                  size="sm"
+                  title="引用文件路径"
+                  onClick={() => {
+                    const mention = formatFileMention(repoPathToWorkspacePath(f.path, repoPrefix));
+                    insertToComposer(sessionId, mention);
+                    toast(`已插入引用 ${mention}`, "check");
+                  }}
+                >
+                  <Icon name="inter" size={12} />
+                </IconButton>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** 单个提交文件的差异详情页：按需加载单文件 Diff，支持选行批注、跳转原文件与返回已展开的提交列表。 */
+export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
+  sessionId: string;
+  sha: string;
+  filePath: string;
+  repoPrefix?: string;
+  diff: string | null;
+  truncated: boolean;
+  loading: boolean;
+  error: string | null;
+  onClose: () => void;
+  onRetry?: () => void;
+}) {
+  const { sessionId, sha, filePath, repoPrefix, diff, truncated, loading, error } = props;
   const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
     null,
   );
 
   useEffect(() => {
     setSelection(null);
-  }, [detail.sha, detailFile]);
-
-  const detailFileKeyword = detailFileFilter.trim().toLowerCase();
-  const visibleDetailFiles = useMemo(() => {
-    if (!detailFileKeyword) return detail.files;
-    return detail.files.filter((f) => f.path.toLowerCase().includes(detailFileKeyword));
-  }, [detail.files, detailFileKeyword]);
-
-  const useRemoteFile = Boolean(detailFile && detail.truncated);
-  const remoteFile = useRemoteFile && detailFile ? detailFileDiffs[detailFile] : undefined;
-  const filteredDiff = useMemo(
-    () => (useRemoteFile ? null : filterDiffByFile(detail.diff, detailFile)),
-    [useRemoteFile, detail.diff, detailFile],
-  );
-  const shownDiff = useRemoteFile ? (remoteFile?.diff ?? null) : filteredDiff;
-  const shownTruncated = useRemoteFile ? Boolean(remoteFile?.truncated) : detail.truncated;
+  }, [sha, filePath, diff]);
 
   const handleLineClick = useCallback(
     (info: DiffLineClickInfo) => {
@@ -196,17 +476,31 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         <IconButton title="返回" onClick={props.onClose}>
           <Icon name="back" size={14} />
         </IconButton>
+        <PathBreadcrumbs
+          path={filePath}
+          onSelectDir={!repoPrefix ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
+        />
         <button
           type="button"
           className={styles.detailSha}
           title="复制完整 SHA"
-          onClick={() => copyText(detail.sha, "已复制 SHA")}
+          onClick={() => copyText(sha, "已复制 SHA")}
         >
-          {detail.sha.slice(0, 8)}
+          {sha.slice(0, 8)}
         </button>
-        <span className={styles.detailMeta}>
-          {detail.author} · {relAgo(detail.timestamp, now)}
-        </span>
+        <Button size="xs" onClick={() => handleOpenFile(filePath)}>
+          打开文件
+        </Button>
+        <Button
+          size="xs"
+          onClick={() => {
+            const mention = formatFileMention(repoPathToWorkspacePath(filePath, repoPrefix));
+            insertToComposer(sessionId, mention);
+            toast(`已插入引用 ${mention}`, "check");
+          }}
+        >
+          引用
+        </Button>
       </div>
       {selection ? (
         <ReviewSelectionBar
@@ -216,84 +510,24 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         />
       ) : null}
       <div className={styles.detailBody}>
-        <div className={styles.detailMsg}>{detail.message}</div>
-        {refs.map((ref) => (
-          <span key={ref} className={styles.detailRef}>
-            {ref}
-          </span>
-        ))}
-        <div className={styles.sectionLabel}>
-          变更文件 ({detail.files.length})
-          {detailFile ? (
-            <button
-              type="button"
-              className={styles.clearFilter}
-              onClick={() => props.onSelectFile(null)}
-            >
-              查看全部
-            </button>
-          ) : null}
-        </div>
-        {detail.files.length >= 6 ? (
-          <FilterInput
-            variant="compact"
-            className={styles.inlineFilter}
-            value={detailFileFilter}
-            placeholder="筛选变更文件…"
-            clearLabel="清空文件筛选"
-            onChange={props.onFileFilterChange}
-          />
-        ) : null}
-        <div className={styles.fileList}>
-          {visibleDetailFiles.map((f) => (
-            <div key={f.path} className={styles.fileRowWrap}>
-              <button
-                type="button"
-                className={
-                  detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
-                }
-                onClick={() => props.onSelectFile(f.path)}
-              >
-                <span
-                  className={styles.fileStatus}
-                  data-st={f.status}
-                  title={gitStatusLabel(f.status)}
-                  aria-label={gitStatusLabel(f.status)}
-                >
-                  {f.status}
-                </span>
-                <span className={layout.truncateFlex}>{f.path}</span>
-                <span className={styles.fileStat}>
-                  +{f.additions} -{f.deletions}
-                </span>
-              </button>
-              <IconButton title="在文件面板打开" onClick={() => handleOpenFile(f.path)}>
-                <Icon name="external" size={12} />
-              </IconButton>
-              <IconButton
-                title="引用文件路径"
-                onClick={() => {
-                  const mention = formatFileMention(repoPathToWorkspacePath(f.path, repoPrefix));
-                  insertToComposer(sessionId, mention);
-                  toast(`已插入引用 ${mention}`, "check");
-                }}
-              >
-                <Icon name="inter" size={12} />
-              </IconButton>
-            </div>
-          ))}
-        </div>
-        <div className={styles.sectionLabel}>Diff{shownTruncated ? "（前 256 KB）" : ""}</div>
-        {useRemoteFile && loadingFileDiff && !remoteFile ? (
+        {truncated ? <div className={styles.sectionLabel}>Diff（前 256 KB）</div> : null}
+        {loading && diff === null ? (
           <div className={chrome.paneEmpty}>正在加载文件 Diff…</div>
-        ) : useRemoteFile && detailFileErr && !remoteFile ? (
-          <div className={chrome.paneEmpty}>{detailFileErr}</div>
-        ) : shownDiff === null ? (
+        ) : error && diff === null ? (
+          <div className={chrome.paneEmpty}>
+            <span>{error}</span>
+            {props.onRetry ? (
+              <Button size="xs" onClick={props.onRetry}>
+                重试
+              </Button>
+            ) : null}
+          </div>
+        ) : diff === null ? (
           <div className={chrome.paneEmpty}>未找到该文件的文本差异</div>
-        ) : shownDiff ? (
+        ) : diff ? (
           <DiffLines
-            diff={shownDiff}
-            filePath={detailFile ?? ""}
+            diff={diff}
+            filePath={filePath}
             selectable
             selectedRange={
               selection

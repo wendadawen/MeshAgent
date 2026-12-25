@@ -13,7 +13,11 @@ import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { FilterInput } from "../src/views/workspace/FilterInput";
-import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitCommitDetail";
+import {
+  GitCommitDetailPane,
+  GitCommitFilesPanel,
+  GitDirtyDiffPane,
+} from "../src/views/workspace/GitCommitDetail";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { testConnectedState } from "./fixtures/bridge";
@@ -83,21 +87,16 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       truncated: false,
     };
 
-    const commitView = render(
-      <GitCommitDetailPane
+    const filesView = render(
+      <GitCommitFilesPanel
         sessionId="s-sub"
         detail={detail}
         repoPrefix="packages/web"
         refs={["HEAD -> main"]}
         now={1_700_000_060_000}
-        detailFile="packages/web/src/index.ts"
-        detailFileFilter=""
-        detailFileDiffs={{}}
-        loadingFileDiff={false}
-        detailFileErr={null}
-        onClose={() => undefined}
+        filter=""
+        onFilterChange={() => undefined}
         onSelectFile={() => undefined}
-        onFileFilterChange={() => undefined}
       />,
     );
 
@@ -106,6 +105,21 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
     expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts");
     fireEvent.click(quoteBtns[1]!);
     expect(useMesh.getState().composerInsert?.text).toBe("@../../docs/arch.md");
+    filesView.unmount();
+
+    const commitView = render(
+      <GitCommitDetailPane
+        sessionId="s-sub"
+        sha={detail.sha}
+        filePath="packages/web/src/index.ts"
+        repoPrefix="packages/web"
+        diff={SUBDIR_DIFF}
+        truncated={false}
+        loading={false}
+        error={null}
+        onClose={() => undefined}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }));
     expect(screen.getByText("src/index.ts:L2")).toBeTruthy();
@@ -223,9 +237,8 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "查看全部" })).toBeTruthy();
+      expect(screen.getByText("+export const b = 2;")).toBeTruthy();
     });
-    expect(screen.getByText("+export const b = 2;")).toBeTruthy();
     expect(screen.queryByText("+newOther")).toBeNull();
   });
 });
