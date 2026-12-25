@@ -86,6 +86,7 @@ export const SessionRow = memo(function SessionRow(props: {
   runStartedAt: number | null;
   waitingCollab?: boolean;
   busyChildCount?: number;
+  project?: string;
   note?: string;
   twoLine?: boolean;
   actionsDisabled?: boolean;
@@ -144,10 +145,11 @@ export const SessionRow = memo(function SessionRow(props: {
   const canArchive = Boolean(props.onArchive);
   const hasActions = canPin || canArchive;
   const actsDisabled = Boolean(props.actionsDisabled);
+  const hasSub = Boolean(props.project || props.note);
   const cls = [
     styles.row,
     ATTENTION_CLASS[attention],
-    props.twoLine || props.note ? styles.rowSub : "",
+    props.twoLine || hasSub ? styles.rowSub : "",
     props.active ? styles.rowOn : "",
   ]
     .filter(Boolean)
@@ -177,7 +179,25 @@ export const SessionRow = memo(function SessionRow(props: {
         {tone !== "idle" ? <StatusDot tone={tone} title={toneTitle} /> : null}
         <span className={styles.titleBox}>
           <span className={styles.title}>{titleOf(session)}</span>
-          {props.note ? <span className={styles.note}>{props.note}</span> : null}
+          {hasSub ? (
+            <span className={styles.sub}>
+              {props.project ? (
+                <span
+                  className={props.note ? `${styles.proj} ${styles.projWithNote}` : styles.proj}
+                  title={session.cwd ?? undefined}
+                >
+                  {session.cwd ? <Icon name="folder" size={11} className={styles.projIco} /> : null}
+                  <span className={styles.projName}>{props.project}</span>
+                </span>
+              ) : null}
+              {props.project && props.note ? (
+                <span className={styles.subSep} aria-hidden="true">
+                  ·
+                </span>
+              ) : null}
+              {props.note ? <span className={styles.note}>{props.note}</span> : null}
+            </span>
+          ) : null}
         </span>
         <span className={styles.vendorWrap} title={VENDOR_NAME[session.provider]}>
           <VendorMark kind={session.provider} />

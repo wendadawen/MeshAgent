@@ -46,13 +46,17 @@ interface Group {
   sessions: Session[];
 }
 
+function projectNameOf(s: Session): string {
+  return s.cwd ? baseName(s.cwd) : "无项目";
+}
+
 function groupByDir(list: Session[]): Group[] {
   const map = new Map<string, Group>();
   for (const s of list) {
     const key = s.cwd ?? "";
     const g = map.get(key) ?? {
       key,
-      name: s.cwd ? baseName(s.cwd) : "无项目",
+      name: projectNameOf(s),
       dir: s.cwd,
       sessions: [],
     };
@@ -270,7 +274,7 @@ export function SessionList(props: {
     );
   };
 
-  const row = (s: Session, note?: string, twoLine?: boolean) => {
+  const row = (s: Session, note?: string, twoLine?: boolean, project?: string) => {
     const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
     const effectiveNote = effectiveNoteOf(s, note);
     return (
@@ -283,6 +287,7 @@ export function SessionList(props: {
         runStartedAt={runStartedAt[s.id] ?? null}
         waitingCollab={waitingCollab}
         busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
+        project={project}
         note={effectiveNote}
         twoLine={twoLine}
         actionsDisabled={!online || checkingArchive}
@@ -343,7 +348,6 @@ export function SessionList(props: {
 
   if (q) {
     const empty = hits.length === 0 && contentHits.length === 0 && !ftsLoading;
-    const hitsTwoLine = hits.some((h) => Boolean(effectiveNoteOf(h.session, h.note)));
     return (
       <>
         {hits.length > 0 ? (
@@ -352,9 +356,9 @@ export function SessionList(props: {
             <div className={styles.cardGroup}>
               <SidebarVirtualList
                 items={hits}
-                rowHeight={sessionRowHeight(props.narrow, hitsTwoLine)}
+                rowHeight={sessionRowHeight(props.narrow, true)}
                 scrollRef={scrollRef}
-                renderItem={(h) => row(h.session, h.note, hitsTwoLine)}
+                renderItem={(h) => row(h.session, h.note, true, projectNameOf(h.session))}
               />
             </div>
           </>
@@ -366,7 +370,7 @@ export function SessionList(props: {
             </div>
             {contentHits.length > 0 ? (
               <div className={styles.cardGroup}>
-                {contentHits.map((h) => row(h.session, h.note))}
+                {contentHits.map((h) => row(h.session, h.note, true, projectNameOf(h.session)))}
               </div>
             ) : null}
           </>
@@ -394,7 +398,7 @@ export function SessionList(props: {
           <PinnedList
             items={pins}
             enabled={online && !checkingArchive}
-            renderItem={(s) => row(s)}
+            renderItem={(s) => row(s, undefined, true, projectNameOf(s))}
             onReorder={handleReorderPinned}
           />
         </div>

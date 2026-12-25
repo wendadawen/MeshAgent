@@ -10,12 +10,17 @@ import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
-const makePinned = (id: string, title: string, pinned_at: number): Session =>
+const makePinned = (
+  id: string,
+  title: string,
+  pinned_at: number,
+  cwd: string | null = "/tmp/proj-a",
+): Session =>
   testSession({
     id,
     title,
     model: "gpt-5.4",
-    cwd: "/tmp/proj-a",
+    cwd,
     permission: "auto",
     pinned_at,
     created_at: 1_000,
@@ -126,5 +131,38 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
       expect(order).toEqual(["p1", "p2", "p3"]);
     });
     expect(useMesh.getState().sessions.find((s) => s.id === "p1")?.pinned_at).toBe(3_000);
+  });
+
+  it("置顶会话展示所属项目名与完整路径提示，无项目显示「无项目」，待审批时与审批摘要同行展示", () => {
+    useMesh.setState({
+      sessions: [
+        makePinned("p-mesh", "MeshAgent开发", 3_000, "/Users/dev/code/MeshAgent"),
+        {
+          ...makePinned("p-wait", "FluxLLM开发", 2_000, "/Users/dev/code/FluxLLM"),
+          status: "waiting_approval",
+          pending_summary: "等待审批：运行 cargo test",
+        },
+        makePinned("p-none", "临时讨论", 1_000, null),
+        testSession({ id: "n1", title: "分组内会话", cwd: "/Users/dev/code/MeshAgent" }),
+      ],
+    });
+
+    const view = render(<Sidebar narrow onCollapse={() => {}} />);
+
+    const meshPin = view.container.querySelector('[data-pin-id="p-mesh"]') as HTMLElement;
+    expect(meshPin.textContent).toContain("MeshAgent开发");
+    expect(meshPin.textContent).toContain("MeshAgent");
+    expect(meshPin.querySelector('[title="/Users/dev/code/MeshAgent"]')).not.toBeNull();
+
+    const waitPin = view.container.querySelector('[data-pin-id="p-wait"]') as HTMLElement;
+    expect(waitPin.textContent).toContain("FluxLLM");
+    expect(waitPin.textContent).toContain("等待审批：运行 cargo test");
+
+    const nonePin = view.container.querySelector('[data-pin-id="p-none"]') as HTMLElement;
+    expect(nonePin.textContent).toContain("无项目");
+
+    // 项目分组内普通会话不重复渲染项目副标题，保持紧凑单行。
+    const normalRow = view.container.querySelector('[data-session-id="n1"]') as HTMLElement;
+    expect(normalRow.className).not.toContain("rowSub");
   });
 });
