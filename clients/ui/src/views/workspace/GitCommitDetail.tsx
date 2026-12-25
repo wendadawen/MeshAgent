@@ -19,11 +19,11 @@ import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const LANE_W = 12;
-const RAIL_BASE_H = 36;
-const RAIL_NODE_Y = 18;
+const RAIL_BASE_H = 34;
+const RAIL_NODE_Y = 17;
 const laneX = (lane: number) => 6 + lane * LANE_W;
 
-/** 提交拓扑轨道：自适应行高，避免移动端与多行分支标签出现竖线断缝。 */
+/** 提交拓扑轨道：绝对定位随行高延展，避免无 viewBox 的 SVG 触发 150px 固有高度撑大行高。 */
 export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
   const width = row.columns * LANE_W;
   const x = laneX(row.lane);
@@ -41,36 +41,46 @@ export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
   }, [row.edges]);
 
   return (
-    <svg className={styles.graphSvg} width={width} height="100%" aria-hidden="true">
-      {row.edges.map(({ from, to, color, part }, i) => {
-        const a = laneX(from);
-        const b = laneX(to);
-        const start = part === "out" ? RAIL_NODE_Y : 0;
-        const end = part === "in" ? RAIL_NODE_Y : RAIL_BASE_H;
-        const d =
-          a === b
-            ? `M${a} ${start}V${end}`
-            : part === "in"
-              ? `M${a} 0 Q${a} ${RAIL_NODE_Y} ${b} ${RAIL_NODE_Y}`
-              : `M${a} ${RAIL_NODE_Y} Q${b} ${RAIL_NODE_Y} ${b} ${RAIL_BASE_H}`;
-        return <path key={i} d={d} data-track={color} />;
-      })}
-      {bottomExtensions.map(({ lane, color }) => {
-        const bx = laneX(lane);
-        return (
-          <line key={`ext-${lane}`} x1={bx} y1={RAIL_BASE_H} x2={bx} y2="100%" data-track={color} />
-        );
-      })}
-      <g data-track={row.color}>
-        <circle
-          cx={x}
-          cy={RAIL_NODE_Y}
-          r={merge ? 4.5 : 4}
-          className={merge ? styles.merge : styles.node}
-        />
-        {merge ? <circle cx={x} cy={RAIL_NODE_Y} r={1.9} fill="currentColor" /> : null}
-      </g>
-    </svg>
+    <span className={styles.railSlot} aria-hidden="true">
+      <svg className={styles.graphSvg} width={width}>
+        {row.edges.map(({ from, to, color, part }, i) => {
+          const a = laneX(from);
+          const b = laneX(to);
+          const start = part === "out" ? RAIL_NODE_Y : 0;
+          const end = part === "in" ? RAIL_NODE_Y : RAIL_BASE_H;
+          const d =
+            a === b
+              ? `M${a} ${start}V${end}`
+              : part === "in"
+                ? `M${a} 0 Q${a} ${RAIL_NODE_Y} ${b} ${RAIL_NODE_Y}`
+                : `M${a} ${RAIL_NODE_Y} Q${b} ${RAIL_NODE_Y} ${b} ${RAIL_BASE_H}`;
+          return <path key={i} d={d} data-track={color} />;
+        })}
+        {bottomExtensions.map(({ lane, color }) => {
+          const bx = laneX(lane);
+          return (
+            <line
+              key={`ext-${lane}`}
+              x1={bx}
+              y1={RAIL_BASE_H}
+              x2={bx}
+              y2="100%"
+              data-track={color}
+            />
+          );
+        })}
+        <g data-track={row.color}>
+          <circle
+            cx={x}
+            cy={RAIL_NODE_Y}
+            r={merge ? 4.5 : 4}
+            className={merge ? styles.merge : styles.node}
+          />
+          {merge ? <circle cx={x} cy={RAIL_NODE_Y} r={1.9} fill="currentColor" /> : null}
+        </g>
+      </svg>
+      <svg className={styles.railSizer} width={width} height={1} />
+    </span>
   );
 });
 
