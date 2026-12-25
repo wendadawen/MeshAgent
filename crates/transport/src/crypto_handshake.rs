@@ -91,7 +91,7 @@ async fn run_initiator(
         ));
     }
     send_handshake_step(&*inner, &mut state, &mut buf, 3).await?;
-    EncryptedChannel::from_handshake(inner, state)
+    EncryptedChannel::from_handshake(inner, state, true)
 }
 
 /// 服务端（响应方）执行 Noise XX 三步握手。
@@ -116,5 +116,5 @@ async fn run_responder(
     recv_handshake_step(&*inner, &mut state, &mut buf, 1).await?;
     send_handshake_step(&*inner, &mut state, &mut buf, 2).await?;
     recv_handshake_step(&*inner, &mut state, &mut buf, 3).await?;
-    EncryptedChannel::from_handshake(inner, state)
+    EncryptedChannel::from_handshake(inner, state, false)
 }

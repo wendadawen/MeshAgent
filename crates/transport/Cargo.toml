@@ -27,6 +27,7 @@ tokio-tungstenite.workspace = true  # WebSocket 与 TLS 实现
 tracing.workspace = true            # 运行日志
 webpki-roots.workspace = true       # 根证书集合
 zeroize.workspace = true            # 私钥与明文安全擦除
+zstd.workspace = true               # 加密前明文帧 Zstd 压缩
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] } # 真 TLS 端到端单测

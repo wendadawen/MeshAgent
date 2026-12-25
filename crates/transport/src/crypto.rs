@@ -17,6 +17,7 @@ use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+use crate::codec::{PRE_AUTH_DECODE_LIMIT, decode_frame, encode_frame};
 use crate::traits::{Channel, TransportError};
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -28,9 +29,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 每片明文上限（留足 1 字节分片标记与 16 字节 AEAD 认证标签，严守 Noise 65535 上限）。
 const CHUNK_PLAIN_MAX: usize = 60 * 1024;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CHUNKS: usize = MAX_FRAME_BYTES.div_ceil(CHUNK_PLAIN_MAX) + 1;
+/// 加上 1 字节压缩编码头后的 Noise 加密载荷上限。
+const MAX_SEALED_PLAIN_BYTES: usize = MAX_FRAME_BYTES + 1;
+const MAX_CHUNKS: usize = MAX_SEALED_PLAIN_BYTES.div_ceil(CHUNK_PLAIN_MAX) + 1;
 const CHUNK_OVERHEAD: usize = 2 + 1 + NOISE_TAG_LEN;
-const MAX_CIPHER_FRAME_BYTES: usize = MAX_FRAME_BYTES + MAX_CHUNKS * CHUNK_OVERHEAD;
+const MAX_CIPHER_FRAME_BYTES: usize = MAX_SEALED_PLAIN_BYTES + MAX_CHUNKS * CHUNK_OVERHEAD;
 const FLAG_MORE: u8 = 0x00;
 const FLAG_FINAL: u8 = 0x01;
 /// Noise 规范保留 `u64::MAX` 不可用；提前终止会话并拒绝回绕，杜绝同密钥 nonce 复用。
@@ -300,7 +303,7 @@ impl NoiseCipher {
                 }
             }
             let data = &plain_buf[1..plain_len];
-            if out.len() + data.len() > MAX_FRAME_BYTES {
+            if out.len() + data.len() > MAX_SEALED_PLAIN_BYTES {
                 return Err(TransportError::Codec("解密后消息超出大小上限".into()));
             }
             out.extend_from_slice(data);
@@ -313,12 +316,13 @@ impl NoiseCipher {
     }
 }
 
-/// 包装任意底层 `Channel` 与 `NoiseCipher` 的端到端加密通道。
+/// 包装任意底层 `Channel` 与 `NoiseCipher` 的端到端加密通道（含加密前 Zstd 明文帧压缩）。
 pub(crate) struct EncryptedChannel {
     inner: Box<dyn Channel>,
     cipher: NoiseCipher,
     send_gate: Mutex<u64>,
     recv_gate: Mutex<u64>,
+    large_frames_unlocked: AtomicBool,
     poisoned: AtomicBool,
 }
 
@@ -326,6 +330,7 @@ impl EncryptedChannel {
     fn from_handshake(
         inner: Box<dyn Channel>,
         state: HandshakeState,
+        large_frames_unlocked: bool,
     ) -> Result<Self, TransportError> {
         let transport = state
             .into_stateless_transport_mode()
@@ -335,6 +340,7 @@ impl EncryptedChannel {
             cipher: NoiseCipher::new(transport),
             send_gate: Mutex::new(0),
             recv_gate: Mutex::new(0),
+            large_frames_unlocked: AtomicBool::new(large_frames_unlocked),
             poisoned: AtomicBool::new(false),
         })
     }
@@ -365,13 +371,8 @@ impl Channel for EncryptedChannel {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
-        // 在加密与置毒前先校验帧大小，避免误伤健康会话。
-        if payload.len() > MAX_FRAME_BYTES {
-            return Err(TransportError::Codec(format!(
-                "待加密帧超出大小上限（{} > {MAX_FRAME_BYTES}）",
-                payload.len()
-            )));
-        }
+        // 在拿锁、加密与置毒前先校验上限并完成 Zstd 压缩，避免阻塞发送门控锁或误伤健康会话。
+        let encoded = encode_frame(&payload, MAX_FRAME_BYTES)?;
         let mut send_nonce = self.send_gate.lock().await;
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
@@ -380,7 +381,7 @@ impl Channel for EncryptedChannel {
             flag: &self.poisoned,
             armed: true,
         };
-        let (sealed, next_nonce) = self.cipher.seal(&payload, *send_nonce)?;
+        let (sealed, next_nonce) = self.cipher.seal(&encoded, *send_nonce)?;
         *send_nonce = next_nonce;
         if let Err(err) = self.inner.send(sealed).await {
             let _ = self.inner.close().await;
@@ -394,24 +395,35 @@ impl Channel for EncryptedChannel {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
-        let mut recv_nonce = self.recv_gate.lock().await;
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(TransportError::Closed);
-        }
-        match self.inner.recv().await {
-            Ok(None) => Ok(None),
-            Ok(Some(bytes)) => {
-                if self.poisoned.load(Ordering::Acquire) {
-                    return self.poison_and_close(TransportError::Closed).await;
-                }
-                match self.cipher.open(&bytes, *recv_nonce) {
-                    Ok((plain, next_nonce)) => {
-                        *recv_nonce = next_nonce;
-                        Ok(Some(plain))
-                    }
-                    Err(err) => self.poison_and_close(err).await,
-                }
+        let encoded = {
+            let mut recv_nonce = self.recv_gate.lock().await;
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(TransportError::Closed);
             }
+            match self.inner.recv().await {
+                Ok(None) => return Ok(None),
+                Ok(Some(bytes)) => {
+                    if self.poisoned.load(Ordering::Acquire) {
+                        return self.poison_and_close(TransportError::Closed).await;
+                    }
+                    match self.cipher.open(&bytes, *recv_nonce) {
+                        Ok((plain, next_nonce)) => {
+                            *recv_nonce = next_nonce;
+                            plain
+                        }
+                        Err(err) => return self.poison_and_close(err).await,
+                    }
+                }
+                Err(err) => return self.poison_and_close(err).await,
+            }
+        };
+        let limit = if self.large_frames_unlocked.load(Ordering::Acquire) {
+            MAX_FRAME_BYTES
+        } else {
+            PRE_AUTH_DECODE_LIMIT
+        };
+        match decode_frame(&encoded, limit) {
+            Ok(plain) => Ok(Some(plain)),
             Err(err) => self.poison_and_close(err).await,
         }
     }
@@ -426,7 +438,9 @@ impl Channel for EncryptedChannel {
     }
 
     async fn unlock_large_frames(&self) -> Result<(), TransportError> {
-        self.inner.unlock_large_frames().await
+        self.inner.unlock_large_frames().await?;
+        self.large_frames_unlocked.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn last_write_progress(&self) -> Option<tokio::time::Instant> {

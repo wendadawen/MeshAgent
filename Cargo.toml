@@ -82,6 +82,7 @@ url = "2"                    # URL 解析与安全校验
 uuid = { version = "1", features = ["v4", "serde"] } # 唯一编号生成
 webpki-roots = "0.26"        # 根证书集合（不依赖宿主系统证书库）
 zeroize = "1"                # 密钥与明文缓冲防优化安全擦除
+zstd = { version = "0.13", default-features = false } # 传输层明文帧 Zstd 压缩（内置源码，跨端零 pkg-config 依赖）
 
 # 开发与测试档位关闭调试符号，避免 macOS 留下大量 .dSYM 临时文件（需要断点调试时用 CARGO_PROFILE_DEV_DEBUG=2 开启）
 [profile.dev]

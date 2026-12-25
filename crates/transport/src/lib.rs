@@ -3,6 +3,7 @@
 //! 统一提供客户端拨号（`Dialer` / `MeshDialer`）、服务端监听（`LanListener` / `WssListener`）、
 //! Noise XX 端到端加密、配对码编解码以及与盲转中继共享的底层安全原语。
 
+mod codec;
 pub mod crypto;
 pub mod lan;
 pub mod mesh;

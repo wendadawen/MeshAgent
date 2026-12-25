@@ -99,17 +99,53 @@ async fn noise_xx_roundtrip_small_empty_and_large_multichunk() {
     );
     let client = client.expect("client handshake");
     let server = server.expect("server handshake");
+    server
+        .unlock_large_frames()
+        .await
+        .expect("unlock large frames");
 
+    let mut random_large = vec![0u8; 140 * 1024 + 13];
+    let mut rng: u64 = 0x1234_5678_9abc_def0;
+    for b in &mut random_large {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (rng >> 56) as u8;
+    }
     let payloads = vec![
         Vec::new(),
         b"hello noise xx".to_vec(),
         vec![0xAB; 256 * 1024 + 17],
+        random_large,
     ];
     for p in payloads {
         client.send(p.clone()).await.expect("send");
         let got = server.recv().await.expect("recv").expect("some");
         assert_eq!(got, p);
     }
+}
+
+#[tokio::test]
+async fn server_rejects_compressed_frame_above_pre_auth_limit_before_unlock() {
+    let hub_kp = NoiseKeypair::generate().expect("hub kp");
+    let hub_pub = hub_kp.public_base64();
+    let (c_raw, s_raw) = mem_pair();
+
+    let (client, server) = tokio::join!(
+        handshake_pinned_initiator(
+            c_raw,
+            require_pinned_pub_key(Some(&hub_pub)).expect("校验公钥")
+        ),
+        handshake_responder(s_raw, &hub_kp)
+    );
+    let client = client.expect("client handshake");
+    let server = server.expect("server handshake");
+
+    // 未调 unlock_large_frames 前，高压缩率 256 KiB 帧虽密文仅几十字节，解压仍必须受 64 KiB 硬限拦截。
+    client
+        .send(vec![0x42; 256 * 1024])
+        .await
+        .expect("send bomb");
+    let err = server.recv().await.expect_err("未认证大解压帧必须被拒");
+    assert!(matches!(err, TransportError::Codec(_)));
 }
 
 #[tokio::test]
