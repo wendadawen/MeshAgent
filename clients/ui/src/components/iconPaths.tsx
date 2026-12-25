@@ -249,17 +249,52 @@ export type IconName = keyof typeof ICONS;
 
 export const VENDOR_GLYPHS: Record<ProviderKind, ReactNode> = {
   agy: (
-    <>
-      <path d="M4 19.5L12 4.2l8 15.3" />
-      <path d="M7.6 14.2h8.8" />
-    </>
+    <path
+      fill="currentColor"
+      d="M12 2.6C9.45 2.6 8.05 5.8 6.45 10.65C5.25 14.3 4.05 17.15 2.65 18.85C1.9 19.75 2.55 21.15 3.7 21.15C4.55 21.15 5.45 20.65 6.45 19.75C8.55 17.85 9.65 14.65 12 14.65C14.35 14.65 15.45 17.85 17.55 19.75C18.55 20.65 19.45 21.15 20.3 21.15C21.45 21.15 22.1 19.75 21.35 18.85C19.95 17.15 18.75 14.3 17.55 10.65C15.95 5.8 14.55 2.6 12 2.6Z"
+    />
   ),
-  codex: <path d="M6.4 7.8L2.2 12l4.2 4.2M17.6 7.8L21.8 12l-4.2 4.2M13.5 5.2l-3 13.6" />,
-  claude: <path d="M12 3.2v17.6M4.4 7.6l15.2 8.8M4.4 16.4l15.2-8.8" />,
+  codex: (
+    <g
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M9.45 13.47 L9.45 7.15 A3.65 3.65 0 0 1 16.66 6.36" />
+      <path d="M9.45 10.53 L14.93 7.37 A3.65 3.65 0 0 1 19.21 13.22" />
+      <path d="M12 9.06 L17.48 12.22 A3.65 3.65 0 0 1 14.55 18.86" />
+      <path d="M14.55 10.53 L14.55 16.85 A3.65 3.65 0 0 1 7.34 17.64" />
+      <path d="M14.55 13.47 L9.07 16.63 A3.65 3.65 0 0 1 4.79 10.78" />
+      <path d="M12 14.94 L6.52 11.78 A3.65 3.65 0 0 1 9.45 5.14" />
+    </g>
+  ),
+  claude: (
+    <g fill="currentColor" stroke="currentColor" strokeLinecap="round">
+      <circle cx="12" cy="12" r="3.4" stroke="none" />
+      <line x1="12" y1="12" x2="11.6" y2="2.93" strokeWidth={2.25} />
+      <line x1="12" y1="12" x2="16.54" y2="5.75" strokeWidth={1.95} />
+      <line x1="12" y1="12" x2="20.74" y2="9.57" strokeWidth={2.25} />
+      <line x1="12" y1="12" x2="19.44" y2="14.06" strokeWidth={1.95} />
+      <line x1="12" y1="12" x2="17.33" y2="19.34" strokeWidth={2.25} />
+      <line x1="12" y1="12" x2="11.66" y2="19.72" strokeWidth={1.95} />
+      <line x1="12" y1="12" x2="6.99" y2="19.57" strokeWidth={2.25} />
+      <line x1="12" y1="12" x2="4.65" y2="14.39" strokeWidth={1.95} />
+      <line x1="12" y1="12" x2="3.5" y2="8.82" strokeWidth={2.25} />
+      <line x1="12" y1="12" x2="7.19" y2="5.95" strokeWidth={1.95} />
+    </g>
+  ),
   mock: (
-    <>
+    <g
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       <circle cx="12" cy="12" r="8.4" />
       <path d="M9 12h6M12 9v6" />
-    </>
+    </g>
   ),
 };

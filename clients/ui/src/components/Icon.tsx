@@ -18,9 +18,9 @@ export function Icon(props: { name: IconName; size?: number; spin?: boolean; cla
   );
 }
 
-/** 不带底色的厂商图形，按比例加粗描边以确保各尺寸均饱满清晰。 */
+/** 不带底色的厂商图形，由各品牌路径独立控制填充与描边以保证各尺寸饱满清晰。 */
 function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
-  const size = props.size ?? 14;
+  const size = props.size ?? 15;
   return (
     <svg
       className={styles.vendorGlyph}
@@ -34,7 +34,7 @@ function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
   );
 }
 
-const MARK_GLYPH = { mark: 14, tile: 25, hero: 38 } as const;
+const MARK_GLYPH = { mark: 15, tile: 25, hero: 38 } as const;
 
 /** 厂商色标识：mark 18px 小标、tile 34px 图块、hero 52px 空态图块。 */
 export function VendorMark(props: {
