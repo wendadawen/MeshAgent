@@ -59,8 +59,8 @@ impl WebPreviewManager {
         }
     }
 
-    /// 核实标签归属权：若已明确归属其他会话则拒绝；无归属的初创空白页允许当前会话认领。
-    pub(super) fn verify_or_claim_target_owner(
+    /// 精确核实标签严格归属指定根会话（冷启动占位页、探活页或他会话标签一律拒绝）。
+    pub(super) fn verify_target_owner(
         &self,
         target_id: &str,
         owner_id: &str,
@@ -68,38 +68,35 @@ impl WebPreviewManager {
         if owner_id.is_empty() {
             return Err(WorkspaceError::InvalidPath("缺少关联会话".into()));
         }
-        let mut quota = crate::util::lock_unpoisoned(&self.quota);
-        match quota.owner_of(target_id) {
-            Some(existing) if !existing.is_empty() && existing != owner_id => Err(
-                WorkspaceError::InvalidPath("安全限制：无权操作其他会话的浏览器标签".into()),
-            ),
-            Some(existing) if existing == owner_id => Ok(()),
-            _ => {
-                quota.record_tab(target_id, owner_id, now_millis());
-                Ok(())
-            }
+        if self.is_target_strictly_owned_by(target_id, owner_id) {
+            Ok(())
+        } else {
+            Err(WorkspaceError::InvalidPath(
+                "安全限制：无权操作未归属当前会话的浏览器标签".into(),
+            ))
         }
     }
 
-    /// 校验目标标签未归属其他会话（不修改账本，用于只读列表过滤与关闭/聚焦预检）。
-    pub(super) fn is_target_accessible_by(&self, target_id: &str, owner_id: &str) -> bool {
+    /// 仅向指定根会话广播标签变更（`owner_id` 为空时退回全局广播）。
+    pub(super) fn notify_targets_changed_for_owner(
+        &self,
+        owner_id: &str,
+        active_target_id: Option<String>,
+    ) {
         if owner_id.is_empty() {
-            return false;
+            self.notify_targets_changed(active_target_id);
+            return;
         }
-        let quota = crate::util::lock_unpoisoned(&self.quota);
-        match quota.owner_of(target_id) {
-            Some(existing) if !existing.is_empty() => existing == owner_id,
-            _ => true,
-        }
+        self.emit_event(
+            Some(owner_id.to_owned()),
+            Event::WebTargetsChanged {
+                owner_id: owner_id.to_owned(),
+                active_target_id,
+            },
+        );
     }
 
-    fn is_target_unowned(&self, target_id: &str) -> bool {
-        crate::util::lock_unpoisoned(&self.quota)
-            .owner_of(target_id)
-            .is_none_or(str::is_empty)
-    }
-
-    /// 按可选会话归属过滤托管浏览器只读状态：传入 `owner_id` 时过滤他会话私有标签；未传时仅返回未认领标签。
+    /// 按可选会话归属过滤托管浏览器只读状态：传入 `owner_id` 时仅返回严格归属该会话的标签；未传时仅返回端口与空标签列表。
     pub async fn browser_status_for_owner(
         &self,
         owner_id: Option<&str>,
@@ -108,24 +105,24 @@ impl WebPreviewManager {
         match owner_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(owner) => info
                 .targets
-                .retain(|t| self.is_target_accessible_by(&t.id, owner)),
-            None => info.targets.retain(|t| self.is_target_unowned(&t.id)),
+                .retain(|t| self.is_target_strictly_owned_by(&t.id, owner)),
+            None => info.targets.clear(),
         }
         Ok(info)
     }
 
-    /// 按需拉起或复用托管浏览器，并仅返回当前 `owner_id` 可访问的存活页面。
+    /// 按需拉起或复用托管浏览器，并仅返回严格归属 `owner_id` 的存活页面（绝不泄露冷启动空白页或他会话标签）。
     pub async fn ensure_browser_for_owner(
         &self,
         owner_id: &str,
     ) -> Result<WebBrowserInfo, WorkspaceError> {
         let mut info = self.ensure_browser().await?;
         info.targets
-            .retain(|t| self.is_target_accessible_by(&t.id, owner_id));
+            .retain(|t| self.is_target_strictly_owned_by(&t.id, owner_id));
         Ok(info)
     }
 
-    /// 会话侧请求关闭托管浏览器：存在其他会话存活标签时拒绝，防止跨会话误杀。
+    /// 会话侧一键清空并按需关闭托管浏览器：存在其他会话存活标签时仅关闭当前会话的全部标签，否则优雅退出整个浏览器。
     pub async fn close_browser_for_owner(&self, owner_id: &str) -> Result<(), WorkspaceError> {
         if owner_id.is_empty() {
             return Err(WorkspaceError::InvalidPath("缺少关联会话".into()));
@@ -133,16 +130,29 @@ impl WebPreviewManager {
         let managed = {
             let mut guard = self.browser.lock().await;
             if let Some(browser) = guard.as_ref() {
-                let live_opt = cdp_list_targets(browser.port).await.ok();
-                let mut quota = crate::util::lock_unpoisoned(&self.quota);
-                if let Some(live) = live_opt {
-                    quota.prune_missing(&live);
-                }
-                // cdp_list_targets 瞬时失败且浏览器仍在运行时，按未裁剪的账本保守拒关。
-                if quota.has_other_owner_tabs(owner_id) {
-                    return Err(WorkspaceError::InvalidPath(
-                        "安全限制：其他活跃会话仍持有打开的网页标签，禁止关闭共享浏览器".into(),
-                    ));
+                let port = browser.port;
+                let live_opt = cdp_list_targets(port).await.ok();
+                let (other_has_tabs, own_tabs) = {
+                    let mut quota = crate::util::lock_unpoisoned(&self.quota);
+                    if let Some(live) = live_opt {
+                        quota.prune_missing(&live);
+                    }
+                    let other = quota.has_other_owner_tabs(owner_id);
+                    let own = if other {
+                        quota.take_session_tabs(owner_id)
+                    } else {
+                        Vec::new()
+                    };
+                    (other, own)
+                };
+                // 其他活跃会话仍持有标签时，仅关闭当前会话自己的全部标签并保留共享浏览器。
+                if other_has_tabs {
+                    self.detach_streams_for_session(owner_id).await;
+                    for tid in own_tabs {
+                        let _ = cdp_close_tab(port, &tid).await;
+                    }
+                    self.notify_targets_changed_for_owner(owner_id, None);
+                    return Ok(());
                 }
             }
             self.take_managed_for_shutdown(&mut guard).await
@@ -155,7 +165,7 @@ impl WebPreviewManager {
         Ok(())
     }
 
-    /// 列出指定根会话可访问的存活标签页（过滤掉明确归属其他会话的标签）。
+    /// 列出严格归属指定根会话的存活标签页（过滤掉冷启动空白占位页、探活页与他会话标签）。
     pub async fn cdp_targets_for_owner(
         &self,
         port: u16,
@@ -164,11 +174,11 @@ impl WebPreviewManager {
         let live = self.cdp_targets(port).await?;
         Ok(live
             .into_iter()
-            .filter(|t| self.is_target_accessible_by(&t.id, owner_id))
+            .filter(|t| self.is_target_strictly_owned_by(&t.id, owner_id))
             .collect())
     }
 
-    /// 关闭指定根会话可访问的标签页（仅在 HTTP 关页成功后摘除实况流与账本）。
+    /// 关闭严格归属指定根会话的标签页（仅在 HTTP 关页成功后摘除实况流与账本）。
     pub async fn cdp_close_tab_for_owner(
         &self,
         port: u16,
@@ -178,9 +188,9 @@ impl WebPreviewManager {
         let safe_id = validate_target_id(target_id)?;
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
-        if !self.is_target_accessible_by(safe_id, owner_id) {
+        if !self.is_target_strictly_owned_by(safe_id, owner_id) {
             return Err(WorkspaceError::InvalidPath(
-                "安全限制：无权关闭其他会话的浏览器标签".into(),
+                "安全限制：无权关闭未归属当前会话的浏览器标签".into(),
             ));
         }
         cdp_close_tab(port, safe_id).await?;
@@ -194,7 +204,8 @@ impl WebPreviewManager {
             match cdp_list_targets(port).await {
                 Ok(live) => {
                     if !live.iter().any(|t| t.id == safe_id) {
-                        remaining_empty = live.is_empty();
+                        remaining_empty =
+                            !crate::util::lock_unpoisoned(&self.quota).has_real_tabs(&live);
                         break;
                     }
                 }
@@ -208,16 +219,52 @@ impl WebPreviewManager {
             }
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
-        self.notify_targets_changed(None);
+        self.notify_targets_changed_for_owner(owner_id, None);
         if remaining_empty {
             self.arm_zero_tab_timer();
         }
         Ok(())
     }
 
-    /// AI 经 CDP 代理创建新页面后登记归属与最近使用时间。
+    /// 会话归档时关闭其持有的全部真实标签页并回收推流，杜绝归档后遗留无主标签或阻塞浏览器自动退出。
+    pub async fn detach_for_session(&self, session_id: &str) {
+        let owned_tabs = crate::util::lock_unpoisoned(&self.quota).take_session_tabs(session_id);
+        self.detach_streams_for_session(session_id).await;
+        if owned_tabs.is_empty() {
+            return;
+        }
+        let guard = self.browser.lock().await;
+        let Some(port) = guard.as_ref().map(|b| b.port) else {
+            return;
+        };
+        for tid in &owned_tabs {
+            let _ = cdp_close_tab(port, tid).await;
+        }
+        if let Ok(live) = cdp_list_targets(port).await
+            && !crate::util::lock_unpoisoned(&self.quota).has_real_tabs(&live)
+        {
+            self.arm_zero_tab_timer();
+        }
+    }
+
+    /// AI 经 CDP 代理创建新页面后登记归属、定向通知该会话，并在后台静默清理残留的冷启动空白占位页。
     pub(in crate::workspace) fn record_ai_tab_owner(&self, target_id: &str, owner_id: &str) {
-        crate::util::lock_unpoisoned(&self.quota).record_tab(target_id, owner_id, now_millis());
+        let has_boot_blanks = {
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            quota.record_tab(target_id, owner_id, now_millis());
+            quota.has_unowned_boot_blanks()
+        };
+        self.zero_tab_since_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.touch_activity();
+        self.notify_targets_changed_for_owner(owner_id, Some(target_id.to_owned()));
+        if has_boot_blanks && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mgr = self.clone();
+            let keep_id = target_id.to_owned();
+            handle.spawn(async move {
+                mgr.reap_boot_blanks(&keep_id).await;
+            });
+        }
     }
 
     pub(in crate::workspace) fn notify_agent_pointer(

@@ -217,9 +217,8 @@ impl WebPreviewManager {
         detach_matching(&mut tabs, |h| h.target_id == target_id);
     }
 
-    /// 会话归档时回收该会话持有的实况推流与标签配额账本。
-    pub async fn detach_for_session(&self, session_id: &str) {
-        crate::util::lock_unpoisoned(&self.quota).remove_session(session_id);
+    /// 回收指定会话持有的全部实况推流与待附着请求。
+    pub(super) async fn detach_streams_for_session(&self, session_id: &str) {
         let mut tabs = self.cdp_tabs.lock().await;
         self.pending
             .lock()
@@ -351,7 +350,7 @@ impl WebPreviewManager {
             .parse::<Uri>()
             .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
         let (_, req_target_id) = Self::parse_page_target(&endpoint)?;
-        self.verify_or_claim_target_owner(&req_target_id, owner_id)?;
+        self.verify_target_owner(&req_target_id, owner_id)?;
         let tab_key = (conn_id, tab_id.to_owned());
         let (cancel, mut cancelled) = oneshot::channel();
         let generation = {
@@ -391,7 +390,7 @@ impl WebPreviewManager {
             pending.remove(&tab_key);
             let (ws_stream, port, target_id) = result?;
             self.verify_port(port)?;
-            self.verify_or_claim_target_owner(&target_id, owner_id)?;
+            self.verify_target_owner(&target_id, owner_id)?;
             check_cdp_limits(&map, conn_id, session_id, tab_id)?;
             let frames = self.web_frames(conn_id).await;
             frames.attach(generation, tab_id);

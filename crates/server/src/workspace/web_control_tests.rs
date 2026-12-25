@@ -131,6 +131,31 @@ fn session_tab_quota_reuses_blank_and_evicts_lru_idle_tabs() {
     let reused = quota.find_reusable_blank("sess-a", &[blank_a.clone(), blank_b.clone()]);
     assert_eq!(reused.as_ref().map(|t| t.id.as_str()), Some("blank-a"));
 
+    // 未标记为冷启动占位页的无归属空白页（如其他会话在途 Target.createTarget 或探活页）绝不能被误抢复用。
+    let inflight_blank = target("inflight-blank", "about:blank");
+    assert!(
+        quota
+            .find_reusable_blank("sess-c", std::slice::from_ref(&inflight_blank))
+            .is_none()
+    );
+
+    // 明确标记为冷启动占位页的空白页在被 sess-c 复用时，必须立刻登记归属给 sess-c 并移出 boot_blanks。
+    let boot_blank = target("boot-blank", "about:blank");
+    quota.mark_boot_blanks(std::slice::from_ref(&boot_blank));
+    assert!(!quota.has_real_tabs(std::slice::from_ref(&boot_blank)));
+    let (claimed, evict_none) = quota.cdp_new_tab_quota_prepare(
+        "sess-c",
+        std::slice::from_ref(&boot_blank),
+        &HashSet::new(),
+        true,
+        50,
+    );
+    assert_eq!(claimed.as_ref().map(|t| t.id.as_str()), Some("boot-blank"));
+    assert!(evict_none.is_empty());
+    assert_eq!(quota.owner_of("boot-blank"), Some("sess-c"));
+    assert!(!quota.is_unowned_boot_blank("boot-blank"));
+    assert!(quota.has_real_tabs(std::slice::from_ref(&boot_blank)));
+
     // 超出单会话上限时只回收最久未用的非当前标签。
     let mut live = Vec::new();
     for i in 0..(MAX_TABS_PER_SESSION + 2) {

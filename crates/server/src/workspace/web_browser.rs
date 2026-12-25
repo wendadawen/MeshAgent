@@ -490,13 +490,10 @@ mod tests {
         assert_eq!(info.port, isolated_port);
         assert!(!dir.join("browser-profile").exists());
 
-        let first = match info.targets.first().cloned() {
-            Some(target) => target,
-            None => mgr
-                .cdp_new_tab(isolated_port, None)
-                .await
-                .expect("first tab"),
-        };
+        let first = mgr
+            .cdp_new_tab_for_session(isolated_port, None, "s1")
+            .await
+            .expect("first tab");
         let ws_prefix = format!("ws://127.0.0.1:{isolated_port}/devtools/page/");
         assert!(first.ws_url.starts_with(&ws_prefix));
         let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
@@ -526,7 +523,10 @@ mod tests {
         .expect("must receive first JPEG frame within 5s");
         assert!(frame.0 > 100 && frame.1 > 0 && frame.2 > 0);
 
-        let created = mgr.cdp_new_tab(isolated_port, None).await.expect("new tab");
+        let created = mgr
+            .cdp_new_tab_for_session(isolated_port, Some("https://example.com"), "s1")
+            .await
+            .expect("new tab");
         assert!(created.ws_url.starts_with(&ws_prefix));
         let targets_after_create = mgr
             .cdp_targets(isolated_port)

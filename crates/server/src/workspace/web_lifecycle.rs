@@ -62,7 +62,7 @@ impl WebPreviewManager {
         };
         match cdp_list_targets(port).await {
             Ok(targets) => {
-                self.sync_zero_tab_state(targets.is_empty());
+                self.sync_zero_tab_state(&targets);
                 Ok(WebBrowserInfo { port, targets })
             }
             Err(err) => {
@@ -140,9 +140,17 @@ impl WebPreviewManager {
         let endpoint = cdp_browser_endpoint(port).await?;
         let live = cdp_list_targets(port).await?;
         self.last_port.store(port, Ordering::Relaxed);
-        *crate::util::lock_unpoisoned(&self.browser_endpoint) = Some(endpoint.clone());
-        self.sync_zero_tab_state(live.is_empty());
-        if let Err(err) = self.ensure_monitor(&endpoint).await {
+        let is_fresh = {
+            let mut ep = crate::util::lock_unpoisoned(&self.browser_endpoint);
+            let changed = ep.as_deref() != Some(endpoint.as_str());
+            *ep = Some(endpoint.clone());
+            changed
+        };
+        if is_fresh {
+            crate::util::lock_unpoisoned(&self.quota).mark_boot_blanks(&live);
+        }
+        self.sync_zero_tab_state(&live);
+        if let Err(err) = self.ensure_monitor(&endpoint, is_fresh).await {
             tracing::warn!(port, "监听 Chrome 标签事件失败: {err}");
         }
         Ok(live)
@@ -152,16 +160,38 @@ impl WebPreviewManager {
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
         let live = cdp_list_targets(port).await?;
-        self.sync_zero_tab_state(live.is_empty());
+        self.sync_zero_tab_state(&live);
         Ok(live)
     }
 
-    pub async fn cdp_new_tab(
-        &self,
-        port: u16,
-        url: Option<&str>,
-    ) -> Result<CdpTargetInfo, WorkspaceError> {
-        self.cdp_new_tab_for_session(port, url, "").await
+    /// 静默回收当前仍残留的冷启动空白占位页（需由调用方确保已存在其他存活页面，绝不误伤并发在途标签）。
+    pub(super) async fn reap_boot_blanks(&self, keep_target_id: &str) {
+        let _guard = self.browser.lock().await;
+        let port = self.last_port.load(Ordering::Relaxed);
+        if port == 0 {
+            return;
+        }
+        self.reap_boot_blanks_locked(port, keep_target_id).await;
+    }
+
+    async fn reap_boot_blanks_locked(&self, port: u16, keep_target_id: &str) {
+        let Ok(live) = cdp_list_targets(port).await else {
+            return;
+        };
+        if live.len() <= 1 {
+            return;
+        }
+        let protected = self.protected_target_ids().await;
+        let to_close = {
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            quota.prune_missing(&live);
+            quota.unowned_boot_blank_ids(&live, keep_target_id, &protected)
+        };
+        for bid in to_close {
+            if cdp_close_tab(port, &bid).await.is_ok() {
+                crate::util::lock_unpoisoned(&self.quota).remove_tab(&bid);
+            }
+        }
     }
 
     /// 汇总当前所有已附着及正在附着中的目标标签 ID，避免配额回收误关活跃标签。
@@ -230,15 +260,16 @@ impl WebPreviewManager {
             let (reused, evict_ids) = crate::util::lock_unpoisoned(&self.quota)
                 .cdp_new_tab_quota_prepare(owner_session_id, &live, &protected, url.is_none(), now);
             if let Some(target) = reused {
-                self.notify_targets_changed(Some(target.id.clone()));
+                self.notify_targets_changed_for_owner(owner_session_id, Some(target.id.clone()));
                 return Ok(target);
             }
             self.evict_tabs(port, evict_ids).await;
         }
         let target = open_target(port, url).await?;
         crate::util::lock_unpoisoned(&self.quota).record_tab(&target.id, owner_session_id, now);
+        self.reap_boot_blanks_locked(port, &target.id).await;
         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
-        self.notify_targets_changed(Some(target.id.clone()));
+        self.notify_targets_changed_for_owner(owner_session_id, Some(target.id.clone()));
         Ok(target)
     }
 
@@ -249,8 +280,9 @@ impl WebPreviewManager {
         crate::util::lock_unpoisoned(&self.quota).clear();
     }
 
-    fn sync_zero_tab_state(&self, empty: bool) {
-        if empty {
+    fn sync_zero_tab_state(&self, live_targets: &[CdpTargetInfo]) {
+        let has_real = crate::util::lock_unpoisoned(&self.quota).has_real_tabs(live_targets);
+        if !has_real {
             self.arm_zero_tab_timer();
         } else {
             self.zero_tab_since_ms.store(0, Ordering::Relaxed);
@@ -318,10 +350,10 @@ impl WebPreviewManager {
                 self.notify_targets_changed(None);
                 return true;
             }
-            // 在持锁下二次核实实时页面数，避免与并发 cdp_new_tab 竞争误杀。
+            // 在持锁下二次核实实时页面数（排除未认领的冷启动空白占位页），避免与并发 cdp_new_tab 竞争误杀。
             if zero_due {
                 match cdp_list_targets(port).await {
-                    Ok(live) if !live.is_empty() => {
+                    Ok(live) if crate::util::lock_unpoisoned(&self.quota).has_real_tabs(&live) => {
                         self.zero_tab_since_ms.store(0, Ordering::Relaxed);
                         return false;
                     }
@@ -382,7 +414,12 @@ impl WebPreviewManager {
                 .find(|t| t.id == failed_target && t.url == "about:blank")
                 && page_renders(&target.ws_url, true, RENDER_PROBE_TIMEOUT).await
             {
-                self.notify_targets_changed(Some(target.id.clone()));
+                let owner = crate::util::lock_unpoisoned(&self.quota)
+                    .owner_of(&target.id)
+                    .map(str::to_owned);
+                if let Some(owner) = owner.filter(|s| !s.is_empty()) {
+                    self.notify_targets_changed_for_owner(&owner, Some(target.id.clone()));
+                }
                 return;
             }
             for target in targets.iter().filter(|t| t.id != failed_target).take(3) {
@@ -412,19 +449,20 @@ impl WebPreviewManager {
             *guard = Some(managed);
             return;
         }
+        self.reset_browser_meta();
+        self.clear_all_streams().await;
         tracing::warn!(port, "已确认托管浏览器渲染故障并正常退出，正在重新拉起");
         let launched = match launch_managed_browser(&self.data_dir).await {
             Ok(launched) => launched,
             Err(err) => {
-                self.reset_browser_meta();
                 self.notify_targets_changed(None);
                 tracing::error!("托管浏览器恢复失败: {err}");
                 return;
             }
         };
         match self.activate_fresh_browser(guard, launched).await {
-            Ok(info) => {
-                self.notify_targets_changed(info.targets.first().map(|t| t.id.clone()));
+            Ok(_) => {
+                self.notify_targets_changed(None);
             }
             Err(err) => {
                 self.notify_targets_changed(None);
@@ -433,7 +471,11 @@ impl WebPreviewManager {
         }
     }
 
-    pub(super) async fn ensure_monitor(&self, endpoint: &str) -> Result<(), WorkspaceError> {
+    pub(super) async fn ensure_monitor(
+        &self,
+        endpoint: &str,
+        mark_initial_blanks: bool,
+    ) -> Result<(), WorkspaceError> {
         let mut monitor = self.monitor.lock().await;
         if monitor
             .as_ref()
@@ -456,12 +498,19 @@ impl WebPreviewManager {
             endpoint: endpoint.to_owned(),
             mgr: self.clone(),
             live_pages: HashSet::new(),
-            last_info_notify: None,
+            last_info_notify: std::collections::HashMap::new(),
         };
         for event in &initial_events {
-            runner.handle_event(event, true).await;
+            runner.handle_event(event, true, mark_initial_blanks).await;
         }
-        if runner.live_pages.is_empty() {
+        let has_real = {
+            let quota = crate::util::lock_unpoisoned(&self.quota);
+            runner
+                .live_pages
+                .iter()
+                .any(|tid| !quota.is_unowned_boot_blank(tid))
+        };
+        if !has_real {
             self.arm_zero_tab_timer();
         }
         let task = tokio::spawn(runner.run(ws));

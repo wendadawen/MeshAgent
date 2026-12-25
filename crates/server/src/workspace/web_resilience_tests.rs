@@ -78,7 +78,15 @@ async fn per_conn_tab_keys_isolate_streams_and_deny_cross_session_hijack() {
     let conn1 = uuid::Uuid::new_v4();
     let conn2 = uuid::Uuid::new_v4();
 
-    // conn1 附着 s1 并认领 t-1；conn2 同会话附着同名 tab_id 按 (conn_id, tab_id) 独立隔离，互不抢占覆盖。
+    // 未登记归属的标签不得被任意会话直接附着抢占。
+    assert!(
+        mgr.cdp_attach(conn1, "s1", "s1", "tab-unowned", &ws_url, vp)
+            .await
+            .is_err()
+    );
+
+    // 登记 t-1 归属 s1 后，conn1/conn2 同会话附着同名 tab_id 按 (conn_id, tab_id) 独立隔离，互不抢占覆盖。
+    mgr.record_ai_tab_owner("t-1", "s1");
     mgr.cdp_attach(conn1, "s1", "s1", "tab-1", &ws_url, vp)
         .await
         .expect("attach 1");
