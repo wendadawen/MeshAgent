@@ -309,27 +309,30 @@ impl DesktopNotifier {
                     return;
                 }
             }
-            {
+            let (active, cleared) = {
                 let slots = notifier.slots();
-                if !slots.is_allocation_active(&allocation) {
+                (
+                    slots.is_allocation_active(&allocation),
+                    slots.clear_generation() != clear_gen,
+                )
+            };
+            if !active {
+                return;
+            }
+            if clean_target.is_some() && cleared {
+                let hubs = Arc::clone(&notifier.hubs);
+                let Some(hub_id) = clean_target.as_ref().map(|t| t.hub_id.clone()) else {
+                    return;
+                };
+                if !tauri::async_runtime::spawn_blocking(move || hubs.has_hub(&hub_id))
+                    .await
+                    .unwrap_or(false)
+                {
+                    notifier.slots().complete(&allocation);
                     return;
                 }
-                if clean_target.is_some() && slots.clear_generation() != clear_gen {
-                    drop(slots);
-                    let hubs = Arc::clone(&notifier.hubs);
-                    let Some(hub_id) = clean_target.as_ref().map(|t| t.hub_id.clone()) else {
-                        return;
-                    };
-                    if !tauri::async_runtime::spawn_blocking(move || hubs.has_hub(&hub_id))
-                        .await
-                        .unwrap_or(false)
-                    {
-                        notifier.slots().complete(&allocation);
-                        return;
-                    }
-                    if !notifier.slots().is_allocation_active(&allocation) {
-                        return;
-                    }
+                if !notifier.slots().is_allocation_active(&allocation) {
+                    return;
                 }
             }
             let mut builder = notifier
