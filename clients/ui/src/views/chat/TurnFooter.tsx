@@ -149,12 +149,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const quiet = !props.isLast && turn.state === "done";
   const inferences = stepsOpen ? calcTurnInferences(turn) : null;
   const copy = hasCopyText ? (
-    <IconButton size="row" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
+    <IconButton size="sm" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
       <Icon name="copy" size={13} />
     </IconButton>
   ) : null;
 
-  const renderSummaryFooter = (suffix: string) => (
+  const renderSummaryFooter = (statusText?: string) => (
     <div className={styles.footWrap}>
       <div
         className={
@@ -166,12 +166,9 @@ export const TurnFooter = memo(function TurnFooter(props: {
         <TurnMetricsInline
           turn={turn}
           modelLabel={modelText}
-          leading={
-            <>
-              <RelativeAgo ts={fin} active={props.active} />
-              {suffix}
-            </>
-          }
+          relativeTime={<RelativeAgo ts={fin} active={props.active} />}
+          statusText={statusText}
+          durationText={dur}
           leadingTitle={fullTime(fin)}
           stepsOpen={stepsOpen}
           onToggleSteps={toggleSteps}
@@ -182,7 +179,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   );
 
   if (turn.state === "stopped") {
-    return renderSummaryFooter(` · 已停止 · ${dur}`);
+    return renderSummaryFooter("已停止");
   }
 
   if (turn.state === "error") {
@@ -192,12 +189,6 @@ export const TurnFooter = memo(function TurnFooter(props: {
     const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
     const hasPartialTiming =
       turn.timing?.firstOutputAt != null || turn.usage !== null || Boolean(turn.model);
-    const summaryNode = (
-      <>
-        <RelativeAgo ts={fin} active={props.active} />
-        {` · 失败 · ${dur}`}
-      </>
-    );
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
       <div className={styles.footWrap}>
@@ -206,7 +197,9 @@ export const TurnFooter = memo(function TurnFooter(props: {
             <TurnMetricsInline
               turn={turn}
               modelLabel={modelText}
-              leading={summaryNode}
+              relativeTime={<RelativeAgo ts={fin} active={props.active} />}
+              statusText="失败"
+              durationText={dur}
               leadingTitle={fullTime(fin)}
               tone="error"
               stepsOpen={stepsOpen}
@@ -215,7 +208,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
           ) : (
             <span className={styles.footErrTag} title={fullTime(fin)} data-turn-time="">
               <Icon name="alert" size={12} />
-              {summaryNode}
+              <RelativeAgo ts={fin} active={props.active} />
+              {` · 失败 · ${dur}`}
             </span>
           )}
           {errMsg ? (
@@ -273,5 +267,5 @@ export const TurnFooter = memo(function TurnFooter(props: {
     );
   }
 
-  return renderSummaryFooter(` · ${dur}`);
+  return renderSummaryFooter();
 });

@@ -1,21 +1,29 @@
-/* 回合内联性能条与逐次推理明细表：免点击直出关键指标，零多余大卡片与折行残留分隔点。 */
+/* 回合内联性能条与逐次推理明细表：桌面紧凑单行全显，移动端精简为核心性能数字，永不折两行。 */
 
 .strip {
   display: flex;
   flex: 1 1 auto;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px 10px;
+  gap: 8px;
   min-width: 0;
-  min-height: 24px;
+  min-height: 22px;
+  overflow-x: auto;
+  scrollbar-width: none;
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
   color: var(--color-text-4);
 }
 
+.stripErr {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
 .time {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 4px;
   font-family: var(--font-mono);
@@ -28,6 +36,8 @@
 }
 
 .model {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -38,9 +48,23 @@
 
 .item {
   display: inline-flex;
+  flex: none;
   align-items: baseline;
   gap: 4px;
   white-space: nowrap;
+}
+
+.tokenPair {
+  display: inline-flex;
+  flex: none;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.arrow {
+  margin-right: 1px;
+  color: var(--color-text-4);
 }
 
 .label {
@@ -48,6 +72,7 @@
 }
 
 .val {
+  flex: none;
   font-family: var(--font-mono);
   color: var(--color-text-2);
   white-space: nowrap;
@@ -198,6 +223,9 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .strip::-webkit-scrollbar {
+    display: none;
+  }
   .stepsBtn:hover {
     background: var(--color-hover);
     color: var(--color-text-2);
@@ -211,18 +239,24 @@
   }
 }
 
-@media (max-width: 959px), (pointer: coarse) {
-  .strip {
-    min-height: 28px;
-    gap: 4px 10px;
+@media (max-width: 959px) {
+  .desktopOnly {
+    display: none;
   }
 
-  .stepsBtn {
-    min-height: 26px;
-    padding: 0 9px;
+  .strip {
+    min-height: 30px;
+    gap: 7px;
   }
 
   .stepsCard {
     max-width: 100%;
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .stepsBtn {
+    min-height: 24px;
+    padding: 0 8px;
   }
 }

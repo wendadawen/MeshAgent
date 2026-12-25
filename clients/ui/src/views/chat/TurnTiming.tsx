@@ -17,7 +17,9 @@ import styles from "./TurnTiming.module.css";
 export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   turn: TurnEntry;
   modelLabel?: string | null;
-  leading: ReactNode;
+  relativeTime: ReactNode;
+  statusText?: string;
+  durationText: string;
   leadingTitle?: string;
   tone?: "default" | "error";
   stepsOpen: boolean;
@@ -36,64 +38,81 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       ? Math.min(100, Math.round((usage.cache_read_tokens / usage.input_tokens) * 100))
       : null;
   const modelDisplay = props.modelLabel || turn.model;
+  const rateText = rate ? formatTokRate(rate.rate, rate.estimated) : null;
 
   return (
-    <div className={styles.strip} role="group" aria-label="本轮性能摘要">
+    <div
+      className={props.tone === "error" ? `${styles.strip} ${styles.stripErr}` : styles.strip}
+      role="group"
+      aria-label="本轮性能摘要"
+    >
       <span
         className={props.tone === "error" ? `${styles.time} ${styles.timeErr}` : styles.time}
         title={props.leadingTitle}
         data-turn-time=""
       >
         {props.tone === "error" ? <Icon name="alert" size={12} /> : null}
-        {props.leading}
+        <span className={styles.desktopOnly}>
+          {props.relativeTime}
+          {" · "}
+        </span>
+        {props.statusText ? `${props.statusText} · ` : null}
+        {props.durationText}
       </span>
 
       {modelDisplay ? (
-        <span className={styles.model} title={turn.model ?? undefined}>
+        <span className={`${styles.model} ${styles.desktopOnly}`} title={turn.model ?? undefined}>
           {modelDisplay}
         </span>
       ) : null}
 
       {turn.waitMs > 1000 ? (
-        <span className={styles.item}>
+        <span className={`${styles.item} ${styles.desktopOnly}`}>
           <span className={styles.label}>等待</span>
           <span className={styles.val}>{compactDuration(turn.waitMs)}</span>
         </span>
       ) : null}
 
       {ttft.value !== null ? (
-        <span className={styles.item}>
+        <span className={`${styles.item} ${styles.desktopOnly}`}>
           <span className={styles.label}>TTFT</span>
           <span className={styles.val}>{formatTtft(ttft)}</span>
         </span>
       ) : null}
 
-      {rate ? (
-        <span className={`${styles.val} ${styles.accent}`}>
-          {formatTokRate(rate.rate, rate.estimated)}
+      {rateText ? (
+        <span className={`${styles.val} ${styles.accent}`} title={`生成速率 ${rateText}`}>
+          {rateText}
         </span>
       ) : null}
 
       {usage ? (
         <>
-          <span className={styles.item}>
-            <span className={styles.label}>输入</span>
-            <span className={styles.val}>{tokens(usage.input_tokens)}</span>
-          </span>
-          <span className={styles.item}>
-            <span className={styles.label}>输出</span>
-            <span className={styles.val}>{tokens(usage.output_tokens)}</span>
+          <span className={styles.tokenPair}>
+            <span className={styles.val} title={`输入 ${tokens(usage.input_tokens)}`}>
+              <span className={styles.arrow} aria-hidden="true">
+                ↑
+              </span>
+              {tokens(usage.input_tokens)}
+            </span>
+            <span className={styles.val} title={`输出 ${tokens(usage.output_tokens)}`}>
+              <span className={styles.arrow} aria-hidden="true">
+                ↓
+              </span>
+              {tokens(usage.output_tokens)}
+            </span>
           </span>
           {cacheText ? (
-            <span className={styles.item} title={cacheText}>
-              <span className={styles.label}>缓存</span>
+            <span className={styles.item} title={`缓存：${cacheText}`}>
               {cacheHitPct !== null ? (
                 <span className={styles.hitBadge}>{cacheHitPct}%</span>
               ) : null}
               {cacheHitPct === null ? (
                 <span className={styles.val}>{cacheText}</span>
               ) : usage.cache_creation_tokens > 0 ? (
-                <span className={styles.val}>写 {tokens(usage.cache_creation_tokens)}</span>
+                <span className={`${styles.val} ${styles.desktopOnly}`}>
+                  写 {tokens(usage.cache_creation_tokens)}
+                </span>
               ) : null}
             </span>
           ) : null}
@@ -110,7 +129,9 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
           aria-label={`逐次推理明细：${inferences.steps.length} 步`}
           onClick={props.onToggleSteps}
         >
-          <span>{inferences.steps.length} 步推理</span>
+          <span>
+            {inferences.steps.length} 步<span className={styles.desktopOnly}>推理</span>
+          </span>
           <Icon name={props.stepsOpen ? "chevD" : "chevR"} size={11} className={styles.chev} />
         </button>
       ) : null}

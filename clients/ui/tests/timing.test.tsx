@@ -88,14 +88,16 @@ describe("turn timing", () => {
     expect(strip.textContent).toContain("claude-4");
     expect(strip.textContent).toContain("TTFT");
     expect(strip.textContent).toContain("600ms");
-    expect(strip.textContent).toContain("输入");
-    expect(strip.textContent).toContain("12.0k");
-    expect(strip.textContent).toContain("输出");
-    expect(strip.textContent).toContain("40");
-    expect(strip.textContent).toContain("缓存");
+    expect(strip.textContent).toContain("↑12.0k");
+    expect(strip.textContent).toContain("↓40");
     expect(strip.textContent).toContain("67%");
     expect(strip.textContent).toContain("写 500");
-    expect(container.querySelector('[title="读 8.0k · 写 500"]')).not.toBeNull();
+    expect(container.querySelector('[title="输入 12.0k"]')).not.toBeNull();
+    expect(container.querySelector('[title="输出 40"]')).not.toBeNull();
+    expect(container.querySelector('[title="缓存：读 8.0k · 写 500"]')).not.toBeNull();
+    expect(strip.textContent).not.toContain("输入");
+    expect(strip.textContent).not.toContain("输出");
+    expect(strip.textContent).not.toContain("缓存");
     expect(strip.textContent).not.toContain("完成于");
     expect(strip.textContent).not.toContain("用时");
     expect(strip.textContent).not.toContain("TPOT");
@@ -181,7 +183,7 @@ describe("turn timing", () => {
     ]);
     expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
 
-    // 单步无前置工具：2s 总耗时含 1s 首字等待，输出 100 tok => 纯解码 1s => 100 tok/s，免点击直接可见
+    // 单步无前置工具：2s 总耗时含 1s 首字等待，输出 100 tok => 纯解码 1s => 100t/s，免点击直接可见
     const singleStep = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
       env(2, 2000, { type: "text_delta", text: "首段回复" }),
@@ -190,7 +192,7 @@ describe("turn timing", () => {
     ]);
     expect(calcTurnTiming(singleStep).ttft).toMatchObject({ value: 1000, estimated: false });
     const { container } = render(<TurnFooter sessionId="s1" turn={singleStep} isLast />);
-    expect(container.textContent).toContain("100 tok/s");
+    expect(container.textContent).toContain("100t/s");
 
     // 原生逐次推理完整含 stream_ms 时，整轮 TPS 直接汇总各步纯解码耗时（剔除所有步 prefill 与工具）
     cleanup();
@@ -228,7 +230,7 @@ describe("turn timing", () => {
       ),
     ]);
     const multiView = render(<TurnFooter sessionId="s1" turn={claudeMulti} isLast />);
-    expect(multiView.container.textContent).toContain("50 tok/s");
+    expect(multiView.container.textContent).toContain("50t/s");
   });
 
   it("处理空输出、控制前缀与单块缓冲", () => {
@@ -427,7 +429,7 @@ describe("turn timing", () => {
     const strip = screen.getByRole("group", { name: "本轮性能摘要" });
     expect(strip.textContent).toContain("1s");
     // 核心 TPS 免点击直出，逐次推理表格默认折叠按需展开。
-    expect(strip.textContent).toContain("429 tok/s");
+    expect(strip.textContent).toContain("429t/s");
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
@@ -442,8 +444,8 @@ describe("turn timing", () => {
     expect(rows[0]?.textContent).not.toContain("17.5k");
     expect(rows[0]?.textContent).toContain("21");
     expect(rows[0]?.textContent).toContain("1.0s");
-    expect(rows[0]?.textContent).toContain("21 tok/s");
-    expect(rows[0]?.textContent).not.toContain("~21 tok/s");
+    expect(rows[0]?.textContent).toContain("21t/s");
+    expect(rows[0]?.textContent).not.toContain("~21t/s");
 
     expect(rows[1]?.textContent).toContain("—");
     expect(rows[2]?.textContent).toContain(steps[2]!.model!);
@@ -481,12 +483,12 @@ describe("turn timing", () => {
     ]);
     render(<TurnFooter sessionId="s1" turn={singleNative} isLast />);
     const singleStrip = screen.getByRole("group", { name: "本轮性能摘要" });
-    expect(singleStrip.textContent).toContain("42 tok/s");
-    expect(singleStrip.textContent).not.toContain("~42 tok/s");
+    expect(singleStrip.textContent).toContain("42t/s");
+    expect(singleStrip.textContent).not.toContain("~42t/s");
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     const singleTable = screen.getByRole("table", { name: "逐次推理明细" });
-    expect(singleTable.textContent).toContain("42 tok/s");
-    expect(singleTable.textContent).not.toContain("~42 tok/s");
+    expect(singleTable.textContent).toContain("42t/s");
+    expect(singleTable.textContent).not.toContain("~42t/s");
   });
 
   it("无原生推理边界时不渲染推理区块也不写解释句；达 64 步上限仅标「前 64 步」", () => {

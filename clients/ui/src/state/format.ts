@@ -322,11 +322,11 @@ export function estimateTokens(text: string): number {
   return cjk / 1.5 + other / 4;
 }
 
-/** 格式化生成速率：「~58 tok/s」（流式估算）或「62 tok/s」（驱动精确上报）。 */
+/** 格式化生成速率：「~58t/s」（流式估算）或「62t/s」（驱动精确上报）。 */
 export function formatTokRate(rate: number, estimated: boolean): string {
   const prefix = estimated ? "~" : "";
   const num = rate >= 10 ? String(Math.round(rate)) : rate.toFixed(1);
-  return `${prefix}${num} tok/s`;
+  return `${prefix}${num}t/s`;
 }
 
 /** 窄屏断点媒体查询（与样式层保持单一真源）。 */

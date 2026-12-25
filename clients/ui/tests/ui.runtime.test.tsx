@@ -406,14 +406,14 @@ describe("核心页面与状态机运行时防回归", () => {
           })}
         />,
       );
-      // 无需点击展开：页脚直接展示模型、TPS、输入/输出与缓存命中率
+      // 无需点击展开：页脚直接展示模型、TPS、紧凑输入/输出与缓存命中率
       expect(container.textContent).toContain("Claude 4");
-      expect(container.textContent).toContain("410 tok/s");
-      expect(container.textContent).toContain("16.2k");
-      expect(container.textContent).toContain("820");
+      expect(container.textContent).toContain("410t/s");
+      expect(container.textContent).toContain("↑16.2k");
+      expect(container.textContent).toContain("↓820");
       expect(container.textContent).toContain("79%");
       expect(container.textContent).toContain("写 900");
-      expect(container.querySelector('[title="读 12.8k · 写 900"]')).not.toBeNull();
+      expect(container.querySelector('[title="缓存：读 12.8k · 写 900"]')).not.toBeNull();
     } finally {
       stop();
     }
@@ -455,12 +455,12 @@ describe("核心页面与状态机运行时防回归", () => {
     const turn = tl.entries[0];
     expect(turn?.kind).toBe("turn");
     if (turn?.kind === "turn") {
-      // 整轮 7100ms 扣除 5200ms 工具执行耗时与 200ms 首字等待 => 1700ms 解码耗时，50 / 1.7s ≈ 29 tok/s
+      // 整轮 7100ms 扣除 5200ms 工具执行耗时与 200ms 首字等待 => 1700ms 解码耗时，50 / 1.7s ≈ 29t/s
       expect(turn.genMs).toBe(1000);
       const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
       expect(container.textContent).toContain("已执行 2 项操作");
       expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
-      expect(container.textContent).toContain("29 tok/s");
+      expect(container.textContent).toContain("29t/s");
       // 默认折叠，点击展开全部工具
       expect(container.textContent).not.toContain("a.ts");
       fireEvent.click(screen.getByRole("button", { name: /已执行 2 项操作/ }));
