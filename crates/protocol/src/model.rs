@@ -441,7 +441,7 @@ pub struct ServerInfo {
 }
 
 /// Hub 可调设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct HubSettings {
     /// Hub 显示名称（侧栏、配对码与 Link 列表均使用）。
@@ -510,7 +510,7 @@ pub struct ProviderQuota {
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct ExternalMcpServer {
     pub name: String,

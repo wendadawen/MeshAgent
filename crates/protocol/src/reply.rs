@@ -1,5 +1,7 @@
 //! Hub 向 Link 返回的强类型响应载荷（Reply）。
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
@@ -18,7 +20,7 @@ use crate::workspace::{
 };
 
 /// 对应指令的强类型返回载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -177,4 +179,144 @@ pub enum Reply {
     WebCdpText {
         text: String,
     },
+}
+
+macro_rules! fmt_reply_struct {
+    ($f:expr, $name:literal $(, $field:ident)* $(,)?) => {{
+        let mut s = $f.debug_struct($name);
+        $(s.field(stringify!($field), $field);)*
+        s.finish()
+    }};
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok => f.write_str("Ok"),
+            Self::HubSettings(v) => f.debug_tuple("HubSettings").field(v).finish(),
+            Self::PairingCode {
+                code: _,
+                expires_at,
+            } => f
+                .debug_struct("PairingCode")
+                .field("code", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::Paired { token: _ } => f
+                .debug_struct("Paired")
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::Links { links } => fmt_reply_struct!(f, "Links", links),
+            Self::Link(v) => f.debug_tuple("Link").field(v).finish(),
+            Self::Providers { providers } => fmt_reply_struct!(f, "Providers", providers),
+            Self::Quotas { quotas } => fmt_reply_struct!(f, "Quotas", quotas),
+            Self::Dirs {
+                current,
+                parent,
+                entries,
+                selection_error,
+            } => fmt_reply_struct!(f, "Dirs", current, parent, entries, selection_error),
+            Self::Sessions { sessions } => fmt_reply_struct!(f, "Sessions", sessions),
+            Self::SearchSessions { hits } => fmt_reply_struct!(f, "SearchSessions", hits),
+            Self::Session(v) => f.debug_tuple("Session").field(v).finish(),
+            Self::Pending {
+                approvals,
+                questions,
+            } => fmt_reply_struct!(f, "Pending", approvals, questions),
+            Self::CollabSnapshot { collab } => fmt_reply_struct!(f, "CollabSnapshot", collab),
+            Self::SessionHistoryPage { events, has_more } => {
+                fmt_reply_struct!(f, "SessionHistoryPage", events, has_more)
+            }
+            Self::SessionDetail {
+                session,
+                events,
+                has_more,
+                queue,
+                queue_held,
+                pending_approvals,
+                pending_questions,
+                stats,
+                collab,
+            } => fmt_reply_struct!(
+                f,
+                "SessionDetail",
+                session,
+                events,
+                has_more,
+                queue,
+                queue_held,
+                pending_approvals,
+                pending_questions,
+                stats,
+                collab
+            ),
+            Self::CollabTurnEvents { events, has_more } => {
+                fmt_reply_struct!(f, "CollabTurnEvents", events, has_more)
+            }
+            Self::MessageAccepted { queued, queue_id } => {
+                fmt_reply_struct!(f, "MessageAccepted", queued, queue_id)
+            }
+            Self::QueuedMessage { message } => fmt_reply_struct!(f, "QueuedMessage", message),
+            Self::Processes { processes } => fmt_reply_struct!(f, "Processes", processes),
+            Self::ExternalMcps { servers } => fmt_reply_struct!(f, "ExternalMcps", servers),
+            Self::WorkspaceFiles { entries } => fmt_reply_struct!(f, "WorkspaceFiles", entries),
+            Self::WorkspaceFile(v) => f.debug_tuple("WorkspaceFile").field(v).finish(),
+            Self::FileChunk(v) => f.debug_tuple("FileChunk").field(v).finish(),
+            Self::WorkspaceSearch { matches } => fmt_reply_struct!(f, "WorkspaceSearch", matches),
+            Self::WorkspaceGitGraph {
+                current_branch,
+                repo_prefix,
+                dirty_files,
+                dirty_dirs,
+                branches,
+                commits,
+            } => fmt_reply_struct!(
+                f,
+                "WorkspaceGitGraph",
+                current_branch,
+                repo_prefix,
+                dirty_files,
+                dirty_dirs,
+                branches,
+                commits
+            ),
+            Self::WorkspaceGitDiff {
+                diff,
+                truncated,
+                source,
+                has_unstaged,
+                has_staged,
+                commit,
+            } => fmt_reply_struct!(
+                f,
+                "WorkspaceGitDiff",
+                diff,
+                truncated,
+                source,
+                has_unstaged,
+                has_staged,
+                commit
+            ),
+            Self::WorkspaceGitCommit(v) => f.debug_tuple("WorkspaceGitCommit").field(v).finish(),
+            Self::SessionProcessTree { processes } => {
+                fmt_reply_struct!(f, "SessionProcessTree", processes)
+            }
+            Self::BgTasks { tasks } => fmt_reply_struct!(f, "BgTasks", tasks),
+            Self::BgTaskLog {
+                task_id,
+                log,
+                truncated,
+            } => fmt_reply_struct!(f, "BgTaskLog", task_id, log, truncated),
+            Self::ServerLog {
+                path,
+                content,
+                truncated,
+                size_bytes,
+            } => fmt_reply_struct!(f, "ServerLog", path, content, truncated, size_bytes),
+            Self::WebBrowser(v) => f.debug_tuple("WebBrowser").field(v).finish(),
+            Self::WebCdpTargets { targets } => fmt_reply_struct!(f, "WebCdpTargets", targets),
+            Self::WebCdpTarget(v) => f.debug_tuple("WebCdpTarget").field(v).finish(),
+            Self::WebCdpText { text } => fmt_reply_struct!(f, "WebCdpText", text),
+        }
+    }
 }

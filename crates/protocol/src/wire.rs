@@ -1,5 +1,7 @@
 //! 单条双工连接上的统一帧协议（本机、局域网、WSS 中继与未来 P2P 完全同构）。
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Command, RpcResult};
@@ -11,7 +13,7 @@ use crate::model::{LinkInfo, ServerInfo};
 pub const PROTOCOL_VERSION: u16 = 5;
 
 /// 客户端发往服务端的帧。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum ClientFrame {
     /// 建连后首帧握手：携带 Link 凭证与上次收到的最新序号。
@@ -28,6 +30,29 @@ pub enum ClientFrame {
     Request { id: u64, command: Command },
     /// 客户端心跳探测。
     Heartbeat { ts: i64 },
+}
+
+impl fmt::Debug for ClientFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello {
+                protocol_version,
+                token,
+                since_seq,
+            } => f
+                .debug_struct("Hello")
+                .field("protocol_version", protocol_version)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .field("since_seq", since_seq)
+                .finish(),
+            Self::Request { id, command } => f
+                .debug_struct("Request")
+                .field("id", id)
+                .field("command", command)
+                .finish(),
+            Self::Heartbeat { ts } => f.debug_struct("Heartbeat").field("ts", ts).finish(),
+        }
+    }
 }
 
 /// 服务端发往客户端的帧。

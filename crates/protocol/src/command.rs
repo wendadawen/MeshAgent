@@ -11,7 +11,7 @@ use crate::model::{
     ApprovalDecision, ExternalMcpServer, ImageAttachment, ModelSelection, PermissionMode,
     ProviderKind,
 };
-pub use crate::reply::Reply;
+use crate::reply::Reply;
 use crate::workspace::{GitDiffScope, WebCdpInputEvent, WebCdpNavAction};
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
@@ -48,7 +48,7 @@ pub enum RpcResult {
 }
 
 /// Link 向 Hub 发起的所有操作指令。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -437,6 +437,9 @@ pub enum Command {
         paths: Vec<String>,
     },
 }
+
+#[path = "command_debug.rs"]
+mod debug;
 
 #[cfg(test)]
 #[path = "command_tests.rs"]

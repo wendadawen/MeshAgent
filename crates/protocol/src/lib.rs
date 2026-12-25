@@ -12,13 +12,14 @@ mod error;
 mod event;
 mod model;
 mod model_prefs;
+mod redact;
 mod reply;
 mod usage;
 mod wire;
 mod workspace;
 
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
-pub use command::{Command, Reply, RpcResult, StreamFilter};
+pub use command::{Command, RpcResult, StreamFilter};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};
 pub use model::{
@@ -29,6 +30,7 @@ pub use model::{
     QueuedMessage, QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionSearchHit,
     SessionStats, SessionStatus, TurnInference, TurnUsage,
 };
+pub use reply::Reply;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,

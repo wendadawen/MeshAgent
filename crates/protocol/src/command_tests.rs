@@ -133,3 +133,161 @@ fn web_overlay_commands_roundtrip() -> Result<(), serde_json::Error> {
     }
     Ok(())
 }
+
+#[test]
+fn debug_redacts_secrets_while_preserving_wire_serialization() -> Result<(), serde_json::Error> {
+    use crate::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
+
+    let hello = ClientFrame::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token: Some("super-secret-link-token".into()),
+        since_seq: Some(42),
+    };
+    let hello_dbg = format!("{hello:?}");
+    assert!(hello_dbg.contains("[REDACTED]"));
+    assert!(!hello_dbg.contains("super-secret-link-token"));
+    let hello_json = serde_json::to_value(&hello)?;
+    assert_eq!(hello_json["token"], "super-secret-link-token");
+    assert_eq!(serde_json::from_value::<ClientFrame>(hello_json)?, hello);
+
+    let hello_none = ClientFrame::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token: None,
+        since_seq: None,
+    };
+    assert!(format!("{hello_none:?}").contains("token: None"));
+
+    let redeem = Command::RedeemPairingCode {
+        code: "ma1-secret-pair-code".into(),
+        link_name: "MyPhone".into(),
+    };
+    let redeem_dbg = format!("{redeem:?}");
+    assert!(redeem_dbg.contains("[REDACTED]"));
+    assert!(redeem_dbg.contains("MyPhone"));
+    assert!(!redeem_dbg.contains("ma1-secret-pair-code"));
+    let req_frame = ClientFrame::Request {
+        id: 7,
+        command: redeem.clone(),
+    };
+    assert!(!format!("{req_frame:?}").contains("ma1-secret-pair-code"));
+    let redeem_json = serde_json::to_value(&redeem)?;
+    assert_eq!(redeem_json["code"], "ma1-secret-pair-code");
+    assert_eq!(serde_json::from_value::<Command>(redeem_json)?, redeem);
+
+    let paired = Reply::Paired {
+        token: "issued-secret-token".into(),
+    };
+    assert!(format!("{paired:?}").contains("[REDACTED]"));
+    assert!(!format!("{paired:?}").contains("issued-secret-token"));
+    let resp_frame = ServerFrame::Response {
+        id: 7,
+        result: RpcResult::Ok(Box::new(paired.clone())),
+    };
+    assert!(!format!("{resp_frame:?}").contains("issued-secret-token"));
+    let paired_json = serde_json::to_value(&paired)?;
+    assert_eq!(paired_json["token"], "issued-secret-token");
+    assert_eq!(serde_json::from_value::<Reply>(paired_json)?, paired);
+
+    let pairing_code = Reply::PairingCode {
+        code: "one-time-pair-secret".into(),
+        expires_at: 1_700_000_000,
+    };
+    let pairing_dbg = format!("{pairing_code:?}");
+    assert!(pairing_dbg.contains("[REDACTED]"));
+    assert!(pairing_dbg.contains("1700000000"));
+    assert!(!pairing_dbg.contains("one-time-pair-secret"));
+    let pairing_json = serde_json::to_value(&pairing_code)?;
+    assert_eq!(pairing_json["code"], "one-time-pair-secret");
+    assert_eq!(serde_json::from_value::<Reply>(pairing_json)?, pairing_code);
+
+    // ExternalMcpServer 保留键名与普通字段，脱敏所有 env 值；覆盖 SaveExternalMcp 与 Reply::ExternalMcps。
+    let mcp = ExternalMcpServer {
+        name: "github".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "@mcp/github".into()],
+        env: vec![
+            ("GITHUB_TOKEN".into(), "ghp_super_secret_999".into()),
+            ("API_SECRET".into(), "sk-top-secret-42".into()),
+        ],
+    };
+    let mcp_dbg = format!("{mcp:?}");
+    assert!(mcp_dbg.contains("github") && mcp_dbg.contains("npx"));
+    assert!(mcp_dbg.contains("GITHUB_TOKEN") && mcp_dbg.contains("API_SECRET"));
+    assert!(mcp_dbg.contains("[REDACTED]"));
+    assert!(!mcp_dbg.contains("ghp_super_secret_999") && !mcp_dbg.contains("sk-top-secret-42"));
+    let save_mcp = Command::SaveExternalMcp {
+        server: mcp.clone(),
+    };
+    let save_dbg = format!("{save_mcp:?}");
+    assert!(save_dbg.contains("GITHUB_TOKEN") && !save_dbg.contains("ghp_super_secret_999"));
+    let reply_mcps = Reply::ExternalMcps {
+        servers: vec![mcp.clone()],
+    };
+    let reply_mcps_dbg = format!("{reply_mcps:?}");
+    assert!(reply_mcps_dbg.contains("API_SECRET") && !reply_mcps_dbg.contains("sk-top-secret-42"));
+    let mcp_json = serde_json::to_value(&mcp)?;
+    assert_eq!(mcp_json["env"][0][1], "ghp_super_secret_999");
+    assert_eq!(serde_json::from_value::<ExternalMcpServer>(mcp_json)?, mcp);
+
+    // HubSettings 与 Command::UpdateHubSettings 脱敏 relay_url 中的 userinfo、查询串与片段。
+    let settings = crate::HubSettings {
+        name: "HomeHub".into(),
+        idle_minutes: 30,
+        delegated_models: BTreeMap::new(),
+        relay_url: Some("wss://user:pass@relay.example.com/ws?token=secret#frag".into()),
+        auto_compact: BTreeMap::new(),
+        browser_mcp_enabled: true,
+        model_prefs: Default::default(),
+    };
+    let settings_dbg = format!("{settings:?}");
+    assert!(settings_dbg.contains("wss://[REDACTED]@relay.example.com/ws?[REDACTED]#[REDACTED]"));
+    assert!(
+        !settings_dbg.contains("user:pass")
+            && !settings_dbg.contains("token=secret")
+            && !settings_dbg.contains("#frag")
+    );
+    let settings_json = serde_json::to_value(&settings)?;
+    assert_eq!(
+        settings_json["relay_url"],
+        "wss://user:pass@relay.example.com/ws?token=secret#frag"
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::HubSettings>(settings_json)?,
+        settings
+    );
+
+    for (raw_url, expected_redacted, leaked) in [
+        (
+            "wss://relay.example.com?token=secret",
+            "wss://relay.example.com?[REDACTED]",
+            "token=secret",
+        ),
+        (
+            "user:pass@relay.example.com/?token=secret#frag",
+            "[REDACTED]@relay.example.com/?[REDACTED]#[REDACTED]",
+            "pass",
+        ),
+    ] {
+        let update = Command::UpdateHubSettings {
+            name: None,
+            idle_minutes: None,
+            delegated_models: None,
+            relay_url: Some(raw_url.into()),
+            auto_compact: None,
+            browser_mcp_enabled: None,
+            hidden_models: None,
+            pinned_models: None,
+        };
+        let update_dbg = format!("{update:?}");
+        assert!(
+            update_dbg.contains(expected_redacted),
+            "actual: {update_dbg}"
+        );
+        assert!(!update_dbg.contains(leaked) && !update_dbg.contains("secret"));
+        let val = serde_json::to_value(&update)?;
+        assert_eq!(val["relay_url"], raw_url);
+        assert_eq!(serde_json::from_value::<Command>(val)?, update);
+    }
+
+    Ok(())
+}
