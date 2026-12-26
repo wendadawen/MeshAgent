@@ -3,8 +3,8 @@
 //! 不再维护任何提问影子表或事件滞后对账；全部待决子提问直接以 `SessionManager::list_collab_pending_questions` 为唯一真源。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use mesh_protocol::{CollabTurnStatus, Event, EventEnvelope, HubScope, Session, SessionStatus};
 use tokio::sync::{MutexGuard, broadcast};
@@ -27,9 +27,9 @@ enum WakeOutcome {
     Ended,
 }
 
-/// 订阅全局事件流：轻量去重维护，重 I/O 异步派发。
+/// 订阅全局事件流：持弱引用避免与 `TeamCoordinator` 形成强引用环；轻量去重维护，重 I/O 异步派发。
 pub(super) async fn run_event_loop(
-    coord: Arc<TeamCoordinator>,
+    coord: Weak<TeamCoordinator>,
     mut rx: broadcast::Receiver<EventEnvelope>,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) {
@@ -40,14 +40,17 @@ pub(super) async fn run_event_loop(
             _ = &mut shutdown => break,
             ev = rx.recv() => ev,
         };
+        let Some(c) = coord.upgrade() else {
+            break;
+        };
         match next {
-            Ok(env) => handle_event(&coord, env).await,
+            Ok(env) => handle_event(&c, env).await,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(
                     skipped,
                     "协作事件订阅出现滞后，按存储真源补挂待决提问的唤醒/上报"
                 );
-                let c = Arc::clone(&coord);
+                let c = Arc::clone(&c);
                 tokio::spawn(async move { recover_after_lag(&c).await });
             }
             Err(broadcast::error::RecvError::Closed) => break,
@@ -80,11 +83,12 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             interrupted,
             ..
         } => {
-            if !ok || interrupted {
-                coord.clear_notified_for_child(&sid).await;
-            }
             let c = Arc::clone(coord);
             tokio::spawn(async move {
+                if !ok || interrupted {
+                    // 仅清理已失效提问键，避免仍存活的 deferred 异步提问重复唤醒父会话与重挂超时器。
+                    c.prune_notified_for_child(&sid).await;
+                }
                 if interrupted {
                     on_turn_interrupted(&c, &sid).await;
                 } else {
@@ -105,7 +109,10 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             coord.remove_notified_question(&sid, &id).await;
         }
         Event::AgentSwitched { .. } => {
-            coord.clear_notified_for_child(&sid).await;
+            let c = Arc::clone(coord);
+            tokio::spawn(async move {
+                on_agent_switched(&c, &sid).await;
+            });
         }
         Event::SessionUpdated { session } => {
             handle_session_updated(coord, *session).await;
@@ -125,8 +132,14 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
                 escalate_pending_questions(&c, Some(&pid)).await;
             });
         }
-    } else if s.archived || s.status == SessionStatus::Error {
+    } else if s.archived {
         coord.clear_notified_for_child(&s.id).await;
+    } else if s.status == SessionStatus::Error {
+        let c = Arc::clone(coord);
+        let cid = s.id;
+        tokio::spawn(async move {
+            c.prune_notified_for_child(&cid).await;
+        });
     }
 }
 
@@ -272,12 +285,16 @@ async fn arm_escalation_timer(coord: &Arc<TeamCoordinator>, item: &PendingCollab
     if !coord.try_arm_escalation(key.clone()).await {
         return;
     }
-    let c = Arc::clone(coord);
+    let c = Arc::downgrade(coord);
+    let timeout = coord.escalation_timeout;
     let stop = arm_shutdown(&coord.shutdown);
     tokio::spawn(async move {
         tokio::select! {
             _ = stop => (),
-            _ = tokio::time::sleep(c.escalation_timeout) => {
+            _ = tokio::time::sleep(timeout) => {
+                let Some(c) = c.upgrade() else {
+                    return;
+                };
                 c.clear_question_key(&key).await;
                 let (cid, rid, created_at) = key;
                 let still_live = c
@@ -327,6 +344,11 @@ async fn try_wake_question_locked(
         item.request_id.clone(),
         item.created_at,
     );
+    if !coord.delegation_enabled.load(Ordering::SeqCst) {
+        coord.clear_question_key(&key).await;
+        escalate(coord, &item.child_id, &item.request_id).await;
+        return WakeOutcome::Ended;
+    }
     if !coord.notified_questions.lock().await.insert(key.clone()) {
         arm_escalation_timer(coord, item).await;
         return WakeOutcome::AlreadyNotified;
@@ -412,6 +434,46 @@ async fn escalate_pending_questions(coord: &TeamCoordinator, parent_id: Option<&
     }
 }
 
+async fn escalate_pending_questions_for_child(coord: &TeamCoordinator, child_id: &str) {
+    let pending = coord.sessions.list_collab_pending_questions(None).await;
+    for item in pending.into_iter().filter(|q| q.child_id == child_id) {
+        coord
+            .remove_notified_question(&item.child_id, &item.request_id)
+            .await;
+        escalate(coord, &item.child_id, &item.request_id).await;
+    }
+}
+
+/// 子会话切换厂商/模型后校验新模型是否仍获全局授权；失权或归档时立即将待决提问上报人工，防止僵局。
+async fn on_agent_switched(coord: &TeamCoordinator, session_id: &str) {
+    let Ok(session) = coord.sessions.get_session(session_id).await else {
+        coord.clear_notified_for_child(session_id).await;
+        return;
+    };
+    if session.parent_id.is_none() {
+        return;
+    }
+    if session.archived {
+        coord.clear_notified_for_child(session_id).await;
+        return;
+    }
+    let authorized = coord
+        .sessions
+        .delegated_models()
+        .await
+        .ok()
+        .is_some_and(|allowed| {
+            allowed
+                .get(&session.provider)
+                .is_some_and(|list| list.iter().any(|m| m.id == session.model))
+        });
+    if !authorized {
+        escalate_pending_questions_for_child(coord, session_id).await;
+    } else {
+        coord.prune_notified_for_child(session_id).await;
+    }
+}
+
 pub(super) async fn on_turn_finished(
     coord: &Arc<TeamCoordinator>,
     session_id: &str,
@@ -464,7 +526,9 @@ async fn on_turn_interrupted(coord: &Arc<TeamCoordinator>, session_id: &str) {
 }
 
 async fn try_continue_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) {
-    if !coord.delegation_enabled.load(Ordering::SeqCst) {
+    if !coord.delegation_enabled.load(Ordering::SeqCst)
+        || coord.sessions.is_auto_continue_paused(parent_id).await
+    {
         escalate_pending_questions(coord, Some(parent_id)).await;
         return;
     }

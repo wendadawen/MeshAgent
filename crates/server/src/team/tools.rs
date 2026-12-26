@@ -261,6 +261,18 @@ async fn handle_spawn_child(
 
     let child_id = Uuid::new_v4().to_string();
     let _spawn_slot = coord.reserve_spawn_slot(&parent.id, &child_id).await?;
+    // 落盘前复核父会话最新权限与归档状态，收窄并发降级 TOCTOU 窗口。
+    let latest_parent = coord
+        .sessions
+        .get_session(&parent.id)
+        .await
+        .map_err(|err| format!("父会话不存在: {err}"))?;
+    if latest_parent.archived {
+        return Err("父会话已归档，禁止创建子会话".into());
+    }
+    if latest_parent.permission == PermissionMode::Ask && permission == PermissionMode::Auto {
+        return Err("子会话权限不能高于父会话（当前父会话已降级为 ask）".into());
+    }
     let child = coord
         .sessions
         .create_child_session(CreateChildParams {
@@ -278,23 +290,32 @@ async fn handle_spawn_child(
         })
         .await
         .map_err(|err| err.to_string())?;
+    let mut orphan_guard =
+        ChildOrphanGuard::new(Arc::clone(coord), parent.id.clone(), child.id.clone());
+
+    // 落盘后再复核一次：若并发降级落在 create_child_session 窗口内，立即作废归档并拒绝。
+    if let Ok(after_parent) = coord.sessions.get_session(&parent.id).await
+        && (after_parent.archived
+            || (after_parent.permission == PermissionMode::Ask
+                && permission == PermissionMode::Auto))
+    {
+        orphan_guard.disarm();
+        archive_failed_child(coord, &parent.id, &child.id).await;
+        return Err("父会话权限已变更或已归档，新建子会话已作废并归档".into());
+    }
 
     let turn = match coord
         .sessions
         .dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), task)
         .await
     {
-        Ok(turn) => turn,
+        Ok(turn) => {
+            orphan_guard.disarm();
+            turn
+        }
         Err(err) => {
-            // 首轮派发失败时子会话没有任何任务可执行，立即归档避免遗留孤儿。
-            if let Err(archive_err) = coord
-                .sessions
-                .archive_owned_child(&parent.id, &child.id)
-                .await
-            {
-                tracing::warn!(child_id = %child.id, "归档派发失败的孤儿子会话失败: {archive_err}");
-            }
-            coord.cleanup_archived_child(&child.id).await;
+            orphan_guard.disarm();
+            archive_failed_child(coord, &parent.id, &child.id).await;
             return Err(format!(
                 "{}（child_id: {}，该子会话已作废并归档）",
                 map_dispatch_error(err),
@@ -327,6 +348,7 @@ async fn handle_send_to_child(
 ) -> Result<Value, String> {
     let child_id = required_str(args, "child_id")?;
     let message = required_str(args, "message")?;
+    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
     let turn = coord
         .sessions
         .dispatch_collab_turn(&parent.id, child_id, Uuid::new_v4(), message)
@@ -347,14 +369,9 @@ async fn handle_read_child(
 ) -> Result<Value, String> {
     let child_id = required_str(args, "child_id")?;
     let turn_id = optional_str(args, "turn_id");
-    let max_chars = args
-        .get("max_chars")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    let max_bytes = args
-        .get("max_bytes")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, DEFAULT_MCP_OUTPUT_MAX_BYTES))
+    let max_chars = optional_positive_usize(args, "max_chars")?;
+    let max_bytes = optional_positive_usize(args, "max_bytes")?
+        .map(|n| n.min(DEFAULT_MCP_OUTPUT_MAX_BYTES))
         .unwrap_or(DEFAULT_MCP_OUTPUT_MAX_BYTES);
     let output = coord
         .sessions
@@ -439,6 +456,7 @@ async fn handle_decide_request(
     let reply = match action {
         "answer" => {
             let answer = required_str(args, "answer")?;
+            let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
             coord
                 .sessions
                 .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
@@ -513,4 +531,58 @@ fn optional_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64().filter(|&n| n >= 1) else {
+        return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
+    };
+    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
+async fn archive_failed_child(coord: &Arc<TeamCoordinator>, parent_id: &str, child_id: &str) {
+    if let Err(archive_err) = coord
+        .sessions
+        .archive_owned_child(parent_id, child_id)
+        .await
+    {
+        tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
+    }
+    coord.cleanup_archived_child(child_id).await;
+}
+
+/// 首轮派发超时/取消兜底守卫：Future 被 drop 时后台归档尚未完成首轮派发的孤儿子会话。
+struct ChildOrphanGuard {
+    target: Option<(Arc<TeamCoordinator>, String, String)>,
+}
+
+impl ChildOrphanGuard {
+    fn new(coord: Arc<TeamCoordinator>, parent_id: String, child_id: String) -> Self {
+        Self {
+            target: Some((coord, parent_id, child_id)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for ChildOrphanGuard {
+    fn drop(&mut self) {
+        let Some((coord, parent_id, child_id)) = self.target.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                archive_failed_child(&coord, &parent_id, &child_id).await;
+            });
+        }
+    }
 }

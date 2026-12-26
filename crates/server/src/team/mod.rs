@@ -77,6 +77,8 @@ pub struct TeamCoordinator {
     armed_escalations: Mutex<HashSet<QuestionKey>>,
     /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
     parent_wake_locks: crate::util::KeyedLocks,
+    /// 按 `parent_id` 串行化子会话槽位检查与占位，消除并发派工 TOCTOU。
+    spawn_locks: crate::util::KeyedLocks,
     /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
     inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
@@ -139,12 +141,12 @@ impl TeamCoordinator {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| ServerError::Runtime(format!("读取协作环回端口失败: {err}")))?;
-        // 令牌只存在于内存：清掉上次崩溃遗留的凭据文件。
-        if let Ok(runtime_dir) = ensure_runtime_subdir(&data_dir, None) {
-            tokio::task::spawn_blocking(move || sweep_orphan_tokens(&runtime_dir, "team-"))
-                .await
-                .map_err(|err| ServerError::Runtime(format!("清扫协作遗留令牌失败: {err}")))?;
-        }
+        // 令牌只存在于内存：清掉上次崩溃遗留的凭据文件；runtime 为软链等异常必须直接拒绝启动。
+        let runtime_dir = ensure_runtime_subdir(&data_dir, None)
+            .map_err(|err| ServerError::Runtime(format!("初始化协作运行时目录失败: {err}")))?;
+        tokio::task::spawn_blocking(move || sweep_orphan_tokens(&runtime_dir, "team-"))
+            .await
+            .map_err(|err| ServerError::Runtime(format!("清扫协作遗留令牌失败: {err}")))?;
         // 先订阅再读取本地已保存配置（零 CLI 探测），绝不因慢厂商探测阻塞 Hub 启动与端口就绪。
         let event_rx = sessions.subscribe();
         let initial_enabled = sessions
@@ -164,23 +166,30 @@ impl TeamCoordinator {
             notified_questions: Mutex::new(HashSet::new()),
             armed_escalations: Mutex::new(HashSet::new()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
+            spawn_locks: crate::util::KeyedLocks::default(),
             inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
             shutdown: Arc::new(Notify::new()),
         });
 
-        // 停机通知统一在派生协程之前预注册，避免协程启动前的停机被漏掉。
+        // 后台循环一律持弱引用，避免 Arc 强引用环使 Drop 不可达而泄漏端口与令牌文件。
         let rpc_stop = arm_shutdown(&coord.shutdown);
         let ev_stop = arm_shutdown(&coord.shutdown);
         let init_stop = arm_shutdown(&coord.shutdown);
-        let rpc_coord = Arc::clone(&coord);
+        let rpc_weak = Arc::downgrade(&coord);
         tokio::spawn(async move {
             let handler = {
-                let c = Arc::clone(&rpc_coord);
+                let w = rpc_weak.clone();
                 Arc::new(move |req: BridgeRequest| {
-                    let c = Arc::clone(&c);
+                    let w = w.clone();
                     async move {
+                        let Some(c) = w.upgrade() else {
+                            return BridgeResponse {
+                                ok: false,
+                                text: "协作服务已停止".into(),
+                            };
+                        };
                         match c.resolve_parent_by_token(&req.token) {
                             Some(parent_id) => {
                                 match c.call_tool(&parent_id, &req.tool, &req.arguments).await {
@@ -197,21 +206,28 @@ impl TeamCoordinator {
                 })
             };
             serve_loopback_rpc(listener, rpc_stop, RPC_TIMEOUT, handler).await;
-            rpc_coord.cleanup_all_tokens();
+            if let Some(c) = rpc_weak.upgrade() {
+                c.cleanup_all_tokens();
+            }
         });
 
-        let ev_coord = Arc::clone(&coord);
+        let ev_weak = Arc::downgrade(&coord);
         tokio::spawn(async move {
-            events::run_event_loop(ev_coord, event_rx, ev_stop).await;
+            events::run_event_loop(ev_weak, event_rx, ev_stop).await;
         });
 
         // 已配置派工授权时，启动后异步校对各厂商真实可用性，避免阻塞监听就绪。
         if initial_enabled {
-            let init_coord = Arc::clone(&coord);
+            let init_weak = Arc::downgrade(&coord);
             tokio::spawn(async move {
+                let refresh = async move {
+                    if let Some(c) = init_weak.upgrade() {
+                        let _ = c.refresh_delegation().await;
+                    }
+                };
                 tokio::select! {
                     _ = init_stop => {}
-                    _ = init_coord.refresh_delegation() => {}
+                    _ = refresh => {}
                 }
             });
         }
@@ -378,41 +394,51 @@ impl TeamCoordinator {
         tokens.issued_parents.clear();
     }
 
-    /// 为并发 `mesh_team_spawn_child` 预留运行槽位（按运行中子会话与在途 spawn 去重并集计数，防止并发击穿并发上限）。
+    /// 为并发派发（`spawn_child` / `send_to_child` / 代答提问）串行检查并预留运行槽位，
+    /// 按运行中子会话与在途槽位去重并集计数，消除 TOCTOU 击穿并发上限。
     pub(super) async fn reserve_spawn_slot(
         self: &Arc<Self>,
         parent_id: &str,
         child_id: &str,
     ) -> Result<SpawnReservation, String> {
-        let running = self
-            .sessions
-            .running_child_ids(parent_id)
-            .await
-            .map_err(|err| err.to_string())?;
-        let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
-        let entry = inflight.entry(parent_id.to_owned()).or_default();
-        let active_count = entry
-            .iter()
-            .map(String::as_str)
-            .chain(running.iter().map(String::as_str))
-            .collect::<HashSet<_>>()
-            .len();
-        if active_count >= SessionManager::MAX_RUNNING_CHILDREN {
-            if entry.is_empty() {
-                inflight.remove(parent_id);
+        let lock = self.spawn_locks.get_or_create(parent_id);
+        let result = {
+            let _guard = lock.lock().await;
+            let running = self
+                .sessions
+                .running_child_ids(parent_id)
+                .await
+                .map_err(|err| err.to_string())?;
+            let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
+            let entry = inflight.entry(parent_id.to_owned()).or_default();
+            let already_counted =
+                entry.contains(child_id) || running.iter().any(|id| id == child_id);
+            let active_count = entry
+                .iter()
+                .map(String::as_str)
+                .chain(running.iter().map(String::as_str))
+                .collect::<HashSet<_>>()
+                .len();
+            if !already_counted && active_count >= SessionManager::MAX_RUNNING_CHILDREN {
+                if entry.is_empty() {
+                    inflight.remove(parent_id);
+                }
+                Err(format!(
+                    "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
+                    SessionManager::MAX_RUNNING_CHILDREN
+                ))
+            } else {
+                entry.insert(child_id.to_owned());
+                Ok(SpawnReservation {
+                    coord: Arc::clone(self),
+                    parent_id: parent_id.to_owned(),
+                    child_id: child_id.to_owned(),
+                })
             }
-            return Err(format!(
-                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
-                SessionManager::MAX_RUNNING_CHILDREN
-            ));
-        }
-        entry.insert(child_id.to_owned());
-        drop(inflight);
-        Ok(SpawnReservation {
-            coord: Arc::clone(self),
-            parent_id: parent_id.to_owned(),
-            child_id: child_id.to_owned(),
-        })
+        };
+        drop(lock);
+        self.spawn_locks.prune(parent_id);
+        result
     }
 
     pub(super) async fn try_arm_escalation(&self, key: QuestionKey) -> bool {
@@ -433,6 +459,28 @@ impl TeamCoordinator {
             .lock()
             .await
             .retain(|(cid, _, _)| cid != child_id);
+    }
+
+    /// 仅清理指定子会话已不再活跃的去重键，保留仍存活的 `deferred` 提问记录以避免重复唤醒与重挂超时器。
+    pub(super) async fn prune_notified_for_child(&self, child_id: &str) {
+        let prev_keys: HashSet<QuestionKey> = self
+            .snapshot_question_keys()
+            .await
+            .into_iter()
+            .filter(|(cid, _, _)| cid == child_id)
+            .collect();
+        if prev_keys.is_empty() {
+            return;
+        }
+        let active: HashSet<QuestionKey> = self
+            .sessions
+            .list_collab_pending_questions(None)
+            .await
+            .into_iter()
+            .filter(|q| q.child_id == child_id)
+            .map(|q| (q.child_id, q.request_id, q.created_at))
+            .collect();
+        self.retain_notified_questions(&prev_keys, &active).await;
     }
 
     pub(super) async fn remove_notified_question(&self, child_id: &str, request_id: &str) {
@@ -500,7 +548,7 @@ impl TeamCoordinator {
 
 impl Drop for TeamCoordinator {
     fn drop(&mut self) {
-        self.cleanup_all_tokens();
+        self.shutdown();
     }
 }
 
