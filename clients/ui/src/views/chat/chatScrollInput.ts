@@ -181,6 +181,7 @@ export function bindChatScrollInput(
   const releaseFocus = handlers.releaseFocus;
   let expandWasStick: boolean | null = null;
   let expandedFromStick = new WeakSet<HTMLElement>();
+  let touchMovedVertically = false;
 
   const cancelCollapseRaf = () => {
     if (s.collapseRaf !== null) {
@@ -242,6 +243,7 @@ export function bindChatScrollInput(
     s.touchY = e.touches?.[0]?.clientY ?? null;
     s.touchStartTop = el.scrollTop;
     s.topPullFired = false;
+    touchMovedVertically = false;
     abortJump();
   };
   const onTouchMove = (e: TouchEvent) => {
@@ -259,6 +261,7 @@ export function bindChatScrollInput(
     const dx =
       s.touchX !== null && typeof touch?.clientX === "number" ? touch.clientX - s.touchX : 0;
     const verticalDown = dy > 12 && dy > Math.abs(dx) * 1.2;
+    if (dy > 4 && dy > Math.abs(dx)) touchMovedVertically = true;
     // 仅垂直向下拖动超阈值且非嵌套子滚动时释放贴底，避免横向滑宽表/代码块误断跟底。
     if (verticalDown && el.scrollTop > 0 && !hasScrollableUpAncestor(e.target, el)) {
       s.touch = "scrolled";
@@ -277,26 +280,33 @@ export function bindChatScrollInput(
   };
   const onTouchEnd = () => {
     const startTop = s.touchStartTop;
+    const movedFinger = touchMovedVertically;
+    touchMovedVertically = false;
     s.touchX = null;
     s.touchY = null;
     s.touchStartTop = null;
     s.topPullFired = false;
     if (s.touch === "idle") return;
-    // 若触摸结束时滚动位置已明显上移（如快速甩动尚未超过 12px 阈值），松手绝不反手钉底打断惯性。
-    const movedUp = startTop !== null && el.scrollTop < startTop - 2;
-    if (movedUp) {
-      s.touch = "idle";
+    const deferred = s.touch === "deferred" && s.stick;
+    const scrolled = s.touch === "scrolled";
+    s.touch = "idle";
+    if (deferred) {
+      // 按住阅读期间若流式已把底部拉开超过 2 倍贴底容差，柔和释放贴底并提示新消息，绝不因虚拟垫片微漂误吞胶囊。
+      if (distBottom(el) > BOTTOM_EPSILON * 2) {
+        handlers.onTouchDeferredRelease(el);
+      } else {
+        handlers.followBottom(el);
+      }
+      return;
+    }
+    if (scrolled) {
       unlockStick();
       return;
     }
-    const deferred = s.touch === "deferred" && s.stick;
-    s.touch = "idle";
-    if (!deferred) return;
-    // 按住阅读期间若流式已把底部拉开超过 2 倍贴底容差，柔和释放贴底并提示新消息，避免突兀拽底。
-    if (distBottom(el) > BOTTOM_EPSILON * 2) {
-      handlers.onTouchDeferredRelease(el);
-    } else {
-      handlers.followBottom(el);
+    // 仅在检测到手指真实向下拖动或明显惯性上甩时释放贴底，避免虚拟垫片微漂误判为上滑甩动。
+    const movedUp = startTop !== null && el.scrollTop < startTop - (movedFinger ? 2 : 24);
+    if (movedUp) {
+      unlockStick();
     }
   };
   // 切后台或失焦可能吞掉 touchend，及时复位触控态避免贴底跟随永久挂起。

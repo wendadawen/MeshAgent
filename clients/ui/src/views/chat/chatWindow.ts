@@ -2,11 +2,30 @@
 
 import type { NotifyKind } from "../../bridge/interface";
 import type { Entry } from "../../state/types";
+import {
+  alignToViewportAnchor,
+  ANCHOR_BOTTOM_GAP,
+  ANCHOR_TOP_GAP,
+  captureViewportAnchor,
+  entryNodes,
+  findEntryNode,
+  findSearchHitRect,
+  type ViewportAnchor,
+} from "./chatViewportAnchor";
+
+export {
+  alignToViewportAnchor,
+  ANCHOR_BOTTOM_GAP,
+  ANCHOR_TOP_GAP,
+  captureViewportAnchor,
+  entryNodes,
+  findEntryNode,
+  findSearchHitRect,
+  type ViewportAnchor,
+};
 
 export const CHAT_VIRTUAL_THRESHOLD = 24;
 export const BOTTOM_EPSILON = 36;
-export const ANCHOR_TOP_GAP = 24;
-export const ANCHOR_BOTTOM_GAP = 32;
 const WIDE_OVERSCAN_PX = 900;
 const NARROW_MIN_OVERSCAN_PX = 480;
 const MAX_HEIGHT_CACHE = 2000;
@@ -132,18 +151,12 @@ export interface ChatScrollOptions {
   memoryKey?: string;
   activeMatchKey?: string | null;
   activeMatchPartId?: string | null;
+  activeMatchQuery?: string;
   searchNavTick?: number;
   notificationTarget?: ScrollNotificationTarget | null;
   onLoadEarlier: () => void;
   onNotificationTargetApplied?: (id: number) => void;
   onUserInteract?: () => void;
-}
-
-interface ViewportAnchor {
-  key: string;
-  /** 锚点节点在滚动内容坐标系中的顶边位置：(node.top - box.top) + box.scrollTop。
-   * 用户自由滚动时该坐标严格不变，仅在节点上方发生真实布局位移时改变，彻底杜绝惯性滑动被旧锚点拽回。 */
-  docTop: number;
 }
 
 const escAttr = (v: string) =>
@@ -197,17 +210,6 @@ export function findFocusIndex(
 
 export const distBottom = (el: HTMLDivElement) => el.scrollHeight - el.scrollTop - el.clientHeight;
 
-export const entryNodes = (flowEl: HTMLDivElement) =>
-  Array.from(flowEl.children).filter(
-    (c): c is HTMLElement => c instanceof HTMLElement && Boolean(c.dataset.entryKey),
-  );
-
-/** 按 data-entry-key 在消息流中精确查找已挂载条目节点，避免各模块重复拼接选择器。 */
-export function findEntryNode(flowEl: HTMLDivElement | null, key: string): HTMLElement | null {
-  if (!flowEl || !key) return null;
-  return flowEl.querySelector<HTMLElement>(`[data-entry-key="${escAttr(key)}"]`);
-}
-
 function buildOffsets(entries: readonly Entry[], heights: ReadonlyMap<string, number>) {
   const offsets = new Array<number>(entries.length);
   let y = 0;
@@ -233,8 +235,9 @@ export function computeChatWindow(
   if (n <= CHAT_VIRTUAL_THRESHOLD) {
     return { start: 0, end: n - 1, topPx: 0, bottomPx: 0 };
   }
-  // 尚未测到容器时估算一屏，不能让缓存历史全量挂载。
-  const effectiveVh = viewHeight > 0 ? viewHeight : 800;
+  // 尚未测到容器或入参异常（NaN/Infinity）时安全兜底，避免窗口坍缩为 [0, 0]。
+  const effectiveVh = Number.isFinite(viewHeight) && viewHeight > 0 ? viewHeight : 800;
+  const safeScrollTop = Number.isFinite(scrollTop) ? scrollTop : 0;
   const overscan = getOverscanPx(effectiveVh, Boolean(opts?.narrow));
   const { offsets, total } = opts?.offsets ?? buildOffsets(entries, heights);
   const hAt = (i: number) => entryHeight(entries[i]!, heights);
@@ -245,7 +248,7 @@ export function computeChatWindow(
     end = Math.min(n - 1, focusIndex + 16);
   } else {
     const maxTop = Math.max(0, total - effectiveVh);
-    const effectiveTop = anchorTail ? maxTop : Math.min(maxTop, Math.max(0, scrollTop));
+    const effectiveTop = anchorTail ? maxTop : Math.min(maxTop, Math.max(0, safeScrollTop));
     const minTop = Math.max(0, effectiveTop - overscan);
     const maxBottom = anchorTail ? total : effectiveTop + effectiveVh + overscan;
     start = binaryFindStart(offsets, entries, heights, minTop);
@@ -309,22 +312,36 @@ export function resolveChatWindow(params: {
     return { start: 0, end: n - 1, topPx: 0, bottomPx: 0 };
   }
   const table = offsets ?? buildOffsets(entries, heights);
+  const safeWinTop = Number.isFinite(params.winTop) ? params.winTop : 0;
+  const safeLiveScrollTop = Number.isFinite(params.liveScrollTop) ? params.liveScrollTop : 0;
   if (!params.freeReading) {
-    return computeChatWindow(entries, heights, params.winTop, viewHeight, anchorTail, windowFocus, {
+    return computeChatWindow(entries, heights, safeWinTop, viewHeight, anchorTail, windowFocus, {
       narrow,
       offsets: table,
     });
   }
   const { prevRange, anchorIndex } = params;
-  const prevValid =
+  const effectiveVh = Number.isFinite(viewHeight) && viewHeight > 0 ? viewHeight : 800;
+  const prevInBounds =
     params.prevVirtualized &&
     prevRange.start >= 0 &&
     prevRange.start <= prevRange.end &&
-    prevRange.end < n &&
-    (anchorIndex < 0 || (anchorIndex >= prevRange.start && anchorIndex <= prevRange.end));
+    prevRange.end < n;
+  const prevMountedTop = prevInBounds ? (table.offsets[prevRange.start] ?? 0) : 0;
+  const prevEndEntry = prevInBounds ? entries[prevRange.end] : undefined;
+  const prevMountedBot = prevInBounds
+    ? (table.offsets[prevRange.end] ?? 0) + (prevEndEntry ? entryHeight(prevEndEntry, heights) : 0)
+    : 0;
+  const liveInsidePrev =
+    safeLiveScrollTop + effectiveVh > prevMountedTop && safeLiveScrollTop < prevMountedBot;
+  // 锚点失效（anchorIndex < 0）时必须验证实时滚动位置仍落在旧窗口内，避免高 scrollTop 复用陈旧 [0..15] 窗口。
+  const prevValid =
+    prevInBounds &&
+    (anchorIndex >= 0
+      ? anchorIndex >= prevRange.start && anchorIndex <= prevRange.end
+      : liveInsidePrev);
   if (!params.winChanged && prevValid) {
     const wasAtTail = params.prevLen > 0 && prevRange.end >= params.prevLen - 1;
-    const effectiveVh = viewHeight > 0 ? viewHeight : 800;
     const overscan = getOverscanPx(effectiveVh, narrow);
     const tailGap = (table.offsets[n - 1] ?? 0) - (table.offsets[prevRange.end] ?? 0);
     // 原本贴着末尾时顺延包含少量新尾条，并锁定上方垫片高度防后台 heightsVersion 微抖。
@@ -333,19 +350,23 @@ export function resolveChatWindow(params: {
     return { ...next, topPx: prevRange.topPx };
   }
   // 自由阅读切窗或首次跨过虚拟化阈值时统一以实时滚动坐标为基准，避免任何滞后 winTop 甩偏视口。
-  const next = computeChatWindow(entries, heights, params.liveScrollTop, viewHeight, false, null, {
+  const next = computeChatWindow(entries, heights, safeLiveScrollTop, viewHeight, false, null, {
     narrow,
     offsets: table,
   });
+  const overscan = getOverscanPx(effectiveVh, narrow);
   if (anchorIndex >= 0 && anchorIndex < n && (anchorIndex < next.start || anchorIndex > next.end)) {
     const anchorTop = table.offsets[anchorIndex] ?? 0;
-    const centered = computeChatWindow(entries, heights, anchorTop, viewHeight, false, null, {
-      narrow,
-      offsets: table,
-    });
-    const start = Math.min(centered.start, anchorIndex);
-    const end = Math.max(centered.end, anchorIndex);
-    return buildRangeForBounds(start, end, entries, heights, table);
+    // 仅当锚点仍靠近当前视口（如高度微变触发小幅切窗）时才扩展保留，防止大幅跳滚与 reconcileVirtualLayout 乒乓死循环。
+    if (Math.abs(anchorTop - safeLiveScrollTop) <= effectiveVh + overscan) {
+      const centered = computeChatWindow(entries, heights, anchorTop, viewHeight, false, null, {
+        narrow,
+        offsets: table,
+      });
+      const start = Math.min(centered.start, anchorIndex);
+      const end = Math.max(centered.end, anchorIndex);
+      return buildRangeForBounds(start, end, entries, heights, table);
+    }
   }
   return next;
 }
@@ -384,66 +405,6 @@ export function measureEntryHeights(flowEl: HTMLDivElement, heights: Map<string,
     if (recordEntryHeight(heights, key, measured)) changed = true;
   }
   return changed;
-}
-
-/** 捕获当前视口最顶部的可见条目及其文档坐标系顶边位置，单节点只测一次 Rect。 */
-export function captureViewportAnchor(
-  scrollEl: HTMLDivElement,
-  flowEl: HTMLDivElement | null,
-): ViewportAnchor | null {
-  if (!flowEl) return null;
-  const items = entryNodes(flowEl);
-  if (items.length === 0) return null;
-  const boxRect = scrollEl.getBoundingClientRect();
-  const boxTop = boxRect.top;
-  const boxBottom = boxRect.height > 0 ? boxRect.bottom : boxTop + scrollEl.clientHeight;
-  const baseTop = scrollEl.scrollTop - boxTop;
-  for (const node of items) {
-    const rect = node.getBoundingClientRect();
-    if (rect.bottom > boxTop + 1) {
-      // 若所有已挂载节点都落在视口下方（如拖动滚动条跳进顶部垫片空白区），绝不捕获视口外远方节点。
-      if (boxBottom > boxTop && rect.top >= boxBottom) return null;
-      const key = node.dataset.entryKey;
-      if (!key) continue;
-      return { key, docTop: rect.top + baseTop };
-    }
-  }
-  return null;
-}
-
-/** 仅按文档坐标系纯布局位移回补 scrollTop（与用户并发惯性滚动严格解耦），消除虚拟切窗、图片加载与翻页跳动。 */
-export function alignToViewportAnchor(
-  scrollEl: HTMLDivElement,
-  flowEl: HTMLDivElement | null,
-  anchor: ViewportAnchor | null,
-  prevScrollTop?: number,
-): boolean | null {
-  // null 表示找不到锚点；false 表示节点上方无布局位移，无需改动 scrollTop。
-  if (!flowEl || !anchor) return null;
-  const node = findEntryNode(flowEl, anchor.key);
-  if (!node) return null;
-  const boxTop = scrollEl.getBoundingClientRect().top;
-  const curTop = scrollEl.scrollTop;
-  const nextDocTop = node.getBoundingClientRect().top - boxTop + curTop;
-  const drift = nextDocTop - anchor.docTop;
-  anchor.docTop = nextDocTop;
-  if (Math.abs(drift) < 1) return false;
-  // 若总高骤减导致浏览器先把 scrollTop 被动夹到新底边，必须以夹前位置为基线回补，避免双倍扣减甩飞视口。
-  const hasMetrics = scrollEl.scrollHeight > 0 && scrollEl.clientHeight > 0;
-  const maxTop = hasMetrics
-    ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
-    : Number.POSITIVE_INFINITY;
-  const clampedByShrink =
-    hasMetrics &&
-    prevScrollTop !== undefined &&
-    prevScrollTop > maxTop + 1 &&
-    curTop < prevScrollTop &&
-    Math.abs(curTop - maxTop) <= 2;
-  const baseTop = clampedByShrink ? prevScrollTop : curTop;
-  const targetTop = Math.max(0, Math.min(maxTop, baseTop + drift));
-  if (Math.abs(targetTop - curTop) < 1) return false;
-  scrollEl.scrollTop = targetTop;
-  return true;
 }
 
 export interface PrependAnchorCandidate {
@@ -584,6 +545,8 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     appliedWinEpoch: 0,
     appliedVirtualized: false,
     appliedLen: count,
+    reconcileLastSig: null as string | null,
+    reconcileStreak: 0,
   };
 }
 

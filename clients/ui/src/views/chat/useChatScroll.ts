@@ -355,7 +355,11 @@ export function useChatScroll(options: ChatScrollOptions) {
   useLayoutEffect(() => {
     if (notificationTarget) return;
     if (!activeMatchKey || !matchFocusKey) {
-      if (s.lastMatchKey) setWin((w) => (w.released ? { ...w, released: null } : w));
+      if (s.lastMatchKey) {
+        s.reconcileStreak = 0;
+        s.reconcileLastSig = null;
+        setWin((w) => (w.released ? { ...w, released: null } : w));
+      }
       s.lastMatchKey = null;
       return;
     }
@@ -414,6 +418,8 @@ export function useChatScroll(options: ChatScrollOptions) {
       s.lastScrollTop = 0;
       s.programmaticTop = null;
       s.lastAutoFillKey = null;
+      s.reconcileStreak = 0;
+      s.reconcileLastSig = null;
       s.offsetCache.length = -1;
       setPill("none");
       return;

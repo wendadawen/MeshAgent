@@ -4,8 +4,6 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 import type { NotifyKind } from "../../bridge/interface";
 import {
   alignToViewportAnchor,
-  ANCHOR_BOTTOM_GAP,
-  ANCHOR_TOP_GAP,
   BOTTOM_EPSILON,
   capturePrependAnchor,
   captureViewportAnchor,
@@ -22,6 +20,11 @@ import {
   type ChatScrollState,
   type ChatWindowRange,
 } from "./chatWindow";
+import {
+  alignByPrependCandidates as runPrependCandidates,
+  computeNotificationAnchorOffset,
+  computeSearchMatchTop,
+} from "./chatViewportAnchor";
 import { canFollowBottom, needsWindowShift } from "./chatScrollObserver";
 import {
   AUTO_FILL_MARGIN,
@@ -194,24 +197,7 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     const boxRect = box.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     const viewH = boxRect.height > 0 ? boxRect.height : box.clientHeight;
-    let desiredOffset = viewH > 0 ? ANCHOR_TOP_GAP : 0;
-    if (viewH > 0 && (kind === "approval" || kind === "question")) {
-      // 待审批/待提问对齐至视口中下区域，保留上方 ~35% 上下文可见且避免卡片底边裁切。
-      const idealTop = Math.round(viewH * 0.35);
-      desiredOffset =
-        targetRect.height > 0
-          ? Math.max(
-              ANCHOR_TOP_GAP,
-              Math.min(idealTop, viewH - ANCHOR_BOTTOM_GAP - targetRect.height),
-            )
-          : idealTop;
-    } else if (viewH > 0 && kind === "failed") {
-      // 失败回合优先让错误区与重试按钮完整落入视口下半区可见。
-      desiredOffset =
-        targetRect.height > 0
-          ? Math.max(ANCHOR_TOP_GAP, viewH - ANCHOR_BOTTOM_GAP - targetRect.height)
-          : Math.round(viewH * 0.55);
-    }
+    const desiredOffset = computeNotificationAnchorOffset(viewH, targetRect.height, kind);
     const delta = targetRect.top - boxRect.top - desiredOffset;
     setProgrammaticScroll(box, box.scrollTop + delta);
     const distance = s.lastScrollH - s.lastScrollTop - s.lastClientH;
@@ -261,18 +247,9 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     suppressTopBriefly();
     const box = scrollRef.current;
     if (box) {
-      const boxRect = box.getBoundingClientRect();
-      const targetRect = hitNode.getBoundingClientRect();
-      if (boxRect.height > 0 && targetRect.height > 0) {
-        const anchorRect =
-          targetRect.height > boxRect.height * 0.75
-            ? (hitNode.querySelector<HTMLElement>("mark")?.getBoundingClientRect() ?? targetRect)
-            : targetRect;
-        const delta =
-          anchorRect.height > boxRect.height * 0.75
-            ? anchorRect.top - (boxRect.top + ANCHOR_TOP_GAP)
-            : anchorRect.top - boxRect.top - (boxRect.height - anchorRect.height) / 2;
-        setProgrammaticScroll(box, box.scrollTop + delta);
+      const nextTop = computeSearchMatchTop(box, hitNode, optsRef.current.activeMatchQuery);
+      if (nextTop !== null) {
+        setProgrammaticScroll(box, nextTop);
         const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
         s.stick = distance <= BOTTOM_EPSILON;
         s.viewAnchor = s.stick ? null : captureViewportAnchor(box, area);
@@ -331,20 +308,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     } else if (dist > 2 || (st < prevTop && !clampedByShrink)) {
       preClampTop = null;
     }
+    s.reconcileStreak = 0;
     const movingUp = st < prevTop && !clampedByShrink;
-    if (optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD && s.vh > 0) {
-      const tbl = getOffsets().offsets;
-      const mTop = tbl[s.range.start] ?? 0;
-      const endItem = optsRef.current.entries[s.range.end];
-      const mBot = (tbl[s.range.end] ?? 0) + (endItem ? entryHeight(endItem, s.heights) : 0);
-      if (st + ch < mTop || st > mBot) {
-        if (s.windowRaf !== null) {
-          window.cancelAnimationFrame(s.windowRaf);
-          s.windowRaf = null;
-        }
-        syncWindowTop(el, { captureAnchor: false, force: true });
-      }
-    }
     if (s.jumping) {
       if (dist < NEAR_BOTTOM || st >= s.jumpTarget - BOTTOM_EPSILON) {
         settleJump(el);
@@ -364,6 +329,21 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     } else if (st > prevTop && dist <= BOTTOM_EPSILON) {
       // 非贴底态仅在用户真实向下滚回底部时恢复吸底，绝不因下方回合折叠/输入舱收起被动夹底误锁贴底。
       s.stick = true;
+    }
+    // 跳出已挂载窗口时先更新 stick 并清空陈旧锚点，确保立即切窗直落目标位置而非首帧白屏或误回尾窗。
+    if (optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD && s.vh > 0) {
+      const tbl = getOffsets().offsets;
+      const mTop = tbl[s.range.start] ?? 0;
+      const endItem = optsRef.current.entries[s.range.end];
+      const mBot = (tbl[s.range.end] ?? 0) + (endItem ? entryHeight(endItem, s.heights) : 0);
+      if (st + ch < mTop || st > mBot) {
+        if (s.windowRaf !== null) {
+          window.cancelAnimationFrame(s.windowRaf);
+          s.windowRaf = null;
+        }
+        s.viewAnchor = null;
+        syncWindowTop(el, { captureAnchor: false, force: true });
+      }
     }
     if (wasStick && !s.stick) {
       s.viewAnchor = captureViewportAnchor(el, flowRef.current);
@@ -453,16 +433,24 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     narrow: boolean,
     spacerChanged: boolean,
   ) => {
+    // 触摸按住/滑动期间绝不强行改写 scrollTop，避免打断手指与惯性滚动。
+    if (s.touch !== "idle") {
+      if (s.stick && s.touch === "hold") s.touch = "deferred";
+      return;
+    }
     if (s.stick) {
       if (spacerChanged || distBottom(box) > 1) pinBottom(box);
+      s.reconcileStreak = 0;
+      s.reconcileLastSig = null;
       return;
     }
     const aligned = s.viewAnchor ? alignViewport(box) : null;
     const actualTop = Math.round(box.scrollTop);
+    s.lastScrollTop = box.scrollTop;
     if (aligned === null || spacerChanged) {
       s.viewAnchor = captureViewportAnchor(box, area);
     }
-    // 仅在丢锚露白或真实逼近已挂载边界时切窗，绝不在尾部来新消息时按滞后坐标强切视口。
+    const table = getOffsets();
     const outOfBuffer = needsWindowShift(
       range,
       optsRef.current.entries,
@@ -470,25 +458,39 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       actualTop,
       winVh,
       narrow,
-      getOffsets().offsets,
+      table.offsets,
     );
-    if ((aligned === null && Math.abs(actualTop - winTop) > 2) || outOfBuffer) {
-      if (!s.viewAnchor) s.viewAnchor = captureViewportAnchor(box, area);
-      const nextRange = outOfBuffer
-        ? computeChatWindow(optsRef.current.entries, s.heights, actualTop, winVh, false, null, {
-            narrow,
-            offsets: getOffsets(),
-          })
-        : range;
-      const rangeDiffers = outOfBuffer && !sameWindowIndices(nextRange, range);
-      setWin((w) =>
-        w.top === actualTop
-          ? rangeDiffers
-            ? { ...w, epoch: w.epoch + 1 }
-            : w
-          : { ...w, top: actualTop },
-      );
+    const needSync = (aligned === null && Math.abs(actualTop - winTop) > 2) || outOfBuffer;
+    if (!needSync) {
+      s.reconcileStreak = 0;
+      s.reconcileLastSig = null;
+      return;
     }
+    const nextRange = outOfBuffer
+      ? computeChatWindow(optsRef.current.entries, s.heights, actualTop, winVh, false, null, {
+          narrow,
+          offsets: table,
+        })
+      : range;
+    const rangeDiffers = outOfBuffer && !sameWindowIndices(nextRange, range);
+    if (!rangeDiffers && Math.abs(actualTop - winTop) <= 2) {
+      s.reconcileStreak = 0;
+      s.reconcileLastSig = null;
+      return;
+    }
+    // 同步布局重入收敛守卫：避免切窗与高度测量振荡触发 Maximum update depth exceeded。
+    const sig = `${actualTop}:${range.start}:${range.end}:${s.heightsVersion}:${winVh}`;
+    if (s.reconcileStreak >= 3 || (sig === s.reconcileLastSig && s.reconcileStreak >= 1)) return;
+    s.reconcileLastSig = sig;
+    s.reconcileStreak += 1;
+    if (rangeDiffers || !s.viewAnchor) s.viewAnchor = captureViewportAnchor(box, area);
+    setWin((w) =>
+      w.top === actualTop
+        ? rangeDiffers
+          ? { ...w, epoch: w.epoch + 1 }
+          : w
+        : { ...w, top: actualTop },
+    );
   };
 
   const restoreSavedPosition = (
@@ -516,21 +518,13 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
   };
 
   const alignByPrependCandidates = (el: HTMLDivElement) => {
-    const cands = s.pendingAnchor?.candidates;
-    if (!cands || cands.length === 0) return null;
     const prevTop = s.lastScrollTop;
-    for (const cand of cands) {
-      const candidateAnchor = { key: cand.key, docTop: cand.docTop };
-      const res = alignToViewportAnchor(el, flowRef.current, candidateAnchor, prevTop);
-      if (res !== null) {
-        if (res) {
-          s.programmaticTop = Math.abs(el.scrollTop - prevTop) >= 0.5 ? el.scrollTop : null;
-          syncMetrics(el);
-        }
-        return res;
-      }
+    const res = runPrependCandidates(el, flowRef.current, s.pendingAnchor?.candidates, prevTop);
+    if (res) {
+      s.programmaticTop = Math.abs(el.scrollTop - prevTop) >= 0.5 ? el.scrollTop : null;
+      syncMetrics(el);
     }
-    return null;
+    return res;
   };
 
   const compensatePrepend = (el: HTMLDivElement, addedCount: number, winVh: number) => {
