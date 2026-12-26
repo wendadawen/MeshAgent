@@ -250,6 +250,82 @@ pub(crate) fn normalize_lstart<'a>(tokens: impl IntoIterator<Item = &'a str>) ->
     (!out.is_empty()).then_some(out)
 }
 
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn parse_cpu_tenths(raw: &str) -> Option<u32> {
+    if raw.is_empty() || raw.starts_with('+') {
+        return None;
+    }
+    let v: f64 = raw.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let scaled = (v * 10.0).round();
+    if !scaled.is_finite() || scaled > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(scaled as u32)
+}
+
+fn is_valid_lstart(tokens: &[&str]) -> bool {
+    if tokens.len() != 5 {
+        return false;
+    }
+    let valid_dow = matches!(
+        tokens[0],
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    );
+    let valid_mon = matches!(
+        tokens[1],
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    );
+    let valid_day = parse_ascii_u32(tokens[2]).is_some_and(|d| (1..=31).contains(&d));
+    let time_bytes = tokens[3].as_bytes();
+    let valid_time = time_bytes.len() == 8
+        && time_bytes[2] == b':'
+        && time_bytes[5] == b':'
+        && parse_ascii_u32(&tokens[3][0..2]).is_some_and(|h| h <= 23)
+        && parse_ascii_u32(&tokens[3][3..5]).is_some_and(|m| m <= 59)
+        && parse_ascii_u32(&tokens[3][6..8]).is_some_and(|s| s <= 60);
+    let valid_year = tokens[4].len() == 4 && parse_ascii_u32(tokens[4]).is_some();
+    valid_dow && valid_mon && valid_day && valid_time && valid_year
+}
+
+fn looks_like_signed_number(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_ps_row(trimmed: &str) -> bool {
+    let fields = split_first_n(trimmed, 12);
+    fields.len() >= 11
+        && ((looks_like_signed_number(fields[0])
+            && looks_like_signed_number(fields[1])
+            && looks_like_signed_number(fields[2]))
+            || is_valid_lstart(&fields[6..11]))
+}
+
 #[cfg(any(unix, test))]
 fn is_zombie_stat(stat: &str) -> bool {
     stat.starts_with('Z')
@@ -258,12 +334,12 @@ fn is_zombie_stat(stat: &str) -> bool {
 #[cfg(any(unix, test))]
 fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
     let mut fields = line.split_ascii_whitespace();
-    let pid: u32 = fields.next()?.parse().ok()?;
+    let pid = parse_ascii_u32(fields.next()?)?;
     if !is_valid_user_pid(pid) {
         return None;
     }
-    let ppid: u32 = fields.next()?.parse().ok()?;
-    let pgid: u32 = fields.next()?.parse().ok()?;
+    let ppid = parse_ascii_u32(fields.next()?).filter(|&p| p <= i32::MAX as u32)?;
+    let pgid = parse_ascii_u32(fields.next()?).filter(|&p| p <= i32::MAX as u32)?;
     let zombie = if has_stat {
         is_zombie_stat(fields.next()?)
     } else {
@@ -282,9 +358,9 @@ fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
 /// 解析 `ps -o pgid=,stat=,lstart=` 单行输出为 `(pgid, zombie, normalized_lstart)`。
 #[cfg(any(unix, test))]
 pub(crate) fn parse_single_identity_record(text: &str) -> Option<(u32, bool, String)> {
-    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    let line = text.lines().find(|l| !l.trim_ascii().is_empty())?;
     let mut parts = line.split_ascii_whitespace();
-    let pgid: u32 = parts.next()?.parse().ok()?;
+    let pgid = parse_ascii_u32(parts.next()?).filter(|&p| p <= i32::MAX as u32)?;
     let stat = parts.next()?;
     let zombie = is_zombie_stat(stat);
     let started = normalize_lstart(parts)?;
@@ -298,53 +374,65 @@ fn parse_single_identity_with_stat(text: &str) -> Option<(u32, String)> {
     (!zombie).then_some((pgid, started))
 }
 
+/// 解析单条 `ps -ww -eo pid=,ppid=,pgid=,%cpu=,rss=,etime=,lstart=,command=` 行。
+fn parse_snapshot_row(trimmed: &str) -> Option<ProcessSnapshot> {
+    // 前 6 列：pid, ppid, pgid, %cpu, rss, etime；接着 5 词 lstart；剩余为完整 command。
+    let fields = split_first_n(trimmed, 12);
+    if fields.len() < 12 {
+        return None;
+    }
+    let pid = parse_ascii_u32(fields[0]).filter(|&p| is_valid_user_pid(p))?;
+    let ppid = parse_ascii_u32(fields[1]).filter(|&p| p <= i32::MAX as u32)?;
+    let pgid = parse_ascii_u32(fields[2]).filter(|&p| p <= i32::MAX as u32)?;
+    let cpu_tenths = parse_cpu_tenths(fields[3])?;
+    let rss_kib = parse_ascii_u64(fields[4])?;
+    let memory_bytes = rss_kib.checked_mul(1024)?;
+    let elapsed = fields[5].to_owned();
+    if !is_valid_lstart(&fields[6..11]) {
+        return None;
+    }
+    let started = normalize_lstart(fields[6..11].iter().copied())?;
+    let command = fields[11].to_owned();
+    Some(ProcessSnapshot {
+        pid,
+        ppid,
+        pgid,
+        started,
+        cpu_tenths,
+        memory_bytes,
+        elapsed,
+        command,
+    })
+}
+
 /// 解析 `ps -ww -eo pid=,ppid=,pgid=,%cpu=,rss=,etime=,lstart=,command=` 输出。
-/// 在 `LC_ALL=C` + `TZ=UTC` 下 `lstart` 固定为 5 个空白分隔词（如 `Mon Dec 14 19:32:17 2026`）。
+/// 在 `LC_ALL=C` + `TZ=UTC` 下 `lstart` 固定为 5 个 ASCII 空白分隔词（如 `Mon Dec 14 19:32:17 2026`）。
 pub fn parse_process_snapshot(stdout: &str) -> Vec<ProcessSnapshot> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
+    let mut out: Vec<ProcessSnapshot> = Vec::new();
+    let mut seen_pids = HashSet::new();
+    let mut can_continue = false;
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        // 前 6 列：pid, ppid, pgid, %cpu, rss, etime；接着 5 词 lstart；剩余为完整 command。
-        let fields = split_first_n(trimmed, 12);
-        if fields.len() < 12 {
+        if let Some(snapshot) = parse_snapshot_row(trimmed) {
+            if seen_pids.insert(snapshot.pid) {
+                out.push(snapshot);
+                can_continue = true;
+            } else {
+                can_continue = false;
+            }
             continue;
         }
-        let Ok(pid) = fields[0].parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 {
-            continue;
+        if can_continue && !looks_like_ps_row(trimmed) {
+            if let Some(prev) = out.last_mut() {
+                prev.command.push('\n');
+                prev.command.push_str(raw_line);
+            }
+        } else {
+            can_continue = false;
         }
-        let Ok(ppid) = fields[1].parse::<u32>() else {
-            continue;
-        };
-        let Ok(pgid) = fields[2].parse::<u32>() else {
-            continue;
-        };
-        let cpu_tenths = fields[3]
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v.max(0.0) * 10.0).round() as u32)
-            .unwrap_or(0);
-        let rss_kib = fields[4].parse::<u64>().unwrap_or(0);
-        let elapsed = fields[5].to_owned();
-        let Some(started) = normalize_lstart(fields[6..11].iter().copied()) else {
-            continue;
-        };
-        let command = fields[11].to_owned();
-        out.push(ProcessSnapshot {
-            pid,
-            ppid,
-            pgid,
-            started,
-            cpu_tenths,
-            memory_bytes: rss_kib.saturating_mul(1024),
-            elapsed,
-            command,
-        });
     }
     out
 }
@@ -352,7 +440,7 @@ pub fn parse_process_snapshot(stdout: &str) -> Vec<ProcessSnapshot> {
 fn split_first_n(mut s: &str, count: usize) -> Vec<&str> {
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
-        s = s.trim_start();
+        s = s.trim_ascii_start();
         if s.is_empty() {
             break;
         }
@@ -375,128 +463,5 @@ fn split_first_n(mut s: &str, count: usize) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_single_identity_normalizes_whitespace_and_filters_zombies() {
-        let out = "  4242 S+   Mon Dec  5 19:32:17 2026\n";
-        assert_eq!(
-            parse_single_identity_with_stat(out),
-            Some((4242, "Mon Dec 5 19:32:17 2026".to_owned()))
-        );
-        for zombie in [
-            "4242 Z    Mon Dec  5 19:32:17 2026\n",
-            "4242 Z+   Mon Dec  5 19:32:17 2026\n",
-            "4242 Zs   Mon Dec  5 19:32:17 2026\n",
-        ] {
-            assert_eq!(parse_single_identity_with_stat(zombie), None);
-        }
-        assert_eq!(parse_single_identity_with_stat(""), None);
-        assert_eq!(parse_single_identity_with_stat("4242 S\n"), None);
-    }
-
-    #[test]
-    fn parse_process_snapshot_preserves_lstart_and_spaces_in_command() {
-        let sample = "  1234     1  1234   1.5  20480  02:15 Sat Dec  5 13:34:05 2026   node /Users/me/My App/server.js --port 3000\n  1235  1234  1234  12.4   4096  00:10 Sat Dec  5 13:35:00 2026 cargo test --lib\n";
-        let parsed = parse_process_snapshot(sample);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].pid, 1234);
-        assert_eq!(parsed[0].ppid, 1);
-        assert_eq!(parsed[0].pgid, 1234);
-        assert_eq!(parsed[0].cpu_tenths, 15);
-        assert_eq!(parsed[0].memory_bytes, 20480 * 1024);
-        assert_eq!(parsed[0].elapsed, "02:15");
-        assert_eq!(parsed[0].started, "Sat Dec 5 13:34:05 2026");
-        assert_eq!(
-            parsed[0].command,
-            "node /Users/me/My App/server.js --port 3000"
-        );
-        assert_eq!(parsed[1].pid, 1235);
-        assert_eq!(parsed[1].ppid, 1234);
-        assert_eq!(parsed[1].started, "Sat Dec 5 13:35:00 2026");
-    }
-
-    #[test]
-    fn reject_system_and_overflow_pids_for_signals() {
-        assert!(kill_pid(0, ProcessSignal::Term).is_err());
-        assert!(kill_pid(1, ProcessSignal::Term).is_err());
-        assert!(kill_group(0, ProcessSignal::Kill).is_err());
-        assert!(kill_group(1, ProcessSignal::Kill).is_err());
-        assert!(kill_pid(u32::MAX, ProcessSignal::Term).is_err());
-        assert!(kill_group(u32::MAX, ProcessSignal::Kill).is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn process_identity_and_is_same_group_return_empty_for_unreaped_zombie()
-    -> Result<(), String> {
-        use std::path::Path;
-        use std::process::Stdio;
-        use std::time::Duration;
-
-        // 拉起独立进程组子进程并立即退出但不 wait，制造真实未回收僵尸态。
-        let mut child = crate::agent_command(Path::new("/bin/sh"), Path::new("."))
-            .args(["-c", "exit 0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("启动僵尸测试子进程失败: {e}"))?;
-        let pid = child.id().ok_or("缺少测试子进程 PID")?;
-
-        // 等待内核将子进程切换为 Z 僵尸态（不调用 child.wait() 保持未回收）。
-        let became_zombie = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let raw = query_ps(&["-o", "stat=", "-p", &pid.to_string()]).await;
-                if raw.as_deref().is_some_and(|s| is_zombie_stat(s.trim())) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(became_zombie.is_ok(), "等待子进程进入僵尸态超时");
-
-        assert_eq!(process_identity(pid).await, None);
-        assert_eq!(start_identity(pid).await, None);
-        assert!(!is_same_group(pid, "any-start").await);
-
-        let _ = child.wait().await;
-        Ok(())
-    }
-
-    #[test]
-    fn single_and_full_snapshots_share_identity() {
-        let raw = "4242 42 4242 1.0 4096 01:00 Mon Dec  5 19:32:17 2026 tool";
-        let all = parse_process_snapshot(raw);
-        let records = parse_process_records_with_stat(
-            "  1     0    1 Ss  Mon Dec  5 19:30:00 2026\n\
-              4242   42 4242 S+  Mon Dec  5 19:32:17 2026\n\
-              4243 4242 4242 Z+  Mon Dec  5 19:32:18 2026\n",
-        );
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].pid, 4242);
-        assert!(!records[0].zombie);
-        assert_eq!(records[0].started, all[0].started);
-        assert_eq!(records[1].pid, 4243);
-        assert!(records[1].zombie);
-        assert_eq!(
-            parse_single_identity_with_stat("4242 S+ Mon Dec 5 19:32:17 2026"),
-            Some((all[0].pgid, all[0].started.clone()))
-        );
-        assert_eq!(
-            collect_ancestors(4, |pid| Some(if pid == 4 { 3 } else { 4 })),
-            HashSet::from([3, 4])
-        );
-        assert_eq!(
-            process_depth(4, |pid| match pid {
-                4 => Some(3),
-                3 => Some(2),
-                2 => Some(1),
-                _ => None,
-            }),
-            2
-        );
-    }
-}
+#[path = "proc_ops_tests.rs"]
+mod tests;
