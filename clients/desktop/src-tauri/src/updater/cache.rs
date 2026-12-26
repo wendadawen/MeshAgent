@@ -23,6 +23,8 @@ pub(crate) struct CachedUpdateFile {
     pub(crate) sha256: [u8; 32],
 }
 
+const MAX_CACHE_VERSION_PREFIX: usize = 64;
+
 fn sanitize_version(version: &str) -> String {
     let clean: String = version
         .chars()
@@ -33,12 +35,17 @@ fn sanitize_version(version: &str) -> String {
                 '_'
             }
         })
+        .take(MAX_CACHE_VERSION_PREFIX)
         .collect();
-    if clean.is_empty() {
-        "latest".into()
-    } else {
-        clean
-    }
+    let prefix = if clean.is_empty() { "latest" } else { &clean };
+    // 拼接原始版本串摘要，同时保证文件名有界且不同版本绝不碰撞。
+    let digest = Sha256::digest(version.as_bytes());
+    let short_hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{short_hash}")
+}
+
+fn is_update_cache_file_name(name: &str) -> bool {
+    name.starts_with("mesh-update-") && name.ends_with(".bin")
 }
 
 /// 将更新包字节原子写入缓存目录并记录 SHA-256 摘要，返回落盘句柄（防御性拒绝空切片）。
@@ -123,23 +130,34 @@ pub(crate) fn cleanup_stale_update_cache(app: &AppHandle) {
 }
 
 fn cleanup_stale_files_in_dir(dir: &Path, keep_path: Option<&Path>, cutoff: SystemTime) {
+    // 禁止穿透目录符号链接，防止误删缓存目录之外的任意用户文件。
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_update_cache_file_name(name) {
             continue;
         }
+        let path = entry.path();
         if keep_path.is_some_and(|keep| keep == path) {
             continue;
         }
-        let is_stale = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|mtime| mtime <= cutoff);
-        if is_stale {
-            let _ = std::fs::remove_file(path);
+        // 使用 symlink_metadata 拒绝跟随文件软链，仅清理真实普通缓存文件。
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.modified().is_ok_and(|mtime| mtime <= cutoff) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -244,17 +262,76 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_version_is_bounded_and_collision_free() -> std::io::Result<()> {
+        let long_a = format!("1.0.0+{}", "a".repeat(300));
+        let long_b = format!("1.0.0+{}", "b".repeat(300));
+        let name_a = format!("mesh-update-{}.bin", sanitize_version(&long_a));
+        let name_b = format!("mesh-update-{}.bin", sanitize_version(&long_b));
+        assert!(name_a.len() <= 120 && name_b.len() <= 120);
+        assert!(is_update_cache_file_name(&name_a));
+        assert_ne!(name_a, name_b);
+
+        // 非单射替换字符（+ / _）不得产生同一缓存文件名。
+        let v_plus = sanitize_version("1.0.0+rc1");
+        let v_slash = sanitize_version("1.0.0/rc1");
+        let v_under = sanitize_version("1.0.0_rc1");
+        assert_ne!(v_plus, v_slash);
+        assert_ne!(v_plus, v_under);
+        assert_ne!(v_slash, v_under);
+        assert_ne!(sanitize_version(""), sanitize_version("latest"));
+
+        let dir = tempfile::tempdir()?;
+        let c1 = write_update_cache(dir.path(), &long_a, b"pkg-a")?;
+        let c2 = write_update_cache(dir.path(), &long_b, b"pkg-b")?;
+        assert_ne!(c1.path, c2.path);
+        assert_eq!(read_verified_update_cache(&c1), Some(b"pkg-a".to_vec()));
+        assert_eq!(read_verified_update_cache(&c2), Some(b"pkg-b".to_vec()));
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_stale_files_keeps_active_and_newer_files() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let stale = dir.path().join("mesh-update-0.7.0.bin");
         let active = dir.path().join("mesh-update-0.8.0.bin");
+        let unrelated = dir.path().join("notes.txt");
         std::fs::write(&stale, b"old")?;
         std::fs::write(&active, b"active")?;
+        std::fs::write(&unrelated, b"keep-me")?;
         let cutoff = SystemTime::now() + std::time::Duration::from_secs(60);
+
+        #[cfg(unix)]
+        let (outside_dir, outside_file, link_file, link_dir) = {
+            let outside_dir = tempfile::tempdir()?;
+            let outside_file = outside_dir.path().join("mesh-update-outside.bin");
+            std::fs::write(&outside_file, b"outside")?;
+            let link_file = dir.path().join("mesh-update-link.bin");
+            std::os::unix::fs::symlink(&outside_file, &link_file)?;
+            let link_dir = tempfile::tempdir()?.path().join("link-dir");
+            let _ = std::fs::remove_dir_all(&link_dir);
+            let link_parent = tempfile::tempdir()?;
+            let link_dir = link_parent.path().join("cache-link");
+            std::os::unix::fs::symlink(outside_dir.path(), &link_dir)?;
+            (
+                outside_dir,
+                outside_file,
+                link_file,
+                (link_parent, link_dir),
+            )
+        };
 
         cleanup_stale_files_in_dir(dir.path(), Some(&active), cutoff);
         assert!(!stale.exists(), "过期文件应被清理");
         assert!(active.exists(), "当前在途缓存必须保留");
+        assert!(unrelated.exists(), "非更新缓存用户文件不得被误删");
+        #[cfg(unix)]
+        {
+            assert!(outside_file.exists(), "不得穿透文件软链删除外部目标");
+            assert!(link_file.symlink_metadata().is_ok(), "不得删除软链项");
+            cleanup_stale_files_in_dir(&link_dir.1, None, cutoff);
+            assert!(outside_file.exists(), "不得穿透目录软链删除外部目标");
+            let _ = (outside_dir, link_dir.0);
+        }
 
         // 新于 cutoff 的文件不得被误删。
         let fresh = dir.path().join("mesh-update-0.9.0.bin");

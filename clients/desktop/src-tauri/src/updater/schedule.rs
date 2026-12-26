@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mesh_updater::{
     InstallRecord, InstallRecordOutcome, ProbeOutcome, UpdateStateDto,
@@ -39,10 +39,11 @@ const RESUME_THROTTLE_MS: u64 = 15 * 60 * 1000;
 /// 抢占后台静默任务等待其释放锁的最长超时。
 const PREEMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 后台调度器共享状态句柄。
+/// 后台调度器共享状态句柄（节流完全依赖单调时钟 `Instant`，免疫 NTP 墙钟回调冻结）。
 pub(crate) struct SchedulerHandle {
-    started_ms: u64,
-    last_check_ms: AtomicU64,
+    started_at: Instant,
+    /// 存储「距离 `started_at` 的毫秒数 + 1」，`0` 表示尚未完成过检查。
+    last_check_token: AtomicU64,
     resume_notify: Notify,
     silent_active: AtomicBool,
     silent_done: Notify,
@@ -50,16 +51,29 @@ pub(crate) struct SchedulerHandle {
 }
 
 impl SchedulerHandle {
-    fn new(started_ms: u64) -> Self {
+    fn new(started_at: Instant) -> Self {
         let (cancel_tx, _) = watch::channel(0_u64);
         Self {
-            started_ms,
-            last_check_ms: AtomicU64::new(0),
+            started_at,
+            last_check_token: AtomicU64::new(0),
             resume_notify: Notify::new(),
             silent_active: AtomicBool::new(false),
             silent_done: Notify::new(),
             cancel_tx,
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn record_checked(&self) {
+        let token = self.elapsed_ms().saturating_add(1);
+        self.last_check_token.store(token, Ordering::Relaxed);
+    }
+
+    fn has_checked(&self) -> bool {
+        self.last_check_token.load(Ordering::Relaxed) != 0
     }
 
     fn subscribe_cancel(&self) -> watch::Receiver<u64> {
@@ -129,18 +143,22 @@ pub(crate) fn decide_silent_action(
     SilentAction::Prefetch
 }
 
-/// 判断窗口恢复/唤醒事件是否应该触发一次节流后的后台检查。
-pub(crate) fn should_trigger_resume(now_ms: u64, last_check_ms: u64, started_ms: u64) -> bool {
+/// 判断窗口恢复/唤醒事件是否应该触发一次节流后的后台检查（入参均为单调相对毫秒）。
+pub(crate) fn should_trigger_resume(elapsed_ms: u64, last_check_token: u64) -> bool {
     let min_delay_ms = u64::try_from(INITIAL_CHECK_DELAY.as_millis()).unwrap_or(15_000);
-    if now_ms.saturating_sub(started_ms) < min_delay_ms {
+    if elapsed_ms < min_delay_ms {
         return false;
     }
-    last_check_ms == 0 || now_ms.saturating_sub(last_check_ms) >= RESUME_THROTTLE_MS
+    if last_check_token == 0 {
+        return true;
+    }
+    let last_elapsed_ms = last_check_token - 1;
+    elapsed_ms.saturating_sub(last_elapsed_ms) >= RESUME_THROTTLE_MS
 }
 
 /// 在桌面端 `setup()` 阶段同步核对启动期 `install_record`、异步恢复内嵌 Hub、清理旧缓存并启动后台静默更新调度。
 pub fn start_background_scheduler(app: AppHandle) {
-    let handle = Arc::new(SchedulerHandle::new(now_unix_ms()));
+    let handle = Arc::new(SchedulerHandle::new(Instant::now()));
     app.manage(Arc::clone(&handle));
 
     // 仅同步核对本地 JSON 安装记录，消除首屏拉取状态的竞态闪烁；
@@ -161,7 +179,7 @@ pub fn start_background_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(INITIAL_CHECK_DELAY).await;
         // 若冷启动期间前端已手动检查成功，跳过 15 秒重复检查。
-        if handle.last_check_ms.load(Ordering::Relaxed) == 0 {
+        if !handle.has_checked() {
             run_silent_check_and_prefetch(&app, &handle).await;
         }
 
@@ -173,9 +191,9 @@ pub fn start_background_scheduler(app: AppHandle) {
                     run_silent_check_and_prefetch(&app, &handle).await;
                 }
                 _ = handle.resume_notify.notified() => {
-                    let now = now_unix_ms();
-                    let last = handle.last_check_ms.load(Ordering::Relaxed);
-                    if should_trigger_resume(now, last, handle.started_ms) {
+                    let elapsed = handle.elapsed_ms();
+                    let last = handle.last_check_token.load(Ordering::Relaxed);
+                    if should_trigger_resume(elapsed, last) {
                         run_silent_check_and_prefetch(&app, &handle).await;
                     }
                 }
@@ -200,7 +218,7 @@ pub(crate) async fn acquire_manual_operation<'a>(
 /// 手动或后台检查成功后刷新节流时间戳（失败时不刷新，恢复网络后可立即重试）。
 pub(crate) fn mark_checked(app: &AppHandle) {
     if let Some(handle) = app.try_state::<Arc<SchedulerHandle>>() {
-        handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+        handle.record_checked();
     }
 }
 
@@ -284,12 +302,12 @@ async fn run_silent_check_and_prefetch(app: &AppHandle, handle: &SchedulerHandle
             release,
             winning_prefix,
         }) => {
-            handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+            handle.record_checked();
             (release, winning_prefix)
         }
         Ok(ProbeOutcome::UpToDate { official_error }) => {
             if official_error.is_none() {
-                handle.last_check_ms.store(now_unix_ms(), Ordering::Relaxed);
+                handle.record_checked();
             }
             return;
         }
@@ -449,25 +467,22 @@ mod tests {
     }
 
     #[test]
-    fn resume_trigger_enforces_initial_delay_and_throttle() {
-        let started = 1_000_000_u64;
-        assert!(!should_trigger_resume(started + 5_000, 0, started));
-        assert!(should_trigger_resume(started + 20_000, 0, started));
-        assert!(!should_trigger_resume(
-            started + 60_000,
-            started + 20_000,
-            started
-        ));
+    fn resume_trigger_enforces_initial_delay_and_monotonic_throttle() {
+        assert!(!should_trigger_resume(5_000, 0));
+        assert!(should_trigger_resume(20_000, 0));
+        // 即使检查恰好发生在 t=0，token=1 也与「从未检查(0)」区分开。
+        assert!(!should_trigger_resume(20_000, 1));
+        assert!(should_trigger_resume(RESUME_THROTTLE_MS, 1));
+        assert!(!should_trigger_resume(60_000, 20_000 + 1));
         assert!(should_trigger_resume(
-            started + 20_000 + RESUME_THROTTLE_MS,
-            started + 20_000,
-            started
+            20_000 + RESUME_THROTTLE_MS,
+            20_000 + 1
         ));
     }
 
     #[tokio::test]
     async fn preempt_silent_cancels_inflight_watcher_and_hands_over_bounded_lock() {
-        let handle = Arc::new(SchedulerHandle::new(0));
+        let handle = Arc::new(SchedulerHandle::new(Instant::now()));
         let core = Arc::new(UpdaterCore::<()>::default());
         let mut rx = handle.subscribe_cancel();
         let entered = Arc::new(Notify::new());
