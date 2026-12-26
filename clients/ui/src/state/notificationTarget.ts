@@ -88,6 +88,12 @@ export function clearNotificationTarget(hubId?: string) {
   }
 }
 
+/** 是否存在尚待落位消费的跨/同 Hub 通知定位目标（传入 hubId 时仅检查归属该 Hub 的目标）。 */
+export function hasPendingNotification(hubId?: string): boolean {
+  if (!pending) return false;
+  return !hubId || pending.target.hubId === hubId;
+}
+
 /** 对话滚动器消费完一次性定位目标后清除，避免重连或流式输出重放。 */
 export function consumeNotificationTarget(id: number) {
   if (useMesh.getState().notificationTarget?.id === id) {
@@ -200,7 +206,7 @@ function routeTarget(
 ): boolean {
   const state = useMesh.getState();
   if (pending && hasUserMovedAway(pending, state)) pending = null;
-  // 同一条点击仍在等待或尚未被对话视图消费时忽略重复触达；若已连上且会话已就绪则直接兜底消费，防止卡死。
+  // 同一条点击仍在等待或尚未被对话视图消费时忽略重复触达；若已连上则兜底消费，若已退回断开且非永久错误则允许重试切 Hub。
   if (sameTarget(pending?.target, target)) {
     const epoch = currentEpoch();
     if (
@@ -212,9 +218,31 @@ function routeTarget(
     ) {
       return resolvePendingOnCurrentHub(pending, true) !== null;
     }
+    if (pending && state.connection.state === "disconnected") {
+      if (
+        state.connection.reason !== null &&
+        isPermanentConnectError(state.connection.reason.code)
+      ) {
+        pending = null;
+        return false;
+      }
+      startSwitch(pending, connectHub, currentEpoch);
+      return true;
+    }
     return false;
   }
   if (sameTarget(state.notificationTarget, target)) {
+    // 用户在未消费定位目标时切去设置页或弹窗，再点同一通知时应带回对话视图而非死锁忽略。
+    if (state.mode !== "chat" || state.dialog !== null || state.lightbox !== null) {
+      useMesh.setState({
+        mode: "chat",
+        settingsPage: null,
+        narrowView: "chat",
+        dialog: null,
+        lightbox: null,
+      });
+      return true;
+    }
     return false;
   }
   if (!state.hubs.some((h) => h.hubId === target.hubId)) return false;

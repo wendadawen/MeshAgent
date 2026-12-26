@@ -74,6 +74,9 @@ async function runLocalHubLifecycle(
     if (!isCurrent()) return;
     useMesh.setState({ hubs: adopted });
     if (adopted[0] && !useMesh.getState().hubId) await connectHub(adopted[0].hubId);
+  } catch (err) {
+    if (isCurrent()) await refreshLocalHubStatus(b, isCurrent);
+    throw err;
   } finally {
     if (isCurrent()) useMesh.setState({ localHubBusy: false });
   }
@@ -102,7 +105,11 @@ export function restartLocalHubWith(
     while (Date.now() < deadline && isCurrent()) {
       const status = await b.localHubStatus();
       if (!isCurrent()) return;
-      if (!status.running) return;
+      if (!status.running) {
+        // 停服确认后立即同步 running=false，防止随后 startLocalHub 失败时 UI 隐藏「启动」恢复按钮。
+        useMesh.setState({ localHub: status });
+        return;
+      }
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
     }
     if (isCurrent()) {

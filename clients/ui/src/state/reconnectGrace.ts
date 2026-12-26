@@ -140,14 +140,21 @@ export async function awaitQuietReconnectAfterDisconnect(
   const cur = useMesh.getState();
   if (isQuietReconnecting(cur)) return waitForReconnectIfQuiet(isCurrent);
   if (cur.connection.state !== "connected") return false;
+  const startConnGen = cur.connection.connGen;
   const enteredQuiet = await waitForMeshState(
     isCurrent,
-    (s) =>
-      s.connection.state === "reconnecting"
-        ? s.reconnectGrace !== null
-        : s.connection.state !== "connected"
-          ? false
-          : null,
+    (s) => {
+      if (s.connection.state === "reconnecting") {
+        return s.reconnectGrace !== null;
+      }
+      if (s.connection.state === "connected") {
+        // 等待落位期间若已无感恢复到新 connGen，立即放行重试而不白等超时。
+        return s.connection.connGen !== undefined && s.connection.connGen !== startConnGen
+          ? true
+          : null;
+      }
+      return false;
+    },
     settleMs,
   );
   if (!enteredQuiet || !isCurrent()) return false;

@@ -27,15 +27,30 @@ export function registerBackHandler(
 
 /** 依次询问栈顶高优先级拦截器；若返回 true 表示已消费本次返回，false 表示已处于最顶层。 */
 export function dispatchBack(): boolean {
-  // 下拉选择器与弹出浮层位于弹窗之上，系统返回优先关闭它们，不能穿透到底层页面或弹窗。
-  if (
-    typeof document !== "undefined" &&
-    document.querySelector("[data-ss-pop], [data-mesh-popover]")
-  ) {
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    return true;
-  }
   const ordered = [...stack].sort((a, b) => b.priority - a.priority || b.id - a.id);
+  const hasModal = ordered.some((item) => item.priority >= BACK_PRIORITY.modal);
+  // 仅当浮层确实位于最顶层（无模态弹窗，或浮层位于模态弹窗内部/其后方 DOM 层）时才优先用 Escape 关闭浮层。
+  if (typeof document !== "undefined") {
+    const popovers = [...document.querySelectorAll("[data-ss-pop], [data-mesh-popover]")];
+    if (popovers.length > 0) {
+      let popoverOnTop = !hasModal;
+      if (hasModal) {
+        const dialogs = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')];
+        const topDialog = dialogs[dialogs.length - 1];
+        popoverOnTop = topDialog
+          ? popovers.some(
+              (pop) =>
+                topDialog.contains(pop) ||
+                Boolean(topDialog.compareDocumentPosition(pop) & Node.DOCUMENT_POSITION_FOLLOWING),
+            )
+          : popovers.some((pop) => pop.contains(document.activeElement));
+      }
+      if (popoverOnTop) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        return true;
+      }
+    }
+  }
   for (const item of ordered) {
     if (item.handler()) return true;
   }

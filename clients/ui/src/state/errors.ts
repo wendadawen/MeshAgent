@@ -41,17 +41,38 @@ export function unexpected(reply: Reply): ErrorPayload {
   return fail("unknown", `意外的返回：${reply.type}`);
 }
 
-/** 把任意异常归一为错误载荷；非协议错误按不认识的错误处理，原始信息放进 detail。 */
+function formatUnknownErrorDetail(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  if (typeof err === "object" && err !== null) {
+    const rec = err as Record<string, unknown>;
+    const detail = typeof rec.detail === "string" ? rec.detail.trim() : "";
+    const message = typeof rec.message === "string" ? rec.message.trim() : "";
+    const code = typeof rec.code === "string" ? rec.code.trim() : "";
+    if (detail)
+      return code && !Object.hasOwn(ERROR_MESSAGES, code) ? `${detail} (${code})` : detail;
+    if (message) return message;
+    if (code) return code;
+    try {
+      return JSON.stringify(err) ?? "未知错误";
+    } catch {
+      return "未知错误";
+    }
+  }
+  return err == null ? "" : String(err);
+}
+
+/** 把任意异常归一为错误载荷；非协议错误按不认识的错误处理，保留可读详情并避免无原型对象抛错。 */
 export function toError(err: unknown): ErrorPayload {
   if (isErrorPayload(err)) return err;
-  return fail("unknown", err instanceof Error ? err.message : String(err));
+  return fail("unknown", formatUnknownErrorDetail(err));
 }
 
 export function errorText(err: unknown): string {
   if (isLocalHostError(err) && typeof err.message === "string" && err.message.trim()) {
     return err.message.trim();
   }
-  return ERROR_MESSAGES[toError(err).code];
+  return ERROR_MESSAGES[toError(err).code] ?? ERROR_MESSAGES.unknown;
 }
 
 /** 文案后附原始说明（对话流里的错误直接展示，不需要展开）。 */

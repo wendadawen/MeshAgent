@@ -134,11 +134,11 @@ export async function loadCollabTurnEvents(
       const cur = s.collabTurnEvents[key];
       if (cur?.reqId !== reqId) return s;
       if (appendMode && cur.events.length > 0) {
-        // 加载更多或脏补齐失败时保留已加载页，不以整块失败文案覆写已有内容。
+        // 加载更多或脏补齐失败时保留已加载页，但必须保留 error 与 stale 状态以便界面展示错误并提供重试入口。
         return {
           collabTurnEvents: {
             ...s.collabTurnEvents,
-            [key]: { ...cur, loading: false, error: null },
+            [key]: { ...cur, loading: false, error: message, stale: cur.stale || staleAppend },
           },
         };
       }
