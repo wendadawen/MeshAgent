@@ -283,7 +283,11 @@ async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::
 
 fn validate_token_str(raw: &str, err_msg: &str) -> Result<String, String> {
     let token = raw.trim();
-    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == b'/' || b == 0x7f) {
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|b| b <= 0x20 || b == b'/' || b == b'?' || b == b'#' || b == 0x7f)
+    {
         return Err(err_msg.to_owned());
     }
     Ok(token.to_owned())
@@ -330,8 +334,8 @@ fn resolve_cdp_endpoint_with_token(cdp_endpoint: &str, token: &str) -> Result<St
     {
         return Err("需要带有效端口的本机回环 HTTP 代理地址".into());
     }
-    if !uri.path().trim_matches('/').is_empty() || uri.query().is_some() {
-        return Err("CDP 代理地址不得在 URL 命令行中携带路径令牌".into());
+    if !uri.path().trim_matches('/').is_empty() || uri.query().is_some() || endpoint.contains('#') {
+        return Err("CDP 代理地址不得在 URL 命令行中携带路径令牌或片段".into());
     }
     let clean = validate_token_str(token, "浏览器令牌文件内容无效")?;
     Ok(format!("http://{authority}/{clean}"))
@@ -474,5 +478,16 @@ mod tests {
         assert!(keep.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_and_token_reject_fragments_and_query_delimiters() {
+        assert!(resolve_cdp_endpoint_with_token("http://127.0.0.1:9222#frag", "tok").is_err());
+        assert!(resolve_cdp_endpoint_with_token("http://127.0.0.1:9222", "tok?a=1").is_err());
+        assert!(resolve_cdp_endpoint_with_token("http://127.0.0.1:9222", "tok#frag").is_err());
+        assert_eq!(
+            resolve_cdp_endpoint_with_token("http://127.0.0.1:9222", "good-tok").ok(),
+            Some("http://127.0.0.1:9222/good-tok".to_owned())
+        );
     }
 }

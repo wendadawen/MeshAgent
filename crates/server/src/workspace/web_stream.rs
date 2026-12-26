@@ -104,12 +104,17 @@ struct CdpStreamLoop<S> {
     last_refine_sent_at: Option<Instant>,
     first_frame_deadline: Instant,
     refine_deadline: Option<Instant>,
-    dialog_open: bool,
+    open_dialogs: u32,
     dialog_handled: bool,
+    active_file_chooser: Option<u64>,
     cur_url: String,
 }
 
 impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
+    fn dialog_open(&self) -> bool {
+        self.open_dialogs > 0
+    }
+
     fn new(sink: S, frames: Arc<WebFrames>, ctx: CdpLoopCtx) -> Self {
         let now = Instant::now();
         let vp = ctx.viewport.clamped();
@@ -140,15 +145,16 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             last_refine_sent_at: None,
             first_frame_deadline: now + FIRST_FRAME_STALL_TIMEOUT,
             refine_deadline: None,
-            dialog_open: false,
+            open_dialogs: 0,
             dialog_handled: false,
+            active_file_chooser: None,
             cur_url: String::new(),
         }
     }
 
     async fn trigger_refine_shot(&mut self) -> Option<CdpLoopExit> {
         self.refine_deadline = None;
-        if self.dialog_open {
+        if self.dialog_open() {
             return None;
         }
         let now = Instant::now();
@@ -204,7 +210,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     crate::workspace::web_dialog::parse_js_dialog_opening(&self.ctx.tab_id, p)
                 });
                 if let Some(ev) = parsed {
-                    self.dialog_open = true;
+                    self.open_dialogs = self.open_dialogs.saturating_add(1);
                     self.dialog_handled = false;
                     self.refine_deadline = None;
                     if self.ctx.interactive {
@@ -216,11 +222,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 return None;
             }
             Some("Page.javascriptDialogClosed") => {
-                let was_open = self.dialog_open;
-                self.dialog_open = false;
+                let was_open = self.dialog_open();
+                self.open_dialogs = self.open_dialogs.saturating_sub(1);
                 self.dialog_handled = false;
-                self.frames.clear_dialogs(self.ctx.generation);
-                if was_open {
+                if was_open && !self.dialog_open() {
+                    self.frames.clear_dialogs(self.ctx.generation);
                     let now = Instant::now();
                     if self.last_frame_at.is_none() {
                         self.first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
@@ -250,8 +256,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     .and_then(Value::as_str)
                     .is_none()
                 {
-                    self.dialog_open = false;
+                    self.open_dialogs = 0;
                     self.dialog_handled = false;
+                    self.active_file_chooser = None;
+                    self.consecutive_shot_errors = 0;
+                    self.first_shot_error_at = None;
                     self.frames.clear_dialogs(self.ctx.generation);
                     self.reset_view_transition(true, false);
                     self.nav_seq += 1;
@@ -280,7 +289,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
     }
 
     fn handle_unusable_shot(&mut self, reason: &str, bytes: usize) -> Option<CdpLoopExit> {
-        if self.dialog_open {
+        if self.dialog_open() {
             self.refine_deadline = None;
             return None;
         }
@@ -323,7 +332,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             self.refine_deadline = Some(Instant::now() + HI_RES_REFINE_DELAY);
         }
         if let Some(err) = val.get("error") {
-            if self.dialog_open {
+            if self.dialog_open() {
                 self.refine_deadline = None;
                 return None;
             }
@@ -336,11 +345,18 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 "CDP Page.captureScreenshot 失败"
             );
             let first_err = *self.first_shot_error_at.get_or_insert_with(Instant::now);
-            if self.consecutive_shot_errors >= 3
-                && self.last_frame_at.is_some()
-                && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
-            {
-                return Some(CdpLoopExit::FrameUnavailable);
+            if self.consecutive_shot_errors >= 3 {
+                if self.last_frame_at.is_none() && first_err.elapsed() >= FIRST_FRAME_STALL_TIMEOUT
+                {
+                    return Some(CdpLoopExit::FrameUnavailable);
+                }
+                if self.last_frame_at.is_some() {
+                    // 健康实况流静止补帧连续报错不应误杀整条推流，重置计数后退避重试。
+                    self.consecutive_shot_errors = 0;
+                    self.first_shot_error_at = None;
+                    self.refine_deadline = Some(Instant::now() + SHOT_GRACE);
+                    return None;
+                }
             }
             self.refine_deadline = Some(Instant::now() + Duration::from_millis(300));
             return None;
@@ -392,11 +408,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
 
     async fn handle_screencast_frame(&mut self, val: &mut Value) -> Option<CdpLoopExit> {
         let params = val.get_mut("params")?;
-        let sid_num = params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
-        if self
-            .send_cmd("Page.screencastFrameAck", json!({ "sessionId": sid_num }))
-            .await
-            .is_none()
+        if let Some(sid_num) = params.get("sessionId").and_then(Value::as_i64)
+            && self
+                .send_cmd("Page.screencastFrameAck", json!({ "sessionId": sid_num }))
+                .await
+                .is_none()
         {
             return Some(CdpLoopExit::Disconnected);
         }
@@ -488,7 +504,7 @@ where
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(state.first_frame_deadline), if state.last_frame_at.is_none() && !state.dialog_open => {
+            _ = tokio::time::sleep_until(state.first_frame_deadline), if state.last_frame_at.is_none() && !state.dialog_open() => {
                 tracing::error!(tab_id = %state.ctx.tab_id, "CDP 页面未能返回首帧");
                 return CdpLoopExit::FrameUnavailable;
             }

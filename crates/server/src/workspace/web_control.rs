@@ -99,8 +99,16 @@ impl AdaptiveFrameWindow {
         self.in_flight.push_back((frame_id, now));
     }
 
-    /// 累积确认：移除 `id <= frame_id` 的全部在途记录，避免单槽覆盖跳帧后旧 ID 残留触发 2s 假死。
+    /// 累积确认：仅接受已发出范围内的 `frame_id`（拒绝越界/伪造 `u64::MAX` 绕过背压），
+    /// 并移除 `id <= frame_id` 的全部在途记录以避免单槽覆盖跳帧后旧 ID 残留。
     pub fn on_ack(&mut self, frame_id: u64, now: Instant) -> Option<u64> {
+        if self
+            .in_flight
+            .back()
+            .is_none_or(|&(max_id, _)| frame_id > max_id)
+        {
+            return None;
+        }
         let mut acked_rtt = None;
         while let Some(&(id, sent_at)) = self.in_flight.front() {
             if id > frame_id {

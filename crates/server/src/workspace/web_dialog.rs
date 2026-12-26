@@ -542,7 +542,7 @@ pub(in crate::workspace) fn validate_absolute_file_input_paths(
     validate_paths_with_policy(None, data_dir, Some(owner_id), raw_paths, true)
 }
 
-/// 异步校验待上传文件路径（放开宿主机任意用户文件；传入 `owner_id` 时放行本会话 `browser-output/<hash16>/`，拦截 Hub 内部运行态与他会话输出）。
+/// 异步校验待上传文件路径（放开宿主机任意用户文件；允许空列表以取消/清空已拦截的 FileChooser；传入 `owner_id` 时放行本会话 `browser-output/<hash16>/`）。
 pub async fn validate_file_input_paths_async(
     workspace_root: PathBuf,
     data_dir: PathBuf,
@@ -555,7 +555,7 @@ pub async fn validate_file_input_paths_async(
             &data_dir,
             owner_id.as_deref(),
             &raw_paths,
-            false,
+            true,
         )
     })
     .await

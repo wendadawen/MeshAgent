@@ -1,8 +1,5 @@
 //! `CdpStreamLoop<S>` 扩展方法：视口初始化/重排、控制指令分发、无头弹窗/选区/文件选择与帧发布。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
-
 use chrono::Utc;
 use futures_util::Sink;
 use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
@@ -27,69 +24,20 @@ use crate::workspace::web_dialog::{
     set_file_input_files_params,
 };
 
+#[path = "web_stream_lease.rs"]
+mod lease;
+pub(in crate::workspace) use lease::TargetStreamLease;
+
 pub(super) const MAX_PENDING_EVALS: usize = 32;
 const MAX_PENDING_HISTORY: usize = 16;
 
 pub(super) struct SelectProbeEntry {
     pub(super) x: i32,
     pub(super) y: i32,
+    pub(super) sent_at: Instant,
 }
 
-/// 同一 `target_id` 上活跃/待附着实况流的引用计数租约，防止旧流退出时打断同页新流或其他端流。
-pub(in crate::workspace) struct TargetStreamLease {
-    counts: Arc<StdMutex<HashMap<String, usize>>>,
-    target_id: String,
-    released: bool,
-}
-
-impl TargetStreamLease {
-    pub(in crate::workspace) fn acquire(
-        counts: &Arc<StdMutex<HashMap<String, usize>>>,
-        target_id: &str,
-    ) -> Self {
-        let mut map = crate::util::lock_unpoisoned(counts);
-        *map.entry(target_id.to_owned()).or_insert(0) += 1;
-        Self {
-            counts: Arc::clone(counts),
-            target_id: target_id.to_owned(),
-            released: false,
-        }
-    }
-
-    /// 查询当前租约是否为同 `target_id` 的唯一持有者（不提前释放计数）。
-    pub(super) fn is_only_holder(&self) -> bool {
-        if self.released {
-            return false;
-        }
-        let map = crate::util::lock_unpoisoned(&self.counts);
-        matches!(map.get(&self.target_id), Some(&count) if count == 1)
-    }
-
-    /// 释放当前流租约并返回是否已无同 `target_id` 的其他活跃/待附着流。
-    pub(super) fn release_and_is_last(&mut self) -> bool {
-        if self.released {
-            return false;
-        }
-        self.released = true;
-        let mut map = crate::util::lock_unpoisoned(&self.counts);
-        match map.get_mut(&self.target_id) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                false
-            }
-            _ => {
-                map.remove(&self.target_id);
-                true
-            }
-        }
-    }
-}
-
-impl Drop for TargetStreamLease {
-    fn drop(&mut self) {
-        let _ = self.release_and_is_last();
-    }
-}
+const SELECT_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 实况推流循环上下文参数（避免超长参数列表）。
 pub(in crate::workspace) struct CdpLoopCtx {
@@ -195,7 +143,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             screencast_params_with_quality(self.vp, self.stream_state.applied_quality),
         ));
         // JS 弹窗打开期间禁止下发 Page.captureScreenshot，避免 Resize 触发阻塞截屏。
-        if !self.dialog_open {
+        if !self.dialog_open() {
             cmds.push(("Page.captureScreenshot", capture_screenshot_hi_res_params()));
         }
         if init && self.ctx.interactive {
@@ -276,7 +224,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 prompt_text,
             } => {
                 // 弹窗已关闭或已被响应时丢弃过时指令，防止多 Link 并发误答下一个弹窗。
-                if !self.dialog_open || self.dialog_handled {
+                if !self.dialog_open() || self.dialog_handled {
                     return Ok(());
                 }
                 self.dialog_handled = true;
@@ -301,6 +249,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 backend_node_id,
                 paths,
             } => {
+                // 仅在存在匹配的活跃 FileChooser 拦截态时才转发 DOM.setFileInputFiles。
+                if self.active_file_chooser != Some(backend_node_id) {
+                    return Ok(());
+                }
+                self.active_file_chooser = None;
                 self.send_ok(
                     "DOM.setFileInputFiles",
                     set_file_input_files_params(backend_node_id, &paths),
@@ -357,20 +310,28 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     self.send_ok(method, params).await?;
                 }
                 if let Some((x, y)) = probe_xy
-                    && self.pending_selects.len() < 8
+                    && x >= 0
+                    && y >= 0
+                    && x < self.vp.width as i32
+                    && y < self.vp.height as i32
                 {
-                    let eval_id = self.next_id;
-                    let selector_id = format!("mesh-sel-{eval_id}");
-                    self.pending_selects
-                        .insert(eval_id, SelectProbeEntry { x, y });
-                    self.send_ok(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": build_select_probe_expr(x, y, &selector_id),
-                            "returnByValue": true,
-                        }),
-                    )
-                    .await?;
+                    self.pending_selects.retain(|_, entry| {
+                        now.saturating_duration_since(entry.sent_at) < SELECT_PROBE_TTL
+                    });
+                    if self.pending_selects.len() < 8 {
+                        let eval_id = self.next_id;
+                        let selector_id = format!("mesh-sel-{eval_id}");
+                        self.pending_selects
+                            .insert(eval_id, SelectProbeEntry { x, y, sent_at: now });
+                        self.send_ok(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": build_select_probe_expr(x, y, &selector_id),
+                                "returnByValue": true,
+                            }),
+                        )
+                        .await?;
+                    }
                 }
             }
             CdpControl::ExtractSelection { reply } => {
@@ -417,8 +378,10 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     WebCdpNavAction::Goto { url } => ("Page.navigate", json!({ "url": url })),
                     WebCdpNavAction::Reload => ("Page.reload", json!({})),
                     WebCdpNavAction::Back | WebCdpNavAction::Forward => {
-                        if self.pending_history.len() >= MAX_PENDING_HISTORY {
-                            self.pending_history.clear();
+                        if self.pending_history.len() >= MAX_PENDING_HISTORY
+                            && let Some(&oldest_id) = self.pending_history.keys().min()
+                        {
+                            self.pending_history.remove(&oldest_id);
                         }
                         let delta = if matches!(act, WebCdpNavAction::Back) {
                             -1
@@ -495,7 +458,14 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     parse_js_dialog_opening(&self.ctx.tab_id, p)
                 }
                 (Some("Page.fileChooserIntercepted"), Some(p)) => {
-                    parse_file_chooser_intercepted(&self.ctx.tab_id, p)
+                    let parsed = parse_file_chooser_intercepted(&self.ctx.tab_id, p);
+                    if let Some(Event::WebFileChooser {
+                        backend_node_id, ..
+                    }) = &parsed
+                    {
+                        self.active_file_chooser = Some(*backend_node_id);
+                    }
+                    parsed
                 }
                 _ => None,
             }

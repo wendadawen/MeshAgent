@@ -271,13 +271,20 @@ async fn cdp_dialog_select_and_file_chooser_helpers_roundtrip_and_confine_paths(
                 .expect("用户文件应放行");
         assert_eq!(validated.len(), 1);
     }
-    for invalid in [vec!["docs".into()], vec!["missing.txt".into()], vec![]] {
+    for invalid in [vec!["docs".into()], vec!["missing.txt".into()]] {
         assert!(
             validate_file_input_paths_async(root.clone(), hub_data.clone(), invalid, None)
                 .await
                 .is_err()
         );
     }
+    // V50-502: 允许传空列表以取消/清空已拦截的 FileChooser。
+    assert_eq!(
+        validate_file_input_paths_async(root.clone(), hub_data.clone(), vec![], None)
+            .await
+            .expect("空列表应放行"),
+        Vec::<String>::new()
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
@@ -541,4 +548,17 @@ async fn validate_upload_blocks_hardlinks_to_secrets_and_other_sessions() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn frame_window_ignores_forged_future_ack_ids() {
+    let mut win = AdaptiveFrameWindow::new(2);
+    let now = Instant::now();
+    win.on_send(1, now);
+    win.on_send(2, now);
+    assert!(win.on_ack(u64::MAX, now).is_none());
+    assert!(win.on_ack(3, now).is_none());
+    assert_eq!(win.in_flight_len(), 2);
+    assert!(win.on_ack(1, now).is_some());
+    assert_eq!(win.in_flight_len(), 1);
 }

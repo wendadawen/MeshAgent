@@ -172,8 +172,10 @@ pub(super) async fn cdp_http_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
     let mut content_length = None;
+    let mut is_chunked = false;
     for (key, value) in lines.filter_map(|line| line.split_once(':')) {
-        if key.trim().eq_ignore_ascii_case("content-length") {
+        let name = key.trim();
+        if name.eq_ignore_ascii_case("content-length") {
             let size = value
                 .trim()
                 .parse::<usize>()
@@ -181,7 +183,18 @@ pub(super) async fn cdp_http_request(
             if size > MAX_HTTP_BODY_BYTES || content_length.replace(size).is_some() {
                 return Err(WorkspaceError::Io("CDP 响应长度超限或重复".into()));
             }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            is_chunked = true;
         }
+    }
+    if is_chunked && content_length.is_some() {
+        return Err(WorkspaceError::Io(
+            "CDP 响应同时包含 Transfer-Encoding 与 Content-Length".into(),
+        ));
     }
 
     let mut body = raw.split_off(header_end + 4);
@@ -202,7 +215,43 @@ pub(super) async fn cdp_http_request(
     if body.len() > MAX_HTTP_BODY_BYTES {
         return Err(WorkspaceError::Io("CDP 响应体超限".into()));
     }
+    let body = if is_chunked {
+        decode_chunked_body(&body)?
+    } else {
+        body
+    };
     Ok((status, body))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, WorkspaceError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(WorkspaceError::Io("CDP chunked 响应体不完整".into()));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| WorkspaceError::Io("CDP chunked 长度行无效".into()))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|_| WorkspaceError::Io("CDP chunked 长度解析失败".into()))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(WorkspaceError::Io("CDP chunked 响应体超限".into()));
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .filter(|&e| e + 2 <= raw.len())
+            .ok_or_else(|| WorkspaceError::Io("CDP chunked 数据截断".into()))?;
+        if &raw[end..end + 2] != b"\r\n" {
+            return Err(WorkspaceError::Io("CDP chunked 分块尾界无效".into()));
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
 }
 
 /// RFC 3986 查询参数百分比编码（仅保留非保留字符）。
@@ -351,5 +400,26 @@ mod tests {
             let (result, ()) = tokio::join!(cdp_http_get(port, "/"), serve);
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn decodes_chunked_transfer_encoding_and_rejects_smuggling_headers() {
+        let body = b"{\"ok\":true}";
+        let chunked = format!("{:x}\r\n{}\r\n0\r\n\r\n", body.len(), "{\"ok\":true}");
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunked}"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 512]).await.unwrap();
+            sock.write_all(raw_resp.as_bytes()).await.unwrap();
+        };
+        let (res, ()) = tokio::join!(cdp_http_get(port, "/json/list"), serve);
+        let (status, decoded) = res.expect("chunked 应成功解码");
+        assert_eq!(status, 200);
+        assert_eq!(decoded, body);
+        assert!(decode_chunked_body(b"5\r\nhel").is_err());
     }
 }

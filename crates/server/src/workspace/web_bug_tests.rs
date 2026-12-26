@@ -176,3 +176,50 @@ async fn shutdown_keeps_lease_until_clear_and_validates_single_dialog_reply() {
     assert!(counts.lock().unwrap().is_empty(), "退出后租约必须释放");
     assert!(frames.take().is_none());
 }
+
+#[test]
+fn cdp_input_clamps_extremes_masks_bits_handles_zwj_and_strips_nul_text() {
+    use crate::workspace::web_cdp::cdp_input_messages;
+    use mesh_protocol::WebCdpInputEvent;
+
+    let wheel = cdp_input_messages(WebCdpInputEvent::Wheel {
+        x: i32::MAX,
+        y: i32::MIN,
+        delta_x: 999_999,
+        delta_y: -999_999,
+    });
+    assert_eq!(wheel[0].1["x"], 16_384);
+    assert_eq!(wheel[0].1["y"], -16_384);
+    assert_eq!(wheel[0].1["deltaX"], 10_000);
+    assert_eq!(wheel[0].1["deltaY"], -10_000);
+
+    let mv = cdp_input_messages(WebCdpInputEvent::MouseMove {
+        x: 10,
+        y: 20,
+        buttons: 0xff,
+    });
+    assert_eq!(mv[0].1["buttons"], 0x1f);
+
+    let sc = cdp_input_messages(WebCdpInputEvent::Shortcut {
+        key: "c".into(),
+        modifiers: 0xff,
+    });
+    assert_eq!(sc[0].1["modifiers"], 0x0f);
+
+    let emoji = cdp_input_messages(WebCdpInputEvent::Key {
+        key: "👨‍👩‍👧‍👦".into()
+    });
+    assert_eq!(emoji[0].1["code"], "");
+    assert_eq!(emoji[0].1["text"], "👨‍👩‍👧‍👦");
+
+    assert!(
+        cdp_input_messages(WebCdpInputEvent::Text {
+            text: "\0\0".into()
+        })
+        .is_empty()
+    );
+    let cleaned = cdp_input_messages(WebCdpInputEvent::Text {
+        text: "a\0b".into(),
+    });
+    assert_eq!(cleaned[0].1["text"], "ab");
+}

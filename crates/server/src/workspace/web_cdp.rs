@@ -210,9 +210,19 @@ fn key_event_pair(
     ]
 }
 
+const MAX_MOUSE_COORD: i32 = 16_384;
+const MAX_WHEEL_DELTA: i32 = 10_000;
+const MOUSE_BUTTONS_MASK: u8 = 0x1f;
+const MODIFIERS_MASK: u8 = 0x0f;
+
+fn clamp_coord(v: i32) -> i32 {
+    v.clamp(-MAX_MOUSE_COORD, MAX_MOUSE_COORD)
+}
+
 pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
     match ev {
         WebCdpInputEvent::Click { x, y, button } => {
+            let (x, y) = (clamp_coord(x), clamp_coord(y));
             let btn = normalize_mouse_button(&button);
             let mask = mouse_button_mask(btn);
             vec![
@@ -227,6 +237,7 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             button,
             click_count,
         } => {
+            let (x, y) = (clamp_coord(x), clamp_coord(y));
             let btn = normalize_mouse_button(&button);
             vec![mouse_event(
                 "mousePressed",
@@ -238,6 +249,8 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             )]
         }
         WebCdpInputEvent::MouseMove { x, y, buttons } => {
+            let (x, y) = (clamp_coord(x), clamp_coord(y));
+            let buttons = buttons & MOUSE_BUTTONS_MASK;
             // Chrome 拖拽选区要求 mouseMoved 同时携带 button 与 buttons 位掩码。
             let btn = if buttons & 1 != 0 {
                 "left"
@@ -257,8 +270,8 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             click_count,
         } => vec![mouse_event(
             "mouseReleased",
-            x,
-            y,
+            clamp_coord(x),
+            clamp_coord(y),
             normalize_mouse_button(&button),
             0,
             Some(click_count.clamp(1, 3)),
@@ -270,7 +283,13 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             delta_y,
         } => vec![(
             "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
+            json!({
+                "type": "mouseWheel",
+                "x": clamp_coord(x),
+                "y": clamp_coord(y),
+                "deltaX": delta_x.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA),
+                "deltaY": delta_y.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA),
+            }),
         )],
         WebCdpInputEvent::Key { key } => {
             const MAX_KEY_NAME_CHARS: usize = 64;
@@ -287,44 +306,28 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
         }
         WebCdpInputEvent::Shortcut { key, modifiers } => {
             const MAX_KEY_NAME_CHARS: usize = 64;
+            let modifiers = modifiers & MODIFIERS_MASK;
             let bounded: String = key.chars().take(MAX_KEY_NAME_CHARS).collect();
             let (code, vk, commands) = map_cdp_shortcut(&bounded, modifiers);
             key_event_pair(&bounded, &code, vk, Some(modifiers), None, &commands)
         }
         WebCdpInputEvent::Text { text } => {
             const MAX_INSERT_TEXT_CHARS: usize = 16_384;
-            let bounded: String = text.chars().take(MAX_INSERT_TEXT_CHARS).collect();
+            let bounded: String = text
+                .chars()
+                .filter(|&c| c != '\0')
+                .take(MAX_INSERT_TEXT_CHARS)
+                .collect();
+            if bounded.is_empty() {
+                return Vec::new();
+            }
             vec![("Input.insertText", json!({ "text": bounded }))]
         }
     }
 }
 
 /// 生成页面当前选区提取脚本（经 `Runtime.evaluate` 以 `returnByValue: true` 安全读取选中文本）。
-pub(super) const EXTRACT_SELECTION_EXPR: &str = r#"(() => {
-  const readEl = (el) => {
-    if (!el) return '';
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      const s = el.selectionStart, e = el.selectionEnd;
-      if (typeof s === 'number' && typeof e === 'number' && e > s) {
-        return String(el.value || '').slice(s, e);
-      }
-    }
-    if (el.tagName === 'IFRAME') {
-      try {
-        const cw = el.contentWindow;
-        const inner = cw && cw.document ? readEl(cw.document.activeElement) : '';
-        if (inner) return inner;
-        const isel = cw && cw.getSelection ? cw.getSelection() : null;
-        if (isel) return String(isel.toString() || '');
-      } catch (_) {}
-    }
-    return '';
-  };
-  const fromEl = readEl(document.activeElement);
-  if (fromEl) return fromEl;
-  const sel = window.getSelection ? window.getSelection() : null;
-  return sel ? String(sel.toString() || '') : '';
-})()"#;
+pub(super) const EXTRACT_SELECTION_EXPR: &str = r#"(() => { const r = el => { if (!el) return ''; if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') { const s = el.selectionStart, e = el.selectionEnd; if (typeof s === 'number' && typeof e === 'number' && e > s) return String(el.value || '').slice(s, e); } if (el.tagName === 'IFRAME') { try { const w = el.contentWindow, i = w && w.document ? r(w.document.activeElement) : ''; if (i) return i; const is = w && w.getSelection ? w.getSelection() : null; if (is) return String(is.toString() || ''); } catch (_) {} } return ''; }; const f = r(document.activeElement); if (f) return f; const s = window.getSelection ? window.getSelection() : null; return s ? String(s.toString() || '') : ''; })()"#;
 
 fn map_cdp_shortcut(key: &str, modifiers: u8) -> (String, u32, Vec<&'static str>) {
     let lower = key.to_ascii_lowercase();
@@ -422,46 +425,16 @@ fn map_cdp_key(key: &str) -> (String, u32, Option<String>, u8) {
             return (String::new(), 0, Some(key.to_owned()), 0);
         }
     }
+    // 兼容多码点字形簇（如 ZWJ 家庭 Emoji 与组合字符序列），避免丢弃 text 并下发非法 code。
+    if !key.is_empty() && !key.is_ascii() && !key.chars().any(char::is_control) {
+        return (String::new(), 0, Some(key.to_owned()), 0);
+    }
     (key.to_owned(), 0, None, 0)
 }
 
-fn map_ascii_symbol(ch: char) -> Option<(&'static str, u32, bool)> {
-    Some(match ch {
-        '!' => ("Digit1", 49, true),
-        '@' => ("Digit2", 50, true),
-        '#' => ("Digit3", 51, true),
-        '$' => ("Digit4", 52, true),
-        '%' => ("Digit5", 53, true),
-        '^' => ("Digit6", 54, true),
-        '&' => ("Digit7", 55, true),
-        '*' => ("Digit8", 56, true),
-        '(' => ("Digit9", 57, true),
-        ')' => ("Digit0", 48, true),
-        '-' => ("Minus", 189, false),
-        '_' => ("Minus", 189, true),
-        '=' => ("Equal", 187, false),
-        '+' => ("Equal", 187, true),
-        '[' => ("BracketLeft", 219, false),
-        '{' => ("BracketLeft", 219, true),
-        ']' => ("BracketRight", 221, false),
-        '}' => ("BracketRight", 221, true),
-        '\\' => ("Backslash", 220, false),
-        '|' => ("Backslash", 220, true),
-        ';' => ("Semicolon", 186, false),
-        ':' => ("Semicolon", 186, true),
-        '\'' => ("Quote", 222, false),
-        '"' => ("Quote", 222, true),
-        '`' => ("Backquote", 192, false),
-        '~' => ("Backquote", 192, true),
-        ',' => ("Comma", 188, false),
-        '<' => ("Comma", 188, true),
-        '.' => ("Period", 190, false),
-        '>' => ("Period", 190, true),
-        '/' => ("Slash", 191, false),
-        '?' => ("Slash", 191, true),
-        _ => return None,
-    })
-}
+#[path = "web_cdp_keys.rs"]
+mod keys;
+use keys::map_ascii_symbol;
 
 pub(super) fn parse_cdp_target(item: &Value) -> Option<CdpTargetInfo> {
     if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
