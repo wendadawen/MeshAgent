@@ -47,9 +47,12 @@ select {
 
 /* 统一内嵌键盘焦点环，避免清除默认 outline 后全站无焦点反馈，且不被 overflow: hidden 裁切。 */
 button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
 a:focus-visible,
 select:focus-visible,
 summary:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible,
 [role="button"]:focus-visible,
 [role="tab"]:focus-visible,
 [role="menuitem"]:focus-visible,

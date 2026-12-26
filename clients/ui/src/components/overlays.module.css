@@ -7,6 +7,8 @@
   top: var(--pop-y, 0px);
   left: var(--pop-x, 0px);
   z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
   min-width: 210px;
   max-width: calc(100vw - 16px);
   max-height: var(--pop-max-h, calc(100dvh - 24px));
@@ -49,6 +51,7 @@
   display: flex;
   align-items: flex-end;
   justify-content: stretch;
+  padding: 0 env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
   background: var(--color-scrim);
   animation: fade 0.18s var(--ease);
 }
@@ -58,7 +61,7 @@
   flex-direction: column;
   width: 100%;
   max-width: 100%;
-  max-height: 78dvh;
+  max-height: min(78dvh, 100%);
   overflow: hidden;
   border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   background: var(--color-surface);
@@ -248,7 +251,7 @@
   align-items: center;
   gap: 6px;
   width: max-content;
-  max-width: calc(100% - 32px);
+  max-width: calc(100% - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
   transform: translateX(-50%);
   pointer-events: none;
 }
@@ -257,6 +260,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   padding: 8px 14px;
   border-radius: var(--radius-lg);
   background: var(--color-toast-bg);
@@ -264,6 +268,10 @@
   font-size: var(--fs-ui);
   box-shadow: var(--shadow-pop);
   animation: toast-in 0.25s var(--ease);
+}
+
+.toastIco {
+  flex: none;
 }
 
 .toastError {
@@ -280,7 +288,7 @@
 
 .toastSticky {
   align-items: flex-start;
-  max-width: 480px;
+  max-width: min(480px, 100%);
   pointer-events: auto;
 }
 
@@ -290,6 +298,7 @@
 
 .toastBody {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .toastDetail summary {
@@ -342,7 +351,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 48px;
+  padding: calc(48px + env(safe-area-inset-top, 0px)) calc(48px + env(safe-area-inset-right, 0px))
+    calc(48px + env(safe-area-inset-bottom, 0px)) calc(48px + env(safe-area-inset-left, 0px));
   background: var(--color-lightbox);
   cursor: zoom-out;
   animation: fade 0.2s ease;
@@ -378,7 +388,8 @@
   .ovl {
     align-items: flex-end;
     justify-content: stretch;
-    padding: calc(var(--space-6) + env(safe-area-inset-top, 0px)) 0 0;
+    padding: calc(var(--space-6) + env(safe-area-inset-top, 0px)) env(safe-area-inset-right, 0px) 0
+      env(safe-area-inset-left, 0px);
     backdrop-filter: none;
   }
 
@@ -390,7 +401,7 @@
   .dlgNarrow {
     width: 100%;
     max-width: 100%;
-    max-height: 92dvh;
+    max-height: min(92dvh, 100%);
     border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
     animation: sheet-in 0.24s var(--ease-spring);
   }
