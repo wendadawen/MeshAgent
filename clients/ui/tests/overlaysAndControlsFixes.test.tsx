@@ -103,7 +103,7 @@ describe("overlayCore 与 overlays 回归", () => {
     off();
   });
 
-  it("BUG-824: Dialog 焦点陷阱放行其内打开的桌面 Portal Popover 内 Tab", () => {
+  it("BUG-824: Dialog 焦点陷阱放行其内打开的桌面 Portal Popover 内部 Tab 并在边缘回收", () => {
     mockMatchMedia(false);
     function Harness() {
       const [popOpen, setPopOpen] = useState(true);
@@ -112,18 +112,33 @@ describe("overlayCore 与 overlays 回归", () => {
           <button type="button">弹窗首按钮</button>
           {popOpen ? (
             <Popover placement="below-start" onDismiss={() => setPopOpen(false)}>
-              <button type="button">弹层按钮</button>
+              <button type="button">弹层按钮一</button>
+              <button type="button">弹层按钮二</button>
             </Popover>
           ) : null}
         </Dialog>
       );
     }
     render(<Harness />);
-    const popBtn = screen.getByRole("button", { name: "弹层按钮" });
-    popBtn.focus();
-    const tabEv = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
-    popBtn.dispatchEvent(tabEv);
-    expect(tabEv.defaultPrevented).toBe(false);
+    const popBtn1 = screen.getByRole("button", { name: "弹层按钮一" });
+    const popBtn2 = screen.getByRole("button", { name: "弹层按钮二" });
+    popBtn1.focus();
+    const innerTabEv = new KeyboardEvent("keydown", {
+      key: "Tab",
+      bubbles: true,
+      cancelable: true,
+    });
+    popBtn1.dispatchEvent(innerTabEv);
+    expect(innerTabEv.defaultPrevented).toBe(false);
+
+    popBtn2.focus();
+    const edgeTabEv = new KeyboardEvent("keydown", {
+      key: "Tab",
+      bubbles: true,
+      cancelable: true,
+    });
+    popBtn2.dispatchEvent(edgeTabEv);
+    expect(edgeTabEv.defaultPrevented).toBe(true);
   });
 
   it("BUG-825/826: 嵌套弹窗触发按钮 disabled 或 mobileSheet 跳过回焦时回退外层 Dialog 容器", () => {

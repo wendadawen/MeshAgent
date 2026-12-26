@@ -63,12 +63,20 @@ export function parseDigitHotkey(e: globalThis.KeyboardEvent): number | null {
   return null;
 }
 
-/** 检查页面是否存在顶层浮层（弹层/下拉/模态框），避免全局快捷键穿透误触发底层操作。 */
+/** 检查页面是否存在可见且未禁用的顶层浮层（弹层/下拉/模态框），避免全局快捷键穿透误触发底层操作。 */
 export function hasBlockingOverlay(root?: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false;
   const overlays = document.querySelectorAll('[data-mesh-popover], [data-ss-pop], [role="dialog"]');
   for (const el of overlays) {
-    if (!root || !el.contains(root)) return true;
+    if (root && el.contains(root)) continue;
+    if (el.closest("[hidden], [inert]")) continue;
+    if (el instanceof HTMLElement) {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") {
+        continue;
+      }
+    }
+    return true;
   }
   return false;
 }
@@ -101,18 +109,15 @@ export function useCompositionGuard() {
 
   const onCompositionEnd = useCallback(
     (e: CompositionEvent) => {
-      const keyAt = composingKeyAtRef.current;
       composingKeyAtRef.current = null;
-      const keyHandledBeforeEnd =
-        keyAt !== null && e.timeStamp - keyAt >= 0 && e.timeStamp - keyAt <= 80;
-      if (!keyHandledBeforeEnd) {
-        clear();
-        postCompEndAtRef.current = e.timeStamp;
-        postCompRafRef.current = window.requestAnimationFrame(() => {
-          postCompEndAtRef.current = null;
-          postCompRafRef.current = null;
-        });
-      }
+      // WKWebView 组合期可能先派发 keydown(229) 再派发 compositionend，并紧随 1ms 尾随 Enter/Escape；
+      // 因此无论此前是否收到 229，都要开启短窗口拦截尾随按键。
+      clear();
+      postCompEndAtRef.current = e.timeStamp;
+      postCompRafRef.current = window.requestAnimationFrame(() => {
+        postCompEndAtRef.current = null;
+        postCompRafRef.current = null;
+      });
     },
     [clear],
   );

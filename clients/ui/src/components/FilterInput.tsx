@@ -65,11 +65,23 @@ export function FilterInput(props: {
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
-          if (ime.shouldIgnoreKeyDown(e)) return;
+          if (ime.shouldIgnoreKeyDown(e)) {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+            return;
+          }
           props.onKeyDown?.(e);
           if (e.defaultPrevented) return;
           if (e.key === "Escape" && props.value) {
-            if (document.querySelector("[data-mesh-popover], [data-ss-pop]")) return;
+            if (
+              document.querySelector(
+                '[data-mesh-popover], [data-ss-pop], [role="menu"], [role="listbox"]',
+              )
+            ) {
+              return;
+            }
             e.preventDefault();
             e.stopPropagation();
             props.onChange("");

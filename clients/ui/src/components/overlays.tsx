@@ -1,20 +1,15 @@
-// 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览。
+// 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览（重导出）。
 
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./controls";
 import { Icon, type IconName } from "./Icon";
+import { Lightbox } from "./Lightbox";
 import {
   POP_MARGIN,
+  canRestoreFocus,
   clampToViewport,
+  getFocusableElements,
   getViewportRect,
   registerEscapeHandler,
   suppressNextClick,
@@ -27,6 +22,7 @@ import layout from "./layout.module.css";
 import styles from "./overlays.module.css";
 
 export {
+  Lightbox,
   clampToViewport,
   getViewportRect,
   registerEscapeHandler,
@@ -37,7 +33,6 @@ export {
 };
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
-
 const POP_GAP = 6;
 
 function isTextEditable(el: Element | null): boolean {
@@ -45,6 +40,31 @@ function isTextEditable(el: Element | null): boolean {
     el instanceof HTMLElement &&
     (el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable)
   );
+}
+
+/** 同步可视视口（软键盘弹起后 visualViewport 收缩）到覆盖层 CSS 变量，避免底部抽屉/弹窗落入键盘区。 */
+function useOverlayVisualViewport(overlayRef: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    if (!active || typeof window === "undefined") return;
+    const vv = window.visualViewport;
+    const sync = () => {
+      const el = overlayRef.current;
+      if (!el) return;
+      const top = vv?.offsetTop ?? 0;
+      const height = vv?.height ?? window.innerHeight;
+      el.style.setProperty("--ovl-top", `${Math.round(top)}px`);
+      el.style.setProperty("--ovl-h", `${Math.round(height)}px`);
+    };
+    sync();
+    vv?.addEventListener("resize", sync);
+    vv?.addEventListener("scroll", sync);
+    window.addEventListener("resize", sync);
+    return () => {
+      vv?.removeEventListener("resize", sync);
+      vv?.removeEventListener("scroll", sync);
+      window.removeEventListener("resize", sync);
+    };
+  }, [overlayRef, active]);
 }
 
 /** 通过 Portal 挂到 body 顶层并按锚点与可视视口边界自动钳位；开启 `mobileSheet` 时窄屏升级为全宽底部抽屉。 */
@@ -59,8 +79,11 @@ export function Popover(props: {
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const sheetOvlRef = useRef<HTMLDivElement>(null);
   const backdropDownRef = useRef(false);
   const { placement, mobileSheet = false, sheetTitle, onDismiss, contentRef } = props;
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
   const asSheet = useNarrowSheet(mobileSheet);
   const setPopRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -82,6 +105,18 @@ export function Popover(props: {
   }
   wasSheetRef.current = asSheet;
 
+  // 在进入桌面端弹层当次渲染同步捕获触发焦点，避免 React StrictMode 双挂载把 prevFocus 覆写为 pop 自身。
+  const capturedDesktopPrevFocusRef = useRef<Element | null>(null);
+  const wasDesktopRef = useRef(false);
+  if (!asSheet && !wasDesktopRef.current) {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    capturedDesktopPrevFocusRef.current =
+      active && (!popRef.current || !popRef.current.contains(active)) ? active : null;
+  } else if (asSheet && wasDesktopRef.current) {
+    capturedDesktopPrevFocusRef.current = null;
+  }
+  wasDesktopRef.current = !asSheet;
+
   useEffect(() => {
     if (!asSheet) return;
     const active = document.activeElement;
@@ -91,23 +126,49 @@ export function Popover(props: {
     }
   }, [asSheet]);
 
+  useOverlayVisualViewport(sheetOvlRef, asSheet);
   useFocusTrap(popRef, asSheet, () => !blurredInputRef.current);
 
-  // 桌面端 Portal 脱离触发按钮 Tab 序：挂载时移焦至弹层容器，按 Escape 关闭后将焦点归还触发元素。
+  // 桌面端 Portal 脱离触发按钮 Tab 序：移焦至弹层、约束 Tab/Shift+Tab 不逃逸背景，按 Escape 安全归还焦点。
   useEffect(() => {
     if (asSheet) return;
     const pop = popRef.current;
     if (!pop) return;
-    const prevFocus = document.activeElement;
+    const prevFocus =
+      capturedDesktopPrevFocusRef.current && !pop.contains(capturedDesktopPrevFocusRef.current)
+        ? capturedDesktopPrevFocusRef.current
+        : pop.contains(document.activeElement)
+          ? null
+          : document.activeElement;
     let restoreOnEscape = false;
-    if (!pop.contains(prevFocus)) {
+    if (!pop.contains(document.activeElement)) {
       pop.focus({ preventScroll: true });
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.isComposing) return;
-      const cur = document.activeElement;
-      if (cur === prevFocus || pop.contains(cur)) {
-        restoreOnEscape = true;
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        const cur = document.activeElement;
+        if (cur === prevFocus || pop.contains(cur)) restoreOnEscape = true;
+        return;
+      }
+      if (e.key === "Tab" && !e.defaultPrevented && pop.contains(document.activeElement)) {
+        // 若位于外层模态 Dialog 内部，由外层 Dialog 陷阱协调边缘回收；否则在当前弹层内闭环。
+        const nodes = getFocusableElements(pop);
+        if (nodes.length === 0) {
+          e.preventDefault();
+          pop.focus({ preventScroll: true });
+          return;
+        }
+        const first = nodes[0]!;
+        const last = nodes[nodes.length - 1]!;
+        const cur = document.activeElement;
+        if (e.shiftKey && (cur === first || cur === pop)) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!e.shiftKey && cur === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
       }
     };
     const onPointerDown = (e: PointerEvent) => {
@@ -124,8 +185,7 @@ export function Popover(props: {
       const cur = document.activeElement;
       if (
         restoreOnEscape &&
-        prevFocus instanceof HTMLElement &&
-        prevFocus.isConnected &&
+        canRestoreFocus(prevFocus) &&
         (cur === document.body || cur === null || pop.contains(cur))
       ) {
         prevFocus.focus({ preventScroll: true });
@@ -140,10 +200,21 @@ export function Popover(props: {
     if (!anchor || !pop) return;
     const rect = anchor.getBoundingClientRect();
     const { vx, vy, vw, vh } = getViewportRect();
-    // 使用 offsetWidth/offsetHeight 避免 pop-in 缩放动画首帧导致尺寸低估而越界。
+    // 锚点被隐藏（display:none）或完全滚出视口时直接收起，避免悬空贴边在 (8px, 8px)。
+    const hasBox = rect.width > 0 || rect.height > 0;
+    if (
+      dismissRef.current &&
+      ((hasBox &&
+        (rect.bottom < vy || rect.top > vy + vh || rect.right < vx || rect.left > vx + vw)) ||
+        (!hasBox && window.getComputedStyle(anchor).display === "none"))
+    ) {
+      dismissRef.current();
+      return;
+    }
+    const maxW = Math.max(0, vw - POP_MARGIN * 2);
     const rawW = pop.offsetWidth || pop.getBoundingClientRect().width;
     const rawH = pop.offsetHeight || pop.getBoundingClientRect().height;
-    const w = Math.min(rawW, vw - POP_MARGIN * 2);
+    const w = Math.min(rawW, maxW);
     const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
     const left = clampToViewport(rawLeft, w, vx, vw);
 
@@ -165,10 +236,11 @@ export function Popover(props: {
 
     pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
     pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
+    pop.style.setProperty("--pop-max-w", `${Math.round(maxW)}px`);
     pop.style.setProperty("--pop-max-h", `${Math.round(maxH)}px`);
   }, [asSheet, placement]);
 
-  useViewportReposition(popRef, place);
+  useViewportReposition(popRef, place, anchorRef);
 
   if (asSheet) {
     return (
@@ -176,6 +248,7 @@ export function Popover(props: {
         <span ref={anchorRef} className={styles.popAnchor} aria-hidden="true" />
         {createPortal(
           <div
+            ref={sheetOvlRef}
             data-mesh-popover=""
             className={styles.popOvl}
             onPointerDown={(e) => {
@@ -285,30 +358,35 @@ export function MenuItem(props: {
 export function Dialog(props: {
   title: string;
   onClose: () => void;
+  closeDisabled?: boolean;
   footer?: ReactNode;
   narrow?: boolean;
   children: ReactNode;
 }) {
-  const { onClose } = props;
+  const { onClose, closeDisabled = false } = props;
+  const ovlRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const backdropDownRef = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
+  useOverlayVisualViewport(ovlRef, true);
   useFocusTrap(dialogRef, true);
   useEffect(() => {
     const offEscape = registerEscapeHandler(() => {
+      if (closeDisabled) return true;
       close.current();
       return true;
     }, 1);
     return () => {
       offEscape();
     };
-  }, []);
+  }, [closeDisabled]);
   return createPortal(
     <div
+      ref={ovlRef}
       className={styles.ovl}
       onPointerDown={(e) => {
-        backdropDownRef.current = e.target === e.currentTarget;
+        backdropDownRef.current = !closeDisabled && e.target === e.currentTarget;
       }}
       onPointerCancel={() => {
         backdropDownRef.current = false;
@@ -316,7 +394,7 @@ export function Dialog(props: {
       onClick={(e) => {
         const fromBackdrop = backdropDownRef.current;
         backdropDownRef.current = false;
-        if (fromBackdrop && e.target === e.currentTarget) onClose();
+        if (!closeDisabled && fromBackdrop && e.target === e.currentTarget) onClose();
       }}
     >
       <div
@@ -330,7 +408,13 @@ export function Dialog(props: {
         <span className={styles.sheetHandle} aria-hidden="true" />
         <div className={styles.dlgHead}>
           <div className={styles.dlgTitle}>{props.title}</div>
-          <button type="button" className={styles.dlgClose} aria-label="关闭" onClick={onClose}>
+          <button
+            type="button"
+            className={styles.dlgClose}
+            aria-label="关闭"
+            disabled={closeDisabled}
+            onClick={onClose}
+          >
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -372,7 +456,7 @@ export function Toasts(props: {
           >
             <Icon name={t.icon} size={14} className={styles.toastIco} />
             <div className={styles.toastBody}>
-              {t.text}
+              <span className={styles.toastText}>{t.text}</span>
               {t.detail ? (
                 <details className={styles.toastDetail}>
                   <summary>详情</summary>
@@ -399,199 +483,5 @@ export function Toasts(props: {
         );
       })}
     </div>
-  );
-}
-
-const LB_MIN_ZOOM = 1;
-const LB_MAX_ZOOM = 4;
-const LB_ZOOM_STEP = 0.5;
-
-export function Lightbox(props: { src: string; onClose: () => void; onDownload?: () => void }) {
-  const { onClose, onDownload } = props;
-  const boxRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
-  const backdropDownRef = useRef(false);
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  } | null>(null);
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-
-  const setZoom = useCallback((next: number | ((cur: number) => number)) => {
-    setScale((cur) => {
-      const raw = typeof next === "function" ? next(cur) : next;
-      const clamped = Math.min(LB_MAX_ZOOM, Math.max(LB_MIN_ZOOM, Math.round(raw * 100) / 100));
-      if (clamped <= LB_MIN_ZOOM) setPan({ x: 0, y: 0 });
-      return clamped;
-    });
-  }, []);
-
-  useEffect(() => {
-    setScale(1);
-    setPan({ x: 0, y: 0 });
-  }, [props.src]);
-
-  useLayoutEffect(() => {
-    const img = imgRef.current;
-    if (!img) return;
-    img.style.transform =
-      scale === 1 && pan.x === 0 && pan.y === 0
-        ? ""
-        : `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-    img.style.cursor = scale > 1 ? "grab" : "zoom-in";
-  }, [scale, pan]);
-
-  useFocusTrap(boxRef, true);
-  useEffect(() => {
-    const offEscape = registerEscapeHandler(() => {
-      closeRef.current();
-      return true;
-    }, 3);
-    return () => {
-      offEscape();
-    };
-  }, []);
-
-  useEffect(() => {
-    const box = boxRef.current;
-    if (!box) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      setZoom((cur) => cur + (e.deltaY < 0 ? 0.25 : -0.25));
-    };
-    box.addEventListener("wheel", onWheel, { passive: false });
-    return () => box.removeEventListener("wheel", onWheel);
-  }, [setZoom]);
-
-  return createPortal(
-    <div
-      ref={boxRef}
-      tabIndex={-1}
-      className={styles.lightbox}
-      role="dialog"
-      aria-modal="true"
-      aria-label="图片预览"
-      onKeyDown={(e) => {
-        if (e.key === "+" || e.key === "=") {
-          e.preventDefault();
-          setZoom((cur) => cur + LB_ZOOM_STEP);
-        } else if (e.key === "-" || e.key === "_") {
-          e.preventDefault();
-          setZoom((cur) => cur - LB_ZOOM_STEP);
-        } else if (e.key === "0") {
-          e.preventDefault();
-          setZoom(1);
-          setPan({ x: 0, y: 0 });
-        }
-      }}
-      onPointerDown={(e) => {
-        backdropDownRef.current = e.target === e.currentTarget;
-      }}
-      onPointerCancel={() => {
-        backdropDownRef.current = false;
-        dragRef.current = null;
-      }}
-      onClick={(e) => {
-        const fromBackdrop = backdropDownRef.current;
-        backdropDownRef.current = false;
-        if (fromBackdrop && e.target === e.currentTarget) onClose();
-      }}
-    >
-      <img
-        ref={imgRef}
-        src={props.src}
-        alt=""
-        data-zoom={String(scale)}
-        draggable={false}
-        onDoubleClick={() => setZoom((cur) => (cur > 1 ? 1 : 2))}
-        onPointerDown={(e) => {
-          backdropDownRef.current = false;
-          if (scale <= 1) return;
-          e.preventDefault();
-          e.stopPropagation();
-          dragRef.current = {
-            pointerId: e.pointerId,
-            startX: e.clientX,
-            startY: e.clientY,
-            originX: pan.x,
-            originY: pan.y,
-          };
-          e.currentTarget.setPointerCapture?.(e.pointerId);
-        }}
-        onPointerMove={(e) => {
-          const drag = dragRef.current;
-          if (!drag || drag.pointerId !== e.pointerId) return;
-          setPan({
-            x: drag.originX + (e.clientX - drag.startX),
-            y: drag.originY + (e.clientY - drag.startY),
-          });
-        }}
-        onPointerUp={(e) => {
-          if (dragRef.current?.pointerId === e.pointerId) {
-            dragRef.current = null;
-          }
-        }}
-        onPointerCancel={() => {
-          dragRef.current = null;
-        }}
-      />
-      <div className={styles.lbActs}>
-        <button
-          type="button"
-          className={styles.lbBtn}
-          aria-label="缩小"
-          title="缩小（-）"
-          disabled={scale <= LB_MIN_ZOOM}
-          onClick={() => setZoom((cur) => cur - LB_ZOOM_STEP)}
-        >
-          <span aria-hidden="true">−</span>
-        </button>
-        <button
-          type="button"
-          className={styles.lbBtn}
-          aria-label="重置缩放"
-          title="重置缩放（0）"
-          disabled={scale === LB_MIN_ZOOM && pan.x === 0 && pan.y === 0}
-          onClick={() => {
-            setZoom(1);
-            setPan({ x: 0, y: 0 });
-          }}
-        >
-          <Icon name="refresh" size={16} />
-        </button>
-        <button
-          type="button"
-          className={styles.lbBtn}
-          aria-label="放大"
-          title="放大（+）"
-          disabled={scale >= LB_MAX_ZOOM}
-          onClick={() => setZoom((cur) => cur + LB_ZOOM_STEP)}
-        >
-          <Icon name="plus" size={18} />
-        </button>
-        {onDownload ? (
-          <button
-            type="button"
-            className={styles.lbBtn}
-            aria-label="保存图片"
-            title="保存到下载"
-            onClick={onDownload}
-          >
-            <Icon name="download" size={18} />
-          </button>
-        ) : null}
-        <button type="button" className={styles.lbBtn} aria-label="关闭" onClick={onClose}>
-          <Icon name="x" size={18} />
-        </button>
-      </div>
-    </div>,
-    document.body,
   );
 }

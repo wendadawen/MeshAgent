@@ -67,8 +67,20 @@ export function SearchableSelect(props: {
   const ime = useCompositionGuard();
 
   useEffect(() => {
-    if (disabled) setOpen(false);
-  }, [disabled]);
+    if (disabled && open) {
+      const hadFocus = Boolean(contentRef.current?.contains(document.activeElement));
+      setOpen(false);
+      if (hadFocus) {
+        const fallback = wrapRef.current?.closest<HTMLElement>(
+          '[role="dialog"], main, [tabindex="-1"], section, form',
+        );
+        if (fallback) {
+          if (!fallback.hasAttribute("tabindex")) fallback.setAttribute("tabindex", "-1");
+          fallback.focus({ preventScroll: true });
+        }
+      }
+    }
+  }, [disabled, open]);
 
   const allOptions = useMemo(() => groups.flatMap((g) => g.options), [groups]);
   const selectedOption = allOptions.find((o) => o.value === value) ?? null;
@@ -121,7 +133,6 @@ export function SearchableSelect(props: {
       ) {
         return;
       }
-      e.stopPropagation();
       suppressNextClick(e);
       setOpen(false);
     };
@@ -171,7 +182,10 @@ export function SearchableSelect(props: {
       return;
     }
     if (e.key === "Tab") {
-      e.preventDefault();
+      // 关闭弹层并将焦点归还触发器；位于模态框内时阻止默认移动以防焦点陷阱误跳至弹窗首按钮。
+      if (wrapRef.current?.closest('[role="dialog"]')) {
+        e.preventDefault();
+      }
       triggerRef.current?.focus({ preventScroll: true });
       setOpen(false);
       return;

@@ -9,8 +9,8 @@
   z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
-  min-width: 210px;
-  max-width: calc(100vw - 16px);
+  min-width: min(210px, var(--pop-max-w, calc(100vw - 16px)));
+  max-width: var(--pop-max-w, calc(100vw - 16px));
   max-height: var(--pop-max-h, calc(100dvh - 24px));
   padding: 5px;
   overflow-x: hidden;
@@ -46,7 +46,10 @@
 
 .popOvl {
   position: fixed;
-  inset: 0;
+  top: var(--ovl-top, 0px);
+  right: 0;
+  left: 0;
+  height: var(--ovl-h, 100dvh);
   z-index: var(--z-popover);
   display: flex;
   align-items: flex-end;
@@ -61,7 +64,7 @@
   flex-direction: column;
   width: 100%;
   max-width: 100%;
-  max-height: min(78dvh, 100%);
+  max-height: min(78%, calc(var(--ovl-h, 100dvh) - var(--space-4)));
   overflow: hidden;
   border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   background: var(--color-surface);
@@ -76,13 +79,20 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   padding: var(--space-3) var(--space-4) var(--space-2) var(--space-5);
   border-bottom: 1px solid var(--color-line);
 }
 
 .popSheetTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--fs-lg);
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
   color: var(--color-text);
 }
 
@@ -150,7 +160,10 @@
 
 .ovl {
   position: fixed;
-  inset: 0;
+  top: var(--ovl-top, 0px);
+  right: 0;
+  left: 0;
+  height: var(--ovl-h, 100dvh);
   z-index: var(--z-dialog);
   display: flex;
   align-items: center;
@@ -201,21 +214,34 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   padding: 16px 18px 4px 22px;
 }
 
 .dlgTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--fs-lg);
   font-weight: 620;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .dlgClose {
   display: grid;
+  flex: none;
   place-items: center;
   width: 28px;
   height: 28px;
   border-radius: var(--radius-sm);
   color: var(--color-text-3);
+}
+
+.dlgClose:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -243,7 +269,7 @@
 
 .toasts {
   position: fixed;
-  top: calc(58px + env(safe-area-inset-top, 0px));
+  top: var(--toast-top, calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px)));
   left: 50%;
   z-index: var(--z-toast);
   display: flex;
@@ -252,6 +278,8 @@
   gap: 6px;
   width: max-content;
   max-width: calc(100% - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  max-height: min(40dvh, calc(100dvh - 88px));
+  overflow-y: auto;
   transform: translateX(-50%);
   pointer-events: none;
 }
@@ -298,6 +326,14 @@
 
 .toastBody {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toastText {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
 
@@ -380,8 +416,26 @@
   width: 34px;
   height: 34px;
   border-radius: var(--radius-md);
-  background: var(--color-scrim);
+  background: var(--color-scrim-solid);
   color: var(--color-on-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-on-accent) 18%, transparent);
+}
+
+.lbBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lbFallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-5) var(--space-6);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  color: var(--color-text-2);
+  font-size: var(--fs-ui);
 }
 
 @media (max-width: 959px) {
@@ -394,14 +448,17 @@
   }
 
   .toasts {
-    top: calc(54px + env(safe-area-inset-top, 0px));
+    top: var(
+      --toast-top,
+      calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px))
+    );
   }
 
   .dlg,
   .dlgNarrow {
     width: 100%;
     max-width: 100%;
-    max-height: min(92dvh, 100%);
+    max-height: min(92%, calc(var(--ovl-h, 100dvh) - var(--space-4)));
     border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
     animation: sheet-in 0.24s var(--ease-spring);
   }

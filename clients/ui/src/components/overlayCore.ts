@@ -146,12 +146,20 @@ export function clampToViewport(
   return Math.max(origin + margin, Math.min(value, origin + extent - size - margin));
 }
 
-/** 监听尺寸变化、窗口滚动与可视视口变化并在 rAF 内合并重定位浮层。 */
-export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, place: () => void) {
+/** 监听尺寸变化、锚点位移动画、窗口滚动与可视视口变化并在 rAF 内合并重定位浮层。 */
+export function useViewportReposition(
+  targetRef: RefObject<HTMLElement | null>,
+  place: () => void,
+  anchorRef?: RefObject<HTMLElement | null>,
+) {
   useLayoutEffect(() => {
     place();
     const offResize = observeElementResize(targetRef.current, place);
+    const anchor = anchorRef?.current?.parentElement ?? anchorRef?.current ?? null;
+    const offAnchorResize = anchor ? observeElementResize(anchor, place) : () => undefined;
     let rafId = 0;
+    let transRafId = 0;
+    let transDeadline = 0;
     const schedulePlace = (ev?: Event) => {
       if (
         ev &&
@@ -167,20 +175,43 @@ export function useViewportReposition(targetRef: RefObject<HTMLElement | null>, 
         place();
       });
     };
+    const trackTransition = () => {
+      transDeadline = Math.max(transDeadline, performance.now() + 400);
+      if (transRafId) return;
+      const tick = () => {
+        place();
+        if (performance.now() < transDeadline) {
+          transRafId = window.requestAnimationFrame(tick);
+        } else {
+          transRafId = 0;
+        }
+      };
+      transRafId = window.requestAnimationFrame(tick);
+    };
+    const onTransitionEnd = () => {
+      transDeadline = 0;
+      schedulePlace();
+    };
     window.addEventListener("resize", schedulePlace);
     window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
+    window.addEventListener("transitionrun", trackTransition, { capture: true, passive: true });
+    window.addEventListener("transitionend", onTransitionEnd, { capture: true, passive: true });
     const vv = window.visualViewport;
     vv?.addEventListener("resize", schedulePlace);
     vv?.addEventListener("scroll", schedulePlace);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (transRafId) window.cancelAnimationFrame(transRafId);
       offResize();
+      offAnchorResize();
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
+      window.removeEventListener("transitionrun", trackTransition, true);
+      window.removeEventListener("transitionend", onTransitionEnd, true);
       vv?.removeEventListener("resize", schedulePlace);
       vv?.removeEventListener("scroll", schedulePlace);
     };
-  }, [targetRef, place]);
+  }, [targetRef, place, anchorRef]);
 }
 
 const NARROW_SHEET_QUERY = "(max-width: 959px)";
@@ -245,7 +276,12 @@ export function useDismissOnObscured(
       obs.observe(p, { attributes: true, attributeFilter: ["hidden", "inert"] });
       p = p.parentElement;
     }
-    obs.observe(document.body, { childList: true });
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["role"],
+    });
     return () => obs.disconnect();
   }, [anchorRef, contentRef, open]);
 }
@@ -288,12 +324,18 @@ function isInsideClosedDetails(el: HTMLElement, boundary?: HTMLElement): boolean
   return false;
 }
 
-function canRestoreFocus(el: Element | null): el is HTMLElement {
+export function canRestoreFocus(el: Element | null): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) return false;
   if (el.matches(":disabled") || el.closest("[hidden], [inert]")) return false;
   if (isInsideClosedDetails(el)) return false;
   return isElementVisible(el);
+}
+
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusable(el, container),
+  );
 }
 
 function restoreFocus(el: Element | null) {
@@ -354,10 +396,21 @@ export function useFocusTrap(
       const first = nodes[0]!;
       const last = nodes[nodes.length - 1]!;
       const cur = document.activeElement;
-      // 焦点位于外部桌面 Portal 弹层内时放行 Tab（React 19 子级 Portal 可能先于父弹窗插入 body）。
+      // 焦点位于外部桌面 Portal 弹层内时：仅放行弹层内部 Tab 移动，到达边界则回收到当前模态框，严禁逃逸背景。
       const activePop =
-        cur instanceof Element ? cur.closest("[data-mesh-popover], [data-ss-pop]") : null;
+        cur instanceof Element
+          ? cur.closest<HTMLElement>("[data-mesh-popover], [data-ss-pop]")
+          : null;
       if (activePop && !container.contains(cur) && !activePop.contains(container)) {
+        const popNodes = getFocusableElements(activePop);
+        if (popNodes.length > 0) {
+          const popFirst = popNodes[0]!;
+          const popLast = popNodes[popNodes.length - 1]!;
+          if (e.shiftKey && cur !== popFirst && cur !== activePop) return;
+          if (!e.shiftKey && cur !== popLast) return;
+        }
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus({ preventScroll: true });
         return;
       }
       if (e.shiftKey) {
@@ -393,7 +446,14 @@ export function useFocusTrap(
           entry.prevFocus.focus({ preventScroll: true });
         } else {
           const fallbackTop = focusTrapStack[focusTrapStack.length - 1];
-          if (fallbackTop) restoreFocus(fallbackTop.container);
+          if (fallbackTop) {
+            restoreFocus(fallbackTop.container);
+          } else if (document.activeElement === document.body || document.activeElement === null) {
+            const mainEl = document.querySelector<HTMLElement>('main, [role="main"]');
+            if (mainEl && canRestoreFocus(mainEl)) {
+              mainEl.focus({ preventScroll: true });
+            }
+          }
         }
       }
     };

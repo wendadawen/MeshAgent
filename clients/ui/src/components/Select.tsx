@@ -147,8 +147,66 @@ export function Select(props: {
   }, [open, close, closeAndFocusTrigger, focusOption]);
 
   useEffect(() => {
-    if (disabled && open) setOpen(false);
+    if (disabled && open) {
+      const hadFocus = Boolean(contentRef.current?.contains(document.activeElement));
+      setOpen(false);
+      if (hadFocus) {
+        const fallback = rootRef.current?.closest<HTMLElement>(
+          '[role="dialog"], main, [tabindex="-1"], section, form',
+        );
+        if (fallback) {
+          if (!fallback.hasAttribute("tabindex")) fallback.setAttribute("tabindex", "-1");
+          fallback.focus({ preventScroll: true });
+        }
+      }
+    }
   }, [disabled, open]);
+
+  const handleOpenKeyDownRef = useRef<(e: globalThis.KeyboardEvent) => void>(() => undefined);
+  handleOpenKeyDownRef.current = (e: globalThis.KeyboardEvent) => {
+    if (e.defaultPrevented) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAndFocusTrigger();
+      return;
+    }
+    if (e.key === "Tab") {
+      if (rootRef.current?.closest('[role="dialog"]')) e.preventDefault();
+      triggerRef.current?.focus({ preventScroll: true });
+      setOpen(false);
+      return;
+    }
+    if (flatOptions.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveActive((currentIdx + 1) % flatOptions.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveActive((currentIdx - 1 + flatOptions.length) % flatOptions.length);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      moveActive(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      moveActive(flatOptions.length - 1);
+    } else if (e.key === "Enter" || e.key === " ") {
+      const target = flatOptions[currentIdx];
+      if (target) {
+        e.preventDefault();
+        commit(target.value);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const pop = contentRef.current;
+    if (!pop) return;
+    const onKey = (e: globalThis.KeyboardEvent) => handleOpenKeyDownRef.current(e);
+    pop.addEventListener("keydown", onKey);
+    return () => pop.removeEventListener("keydown", onKey);
+  }, [open]);
 
   const handleOpenKeyDown = (e: ReactKeyboardEvent) => {
     if (e.key === "Escape") {
@@ -158,8 +216,9 @@ export function Select(props: {
       return;
     }
     if (e.key === "Tab") {
-      e.preventDefault();
-      closeAndFocusTrigger();
+      if (rootRef.current?.closest('[role="dialog"]')) e.preventDefault();
+      triggerRef.current?.focus({ preventScroll: true });
+      setOpen(false);
       return;
     }
     if (flatOptions.length === 0) return;
