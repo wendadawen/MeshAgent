@@ -13,33 +13,17 @@ use uuid::Uuid;
 pub const HUB_LOCK_FILE: &str = "hub.lock";
 
 #[cfg(unix)]
-const O_NOFOLLOW_FLAG: Option<i32> = {
-    #[cfg(any(
+fn unix_open_flags(nonblock: bool) -> Option<i32> {
+    let pair = if cfg!(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
         target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x"
-        )
-    ))]
-    {
-        Some(0o400_000)
-    }
-    #[cfg(all(
+    )) {
+        Some((0x0100, 0x0004))
+    } else if cfg!(all(
         any(target_os = "linux", target_os = "android"),
         any(
             target_arch = "arm",
@@ -47,44 +31,33 @@ const O_NOFOLLOW_FLAG: Option<i32> = {
             target_arch = "powerpc",
             target_arch = "powerpc64"
         )
-    ))]
-    {
-        Some(0o100_000)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        )
-    )))]
-    {
+    )) {
+        Some((0o100_000, 0o4000))
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        Some((0o400_000, 0o4000))
+    } else {
         None
-    }
-};
+    };
+    pair.map(|(nf, nb)| if nonblock { nf | nb } else { nf })
+}
 
 /// 在 Unix 上为 `OpenOptions` 附加 `O_NOFOLLOW`，从内核打开阶段阻断末级符号链接跟随。
 pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
-    if let Some(flag) = O_NOFOLLOW_FLAG {
+    if let Some(flags) = unix_open_flags(false) {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(flag);
+        options.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+/// 在 Unix 上同时附加 `O_NOFOLLOW | O_NONBLOCK`，防止常规文件被原子替换为 FIFO 后永久阻塞。
+pub(crate) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    if let Some(flags) = unix_open_flags(true) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(flags);
     }
     #[cfg(not(unix))]
     let _ = options;
@@ -151,7 +124,7 @@ pub(crate) fn verify_single_link_regular_or_missing(path: &Path) -> io::Result<b
 }
 
 /// 以只读且禁止跟随末级符号链接的方式打开单链接普通文件，并复核已打开句柄的普通文件类型、`nlink <= 1` 与 `(dev, ino)` 一致性。
-pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
+pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
     let before = fs::symlink_metadata(path)?;
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(io::Error::new(
@@ -162,7 +135,7 @@ pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
     verify_single_hardlink(&before, path)?;
     let mut options = OpenOptions::new();
     options.read(true);
-    apply_no_follow(&mut options);
+    apply_no_follow_nonblock(&mut options);
     let file = options.open(path)?;
     let after = file.metadata()?;
     if !after.is_file() {
@@ -276,24 +249,61 @@ pub fn ensure_real_dir(dir: &Path, private: bool) -> io::Result<()> {
     }
 }
 
-/// 创建目录（含缺失父目录）并强制目标目录非软链且仅本机用户可访问（Unix `0o700`）。
+/// 判断已存在目录是否为系统顶层固定别名软链（如 macOS `/tmp -> /private/tmp`、`/var -> /private/var`）。
+#[cfg(unix)]
+fn is_os_root_symlink_alias(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+#[cfg(not(unix))]
+fn is_os_root_symlink_alias(_path: &Path) -> bool {
+    false
+}
+
+/// 逐级校验缺失父目录链路无攻击软链，并以 `0o700` 创建每一级缺失目录（仅容忍系统顶层固定软链别名）。
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("路径为符号链接或非目录: {}", dir.display()),
-            ));
+    let mut missing = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !is_os_root_symlink_alias(&cursor) || !cursor.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("路径包含符号链接目录或非目录: {}", cursor.display()),
+                    ));
+                }
+                break;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("路径为非目录: {}", cursor.display()),
+                ));
+            }
+            Ok(_) => {
+                if missing.is_empty() {
+                    return restrict_verified_dir_mode(&cursor);
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_owned) else {
+                    return Err(err);
+                };
+                missing.push(name);
+                if !cursor.pop() || cursor.as_os_str().is_empty() {
+                    break;
+                }
+            }
+            Err(err) => return Err(err),
         }
-        return restrict_verified_dir_mode(dir);
     }
-    if let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-        && fs::symlink_metadata(parent).is_err()
-    {
-        fs::create_dir_all(parent)?;
+    for name in missing.into_iter().rev() {
+        cursor.push(name);
+        create_dir_atomic(&cursor, true)?;
     }
-    create_dir_atomic(dir, true)
+    Ok(())
 }
 
 /// 若普通文件存在则将其权限收紧为 `0o600`（拒绝跟随符号链接或修改多硬链接文件权限）。
@@ -336,15 +346,36 @@ pub fn precreate_private_file(path: &Path) -> io::Result<()> {
 
 /// 以 `0600` 唯一临时文件写入并原子 `rename` 覆盖目标文件（绝不覆盖软链或非普通文件）。
 pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
-    verify_regular_file_or_missing(target)?;
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标文件缺少父目录"))?;
+    if !parent.as_os_str().is_empty() {
+        let pmeta = fs::symlink_metadata(parent)?;
+        let bad = if pmeta.file_type().is_symlink() {
+            !is_os_root_symlink_alias(parent) || !parent.is_dir()
+        } else {
+            !pmeta.is_dir()
+        };
+        if bad {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("父目录为符号链接或非目录: {}", parent.display()),
+            ));
+        }
+    }
+    verify_regular_file_or_missing(target)?;
     let stem = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp_path = parent.join(format!(".{stem}.{}.tmp", Uuid::new_v4().simple()));
+    let uid = Uuid::new_v4().simple();
+    // 严格保证临时文件名 <= 255 字节，避免合法长文件名（218..=255B）触发 ENAMETOOLONG。
+    let tmp_name = if stem.len() + 38 <= 255 {
+        format!(".{stem}.{uid}.tmp")
+    } else {
+        format!(".t.{uid}.tmp")
+    };
+    let tmp_path = parent.join(tmp_name);
     let write_res = (|| -> io::Result<()> {
         let mut file = open_private_new(&tmp_path)?;
         tighten_open_file(&file)?;
@@ -447,6 +478,13 @@ fn restrict_verified_dir_mode(dir: &Path) -> io::Result<()> {
         ));
     }
     let mode = meta.permissions().mode() & 0o777;
+    // 只读目录（如 `0o555`）直接报 PermissionDenied，绝不在拿锁失败前篡改为 `0o500`。
+    if mode & 0o200 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("私有目录缺少写入权限（{mode:o}）: {}", dir.display()),
+        ));
+    }
     if mode & 0o077 != 0 {
         fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
     }

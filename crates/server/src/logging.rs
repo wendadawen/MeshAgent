@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::fs_util::{
-    apply_no_follow, ensure_private_dir, open_regular_readonly, remove_verified_file,
+    apply_no_follow_nonblock, ensure_private_dir, open_regular_readonly, remove_verified_file,
     same_file_identity, tighten_open_file, verify_single_hardlink,
     verify_single_link_regular_or_missing,
 };
@@ -30,9 +30,17 @@ impl FileSink {
     fn open(dir: &Path) -> Self {
         let path = dir.join("server.log");
         let backup = dir.join("server.log.1");
-        let (file, written) = ensure_private_dir(dir)
-            .and_then(|()| open_append(&path))
-            .unwrap_or_default();
+        let (file, written) = match ensure_private_dir(dir).and_then(|()| open_append(&path)) {
+            Ok(opened) => opened,
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "mesh-server 警告：无法打开日志文件 {}（后续日志仅输出到 stderr）: {err}",
+                    path.display()
+                );
+                (None, 0)
+            }
+        };
         Self {
             dir: dir.to_path_buf(),
             path,
@@ -113,7 +121,7 @@ fn open_append(path: &Path) -> io::Result<(Option<File>, u64)> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    apply_no_follow(&mut options);
+    apply_no_follow_nonblock(&mut options);
     let file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -228,14 +236,75 @@ pub(crate) fn is_log_attached_for(expected_dir: &Path) -> bool {
 
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-/// 只读读取 `<data_dir>/server.log` 末尾若干行（有界字节上限，拒绝跟随目录或文件软链）。
+/// 读取单个日志文件末尾至多 `budget` 字节；返回 `(文本, 是否发生字节截断, 文件总大小)`。
+fn read_tail_chunk(path: &Path, budget: u64) -> Result<(String, bool, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let read_err = |err: io::Error| format!("读取日志文件失败: {err}");
+    let mut file = match open_regular_readonly(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((String::new(), false, 0));
+        }
+        Err(err) => return Err(read_err(err)),
+    };
+    let size_bytes = file.metadata().map_err(read_err)?.len();
+    if budget == 0 || size_bytes == 0 {
+        return Ok((String::new(), size_bytes > 0, size_bytes));
+    }
+    let truncated = size_bytes > budget;
+    let seek_back = if truncated {
+        (budget + 1).min(size_bytes)
+    } else {
+        size_bytes
+    };
+    if truncated {
+        file.seek(SeekFrom::End(-(seek_back as i64)))
+            .map_err(read_err)?;
+    }
+    let mut buf = Vec::with_capacity(seek_back as usize);
+    file.take(seek_back)
+        .read_to_end(&mut buf)
+        .map_err(read_err)?;
+    let slice = if truncated {
+        // 多读 1 字节判断边界：若恰好位于换行后，则首行完整不得丢弃。
+        let started_after_nl = buf.first() == Some(&b'\n');
+        let body = if buf.len() > 1 { &buf[1..] } else { &buf[..] };
+        if started_after_nl {
+            align_utf8_tail_start(body)
+        } else if let Some(pos) = body.iter().position(|&b| b == b'\n')
+            && pos + 1 < body.len()
+        {
+            align_utf8_tail_start(&body[pos + 1..])
+        } else {
+            // 超长单行（含尾部 `\n`）保留末尾 UTF-8 对齐片段，避免返回空串。
+            align_utf8_tail_start(body)
+        }
+    } else {
+        &buf[..]
+    };
+    Ok((
+        String::from_utf8_lossy(slice).into_owned(),
+        truncated,
+        size_bytes,
+    ))
+}
+
+fn align_utf8_tail_start(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+        start += 1;
+    }
+    &bytes[start..]
+}
+
+/// 只读读取 `<data_dir>/server.log`（不足时衔接 `server.log.1`）末尾若干行。
 pub fn read_server_log_tail(
     data_dir: &Path,
     tail_lines: u32,
 ) -> Result<(String, String, bool, u64), String> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let path = data_dir.join("server.log");
+    let backup = data_dir.join("server.log.1");
     let path_str = path.display().to_string();
     let read_err = |err: io::Error| format!("读取日志文件失败: {err}");
     match fs::symlink_metadata(data_dir) {
@@ -246,35 +315,45 @@ pub fn read_server_log_tail(
         }
         Err(err) => return Err(read_err(err)),
     }
-    let mut file = match open_regular_readonly(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((path_str, String::new(), false, 0));
+    if tail_lines == 0 {
+        let size_bytes = match open_regular_readonly(&path) {
+            Ok(file) => file.metadata().map_err(read_err)?.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(read_err(err)),
+        };
+        return Ok((path_str, String::new(), size_bytes > 0, size_bytes));
+    }
+    let max_lines = tail_lines.clamp(1, 2000) as usize;
+    let (current_text, mut truncated, size_bytes) = read_tail_chunk(&path, MAX_LOG_TAIL_BYTES)?;
+    let mut current_lines: Vec<&str> = current_text.lines().collect();
+    let backup_text = if !truncated && current_lines.len() < max_lines {
+        let remaining_budget = MAX_LOG_TAIL_BYTES.saturating_sub(current_text.len() as u64);
+        match read_tail_chunk(&backup, remaining_budget) {
+            Ok((text, backup_trunc, _)) => {
+                truncated |= backup_trunc;
+                text
+            }
+            Err(_) => String::new(),
         }
-        Err(err) => return Err(read_err(err)),
+    } else {
+        String::new()
     };
-    let meta = file.metadata().map_err(read_err)?;
-    let size_bytes = meta.len();
-    let mut truncated = size_bytes > MAX_LOG_TAIL_BYTES;
-    if truncated {
-        file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)))
-            .map_err(read_err)?;
+    if !backup_text.is_empty() {
+        let mut combined: Vec<&str> = backup_text.lines().collect();
+        combined.append(&mut current_lines);
+        if combined.len() > max_lines {
+            truncated = true;
+            let text = combined[combined.len() - max_lines..].join("\n");
+            return Ok((path_str, text, truncated, size_bytes));
+        }
+        return Ok((path_str, combined.join("\n"), truncated, size_bytes));
     }
-    let mut buf = Vec::with_capacity(size_bytes.min(MAX_LOG_TAIL_BYTES) as usize);
-    file.take(MAX_LOG_TAIL_BYTES)
-        .read_to_end(&mut buf)
-        .map_err(read_err)?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if truncated && let Some(pos) = text.find('\n') {
-        // 跳过字节截断后残缺的首行，保证每行日志完整可读。
-        text = text[pos + 1..].to_owned();
-    }
-    let max_lines = tail_lines.clamp(20, 2000) as usize;
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() > max_lines {
+    let text = if current_lines.len() > max_lines {
         truncated = true;
-        text = lines[lines.len() - max_lines..].join("\n");
-    }
+        current_lines[current_lines.len() - max_lines..].join("\n")
+    } else {
+        current_text
+    };
     Ok((path_str, text, truncated, size_bytes))
 }
 
@@ -403,6 +482,33 @@ mod tests {
         assert_eq!(fs::read(&victim).unwrap(), b"sensitive-victim-data\n");
         let mode = fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_server_log_tail_handles_small_count_oversized_line_utf8_and_backup() {
+        let dir = std::env::temp_dir().join(format!("mesh-log-tail-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+
+        // 1. 请求 5 行不得被钳制放大为 20 行（V50-574）。
+        let mut backup = String::new();
+        for i in 1..=10 {
+            backup.push_str(&format!("old-{i}\n"));
+        }
+        fs::write(dir.join("server.log.1"), backup).unwrap();
+        fs::write(dir.join("server.log"), "new-1\nnew-2\n").unwrap();
+        let (_, text, _, _) = read_server_log_tail(&dir, 5).unwrap();
+        let got: Vec<&str> = text.lines().collect();
+        assert_eq!(got, vec!["old-8", "old-9", "old-10", "new-1", "new-2"]);
+
+        // 2. >256KB 单行带尾 `\n` 不得返回空串且无 U+FFFD 乱码（V50-570）。
+        let mut single = "汉".repeat((MAX_LOG_TAIL_BYTES as usize / 3) + 100);
+        single.push('\n');
+        fs::write(dir.join("server.log"), single).unwrap();
+        let (_, tail, truncated, _) = read_server_log_tail(&dir, 10).unwrap();
+        assert!(truncated);
+        assert!(!tail.is_empty());
+        assert!(!tail.contains('\u{FFFD}'));
         let _ = fs::remove_dir_all(&dir);
     }
 }

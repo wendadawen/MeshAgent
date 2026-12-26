@@ -1,84 +1,23 @@
 //! `mesh-server` 可执行入口：解析参数、启动后台服务并响应 Ctrl-C 优雅退出。
 
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use mesh_server::{DriverSet, ServerConfig, logging, start_server};
+use mesh_server::{DriverSet, ServerConfig, fs_util, logging, start_server};
 
 const MAX_TOKEN_FILE_BYTES: u64 = 16 * 1024;
-const SERVER_FLAGS: &[&str] = &["--bind", "--data-dir", "--name", "--enable-mock", "--help"];
+const SERVER_FLAGS: &[&str] = &[
+    "--bind",
+    "--data-dir",
+    "--name",
+    "--enable-mock",
+    "--help",
+    "--version",
+];
 const BRIDGE_FLAGS: &[&str] = &["--addr", "--token-file", "--help"];
 const BROWSER_MCP_FLAGS: &[&str] = &["--data-dir", "--cdp-endpoint", "--help"];
-
-#[cfg(unix)]
-fn unix_no_follow_nonblock_flags() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100 | 0x0004
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x"
-        )
-    ))]
-    {
-        0o400_000 | 0o4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000 | 0o4000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        )
-    )))]
-    {
-        0
-    }
-}
 
 #[tokio::main]
 async fn main() {
@@ -108,16 +47,22 @@ async fn main() {
         return;
     }
     if matches!(first, Some("--help" | "-h")) && raw_args.len() == 1 {
-        println!("用法：mesh-server [--bind 地址] [--data-dir 目录] [--name 名称] [--enable-mock]");
-        println!("子命令：mcp-bridge、browser-mcp、bg-mcp");
+        print_server_help();
+        return;
+    }
+    if matches!(first, Some("--version" | "-V")) && raw_args.len() == 1 {
+        println!("{}", mesh_server::server_version());
         return;
     }
 
-    let config = parse_config_os(&raw_args, std::env::var_os("MESHAGENT_HOME").as_deref())
-        .unwrap_or_else(|err| {
+    let config = match parse_config_os(&raw_args, std::env::var_os("MESHAGENT_HOME").as_deref()) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return,
+        Err(err) => {
             eprintln!("{err}，请运行 mesh-server --help");
             std::process::exit(2);
-        });
+        }
+    };
     // 先仅挂 stderr 日志，待 `start_server` 成功抢占数据目录独占锁后再挂载 `server.log`，
     // 防止双实例启动失败时踩坏在运 Hub 的日志文件与轮转备份。
     logging::init_stderr_logging();
@@ -161,6 +106,13 @@ fn required_value_str<'a>(
     Ok(val)
 }
 
+fn print_server_help() {
+    println!(
+        "用法：mesh-server [--bind 地址] [--data-dir 目录] [--name 名称] [--enable-mock] [--version] [--help]"
+    );
+    println!("子命令：mcp-bridge、browser-mcp、bg-mcp");
+}
+
 fn required_value_path<'a>(
     flag: &str,
     args: &mut impl Iterator<Item = &'a OsString>,
@@ -170,10 +122,12 @@ fn required_value_path<'a>(
     if raw.is_empty() {
         return Err(format!("{flag} 缺少参数值"));
     }
-    if let Some(val) = raw.to_str()
-        && (val.trim().is_empty() || known_flags.contains(&val))
-    {
-        return Err(format!("{flag} 缺少参数值"));
+    if let Some(val) = raw.to_str() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || known_flags.contains(&trimmed) {
+            return Err(format!("{flag} 缺少参数值"));
+        }
+        return Ok(PathBuf::from(trimmed));
     }
     Ok(PathBuf::from(raw))
 }
@@ -185,6 +139,8 @@ fn validate_bind_addr(addr: &str) -> Result<String, String> {
     }
     if let Some((host, port_str)) = trimmed.rsplit_once(':')
         && host.eq_ignore_ascii_case("localhost")
+        && !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
         && port_str.parse::<u16>().is_ok()
     {
         return Ok(trimmed.to_owned());
@@ -197,13 +153,14 @@ fn validate_bind_addr(addr: &str) -> Result<String, String> {
 #[cfg(test)]
 fn parse_config(raw_args: &[String]) -> Result<ServerConfig, String> {
     let os_args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-    parse_config_os(&os_args, std::env::var_os("MESHAGENT_HOME").as_deref())
+    parse_config_os(&os_args, std::env::var_os("MESHAGENT_HOME").as_deref())?
+        .ok_or_else(|| "已打印帮助或版本信息".to_owned())
 }
 
 fn parse_config_os(
     raw_args: &[OsString],
     env_home: Option<&OsStr>,
-) -> Result<ServerConfig, String> {
+) -> Result<Option<ServerConfig>, String> {
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir: Option<PathBuf> = None;
     let mut node_name = None;
@@ -213,10 +170,23 @@ fn parse_config_os(
     while let Some(raw) = args.next() {
         let arg = os_to_utf8(raw)?;
         match arg {
+            "--help" | "-h" => {
+                print_server_help();
+                return Ok(None);
+            }
+            "--version" | "-V" => {
+                println!("{}", mesh_server::server_version());
+                return Ok(None);
+            }
             "--bind" => {
                 bind_addr = validate_bind_addr(required_value_str(arg, &mut args, SERVER_FLAGS)?)?
             }
-            "--data-dir" => data_dir = Some(required_value_path(arg, &mut args, SERVER_FLAGS)?),
+            "--data-dir" => {
+                if data_dir.is_some() {
+                    return Err("--data-dir 参数重复指定".into());
+                }
+                data_dir = Some(required_value_path(arg, &mut args, SERVER_FLAGS)?);
+            }
             "--name" => {
                 node_name = Some(ServerConfig::normalize_node_name(required_value_str(
                     arg,
@@ -236,12 +206,12 @@ fn parse_config_os(
         None => resolve_default_data_dir(env_home)?,
     };
 
-    Ok(ServerConfig {
+    Ok(Some(ServerConfig {
         bind_addr,
         data_dir,
         node_name: node_name.unwrap_or_else(default_node_name),
         drivers,
-    })
+    }))
 }
 
 /// 解析默认本机数据目录（`$MESHAGENT_HOME` 去首尾空白或用户目录下的 `.meshagent/v4`）。
@@ -308,31 +278,18 @@ async fn wait_shutdown_signal() {
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|err| format!("读取{label}令牌文件元数据失败: {err}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{label}令牌文件必须是普通文件（拒绝软链或特殊文件）"
-        ));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let flags = unix_no_follow_nonblock_flags();
-        if flags != 0 {
-            options.custom_flags(flags);
-        }
-    }
-    let file = options
-        .open(path)
+    // 复用 `fs_util::open_regular_readonly` 单一真源（含 O_NOFOLLOW | O_NONBLOCK、nlink<=1、dev/ino 一致性）。
+    let file = fs_util::open_regular_readonly(path)
         .map_err(|err| format!("打开{label}令牌文件失败: {err}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|err| format!("校验{label}令牌文件句柄失败: {err}"))?;
-    if !opened_meta.is_file() {
-        return Err(format!("{label}令牌文件必须是普通文件"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if opened_meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!("{label}令牌文件权限过宽，必须仅属主可访问（0600）"));
+        }
     }
     if opened_meta.len() > MAX_TOKEN_FILE_BYTES {
         return Err(format!(
@@ -476,8 +433,34 @@ mod tests {
         }
         assert!(parse_config(&["--bind".into(), "not-a-valid-addr".into()]).is_err());
         assert!(parse_config(&["--bind".into(), "127.0.0.1:99999".into()]).is_err());
+        assert!(parse_config(&["--bind".into(), "localhost:+0".into()]).is_err());
         assert!(parse_config(&["--bind".into(), "localhost:0".into()]).is_ok());
         assert!(parse_config(&["--bind".into(), "[::1]:0".into()]).is_ok());
+        assert_eq!(
+            parse_config(&["--data-dir".into(), "  /tmp/mesh-trimmed  ".into()])
+                .unwrap()
+                .data_dir,
+            PathBuf::from("/tmp/mesh-trimmed")
+        );
+        assert!(
+            parse_config(&[
+                "--data-dir".into(),
+                "/tmp/a".into(),
+                "--data-dir".into(),
+                "/tmp/b".into()
+            ])
+            .is_err()
+        );
+        let multi_help = parse_config_os(
+            &[
+                OsString::from("--bind"),
+                OsString::from("127.0.0.1:0"),
+                OsString::from("--help"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(multi_help.is_none());
     }
 
     #[cfg(unix)]
@@ -497,24 +480,39 @@ mod tests {
             ],
             Some(bad_utf8.as_os_str()),
         )
+        .unwrap()
         .unwrap();
         assert_eq!(explicit.data_dir, PathBuf::from("/tmp/explicit"));
 
         // 首尾空格 MESHAGENT_HOME 必须 trim，防止在 CWD 下创建相对目录
         let padded = OsString::from("  /tmp/mesh-trimmed-home  ");
-        let cfg = parse_config_os(&[], Some(padded.as_os_str())).unwrap();
+        let cfg = parse_config_os(&[], Some(padded.as_os_str()))
+            .unwrap()
+            .unwrap();
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/mesh-trimmed-home"));
     }
 
     #[cfg(unix)]
     #[test]
     fn read_token_file_blocks_symlink_fifo_and_oversized_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = std::env::temp_dir().join(format!("mesh-tok-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let real = dir.join("real.tok");
         std::fs::write(&real, "  secret-token-123 \n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_token_file(&real, "测试").is_err(), "0644 权限必须被拒");
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_token_file(&real, "测试").unwrap(), "secret-token-123");
+
+        let hard = dir.join("hard.tok");
+        std::fs::hard_link(&real, &hard).unwrap();
+        assert!(read_token_file(&hard, "测试").is_err(), "硬链接必须被拒");
+        assert!(read_token_file(&real, "测试").is_err(), "nlink>1 必须被拒");
+        std::fs::remove_file(&hard).unwrap();
 
         let link = dir.join("link.tok");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -522,6 +520,7 @@ mod tests {
 
         let big = dir.join("big.tok");
         std::fs::write(&big, vec![b'a'; (MAX_TOKEN_FILE_BYTES + 1) as usize]).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_token_file(&big, "测试").is_err());
 
         let fifo = dir.join("pipe.tok");
