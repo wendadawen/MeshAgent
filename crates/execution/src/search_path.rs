@@ -45,8 +45,16 @@ pub fn is_executable(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
+        use nix::unistd::{AccessFlags, faccessat};
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(not(target_os = "android"))]
+        let flags = nix::fcntl::AtFlags::AT_EACCESS;
+        #[cfg(target_os = "android")]
+        let flags = nix::fcntl::AtFlags::empty();
+        // 同时核验存在至少一个可执行位（防止 root 下 `faccessat(X_OK)` 对 0o644 误判）
+        // 与当前进程有效 UID/GID 的真实可执行权限（拦截属主不可执行的 0o601 等场景）。
         meta.permissions().mode() & 0o111 != 0
+            && faccessat(None, path, AccessFlags::X_OK, flags).is_ok()
     }
     #[cfg(windows)]
     {
@@ -280,7 +288,12 @@ fn augment_path_with_env(
     let home = home.filter(|p| p.is_absolute());
     let local = home.map(|h| h.join(".local/bin"));
     let mut add = |dir: PathBuf| {
-        if !dir.as_os_str().is_empty() && !parts.contains(&dir) {
+        // 预先剔除无法拼入平台 PATH 的单条目录（如 Unix 下包含合法字符 `:` 的目录），
+        // 避免整次 `std::env::join_paths` 失败而清空全部补全目录（含 `/usr/bin:/bin`）。
+        if !dir.as_os_str().is_empty()
+            && std::env::join_paths([dir.as_os_str()]).is_ok()
+            && !parts.contains(&dir)
+        {
             parts.push(dir);
         }
     };
@@ -382,11 +395,93 @@ fn collect_extra_bin_dirs_with_env(
     dirs
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        // SemVer 2.0.0：纯数字标识小于非数字标识；数字按数值比较，文本按字典序比较。
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NvmVersion {
+    core: Vec<u32>,
+    is_stable: bool,
+    prerelease: Vec<PreIdent>,
+}
+
+impl Ord for NvmVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core
+            .cmp(&other.core)
+            // SemVer 2.0.0：同主次修订号时，正式版高于所有预发布版本。
+            .then_with(|| self.is_stable.cmp(&other.is_stable))
+            .then_with(|| self.prerelease.cmp(&other.prerelease))
+    }
+}
+
+impl PartialOrd for NvmVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_nvm_version(name: &str) -> Option<NvmVersion> {
+    let trimmed = name.trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
+    let core: Vec<u32> = core_str
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if core.is_empty() {
+        return None;
+    }
+    let (is_stable, prerelease) = match pre_str {
+        None | Some("") => (pre_str.is_none(), Vec::new()),
+        Some(pre) => {
+            let idents = pre
+                .split('.')
+                .map(|part| match part.parse::<u64>() {
+                    Ok(num) => PreIdent::Numeric(num),
+                    Err(_) => PreIdent::Text(part.to_owned()),
+                })
+                .collect();
+            (false, idents)
+        }
+    };
+    Some(NvmVersion {
+        core,
+        is_stable,
+        prerelease,
+    })
+}
+
 /// 在 `~/.nvm/versions/node/` 中选取版本号最新的 `bin` 目录，兼容 macOS 桌面端脱离 Shell 启动。
 fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
     let root = home.join(".nvm/versions/node");
     let entries = std::fs::read_dir(root).ok()?;
-    let mut versions: Vec<(Vec<u32>, PathBuf)> = entries
+    let mut versions: Vec<(NvmVersion, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let bin = entry.path().join("bin");
@@ -394,11 +489,7 @@ fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let key: Vec<u32> = name
-                .trim_start_matches(['v', 'V'])
-                .split('.')
-                .map(|part| part.parse::<u32>().unwrap_or(0))
-                .collect();
+            let key = parse_nvm_version(&name)?;
             Some((key, bin))
         })
         .collect();

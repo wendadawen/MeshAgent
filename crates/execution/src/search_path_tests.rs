@@ -183,6 +183,16 @@ fn is_executable_and_find_binary_respect_unix_exec_bit_and_symlinks() -> std::io
     assert!(!is_executable(&sub_dir));
     assert!(!is_executable(&non_exec));
 
+    // 属主无执行位但 other 有执行位（0o601）时，当前属主无权执行，不得误判或遮蔽后续有效命令。
+    let owner_no_exec = dir1.join("owner-blocked");
+    std::fs::write(&owner_no_exec, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&owner_no_exec, std::fs::Permissions::from_mode(0o601))?;
+    let real_owner_exec = dir2.join("owner-blocked");
+    std::fs::write(&real_owner_exec, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&real_owner_exec, std::fs::Permissions::from_mode(0o755))?;
+    assert!(!is_executable(&owner_no_exec));
+    assert!(is_executable(&real_owner_exec));
+
     // dir2 中真正具备可执行权限位的目标与指向它的软链应命中。
     let real_exec = dir2.join("mycli");
     std::fs::write(&real_exec, "#!/bin/sh\nexit 0\n")?;
@@ -196,6 +206,10 @@ fn is_executable_and_find_binary_respect_unix_exec_bit_and_symlinks() -> std::io
     assert_eq!(
         find_binary_in_path("mycli", &search),
         Some(real_exec.clone())
+    );
+    assert_eq!(
+        find_binary_in_path("owner-blocked", &search),
+        Some(real_owner_exec)
     );
     assert_eq!(find_binary_in_path("tool", &search), None);
     assert_eq!(find_binary_in_path("linked-cli", &search), Some(link_exec));
@@ -317,6 +331,86 @@ fn pathext_resolution_skips_extensionless_shims_and_matches_exe_cmd_bat() -> std
     );
     assert!(has_windows_executable_ext(&upper_exe));
     assert!(!has_windows_executable_ext(&shim));
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn colon_in_extra_dir_does_not_wipe_other_augmented_paths() -> std::io::Result<()> {
+    let root = std::env::temp_dir().join(format!("mesh-path-colon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let bad_mise = root.join("mise:bad");
+    let good_asdf = root.join("asdf-ok");
+    std::fs::create_dir_all(home.join(".local/bin"))?;
+    std::fs::create_dir_all(bad_mise.join("shims"))?;
+    std::fs::create_dir_all(good_asdf.join("shims"))?;
+
+    let merged = augment_path_with_env(
+        None,
+        Some(&home),
+        Some(bad_mise.as_os_str()),
+        Some(good_asdf.as_os_str()),
+        true,
+    )
+    .expect("含冒号的补全目录应被跳过而不清空其余补全路径");
+    let dirs: Vec<_> = std::env::split_paths(&merged).collect();
+    assert!(dirs.contains(&home.join(".local/bin")));
+    assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+    assert!(dirs.contains(&PathBuf::from("/bin")));
+    assert!(dirs.contains(&good_asdf.join("shims")));
+    assert!(!dirs.contains(&bad_mise.join("shims")));
+
+    // HOME 自身包含冒号时，也必须保留系统兜底目录。
+    let colon_home = root.join("home:colon");
+    std::fs::create_dir_all(colon_home.join(".local/bin"))?;
+    let fallback = augment_path_with_env(None, Some(&colon_home), None, None, true)
+        .expect("HOME 含冒号时仍应保留 /usr/bin 与 /bin");
+    let fallback_dirs: Vec<_> = std::env::split_paths(&fallback).collect();
+    assert!(fallback_dirs.contains(&PathBuf::from("/usr/bin")));
+    assert!(fallback_dirs.contains(&PathBuf::from("/bin")));
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn latest_nvm_node_bin_ranks_stable_above_prerelease_of_same_version() -> std::io::Result<()> {
+    let root = std::env::temp_dir().join(format!("mesh-nvm-semver-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let node_root = root.join(".nvm/versions/node");
+    for ver in [
+        "v22.14.0-alpha.1",
+        "v22.14.0-beta.2",
+        "v22.14.0-rc.1",
+        "v22.14.0-rc.10",
+        "v22.14.0",
+        "v22.13.9",
+        "not-a-version",
+    ] {
+        std::fs::create_dir_all(node_root.join(ver).join("bin"))?;
+    }
+    assert_eq!(
+        latest_nvm_node_bin(&root),
+        Some(node_root.join("v22.14.0/bin"))
+    );
+
+    // 仅存在同版本预发布时按 SemVer 比较：rc.10 > rc.2 > rc.1 > beta.2 > alpha.1。
+    std::fs::remove_dir_all(node_root.join("v22.14.0"))?;
+    std::fs::create_dir_all(node_root.join("v22.14.0-rc.2/bin"))?;
+    assert_eq!(
+        latest_nvm_node_bin(&root),
+        Some(node_root.join("v22.14.0-rc.10/bin"))
+    );
+
+    // 更高修订号的预发布仍高于较低修订号的正式版。
+    std::fs::create_dir_all(node_root.join("v22.14.1-rc.1/bin"))?;
+    assert_eq!(
+        latest_nvm_node_bin(&root),
+        Some(node_root.join("v22.14.1-rc.1/bin"))
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     Ok(())

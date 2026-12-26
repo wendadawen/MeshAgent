@@ -12,4 +12,4 @@ workspace = true
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", features = ["resource", "signal"] }
+nix = { version = "0.28", features = ["fs", "resource", "signal"] }
