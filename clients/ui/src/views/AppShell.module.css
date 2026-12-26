@@ -1,20 +1,29 @@
 .app {
+  --side-open-w: var(--side-w);
   --panel-open-w: max(
     var(--panel-min-w, 280px),
-    min(var(--panel-w), calc(100vw - var(--side-w) - var(--main-min-w, 300px)))
+    min(var(--panel-w), calc(100vw - var(--side-open-w) - var(--main-min-w, 300px) - 8px))
   );
   position: relative;
   display: flex;
   width: 100%;
   height: 100%;
-  overflow: hidden;
+  overflow: clip;
   background: var(--color-bg-side);
+}
+
+/* 桌面三栏同开且视口偏窄时优先收窄侧栏，确保右侧工作区与主聊天区同时守住最小可用宽度。 */
+.app[data-panel]:not([data-collapsed]):not([data-panel-max]) {
+  --side-open-w: max(
+    220px,
+    min(var(--side-w), calc(100vw - var(--panel-min-w, 280px) - var(--main-min-w, 300px) - 8px))
+  );
 }
 
 .app[data-collapsed] {
   --panel-open-w: max(
     var(--panel-min-w, 280px),
-    min(var(--panel-w), calc(100vw - var(--main-min-w, 300px)))
+    min(var(--panel-w), calc(100vw - var(--main-min-w, 300px) - 16px))
   );
 }
 
@@ -61,10 +70,10 @@
 .side {
   position: absolute;
   top: 0;
-  bottom: 0;
+  bottom: env(safe-area-inset-bottom, 0px);
   left: 0;
   z-index: var(--z-side);
-  width: var(--side-w);
+  width: var(--side-open-w);
   overflow: hidden;
   background: var(--color-bg-side);
   contain: layout paint style;
@@ -76,7 +85,7 @@
 }
 
 .sideIn {
-  width: var(--side-w);
+  width: var(--side-open-w);
   height: 100%;
 }
 
@@ -131,7 +140,7 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  margin: 8px 8px 8px var(--side-w);
+  margin: 8px 8px max(8px, env(safe-area-inset-bottom, 0px)) var(--side-open-w);
   overflow: hidden;
   border-radius: var(--radius-xl);
   background: var(--color-bg);
@@ -170,7 +179,7 @@
   position: absolute;
   top: 8px;
   right: 8px;
-  bottom: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom, 0px));
   z-index: var(--z-side);
   width: calc(var(--panel-open-w) - 8px);
   overflow: hidden;
@@ -196,7 +205,7 @@
 }
 
 .app[data-panel-max] .panel {
-  left: var(--side-w);
+  left: var(--side-open-w);
   right: 8px;
   width: auto;
 }

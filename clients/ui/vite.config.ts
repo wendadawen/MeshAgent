@@ -30,6 +30,7 @@ const pdfRoot = dirname(require.resolve("pdfjs-dist/package.json"));
 
 // MeshAgent 共享前端构建配置（直接打包即网页版，桌面与移动端原生壳直接内嵌本产物）
 export default defineConfig(() => {
+  let isBuild = false;
   let resolvedOutDir = "";
   return {
     plugins: [
@@ -52,6 +53,7 @@ export default defineConfig(() => {
       {
         name: "mesh-pdf-assets",
         configResolved(config) {
+          isBuild = config.command === "build";
           resolvedOutDir = isAbsolute(config.build.outDir)
             ? config.build.outDir
             : resolve(config.root, config.build.outDir);
@@ -112,7 +114,9 @@ export default defineConfig(() => {
               .pipe(res);
           });
         },
-        closeBundle() {
+        closeBundle(error?: Error) {
+          // 仅在正式构建成功时复制离线资源，避免构建失败或开发服务关闭后写入残留文件。
+          if (!isBuild || error || !resolvedOutDir) return;
           const destBase = join(resolvedOutDir, "pdfjs");
           mkdirSync(destBase, { recursive: true });
           for (const directory of pdfResources) {
