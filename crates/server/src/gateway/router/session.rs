@@ -17,8 +17,8 @@ use crate::gateway::idempotency::{
 use crate::gateway::{AppState, workspace};
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 use validate::{
-    MAX_MESSAGE_TEXT_BYTES, validate_and_normalize_images, validate_child_delegated_model,
-    validate_session_title,
+    MAX_MESSAGE_TEXT_BYTES, MAX_QUEUE_TOTAL_BYTES, validate_and_normalize_images,
+    validate_child_delegated_model, validate_session_title,
 };
 
 const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
@@ -259,11 +259,25 @@ pub(super) async fn run_op(
                 ));
             }
         }
-        SessionOp::RespondApproval(aid, _, _) => {
+        SessionOp::RespondApproval(aid, _, reason) => {
             validate_id(aid, "审批 ID")?;
+            if let Some(reason_text) = reason
+                && reason_text.len() > MAX_MESSAGE_TEXT_BYTES
+            {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "拒绝理由超过单条消息大小上限",
+                ));
+            }
         }
-        SessionOp::RespondQuestion(qid, _) => {
+        SessionOp::RespondQuestion(qid, answer) => {
             validate_id(qid, "提问 ID")?;
+            if answer.len() > MAX_MESSAGE_TEXT_BYTES {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "回答内容超过单条消息大小上限",
+                ));
+            }
         }
         SessionOp::Rename(title) => validate_session_title(title)?,
         _ => {}
@@ -291,6 +305,27 @@ pub(super) async fn run_op(
                 }
             }
             SessionOp::UpdateQueue(qid, text) => {
+                // 校验更新后的排队消息总字节数，防止绕过 `MAX_QUEUE_TOTAL_BYTES` 并打穿 `GetSession` 单帧上限。
+                let detail = s.sessions.get_session_detail(&session_id, Some(1)).await?;
+                if detail.queue.iter().any(|item| item.id == qid) {
+                    let next_total = detail
+                        .queue
+                        .iter()
+                        .map(|item| {
+                            if item.id == qid {
+                                text.len()
+                            } else {
+                                item.text.len()
+                            }
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    if next_total > MAX_QUEUE_TOTAL_BYTES {
+                        return Err(ErrorPayload::new(
+                            ErrorCode::InvalidInput,
+                            "排队消息总大小超过上限",
+                        ));
+                    }
+                }
                 s.sessions
                     .update_queued_message(&session_id, &qid, &text)
                     .await?;
@@ -415,8 +450,12 @@ pub(super) async fn reorder_pinned_sessions(
     state: &Arc<AppState>,
     session_ids: Vec<String>,
 ) -> Result<Reply, ErrorPayload> {
+    let mut validated = Vec::with_capacity(session_ids.len());
+    for raw in &session_ids {
+        validated.push(validate_id(raw, "会话 ID")?.to_owned());
+    }
     run_detached(state, |s| async move {
-        let sessions = s.sessions.reorder_pinned_sessions(&session_ids).await?;
+        let sessions = s.sessions.reorder_pinned_sessions(&validated).await?;
         Ok(Reply::Sessions { sessions })
     })
     .await

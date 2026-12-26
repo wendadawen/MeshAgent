@@ -62,15 +62,26 @@ async fn resolve_file_with_root(
     };
     let policy = {
         let data = data_dir.to_owned();
-        tokio::task::spawn_blocking(move || external_files::PathPolicy::new(&data))
-            .await
-            .map_err(|_| sensitive())?
+        tokio::task::spawn_blocking(move || {
+            std::sync::Arc::new(external_files::PathPolicy::new(&data))
+        })
+        .await
+        .map_err(|_| sensitive())?
     };
     if policy.is_sensitive(&requested) {
         return Err(sensitive());
     }
     if let (Some(c_root), Some(rel_slash)) = (canon_root.as_deref(), clean_rel.as_deref()) {
         check_rel_file_ancestors(c_root, rel_slash, &policy).await?;
+    } else {
+        // 对包含 `..` 的相对路径与绝对路径同样执行逐跳软链环与中间敏感路径拦截，防绕过 `check_rel_file_ancestors`。
+        let req_check = requested.clone();
+        let policy_check = std::sync::Arc::clone(&policy);
+        tokio::task::spawn_blocking(move || {
+            check_arbitrary_path_symlink_loops(&req_check, &policy_check)
+        })
+        .await
+        .map_err(|_| sensitive())??;
     }
     let canon = match tokio::fs::canonicalize(&requested).await {
         Ok(path) => path,
@@ -160,11 +171,95 @@ pub(super) async fn read_workspace_file_chunk(
     revision: Option<&str>,
 ) -> Result<Reply, ErrorPayload> {
     let scoped = resolve_file(state, session_id, path).await?;
-    let chunk = state
+    let mut chunk = state
         .fs
         .read_file_chunk(&scoped.path, offset, revision)
         .await?;
+    if let Some(name) = Path::new(&scoped.display_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+    {
+        chunk.file_name = name.to_owned();
+    }
     Ok(Reply::FileChunk(chunk))
+}
+
+/// 逐分量展开路径并跟踪符号链接跳转，拦截多跳软链环与中间经过的敏感凭据目录。
+fn check_arbitrary_path_symlink_loops(
+    requested: &Path,
+    policy: &external_files::PathPolicy,
+) -> Result<(), ErrorPayload> {
+    use std::collections::HashSet;
+    use std::path::Component;
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut current = PathBuf::new();
+    let mut hops = 0usize;
+    let mut queue: std::collections::VecDeque<Component<'_>> = requested.components().collect();
+    let mut owned_parts: Vec<PathBuf> = Vec::new();
+    let mut active_links: HashSet<PathBuf> = HashSet::new();
+    let mut remaining: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(comp) = queue.pop_front() {
+        remaining.push(comp.as_os_str().to_owned());
+    }
+    remaining.reverse();
+
+    while let Some(part) = remaining.pop() {
+        let p = Path::new(&part);
+        if part == std::ffi::OsStr::new("/") {
+            current = PathBuf::from("/");
+            continue;
+        }
+        if p.components().count() == 1
+            && matches!(p.components().next(), Some(Component::Prefix(_)))
+        {
+            current.push(p);
+            continue;
+        }
+        if part == std::ffi::OsStr::new(".") {
+            continue;
+        }
+        if part == std::ffi::OsStr::new("..") {
+            current.pop();
+            continue;
+        }
+        current.push(&part);
+        if policy.is_sensitive(&current) {
+            return Err(sensitive());
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        hops += 1;
+        if hops > MAX_SYMLINK_HOPS || !active_links.insert(current.clone()) {
+            return Err(ErrorPayload::new(
+                ErrorCode::FileAccessDenied,
+                "检测到软链循环或跳转层级过深",
+            ));
+        }
+        let target = std::fs::read_link(&current)
+            .map_err(|err| ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()))?;
+        owned_parts.push(target);
+        let Some(last) = owned_parts.last() else {
+            continue;
+        };
+        if last.is_absolute() {
+            current.clear();
+        } else {
+            current.pop();
+        }
+        let mut target_parts: Vec<std::ffi::OsString> = last
+            .components()
+            .map(|c| c.as_os_str().to_owned())
+            .collect();
+        target_parts.reverse();
+        remaining.extend(target_parts);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -206,6 +301,21 @@ mod hardlink_tests {
                 .await
                 .err()
                 .ok_or_else(|| format!("硬链接到 {alias} 必须被拦截"))?;
+            assert_eq!(err.code, ErrorCode::FileAccessDenied);
+        }
+        // 多跳软链环经 `..` 相对路径与绝对路径均必须被拦截（V50-881）。
+        let loop_a = project.join("loop_a");
+        let loop_b = project.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a)?;
+        std::os::unix::fs::symlink(&loop_a, &loop_b)?;
+        for bad in [
+            "../project/loop_a/file.txt",
+            loop_a.join("file.txt").to_string_lossy().as_ref(),
+        ] {
+            let err = resolve_file_with_root(&project, &data, bad)
+                .await
+                .err()
+                .ok_or_else(|| format!("软链环 {bad} 必须被拦截"))?;
             assert_eq!(err.code, ErrorCode::FileAccessDenied);
         }
         Ok(())

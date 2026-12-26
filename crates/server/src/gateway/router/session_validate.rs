@@ -5,9 +5,10 @@ use mesh_protocol::{ErrorCode, ErrorPayload, ImageAttachment, ProviderKind, Sess
 
 use crate::gateway::AppState;
 
-/// 入站单条消息正文、图片数量与 Base64 总上限。
+/// 入站单条消息正文、排队总字节、图片数量与 Base64 总上限。
 /// 与 `frame_fit::FRAME_BUDGET`（32 MiB - 64 KiB）保持严格余量，确保 JSON 转义与历史分页可完整出站。
 pub(in crate::gateway::router) const MAX_MESSAGE_TEXT_BYTES: usize = 512 * 1024;
+pub(in crate::gateway::router) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub(in crate::gateway::router) const MAX_MESSAGE_IMAGES_BASE64_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_IMAGES_PER_MESSAGE: usize = 16;
 
@@ -22,7 +23,20 @@ const ALLOWED_IMAGE_MIMES: &[&str] = &[
 ];
 
 pub(super) fn validate_session_title(title: &str) -> Result<(), ErrorPayload> {
-    if title.trim().chars().count() > MAX_SESSION_TITLE_CHARS {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "会话标题不能为空",
+        ));
+    }
+    if crate::gateway::auth::has_forbidden_name_char(title) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "会话标题不能包含控制字符、零宽字符或双向文本控制符",
+        ));
+    }
+    if trimmed.chars().count() > MAX_SESSION_TITLE_CHARS {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             format!("会话标题不能超过 {MAX_SESSION_TITLE_CHARS} 个字符"),

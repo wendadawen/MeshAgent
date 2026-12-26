@@ -85,14 +85,24 @@ where
 }
 
 pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Result<Option<String>, ErrorPayload> {
-    let Some(trimmed) = raw.map(str::trim).filter(|k| !k.is_empty()) else {
+    let Some(raw_str) = raw else {
         return Ok(None);
     };
-    if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+    if raw_str.len() > MAX_IDEMPOTENCY_KEY_LEN {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             format!("幂等键长度超过 {MAX_IDEMPOTENCY_KEY_LEN} 字节上限"),
         ));
+    }
+    if crate::gateway::auth::has_forbidden_name_char(raw_str) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "幂等键不能包含控制字符、零宽字符或双向文本控制符",
+        ));
+    }
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
     Ok(Some(format!("{prefix}:{trimmed}")))
 }

@@ -236,7 +236,11 @@ async fn archived_sessions_reject_mutating_and_sandbox_creating_routes() -> Test
         );
     }
     assert!(
-        !dir.path.join("workspaces").join(&archived.id).exists(),
+        !dir.path
+            .join("sessions")
+            .join(&archived.id)
+            .join("workspace")
+            .exists(),
         "已归档会话不得落盘创建沙箱目录"
     );
     Ok(())
@@ -329,6 +333,173 @@ async fn invalid_ids_and_case_insensitive_mcp_conflicts_return_invalid_input() -
                 Some(&principal),
                 "local",
                 mk_mcp("mymcp")
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestResult {
+    let (dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let archived = seed_session("arch-ws6", None, PermissionMode::Ask, true);
+    state.store.save_session(&archived).await?;
+
+    // 已认证 Link 严禁兑换配对码（V50-402）。
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::RedeemPairingCode {
+                    code: "bad".into(),
+                    link_name: "evil".into(),
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::Forbidden)
+    );
+
+    // 6 个已归档会话 Workspace/Git 命令一律返 SessionArchived 且不重建沙箱（V50-616/V50-880/S2-110）。
+    for cmd in [
+        Command::WorkspaceReadFile {
+            session_id: archived.id.clone(),
+            path: "a.txt".into(),
+        },
+        Command::WorkspaceReadFileChunk {
+            session_id: archived.id.clone(),
+            path: "a.txt".into(),
+            offset: 0,
+            revision: None,
+        },
+        Command::WorkspaceSearchFiles {
+            session_id: archived.id.clone(),
+            query: "a".into(),
+        },
+        Command::WorkspaceGitGraph {
+            session_id: archived.id.clone(),
+            limit: None,
+            branch: None,
+            search: None,
+        },
+        Command::WorkspaceGitDiff {
+            session_id: archived.id.clone(),
+            path: None,
+            scope: mesh_protocol::GitDiffScope::Unstaged,
+            path_in_repo: false,
+            base_sha: None,
+            head_sha: None,
+        },
+        Command::WorkspaceGitCommit {
+            session_id: archived.id.clone(),
+            sha: "HEAD".into(),
+            path: None,
+        },
+    ] {
+        assert_eq!(
+            err_code(dispatch(&state, uuid::Uuid::nil(), Some(&principal), "local", cmd).await),
+            Some(ErrorCode::SessionArchived)
+        );
+    }
+    assert!(
+        !dir.path
+            .join("sessions")
+            .join(&archived.id)
+            .join("workspace")
+            .exists()
+    );
+
+    // C1/BiDi/超长填充 ID、ReorderPinnedSessions、WebCdpDetach、空白/控制符标题均返 InvalidInput（V50-618/S2-110）。
+    let padded_bad = format!("{}a\r\n", " ".repeat(200));
+    for bad in ["abc\u{0085}def", "abc\u{202E}def", padded_bad.as_str()] {
+        assert_eq!(
+            err_code(
+                dispatch(
+                    &state,
+                    uuid::Uuid::nil(),
+                    Some(&principal),
+                    "local",
+                    Command::GetSession {
+                        session_id: bad.into(),
+                        limit: None,
+                    },
+                )
+                .await
+            ),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::ReorderPinnedSessions {
+                    session_ids: vec!["bad\0id".into()],
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::WebCdpDetach {
+                    tab_id: String::new(),
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    // RespondApproval reason / RespondQuestion answer 超限必须拒（S2-110 #2/#5）。
+    let active = new_test_session(&state).await;
+    let huge = "x".repeat(MAX_MESSAGE_TEXT_BYTES + 1);
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::RespondApproval {
+                    session_id: active.id.clone(),
+                    approval_id: "ap1".into(),
+                    decision: ApprovalDecision::Deny,
+                    reason: Some(huge.clone()),
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::RespondQuestion {
+                    session_id: active.id.clone(),
+                    question_id: "q1".into(),
+                    answer: huge,
+                },
             )
             .await
         ),

@@ -17,25 +17,29 @@ use session::SessionOp;
 
 pub(super) const MAX_ID_LEN: usize = 128;
 
-/// 统一校验协议标识符（非空、长度有界、无 NUL/控制字符），避免各路由错误码分裂或放大 NotFound 回显。
-pub(super) fn validate_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, ErrorPayload> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            format!("{label}不能为空"),
-        ));
-    }
-    if trimmed.len() > MAX_ID_LEN {
+/// 统一校验协议标识符（非空、长度有界、无控制字符/BiDi/零宽），避免各路由错误码分裂或放大 NotFound 回显。
+pub(in crate::gateway) fn validate_id<'a>(
+    raw: &'a str,
+    label: &str,
+) -> Result<&'a str, ErrorPayload> {
+    // 先在原始字符串上校验长度与非法字符，防止超长空白填充或 C1/BiDi/CRLF 绕过校验。
+    if raw.len() > MAX_ID_LEN {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             format!("{label}长度超过 {MAX_ID_LEN} 字节上限"),
         ));
     }
-    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+    if crate::gateway::auth::has_forbidden_name_char(raw) {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
-            format!("{label}包含非法控制字符"),
+            format!("{label}包含非法控制字符或双向文本控制符"),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("{label}不能为空"),
         ));
     }
     Ok(trimmed)
@@ -113,10 +117,16 @@ async fn dispatch_inner(
                 hidden_models,
                 pinned_models,
             };
-            hub::update_hub_settings(state, patch).await
+            hub::update_hub_settings(state, link_id, patch).await
         }
-        C::CreatePairingCode => hub::create_pairing_code(state).await,
+        C::CreatePairingCode => hub::create_pairing_code(state, link_id).await,
         C::RedeemPairingCode { code, link_name } => {
+            if current_link.is_some() {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "已配对连接不能兑换配对码",
+                ));
+            }
             hub::redeem_pairing_code(state, peer, code, link_name).await
         }
         C::ListLinks => hub::list_links(state).await,
@@ -125,8 +135,8 @@ async fn dispatch_inner(
         C::ListProviders { force_refresh } => hub::list_providers(state, force_refresh).await,
         C::ProbeProviderQuotas { provider } => hub::probe_provider_quotas(state, provider).await,
         C::ListExternalMcps => hub::list_external_mcps(state).await,
-        C::SaveExternalMcp { server } => hub::save_external_mcp(state, server).await,
-        C::DeleteExternalMcp { name } => hub::delete_external_mcp(state, name).await,
+        C::SaveExternalMcp { server } => hub::save_external_mcp(state, link_id, server).await,
+        C::DeleteExternalMcp { name } => hub::delete_external_mcp(state, link_id, name).await,
         C::ReadServerLog { tail_lines } => hub::read_server_log(state, tail_lines).await,
 
         // `SetFocus` 仅允许由连接主循环按序更新 `FocusRegistry`，禁止经异步 `dispatch` 静默返回 `Ok`。
@@ -359,8 +369,8 @@ async fn dispatch_inner(
             workspace::list_files(state, &active.id, path.as_deref()).await
         }
         C::WorkspaceReadFile { session_id, path } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
-            workspace::read_file(state, sid, &path).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::read_file(state, &active.id, &path).await
         }
         C::WorkspaceReadFileChunk {
             session_id,
@@ -368,12 +378,12 @@ async fn dispatch_inner(
             offset,
             revision,
         } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
-            workspace::read_file_chunk(state, sid, &path, offset, revision.as_deref()).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::read_file_chunk(state, &active.id, &path, offset, revision.as_deref()).await
         }
         C::WorkspaceSearchFiles { session_id, query } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
-            workspace::search_files(state, sid, &query).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::search_files(state, &active.id, &query).await
         }
         C::WorkspaceGitGraph {
             session_id,
@@ -381,8 +391,15 @@ async fn dispatch_inner(
             branch,
             search,
         } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
-            workspace::git_graph(state, sid, limit, branch.as_deref(), search.as_deref()).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::git_graph(
+                state,
+                &active.id,
+                limit,
+                branch.as_deref(),
+                search.as_deref(),
+            )
+            .await
         }
         C::WorkspaceGitDiff {
             session_id,
@@ -392,7 +409,7 @@ async fn dispatch_inner(
             base_sha,
             head_sha,
         } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
+            let active = require_active_session(state, &session_id).await?;
             let query = GitDiffQuery {
                 path: path.as_deref(),
                 scope,
@@ -400,15 +417,15 @@ async fn dispatch_inner(
                 base_sha: base_sha.as_deref(),
                 head_sha: head_sha.as_deref(),
             };
-            workspace::git_diff(state, sid, query).await
+            workspace::git_diff(state, &active.id, query).await
         }
         C::WorkspaceGitCommit {
             session_id,
             sha,
             path,
         } => {
-            let sid = validate_id(&session_id, "会话 ID")?;
-            workspace::git_commit(state, sid, &sha, path.as_deref()).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::git_commit(state, &active.id, &sha, path.as_deref()).await
         }
         C::SessionProcessTree { session_id } => {
             let sid = validate_id(&session_id, "会话 ID")?;

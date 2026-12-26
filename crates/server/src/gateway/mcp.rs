@@ -6,7 +6,7 @@ use crate::sessions::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 use crate::workspace::BG_MCP_NAME;
 
 /// 禁止外部 MCP 注入动态链接器、解释器选项、壳启动钩子、代理重定向与宿主凭证/接口覆写变量。
-const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_"];
+const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG_", "OPENSSL_"];
 const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
@@ -20,11 +20,18 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "EDITOR",
     "VISUAL",
     "PAGER",
+    "XDG_CONFIG_HOME",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "GLIBC_TUNABLES",
     "NODE_OPTIONS",
     "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_REPL_EXTERNAL_MODULE",
     "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
     "PYTHONHOME",
     "PYTHONPATH",
     "PYTHONSTARTUP",
@@ -39,11 +46,16 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "CLASSPATH",
     "GOFLAGS",
     "RUSTFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_HOME",
+    "ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_ASKPASS",
+    "SUDO_ASKPASS",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
     "GIT_TEMPLATE_DIR",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -60,6 +72,7 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_BIN",
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
     "OPENAI_API_KEY",
@@ -69,6 +82,8 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "GOOGLE_API_KEY",
     "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    "AGY_TOKEN",
+    "MESHAGENT_CHROME_BIN",
     "MESH_DATA_DIR",
     "MESH_AUTH_TOKEN",
 ];
@@ -147,7 +162,7 @@ pub(crate) fn validate_and_normalize_mcp(
     if has_nul_or_newline(command) {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
-            "外部 MCP 启动命令不能包含空字节或换行符",
+            "外部 MCP 启动命令不能包含控制字符或双向文本控制符",
         ));
     }
     if server.args.len() > MAX_MCP_ARGS {
@@ -167,7 +182,7 @@ pub(crate) fn validate_and_normalize_mcp(
         if has_nul_or_newline(arg) {
             return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
-                "外部 MCP 启动参数不能包含空字节或换行符",
+                "外部 MCP 启动参数不能包含控制字符或双向文本控制符",
             ));
         }
         total_bytes = total_bytes.saturating_add(arg.len());
@@ -203,7 +218,7 @@ pub(crate) fn validate_and_normalize_mcp(
         if has_nul_or_newline(&v) {
             return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
-                format!("外部 MCP 环境变量值不能包含空字节或换行符: {key}"),
+                format!("外部 MCP 环境变量值不能包含控制字符或双向文本控制符: {key}"),
             ));
         }
         if !seen.insert(key.to_ascii_uppercase()) {
@@ -232,7 +247,8 @@ pub(crate) fn validate_and_normalize_mcp(
 }
 
 fn has_nul_or_newline(value: &str) -> bool {
-    value.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    // 复用统一控制符/BiDi/零宽拦截，覆盖 NUL、CR/LF、ESC、VT 及 C1/双向控制符。
+    crate::gateway::auth::has_forbidden_name_char(value)
 }
 
 fn is_forbidden_env_key(key: &str) -> bool {
@@ -328,6 +344,21 @@ mod tests {
             "ANTHROPIC_BASE_URL",
             "OPENAI_BASE_URL",
             "BASH_FUNC_foo",
+            "GIT_CONFIG_COUNT",
+            "OPENSSL_CONF",
+            "ASKPASS",
+            "SSH_ASKPASS",
+            "RUSTC_WRAPPER",
+            "CARGO_HOME",
+            "SHELLOPTS",
+            "PS4",
+            "GLIBC_TUNABLES",
+            "NPM_CONFIG_USERCONFIG",
+            "NODE_REPL_EXTERNAL_MODULE",
+            "MESHAGENT_CHROME_BIN",
+            "CLAUDE_BIN",
+            "AGY_TOKEN",
+            "XDG_CONFIG_HOME",
         ] {
             let mut mcp = server("safe");
             mcp.env = vec![(key.into(), "val".into())];
@@ -340,6 +371,12 @@ mod tests {
         let mut newline_env = server("safe");
         newline_env.env = vec![("HEADLESS".into(), "1\r\n2".into())];
         assert!(validate_and_normalize_mcp(newline_env).is_err());
+
+        for bad_val in ["a\x1bb", "a\x0bb", "a\u{202E}b"] {
+            let mut bad_arg = server("safe");
+            bad_arg.args = vec![bad_val.into()];
+            assert!(validate_and_normalize_mcp(bad_arg).is_err());
+        }
 
         let mut huge_args = server("safe");
         huge_args.args = vec!["x".repeat(MAX_MCP_ARG_BYTES + 1)];

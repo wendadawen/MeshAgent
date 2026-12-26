@@ -46,18 +46,27 @@ pub(super) async fn get_hub_settings(state: &AppState) -> Result<Reply, ErrorPay
 
 pub(super) async fn update_hub_settings(
     state: &Arc<AppState>,
+    link_id: &str,
     patch: SettingsPatch,
 ) -> Result<Reply, ErrorPayload> {
-    // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁。
+    // 一旦开始落盘，断连也不能中断后续发布或提前释放更新锁；锁内复核调用方 Link 仍有效防撤销后落盘。
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
-        let updated = settings::apply(&s, patch).await?;
+        if let Err(err) = s.auth.link(&link_id).await {
+            return Err(err.into());
+        }
+        let updated = settings::apply_as(&s, Some(&link_id), patch).await?;
         notify_hub(&s, HubScope::Settings).await;
         Ok(Reply::HubSettings(public_settings(updated)))
     })
     .await
 }
 
-pub(super) async fn create_pairing_code(state: &AppState) -> Result<Reply, ErrorPayload> {
+pub(super) async fn create_pairing_code(
+    state: &AppState,
+    link_id: &str,
+) -> Result<Reply, ErrorPayload> {
+    state.auth.link(link_id).await?;
     let current = state.settings.get().await;
     let lan_addrs = state.lan_addrs();
     let (code, expires_at) = state
@@ -164,11 +173,15 @@ pub(super) async fn list_external_mcps(state: &AppState) -> Result<Reply, ErrorP
 
 pub(super) async fn save_external_mcp(
     state: &Arc<AppState>,
+    link_id: &str,
     server: ExternalMcpServer,
 ) -> Result<Reply, ErrorPayload> {
     let normalized = validate_and_normalize_mcp(server)?;
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
         let _guard = MCP_SAVE_LOCK.lock().await;
+        // 写锁内复核调用方 Link 未被撤销，杜绝 `RevokeLink` 返回后在途写仍落盘。
+        s.auth.link(&link_id).await?;
         let existing = s.store.list_external_mcps().await?;
         check_mcp_store_constraints(&existing, &normalized)?;
         s.store.save_external_mcp(&normalized).await?;
@@ -180,6 +193,7 @@ pub(super) async fn save_external_mcp(
 
 pub(super) async fn delete_external_mcp(
     state: &Arc<AppState>,
+    link_id: &str,
     name: String,
 ) -> Result<Reply, ErrorPayload> {
     let trimmed = validate_id(&name, "外部 MCP 名称")?.to_owned();
@@ -189,13 +203,17 @@ pub(super) async fn delete_external_mcp(
             "外部 MCP 名称超过 64 字节上限",
         ));
     }
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
+        let _guard = MCP_SAVE_LOCK.lock().await;
+        s.auth.link(&link_id).await?;
         if !s.store.delete_external_mcp(&trimmed).await? {
             return Err(ErrorPayload::new(
                 ErrorCode::NotFound,
                 format!("外部 MCP 不存在: {trimmed}"),
             ));
         }
+        drop(_guard);
         after_mcp_change(&s).await
     })
     .await

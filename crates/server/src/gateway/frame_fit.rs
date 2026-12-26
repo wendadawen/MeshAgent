@@ -32,12 +32,18 @@ impl std::io::Write for FrameBuffer {
 }
 
 fn truncate_with_suffix(text: &mut String, max_bytes: usize, suffix: &str) -> bool {
-    let prefix_len = crate::util::truncate_utf8(text, max_bytes).len();
-    if prefix_len == text.len() {
+    if text.len() <= max_bytes {
         return false;
     }
+    let body_budget = max_bytes.saturating_sub(suffix.len());
+    let prefix_len = crate::util::truncate_utf8(text, body_budget).len();
+    let use_suffix = !suffix.is_empty()
+        && prefix_len + suffix.len() < text.len()
+        && prefix_len + suffix.len() <= max_bytes;
     text.truncate(prefix_len);
-    text.push_str(suffix);
+    if use_suffix {
+        text.push_str(suffix);
+    }
     true
 }
 
@@ -60,6 +66,16 @@ fn degrade_oversized_event(event: &mut Event) -> bool {
                 }
             }
         }
+        Event::TextDelta { text } | Event::ThinkingDelta { text } => {
+            changed |= truncate_with_suffix(text, DEGRADED_TOOL_TEXT_BYTES, DEGRADED_TOOL_SUFFIX);
+        }
+        Event::ToolStarted { input_summary, .. } => {
+            changed |= truncate_with_suffix(
+                input_summary,
+                DEGRADED_TOOL_TEXT_BYTES,
+                DEGRADED_TOOL_SUFFIX,
+            );
+        }
         Event::ToolFinished {
             output_summary,
             input_summary,
@@ -80,10 +96,10 @@ fn degrade_oversized_event(event: &mut Event) -> bool {
     changed
 }
 
-fn degrade_oversized_reply(reply: &mut Reply) -> bool {
+fn degrade_oversized_reply(reply: &mut Reply, aggressive: bool) -> bool {
     let mut changed = false;
     match reply {
-        Reply::SessionHistoryPage { events, .. } => {
+        Reply::SessionHistoryPage { events, .. } | Reply::CollabTurnEvents { events, .. } => {
             for env in events {
                 changed |= degrade_oversized_event(&mut env.event);
             }
@@ -92,11 +108,36 @@ fn degrade_oversized_reply(reply: &mut Reply) -> bool {
             for env in events {
                 changed |= degrade_oversized_event(&mut env.event);
             }
-            for image in queue.iter_mut().flat_map(|msg| &mut msg.images) {
-                if !image.data_base64.is_empty() {
-                    image.data_base64.clear();
+            for msg in queue {
+                for image in &mut msg.images {
+                    if !image.data_base64.is_empty() {
+                        image.data_base64.clear();
+                        changed = true;
+                    }
+                }
+                if aggressive {
+                    changed |= truncate_with_suffix(
+                        &mut msg.text,
+                        DEGRADED_TOOL_TEXT_BYTES,
+                        DEGRADED_TOOL_SUFFIX,
+                    );
+                }
+            }
+        }
+        Reply::Sessions { sessions } => {
+            for session in sessions.iter_mut() {
+                if session.pending_summary.is_some() {
+                    session.pending_summary = None;
                     changed = true;
                 }
+                if aggressive {
+                    changed |= truncate_with_suffix(&mut session.title, 128, "…");
+                }
+            }
+            if aggressive && sessions.len() > 1 {
+                let keep = sessions.len() / 2;
+                sessions.truncate(keep.max(1));
+                changed = true;
             }
         }
         _ => {}
@@ -138,23 +179,48 @@ pub(super) fn fit_frame(
                     ServerFrame::StreamResync { .. } => return Ok(None),
                     ServerFrame::Response { result, .. } if stage == 0 => {
                         if let RpcResult::Ok(reply) = result
-                            && degrade_oversized_reply(reply)
+                            && degrade_oversized_reply(reply, false)
                         {
                             stage = 1;
+                        } else if let RpcResult::Ok(reply) = result
+                            && degrade_oversized_reply(reply, true)
+                        {
+                            stage = 2;
                         } else {
                             *result = RpcResult::Err(ErrorPayload::new(
                                 ErrorCode::Workspace,
                                 "响应内容超过单帧传输上限",
                             ));
-                            stage = 2;
+                            stage = 3;
                         }
                     }
                     ServerFrame::Response { result, .. } if stage == 1 => {
-                        *result = RpcResult::Err(ErrorPayload::new(
-                            ErrorCode::Workspace,
-                            "响应内容超过单帧传输上限",
-                        ));
-                        stage = 2;
+                        if let RpcResult::Ok(reply) = result
+                            && degrade_oversized_reply(reply, true)
+                        {
+                            stage = 2;
+                        } else {
+                            *result = RpcResult::Err(ErrorPayload::new(
+                                ErrorCode::Workspace,
+                                "响应内容超过单帧传输上限",
+                            ));
+                            stage = 3;
+                        }
+                    }
+                    ServerFrame::Response { result, .. } if stage == 2 => {
+                        // 对 Sessions 列表支持多轮折半直至落入单帧预算，避免超大规模列表锁死读取。
+                        if let RpcResult::Ok(reply) = result
+                            && matches!(reply.as_ref(), Reply::Sessions { sessions } if sessions.len() > 1)
+                            && degrade_oversized_reply(reply, true)
+                        {
+                            // 保持 stage == 2 继续缩减
+                        } else {
+                            *result = RpcResult::Err(ErrorPayload::new(
+                                ErrorCode::Workspace,
+                                "响应内容超过单帧传输上限",
+                            ));
+                            stage = 3;
+                        }
                     }
                     _ => return Err(err),
                 }
@@ -285,6 +351,53 @@ mod tests {
                 result: RpcResult::Ok(reply),
                 ..
             } if matches!(reply.as_ref(), Reply::SessionDetail { queue, .. } if queue[0].images[0].data_base64.is_empty())
+        ));
+    }
+
+    #[test]
+    fn degrades_text_thinking_tool_started_collab_turn_events_and_queue_text() {
+        let mut s = "a".repeat(16 * 1024 + 10);
+        assert!(truncate_with_suffix(
+            &mut s,
+            16 * 1024,
+            DEGRADED_TOOL_SUFFIX
+        ));
+        assert!(s.len() <= 16 * 1024, "截断后长度不得反向膨胀");
+
+        let mut text_ev = Event::TextDelta {
+            text: "x".repeat(20 * 1024),
+        };
+        assert!(degrade_oversized_event(&mut text_ev));
+        let mut think_ev = Event::ThinkingDelta {
+            text: "y".repeat(20 * 1024),
+        };
+        assert!(degrade_oversized_event(&mut think_ev));
+        let mut started_ev = Event::ToolStarted {
+            call_id: "c1".into(),
+            name: "sh".into(),
+            input_summary: "z".repeat(20 * 1024),
+        };
+        assert!(degrade_oversized_event(&mut started_ev));
+
+        let mut collab_reply = Reply::CollabTurnEvents {
+            events: vec![EventEnvelope {
+                seq: 1,
+                ts: 1,
+                session_id: Some("c1".into()),
+                event: Event::ToolFinished {
+                    call_id: "c1".into(),
+                    ok: true,
+                    output_summary: "o".repeat(20 * 1024),
+                    input_summary: None,
+                },
+            }],
+            has_more: false,
+        };
+        assert!(degrade_oversized_reply(&mut collab_reply, false));
+        assert!(matches!(
+            collab_reply,
+            Reply::CollabTurnEvents { events, .. }
+                if matches!(&events[0].event, Event::ToolFinished { output_summary, .. } if output_summary.len() <= DEGRADED_TOOL_TEXT_BYTES)
         ));
     }
 }

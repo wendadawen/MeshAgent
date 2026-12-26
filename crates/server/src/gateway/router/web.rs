@@ -145,6 +145,7 @@ pub(super) async fn cdp_detach(
     conn_id: Uuid,
     tab_id: &str,
 ) -> Result<Reply, ErrorPayload> {
+    let tab_id = super::validate_id(tab_id, "标签页 ID")?;
     state.web_preview.cdp_detach_for_conn(conn_id, tab_id).await;
     Ok(Reply::Ok)
 }
