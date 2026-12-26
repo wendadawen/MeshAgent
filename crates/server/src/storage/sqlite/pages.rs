@@ -1,14 +1,15 @@
 //! 事件分页、范围查询与历史字节预算裁剪：将排序方向（`Order`）与外置附件水合（`hydrate_blobs`）正交解耦。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use mesh_protocol::Event;
 use sqlx::Row;
 
-use super::codec::{EVENT_COLS, EventRow, as_u64, query_err};
+use super::codec::{EVENT_COLS, EventRow, as_u64, event_type_name, query_err};
 use super::{EventEnvelope, SqliteStore, StoreError, attachments};
 
-/// 超过该类型数时改用 `IN (...)` 查询，避免触及 SQLite `SQLITE_MAX_COMPOUND_SELECT`（500）上限（BUG-362）。
+/// 超过该类型数时改在 Rust 侧 `HashSet` 过滤，避免触及 SQLite 变量数与复合 SELECT 上限（BUG-362 / V50-214）。
 const MAX_UNION_EVENT_TYPES: usize = 64;
 /// 遇尾部连续退役/坏行时内部拉取批上限（消除 `limit=1` 逐行扫退化为 O(N^2)，BUG-770）。
 const MAX_SKIP_SCAN_BATCH: usize = 512;
@@ -46,8 +47,13 @@ impl SqliteStore {
         let Ok(seq_i64) = i64::try_from(since_seq) else {
             return Ok(Vec::new());
         };
-        let Some(start) = seq_i64.checked_add(1) else {
-            return Ok(Vec::new());
+        let start = if since_seq == 0 {
+            0
+        } else {
+            let Some(next) = seq_i64.checked_add(1) else {
+                return Ok(Vec::new());
+            };
+            next
         };
         self.event_page(
             None,
@@ -233,14 +239,17 @@ impl SqliteStore {
         if opts.limit == 0 || opts.event_types.is_some_and(<[&str]>::is_empty) {
             return Ok(Vec::new());
         }
+        let mut type_set = HashSet::new();
         let mut unique_types = Vec::new();
         if let Some(types) = opts.event_types {
+            type_set.reserve(types.len());
             for &ty in types {
-                if !unique_types.contains(&ty) {
+                if type_set.insert(ty) {
                     unique_types.push(ty);
                 }
             }
         }
+        let check_type = opts.event_types.is_some();
         let backwards = matches!(opts.order, Order::Desc);
         let dir = if opts.hydrate_blobs {
             self.attachments_dir.as_deref()
@@ -251,27 +260,31 @@ impl SqliteStore {
         let use_covering_union = session_id.is_some()
             && unique_types.len() >= 2
             && unique_types.len() <= MAX_UNION_EVENT_TYPES;
-        let use_in_filter = !use_covering_union && unique_types.len() >= 2;
+        let rust_filter_types = unique_types.len() > MAX_UNION_EVENT_TYPES;
+        let select_cols = if check_type {
+            format!("{EVENT_COLS}, event_type")
+        } else {
+            EVENT_COLS.to_owned()
+        };
         let sql = if use_covering_union {
-            build_covering_union_sql(unique_types.len(), order_sql)
+            build_covering_union_sql(unique_types.len(), order_sql).replacen(
+                &format!("SELECT {EVENT_COLS} FROM events"),
+                &format!("SELECT {select_cols} FROM events"),
+                1,
+            )
         } else {
             let scope = if session_id.is_some() {
                 "AND session_id = ?"
             } else {
                 ""
             };
-            let type_filter = if unique_types.is_empty() {
+            let type_filter = if unique_types.is_empty() || rust_filter_types {
                 String::new()
-            } else if use_in_filter {
-                let marks = std::iter::repeat_n("?", unique_types.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("AND event_type IN ({marks})")
             } else {
                 "AND event_type = ?".to_owned()
             };
             format!(
-                "SELECT {EVENT_COLS} FROM events \
+                "SELECT {select_cols} FROM events \
                  WHERE seq BETWEEN ? AND ? {scope} {type_filter} \
                  ORDER BY seq {order_sql} LIMIT ?"
             )
@@ -296,8 +309,8 @@ impl SqliteStore {
                 if let Some(id) = session_id {
                     query = query.bind(id);
                 }
-                for &ty in &unique_types {
-                    query = query.bind(ty);
+                if unique_types.len() == 1 {
+                    query = query.bind(unique_types[0]);
                 }
                 query
                     .bind(batch_limit as i64)
@@ -317,6 +330,22 @@ impl SqliteStore {
                     }
                 };
                 last_seq = Some(seq);
+                let row_event_type = if check_type {
+                    match row.try_get::<String, _>("event_type") {
+                        Ok(t) => {
+                            if rust_filter_types && !type_set.contains(t.as_str()) {
+                                continue;
+                            }
+                            Some(t)
+                        }
+                        Err(err) => {
+                            tracing::warn!(seq, "跳过 event_type 列类型损坏的事件行：{err}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let decoded = (|| {
                     let ts: i64 = row.try_get("ts")?;
                     let session_id: Option<String> = row.try_get("session_id")?;
@@ -331,6 +360,20 @@ impl SqliteStore {
                 match decoded {
                     Ok(event_row) => {
                         if let Some(env) = event_row.decode() {
+                            if let Some(ref col_type) = row_event_type {
+                                let payload_type = event_type_name(&env.event);
+                                if payload_type != Some(col_type.as_str())
+                                    || !type_set.contains(col_type.as_str())
+                                {
+                                    tracing::warn!(
+                                        seq,
+                                        col_type,
+                                        payload_type = payload_type.unwrap_or("unknown"),
+                                        "跳过 event_type 列与载荷类型不一致的事件行"
+                                    );
+                                    continue;
+                                }
+                            }
                             page.push(env);
                             if page.len() >= opts.limit as usize {
                                 break;
@@ -426,11 +469,9 @@ pub(super) fn trim_history_bytes(
             });
         }
         if bytes.0 > budget {
-            let cut = if Some(idx) == last_user_idx {
-                idx
-            } else {
-                idx + usize::from(!newest)
-            };
+            let cut = last_user_idx
+                .filter(|&u| u <= idx)
+                .unwrap_or(idx + usize::from(!newest));
             events.drain(..cut);
             return Ok(cut > 0);
         }

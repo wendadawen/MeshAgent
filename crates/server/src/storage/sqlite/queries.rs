@@ -1,18 +1,14 @@
 //! 切换 Agent 档案、统计遥测查询、回合启动合批落盘与启动恢复事务。
 
 use futures_util::TryStreamExt;
-use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
-use sqlx::FromRow;
+use mesh_protocol::{Event, EventEnvelope, Session};
+use sqlx::Row;
 
 use super::SqliteStore;
 use super::attachments::{
     BlobCleanupGuard, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
 };
-use super::codec::{
-    EventRow, SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err,
-    write_session_tx,
-};
-use super::collab::close_running_turns;
+use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session_tx};
 use crate::storage::{AgentProfile, StoreError};
 
 enum SessionTxExtra {
@@ -186,7 +182,7 @@ impl SqliteStore {
         Ok(envelopes)
     }
 
-    /// 只排序覆盖索引中的序号，再按主键取正文，逐行交给统计草稿，避免冷缓存时持有全量历史。
+    /// 只排序覆盖索引中的序号，再按主键取正文，逐行容错交给统计草稿，避免冷缓存持有全量历史或单行类型损坏中止扫描。
     pub async fn scan_session_telemetry_events(
         &self,
         session_id: &str,
@@ -194,7 +190,7 @@ impl SqliteStore {
         through_seq: u64,
         visit: &mut (dyn FnMut(EventEnvelope) + Send),
     ) -> Result<(), StoreError> {
-        let mut rows = sqlx::query_as::<_, EventRow>(
+        let mut rows = sqlx::query(
             "SELECT seq, ts, session_id, payload_json FROM events WHERE seq IN (\
              SELECT seq FROM events WHERE session_id = ?1 \
              AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched')\
@@ -205,8 +201,24 @@ impl SqliteStore {
         .bind(super::codec::as_i64(through_seq, "through_seq")?)
         .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(query_err)? {
-            if let Some(event) = row.decode() {
-                visit(event);
+            let decoded = (|| {
+                Ok::<_, sqlx::Error>(EventRow {
+                    seq: row.try_get("seq")?,
+                    ts: row.try_get("ts")?,
+                    session_id: row.try_get("session_id")?,
+                    payload_json: row.try_get("payload_json")?,
+                })
+            })();
+            match decoded {
+                Ok(event_row) => {
+                    if let Some(event) = event_row.decode() {
+                        visit(event);
+                    }
+                }
+                Err(err) => {
+                    let seq: Option<i64> = row.try_get("seq").ok();
+                    tracing::warn!(seq, "遥测扫描跳过列类型损坏的事件行：{err}");
+                }
             }
         }
         Ok(())
@@ -241,125 +253,18 @@ impl SqliteStore {
             .await
     }
 
-    /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件、
-    /// 同步落库 `SessionUpdated(Idle)`（以及曾残留非空/暂停队列时的 `QueueUpdated` 清空事件）并闭合运行中协作轮次。
-    /// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
-    pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
-        let update_sql = format!(
-            "UPDATE sessions SET status = 'idle', updated_at = ? \
-             WHERE status IN ('running', 'waiting_approval') RETURNING {SESSION_COLS}"
-        );
-        let rows = sqlx::query(&update_sql)
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        let mut recovered = Vec::with_capacity(rows.len());
-        for row in rows {
-            let session = SessionRow::from_row(&row)
-                .map_err(query_err)?
-                .into_session()?;
-            recovered.push(session);
-        }
-        // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；恢复事件均无附件，纯内存编码。
-        let mut envelopes = Vec::with_capacity(recovered.len());
-        let mut ids = Vec::with_capacity(recovered.len());
-        for session in recovered {
-            let id = session.id.clone();
-            let finish_event = Event::TurnFinished {
-                turn_id: format!("recovered-{now}"),
-                ok: false,
-                interrupted: true,
-                error: Some(ErrorPayload::new(
-                    ErrorCode::AgentExited,
-                    "Hub 重启，上轮运行已中断",
-                )),
-                duration_ms: 0,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-                suppress_notify: false,
-                git_base_sha: None,
-                git_head_sha: None,
-            };
-            let prepared_finish =
-                encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
-            let finish_env = insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
-
-            // 若崩溃前该会话曾广播过非空或暂停中的内存队列，补发清空事件让增量重连端同步清零。
-            let latest_queue_json: Option<String> = sqlx::query_scalar(
-                "SELECT payload_json FROM events \
-                 WHERE session_id = ? AND event_type = 'queue_updated' \
-                 ORDER BY seq DESC LIMIT 1",
-            )
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(query_err)?;
-            let needs_queue_clear = latest_queue_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Event>(raw).ok())
-                .is_some_and(|ev| {
-                    matches!(
-                        ev,
-                        Event::QueueUpdated { queue, held } if !queue.is_empty() || held
-                    )
-                });
-            if needs_queue_clear {
-                let clear_queue = encode_for_storage(
-                    &self.pool,
-                    &self.blob_tracker,
-                    None,
-                    Event::QueueUpdated {
-                        queue: Vec::new(),
-                        held: false,
-                    },
-                )
-                .await?;
-                insert_prepared_event(&mut *tx, Some(&id), clear_queue).await?;
-            }
-
-            // 以全局作用域落库最新 `Idle` 会话快照：所有按 `since_seq` 增量补齐的 Link 与通知缓存立即可收敛至 `Idle`，
-            // 且不侵入单会话对话时间线历史页。
-            let prepared_session = encode_for_storage(
-                &self.pool,
-                &self.blob_tracker,
-                None,
-                Event::SessionUpdated {
-                    session: Box::new(session),
-                },
-            )
-            .await?;
-            insert_prepared_event(&mut *tx, None, prepared_session).await?;
-
-            envelopes.push((id.clone(), finish_env));
-            ids.push(id);
-        }
-        close_running_turns(&mut tx, None, now).await?;
-        tx.commit().await.map_err(query_err)?;
-        for (id, env) in envelopes {
-            self.search.enqueue_event(Some(&id), env.seq, &env.event);
-        }
-        Ok(ids)
-    }
-
-    /// 直接在 SQL 层跳过子会话高吞吐正文/工具流水，按倒序分页返回可能对 Link 可见的候选事件序号。
+    /// 直接在 SQL 层跳过子会话高吞吐正文/工具流水与非法负序号，按倒序分页返回可能对 Link 可见的候选事件序号。
     pub async fn recent_visible_event_seqs(
         &self,
         through: u64,
         limit: u32,
     ) -> Result<Vec<u64>, StoreError> {
+        let through_i64 = i64::try_from(through).unwrap_or(i64::MAX);
         let rows: Vec<(i64,)> = sqlx::query_as(
             "SELECT e.seq \
              FROM events e \
              LEFT JOIN sessions s ON s.id = e.session_id \
-             WHERE e.seq <= ?1 \
+             WHERE e.seq >= 0 AND e.seq <= ?1 \
                AND NOT ( \
                  s.parent_id IS NOT NULL \
                  AND e.event_type IN ( \
@@ -370,7 +275,7 @@ impl SqliteStore {
              ORDER BY e.seq DESC \
              LIMIT ?2",
         )
-        .bind(super::codec::as_i64(through, "through")?)
+        .bind(through_i64)
         .bind(limit)
         .fetch_all(&self.pool)
         .await

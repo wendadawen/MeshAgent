@@ -25,6 +25,7 @@ mod collab;
 mod links;
 mod pages;
 mod queries;
+mod recovery;
 mod rows;
 mod schema;
 mod search;
@@ -406,6 +407,8 @@ impl SqliteStore {
 
 #[cfg(test)]
 mod collab_tests;
+#[cfg(test)]
+mod recovery_extra_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
