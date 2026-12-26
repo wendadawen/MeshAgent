@@ -7,7 +7,12 @@
   padding: 16px 14px;
 }
 
+.hubNameRow {
+  flex-wrap: nowrap;
+}
+
 .hubName {
+  flex: 0 1 auto;
   min-width: 0;
   margin-left: -6px;
   padding: 1px 6px;
@@ -30,8 +35,20 @@
   font-weight: 600;
 }
 
-.hstat .warnText {
+.hstat .warnText,
+.warnText {
   color: var(--color-warn-fg);
+}
+
+.relayErr {
+  font-size: var(--fs-sm);
+  color: var(--color-err-fg);
+}
+
+.linkName {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .linkActs {

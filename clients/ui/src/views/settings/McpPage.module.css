@@ -8,6 +8,12 @@
   box-shadow: 0 -1px 0 var(--color-line);
 }
 
+.mcpName {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
 .mcpToggle {
   display: flex;
   flex: 1;
@@ -65,5 +71,9 @@
 @media (max-width: 959px) {
   .shortInput {
     width: 100%;
+  }
+
+  .mcpToggle {
+    flex: 1 1 100%;
   }
 }

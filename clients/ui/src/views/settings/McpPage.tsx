@@ -22,16 +22,25 @@ import styles from "./Settings.module.css";
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const RESERVED_MCP_PREFIXES = ["mesh_team", "mesh_bg", "browser"] as const;
 
-export function McpPage() {
+export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
+  const { onDirtyChange } = props;
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const connected = connection.state === "connected";
+  const reconnecting = connection.state === "reconnecting";
+  const revoked = connection.state === "disconnected" && connection.reason?.code === "unauthorized";
   const serverPlatform = connected ? connection.server.platform : null;
   const interactive = useMesh(isInteractive);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const browserMcpEnabled = useMesh((s) => s.browserMcpEnabled);
   const servers = useMesh((s) => s.externalMcps);
   const [editingName, setEditingName] = useState<string | null>(null);
+  const [editingBase, setEditingBase] = useState<{
+    name: string;
+    command: string;
+    argsText: string;
+    envText: string;
+  } | null>(null);
   const editingNameRef = useRef<string | null>(null);
   editingNameRef.current = editingName;
   const [name, setName] = useState("");
@@ -49,16 +58,41 @@ export function McpPage() {
   const deletingName = actionLock.busyKey?.startsWith("del:") ? actionLock.busyKey.slice(4) : null;
   const formLocked = actionLock.busy;
   const writeDisabled = !connected || formLocked;
+  const hasDraftContent = Boolean(
+    name.trim() || command.trim() || argsText.trim() || envText.trim(),
+  );
+  const dirty = editingBase
+    ? name !== editingBase.name ||
+      command !== editingBase.command ||
+      argsText !== editingBase.argsText ||
+      envText !== editingBase.envText
+    : hasDraftContent;
+
+  const clearFormNotice = () => {
+    setFormError(null);
+    setOverwriteArmed(null);
+  };
 
   const resetForm = () => {
     setEditingName(null);
+    setEditingBase(null);
     setName("");
     setCommand("");
     setArgsText("");
     setEnvText("");
-    setFormError(null);
-    setOverwriteArmed(null);
+    clearFormNotice();
   };
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(
+    () => () => {
+      onDirtyChange?.(false);
+    },
+    [onDirtyChange],
+  );
 
   // 仅在切换 Hub 时重置动作锁，避免同 Hub 闪断重连提前解锁在途保存造成并发双写；
   // 删除二次确认态在断线/重连时仍复位，避免重连后误点确认删除。
@@ -79,8 +113,20 @@ export function McpPage() {
     }
   }, [overwriteArmed, servers]);
 
+  // 正在编辑的 MCP 被外部删除时退出编辑态，避免改名保存误向已删旧名发删除请求。
+  useEffect(() => {
+    if (!editingName || saving || revoked) return;
+    if (!servers.some((s) => s.name === editingName)) {
+      setEditingName(null);
+      setEditingBase(null);
+      setOverwriteArmed(null);
+      setFormError(`原配置「${editingName}」已被移除，已切换为新增模式`);
+    }
+  }, [editingName, servers, saving, revoked]);
+
   useEffect(() => {
     setEditingName(null);
+    setEditingBase(null);
     setName("");
     setCommand("");
     setArgsText("");
@@ -96,7 +142,8 @@ export function McpPage() {
     }
   }, [hubId, connected]);
 
-  if (!interactive) {
+  // 宽限期到期仍处于 reconnecting 或有未保存草稿（非撤销断线）时保留表单以免销毁编辑内容。
+  if (!interactive && (revoked || (!reconnecting && !dirty))) {
     return (
       <Card>
         <EmptyRow>请先连接 Hub 后管理 MCP</EmptyRow>
@@ -112,13 +159,20 @@ export function McpPage() {
 
   const editServer = (server: ExternalMcpServer) => {
     if (formLocked) return;
+    const nextArgs = formatShellArgs(server.args);
+    const nextEnv = server.env.map(([k, v]) => `${k}=${v}`).join("\n");
     setEditingName(server.name);
+    setEditingBase({
+      name: server.name,
+      command: server.command,
+      argsText: nextArgs,
+      envText: nextEnv,
+    });
     setName(server.name);
     setCommand(server.command);
-    setArgsText(formatShellArgs(server.args));
-    setEnvText(server.env.map(([k, v]) => `${k}=${v}`).join("\n"));
-    setFormError(null);
-    setOverwriteArmed(null);
+    setArgsText(nextArgs);
+    setEnvText(nextEnv);
+    clearFormNotice();
   };
 
   const removeServer = async (serverName: string) => {
@@ -171,8 +225,7 @@ export function McpPage() {
       setFormError(`已存在同名配置「${cleanName}」，再次点击保存将覆盖原配置`);
       return;
     }
-    setFormError(null);
-    setOverwriteArmed(null);
+    clearFormNotice();
     const oldName = editingName;
     await actionLock.run(
       "save",
@@ -183,14 +236,22 @@ export function McpPage() {
           args: parsedArgs.args,
           env: parsedEnv.entries,
         });
-        // 编辑已有 MCP 并改名保存成功后，清理旧名配置避免残留双份重复项。
+        // 编辑已有 MCP 并改名保存成功后，清理旧名配置并校验返回值避免静默遗留双份配置。
         if (saved && oldName && oldName !== cleanName) {
-          await deleteExternalMcp(oldName);
+          const deleted = await deleteExternalMcp(oldName);
+          return { saved: true, oldDeleteFailed: !deleted };
         }
-        return saved;
+        return { saved, oldDeleteFailed: false };
       },
-      (ok) => {
-        if (ok) resetForm();
+      (res) => {
+        if (!res.saved) return;
+        if (res.oldDeleteFailed && oldName) {
+          setFormError(
+            `新配置「${cleanName}」已保存，但删除旧配置「${oldName}」失败，请手动删除或重试`,
+          );
+          return;
+        }
+        resetForm();
       },
     );
   };
@@ -205,6 +266,11 @@ export function McpPage() {
 
   return (
     <>
+      {!connected ? (
+        <Card>
+          <EmptyRow>连接已断开，重连后可继续保存或修改</EmptyRow>
+        </Card>
+      ) : null}
       <Group title="内置能力" />
       <Card>
         <Row
@@ -240,7 +306,7 @@ export function McpPage() {
                   >
                     <Icon name={expanded ? "chevD" : "chevR"} size={13} className={styles.rowIco} />
                     <span className={styles.rowText}>
-                      <b>{server.name}</b>
+                      <b className={mcpStyles.mcpName}>{server.name}</b>
                     </span>
                   </button>
                   <Button size="xs" disabled={formLocked} onClick={() => editServer(server)}>
@@ -281,8 +347,7 @@ export function McpPage() {
             value={name}
             onChange={(e) => {
               setName(e.target.value);
-              setFormError(null);
-              setOverwriteArmed(null);
+              clearFormNotice();
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
@@ -295,7 +360,7 @@ export function McpPage() {
             value={command}
             onChange={(e) => {
               setCommand(e.target.value);
-              setFormError(null);
+              clearFormNotice();
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
@@ -310,7 +375,7 @@ export function McpPage() {
             value={argsText}
             onChange={(e) => {
               setArgsText(e.target.value);
-              setFormError(null);
+              clearFormNotice();
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
@@ -326,13 +391,15 @@ export function McpPage() {
             value={envText}
             onChange={(e) => {
               setEnvText(e.target.value);
-              setFormError(null);
+              clearFormNotice();
             }}
           />
         </div>
         {formError ? (
           <div className={styles.row}>
-            <span className={mcpStyles.mcpErr}>{formError}</span>
+            <span className={mcpStyles.mcpErr} role="alert">
+              {formError}
+            </span>
           </div>
         ) : null}
         <div className={styles.row}>

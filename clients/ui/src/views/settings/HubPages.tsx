@@ -26,6 +26,7 @@ import { useConfirmAction, useHubActionLock, useNow } from "../hooks";
 import { useMountedRef } from "../../components/asyncHooks";
 import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
+import { validateRelayUrl } from "./relayUrl";
 import { ServerLogModal } from "./ServerLogModal";
 import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
@@ -110,7 +111,7 @@ export function HubServicePage() {
         <div className={hubStyles.hstat}>
           <StatusDot tone={dotTone} large />
           <div className={styles.rowText}>
-            <b>
+            <b className={hubStyles.hubNameRow}>
               <EditableText
                 key={hubId ?? "none"}
                 value={hubName}
@@ -253,9 +254,12 @@ export function LinksPage() {
   const hubId = useMesh((s) => s.hubId);
   const links = useMesh((s) => s.links);
   const currentLink = useMesh((s) => s.currentLink);
-  const online = useMesh((s) => s.connection.state === "connected");
+  const connection = useMesh((s) => s.connection);
+  const online = connection.state === "connected";
+  const revoked = connection.state === "disconnected" && connection.reason?.code === "unauthorized";
   const interactive = useMesh(isInteractive);
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [pairError, setPairError] = useState<string | null>(null);
   const actionLock = useHubActionLock<string>();
   const wasOnlineRef = useRef(online);
   const linksLenRef = useRef(links.length);
@@ -268,11 +272,24 @@ export function LinksPage() {
     if (pair && left === 0) setPair(null);
   }, [pair, left]);
 
+  // 仅在切换 Hub 或撤销断线时清空仍有效的配对码与动作锁；瞬时失去 interactive 不销毁配对码。
   useEffect(() => {
     actionLock.reset();
     setPair(null);
+    setPairError(null);
+  }, [hubId, actionLock.reset]);
+
+  useEffect(() => {
+    if (revoked) {
+      actionLock.reset();
+      setPair(null);
+      setPairError(null);
+    }
+  }, [revoked, actionLock.reset]);
+
+  useEffect(() => {
     disarm();
-  }, [hubId, interactive, actionLock.reset, disarm]);
+  }, [hubId, interactive, disarm]);
 
   // 仅在列表尚未同步或刚从离线恢复时补拉，避免直达已同步的 LinksPage 重复发送 list_links。
   useEffect(() => {
@@ -318,13 +335,31 @@ export function LinksPage() {
             </div>
           </div>
         ) : (
-          <Row label="添加新 Link">
+          <Row
+            label="添加新 Link"
+            sub={
+              pairError ? (
+                <span role="alert" className={hubStyles.warnText}>
+                  {pairError}
+                </span>
+              ) : undefined
+            }
+          >
             <Button
               variant="primary"
               size="sm"
               disabled={!online || busy}
               onClick={() =>
-                void run("pair", hubActions.createPairingCode, (res) => res && setPair(res))
+                void run("pair", hubActions.createPairingCode, (res) => {
+                  if (!res) return;
+                  if (!Number.isFinite(res.expiresAt) || res.expiresAt <= Date.now()) {
+                    setPair(null);
+                    setPairError("配对码已过期，请检查本机与 Hub 时钟同步后重试");
+                    return;
+                  }
+                  setPairError(null);
+                  setPair(res);
+                })
               }
             >
               {busyKey === "pair" ? "生成中…" : "生成配对码"}
@@ -347,7 +382,7 @@ export function LinksPage() {
               icon={<Icon name={iconName} size={18} className={styles.rowIco} />}
               label={
                 <>
-                  {d.name}
+                  <span className={hubStyles.linkName}>{d.name}</span>
                   {isSelf ? <Tag accent>本 Link</Tag> : null}
                 </>
               }
@@ -371,13 +406,15 @@ export function LinksPage() {
   );
 }
 
-export function NetworkPage() {
+export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
+  const { onDirtyChange } = props;
   const { current, online, meta } = useHubStatus();
   const hubId = current?.hubId ?? null;
   const relayUrl = useMesh((s) => s.relayUrl);
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
   const [draftRelay, setDraftRelay] = useState<string | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
   const saveLock = useHubActionLock<"save" | "mode">();
   const ime = useCompositionGuard();
 
@@ -386,15 +423,33 @@ export function NetworkPage() {
     saveLock.reset();
     ime.reset();
     setDraftRelay(null);
+    setRelayError(null);
   }, [hubId, saveLock.reset, ime.reset]);
 
   const saving = saveLock.busy;
   const inputValue = draftRelay ?? savedRelay;
   const dirty = draftRelay !== null && draftRelay.trim() !== savedRelay;
 
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(
+    () => () => {
+      onDirtyChange?.(false);
+    },
+    [onDirtyChange],
+  );
+
   const saveRelay = async () => {
     if (!dirty || draftRelay === null) return;
     const next = draftRelay.trim();
+    const invalid = validateRelayUrl(next);
+    if (invalid) {
+      setRelayError(invalid);
+      return;
+    }
+    setRelayError(null);
     const normalized = normalizeRelayUrl(next);
     const targetHubId = hubId;
     const settleSavedDraft = () => {
@@ -402,7 +457,11 @@ export function NetworkPage() {
       const hub = s.hubs.find((h) => h.hubId === s.hubId);
       const latestSaved =
         s.connection.state === "connected" ? (s.relayUrl ?? "") : (hub?.relayUrl ?? "");
-      setDraftRelay(latestSaved === normalized ? null : normalized);
+      setDraftRelay(
+        latestSaved === normalized || normalizeRelayUrl(latestSaved) === normalized
+          ? null
+          : normalized,
+      );
     };
     if (online) {
       await saveLock.run(
@@ -415,7 +474,18 @@ export function NetworkPage() {
     } else {
       await saveLock.run(
         "save",
-        async () => Boolean(await hubActions.setHubNetwork({ relayUrl: next })),
+        async () => {
+          const ok = Boolean(await hubActions.setHubNetwork({ relayUrl: next }));
+          if (ok) return true;
+          // 离线保存时 setHubNetwork 内部重连必然失败返 false；若本机列表已落盘则仍应清掉明文草稿。
+          const hub = useMesh.getState().hubs.find((h) => h.hubId === targetHubId);
+          const storedNormalized = normalizeRelayUrl(hub?.relayUrl);
+          return (
+            hub !== undefined &&
+            storedNormalized === normalized &&
+            storedNormalized !== normalizeRelayUrl(savedRelay)
+          );
+        },
         (ok) => {
           if (ok && useMesh.getState().hubId === targetHubId) settleSavedDraft();
         },
@@ -471,7 +541,10 @@ export function NetworkPage() {
                 grow
                 disabled={saving}
                 value={inputValue}
-                onChange={(e) => setDraftRelay(e.target.value)}
+                onChange={(e) => {
+                  setDraftRelay(e.target.value);
+                  if (relayError) setRelayError(null);
+                }}
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}
                 onKeyDown={(e) => {
@@ -492,6 +565,13 @@ export function NetworkPage() {
                 {saving ? "保存中…" : "保存"}
               </Button>
             </div>
+            {relayError ? (
+              <div className={styles.row}>
+                <span role="alert" className={hubStyles.relayErr}>
+                  {relayError}
+                </span>
+              </div>
+            ) : null}
           </>
         ) : (
           <Row label="中继地址">
