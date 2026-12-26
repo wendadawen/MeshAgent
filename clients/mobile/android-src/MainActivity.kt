@@ -1,8 +1,11 @@
 package dev.meshagent.mobile
 
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -12,12 +15,19 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
     companion object {
+        private const val TAG = "MeshMainActivity"
         private const val NOTIF_ID_EXTRA = "NotificationId"
         private const val NOTIF_OBJ_EXTRA = "LocalNotficationObject"
         private const val NOTIF_ACTION_EXTRA = "NotificationUserAction"
+        private const val NOTIF_REPEAT_EXTRA = "NotificationRepeating"
+        private const val NOTIF_REMOTE_INPUT_EXTRA = "NotificationRemoteInput"
+        // 与 crates/connector/src/notify/target.rs 的 FIRST_NOTIFICATION_ID 对齐，绝不触碰 41001 保活条。
+        private const val FIRST_ALERT_NOTIFICATION_ID = 50_000
+        private val meshStalePurgedOnce = AtomicBoolean(false)
         @Volatile private var meshPluginLoadedOnce = false
     }
 
@@ -31,8 +41,31 @@ class MainActivity : TauriActivity() {
     private var meshPendingNotifyIntent: Intent? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (meshStalePurgedOnce.compareAndSet(false, true)) {
+            purgeStaleAlertNotifications()
+        }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+    }
+
+    // Android 端 tauri-plugin-notification 的 getActive() 会将非字符串 extra 序列化为 null，
+    // 导致 Rust ActiveNotification(HashMap<String, String>) 反序列化 100% 失败；
+    // 进程冷启动且 Rust 运行时初始化前直接经 NotificationManager 清理旧提醒通知。
+    private fun purgeStaleAlertNotifications() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            for (sbn in nm.activeNotifications) {
+                if (sbn.id >= FIRST_ALERT_NOTIFICATION_ID) {
+                    if (sbn.tag == null) {
+                        nm.cancel(sbn.id)
+                    } else {
+                        nm.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "清理冷启动遗留提醒通知失败: ${err.message}")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -149,21 +182,44 @@ class MainActivity : TauriActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
     }
 
-    // 强制覆写 LocalNotficationObject 仅留通知整数 ID，防止导出 Activity 的任意 Intent 注入伪造 extra 或敏感内容。
+    // 仅放行本应用告警 ID 段（>= FIRST_ALERT_NOTIFICATION_ID）的 tap 通知意图，并强制覆写 LocalNotficationObject 仅留整数 ID；
+    // 其余分支一律剥离全部通知 extra，防止导出 Activity 的外部 Intent 注入伪造 JSON 或撤回保活条/任意通知。
     private fun captureNotificationIntent(candidate: Intent?): Boolean {
-        if (candidate == null || Intent.ACTION_MAIN != candidate.action) return false
-        val notifId = candidate.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE)
-        if (notifId == Int.MIN_VALUE) return false
-        val action = candidate.getStringExtra(NOTIF_ACTION_EXTRA)
-        if (action != null && action != "tap") return false
-        candidate.putExtra(NOTIF_OBJ_EXTRA, "{\"id\":$notifId}")
-        return true
+        if (candidate == null) return false
+        val isValidTap = try {
+            if (Intent.ACTION_MAIN != candidate.action) {
+                false
+            } else {
+                val notifId = candidate.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE)
+                val action = candidate.getStringExtra(NOTIF_ACTION_EXTRA)
+                if (notifId < FIRST_ALERT_NOTIFICATION_ID || action != "tap") {
+                    false
+                } else {
+                    candidate.putExtra(NOTIF_OBJ_EXTRA, "{\"id\":$notifId}")
+                    true
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!isValidTap) {
+            clearNotificationExtras(candidate)
+        }
+        return isValidTap
     }
 
     private fun clearNotificationExtras(candidate: Intent?) {
-        candidate?.removeExtra(NOTIF_ID_EXTRA)
-        candidate?.removeExtra(NOTIF_OBJ_EXTRA)
-        candidate?.removeExtra(NOTIF_ACTION_EXTRA)
+        if (candidate == null) return
+        try {
+            candidate.removeExtra(NOTIF_ID_EXTRA)
+            candidate.removeExtra(NOTIF_OBJ_EXTRA)
+            candidate.removeExtra(NOTIF_ACTION_EXTRA)
+            candidate.removeExtra(NOTIF_REPEAT_EXTRA)
+            candidate.removeExtra(NOTIF_REMOTE_INPUT_EXTRA)
+        } catch (_: Exception) {
+            // 外部恶意 Intent 携带损坏 Parcelable 时直接丢弃整个 extras Bundle
+            candidate.replaceExtras(null as Bundle?)
+        }
     }
 
     // 统一在原生内容容器扣掉状态栏、挖孔区、底部导航栏与软键盘高度，避免顶部重叠及 Android 15 软键盘顶飞标题栏。

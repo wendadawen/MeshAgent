@@ -311,7 +311,7 @@ internal class AndroidFileSaver(
             val stem = truncateUtf8(
                 cleaned.substring(0, dot),
                 (MAX_NAME_BYTES - extBytes).coerceAtLeast(1),
-            )
+            ).trimEnd { it == '.' || it.isWhitespace() }
             return "$stem$ext".trim { it == '.' || it.isWhitespace() }.ifEmpty { "download" }
         }
         return truncateUtf8(cleaned, MAX_NAME_BYTES)

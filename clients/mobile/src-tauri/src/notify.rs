@@ -96,11 +96,20 @@ impl ActiveSessionTracker {
     }
 }
 
+/// 过滤允许撤回或清理的告警通知 ID：严格只放行 `>= FIRST_NOTIFICATION_ID` 并去重排序，绝不误伤保活服务通知。
+fn filter_alert_ids(ids: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut filtered: Vec<i32> = ids
+        .into_iter()
+        .filter(|&id| id >= FIRST_NOTIFICATION_ID)
+        .collect();
+    filtered.sort_unstable();
+    filtered.dedup();
+    filtered
+}
+
 /// 按通知 ID 精准撤回移动端通知栏中的过期提醒；严格只放行 `>= FIRST_NOTIFICATION_ID` 且非空，绝不误伤保活服务通知。
-pub fn cancel_ids(app: &AppHandle, mut ids: Vec<i32>) {
-    ids.retain(|&id| id >= FIRST_NOTIFICATION_ID);
-    ids.sort_unstable();
-    ids.dedup();
+pub fn cancel_ids(app: &AppHandle, ids: Vec<i32>) {
+    let ids = filter_alert_ids(ids);
     if ids.is_empty() {
         return;
     }
@@ -117,19 +126,19 @@ pub fn cancel_ids(app: &AppHandle, mut ids: Vec<i32>) {
 
 /// 应用冷启动时清理上一次进程遗留的旧提醒通知（仅清 `id >= FIRST_NOTIFICATION_ID`，绝不触碰前台保活条）。
 pub fn purge_stale_alerts(app: &AppHandle) {
-    #[cfg(mobile)]
+    #[cfg(target_os = "ios")]
     {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
-                let Ok(active) = app.notification().active() else {
-                    return;
+                let active = match app.notification().active() {
+                    Ok(active) => active,
+                    Err(err) => {
+                        tracing::debug!("读取移动端遗留提醒通知失败: {err}");
+                        return;
+                    }
                 };
-                let stale: Vec<i32> = active
-                    .into_iter()
-                    .map(|item| item.id())
-                    .filter(|&id| id >= FIRST_NOTIFICATION_ID)
-                    .collect();
+                let stale = filter_alert_ids(active.into_iter().map(|item| item.id()));
                 if stale.is_empty() {
                     return;
                 }
@@ -139,6 +148,13 @@ pub fn purge_stale_alerts(app: &AppHandle) {
             })
             .await;
         });
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android 端 tauri-plugin-notification 2.8.1 的 getActive() 会将非字符串 extra 序列化为 null，
+        // 与 Rust ActiveNotification(HashMap<String, String>) 冲突导致 100% 反序列化失败；
+        // 冷启动清理已下沉至 MainActivity.onCreate() 直接经 NotificationManager 执行。
+        let _ = app;
     }
     #[cfg(not(mobile))]
     let _ = app;
@@ -420,5 +436,22 @@ mod tests {
             ),
             "销毁后重建无首次 Resumed 仅收 Focused(true) 应恢复前台静默"
         );
+    }
+
+    #[test]
+    fn filter_alert_ids_drops_keepalive_and_dedups() {
+        assert_eq!(
+            filter_alert_ids([
+                -1,
+                0,
+                41_001,
+                FIRST_NOTIFICATION_ID - 1,
+                FIRST_NOTIFICATION_ID + 2,
+                FIRST_NOTIFICATION_ID,
+                FIRST_NOTIFICATION_ID + 2,
+            ]),
+            vec![FIRST_NOTIFICATION_ID, FIRST_NOTIFICATION_ID + 2]
+        );
+        assert!(filter_alert_ids([1, 41_001, FIRST_NOTIFICATION_ID - 1]).is_empty());
     }
 }

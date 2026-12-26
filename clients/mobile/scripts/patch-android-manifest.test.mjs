@@ -364,6 +364,18 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(mainActivity, /clearNotificationExtras/);
   assert.match(mainActivity, /candidate\.putExtra\(NOTIF_OBJ_EXTRA,/);
   assert.match(mainActivity, /action != "tap"/);
+  assert.match(mainActivity, /FIRST_ALERT_NOTIFICATION_ID = 50_000/);
+  assert.match(mainActivity, /meshStalePurgedOnce\.compareAndSet\(false, true\)/);
+  assert.match(mainActivity, /purgeStaleAlertNotifications\(\)/);
+  assert.match(mainActivity, /nm\.activeNotifications/);
+  assert.match(mainActivity, /if \(!isValidTap\) \{\s*clearNotificationExtras\(candidate\)\s*\}/);
+  assert.match(mainActivity, /notifId < FIRST_ALERT_NOTIFICATION_ID \|\| action != "tap"/);
+  assert.match(mainActivity, /candidate\.replaceExtras\(null as Bundle\?\)/);
+
+  const mobileCaps = JSON.parse(
+    readFileSync(path.join(ANDROID_SRC_DIR, "../src-tauri/capabilities/default.json"), "utf8"),
+  );
+  assert.deepEqual(mobileCaps.permissions, ["core:event:allow-listen", "core:event:allow-unlisten"]);
 
   const keepAlive = readAndroidKotlinCode("KeepAliveService.kt");
   assert.doesNotMatch(keepAlive, /ACTION_STOP/);
@@ -517,6 +529,7 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(fileSaver, /SAFE_MIME_REGEX/);
   assert.match(fileSaver, /MAX_NAME_BYTES = 240/);
   assert.match(fileSaver, /truncateUtf8/);
+  assert.match(fileSaver, /truncateUtf8\([\s\S]*?\)\.trimEnd \{ it == '\.' \|\| it\.isWhitespace\(\) \}/);
   assert.match(fileSaver, /createNewFile\(\)/);
   assert.match(fileSaver, /MediaStore\.Downloads\.IS_PENDING/);
 
