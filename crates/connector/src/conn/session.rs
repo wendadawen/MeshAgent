@@ -139,7 +139,7 @@ impl ConnMachine {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
-                self.live_conn_gen = self.live_conn_gen.wrapping_add(1).max(1);
+                self.bump_live_conn_gen();
                 let frame_gen = self.args.frames.activate_conn(self.hub_id());
                 io.activate_frames(frame_gen);
                 self.publish_connected(&view);

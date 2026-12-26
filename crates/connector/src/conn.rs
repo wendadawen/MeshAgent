@@ -16,6 +16,7 @@ mod switchback;
 mod test_harness;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -148,6 +149,7 @@ pub(crate) struct ConnArgs {
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     pub conn_gen: u64,
+    pub live_conn_gen: Arc<AtomicU64>,
     pub initial_seq: u64,
     pub initial_synced: bool,
     pub timing: ConnTiming,
@@ -191,7 +193,7 @@ struct ConnMachine {
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
-    /// 底层传输连接代际号：每次握手成功或无感切链成功后单调递增，通知前端重报聚焦与重附推流。
+    /// 底层传输连接代际号：跨热切换保持全局单调递增，通知前端重报聚焦与重附推流。
     live_conn_gen: u64,
 }
 
@@ -302,6 +304,14 @@ impl ConnMachine {
         self.drain_tasks.abort_all();
         while self.drain_tasks.join_next().await.is_some() {}
         self.fail_queued();
+    }
+
+    pub(super) fn bump_live_conn_gen(&mut self) {
+        self.live_conn_gen = self
+            .args
+            .live_conn_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
     }
 
     fn hub_id(&self) -> &str {

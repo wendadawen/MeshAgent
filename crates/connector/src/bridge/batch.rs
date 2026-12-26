@@ -1,12 +1,10 @@
 //! 只合并同 Hub 连续的数据事件。任何控制、跨 Hub、滞后都留作下一次单独处理。
 use super::{BridgeEventDto, HubEvent};
 use crate::pool::StampedHubEvent;
+use crate::pool::StampedReceiver;
 use mesh_protocol::{Event, EventEnvelope};
 use std::time::Duration;
-use tokio::sync::broadcast::{
-    Receiver,
-    error::{RecvError, TryRecvError},
-};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Instant, timeout_at};
 
 const MAX_EVENTS: usize = 32;
@@ -46,12 +44,15 @@ fn charge(env: &EventEnvelope) -> Option<usize> {
 }
 
 pub(super) struct BridgeInput {
-    rx: Receiver<StampedHubEvent>,
+    rx: StampedReceiver,
     staged: Option<Result<StampedHubEvent, RecvError>>,
 }
 impl BridgeInput {
-    pub fn new(rx: Receiver<StampedHubEvent>) -> Self {
+    pub fn new(rx: StampedReceiver) -> Self {
         Self { rx, staged: None }
+    }
+    pub fn clear_overflowed_hubs(&mut self) {
+        self.rx.clear_overflowed_hubs();
     }
     pub async fn recv(&mut self) -> Result<StampedHubEvent, RecvError> {
         if let Some(next) = self.staged.take() {
@@ -122,7 +123,6 @@ mod tests {
     use super::*;
     use crate::traits::ConnectionState;
     use mesh_protocol::StreamChannel;
-    use tokio::sync::broadcast;
 
     fn env(seq: u64) -> EventEnvelope {
         EventEnvelope {
@@ -160,8 +160,8 @@ mod tests {
     }
     #[tokio::test]
     async fn burst_preserves_hub_seq_rollback_and_state_barriers() {
-        let (tx, rx) = broadcast::channel(64);
-        let mut input = BridgeInput::new(rx);
+        let bus = crate::pool::EventBus::new(64);
+        let mut input = BridgeInput::new(bus.subscribe_stamped());
         let rollback = EventEnvelope {
             event: Event::StreamRollback {
                 channel: StreamChannel::Text,
@@ -170,17 +170,18 @@ mod tests {
             ..env(3)
         };
         for e in [env(1), env(2), rollback.clone(), env(4)] {
-            tx.send(event("a", e)).unwrap();
+            let item = event("a", e);
+            bus.send(item.slot_gen, item.event);
         }
-        tx.send(event("b", env(1))).unwrap();
-        tx.send(StampedHubEvent {
-            slot_gen: 1,
-            event: HubEvent::StateChanged {
+        let item_b = event("b", env(1));
+        bus.send(item_b.slot_gen, item_b.event);
+        bus.send(
+            1,
+            HubEvent::StateChanged {
                 hub_id: "b".into(),
                 state: ConnectionState::Connecting,
             },
-        })
-        .unwrap();
+        );
         assert_eq!(take(&mut input).await, ("a".into(), vec![env(1), env(2)]));
         assert_eq!(take(&mut input).await.1, vec![rollback]);
         assert_eq!(take(&mut input).await.1, vec![env(4)]);
@@ -195,10 +196,11 @@ mod tests {
     }
     #[tokio::test]
     async fn seq_reset_and_ephemeral_events_are_batch_barriers() {
-        let (tx, rx) = broadcast::channel(8);
-        let mut input = BridgeInput::new(rx);
+        let bus = crate::pool::EventBus::new(8);
+        let mut input = BridgeInput::new(bus.subscribe_stamped());
         for seq in [7, 9, 9, 2, 0, 3] {
-            tx.send(event("a", env(seq))).unwrap();
+            let item = event("a", env(seq));
+            bus.send(item.slot_gen, item.event);
         }
         assert_eq!(take(&mut input).await.1, vec![env(7), env(9)]);
         assert_eq!(take(&mut input).await.1, vec![env(9)]);
@@ -215,10 +217,11 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_batches_stage_lag_without_swallowing_the_tail() {
-        let (tx, rx) = broadcast::channel(64);
-        let mut input = BridgeInput::new(rx);
+        let bus = crate::pool::EventBus::new(64);
+        let mut input = BridgeInput::new(bus.subscribe_stamped());
         for seq in 1..=34 {
-            tx.send(event("a", env(seq))).unwrap();
+            let item = event("a", env(seq));
+            bus.send(item.slot_gen, item.event);
         }
         let big = EventEnvelope {
             event: Event::TextDelta {
@@ -226,12 +229,14 @@ mod tests {
             },
             ..env(35)
         };
-        tx.send(event("a", big.clone())).unwrap();
+        let item_big = event("a", big.clone());
+        bus.send(item_big.slot_gen, item_big.event);
         assert_eq!(take(&mut input).await.1.len(), MAX_EVENTS);
         assert_eq!(take(&mut input).await.1, vec![env(33), env(34)]);
         assert_eq!(take(&mut input).await.1, vec![big]);
         for seq in 40..=105 {
-            tx.send(event("a", env(seq))).unwrap();
+            let item = event("a", env(seq));
+            bus.send(item.slot_gen, item.event);
         }
         let out = input.batch("a".into(), 1, env(39)).await;
         assert!(matches!(out,BridgeEventDto::EnvelopeBatch {envelopes,..} if envelopes==[env(39)]));

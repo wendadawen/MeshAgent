@@ -361,7 +361,8 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再异步对账待决请求"
                     );
                     let Some(pool) = owner.upgrade() else { break };
-                    rx = pool.subscribe_stamped();
+                    // 仅清理发生溢出的 Hub 旧积压帧再拍快照，确保其他健康 Hub 的可靠事件零丢失。
+                    rx.clear_overflowed_hubs();
                     let snapshots = pool.snapshot_states();
                     drop(pool);
                     let prev_connected = connected_hubs.clone();

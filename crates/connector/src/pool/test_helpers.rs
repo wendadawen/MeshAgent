@@ -49,10 +49,11 @@ impl HubPool {
                 wake_tx,
                 state_rx,
                 rpc_tx,
-                join,
+                join: Some(join),
             },
-        ) {
-            old.join.abort();
+        ) && let Some(old_join) = old.join
+        {
+            old_join.abort();
         }
         (rpc_rx, state_tx)
     }
@@ -61,8 +62,10 @@ impl HubPool {
         lock(&self.active_gens).remove(hub_id);
         lock(&self.hub_names).remove(hub_id);
         lock(&self.test_state_txs).remove(hub_id);
-        if let Some(slot) = lock(&self.hubs).remove(hub_id) {
-            slot.join.abort();
+        if let Some(slot) = lock(&self.hubs).remove(hub_id)
+            && let Some(join) = slot.join
+        {
+            join.abort();
         }
     }
 

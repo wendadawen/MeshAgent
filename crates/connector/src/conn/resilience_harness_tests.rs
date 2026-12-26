@@ -315,6 +315,7 @@ pub(crate) fn spawn_test_conn(
             active_gens: Arc::clone(&active_gens),
             hub_names: Arc::new(Mutex::new(HashMap::new())),
             conn_gen: 1,
+            live_conn_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             initial_seq: 0,
             initial_synced: false,
             timing,

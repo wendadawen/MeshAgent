@@ -464,7 +464,7 @@ impl ConnMachine {
         } else {
             self.switchback.on_entered_lan();
         }
-        self.live_conn_gen = self.live_conn_gen.wrapping_add(1).max(1);
+        self.bump_live_conn_gen();
         self.publish_connected(target.view);
         swapped_at
     }

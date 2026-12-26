@@ -1,7 +1,7 @@
 //! v0.8.50 第二轮 `conn` 簇修复回归测试（零固定 sleep，纯确定性模拟与虚拟时钟）。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -272,6 +272,7 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
+            live_conn_gen: Arc::new(AtomicU64::new(1)),
             initial_seq: 0,
             initial_synced: false,
             timing,
@@ -434,6 +435,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
+            live_conn_gen: Arc::new(AtomicU64::new(1)),
             initial_seq: 0,
             initial_synced: false,
             timing,

@@ -227,6 +227,7 @@ impl HubClient {
 struct NameSyncWorker {
     pending: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     notify: Arc<tokio::sync::Notify>,
+    failed_rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -235,6 +236,7 @@ impl NameSyncWorker {
         let pending: Arc<StdMutex<HashMap<String, (u64, String)>>> =
             Arc::new(StdMutex::new(HashMap::new()));
         let notify = Arc::new(tokio::sync::Notify::new());
+        let (failed_tx, failed_rx) = tokio::sync::mpsc::unbounded_channel();
         let pending_bg = Arc::clone(&pending);
         let notify_bg = Arc::clone(&notify);
         let task = tokio::spawn(async move {
@@ -254,14 +256,22 @@ impl NameSyncWorker {
                 }
                 for (id, rev, name) in batch {
                     let store = Arc::clone(&store);
+                    let id_for_task = id.clone();
+                    let name_for_task = name.clone();
                     match tokio::task::spawn_blocking(move || {
-                        store.sync_hub_name_rev(&id, &name, rev)
+                        store.sync_hub_name_rev(&id_for_task, &name_for_task, rev)
                     })
                     .await
                     {
                         Ok(Ok(_)) => {}
-                        Ok(Err(err)) => tracing::warn!("同步 Hub 名称失败: {err}"),
-                        Err(err) => tracing::warn!("同步 Hub 名称任务异常退出: {err}"),
+                        Ok(Err(err)) => {
+                            tracing::warn!("同步 Hub 名称失败: {err}");
+                            let _ = failed_tx.send((id, name));
+                        }
+                        Err(err) => {
+                            tracing::warn!("同步 Hub 名称任务异常退出: {err}");
+                            let _ = failed_tx.send((id, name));
+                        }
                     }
                 }
             }
@@ -269,7 +279,16 @@ impl NameSyncWorker {
         Self {
             pending,
             notify,
+            failed_rx,
             task,
+        }
+    }
+
+    fn drain_failures(&mut self, synced_names: &mut HashMap<String, String>) {
+        while let Ok((id, failed_name)) = self.failed_rx.try_recv() {
+            if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
+                synced_names.remove(&id);
+            }
         }
     }
 
@@ -303,17 +322,19 @@ where
     let frames = Arc::clone(&pool.frames);
     let owner = Arc::downgrade(&pool);
     drop(pool);
-    let name_sync = NameSyncWorker::spawn(hubs);
+    let mut name_sync = NameSyncWorker::spawn(hubs);
     let mut synced_names: HashMap<String, String> = HashMap::new();
     let mut seen_slot_gens: HashMap<String, u64> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
     let sync_and_emit_state = |hub_id: String,
                                slot_gen: Option<u64>,
                                state: ConnectionState,
+                               name_sync: &mut NameSyncWorker,
                                synced_names: &mut HashMap<String, String>,
                                seen_slot_gens: &mut HashMap<String, u64>,
                                active_hubs: &mut HashSet<String>,
                                emit: &mut F| {
+        name_sync.drain_failures(synced_names);
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
             synced_names.remove(&hub_id);
@@ -362,8 +383,8 @@ where
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
                     let Some(pool) = owner.upgrade() else { break };
-                    // 先建立新的广播接收边界再拍快照，杜绝快照前积压的旧 Connected(旧seq) 晚到覆写新快照触发误清空。
-                    input = batch::BridgeInput::new(pool.subscribe_stamped());
+                    // 仅清理发生溢出的 Hub 旧积压帧再拍快照，杜绝溢出 Hub 旧态晚到回滚同时完整保留其他健康 Hub 事件。
+                    input.clear_overflowed_hubs();
                     emit(BridgeEventDto::StreamLagged {
                         hub_id: None,
                         latest_seq: None,
@@ -380,6 +401,7 @@ where
                             hub_id,
                             None,
                             ConnectionState::Disconnected { reason: None },
+                            &mut name_sync,
                             &mut synced_names,
                             &mut seen_slot_gens,
                             &mut active_hubs,
@@ -392,6 +414,7 @@ where
                             hub_id,
                             slot_gen,
                             state,
+                            &mut name_sync,
                             &mut synced_names,
                             &mut seen_slot_gens,
                             &mut active_hubs,
@@ -426,6 +449,7 @@ where
                     hub_id,
                     Some(slot_gen),
                     state,
+                    &mut name_sync,
                     &mut synced_names,
                     &mut seen_slot_gens,
                     &mut active_hubs,

@@ -11,6 +11,8 @@ use super::target::{
 
 const MAX_SENT_TARGETS: usize = 32;
 
+pub(super) type StaleDecisionSweep = (Vec<i32>, Vec<RequestKey>, Vec<BuiltNotice>);
+
 #[derive(Debug)]
 struct SentEntry {
     id: i32,
@@ -431,9 +433,9 @@ impl SentTargetRing {
     pub(super) fn dismiss_stale_decisions(
         &mut self,
         hub_id: &str,
-        live_keys: &HashSet<(Option<String>, String)>,
+        live_keys: &HashSet<RequestKey>,
         reconciled_mark: u64,
-    ) -> (Vec<i32>, Vec<(Option<String>, String)>, Vec<BuiltNotice>) {
+    ) -> StaleDecisionSweep {
         let mut ids = Vec::new();
         let mut vanished = Vec::new();
         let mut refreshed = Vec::new();
