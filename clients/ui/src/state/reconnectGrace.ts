@@ -118,12 +118,7 @@ export function waitForReconnectIfQuiet(
   if (!isQuietReconnecting(state)) return Promise.resolve(false);
   return waitForMeshState(
     isCurrent,
-    (s) =>
-      s.connection.state === "connected"
-        ? true
-        : s.connection.state !== "reconnecting"
-          ? false
-          : null,
+    (s) => (s.connection.state === "connected" ? true : !isQuietReconnecting(s) ? false : null),
     timeoutMs,
   );
 }

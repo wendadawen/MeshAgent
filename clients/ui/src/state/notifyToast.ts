@@ -240,6 +240,38 @@ export function clearAllNotifyToasts() {
   ensureToastWatcher();
 }
 
+/** 依据服务端权威 `list_pending` 快照撤回已在他端解决但离线漏收事件导致的僵尸审批/提问 Toast。 */
+export function reconcileNotifyToastsForPending(
+  hubId: string | null,
+  liveKeys: ReadonlySet<string>,
+) {
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub) return;
+  for (const [key, entry] of Array.from(tracked.entries())) {
+    if (entry.hubId !== cleanHub) continue;
+    if (entry.kind !== "approval" && entry.kind !== "question") continue;
+    const reqId = cleanId(entry.requestId);
+    if (!reqId) continue;
+    if (!liveKeys.has(`${entry.sessionId}\0${reqId}`)) {
+      deferredRequests.delete(deferredKey(cleanHub, entry.sessionId, reqId));
+      removeEntry(key);
+    }
+  }
+}
+
+/** 是否存在当前归属指定 Hub 的活跃审批/提问通知 Toast。 */
+export function hasPendingDecisionNotifyToasts(hubId: string | null): boolean {
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub) return false;
+  syncTracked();
+  for (const entry of tracked.values()) {
+    if (entry.hubId === cleanHub && (entry.kind === "approval" || entry.kind === "question")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** 仅供单测检查当前活跃通知 Toast key 集合（同时剔除已被外部手动关闭的条目）。 */
 export function activeNotifyToastKeys(): string[] {
   syncTracked();

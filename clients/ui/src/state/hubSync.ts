@@ -2,7 +2,7 @@
 
 import type { HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
 import { refreshCollabIfDirty } from "./collabRefresh";
-import { reportError, toError } from "./errors";
+import { alertError, reportError, toError } from "./errors";
 import { normalizeRelayUrl } from "../lib/format";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
@@ -33,9 +33,9 @@ const appliedReadSync = {
 type SyncScope = keyof typeof appliedSync;
 export const nextSyncSeq = () => (syncSeq += 1);
 
-/** 写操作或失效屏障序号认领：仅受更高写入/屏障序号限制，避免并发旧读先返回丢弃已提交写回包。 */
+/** 写操作或失效屏障序号认领：同时受已应用写屏障与更新读快照限制，避免慢写覆盖更新的已应用读快照。 */
 export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
-  if (seq < appliedSync[scope]) return false;
+  if (seq < Math.max(appliedSync[scope], appliedReadSync[scope])) return false;
   appliedSync[scope] = seq;
   return true;
 }
@@ -74,26 +74,31 @@ function syncHubRelay(hubId: string | null, rawRelay: string | null) {
   void updateHubNetwork(hubId, { relayUrl: clean }).catch(() => undefined);
 }
 
-/** 将 `hub_settings` 回包统一写入状态并按单调序号防同 Hub 乱序覆盖。 */
+/** 将 `hub_settings` 回包统一写入状态并按单调序号与 Hub 归属防乱序/跨 Hub 串写；返回是否实际采纳。 */
 export function applyHubSettingsReply(
   hubId: string | null,
   reply: Extract<Reply, { type: "hub_settings" }>,
   syncRelay = false,
   reqSeq?: number,
-) {
+): boolean {
+  if (!hubId || useMesh.getState().hubId !== hubId) return false;
   const claim = syncRelay ? claimReadSyncSeq : claimSyncSeq;
-  if (reqSeq !== undefined && !claim("settings", reqSeq)) return;
+  if (reqSeq !== undefined && !claim("settings", reqSeq)) return false;
   applyHubName(hubId, reply.name);
   if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
   const applyPrefs = reqSeq === undefined || claim("modelPrefs", reqSeq);
-  useMesh.setState((s) => ({
-    idleMinutes: reply.idle_minutes,
-    delegatedModels: reply.delegated_models ?? {},
-    autoCompact: reply.auto_compact ?? {},
-    browserMcpEnabled: reply.browser_mcp_enabled ?? true,
-    modelPrefs: applyPrefs ? normalizeModelPrefs(reply.model_prefs) : s.modelPrefs,
-    relayUrl: reply.relay_url ?? null,
-  }));
+  useMesh.setState((s) => {
+    if (s.hubId !== hubId) return s;
+    return {
+      idleMinutes: reply.idle_minutes,
+      delegatedModels: reply.delegated_models ?? {},
+      autoCompact: reply.auto_compact ?? {},
+      browserMcpEnabled: reply.browser_mcp_enabled ?? true,
+      modelPrefs: applyPrefs ? normalizeModelPrefs(reply.model_prefs) : s.modelPrefs,
+      relayUrl: reply.relay_url ?? null,
+    };
+  });
+  return true;
 }
 
 function mergeQuotas(
@@ -145,12 +150,17 @@ export const clearQuotaThrottle = () => lastQuotaProbe.clear();
 export async function probeQuotasSilent(epoch: number, provider?: ProviderKind) {
   const key = `${epoch}:${provider ?? "all"}`;
   const now = Date.now();
-  if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
+  const prev = lastQuotaProbe.get(key);
+  if (prev !== undefined && now - prev < QUOTA_THROTTLE_MS) return;
   lastQuotaProbe.set(key, now);
   try {
     await probeQuotas(epoch, provider);
   } catch {
-    // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
+    // 失败时回滚本次节流时间戳，避免瞬时网络抖动压制后续 120s 重试。
+    if (lastQuotaProbe.get(key) === now) {
+      if (prev === undefined) lastQuotaProbe.delete(key);
+      else lastQuotaProbe.set(key, prev);
+    }
   }
 }
 
@@ -305,8 +315,11 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
   }
   if (scope === "settings") {
     const reply = await invoke({ type: "get_hub_settings" });
-    if (current() && reply.type === "hub_settings") {
-      applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq);
+    if (
+      current() &&
+      reply.type === "hub_settings" &&
+      applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq)
+    ) {
       markScopeSynced("settings", epoch);
     }
     return;
@@ -411,7 +424,20 @@ export async function refreshHub(recovery = false, options?: { skipSynced?: bool
     scopes.map((scope) => requestScope(scope, epoch, recovery ? "recovery" : "initial")),
   );
   if (!isHubEpoch(epoch) || useMesh.getState().connection.state !== "connected") return;
-  const failed = results.find((r) => r.status === "rejected");
-  if (failed?.status === "rejected") reportError(failed.reason);
+  let unauthorizedErr: unknown = null;
+  const reportedCodes = new Set<string>();
+  for (const r of results) {
+    if (r.status !== "rejected") continue;
+    const err = toError(r.reason);
+    if (err.code === "unauthorized") {
+      unauthorizedErr = r.reason;
+      continue;
+    }
+    if (!reportedCodes.has(err.code)) {
+      reportedCodes.add(err.code);
+      reportError(r.reason);
+    }
+  }
+  if (unauthorizedErr !== null) alertError(unauthorizedErr);
   void probeQuotasSilent(epoch);
 }

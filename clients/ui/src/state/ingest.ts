@@ -44,11 +44,16 @@ let trackedHubId: string | null = null;
 let trackedLastSeq = 0;
 
 function syncTurnCollabScope(hubId: string | null, lastSeq: number) {
-  if (hubId !== trackedHubId || (lastSeq === 0 && trackedLastSeq > 0)) {
+  if (hubId !== trackedHubId || lastSeq < trackedLastSeq) {
     dispatchedChildrenByParent.clear();
   }
   trackedHubId = hubId;
   trackedLastSeq = lastSeq;
+}
+
+/** 漏帧恢复或服务端序号倒退时清空回合级派工记录，避免旧子会话持续静音父完成通知。 */
+export function clearDispatchedChildren() {
+  dispatchedChildrenByParent.clear();
 }
 
 function recordDispatchedChild(parentId: string, childId: string) {

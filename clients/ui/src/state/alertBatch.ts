@@ -39,7 +39,8 @@ interface AlertBatcher {
   hasActiveCatchup(hubId: string | null): boolean;
   hasPendingCatchup(hubId: string | null): boolean;
   flushCatchup(hubId: string | null): Alert[];
-  discardCatchup(hubId: string | null, rollbackSeq?: boolean): void;
+  discardCatchup(hubId: string | null, rollbackSeq?: boolean, sealSeq?: number): void;
+  advanceLastSeenSeq(hubId: string | null, seq: number): void;
   leaveHub(hubId: string | null): void;
   clearHub(hubId: string | null): void;
   reset(): void;
@@ -299,20 +300,43 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       return out;
     },
 
-    discardCatchup(hubId, rollbackSeq = true) {
+    discardCatchup(hubId, rollbackSeq = true, sealSeq = 0) {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
-      if (rollbackSeq && state.catchupUntil !== null && state.catchupBaseSeq !== null) {
-        state.lastSeenSeq = state.catchupBaseSeq;
-        for (const turnKey of state.catchupAddedTurns) {
-          state.handledTurns.delete(turnKey);
+      if (rollbackSeq) {
+        if (state.catchupUntil !== null && state.catchupBaseSeq !== null) {
+          state.lastSeenSeq = state.catchupBaseSeq;
+          for (const turnKey of state.catchupAddedTurns) {
+            state.handledTurns.delete(turnKey);
+          }
         }
+      } else {
+        // 非回滚丢弃（如 stream_lagged）：密封已进入补齐水位或已知服务端最新序号，防旧序号事件变成实时弹窗风暴。
+        const sealed = Math.max(
+          state.lastSeenSeq,
+          state.catchupUntil ?? 0,
+          sealSeq > 0 ? sealSeq : 0,
+        );
+        state.lastSeenSeq = sealed;
       }
       state.catchupUntil = null;
       state.catchupBaseSeq = null;
       state.catchupAddedTurns.clear();
       state.catchupPending.clear();
+    },
+
+    advanceLastSeenSeq(hubId, seq) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      if (!state || seq <= state.lastSeenSeq) return;
+      state.lastSeenSeq = seq;
+      if (state.catchupUntil !== null && seq >= state.catchupUntil) {
+        state.catchupUntil = null;
+        state.catchupBaseSeq = null;
+        state.catchupAddedTurns.clear();
+        state.catchupPending.clear();
+      }
     },
 
     leaveHub(hubId) {

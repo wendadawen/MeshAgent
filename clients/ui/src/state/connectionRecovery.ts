@@ -2,15 +2,22 @@
 
 import type { ClientBridge, HubConnectionState } from "../bridge/interface";
 import { alertBatch } from "./alertBatch";
-import type { CollabTurnEventsState } from "./collabModel";
+import { nextCollabTurnReqId, type CollabTurnEventsState } from "./collabModel";
 import { clearCollabRefreshes } from "./collabRefresh";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { clearHubFlights } from "./hubSync";
 import { clearAllPendingModels } from "./modelSwitch";
+import * as notifyNav from "./notificationTarget";
 import { announceAlerts } from "./notify";
-import { dismissNotifyToastsForHub } from "./notifyToast";
+import {
+  dismissNotifyToastsForHub,
+  hasPendingDecisionNotifyToasts,
+  reconcileNotifyToastsForPending,
+} from "./notifyToast";
+import * as rpc from "./rpc";
 import { cancelHubCacheWrites } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
+import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearQueueHeld } from "./queueMeta";
 import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import { clearSessionMergeState } from "./sessionIndex";
@@ -112,7 +119,8 @@ function clearInFlightLoadingPatch(s: MeshState): Partial<MeshState> {
   for (const [key, item] of Object.entries(s.collabTurnEvents)) {
     if (item.loading) {
       collabChanged = true;
-      collabTurnEvents[key] = { ...item, loading: false };
+      // 递增 reqId 使断连/切代际前的慢回包无法覆写协作过程事件并错误标记 loaded: true。
+      collabTurnEvents[key] = { ...item, loading: false, reqId: nextCollabTurnReqId() };
     } else {
       collabTurnEvents[key] = item;
     }
@@ -171,7 +179,7 @@ export function buildConnectedStatePatch(
   return patch;
 }
 
-/** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并复位队列/计时瞬态，待后台静默重拉后原子替换。 */
+/** 漏帧恢复时原地保留旧画面（禁止闪白清空），仅使加载态失效并复位队列/计时/协作在途请求，待后台静默重拉后原子替换。 */
 export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
   discardPendingBatch();
   clearCollabRefreshes();
@@ -189,8 +197,25 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
     for (const parentId of Object.keys(s.collabs)) {
       if (s.timelines[parentId]) collabDirty[parentId] = true;
     }
+    let collabEventsChanged = false;
+    const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
+    for (const [key, item] of Object.entries(s.collabTurnEvents)) {
+      if (item.loading || item.loaded || !item.stale) {
+        collabEventsChanged = true;
+        collabTurnEvents[key] = {
+          ...item,
+          loading: false,
+          loaded: false,
+          stale: item.events.length > 0,
+          reqId: nextCollabTurnReqId(),
+        };
+      } else {
+        collabTurnEvents[key] = item;
+      }
+    }
     return {
       ...(timelines ? { timelines } : {}),
+      ...(collabEventsChanged ? { collabTurnEvents } : {}),
       queues: {},
       runStartedAt: {},
       collabDirty,
@@ -200,10 +225,11 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
   });
 }
 
-/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉；重置会话时同步复位面板、聚焦与在途状态。 */
+/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉；重置会话时同步复位面板、通知、草稿与在途状态。 */
 export function invalidateLiveState(
   discardPendingBatch: () => void,
   options: {
+    hubId?: string | null;
     resetSessions?: boolean;
     nextLastSeq?: number;
     extraPatch?: (s: MeshState) => Partial<MeshState>;
@@ -217,27 +243,40 @@ export function invalidateLiveState(
     clearAllPendingModels();
     clearWebTargetSyncState();
     clearSessionMergeState();
+    const targetHub = options.hubId ?? useMesh.getState().hubId;
+    notifyNav.clearNotificationTarget(targetHub ?? undefined);
+    dismissNotifyToastsForHub(targetHub);
+    clearReviewAnnotationsForHub(targetHub);
+    clearQuestionDraftsForHub(targetHub);
   }
   loadingBuffers.clear();
   forgetTimelines();
   clearQueueHeld();
-  useMesh.setState((s) => ({
-    ...EMPTY_LIVE_STATE,
-    sessionLoadGen: s.sessionLoadGen + 1,
-    ...(options.resetSessions
-      ? {
-          sessions: [],
-          activeId: null,
-          panels: {},
-          fileOpenRequest: null,
-          gitCommitRequest: null,
-          composerInsert: null,
-          narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
-        }
-      : {}),
-    ...(options.nextLastSeq !== undefined ? { lastSeq: options.nextLastSeq } : {}),
-    ...(options.extraPatch ? options.extraPatch(s) : {}),
-  }));
+  useMesh.setState((s) => {
+    const targetHub = options.hubId ?? s.hubId;
+    return {
+      ...EMPTY_LIVE_STATE,
+      sessionLoadGen: s.sessionLoadGen + 1,
+      ...(options.resetSessions
+        ? {
+            sessions: [],
+            activeId: null,
+            panels: {},
+            fileOpenRequest: null,
+            gitCommitRequest: null,
+            composerInsert: null,
+            notificationTarget: null,
+            drafts: {},
+            newChat: null,
+            hubDrafts: targetHub ? dropHubDrafts(s.hubDrafts, targetHub) : s.hubDrafts,
+            toasts: s.toasts.filter((t) => t.tone !== "error" && !t.detail),
+            narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
+          }
+        : {}),
+      ...(options.nextLastSeq !== undefined ? { lastSeq: options.nextLastSeq } : {}),
+      ...(options.extraPatch ? options.extraPatch(s) : {}),
+    };
+  });
 }
 
 /** 原子清空归属当前 Hub 的状态切片并同步落定目标连接元信息（切离主机时保留按 Hub 隔离的内存草稿）。 */
@@ -255,6 +294,7 @@ export function clearHubState(
   loadingBuffers.clear();
   clearWebTargetSyncState();
   clearSessionMergeState();
+  clearQueueHeld();
   if (prevHubId) {
     alertBatch.leaveHub(prevHubId);
     cancelHubCacheWrites(prevHubId);
@@ -278,4 +318,60 @@ export function clearHubState(
     dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
     narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
   }));
+}
+
+/** 重连后若仍存在活跃审批/提问通知 Toast，向服务端权威 `list_pending` 对账并撤回已他端解决的僵尸 Toast。 */
+export function reconcilePendingToastsOnReconnect(hubId: string | null, epoch: number) {
+  if (!hubId || !hasPendingDecisionNotifyToasts(hubId)) return;
+  void rpc
+    .invoke({ type: "list_pending" })
+    .then((reply) => {
+      if (!rpc.isHubEpoch(epoch) || reply.type !== "pending") return;
+      const live = new Set<string>();
+      for (const a of reply.approvals) live.add(`${a.session_id}\0${a.id}`);
+      for (const q of reply.questions) live.add(`${q.session_id}\0${q.id}`);
+      reconcileNotifyToastsForPending(hubId, live);
+    })
+    .catch(() => undefined);
+}
+
+/** 漏帧时同步查询服务端最新 `latestSeq`，补齐客户端尚未感知的序号上限避免旧事件回放成实时弹窗。 */
+export function syncLagSeqWatermark(hubId: string, epoch: number) {
+  void rpc
+    .getBridge()
+    ?.getHubState(hubId)
+    .then((st) => {
+      if (!rpc.isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+      if (st.state === "connected" && st.latestSeq > 0) {
+        alertBatch.advanceLastSeenSeq(hubId, st.latestSeq);
+        useMesh.setState((s) => (st.latestSeq > s.lastSeq ? { lastSeq: st.latestSeq } : s));
+      }
+    })
+    .catch(() => undefined);
+}
+
+const pendingDisconnects = new Map<string, Promise<void>>();
+
+/** 记录针对指定 Hub 的断开任务，供随后同 Hub 的 connect 严格等待其完成（防 A→B→A 乱序覆盖），同时不阻塞其他 Hub 切离。 */
+export function trackHubDisconnect(hubId: string, op: () => Promise<void>): Promise<void> {
+  const prev = pendingDisconnects.get(hubId);
+  const run = prev ? prev.then(op, op) : op();
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  pendingDisconnects.set(hubId, tail);
+  void tail.finally(() => {
+    if (pendingDisconnects.get(hubId) === tail) pendingDisconnects.delete(hubId);
+  });
+  return run;
+}
+
+/** 若该 Hub 存在尚未完成的断开请求则等待其落位后再执行建连；无在途断开时同步启动，避免多余微任务延迟。 */
+export function awaitHubDisconnectBeforeConnect(
+  hubId: string,
+  op: () => Promise<void>,
+): Promise<void> {
+  const pending = pendingDisconnects.get(hubId);
+  return pending ? pending.then(op, op) : op();
 }

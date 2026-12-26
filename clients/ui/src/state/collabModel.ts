@@ -18,6 +18,12 @@ export type ChildState = "waiting" | "running" | "preparing" | "error" | "interr
 export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
 
+let collabTurnReqSeq = 0;
+/** 分配全局单调递增的协作轮次事件请求号，确保断连/漏帧复位后旧在途回包一律被丢弃。 */
+export function nextCollabTurnReqId(): number {
+  return (collabTurnReqSeq += 1);
+}
+
 /** 唯一协作轮次归属键：严格绑定 Hub、父会话、子会话与轮次号。 */
 export function collabTurnKey(hubId: string, parentId: string, childId: string, turnId: string) {
   return JSON.stringify([hubId, parentId, childId, turnId]);

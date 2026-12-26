@@ -7,14 +7,18 @@ import { alertBatch } from "./alertBatch";
 import { clearCollabRefreshes, refreshCollabIfDirty } from "./collabRefresh";
 import { dispatchBack } from "./back";
 import {
+  awaitHubDisconnectBeforeConnect,
   buildConnectedStatePatch,
   clearHubState,
   createCatchupFlushController,
   invalidateLiveState,
   markLiveStateStaleForRecovery,
+  reconcilePendingToastsOnReconnect,
   recoverActiveSessionOnResume,
   refreshAlertAway,
   resetInFlightLoadingStates,
+  syncLagSeqWatermark,
+  trackHubDisconnect,
 } from "./connectionRecovery";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
@@ -46,6 +50,7 @@ import {
   dismissNotifyToastsForHub,
   setNotifyToastNavigator,
 } from "./notifyToast";
+import { clearDispatchedChildren } from "./ingest";
 import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
@@ -173,12 +178,12 @@ export function startConnection(b: ClientBridge): () => void {
       rpc.getBridge(),
       refreshAlertAway(alertBatch.processBatch(batchHubId, batch, ingest(batch))),
     );
+    if (mode === "sync_only") return;
     if (alertBatch.hasPendingCatchup(batchHubId)) catchupCtrl.schedule(batchHubId, batchEpoch);
     else catchupCtrl.cancel();
     const opened = hasSessionUpdate
       ? notifyNav.applyNotificationOnSessionsUpdated(batchHubId, batchEpoch, rpc.isHubEpoch)
       : null;
-    if (mode === "sync_only") return;
     const activeId = opened ?? useMesh.getState().activeId;
     if (activeId && useMesh.getState().collabDirty[activeId]) {
       void refreshCollabIfDirty(activeId, batchEpoch);
@@ -359,16 +364,21 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   }
   if (!sameHub) void hydrateHubOffline(hubId, epoch);
   if (prevHubId && prevHubId !== hubId) {
-    await b.disconnect(prevHubId).catch(() => {});
+    await trackHubDisconnect(prevHubId, () => b.disconnect(prevHubId).catch(() => {}));
     if (!rpc.isHubEpoch(epoch)) return;
   }
   let state: HubConnectionState;
   try {
-    await b.connect(hubId);
+    await awaitHubDisconnectBeforeConnect(hubId, async () => {
+      if (!rpc.isHubEpoch(epoch)) return;
+      await b.connect(hubId);
+    });
     if (!rpc.isHubEpoch(epoch)) return;
     state = await b.getHubState(hubId);
+    if (!rpc.isHubEpoch(epoch)) return;
   } catch (err) {
     if (!rpc.isHubEpoch(epoch)) return;
+    alertBatch.discardCatchup(hubId);
     invalidateLinkScopes();
     useMesh.setState({
       connection: { state: "disconnected", reason: null },
@@ -415,6 +425,8 @@ export async function pairHub(code: string): Promise<HubEntry> {
 export async function removeHub(hubId: string) {
   const b = rpc.requireBridge();
   const gen = rpc.currentGeneration();
+  await b.removeHub(hubId);
+  if (!rpc.isGeneration(gen)) return;
   notifyNav.clearNotificationTarget(hubId);
   dismissNotifyToastsForHub(hubId);
   clearQuestionDraftsForHub(hubId);
@@ -438,7 +450,7 @@ export async function removeHub(hubId: string) {
       hubDrafts: dropHubDrafts(s.hubDrafts, hubId),
     }));
   }
-  await Promise.all([cacheCleared, b.removeHub(hubId)]);
+  await cacheCleared;
   if (!rpc.isGeneration(gen)) return;
   const hubs = await refreshHubList(b, gen);
   if (!hubs) return;
@@ -500,8 +512,10 @@ function onConnection(next: HubConnectionState) {
     });
   if (seqRolledBack) {
     activeEpoch = resetHubEpoch("discard");
+    clearDispatchedChildren();
     void clearHubOfflineCache(activeHubId);
     invalidateLiveState(() => drainPendingBatch("discard"), {
+      hubId: activeHubId,
       resetSessions: true,
       nextLastSeq: next.latestSeq,
       extraPatch: connPatch,
@@ -535,6 +549,7 @@ function onConnection(next: HubConnectionState) {
       lastSeq > 0 &&
       !hasVolatileSession;
     void refreshHub(false, { skipSynced });
+    if (prev === "reconnecting") reconcilePendingToastsOnReconnect(activeHubId, activeEpoch);
     const activeId = useMesh.getState().activeId;
     if (activeId && useMesh.getState().collabDirty[activeId]) {
       void refreshCollabIfDirty(activeId, activeEpoch);
@@ -554,12 +569,19 @@ function onConnection(next: HubConnectionState) {
 
 /** 桥接广播溢出导致漏帧时，仅处理归属当前 Hub 的漏帧事件：清过期通知、丢弃半截补齐缓冲、原地保旧画面并全量对账重拉。 */
 function onStreamLagged(laggedHubId?: string) {
-  const hubId = useMesh.getState().hubId;
+  const cur = useMesh.getState();
+  const hubId = cur.hubId;
   if (!hubId || (laggedHubId && laggedHubId !== hubId)) return;
+  const knownSeq = Math.max(
+    cur.lastSeq,
+    cur.connection.state === "connected" ? cur.connection.latestSeq : 0,
+  );
   cancelCatchupFlush();
   dismissNotifyToastsForHub(hubId);
-  alertBatch.discardCatchup(hubId, false);
+  clearDispatchedChildren();
+  alertBatch.discardCatchup(hubId, false, knownSeq);
   markLiveStateStaleForRecovery(() => drainPendingBatch("discard"));
+  syncLagSeqWatermark(hubId, rpc.currentHubEpoch());
   void refreshHub(true);
 }
 

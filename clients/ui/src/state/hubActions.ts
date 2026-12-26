@@ -59,7 +59,13 @@ export async function addHub(code: string): Promise<boolean> {
 }
 
 export const forgetHub = (hubId: string) => runSafe(() => removeHub(hubId));
-export const switchHub = (hubId: string) => runSafe(() => connectHub(hubId));
+export async function switchHub(hubId: string) {
+  try {
+    await connectHub(hubId);
+  } catch (err) {
+    alertError(err);
+  }
+}
 
 /** 更新当前 Hub 在本 Link 保存的网络偏好并立即按新策略重连。 */
 export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
@@ -135,6 +141,13 @@ function enqueueSettingsWrite<T>(task: () => Promise<T>, fallback: T): Promise<T
 
 async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
   if (!isConnected()) return false;
+  if (
+    patch.idleMinutes !== undefined &&
+    (!Number.isInteger(patch.idleMinutes) || patch.idleMinutes < 0)
+  ) {
+    alertError(fail("invalid_input", "休眠分钟数须为非负整数"));
+    return false;
+  }
   const targetHubId = useMesh.getState().hubId;
   const reqSeq = nextSyncSeq();
   return runEpoch(
@@ -159,23 +172,23 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
           : {}),
       });
       if (reply.type !== "hub_settings") return false;
-      if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) {
-        applyHubSettingsReply(targetHubId, reply, false, reqSeq);
-      }
+      if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return false;
+      applyHubSettingsReply(targetHubId, reply, false, reqSeq);
       if (patch.relayUrl !== undefined && targetHubId) {
-        // 同步剥离查询口令后的中继地址到目标 Hub；独立捕获错误，不回滚已提交的 Hub 设置。
+        // 同步剥离查询口令后的中继地址到目标 Hub；本机持久化失败时必须如实返回 false 避免前端误清空草稿。
         const clean = normalizeRelayUrl(reply.relay_url);
         try {
           await updateHubNetwork(targetHubId, { relayUrl: clean });
         } catch (err) {
-          if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) reportError(err);
+          if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
+          return false;
         }
       }
       return true;
     },
     false,
     (err, epoch) => {
-      if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) reportError(err);
+      if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
     },
   );
 }
