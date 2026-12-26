@@ -16,9 +16,9 @@ pub struct ModelSelection {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub fast: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -33,9 +33,9 @@ pub struct ModelPref {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub fast: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -51,14 +51,22 @@ pub struct ModelPrefs {
     #[cfg_attr(test, ts(optional))]
     pub last_provider: Option<ProviderKind>,
     /// 各 Agent 最近一次显式确认的模型参数。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub by_provider: BTreeMap<ProviderKind, ModelPref>,
     /// 各 Agent 被用户显式隐藏的模型 ID 黑名单（厂商新发模型默认可见）。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::serde_util::null_as_default"
+    )]
     #[cfg_attr(test, ts(as = "Option<BTreeMap<ProviderKind, Vec<String>>>", optional))]
     pub hidden_models: BTreeMap<ProviderKind, Vec<String>>,
     /// 各 Agent 被用户置顶的常用模型 ID 列表（按置顶顺序排在最前）。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::serde_util::null_as_default"
+    )]
     #[cfg_attr(test, ts(as = "Option<BTreeMap<ProviderKind, Vec<String>>>", optional))]
     pub pinned_models: BTreeMap<ProviderKind, Vec<String>>,
 }

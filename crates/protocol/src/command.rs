@@ -105,7 +105,7 @@ pub enum Command {
     RevokeLink { link_id: String },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单（`force_refresh` 跳过短缓存强制重探）。
     ListProviders {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         force_refresh: bool,
     },
     /// 查询各厂商本机登录态、官方剩余额度与本地用量统计（可按厂商过滤）。
@@ -123,7 +123,7 @@ pub enum Command {
     /// 跨会话全文搜索（基于 Hub SQLite FTS5 索引标题、路径与对话正文）。
     SearchSessions {
         query: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         include_archived: bool,
         #[serde(default)]
         limit: Option<u32>,
@@ -133,9 +133,9 @@ pub enum Command {
         #[serde(default)]
         session_id: Option<String>,
         active: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         desktop: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         stream: StreamFilter,
     },
     /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
@@ -182,7 +182,7 @@ pub enum Command {
     SendMessage {
         session_id: String,
         text: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         images: Vec<ImageAttachment>,
         steer: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,10 +317,14 @@ pub enum Command {
     WorkspaceGitDiff {
         session_id: String,
         path: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         scope: GitDiffScope,
         /// 传入 `path` 是否已为相对 Git 仓库根目录路径（`Git` 页为 `true`，文件页/变更卡相对会话 cwd 为 `false`）。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         path_in_repo: bool,
         /// 可选回合起点 `HEAD` 哈希（配合 `head_sha` 在 `scope = Auto` 且工作区干净时展示本轮精确净提交差异）。

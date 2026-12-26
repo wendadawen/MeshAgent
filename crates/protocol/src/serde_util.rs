@@ -54,6 +54,23 @@ where
     Ok(value)
 }
 
+/// 反序列化字段时将显式 JSON `null` 视为 `T::default()`，配合 `#[serde(default)]` 同时兼容字段缺失与 `null`。
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 配合 `#[serde(default = "default_true")]` 使用：字段缺失或显式 JSON `null` 均回退为 `true`。
+pub(crate) fn null_as_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -116,5 +133,108 @@ mod tests {
             "event": { "type": "bg_tasks_changed" }
         });
         assert!(serde_json::from_value::<EventEnvelope>(ok_env).is_ok());
+    }
+
+    #[test]
+    fn defaulted_non_option_fields_accept_explicit_json_null() -> Result<(), serde_json::Error> {
+        use crate::{CollabChild, Event, HubSettings, ModelInfo, Reply, Session};
+
+        let session: Session = serde_json::from_value(json!({
+            "id": "s1",
+            "title": "Demo",
+            "provider": "mock",
+            "model": "mock-1",
+            "effort": null,
+            "fast": null,
+            "thinking": null,
+            "context_tier": null,
+            "agent_models": null,
+            "cwd": null,
+            "permission": "auto",
+            "status": "idle",
+            "external_id": null,
+            "parent_id": null,
+            "archived": false,
+            "unread": null,
+            "pinned_at": null,
+            "context_used": null,
+            "context_limit": null,
+            "process_alive": null,
+            "created_at": 1,
+            "updated_at": 2
+        }))?;
+        assert!(session.agent_models.is_empty());
+        assert!(!session.fast && !session.thinking && !session.unread && !session.process_alive);
+        assert_eq!(session.context_limit, 0);
+
+        let event: Event = serde_json::from_value(json!({
+            "type": "user_message",
+            "text": "hello",
+            "images": null
+        }))?;
+        assert_eq!(
+            event,
+            Event::UserMessage {
+                text: "hello".into(),
+                images: Vec::new()
+            }
+        );
+
+        let child: CollabChild = serde_json::from_value(json!({
+            "child_id": "c1",
+            "title": "子任务",
+            "provider": "mock",
+            "model": "m1",
+            "status": "idle",
+            "archived": null,
+            "turns": null
+        }))?;
+        assert!(!child.archived);
+        assert!(child.turns.is_empty());
+
+        let model: ModelInfo = serde_json::from_value(json!({
+            "id": "m1",
+            "label": "M1",
+            "efforts": null,
+            "supports_fast": null,
+            "supports_thinking": null,
+            "default_thinking": null,
+            "supports_image": null,
+            "context_tiers": null
+        }))?;
+        assert!(model.supports_image);
+        assert!(model.efforts.is_empty() && model.context_tiers.is_empty());
+
+        let settings: HubSettings = serde_json::from_value(json!({
+            "name": "Hub",
+            "idle_minutes": 10,
+            "delegated_models": null,
+            "relay_url": null,
+            "auto_compact": null,
+            "browser_mcp_enabled": null,
+            "model_prefs": null
+        }))?;
+        assert!(settings.browser_mcp_enabled);
+        assert!(settings.delegated_models.is_empty() && settings.auto_compact.is_empty());
+
+        let reply: Reply = serde_json::from_value(json!({
+            "type": "workspace_git_diff",
+            "diff": "",
+            "truncated": false,
+            "source": null,
+            "has_unstaged": null,
+            "has_staged": null
+        }))?;
+        assert!(matches!(reply, Reply::WorkspaceGitDiff { .. }));
+
+        let cmd: Command = serde_json::from_value(json!({
+            "type": "set_focus",
+            "session_id": null,
+            "active": true,
+            "desktop": null,
+            "stream": null
+        }))?;
+        assert!(matches!(cmd, Command::SetFocus { desktop: false, .. }));
+        Ok(())
     }
 }

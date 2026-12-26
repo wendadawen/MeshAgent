@@ -62,9 +62,9 @@ pub struct CollabChild {
     pub provider: ProviderKind,
     pub model: String,
     pub status: SessionStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub turns: Vec<CollabTurn>,
 }
 

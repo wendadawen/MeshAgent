@@ -82,21 +82,25 @@ pub enum Event {
     /// 用户消息正式进入当前轮次开始执行（含可选图片附件）。
     UserMessage {
         text: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         images: Vec<ImageAttachment>,
     },
     /// 排队等待发送的消息队列发生变化。
     QueueUpdated {
         queue: Vec<QueuedMessage>,
         /// 队列当前是否处于搁置态（如打断或续跑失败后暂停自动出队）。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         held: bool,
     },
     /// 新一轮模型执行开始。
     TurnStarted {
         turn_id: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         kind: TurnKind,
     },
     /// 助手正文流式增量。
@@ -137,7 +141,7 @@ pub enum Event {
     QuestionResolved {
         question_id: String,
         answer: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         resolved_by: DecisionActor,
     },
     /// 子会话提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
@@ -169,14 +173,14 @@ pub enum Event {
     TurnFinished {
         turn_id: String,
         ok: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         interrupted: bool,
         // 失败原因；成功或被打断时为空。
         error: Option<ErrorPayload>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         #[cfg_attr(test, ts(type = "number"))]
         duration_ms: u64,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         #[cfg_attr(test, ts(type = "number"))]
         wait_ms: u64,
         #[serde(default)]
@@ -186,7 +190,11 @@ pub enum Event {
         #[serde(default)]
         usage: Option<TurnUsage>,
         /// 仅推送链路态使用：已有另一台桌面端正在直视该会话时置 `true`，抑制移动端重复完成通知。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         suppress_notify: bool,
         /// 本轮产生新提交时的起始 `HEAD` 哈希（仅本轮有提交且非首提交时下发）。
@@ -248,7 +256,7 @@ pub enum Event {
         #[cfg_attr(test, ts(type = "number"))]
         backend_node_id: u64,
         mode: WebFileChooserMode,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         accept: Vec<String>,
     },
     /// 网页实况流异常退出，客户端应提供明确的连接恢复入口。
@@ -265,7 +273,7 @@ pub enum Event {
     UserSteered {
         turn_id: String,
         text: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         images: Vec<ImageAttachment>,
     },
 }

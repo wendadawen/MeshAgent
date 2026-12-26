@@ -78,22 +78,26 @@ pub enum Reply {
         #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         /// 是否还有更早的历史事件可继续向前翻页。
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         has_more: bool,
         queue: Vec<QueuedMessage>,
         /// 排队队列当前是否处于搁置态（需用户点击继续或发新消息解除）。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         queue_held: bool,
         pending_approvals: Vec<ApprovalRequest>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         pending_questions: Vec<QuestionRequest>,
         /// 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         stats: Option<SessionStats>,
         /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页有效；空数组也显式下发，以便客户端清空旧协作缓存与脏标记）。
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         #[cfg_attr(test, ts(as = "Option<Vec<CollabChild>>", optional))]
         collab: Vec<CollabChild>,
     },
@@ -101,7 +105,7 @@ pub enum Reply {
     CollabTurnEvents {
         #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         has_more: bool,
     },
     MessageAccepted {
@@ -132,9 +136,13 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         repo_prefix: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         dirty_files: Vec<GitStatusFile>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
         dirty_dirs: Vec<String>,
         branches: Vec<GitBranchInfo>,
@@ -143,12 +151,20 @@ pub enum Reply {
     WorkspaceGitDiff {
         diff: String,
         truncated: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         source: GitDiffSource,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         has_unstaged: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         has_staged: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

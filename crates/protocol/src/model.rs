@@ -77,25 +77,28 @@ pub struct ModelInfo {
     /// 面向界面展示的友好名称。
     pub label: String,
     /// 支持的推理强度列表（空表示无独立强度档）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub efforts: Vec<String>,
     /// 默认推理强度。
     #[serde(default)]
     pub default_effort: Option<String>,
     /// 是否支持快速档。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub supports_fast: bool,
     /// 是否支持开关思考模式（同时提供普通版与 Thinking 版）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub supports_thinking: bool,
     /// 支持思考模式时的默认状态。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub default_thinking: bool,
     /// 是否支持图片输入。
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::serde_util::null_as_true"
+    )]
     pub supports_image: bool,
     /// 支持的上下文窗口档位列表（如 `["200k", "1m"]` 或单档 `["256k"]`；空表示未声明）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub context_tiers: Vec<String>,
     /// 默认上下文窗口档位。
     #[serde(default)]
@@ -127,7 +130,7 @@ pub struct ProviderInfo {
     pub kind: ProviderKind,
     pub label: String,
     /// 底层通信协议标识（如 `ACP` / `JSON-RPC` / `Stream` / `Mock`）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub protocol: String,
     /// Hub 上是否检测到可用 CLI。
     pub available: bool,
@@ -137,9 +140,9 @@ pub struct ProviderInfo {
     /// 该厂商的自动压缩能力规格。
     pub auto_compact: AutoCompactSpec,
     // 能力由驱动决定。未知不展示，运行时若 CLI 明确拒绝插话则改为排队。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub native_steer: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub native_compact: bool,
     /// 当前快照是否来自瞬态失败或冷启磁盘保底的旧缓存（`true` 时界面克制提示「上次同步」）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,16 +166,20 @@ pub struct Session {
     #[serde(default)]
     pub effort: Option<String>,
     /// 是否开启快速档。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub fast: bool,
     /// 是否开启思考模式。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub thinking: bool,
     /// 当前上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
     #[serde(default)]
     pub context_tier: Option<String>,
     /// 此会话在各 Agent 中最近使用的模型配置（仅含展示/切回所需的模型参数，不含后端检查点）。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::serde_util::null_as_default"
+    )]
     #[cfg_attr(test, ts(as = "Option<BTreeMap<ProviderKind, ModelPref>>", optional))]
     pub agent_models: BTreeMap<ProviderKind, ModelPref>,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
@@ -186,7 +193,7 @@ pub struct Session {
     pub parent_id: Option<String>,
     pub archived: bool,
     /// 会话最新完成回复是否尚未被任意已连接端阅读（在 Hub 持久化并实时同步）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub unread: bool,
     /// 会话置顶时间戳（毫秒）；非空表示已置顶，并按此值倒序排列实现跨端同步置顶。
     #[serde(default)]
@@ -196,7 +203,7 @@ pub struct Session {
     #[cfg_attr(test, ts(type = "number | null"))]
     pub context_used: Option<u64>,
     /// 模型上下文上限 token 数；0 表示尚未接入。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     #[cfg_attr(test, ts(type = "number"))]
     pub context_limit: u64,
     /// 权威推算的自动压缩触发水位 token 数（仅已知且小于 `context_limit` 时非空，纯运行态不落盘）。
@@ -204,7 +211,7 @@ pub struct Session {
     #[cfg_attr(test, ts(type = "number", optional))]
     pub auto_compact_threshold: Option<u64>,
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub process_alive: bool,
     /// 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,7 +274,7 @@ pub struct ImageAttachment {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub images: Vec<ImageAttachment>,
     #[cfg_attr(test, ts(type = "number"))]
     pub queued_at: i64,
@@ -319,9 +326,9 @@ pub struct QuestionOption {
 pub struct QuestionItem {
     pub id: String,
     pub prompt: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub options: Vec<QuestionOption>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub multi_select: bool,
 }
 
@@ -335,10 +342,10 @@ pub struct QuestionRequest {
     pub items: Vec<QuestionItem>,
     /// 是否为回合结束后仍等待用户回复的异步提问（如 Codex `request_user_input_async`、Agy `ask_question`）；
     /// 为 `true` 时正常结束本轮后保留卡片不取消，回答时自动作为下一条纯文本消息发出。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub deferred: bool,
     /// 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub awaiting_parent: bool,
     #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
@@ -435,10 +442,10 @@ pub struct ServerInfo {
     pub version: String,
     pub platform: String,
     /// Hub 实际数据目录绝对路径（由 Hub 下发，前端不推断目录）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub data_dir: String,
     /// Hub 实际运行日志文件路径。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub log_path: String,
 }
 
@@ -451,19 +458,22 @@ pub struct HubSettings {
     /// 会话无活动多少分钟后释放常驻 CLI 进程；0 表示不休眠。
     pub idle_minutes: u32,
     /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub delegated_models: BTreeMap<ProviderKind, Vec<String>>,
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
     #[serde(default)]
     pub relay_url: Option<String>,
     /// 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub auto_compact: BTreeMap<ProviderKind, String>,
     /// 是否默认向会话挂载内置隔离浏览器 MCP（按根会话隔离标签页，默认开启）。
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::serde_util::null_as_true"
+    )]
     pub browser_mcp_enabled: bool,
     /// 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub model_prefs: ModelPrefs,
 }
 
