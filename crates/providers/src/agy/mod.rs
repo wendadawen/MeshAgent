@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use mesh_protocol::{ExternalMcpServer, ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::{Value, json};
 
-use crate::acp::map::version_at_least;
+use crate::acp::map::{sanitize_mcp_servers, version_at_least};
 use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
 use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache};
@@ -71,6 +71,10 @@ impl AcpAdapter for AgyAdapter {
         self.quota_cache.clear().await;
     }
 
+    async fn invalidate_quota_caches(&self) {
+        self.quota_cache.clear().await;
+    }
+
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
         probe_agy_cli(&self.probe_cache).await
     }
@@ -114,14 +118,11 @@ pub(crate) fn build_agy_session_meta(
     if !version_at_least(version, EAGER_MCP_MIN_VERSION) {
         return None;
     }
-    let names: Vec<&str> = mcp_servers
-        .iter()
-        .map(|s| s.name.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if names.is_empty() {
+    let sanitized = sanitize_mcp_servers(mcp_servers);
+    if sanitized.is_empty() {
         return None;
     }
+    let names: Vec<String> = sanitized.into_iter().map(|s| s.name).collect();
     Some(json!({ "antigravity": { "eagerMcpServers": names } }))
 }
 
@@ -176,11 +177,12 @@ fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
     let mut families: Vec<ModelInfo> = Vec::new();
     let mut raw_models: Vec<AcpModel> = Vec::new();
     for line in strip_noise(raw).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Fetching") {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.trim().is_empty() || trimmed_start.starts_with("Fetching") {
             continue;
         }
-        let Some((id, label)) = trimmed.split_once('\t') else {
+        // 不可先整体 trim()，否则行尾制表符被吞会导致空展示名模型丢失。
+        let Some((id, label)) = trimmed_start.split_once('\t') else {
             continue;
         };
         let id = id.trim();
@@ -268,5 +270,40 @@ mod tests {
         assert_eq!(models[1].label, "Orchestrator (V2)");
         assert_eq!(models[2].label, "Orchestrator (V1)");
         assert_eq!(models[3].id, "claude-sonnet-4");
+
+        // BUG-544: 空展示名（行尾仅 \t）不得因 trim() 丢失。
+        let (empty_label_models, empty_label_raw) = parse_agy_models_output("solo-model\t\n");
+        assert_eq!(empty_label_raw.len(), 1);
+        assert_eq!(empty_label_models.len(), 1);
+        assert_eq!(empty_label_models[0].id, "solo-model");
+        assert_eq!(empty_label_models[0].label, "solo-model");
+
+        // BUG-853: build_agy_session_meta 须与 map_mcp_servers 一致裁剪滤空去重。
+        let init = json!({ "agentInfo": { "version": "1.5.30" } });
+        let meta = build_agy_session_meta(
+            &init,
+            &[
+                ExternalMcpServer {
+                    name: "  srv ".into(),
+                    command: "/bin/a".into(),
+                    args: vec![],
+                    env: vec![],
+                },
+                ExternalMcpServer {
+                    name: "srv".into(),
+                    command: "/bin/dup".into(),
+                    args: vec![],
+                    env: vec![],
+                },
+                ExternalMcpServer {
+                    name: "no-cmd".into(),
+                    command: " ".into(),
+                    args: vec![],
+                    env: vec![],
+                },
+            ],
+        )
+        .expect("session meta");
+        assert_eq!(meta["antigravity"]["eagerMcpServers"], json!(["srv"]));
     }
 }

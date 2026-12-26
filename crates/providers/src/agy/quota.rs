@@ -79,6 +79,11 @@ pub(super) async fn probe_agy_quota(cache: &AgyQuotaCache) -> ProviderQuotaSnaps
         .await
 }
 
+fn is_agy_logged_out_error(stdout: &str, stderr: &str) -> bool {
+    let combined = crate::process::strip_noise(&format!("{stdout}\n{stderr}")).to_ascii_lowercase();
+    combined.contains("not logged in") || combined.contains("unauthenticated")
+}
+
 async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
     let Some(bin) = find_agy_bin() else {
         return logged_out_quota();
@@ -87,8 +92,7 @@ async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
         return transient_quota_failure();
     };
     if !out.success {
-        let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
-        if combined.contains("not logged in") || combined.contains("unauthenticated") {
+        if is_agy_logged_out_error(&out.stdout, &out.stderr) {
             return logged_out_quota();
         }
         return transient_quota_failure();
@@ -164,6 +168,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
             } else {
                 item.get("remaining_fraction")
                     .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     .map(fraction_to_remaining)
             };
             // 未触碰过的额度桶会上报 Unix Epoch（<= 0），由公共解析器过滤避免前端显示 1970 年重置时间。
@@ -222,10 +227,15 @@ fn normalize_window(
         "weekly" | "7d" => ("7d", Some(SEVEN_DAY_MINS), "7 天"),
         _ => {
             let n = name.unwrap_or("").to_ascii_lowercase();
-            if n.contains("five") || n.contains("5") {
-                ("5h", Some(FIVE_HOUR_MINS), "5 小时")
-            } else if n.contains("week") {
+            // 先匹配周窗，避免 "GPT-5 Weekly" 被裸数字 "5" 误归为 5 小时。
+            if n.contains("week") || n.contains("7d") {
                 ("7d", Some(SEVEN_DAY_MINS), "7 天")
+            } else if n.contains("five")
+                || n.contains("5h")
+                || n.contains("5 hour")
+                || n.contains("5-hour")
+            {
+                ("5h", Some(FIVE_HOUR_MINS), "5 小时")
             } else {
                 ("window", None, "窗口")
             }
@@ -487,5 +497,31 @@ mod tests {
         assert!(snap.logged_in);
         assert_eq!(snap.buckets.len(), 1);
         assert_eq!(snap.buckets[0].remaining_percent, Some(50));
+    }
+
+    #[test]
+    fn rejects_negative_fraction_fixes_gpt5_weekly_window_and_strips_ansi_logout() {
+        // BUG-537: ANSI 转义不得阻断登出匹配。
+        assert!(is_agy_logged_out_error("", "\x1b[31mNot\x1b[0m logged in"));
+        // BUG-539 / BUG-859: 负 remaining_fraction 过滤为 None；"GPT-5 Weekly" 归为 7 天。
+        let sample = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "data": {
+              "groups": [{
+                "name": "Claude and GPT models",
+                "buckets": [
+                  { "name": "GPT-5 Weekly", "remaining_fraction": -0.5 },
+                  { "name": "5-hour window", "remaining_fraction": 0.4 }
+                ]
+              }]
+            }
+          }
+        }"#;
+        let snap = parse_agy_usage_json(sample).expect("parse");
+        assert_eq!(snap.buckets[0].window_duration_mins, Some(SEVEN_DAY_MINS));
+        assert_eq!(snap.buckets[0].remaining_percent, None);
+        assert_eq!(snap.buckets[1].window_duration_mins, Some(FIVE_HOUR_MINS));
+        assert_eq!(snap.buckets[1].remaining_percent, Some(40));
     }
 }
