@@ -13,6 +13,7 @@ import {
 } from "../../state/collabModel";
 import { loadCollabTurnEvents } from "../../state/collaboration";
 import { compactDuration, modelLabel } from "../../lib/format";
+import { sessionById } from "../../state/sessionIndex";
 import { useModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { foldEvents } from "../../state/timeline";
@@ -98,6 +99,7 @@ export const ChildRow = memo(function ChildRow(props: {
   const { child, parent } = props;
   const itemRef = useRef<HTMLLIElement>(null);
   const models = useModels(child.provider);
+  const unread = useMesh((s) => Boolean(sessionById(s.sessions, child.child_id)?.unread));
   const state = resolveChildState(child, props.metadataOnly);
   const [badgeText, badgeTone] = STATE_VIEW[state];
   const modelText = modelLabel(models, child.model, null, false);
@@ -129,6 +131,7 @@ export const ChildRow = memo(function ChildRow(props: {
             </span>
             <VendorMark kind={child.provider} size="mark" />
             <span className={styles.name}>{titleText}</span>
+            {unread ? <span className={styles.unreadDot} aria-label="未读" title="未读" /> : null}
             <ChildElapsed child={child} state={state} active={props.pageActive} />
             <span className={`${styles.badge} ${BADGE_TONE_CLASS[badgeTone]}`}>{badgeText}</span>
           </span>

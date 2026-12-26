@@ -12,26 +12,29 @@ import {
   type ToolGroupItem,
 } from "../../components/ToolCard";
 import { toolSummary } from "../../components/toolMeta";
-import { tick, toolDuration } from "../../lib/format";
+import { toolDuration } from "../../lib/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
 import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types";
 import { openLightbox, writeClipboard } from "../../state/ui";
-import { useNow, useSmoothText } from "../hooks";
+import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import { TurnChangesBar } from "./TurnChangesBar";
 import { TurnFooter } from "./TurnFooter";
+import { Thinking } from "./TurnThinking";
 import dockStyles from "./DecisionDock.module.css";
 import styles from "./Flow.module.css";
 
-function focusDecision(trigger: EventTarget | null, requestId: string) {
+export const TURN_ERROR_PART_ID = "__turn_error__";
+
+function focusDecision(trigger: EventTarget | null, sessionId: string, requestId: string) {
   if (trigger instanceof HTMLElement) {
     trigger.dispatchEvent(
       new CustomEvent("mesh:focus-decision", {
         bubbles: true,
-        detail: { requestId },
+        detail: { sessionId, requestId },
       }),
     );
   }
@@ -109,8 +112,15 @@ export const TurnView = memo(function TurnView(props: {
   isChild?: boolean;
   sessionProvider?: ProviderKind;
   active?: boolean;
+  stepsOpen?: boolean;
+  onToggleSteps?: (key: string) => void;
+  changesOpen?: boolean;
+  onToggleChanges?: (key: string) => void;
+  footerStepsOpen?: boolean;
+  onToggleFooterSteps?: (key: string) => void;
 }) {
   const { turn } = props;
+  const scopedKey = `${props.sessionId}\0${turn.key}`;
   // 列表场景由 Flow 统一传入 isChild，避免 200+ 历史回合在每次按键/状态更新时各自扫描 sessions。
   const storeIsChild = useMesh((s) =>
     props.isChild === undefined
@@ -120,54 +130,69 @@ export const TurnView = memo(function TurnView(props: {
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
   const wasLiveRef = useRef(live);
-  const prevKeyRef = useRef(turn.key);
-  const [expanded, setExpanded] = useState(false);
+  const prevKeyRef = useRef(scopedKey);
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const [openThinks, setOpenThinks] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleThink = useCallback((id: string) => {
+    setOpenThinks((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const expanded = props.onToggleSteps ? Boolean(props.stepsOpen) : localExpanded;
   const stepsSectionRef = useRef<HTMLDivElement>(null);
   const stepsScrollRef = useRef<HTMLDivElement>(null);
   const [stepsFade, setStepsFade] = useState<FadeState>("none");
 
   // 回合刚从 live 演进为 done 时保持步骤展开，避免结束瞬间自动折叠把正文甩飞；历史或重挂载仍默认折叠。
-  const keyChanged = prevKeyRef.current !== turn.key;
+  const keyChanged = prevKeyRef.current !== scopedKey;
   const justFinished = !keyChanged && wasLiveRef.current && turn.state === "done";
   const effectiveExpanded = keyChanged ? false : expanded || justFinished;
 
   useLayoutEffect(() => {
-    if (prevKeyRef.current !== turn.key) {
-      prevKeyRef.current = turn.key;
+    if (prevKeyRef.current !== scopedKey) {
+      prevKeyRef.current = scopedKey;
       wasLiveRef.current = live;
-      setExpanded(false);
+      setLocalExpanded(false);
+      setOpenThinks(new Set());
       return;
     }
     if (live) {
       wasLiveRef.current = true;
     } else if (wasLiveRef.current) {
       wasLiveRef.current = false;
-      if (turn.state === "done") setExpanded(true);
+      if (turn.state === "done") {
+        if (props.onToggleSteps && !props.stepsOpen) props.onToggleSteps(turn.key);
+        else setLocalExpanded(true);
+      }
     }
-  }, [turn.key, live, turn.state]);
+  }, [scopedKey, live, turn.state, turn.key, props.onToggleSteps, props.stepsOpen]);
 
-  // 只折叠已有正式答复的成功轮次，保留失败现场，不能把待处理卡片藏进过程里。
+  // 只折叠已有正式答复的成功轮次，保留失败现场，且不把插话后的步骤抽提到插话上方。
   const tail = turn.parts.at(-1);
   const answered =
     turn.state === "done" &&
     tail?.kind === "text" &&
     Boolean(assistantReplyText(tail.text, false).trim());
-  const foldable =
-    answered &&
-    turn.parts.some((part) => part !== tail && part.kind !== "steer") &&
-    !turn.parts.some(pending);
+  const firstSteerIdx = useMemo(
+    () => turn.parts.findIndex((p) => p !== tail && p.kind === "steer"),
+    [turn.parts, tail],
+  );
+  const foldEnd = firstSteerIdx >= 0 ? firstSteerIdx : turn.parts.length - 1;
+  const foldable = answered && foldEnd > 0 && !turn.parts.some(pending);
   const activeSearchPartId = props.activeSearchPartId ?? null;
   const searchInSteps = Boolean(
     foldable &&
     activeSearchPartId &&
-    turn.parts.some(
-      (part) => part !== tail && part.kind !== "steer" && part.id === activeSearchPartId,
-    ),
+    turn.parts.slice(0, foldEnd).some((part) => part.id === activeSearchPartId),
   );
   const showSteps = !foldable || effectiveExpanded || searchInSteps;
   const tools = useMemo(
-    () => (foldable ? turn.parts.filter((p): p is ToolPart => p.kind === "tool") : []),
-    [foldable, turn.parts],
+    () =>
+      foldable ? turn.parts.slice(0, foldEnd).filter((p): p is ToolPart => p.kind === "tool") : [],
+    [foldable, turn.parts, foldEnd],
   );
   const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
   const stepTitle = useMemo(() => {
@@ -178,16 +203,12 @@ export const TurnView = memo(function TurnView(props: {
   const stepMeta = summary?.breakdown ?? "";
 
   const stepParts = useMemo(
-    () =>
-      foldable && showSteps
-        ? turn.parts.filter((part) => part !== tail && part.kind !== "steer")
-        : [],
-    [foldable, showSteps, turn.parts, tail],
+    () => (foldable && showSteps ? turn.parts.slice(0, foldEnd) : []),
+    [foldable, showSteps, turn.parts, foldEnd],
   );
   const visibleParts = useMemo(
-    () =>
-      foldable ? turn.parts.filter((part) => part === tail || part.kind === "steer") : turn.parts,
-    [foldable, turn.parts, tail],
+    () => (foldable ? turn.parts.slice(foldEnd) : turn.parts),
+    [foldable, turn.parts, foldEnd],
   );
 
   // 复用未变更工具组引用保住 ToolGroup memo。
@@ -242,7 +263,8 @@ export const TurnView = memo(function TurnView(props: {
                 } else {
                   releaseChatStick(e.currentTarget, stepsSectionRef.current);
                 }
-                setExpanded(!effectiveExpanded);
+                if (props.onToggleSteps) props.onToggleSteps(turn.key);
+                else setLocalExpanded(!effectiveExpanded);
               }}
             >
               <Icon name={effectiveExpanded ? "chevD" : "chevR"} size={13} />
@@ -275,6 +297,8 @@ export const TurnView = memo(function TurnView(props: {
                       part={part}
                       live={false}
                       searchHit={isHit}
+                      thinkOpen={openThinks.has(part.id)}
+                      onToggleThink={toggleThink}
                     />
                   </div>
                 );
@@ -317,6 +341,8 @@ export const TurnView = memo(function TurnView(props: {
               live={live && block.isTail}
               active={props.active}
               searchHit={activeSearchPartId === block.part.id}
+              thinkOpen={openThinks.has(block.part.id)}
+              onToggleThink={toggleThink}
             />
           </div>
         ),
@@ -327,6 +353,8 @@ export const TurnView = memo(function TurnView(props: {
           parts={turn.parts}
           gitBaseSha={turn.gitBaseSha}
           gitHeadSha={turn.gitHeadSha}
+          open={props.changesOpen}
+          onToggle={props.onToggleChanges ? () => props.onToggleChanges!(turn.key) : undefined}
         />
       ) : null}
       <TurnFooter
@@ -335,6 +363,11 @@ export const TurnView = memo(function TurnView(props: {
         turn={turn}
         isLast={props.isLast}
         active={props.active}
+        stepsOpen={props.footerStepsOpen}
+        onToggleSteps={
+          props.onToggleFooterSteps ? () => props.onToggleFooterSteps!(turn.key) : undefined
+        }
+        searchErrorHit={activeSearchPartId === TURN_ERROR_PART_ID}
       />
     </article>
   );
@@ -385,20 +418,25 @@ const PartView = memo(function PartView(props: {
   live: boolean;
   active?: boolean;
   searchHit?: boolean;
+  thinkOpen?: boolean;
+  onToggleThink?: (id: string) => void;
 }) {
   const { part, sessionId, isChild } = props;
   switch (part.kind) {
     case "steer":
-      return <UserMessage steer entry={part} />;
+      return <UserMessage steer entry={part} searching={props.searchHit} />;
     case "think":
       return (
         <Thinking
+          partId={part.id}
           text={part.text}
           live={props.live}
           startTs={props.live ? part.ts : undefined}
           active={props.active}
           forceOpen={props.searchHit}
           searchHit={props.searchHit}
+          controlledOpen={props.thinkOpen}
+          onToggleOpen={props.onToggleThink}
         />
       );
     case "text": {
@@ -424,7 +462,7 @@ const PartView = memo(function PartView(props: {
           <button
             type="button"
             className={`${dockStyles.pendingAnchor} ${dockStyles.pendingAnchorWarn}`}
-            onClick={(e) => focusDecision(e.currentTarget, part.id)}
+            onClick={(e) => focusDecision(e.currentTarget, sessionId, part.id)}
           >
             <Icon name="alert" size={13} />
             <span className={dockStyles.pendingAnchorText}>
@@ -451,7 +489,7 @@ const PartView = memo(function PartView(props: {
           <button
             type="button"
             className={dockStyles.pendingAnchor}
-            onClick={(e) => focusDecision(e.currentTarget, part.id)}
+            onClick={(e) => focusDecision(e.currentTarget, sessionId, part.id)}
           >
             <Icon name="help" size={13} />
             <span className={dockStyles.pendingAnchorText}>
@@ -491,85 +529,5 @@ const LiveMarkdown = memo(function LiveMarkdown(props: {
       onPreviewImage={openLightbox}
       onCopy={writeClipboard}
     />
-  );
-});
-
-// 限制在 Markdown 增量分块阈值（320）内，实时滑窗直接走单块 light 渲染，彻底避免 60fps 重复分块与冲刷全局缓存。
-const LIVE_THINK_WINDOW_CHARS = 318;
-
-function tailWindow(text: string): string {
-  if (text.length <= LIVE_THINK_WINDOW_CHARS) return text;
-  let start = text.length - LIVE_THINK_WINDOW_CHARS;
-  const code = text.charCodeAt(start);
-  // 跳过低代理项，避免截取尾部时切碎 Emoji。
-  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
-  return `…${text.slice(start)}`;
-}
-
-const Thinking = memo(function Thinking(props: {
-  text: string;
-  live: boolean;
-  startTs?: number;
-  active?: boolean;
-  forceOpen?: boolean;
-  searchHit?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const thinkRef = useRef<HTMLDivElement>(null);
-  const isOpen = open || Boolean(props.forceOpen);
-  const shown = useSmoothText(props.text, props.live);
-  const liveTail = useMemo(() => (props.live ? tailWindow(shown) : ""), [props.live, shown]);
-  const now = useNow(
-    props.live && props.active !== false && props.startTs !== undefined ? 1000 : null,
-  );
-  const elapsed = props.live && props.startTs !== undefined ? tick(now - props.startTs) : null;
-
-  if (props.live) {
-    return (
-      <div data-search-part-hit={props.searchHit ? "" : undefined}>
-        <div className={styles.thinkHead}>
-          <Icon name="spark" size={13} className={styles.thinkSpin} />
-          <span className={styles.shimmer}>思考中</span>
-          {elapsed ? <span className={styles.thinkElapsed}>· {elapsed}</span> : null}
-        </div>
-        {liveTail ? (
-          <div className={styles.thinkLiveWrap}>
-            <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
-              <div className={styles.thinkMd}>
-                <Markdown text={liveTail} streaming onCopy={writeClipboard} />
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-  return (
-    <div
-      ref={thinkRef}
-      className={isOpen ? styles.thinkOpen : undefined}
-      data-search-part-hit={props.searchHit ? "" : undefined}
-    >
-      <button
-        type="button"
-        className={styles.thinkHead}
-        aria-expanded={isOpen}
-        onClick={(e) => {
-          if (isOpen) anchorChatCollapse(e.currentTarget, thinkRef.current);
-          else releaseChatStick(e.currentTarget, thinkRef.current);
-          setOpen((v) => !v);
-        }}
-      >
-        <Icon name="chevR" size={12} className={styles.chev} />
-        思考过程
-      </button>
-      {isOpen ? (
-        <div className={styles.thinkBody}>
-          <div className={styles.thinkMd}>
-            <Markdown text={props.text} onCopy={writeClipboard} />
-          </div>
-        </div>
-      ) : null}
-    </div>
   );
 });

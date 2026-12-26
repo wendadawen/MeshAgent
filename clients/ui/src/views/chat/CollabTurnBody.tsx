@@ -67,6 +67,7 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
         output={part.output}
         ok={part.ok}
         duration={part.durationMs === null ? null : toolDuration(part.durationMs)}
+        onCopy={writeClipboard}
       />
     );
   }

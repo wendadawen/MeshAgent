@@ -1,5 +1,5 @@
 // 正式输入、轮内插话与系统唤醒通知：普通输入保持气泡，后台任务与定时唤醒默认折叠为紧凑系统条。
-import { memo, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
@@ -44,6 +44,9 @@ export const UserMessage = memo(function UserMessage({
   wakeKey,
   wakeOpen,
   onToggleWake,
+  userKey,
+  userOpen,
+  onToggleUser,
 }: {
   entry: Draft & { ts: number };
   steer?: boolean;
@@ -52,15 +55,23 @@ export const UserMessage = memo(function UserMessage({
   wakeKey?: string;
   wakeOpen?: boolean;
   onToggleWake?: (key: string) => void;
+  userKey?: string;
+  userOpen?: boolean;
+  onToggleUser?: (key: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const [searchCollapsed, setSearchCollapsed] = useState(false);
   const bubbleWrapRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!searching) setSearchCollapsed(false);
+  }, [searching]);
   const wake = useMemo(
     () => (!steer && entry.images.length === 0 ? parseSystemWakeMessage(entry.text) : null),
     [steer, entry.images.length, entry.text],
   );
+  const expanded = onToggleUser && userKey ? Boolean(userOpen) : localExpanded;
   const foldable = useMemo(() => isLongUserText(entry.text), [entry.text]);
-  const collapsed = foldable && !expanded && !searching;
+  const collapsed = foldable && (searching ? searchCollapsed : !expanded);
   if (wake) {
     return (
       <SystemWakeCard
@@ -77,7 +88,12 @@ export const UserMessage = memo(function UserMessage({
   const toggleExpand = (event: MouseEvent<HTMLButtonElement>) => {
     if (collapsed) releaseChatStick(event.currentTarget, bubbleWrapRef.current);
     else anchorChatCollapse(event.currentTarget, bubbleWrapRef.current);
-    setExpanded((v) => !v);
+    if (searching) {
+      setSearchCollapsed((v) => !v);
+      return;
+    }
+    if (onToggleUser && userKey) onToggleUser(userKey);
+    else setLocalExpanded((v) => !v);
   };
   return (
     <div className={styles.user}>
@@ -143,12 +159,20 @@ function SystemWakeCard(props: {
 }) {
   const { wake, ts, rawText, forceOpen, wakeKey, wakeOpen, onToggleWake } = props;
   const [localOpen, setLocalOpen] = useState(false);
+  const [searchCollapsed, setSearchCollapsed] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!forceOpen) setSearchCollapsed(false);
+  }, [forceOpen]);
   const expanded = onToggleWake ? Boolean(wakeOpen) : localOpen;
-  const open = expanded || forceOpen;
+  const open = forceOpen ? !searchCollapsed : expanded;
   const toggle = (event: MouseEvent<HTMLButtonElement>) => {
     if (open) anchorChatCollapse(event.currentTarget, cardRef.current);
     else releaseChatStick(event.currentTarget, cardRef.current);
+    if (forceOpen) {
+      setSearchCollapsed((v) => !v);
+      return;
+    }
     if (onToggleWake && wakeKey) onToggleWake(wakeKey);
     else setLocalOpen((v) => !v);
   };

@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import { compactDuration, fullTime, relAgo, tick } from "../../lib/format";
+import { compactDuration, fullTime, tick } from "../../lib/format";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
@@ -16,7 +16,34 @@ import { useNow } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./TurnFooter.module.css";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
-import { RelativeAgo, TurnInferenceTable, TurnMetricsInline } from "./TurnTiming";
+import { TurnInferenceTable, TurnMetricsInline, TurnTimeLabel } from "./TurnTiming";
+
+function sumMergedWaitMs(turn: TurnEntry, now: number): number {
+  const intervals: Array<[number, number]> = [];
+  for (const p of turn.parts) {
+    if (p.kind !== "approval" && p.kind !== "question") continue;
+    if (p.kind === "question" && p.deferred) continue;
+    if (p.resolvedAt === null || !Number.isFinite(p.resolvedAt) || !Number.isFinite(p.ts)) continue;
+    const start = Math.max(turn.ts, p.ts);
+    const end = Math.min(now, p.resolvedAt);
+    if (end > start) intervals.push([start, end]);
+  }
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curStart, curEnd] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  return total + (curEnd - curStart);
+}
 
 const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; active?: boolean }) {
   const { turn } = props;
@@ -33,7 +60,8 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
           <span className={styles.footLiveText}>
             <Icon name="alert" size={12} />
             <span className={layout.truncate}>
-              {waiting.kind === "approval" ? "等待审批" : "等待回答"} · {tick(now - waiting.ts)}
+              {waiting.kind === "approval" ? "等待审批" : "等待回答"} ·{" "}
+              {tick(Math.max(0, now - waiting.ts))}
             </span>
           </span>
         </div>
@@ -45,15 +73,9 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
   if (tail?.kind === "think" && turn.parts.length === 1) {
     return null;
   }
-  const waited = turn.parts.reduce(
-    (ms, p) =>
-      (p.kind === "approval" || p.kind === "question") && p.resolvedAt
-        ? ms + p.resolvedAt - p.ts
-        : ms,
-    0,
-  );
+  const waited = sumMergedWaitMs(turn, now);
   const thinkingTail = tail?.kind === "think";
-  const elapsed = tick(now - turn.ts - waited);
+  const elapsed = tick(Math.max(0, now - turn.ts - waited));
   return (
     <div className={styles.footWrap}>
       <div className={`${styles.foot} ${styles.footLive}`}>
@@ -76,19 +98,25 @@ export const TurnFooter = memo(function TurnFooter(props: {
   turn: TurnEntry;
   isLast: boolean;
   active?: boolean;
+  stepsOpen?: boolean;
+  onToggleSteps?: () => void;
+  searchErrorHit?: boolean;
 }) {
   const { turn } = props;
   const live = turn.state === "live";
-  const [stepsOpen, setStepsOpen] = useState(false);
+  const [localStepsOpen, setLocalStepsOpen] = useState(false);
+  const stepsOpen = props.onToggleSteps ? Boolean(props.stepsOpen) : localStepsOpen;
   const [errOpen, setErrOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const onToggleStepsProp = props.onToggleSteps;
   const toggleSteps = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
       if (stepsOpen) anchorChatCollapse(e.currentTarget, wrapRef.current);
       else releaseChatStick(e.currentTarget, wrapRef.current);
-      setStepsOpen((v) => !v);
+      if (onToggleStepsProp) onToggleStepsProp();
+      else setLocalStepsOpen((v) => !v);
     },
-    [stepsOpen],
+    [stepsOpen, onToggleStepsProp],
   );
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
@@ -97,7 +125,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   // 仅在切换会话或复用至另一回合时收起展开态，绝不因新回合到达导致 isLast 翻转而误折叠用户正在查看的明细。
   useEffect(() => {
     setErrOpen(false);
-    setStepsOpen(false);
+    setLocalStepsOpen(false);
   }, [props.sessionId, turn.key]);
 
   useEffect(() => {
@@ -179,7 +207,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
       turn.timing?.firstOutputAt != null || turn.usage !== null || Boolean(turn.model);
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
-      <div ref={wrapRef} className={styles.footWrap} data-turn-error="">
+      <div
+        ref={wrapRef}
+        className={styles.footWrap}
+        data-turn-error=""
+        data-search-part-hit={props.searchErrorHit ? "" : undefined}
+      >
         <div className={`${styles.foot} ${styles.footErr}`}>
           {hasPartialTiming ? (
             <TurnMetricsInline
@@ -194,19 +227,16 @@ export const TurnFooter = memo(function TurnFooter(props: {
               onToggleSteps={toggleSteps}
             />
           ) : (
-            <span
+            <TurnTimeLabel
+              finishedAt={fin}
+              absTime={fullTime(fin)}
+              statusText="失败"
+              durationText={dur}
+              active={props.active}
+              tone="error"
               className={styles.footErrTag}
-              title={fullTime(fin)}
-              aria-label={`${relAgo(fin, Date.now())} · ${fullTime(fin)} · 失败 · ${dur}`}
-              data-turn-time=""
-            >
-              <span className={styles.footErrAgo}>
-                <Icon name="alert" size={12} />
-                <RelativeAgo ts={fin} active={props.active} />
-              </span>
-              <span>失败</span>
-              <span>{dur}</span>
-            </span>
+              agoClassName={styles.footErrAgo}
+            />
           )}
           {errMsg ? (
             <button

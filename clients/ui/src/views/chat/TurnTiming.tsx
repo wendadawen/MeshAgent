@@ -17,12 +17,51 @@ import type { TurnEntry } from "../../state/types";
 import { useScheduledText } from "../hooks";
 import styles from "./TurnTiming.module.css";
 
+const safeNonNeg = (n: number): number => (Number.isFinite(n) && n > 0 ? n : 0);
+
 /** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
 export const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
   const { ts, active = true } = props;
   const compute = useCallback((now: number) => relCompact(ts, now), [ts]);
   const nextDelay = useCallback((now: number) => nextRelCompactDelayMs(ts, now), [ts]);
   return <>{useScheduledText(compute, nextDelay, active)}</>;
+});
+
+/** 同步刷新相对时间与 aria-label，避免无障碍文案冻结在挂载时刻。 */
+export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
+  finishedAt: number;
+  absTime: string;
+  statusText?: string;
+  durationText: string;
+  active?: boolean;
+  tone?: "default" | "error";
+  className?: string;
+  agoClassName?: string;
+  durationClassName?: string;
+}) {
+  const { finishedAt, absTime, statusText, durationText, active = true, tone } = props;
+  const computeText = useCallback((now: number) => relCompact(finishedAt, now), [finishedAt]);
+  const computeAria = useCallback(
+    (now: number) =>
+      [relAgo(finishedAt, now), absTime, statusText, durationText].filter(Boolean).join(" · "),
+    [finishedAt, absTime, statusText, durationText],
+  );
+  const nextDelay = useCallback(
+    (now: number) => nextRelCompactDelayMs(finishedAt, now),
+    [finishedAt],
+  );
+  const relText = useScheduledText(computeText, nextDelay, active);
+  const ariaLabel = useScheduledText(computeAria, nextDelay, active);
+  return (
+    <span className={props.className} title={absTime} aria-label={ariaLabel} data-turn-time="">
+      <span className={props.agoClassName}>
+        <Icon name={tone === "error" ? "alert" : "clock"} size={tone === "error" ? 12 : 11} />
+        {relText}
+      </span>
+      {statusText ? <span>{statusText}</span> : null}
+      <span className={props.durationClassName}>{durationText}</span>
+    </span>
+  );
 });
 
 export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
@@ -40,23 +79,27 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   const rate = calcFinishedTokRate(turn);
   const inferences = calcTurnInferences(turn);
   const usage = turn.usage;
-  const cacheText = usage
-    ? formatCacheSummary(usage.cache_read_tokens, usage.cache_creation_tokens, "short")
-    : null;
-  const cacheHitPct =
-    usage && usage.input_tokens > 0 && usage.cache_read_tokens > 0
-      ? Math.min(100, Math.round((usage.cache_read_tokens / usage.input_tokens) * 100))
+  const inTok = usage ? safeNonNeg(usage.input_tokens) : 0;
+  const outTok = usage ? safeNonNeg(usage.output_tokens) : 0;
+  const cacheRead = usage ? safeNonNeg(usage.cache_read_tokens) : 0;
+  const cacheCreate = usage ? safeNonNeg(usage.cache_creation_tokens) : 0;
+  const rawCacheText = usage ? formatCacheSummary(cacheRead, cacheCreate, "short") : null;
+  const cacheText =
+    rawCacheText && inTok === 0 && cacheRead > 0 && !/[\u4e00-\u9fa5]/.test(rawCacheText)
+      ? `缓存 ${rawCacheText}`
+      : rawCacheText;
+  const rawHitPct = inTok > 0 && cacheRead > 0 ? (cacheRead / inTok) * 100 : null;
+  const cacheHitLabel =
+    rawHitPct === null
+      ? null
+      : rawHitPct < 0.5
+        ? "<1%"
+        : `${Math.min(100, Math.round(rawHitPct))}%`;
+  const rateText =
+    rate && Number.isFinite(rate.rate) && rate.rate > 0
+      ? formatTokRate(rate.rate, rate.estimated)
       : null;
-  const rateText = rate ? formatTokRate(rate.rate, rate.estimated) : null;
   const absTime = props.leadingTitle ?? fullTime(props.finishedAt);
-  const timeAriaLabel = [
-    relAgo(props.finishedAt, Date.now()),
-    absTime,
-    props.statusText,
-    props.durationText,
-  ]
-    .filter(Boolean)
-    .join(" · ");
 
   return (
     <div
@@ -64,24 +107,17 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       role="group"
       aria-label="本轮性能摘要"
     >
-      <span
+      <TurnTimeLabel
+        finishedAt={props.finishedAt}
+        absTime={absTime}
+        statusText={props.statusText}
+        durationText={props.durationText}
+        active={props.active}
+        tone={props.tone}
         className={props.tone === "error" ? `${styles.time} ${styles.timeErr}` : styles.time}
-        title={absTime}
-        aria-label={timeAriaLabel}
-        data-turn-time=""
-      >
-        <span className={styles.ago}>
-          <Icon
-            name={props.tone === "error" ? "alert" : "clock"}
-            size={props.tone === "error" ? 12 : 11}
-          />
-          <RelativeAgo ts={props.finishedAt} active={props.active} />
-        </span>
-        {props.statusText ? <span>{props.statusText}</span> : null}
-        <span className={props.tone === "error" ? undefined : styles.duration}>
-          {props.durationText}
-        </span>
-      </span>
+        agoClassName={styles.ago}
+        durationClassName={props.tone === "error" ? undefined : styles.duration}
+      />
 
       {rateText ? (
         <span className={`${styles.val} ${styles.accent}`} title={`生成速率 ${rateText}`}>
@@ -92,29 +128,23 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       {usage ? (
         <>
           <span className={styles.tokenPair}>
-            <span
-              className={`${styles.val} ${styles.tokIn}`}
-              title={`输入 ${tokens(usage.input_tokens)}`}
-            >
+            <span className={`${styles.val} ${styles.tokIn}`} title={`输入 ${tokens(inTok)}`}>
               <span className={styles.arrow} aria-hidden="true">
                 ↑
               </span>
-              {tokens(usage.input_tokens)}
+              {tokens(inTok)}
             </span>
-            <span
-              className={`${styles.val} ${styles.tokOut}`}
-              title={`输出 ${tokens(usage.output_tokens)}`}
-            >
+            <span className={`${styles.val} ${styles.tokOut}`} title={`输出 ${tokens(outTok)}`}>
               <span className={styles.arrow} aria-hidden="true">
                 ↓
               </span>
-              {tokens(usage.output_tokens)}
+              {tokens(outTok)}
             </span>
           </span>
           {cacheText ? (
             <span className={styles.item} title={`缓存：${cacheText}`}>
-              {cacheHitPct !== null ? (
-                <span className={styles.hitBadge}>{cacheHitPct}%</span>
+              {cacheHitLabel !== null ? (
+                <span className={styles.hitBadge}>{cacheHitLabel}</span>
               ) : (
                 <span className={styles.val}>{cacheText}</span>
               )}
@@ -175,11 +205,17 @@ export const TurnInferenceTable = memo(function TurnInferenceTable(props: {
           </thead>
           <tbody>
             {inferences.steps.map((step) => {
-              const cacheMeta = formatCacheSummary(
-                step.cacheReadTokens,
-                step.cacheCreationTokens,
-                "step",
-              );
+              const sIn = safeNonNeg(step.inputTokens);
+              const sOut = safeNonNeg(step.outputTokens);
+              const sCacheRead = safeNonNeg(step.cacheReadTokens);
+              const sCacheCreate = safeNonNeg(step.cacheCreationTokens);
+              const cacheMeta = formatCacheSummary(sCacheRead, sCacheCreate, "step");
+              const validStreamMs =
+                step.streamMs !== null && Number.isFinite(step.streamMs) && step.streamMs >= 0
+                  ? step.streamMs
+                  : null;
+              const validTps =
+                step.tps !== null && Number.isFinite(step.tps) && step.tps > 0 ? step.tps : null;
               return (
                 <tr key={step.index}>
                   <td className={styles.stepIdx}>{step.index}</td>
@@ -187,15 +223,15 @@ export const TurnInferenceTable = memo(function TurnInferenceTable(props: {
                     {step.model ?? "—"}
                   </td>
                   <td className={styles.num} title={cacheMeta ?? undefined}>
-                    <span>{tokens(step.inputTokens)}</span>
+                    <span>{tokens(sIn)}</span>
                     {cacheMeta ? <span className={styles.cellSub}>{cacheMeta}</span> : null}
                   </td>
-                  <td className={styles.num}>{tokens(step.outputTokens)}</td>
+                  <td className={styles.num}>{tokens(sOut)}</td>
                   <td className={styles.num}>
-                    {step.streamMs !== null ? formatStreamMs(step.streamMs) : "—"}
+                    {validStreamMs !== null ? formatStreamMs(validStreamMs) : "—"}
                   </td>
                   <td className={styles.num}>
-                    {step.tps !== null ? formatTokRate(step.tps, false) : "—"}
+                    {validTps !== null ? formatTokRate(validTps, false) : "—"}
                   </td>
                 </tr>
               );

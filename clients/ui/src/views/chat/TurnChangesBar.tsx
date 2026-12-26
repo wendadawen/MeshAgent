@@ -16,16 +16,59 @@ import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./TurnChangesBar.module.css";
 
 const EDIT_TOOL_RE =
-  /^(?:edit|write|edit_file|write_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change)$/i;
+  /^(?:edit|write|edit_file|write_file|write_to_file|create_file|delete_file|update_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|delete|move|patch|apply_patch|file_change|filechange)$/i;
 const DIFF_HUNK_RE = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m;
 const DIFF_GIT_RE = /^diff --git /m;
 const INPUT_VERB_RE =
   /^(?:Edit|Edited|Editing|Write|Wrote|Writing|Create|Created|Creating|Update|Updated|Modify|Modified|MultiEdit|NotebookEdit|Delete|Deleted|Move|Moved|Patch|Patched|编辑|写入|新建|创建|修改|删除)\s+/i;
 const APPLY_PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm;
-const OUTPUT_EDIT_STATS_RE =
-  /(?:in|to|file)\s+`?([^\s`'",;()]+(?:\/[^\s`'",;()]+|\.[a-zA-Z0-9]{1,12}))`?[\s\S]{0,80}?\(\+(\d+)\/-(\d+)/i;
+const EDIT_STATS_PAIR_RE = /\(\+(\d+)\/-(\d+)/;
+const STATS_PREFIX_RE = /(?:in|to|file)\s+`?([^`'";\r\n]+)`?$/i;
 const OUTPUT_PATH_RE =
-  /(?:Made\s+\d+\s+replacement\w*\s+in|Applied\s+\d+\s+edit\w*[^/\n]*\bin|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited)\s+`?([^\s`'",;()]+)`?/i;
+  /(?:Made\s+\d+\s+replacement\w*\s+in|Applied\s+\d+\s+edit\w*[^/\n]*\bin|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited)\s+`?([^\s`'";]+)`?/i;
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  "dockerfile",
+  "makefile",
+  "procfile",
+  "justfile",
+  "vagrantfile",
+  "gemfile",
+  "rakefile",
+  "brewfile",
+  "license",
+  "readme",
+  "changelog",
+  "notice",
+  "authors",
+  "codeowners",
+  "owners",
+  "jenkinsfile",
+  "caddyfile",
+  "taskfile",
+  "tiltfile",
+  "configure",
+]);
+const LINE_NOTE_RE = /\s+(?:starting at line|at line|lines?|第\s*\d+).*$/i;
+const OUTPUT_PROSE_PREFIX_RE =
+  /^(?:Made\s+\d+|Applied\s+\d+|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited|Modified|Deleted|Saved)\s+/i;
+const FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,12}$/;
+const SENTENCE_END_RE = /[。.!?]$/;
+const BAD_PATH_CHAR_RE = /[|;&<>`"'*?]/;
+
+function isKnownExtensionless(name: string): boolean {
+  const base = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
+  return KNOWN_EXTENSIONLESS_FILES.has(base);
+}
+
+/** 线性剥离尾部 ` (...)` 说明，避免嵌套空白回溯。 */
+function stripTrailingNote(s: string): string {
+  if (!s.endsWith(")")) return s;
+  const openIdx = s.lastIndexOf(" (");
+  if (openIdx <= 0) return s;
+  const inner = s.slice(openIdx + 2, -1);
+  if (inner.includes(")")) return s;
+  return s.slice(0, openIdx).trimEnd();
+}
 
 interface TurnFileChange {
   path: string;
@@ -41,21 +84,34 @@ interface TurnChangesSummary {
   totalRemoved: number;
 }
 
-/** 归一化候选路径：剥离反引号、引号、尾缀说明与当前会话 cwd 前缀，使绝对与相对路径指向同一文件。 */
+/** 归一化候选路径：先做长度上限防护杜绝正则回溯，支持 `$` / `(route)` / 单空格与常见无后缀根文件。 */
 function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string | null {
-  let s = raw
-    .trim()
-    .replace(/^`([^`]*)`$/, "$1")
-    .replace(/^['"](.*)['"]$/, "$1")
-    .replace(/\s+\([^)]*\)\s*$/, "")
-    .replace(/\s+·\s+.*$/, "")
+  if (!raw || raw.length > 1024) return null;
+  let s = raw.trim();
+  if (!s) return null;
+  if (
+    s.length >= 2 &&
+    ((s.startsWith("`") && s.endsWith("`")) ||
+      (s.startsWith("'") && s.endsWith("'")) ||
+      (s.startsWith('"') && s.endsWith('"')))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  const bulletIdx = s.indexOf(" · ");
+  if (bulletIdx >= 0) s = s.slice(0, bulletIdx).trimEnd();
+  s = stripTrailingNote(s)
     .replace(/:L?\d+(?::\d+|-L?\d+)?$/i, "")
     .replace(/\\/g, "/")
     .trim();
   if (!s || s.length > 260) return null;
-  if (/^https?:\/\//i.test(s) || /[|;&<>`"'$()]/.test(s)) return null;
-  if (/\s/.test(s)) return null;
-  if (!s.includes("/") && !s.includes(".")) return null;
+  if (/^https?:\/\//i.test(s) || /[\r\n\t]/.test(s)) return null;
+  if (BAD_PATH_CHAR_RE.test(s) || s.includes("$(")) return null;
+  if (SENTENCE_END_RE.test(s)) return null;
+  const hasSlash = s.includes("/");
+  const hasExt = FILE_EXT_RE.test(s) && !s.startsWith(".");
+  const isDotfile = !hasSlash && s.startsWith(".") && s.length > 1 && !/\s/.test(s);
+  if (!hasSlash && !hasExt && !isDotfile && !isKnownExtensionless(s)) return null;
+  if (!hasSlash && /\s/.test(s)) return null;
 
   const cwd = sessionCwd?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
   if (cwd && s.startsWith(`${cwd}/`)) {
@@ -92,6 +148,7 @@ function extractPathsFromInput(input: string, sessionCwd?: string | null): strin
   const stripped = firstLine
     .replace(INPUT_VERB_RE, "")
     .replace(/\s+等\s+\d+\s+个文件$/, "")
+    .replace(LINE_NOTE_RE, "")
     .trim();
 
   // Codex file_change_summary 用中文顿号「、」拼接多文件路径。
@@ -100,10 +157,10 @@ function extractPathsFromInput(input: string, sessionCwd?: string | null): strin
   }
   if (out.length > 0) return out;
 
-  // 若首行包含动词加路径加额外说明（如 `Edit foo/bar.py starting at line 10`），取首个合法路径片段。
+  // 若仍无结果，取首个含 `/` 或有效后缀的片段。
   for (const token of stripped.split(/\s+/)) {
     const candidate = token.replace(/[,:;。.]$/, "");
-    if (candidate.includes("/") || /\.[a-zA-Z0-9]{1,10}$/.test(candidate)) {
+    if (candidate.includes("/") || FILE_EXT_RE.test(candidate)) {
       push(candidate);
       break;
     }
@@ -111,33 +168,39 @@ function extractPathsFromInput(input: string, sessionCwd?: string | null): strin
   return out;
 }
 
-/** 从非 unified-diff 格式的编辑工具输出提取文件路径与 `(+A/-D)` 行数统计。 */
+/** 从非 unified-diff 格式的编辑工具输出提取文件路径与 `(+A/-D)` 行数统计（线性 O(n) 无回溯）。 */
 function extractOutputHint(
   output: string,
   sessionCwd?: string | null,
 ): { path: string; added: number; removed: number }[] {
   const results: { path: string; added: number; removed: number }[] = [];
-  const statsMatch = OUTPUT_EDIT_STATS_RE.exec(output);
-  if (statsMatch?.[1]) {
-    const p = normalizeCandidatePath(statsMatch[1], sessionCwd);
+  const head = output.length > 8192 ? output.slice(0, 8192) : output;
+  const pairMatch = EDIT_STATS_PAIR_RE.exec(head);
+  if (pairMatch) {
+    const sliceStart = Math.max(0, pairMatch.index - 160);
+    const before = head.slice(sliceStart, pairMatch.index).trimEnd();
+    const prefixMatch = STATS_PREFIX_RE.exec(before);
+    const rawCandidate = prefixMatch?.[1]?.replace(LINE_NOTE_RE, "").trim() ?? "";
+    const p = rawCandidate ? normalizeCandidatePath(rawCandidate, sessionCwd) : null;
     if (p) {
       results.push({
         path: p,
-        added: Number.parseInt(statsMatch[2] ?? "0", 10) || 0,
-        removed: Number.parseInt(statsMatch[3] ?? "0", 10) || 0,
+        added: Number.parseInt(pairMatch[1] ?? "0", 10) || 0,
+        removed: Number.parseInt(pairMatch[2] ?? "0", 10) || 0,
       });
       return results;
     }
   }
-  const pathMatch = OUTPUT_PATH_RE.exec(output);
+  const pathMatch = OUTPUT_PATH_RE.exec(head);
   if (pathMatch?.[1]) {
     const p = normalizeCandidatePath(pathMatch[1], sessionCwd);
     if (p) results.push({ path: p, added: 0, removed: 0 });
   }
-  // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落。
-  for (const seg of output.split(/\n{2,}/)) {
+  // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落（跳过状态短句与已匹配正文句子）。
+  for (const seg of head.split(/\n{2,}/)) {
     const trimmed = seg.trim();
     if (!trimmed || trimmed.includes("\n")) continue;
+    if (OUTPUT_PROSE_PREFIX_RE.test(trimmed)) continue;
     const p = normalizeCandidatePath(trimmed, sessionCwd);
     if (p && !results.some((r) => r.path === p)) {
       results.push({ path: p, added: 0, removed: 0 });
@@ -250,10 +313,13 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   parts: readonly Part[];
   gitBaseSha?: string;
   gitHeadSha?: string;
+  open?: boolean;
+  onToggle?: () => void;
 }) {
   const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
   const sessionCwd = useMesh((s) => sessionById(s.sessions, sessionId)?.cwd ?? null);
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = props.onToggle ? Boolean(props.open) : localOpen;
   const wrapRef = useRef<HTMLDivElement>(null);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
 
@@ -270,7 +336,8 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         onClick={(e) => {
           if (open) anchorChatCollapse(e.currentTarget, wrapRef.current);
           else releaseChatStick(e.currentTarget, wrapRef.current);
-          setOpen((v) => !v);
+          if (props.onToggle) props.onToggle();
+          else setLocalOpen((v) => !v);
         }}
       >
         <Icon name="branch" size={14} className={styles.ico} />

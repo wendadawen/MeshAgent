@@ -26,10 +26,26 @@ interface CollabViewMemory {
   open: boolean;
   showHistory: boolean;
   openChild: Record<string, boolean>;
+  openTurnsByChild: Record<string, Record<string, boolean>>;
   scrollTop: number;
 }
 
 const collabMemory = new Map<string, CollabViewMemory>();
+
+function cloneOpenTurns(
+  src: Record<string, Record<string, boolean>> | undefined,
+): Record<string, Record<string, boolean>> {
+  const out: Record<string, Record<string, boolean>> = {};
+  if (!src) return out;
+  for (const [childId, turns] of Object.entries(src)) {
+    const copy: Record<string, boolean> = {};
+    for (const [turnId, val] of Object.entries(turns)) {
+      if (val) copy[turnId] = true;
+    }
+    if (Object.keys(copy).length > 0) out[childId] = copy;
+  }
+  return out;
+}
 
 function readCollabMemory(key: string): CollabViewMemory | null {
   if (!key) return null;
@@ -43,7 +59,10 @@ function readCollabMemory(key: string): CollabViewMemory | null {
 function writeCollabMemory(key: string, value: CollabViewMemory) {
   if (!key) return;
   const hasOpenChild = Object.values(value.openChild).some(Boolean);
-  if (!value.open && !value.showHistory && !hasOpenChild && value.scrollTop <= 0) {
+  const hasOpenTurns = Object.values(value.openTurnsByChild).some((m) =>
+    Object.values(m).some(Boolean),
+  );
+  if (!value.open && !value.showHistory && !hasOpenChild && !hasOpenTurns && value.scrollTop <= 0) {
     collabMemory.delete(key);
     return;
   }
@@ -52,6 +71,7 @@ function writeCollabMemory(key: string, value: CollabViewMemory) {
     open: value.open,
     showHistory: value.showHistory,
     openChild: { ...value.openChild },
+    openTurnsByChild: cloneOpenTurns(value.openTurnsByChild),
     scrollTop: Math.max(0, Math.round(value.scrollTop)),
   });
   while (collabMemory.size > MAX_COLLAB_MEMORY) {
@@ -71,7 +91,11 @@ function useCollabListState(
   children: readonly CollabChild[],
   pageActive = true,
   metadataOnly = false,
-  initial?: { showHistory?: boolean; openChild?: Record<string, boolean> } | null,
+  initial?: {
+    showHistory?: boolean;
+    openChild?: Record<string, boolean>;
+    openTurnsByChild?: Record<string, Record<string, boolean>>;
+  } | null,
 ) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
@@ -82,7 +106,7 @@ function useCollabListState(
     initial?.openChild ? { ...initial.openChild } : {},
   );
   const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
-    {},
+    () => cloneOpenTurns(initial?.openTurnsByChild),
   );
   const { busyKeys: stoppingChild, run: runStopChild } = useKeyedLock();
 
@@ -97,7 +121,7 @@ function useCollabListState(
     const hist: CollabChild[] = [];
     for (const child of children) {
       const st = resolveChildState(child, true);
-      if (st === "done") hist.push(child);
+      if (child.archived || st === "done") hist.push(child);
       else act.push(child);
     }
     return { active: act, history: hist };
@@ -153,6 +177,7 @@ function useCollabListState(
     showHistory,
     setShowHistory,
     openChild,
+    openTurnsByChild,
     renderChildList,
   };
 }
@@ -208,12 +233,14 @@ function CollaborationPanel(props: {
     open,
     showHistory: ctrl.showHistory,
     openChild: ctrl.openChild,
+    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: scrollTopRef.current,
   });
   snapshotRef.current = {
     open,
     showHistory: ctrl.showHistory,
     openChild: ctrl.openChild,
+    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: scrollTopRef.current,
   };
 
@@ -227,11 +254,12 @@ function CollaborationPanel(props: {
 
   useEffect(() => {
     writeCollabMemory(memoryKey, snapshotRef.current);
-  }, [memoryKey, open, ctrl.showHistory, ctrl.openChild]);
+  }, [memoryKey, open, ctrl.showHistory, ctrl.openChild, ctrl.openTurnsByChild]);
 
   useLayoutEffect(
     () => () => {
-      const top = scrollBodyRef.current?.scrollTop ?? scrollTopRef.current;
+      const top =
+        snapshotRef.current.open && scrollBodyRef.current ? scrollBodyRef.current.scrollTop : 0;
       writeCollabMemory(memoryKey, { ...snapshotRef.current, scrollTop: top });
     },
     [memoryKey],
@@ -262,8 +290,13 @@ function CollaborationPanel(props: {
           className={styles.summary}
           aria-expanded={open}
           onClick={(e) => {
-            if (open) anchorChatCollapse(e.currentTarget, panelRef.current);
-            else releaseChatStick(e.currentTarget, panelRef.current);
+            if (open) {
+              anchorChatCollapse(e.currentTarget, panelRef.current);
+              scrollTopRef.current = 0;
+              restoredScrollRef.current = false;
+            } else {
+              releaseChatStick(e.currentTarget, panelRef.current);
+            }
             setOpen((v) => !v);
           }}
         >
@@ -364,11 +397,35 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
   active?: boolean;
 }) {
   const pageActive = props.active ?? true;
+  const hubId = useMesh((s) => s.hubId);
   const liveSession = useSession(props.session.id);
   const session = liveSession ?? props.session;
+  const memoryKey = `tab:${hubId ?? ""}:${session.id}`;
+  return (
+    <CollaborationTabInner
+      key={memoryKey}
+      memoryKey={memoryKey}
+      session={session}
+      pageActive={pageActive}
+    />
+  );
+});
+
+function CollaborationTabInner(props: {
+  memoryKey: string;
+  session: Session;
+  pageActive: boolean;
+}) {
+  const { memoryKey, session, pageActive } = props;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
   const sessions = useMesh((s) => s.sessions);
   const metadataOnly = !(storedCollab && storedCollab.length > 0);
+  const savedInitRef = useRef<CollabViewMemory | null | undefined>(undefined);
+  if (savedInitRef.current === undefined) {
+    savedInitRef.current = readCollabMemory(memoryKey);
+  }
+  const paneBodyRef = useRef<HTMLDivElement>(null);
+  const paneScrollTopRef = useRef(savedInitRef.current?.scrollTop ?? 0);
 
   // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示（按真实状态展示，不误标准备中）。
   const children = useMemo<readonly CollabChild[]>(() => {
@@ -386,7 +443,45 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
     }));
   }, [metadataOnly, storedCollab, sessions, session.id]);
 
-  const ctrl = useCollabListState(session, children, pageActive, metadataOnly);
+  const ctrl = useCollabListState(
+    session,
+    children,
+    pageActive,
+    metadataOnly,
+    savedInitRef.current,
+  );
+  const snapshotRef = useRef<CollabViewMemory>({
+    open: true,
+    showHistory: ctrl.showHistory,
+    openChild: ctrl.openChild,
+    openTurnsByChild: ctrl.openTurnsByChild,
+    scrollTop: paneScrollTopRef.current,
+  });
+  snapshotRef.current = {
+    open: true,
+    showHistory: ctrl.showHistory,
+    openChild: ctrl.openChild,
+    openTurnsByChild: ctrl.openTurnsByChild,
+    scrollTop: paneScrollTopRef.current,
+  };
+
+  useLayoutEffect(() => {
+    const el = paneBodyRef.current;
+    if (el && paneScrollTopRef.current > 0) el.scrollTop = paneScrollTopRef.current;
+  }, []);
+
+  useEffect(() => {
+    writeCollabMemory(memoryKey, snapshotRef.current);
+  }, [memoryKey, ctrl.showHistory, ctrl.openChild, ctrl.openTurnsByChild]);
+
+  useLayoutEffect(
+    () => () => {
+      const top = paneBodyRef.current?.scrollTop ?? paneScrollTopRef.current;
+      writeCollabMemory(memoryKey, { ...snapshotRef.current, scrollTop: top });
+    },
+    [memoryKey],
+  );
+
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
   const stats = useMemo(() => {
     if (!metadataOnly) return summarizeCollab(children);
@@ -407,9 +502,15 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
           </span>
         </span>
       </div>
-      <div className={styles.paneBody}>
+      <div
+        ref={paneBodyRef}
+        className={styles.paneBody}
+        onScroll={(e) => {
+          paneScrollTopRef.current = e.currentTarget.scrollTop;
+        }}
+      >
         <CollabListBody ctrl={ctrl} primaryList={primaryList} emptyText="暂无协作" carded />
       </div>
     </div>
   );
-});
+}
