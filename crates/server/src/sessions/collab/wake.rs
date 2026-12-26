@@ -1,6 +1,6 @@
 //! 协作续跑、子提问权威查询与受限唤醒原语：校验授权/暂停/真人优先，严格按实际可见轮次确认回执。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -11,6 +11,7 @@ use crate::sessions::collab::{PendingCollabTurn, live};
 use crate::sessions::engine;
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
+use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 use crate::util::{now_ms, truncate_chars};
 
@@ -73,10 +74,9 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         live.touch().await;
-        // 同步预热须在 `live.action` 锁外执行，避免阻塞事件泵处理 `SessionReset`；返回后重新加锁复核状态。
+        // 同步预热须在 `live.action` 锁外执行，返回后复核驱动仍在线（防并发休眠/回收误杀）。
         drop(_action);
-        live.ensure_driver(&self.engine).await?;
-        let _action = live.action.lock().await;
+        let _action = live.ensure_driver_and_lock(&self.engine).await?;
         if !matches!(
             self.parent_wake_gate(&live, parent_id).await?,
             WakeGate::Ready
@@ -139,8 +139,7 @@ impl SessionManager {
             return Ok(false);
         }
         drop(_action);
-        live.ensure_driver(&self.engine).await?;
-        let _action = live.action.lock().await;
+        let _action = live.ensure_driver_and_lock(&self.engine).await?;
         if !self
             .is_child_question_awaiting_parent(parent_id, child_id, request_id)
             .await
@@ -162,7 +161,7 @@ impl SessionManager {
         Ok(true)
     }
 
-    /// 权威只读查询待父会话处理的子会话提问列表（直接查询内存活跃态 `lives`，不维护影子状态）：
+    /// 权威只读查询待父会话处理的子会话提问列表（先查内存活跃态 `lives`，再补扫重启后冷子会话的持久化 `deferred` 提问）：
     /// - `parent_id = Some(pid)`：返回该父会话下所有未归档直属子会话的待父处理提问；
     /// - `parent_id = None`：返回全部活跃父会话下的待父处理子提问。
     ///
@@ -173,8 +172,10 @@ impl SessionManager {
     ) -> Vec<PendingCollabQuestion> {
         let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
         let mut items = Vec::new();
+        let mut seen_ids = HashSet::with_capacity(snapshot.len());
         for live in snapshot {
             let state = live.inner.lock().await;
+            seen_ids.insert(state.session.id.clone());
             if state.session.archived || state.pending_questions.is_empty() {
                 continue;
             }
@@ -194,6 +195,40 @@ impl SessionManager {
                     deferred: q.deferred,
                     created_at: q.created_at,
                 });
+            }
+        }
+        match self.engine.store.list_sessions(false, None).await {
+            Ok(sessions) => {
+                for session in sessions {
+                    if session.archived || seen_ids.contains(&session.id) {
+                        continue;
+                    }
+                    let Some(ref pid) = session.parent_id else {
+                        continue;
+                    };
+                    if parent_id.is_some_and(|expected| expected != pid.as_str()) {
+                        continue;
+                    }
+                    let deferred = crate::sessions::records::load_pending_deferred_questions(
+                        &self.engine,
+                        &session.id,
+                    )
+                    .await;
+                    for q in deferred.into_iter().filter(|q| q.awaiting_parent) {
+                        items.push(PendingCollabQuestion {
+                            parent_id: pid.clone(),
+                            child_id: session.id.clone(),
+                            child_title: session.title.clone(),
+                            request_id: q.id.clone(),
+                            prompt: q.summary(),
+                            deferred: q.deferred,
+                            created_at: q.created_at,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("list_collab_pending_questions 扫描冷子会话失败: {err}");
             }
         }
         items.sort_by(|a, b| {
@@ -229,7 +264,9 @@ impl SessionManager {
                 )));
             }
             let ready = state.session.status == SessionStatus::Idle
+                && state.gate != QueueGate::Held
                 && state.queue.is_empty()
+                && state.system_queue.is_empty()
                 && state.pending.is_empty()
                 && state.pending_questions.is_empty();
             (state.session.status, ready)

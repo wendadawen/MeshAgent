@@ -1,15 +1,16 @@
 //! 审批与提问裁决及升级：支持人工审批纠偏、父代答异步提问锁外探测与待父请求升级。
 
 use mesh_protocol::{
-    ApprovalDecision, DecisionActor, Event, ProviderKind, SessionStatus, TurnKind,
+    ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, SessionStatus, TurnKind,
 };
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
+use crate::sessions::queue_state::{check_message_text_bytes, check_queue_text_budget};
 use crate::sessions::turn::{
-    LaunchMode, TurnSpec, enqueue, launch_turn, launch_turn_as, try_steer,
+    LaunchMode, TurnSpec, enqueue, enqueue_preserving_gate, launch_turn, launch_turn_as, try_steer,
 };
 use crate::util::now_ms;
 
@@ -22,11 +23,21 @@ impl SessionManager {
         decision: ApprovalDecision,
         reason: Option<String>,
     ) -> Result<(), SessionError> {
+        let trimmed_reason = (decision == ApprovalDecision::Deny)
+            .then(|| reason.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .flatten()
+            .map(str::to_owned);
+        if let Some(ref note) = trimmed_reason {
+            check_message_text_bytes(note)?;
+        }
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
         let driver = {
             let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
             if !state.pending.iter().any(|item| item.id == approval_id) {
                 return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
             }
@@ -35,41 +46,67 @@ impl SessionManager {
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };
-        driver
-            .respond_approval(approval_id, decision)
-            .await
-            .map_err(provider_err)?;
-        let (rev, session) = {
-            let mut state = live.inner.lock().await;
-            state.pending.retain(|item| item.id != approval_id);
-            state.flush_wait_if_clear();
-            if state.pending.is_empty() && !state.has_blocking_questions() {
-                state.session.status = if state.current_turn.is_some() {
-                    SessionStatus::Running
-                } else {
-                    SessionStatus::Idle
-                };
-            }
-            crate::sessions::pump::sync_pending_summary(&mut state);
-            state.session.updated_at = now_ms();
-            state.snapshot()
-        };
-        live.persist_snapshot(
+        if let Err(err) = driver.respond_approval(approval_id, decision).await {
+            let msg = err.to_string();
+            let stale = live.inner.lock().await.interrupting()
+                || msg.contains("失效")
+                || msg.contains("不存在");
+            return Err(if stale {
+                SessionError::NotFound(format!("审批请求已失效: {approval_id}"))
+            } else {
+                provider_err(err)
+            });
+        }
+        // 仅在 SQLite 落盘成功后同步移除内存待决项与切回 Running/Idle，避免失败后内存/DB 永久分裂。
+        live.commit_session_event(
             &self.engine,
-            rev,
-            &session,
             Some(Event::ApprovalResolved {
                 approval_id: approval_id.to_owned(),
                 decision,
             }),
+            |state| {
+                let mut next = state.session.clone();
+                let remaining_approvals = state.pending.iter().any(|item| item.id != approval_id);
+                if !remaining_approvals && !state.has_blocking_questions() {
+                    next.status = if state.current_turn.is_some() {
+                        SessionStatus::Running
+                    } else {
+                        SessionStatus::Idle
+                    };
+                }
+                let next_pending: Vec<_> = state
+                    .pending
+                    .iter()
+                    .filter(|item| item.id != approval_id)
+                    .cloned()
+                    .collect();
+                next.pending_summary = crate::sessions::pump::compute_pending_summary(
+                    &next_pending,
+                    &state.pending_questions,
+                );
+                next.updated_at = now_ms();
+                Ok(next)
+            },
+            |state, saved| {
+                state.pending.retain(|item| item.id != approval_id);
+                state.flush_wait_if_clear();
+                state.session.status = saved.status;
+                state
+                    .session
+                    .pending_summary
+                    .clone_from(&saved.pending_summary);
+                state.session.updated_at = saved.updated_at;
+            },
         )
         .await?;
-        if decision == ApprovalDecision::Deny
-            && let Some(note) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            let steered = try_steer(&self.engine, &live, note, &[]).await?;
+        if let Some(note) = trimmed_reason {
+            let steered = try_steer(&self.engine, &live, &note, &[]).await?;
             if !steered {
-                let _ = enqueue(&self.engine, &live, note.to_owned(), Vec::new()).await?;
+                {
+                    let state = live.inner.lock().await;
+                    check_queue_text_budget(&state.queue, 0, note.len())?;
+                }
+                let _ = enqueue_preserving_gate(&self.engine, &live, note, Vec::new()).await?;
             }
         }
         Ok(())
@@ -106,25 +143,45 @@ impl SessionManager {
         expected_parent: Option<&str>,
     ) -> Result<(), SessionError> {
         let answer = answer.trim();
-        if answer.is_empty() {
-            return Err(SessionError::InvalidInput("回答不能为空".into()));
-        }
         let actor = if expected_parent.is_some() {
             DecisionActor::ParentSession
         } else {
             DecisionActor::Human
         };
         let live = if let Some(parent_id) = expected_parent {
-            let Some(live) = self
+            match self
                 .existing_owned_child_live(parent_id, session_id)
                 .await?
-            else {
-                return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
-            };
-            live
+            {
+                Some(live) => live,
+                None => {
+                    // Hub 重启后冷子会话可能留有持久化 deferred+awaiting_parent 提问，按需装载后再答复。
+                    let deferred = crate::sessions::records::load_pending_deferred_questions(
+                        &self.engine,
+                        session_id,
+                    )
+                    .await;
+                    if deferred
+                        .iter()
+                        .any(|q| q.id == question_id && q.deferred && q.awaiting_parent)
+                    {
+                        self.live_for(session_id).await?
+                    } else {
+                        return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+                    }
+                }
+            }
         } else {
             self.live_for(session_id).await?
         };
+        // 先检查归档态，避免已归档会话对空回答误报 InvalidInput。
+        if expected_parent.is_none() && live.inner.lock().await.session.archived {
+            return Err(SessionError::Archived);
+        }
+        if answer.is_empty() {
+            return Err(SessionError::InvalidInput("回答不能为空".into()));
+        }
+        check_message_text_bytes(answer)?;
         live.touch().await;
         // 父代答异步提问涉及 CLI 模型授权探测，必须在获取 `child.action` 前完成，避免阻塞打断与归档。
         let mut checked_delegated: Option<(ProviderKind, String)> =
@@ -216,10 +273,16 @@ impl SessionManager {
             }
         };
         if let Some(parent_id) = expected_parent {
-            self.ensure_active_top_parent(parent_id).await?;
+            let parent = self.ensure_active_top_parent(parent_id).await?;
+            let child_perm = live.inner.lock().await.session.permission;
+            if parent.permission != PermissionMode::Auto && child_perm == PermissionMode::Auto {
+                return Err(SessionError::InvalidInput(
+                    "Ask 模式父会话无权代答 Auto 模式子会话提问".into(),
+                ));
+            }
         }
         // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；
-        // 先校验派工权限并占父级并发槽位，再于 `child.action` 锁外预热驱动，避免阻塞 `SessionReset` 与击穿上限。
+        // 先校验派工权限并占父级并发槽位，再于 `child.action` 锁外预热驱动，返回后持 `archive_locks[parent_id] -> child.action` 复核授权与模型一致性。
         if is_deferred && let Some(parent_id) = expected_parent {
             let child_snapshot = live.inner.lock().await.session.clone();
             let slot = self
@@ -228,16 +291,41 @@ impl SessionManager {
             let dispatch = self
                 .next_collab_dispatch(parent_id, session_id, Uuid::new_v4())
                 .await?;
+            let (expected_provider, expected_model) =
+                (child_snapshot.provider, child_snapshot.model.clone());
             drop(_action);
-            live.ensure_driver(&self.engine).await?;
-            let _reacquired = live.action.lock().await;
+            let archive_lock = self.archive_locks.get_or_create(parent_id);
+            let (_archive_guard, _reacquired) = loop {
+                live.ensure_driver(&self.engine).await?;
+                let archive_guard = archive_lock.lock().await;
+                let action = live.action.lock().await;
+                let mut state = live.inner.lock().await;
+                Self::check_owned_child(&state.session, parent_id)?;
+                if state.driver.is_some() {
+                    state.mark_active(now_ms());
+                    drop(state);
+                    break (archive_guard, action);
+                }
+            };
+            let parent = self.ensure_active_top_parent(parent_id).await?;
             {
                 let state = live.inner.lock().await;
                 Self::check_owned_child(&state.session, parent_id)?;
-                if is_busy(state.session.status) {
+                if parent.permission != PermissionMode::Auto
+                    && state.session.permission == PermissionMode::Auto
+                {
+                    return Err(SessionError::InvalidInput(
+                        "Ask 模式父会话无权代答 Auto 模式子会话提问".into(),
+                    ));
+                }
+                if state.session.provider != expected_provider
+                    || state.session.model != expected_model
+                {
                     return Err(SessionError::Busy);
                 }
-                if state.in_flight_deferred_answers.contains_key(question_id) {
+                if is_busy(state.session.status)
+                    || state.in_flight_deferred_answers.contains_key(question_id)
+                {
                     return Err(SessionError::Busy);
                 }
                 let still_awaiting = state
@@ -248,6 +336,16 @@ impl SessionManager {
                     return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
                 }
             }
+            if !self
+                .is_model_delegated(expected_provider, &expected_model)
+                .await?
+            {
+                return Err(SessionError::InvalidInput(format!(
+                    "模型 {}:{} 未获全局派工授权或当前不可用",
+                    expected_provider.as_str(),
+                    expected_model
+                )));
+            }
             let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch)
                 .with_answering_question(question_id);
             launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
@@ -256,6 +354,10 @@ impl SessionManager {
         }
         if is_deferred {
             if is_busy(live.inner.lock().await.session.status) {
+                {
+                    let state = live.inner.lock().await;
+                    check_queue_text_budget(&state.queue, 0, answer.len())?;
+                }
                 // 顶层会话人工回复异步提问同步解除协作自动继续暂停标记；提问清除绑定到 deliver() 成功后。
                 self.clear_auto_continue_paused(session_id, is_top_level)
                     .await?;
@@ -279,32 +381,47 @@ impl SessionManager {
             .respond_question(question_id, answer)
             .await
             .map_err(provider_err)?;
-        let (rev, session) = {
-            let mut state = live.inner.lock().await;
-            state
-                .pending_questions
-                .retain(|item| item.id != question_id);
-            state.flush_wait_if_clear();
-            if state.pending.is_empty() && !state.has_blocking_questions() {
-                state.session.status = if state.current_turn.is_some() {
-                    SessionStatus::Running
-                } else {
-                    SessionStatus::Idle
-                };
-            }
-            crate::sessions::pump::sync_pending_summary(&mut state);
-            state.session.updated_at = now_ms();
-            state.snapshot()
-        };
-        live.persist_snapshot(
+        // 仅在 SQLite 落盘成功后同步移除内存待决提问与切回 Running/Idle，避免失败后内存/DB 永久分裂。
+        live.commit_session_event(
             &self.engine,
-            rev,
-            &session,
             Some(Event::QuestionResolved {
                 question_id: question_id.to_owned(),
                 answer: answer.to_owned(),
                 resolved_by: actor,
             }),
+            |state| {
+                let mut next = state.session.clone();
+                let next_questions: Vec<_> = state
+                    .pending_questions
+                    .iter()
+                    .filter(|item| item.id != question_id)
+                    .cloned()
+                    .collect();
+                let has_blocking = next_questions.iter().any(|q| !q.deferred);
+                if state.pending.is_empty() && !has_blocking {
+                    next.status = if state.current_turn.is_some() {
+                        SessionStatus::Running
+                    } else {
+                        SessionStatus::Idle
+                    };
+                }
+                next.pending_summary =
+                    crate::sessions::pump::compute_pending_summary(&state.pending, &next_questions);
+                next.updated_at = now_ms();
+                Ok(next)
+            },
+            |state, saved| {
+                state
+                    .pending_questions
+                    .retain(|item| item.id != question_id);
+                state.flush_wait_if_clear();
+                state.session.status = saved.status;
+                state
+                    .session
+                    .pending_summary
+                    .clone_from(&saved.pending_summary);
+                state.session.updated_at = saved.updated_at;
+            },
         )
         .await?;
         Ok(())

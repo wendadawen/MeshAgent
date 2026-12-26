@@ -183,7 +183,8 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     let ok_after = m.get_session(&child_ok).await?;
     assert!(ok_after.archived && ok_after.status == SessionStatus::Idle);
     assert!(m.driver_of(&child_ok).await.is_none());
-    assert!(m.driver_of(&child_fail).await.is_none());
+    // V50-354：DB 提交失败不得提前强杀运行中驱动，避免造成 archived=false / status=Running / driver=None 永久卡死。
+    assert!(m.driver_of(&child_fail).await.is_some());
     assert!(!m.get_session(&child_fail).await?.archived);
     {
         let st = fail_live.inner.lock().await;

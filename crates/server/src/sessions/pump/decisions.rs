@@ -182,6 +182,13 @@ pub(super) async fn on_question(
         if !request.deferred {
             state.mark_wait_start();
             state.session.status = SessionStatus::WaitingApproval;
+        } else if state.current_turn.is_none()
+            && !state.session.archived
+            && state.session.parent_id.is_none()
+            && !request.awaiting_parent
+        {
+            // 空闲态收到异步提问保持 Idle 以避免阻断回复或切换，但置未读提醒用户。
+            state.session.unread = true;
         }
         sync_pending_summary(&mut state);
         state.session.updated_at = now_ms();

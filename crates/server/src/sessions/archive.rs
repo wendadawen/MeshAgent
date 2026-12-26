@@ -1,9 +1,11 @@
 //! 归档与恢复：串行停机、按主会话级联并发布状态；Hub 不自动提交、清理或删除 Git 目录与分支。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, Session, SessionStatus};
+use mesh_protocol::{
+    ApprovalDecision, CollabTurn, CollabTurnStatus, DecisionActor, Event, Session, SessionStatus,
+};
 
 use super::collab::publish_collab_turn_locked;
 use super::engine;
@@ -158,19 +160,37 @@ impl SessionManager {
         }
     }
 
+    async fn latest_archived_event_seq(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<u64>, SessionError> {
+        let rows = self
+            .engine
+            .store
+            .list_session_events_range_by_types_desc(
+                session_id,
+                None,
+                None,
+                &["session_updated"],
+                64,
+            )
+            .await
+            .map_err(engine::map_store)?;
+        Ok(rows.into_iter().find_map(|env| match env.event {
+            Event::SessionUpdated { session } if session.archived => Some(env.seq),
+            _ => None,
+        }))
+    }
+
     async fn archive_session_serialized(
         &self,
         session_id: &str,
         archived: bool,
     ) -> Result<Session, SessionError> {
         if !archived {
+            // 在解除父归档前记录本次父归档事件序号，精确区分“随父级联归档”与“早先被单独退役归档的子会话”。
+            let parent_archive_seq = self.latest_archived_event_seq(session_id).await?;
             let parent = self.set_archived(session_id, false, false).await?;
-            let children = self
-                .engine
-                .store
-                .list_child_sessions(session_id, true)
-                .await
-                .map_err(engine::map_store)?;
             let children_with_turns: HashSet<String> = self
                 .engine
                 .store
@@ -181,31 +201,51 @@ impl SessionManager {
                 .map(|turn| turn.child_id)
                 .collect();
             let mut first_err = None;
-            for child in children.into_iter().filter(|c| c.archived) {
-                if !children_with_turns.contains(&child.id) {
-                    // 0 协作轮次且从未产生过对话回合的子会话属于首轮派发失败被作废回收的孤儿子会话，
-                    // 恢复父会话时保持其归档状态，避免无效孤儿复活；已有直聊历史的子会话照常恢复。
-                    let had_dialogue = !self
-                        .engine
-                        .store
-                        .list_session_events_range_by_types(
-                            &child.id,
-                            None,
-                            None,
-                            &["user_message", "turn_started"],
-                            1,
-                        )
-                        .await
-                        .map_err(engine::map_store)?
-                        .is_empty();
-                    if !had_dialogue {
+            let mut queue = VecDeque::from([session_id.to_owned()]);
+            let mut visited = HashSet::from([session_id.to_owned()]);
+            while let Some(cur_id) = queue.pop_front() {
+                let children = self
+                    .engine
+                    .store
+                    .list_child_sessions(&cur_id, true)
+                    .await
+                    .map_err(engine::map_store)?;
+                for child in children.into_iter().filter(|c| c.archived) {
+                    if !visited.insert(child.id.clone()) {
                         continue;
                     }
-                }
-                if let Err(err) = self.set_archived(&child.id, false, true).await {
-                    tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    if cur_id == session_id && !children_with_turns.contains(&child.id) {
+                        // 无协作轮次且早于父归档被单独回收（如孤儿子会话或 reserve_turn 半途失败），绝不随父复活。
+                        if let Some(p_seq) = parent_archive_seq
+                            && let Some(c_seq) = self.latest_archived_event_seq(&child.id).await?
+                            && c_seq < p_seq
+                        {
+                            continue;
+                        }
+                        let had_dialogue = !self
+                            .engine
+                            .store
+                            .list_session_events_range_by_types(
+                                &child.id,
+                                None,
+                                None,
+                                &["user_message", "turn_started"],
+                                1,
+                            )
+                            .await
+                            .map_err(engine::map_store)?
+                            .is_empty();
+                        if !had_dialogue {
+                            continue;
+                        }
+                    }
+                    if let Err(err) = self.set_archived(&child.id, false, true).await {
+                        tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        queue.push_back(child.id);
                     }
                 }
             }
@@ -215,22 +255,32 @@ impl SessionManager {
             return Ok(parent);
         }
 
-        // 归档必须随主：先在主会话锁内拒绝子会话直归档并停主，再逐一在子锁内级联归档直属子会话，
+        // 归档必须随主：先在主会话锁内拒绝子会话直归档并停主，再逐层 BFS 级联归档全部未归档后代，
         // 单个子项失败继续清理其余子项并在末尾如实报错，最后单事务闭合/标记全部协作轮次已处理；旧目录与工作区原样保留。
         let parent = self.set_archived(session_id, true, false).await?;
-        let children = self
-            .engine
-            .store
-            .list_child_sessions(session_id, false)
-            .await
-            .map_err(engine::map_store)?;
         let mut first_err = None;
-        for child in &children {
-            if let Err(err) = self.set_archived(&child.id, true, true).await {
-                tracing::warn!(child_id = %child.id, "级联归档子会话失败: {err}");
-                if first_err.is_none() {
-                    first_err = Some(err);
+        let mut queue = VecDeque::from([session_id.to_owned()]);
+        let mut visited = HashSet::from([session_id.to_owned()]);
+        while let Some(cur_id) = queue.pop_front() {
+            let children = self
+                .engine
+                .store
+                .list_child_sessions(&cur_id, true)
+                .await
+                .map_err(engine::map_store)?;
+            for child in children {
+                if !visited.insert(child.id.clone()) {
+                    continue;
                 }
+                if !child.archived
+                    && let Err(err) = self.set_archived(&child.id, true, true).await
+                {
+                    tracing::warn!(child_id = %child.id, "级联归档子会话失败: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                queue.push_back(child.id);
             }
         }
         let affected_turn_ids: HashSet<String> = match self
@@ -336,7 +386,8 @@ impl SessionManager {
             };
             let publish_result = live
                 .commit_archive(&self.engine, &next, Vec::new(), false)
-                .await;
+                .await
+                .map(|(s, _)| s);
             self.evict_idle_live_if_unshared(session_id, &live).await;
             return publish_result;
         }
@@ -364,12 +415,26 @@ impl SessionManager {
             }
             ArchiveAction::Proceed => {}
         }
-        live.force_stop().await;
-        // 仅预览待提交快照与伴随事件，内存队列/待决审批延后至单事务落盘成功后再清空。
+        // 先构造并原子提交归档快照与全部终态解决事件（含审批/阻塞提问/deferred 异步提问），
+        // 落盘成功后再摘除并停止底层驱动，避免 SQLite 失败后运行中会话永久卡死。
         let (next, extra_events) = {
             let state = live.inner.lock().await;
             let mut next = state.session.clone();
-            let mut extra_events = Vec::with_capacity(2);
+            let mut extra_events =
+                Vec::with_capacity(2 + state.pending.len() + state.pending_questions.len());
+            for ap in &state.pending {
+                extra_events.push(Event::ApprovalResolved {
+                    approval_id: ap.id.clone(),
+                    decision: ApprovalDecision::Deny,
+                });
+            }
+            for q in &state.pending_questions {
+                extra_events.push(Event::QuestionResolved {
+                    question_id: q.id.clone(),
+                    answer: String::new(),
+                    resolved_by: DecisionActor::Human,
+                });
+            }
             if let Some(turn) = state.current_turn.as_ref() {
                 if turn.reset_context_on_finish {
                     next.context_limit = 0;
@@ -412,9 +477,19 @@ impl SessionManager {
             next.updated_at = now_ms();
             (next, extra_events)
         };
-        let publish_result = live
+        let publish_result = match live
             .commit_archive(&self.engine, &next, extra_events, true)
-            .await;
+            .await
+        {
+            Ok((committed, taken)) => {
+                if let Some(driver) = taken.0 {
+                    super::live::stop_driver_bounded(driver, super::live::STOP_DRIVER_TIMEOUT)
+                        .await;
+                }
+                Ok(committed)
+            }
+            Err(err) => Err(err),
+        };
         self.evict_idle_live_if_unshared(session_id, &live).await;
         publish_result
     }
