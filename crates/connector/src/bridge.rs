@@ -284,6 +284,10 @@ impl NameSyncWorker {
         }
     }
 
+    async fn recv_failure(&mut self) -> Option<(String, String)> {
+        self.failed_rx.recv().await
+    }
+
     fn drain_failures(&mut self, synced_names: &mut HashMap<String, String>) {
         while let Ok((id, failed_name)) = self.failed_rx.try_recv() {
             if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
@@ -378,6 +382,12 @@ where
         };
         let event = tokio::select! {
             biased;
+            Some((id, failed_name)) = name_sync.recv_failure() => {
+                if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
+                    synced_names.remove(&id);
+                }
+                continue;
+            }
             ev = input.recv() => match ev {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

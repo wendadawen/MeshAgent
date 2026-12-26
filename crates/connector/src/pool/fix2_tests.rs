@@ -302,11 +302,13 @@ async fn s107_b2_bridge_retries_name_sync_after_store_write_failure() {
         },
     ));
     tokio::task::yield_now().await;
-    // 将文件换成坏路径（目录）制造首次落盘失败。
+    // 将文件换成坏路径（目录）并删除旧锁文件，确保首次落盘真实执行并因目录阻挡失败。
     let json_path = dir.join("hubs-v4.json");
+    let lock_path = dir.join("hubs-v4.json.lock");
     let backup = dir.join("hubs-v4.bak");
     std::fs::rename(&json_path, &backup).expect("backup");
     std::fs::create_dir(&json_path).expect("dir blocker");
+    let _ = std::fs::remove_file(&lock_path);
     let connected = ConnectionState::Connected {
         server: Box::new(info("新名称")),
         latest_seq: 1,
@@ -319,13 +321,22 @@ async fn s107_b2_bridge_retries_name_sync_after_store_write_failure() {
     let _ = tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
         .await
         .expect("state forwarded");
-    // 等待失败回传后再恢复原文件，并再次发送 Connected 触发重试。
-    tokio::task::yield_now().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !lock_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        lock_path.exists(),
+        "NameSyncWorker 必须尝试落盘并创建锁文件"
+    );
+    // 通过 store.list() 串行化等待 write_lock 释放，确认首次失败已返回再恢复原文件。
+    assert!(store.list().is_err(), "目录阻挡期间读盘应失败");
     std::fs::remove_dir(&json_path).expect("rm blocker");
     std::fs::rename(&backup, &json_path).expect("restore");
-    // 通过显式小循环等失败通知入队后重发 Connected，确认最终落盘为"新名称"。
+    // 恢复原文件后重发 Connected，在有界超时内确认最终重试落盘为"新名称"。
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut synced = false;
-    for _ in 0..40 {
+    while tokio::time::Instant::now() < retry_deadline {
         pool.send_test_state("h-b2", connected.clone());
         let _ = tokio::time::timeout(Duration::from_secs(1), seen_rx.recv()).await;
         if store

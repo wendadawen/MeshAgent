@@ -223,15 +223,17 @@ impl FileHubStore {
             return Ok(false);
         }
         let mut hubs = self.read_locked(&mut state.cache)?;
-        state.name_revs.insert(hub_id.to_owned(), rev);
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
+            state.name_revs.insert(hub_id.to_owned(), rev);
             return Ok(false);
         };
         if target.name == cleaned {
+            state.name_revs.insert(hub_id.to_owned(), rev);
             return Ok(false);
         }
         target.name = cleaned;
         self.commit_locked(&mut state.cache, hubs)?;
+        state.name_revs.insert(hub_id.to_owned(), rev);
         Ok(true)
     }
 

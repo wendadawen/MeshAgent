@@ -137,7 +137,7 @@ async fn v50_309_relay_key_mismatch_does_not_abort_healthy_lan_dial() {
         async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
             match endpoint {
                 Endpoint::WssRelay { .. } => {
-                    let _ = self.relay_failed.send(true);
+                    let _ = self.relay_failed.send_replace(true);
                     Err(TransportError::PublicKeyMismatch("relay bad".into()))
                 }
                 Endpoint::LanWs { .. } => {
