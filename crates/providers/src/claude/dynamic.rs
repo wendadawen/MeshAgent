@@ -174,9 +174,12 @@ pub(super) fn extract_init_account(init: &Value) -> Option<InitAccount> {
 
 pub(super) fn strip_context_suffix(id: &str) -> (&str, bool) {
     let trimmed = id.trim();
-    if let Some((head, tail)) = trimmed.split_once('[') {
-        let is_1m = tail.trim_end_matches(']').trim().eq_ignore_ascii_case("1m");
-        (head.trim(), is_1m)
+    if let Some((head, tail)) = trimmed.rsplit_once('[')
+        && let Some(inner) = tail.strip_suffix(']')
+        && inner.trim().eq_ignore_ascii_case("1m")
+        && !head.trim().is_empty()
+    {
+        (head.trim(), true)
     } else {
         (trimmed, false)
     }
@@ -290,13 +293,23 @@ pub(super) fn parse_initialize_models_with_1m_map(
             if !has_1m_variant {
                 acc.saw_base = true;
                 acc.max_base_ctx = acc.max_base_ctx.max(ctx_window);
+                // 基础模型晚于 [1m] 变体到达时，使用基础模型展示名覆盖 "(1M)" 标签。
+                acc.info.label = label;
             }
             if !resolved_base.is_empty() {
                 acc.resolved_bases.push(resolved_base.to_ascii_lowercase());
             }
-            if acc.info.efforts.is_empty() && !efforts.is_empty() {
-                acc.info.efforts = efforts;
-                acc.info.default_effort = default_effort;
+            if !efforts.is_empty() {
+                for eff in efforts {
+                    if !acc.info.efforts.iter().any(|e| e == &eff) {
+                        acc.info.efforts.push(eff);
+                    }
+                }
+                acc.info.default_effort = if acc.info.efforts.iter().any(|e| e == "high") {
+                    Some("high".to_owned())
+                } else {
+                    acc.info.efforts.first().cloned()
+                };
             }
             acc.info.supports_fast |= supports_fast;
             acc.info.supports_thinking |= supports_thinking;

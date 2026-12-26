@@ -148,18 +148,28 @@ impl TextOutput {
         let blocks = self.blocks_mut(id);
         let mut delta_out = String::new();
         let mut newly_confirmed_chars = 0usize;
+        let mut used_slots = HashSet::new();
 
         for (pos, explicit_idx, snap) in incoming {
             let target_idx = explicit_idx.unwrap_or(pos);
             let matched_pos = if let Some(idx) = explicit_idx {
-                blocks.iter().position(|b| b.block_index == Some(idx))
+                blocks
+                    .iter()
+                    .position(|b| b.block_index == Some(idx))
+                    .filter(|p| !used_slots.contains(p))
             } else if !is_single_frame {
-                blocks.iter().position(|b| b.block_index == Some(pos))
+                blocks
+                    .iter()
+                    .position(|b| b.block_index == Some(pos))
+                    .filter(|p| !used_slots.contains(p))
+                    // 快照省略前序 thinking/redacted_thinking 时，下标 pos 偏移，回退按文本前缀匹配未占用块。
+                    .or_else(|| find_single_frame_target_unused(blocks, snap, &used_slots))
             } else {
-                find_single_frame_target(blocks, snap)
+                find_single_frame_target_unused(blocks, snap, &used_slots)
             };
 
             if let Some(b_pos) = matched_pos {
+                used_slots.insert(b_pos);
                 let blk = &mut blocks[b_pos];
                 let prev_confirmed = blk.confirmed;
                 if snap == blk.text || blk.text.starts_with(snap) {
@@ -338,21 +348,27 @@ impl TextOutput {
     }
 }
 
-fn find_single_frame_target(blocks: &[TextBlock], snap: &str) -> Option<usize> {
-    if let Some(pos) = blocks.iter().position(|b| {
-        b.from_stream
+fn find_single_frame_target_unused(
+    blocks: &[TextBlock],
+    snap: &str,
+    used: &HashSet<usize>,
+) -> Option<usize> {
+    if let Some(pos) = blocks.iter().enumerate().position(|(i, b)| {
+        !used.contains(&i)
+            && b.from_stream
             && b.confirmed < b.text.len()
             && (snap.starts_with(&b.text) || b.text.starts_with(snap))
     }) {
         return Some(pos);
     }
-    if let Some(pos) = blocks.iter().position(|b| {
-        b.from_stream && (b.text == snap || (snap.len() <= b.confirmed && b.text.starts_with(snap)))
+    if let Some(pos) = blocks.iter().enumerate().position(|(i, b)| {
+        !used.contains(&i)
+            && b.from_stream
+            && (b.text == snap || (snap.len() <= b.confirmed && b.text.starts_with(snap)))
     }) {
         return Some(pos);
     }
-    blocks
-        .len()
-        .checked_sub(1)
-        .filter(|&last| !blocks[last].from_stream && blocks[last].text == snap)
+    blocks.len().checked_sub(1).filter(|&last| {
+        !used.contains(&last) && !blocks[last].from_stream && blocks[last].text == snap
+    })
 }

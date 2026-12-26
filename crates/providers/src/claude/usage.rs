@@ -99,7 +99,7 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
         by_ratio
             .or_else(|| parse_valid_utilization(e.get("utilization")).map(|v| v.clamp(0.0, 100.0)))
     });
-    if zero_spend_cap && used_pct.is_none() {
+    if zero_spend_cap && spend_pct.is_none() {
         return Some(quota_bucket(
             "monthly_spend",
             "global",
@@ -213,25 +213,41 @@ impl PendingEditTool {
 #[derive(Default)]
 pub(super) struct ClaudeToolTracker {
     started_tools: HashSet<String>,
+    finished_tools: HashSet<String>,
     pending_edits: HashMap<String, PendingEditTool>,
 }
 
 impl ClaudeToolTracker {
     pub(super) fn clear(&mut self) {
         self.started_tools.clear();
+        self.finished_tools.clear();
         self.pending_edits.clear();
     }
 
     pub(super) fn record_started(&mut self, block: &Value) -> Option<DriverEvent> {
         let call_id = str_field(block, "id").unwrap_or("tool").to_string();
-        if !self.started_tools.insert(call_id.clone()) {
-            return None;
-        }
         let name = str_field(block, "name").unwrap_or("tool").to_string();
+        let is_new = self.started_tools.insert(call_id.clone());
+        // content_block_start 可能仅带部分 input，后续完整 assistant 帧到来时须补齐 Edit 兜底 diff。
         if self.pending_edits.len() < 64
             && let Some(edit) = PendingEditTool::from_tool_block(&name, block)
         {
-            self.pending_edits.insert(call_id.clone(), edit);
+            match self.pending_edits.entry(call_id.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(edit);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if slot.get().target_path.is_none() {
+                        slot.get_mut().target_path = edit.target_path;
+                    }
+                    if slot.get().fallback_diff.is_none() {
+                        slot.get_mut().fallback_diff = edit.fallback_diff;
+                    }
+                }
+            }
+        }
+        if !is_new {
+            return None;
         }
         let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
         Some(DriverEvent::ToolStarted {
@@ -244,6 +260,7 @@ impl ClaudeToolTracker {
     pub(super) fn collect_user_results(
         &mut self,
         msg: &Value,
+        stream_stopped: bool,
         on_boundary: impl FnOnce(),
     ) -> Vec<DriverEvent> {
         let Some(content) = msg
@@ -260,15 +277,19 @@ impl ClaudeToolTracker {
         if result_blocks.is_empty() {
             return Vec::new();
         }
-        on_boundary();
         let shared_top_result = msg.get("toolUseResult");
         let mut top_result_consumed = false;
-        let synthetic_untracked = self.started_tools.is_empty() && result_blocks.len() == 1;
         let mut out = Vec::with_capacity(result_blocks.len());
         for block in result_blocks {
             let call_id = str_field(block, "tool_use_id")
                 .unwrap_or("tool")
                 .to_string();
+            // 忽略孤立未启动的 tool_result 与重复终态帧，防毒化 seen_ids 或覆盖 Edit diff。
+            if !self.started_tools.contains(&call_id)
+                || !self.finished_tools.insert(call_id.clone())
+            {
+                continue;
+            }
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
             let pending_edit = self.pending_edits.remove(&call_id);
             let output = resolve_tool_result_output(
@@ -276,7 +297,7 @@ impl ClaudeToolTracker {
                 &call_id,
                 ok,
                 pending_edit,
-                synthetic_untracked,
+                false,
                 shared_top_result,
                 &mut top_result_consumed,
             );
@@ -286,6 +307,10 @@ impl ClaudeToolTracker {
                 output_summary: output,
                 input_summary: None,
             });
+        }
+        // 流已收尾（如 message_stop 后）或命中有效工具结果时推进步边界。
+        if !out.is_empty() || stream_stopped {
+            on_boundary();
         }
         out
     }

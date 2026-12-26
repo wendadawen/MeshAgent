@@ -345,16 +345,21 @@ impl DriverSession for ClaudeSession {
     ) -> Result<(), ProviderError> {
         let next_effort = trim_non_empty(effort);
         let next_tier = trim_non_empty(context_tier);
-        // 先写目标态并分配单调版本号，防止慢路径 `.await` 完成后用旧值覆写并发新配置。
-        let my_rev = {
+        let (my_rev, prev_target) = {
             let mut m = self.state.model_state.lock().await;
-            m.set_target(model.to_string(), next_tier, next_effort, fast, thinking)
+            let prev = (
+                m.model.clone(),
+                m.context_tier.clone(),
+                m.effort.clone(),
+                m.fast,
+                m.thinking,
+            );
+            let rev = m.set_target(model.to_string(), next_tier, next_effort, fast, thinking);
+            (rev, prev)
         };
-        // 活跃轮次（含冷启动握手期）仅更新内存目标，绝不争抢 `ready_gate` 阻塞等待启动初始化。
         if self.state.flags.is_active() {
             return Ok(());
         }
-        // 与 `ensure_channel` 共用 `ready_gate` 串行化，绝不持 `model_state` 锁跨 I/O，也不会斩杀并发启动的轮次。
         let _ready = self.state.ready_gate.lock().await;
         if self.state.flags.is_active() {
             return Ok(());
@@ -367,21 +372,29 @@ impl DriverSession for ClaudeSession {
             let wire_model = self.state.wire_model(&m.model, m.context_tier.as_deref());
             (wire_model, m.effort.clone(), m.fast, m.thinking)
         };
-        if let Some(ch) = self.state.channel.get_alive().await
-            && matches!(
-                self.state
-                    .reconcile_live_selection(
-                        &ch,
-                        &target.0,
-                        target.1.as_deref(),
-                        target.2,
-                        target.3,
-                    )
-                    .await?,
-                ReconcileOutcome::NeedsRestart
-            )
-        {
-            self.state.detach_channel_and_reset_applied(&ch).await;
+        if let Some(ch) = self.state.channel.get_alive().await {
+            let outcome = self
+                .state
+                .reconcile_live_selection(&ch, &target.0, target.1.as_deref(), target.2, target.3)
+                .await;
+            match outcome {
+                Ok(ReconcileOutcome::NeedsRestart) => {
+                    self.state.detach_channel_and_reset_applied(&ch).await;
+                }
+                Ok(ReconcileOutcome::Applied) => {}
+                Err(err) => {
+                    // 远端拒绝后回滚目标态，防止后续正常轮次持续套用非法模型反复失败。
+                    let mut m = self.state.model_state.lock().await;
+                    if m.revision == my_rev {
+                        m.model = prev_target.0;
+                        m.context_tier = prev_target.1;
+                        m.effort = prev_target.2;
+                        m.fast = prev_target.3;
+                        m.thinking = prev_target.4;
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -415,6 +428,12 @@ impl DriverSession for ClaudeSession {
         )
         .await;
         self.state.channel.shutdown().await;
+        // 摘空槽位后立即收尾活跃轮次，避免等待审批/提问期间 stop() 吞掉 TurnFinished。
+        if let Some(turn_gen) = self.state.flags.current() {
+            self.state
+                .finish_turn(turn_gen, false, true, None, None)
+                .await;
+        }
         Ok(())
     }
 }

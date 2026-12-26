@@ -58,22 +58,65 @@ pub(crate) struct ParsedClaudeQuestion {
     pub input: Value,
 }
 
+/// 过滤空图片、剥离 `data:` URI 前缀与空白换行，返回 `(mime_type, clean_base64)`。
+pub(crate) fn sanitize_image_attachment(
+    mime_type: &str,
+    raw_data: &str,
+) -> Option<(String, String)> {
+    let trimmed = raw_data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (data_mime, payload) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((header, body)) = rest.split_once(',') {
+            let inferred_mime = header
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            (inferred_mime, body)
+        } else {
+            (None, rest)
+        }
+    } else {
+        (None, trimmed)
+    };
+    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let mime = {
+        let m = mime_type.trim();
+        if !m.is_empty() {
+            m.to_owned()
+        } else {
+            data_mime.unwrap_or("image/png").to_owned()
+        }
+    };
+    Some((mime, clean))
+}
+
 /// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块）。
 pub(crate) fn build_user_frame(input: &TurnInput) -> Value {
-    if input.images.is_empty() {
+    let images: Vec<(String, String)> = input
+        .images
+        .iter()
+        .filter_map(|img| sanitize_image_attachment(&img.mime_type, &img.data_base64))
+        .collect();
+    if images.is_empty() {
         return json!({
             "type": "user",
             "message": { "role": "user", "content": input.text }
         });
     }
-    let mut blocks = Vec::with_capacity(1 + input.images.len());
-    for img in &input.images {
+    let mut blocks = Vec::with_capacity(1 + images.len());
+    for (mime_type, data_base64) in images {
         blocks.push(json!({
             "type": "image",
             "source": {
                 "type": "base64",
-                "media_type": img.mime_type,
-                "data": img.data_base64,
+                "media_type": mime_type,
+                "data": data_base64,
             }
         }));
     }
@@ -204,18 +247,19 @@ pub(crate) fn build_control_error(request_id: &str, error: &str) -> Value {
 }
 
 pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String> {
-    if servers.is_empty() {
+    let sanitized = crate::acp::map::sanitize_mcp_servers(servers);
+    if sanitized.is_empty() {
         return None;
     }
     let mut map = serde_json::Map::new();
-    for server in servers {
+    for server in sanitized {
         let env: serde_json::Map<String, Value> = server
             .env
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
             .collect();
         map.insert(
-            server.name.clone(),
+            server.name,
             json!({ "command": server.command, "args": server.args, "env": env }),
         );
     }
@@ -281,7 +325,7 @@ pub(crate) fn build_claude_args_with_options(
         args.push(format!("--resume={id}"));
     }
     let model = opts.model.trim();
-    if !model.is_empty() && model != "default" {
+    if !model.is_empty() && !model.eq_ignore_ascii_case("default") {
         let model = validate_cli_token("model", model)?;
         args.push(format!("--model={model}"));
     }

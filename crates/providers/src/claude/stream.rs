@@ -240,12 +240,29 @@ impl ActiveStream {
             self.text.advance_chars(newly_confirmed_text_chars);
             let _ = self.consume_confirmed(StreamChannel::Text, newly_confirmed_text_chars);
         }
-        let thinking_snapshot: String = content
+        let thinking_blocks: Vec<&Value> = content
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
+            .collect();
+        let thinking_snapshot: String = thinking_blocks
+            .iter()
             .filter_map(|block| block.get("thinking").and_then(Value::as_str))
             .collect();
-        let newly_confirmed_thinking = self.thinking.confirm(&thinking_snapshot);
+        let mut newly_confirmed_thinking = self.thinking.confirm(&thinking_snapshot);
+        // 多块同前缀 thinking（如块 0="思A长"、块 1="思A"）在单块快照抵达时，若已确认前缀后仍余完整匹配，则推进确认。
+        if newly_confirmed_thinking == 0
+            && thinking_blocks.len() == 1
+            && let Some(snap) = thinking_blocks[0].get("thinking").and_then(Value::as_str)
+            && !snap.is_empty()
+            && self.thinking.confirmed < self.thinking.body.len()
+        {
+            let unconfirmed = &self.thinking.body[self.thinking.confirmed..];
+            if unconfirmed == snap {
+                let prev = self.thinking.confirmed;
+                self.thinking.confirmed = self.thinking.body.len();
+                newly_confirmed_thinking = self.thinking.body[prev..].chars().count();
+            }
+        }
         self.consume_confirmed(StreamChannel::Thinking, newly_confirmed_thinking)
     }
 

@@ -122,6 +122,9 @@ impl ClaudeTurnParser {
                 self.active_stream = None;
                 self.unconfirmed_draft = None;
                 self.active_block_index = None;
+                // 压缩边界重置步态，防止吞掉压缩后 result 兜底正文。
+                self.output.confirm_all_current();
+                self.output.begin(None);
                 let uuid = str_field(msg, "uuid").filter(|s| !s.is_empty());
                 return if self.compact.on_boundary(uuid) {
                     vec![DriverEvent::ContextCompacted]
@@ -389,7 +392,8 @@ impl ClaudeTurnParser {
         let output = &mut self.output;
         let active = &mut self.active_stream;
         let unconfirmed = &mut self.unconfirmed_draft;
-        self.tools.collect_user_results(msg, || {
+        let stream_stopped = active.is_none();
+        self.tools.collect_user_results(msg, stream_stopped, || {
             *unconfirmed = None;
             if let Some(step) = active.as_mut() {
                 step.confirm_tool_boundary();

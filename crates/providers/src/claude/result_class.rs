@@ -99,9 +99,14 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let user_errors = extract_user_facing_errors(msg);
+    let has_user_errors = user_errors.is_some();
     let failure_hint = user_errors.or_else(|| result_text.clone());
 
-    if let Some(status) = msg.get("api_error_status").and_then(Value::as_u64)
+    let api_status = msg.get("api_error_status").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    if let Some(status) = api_status
         && status >= 400
     {
         let (code, fallback) = match status {
@@ -212,8 +217,11 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         };
     }
 
+    // 白名单判定成功态：未知失败 subtype（如 "failed"）或非空 user errors 数组一律视为失败。
+    let subtype = str_field(msg, "subtype").map(str::trim).unwrap_or("");
     let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
-        || str_field(msg, "subtype").is_some_and(|s| s == "error" || s.starts_with("error_"));
+        || (!subtype.is_empty() && subtype != "success")
+        || has_user_errors;
     if is_err {
         let code = failure_hint
             .as_deref()

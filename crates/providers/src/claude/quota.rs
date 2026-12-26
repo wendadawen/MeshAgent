@@ -299,7 +299,21 @@ fn apply_auth_probe(
 }
 
 pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
-    let val = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let cleaned = crate::process::strip_noise(raw);
+    let trimmed = cleaned.trim();
+    let val = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(|v| v.get("loggedIn").is_some())
+        .or_else(|| {
+            trimmed.match_indices('{').find_map(|(idx, _)| {
+                let mut stream =
+                    serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+                stream
+                    .next()
+                    .and_then(Result::ok)
+                    .filter(|v| v.get("loggedIn").is_some())
+            })
+        })?;
     let logged_in = val.get("loggedIn").and_then(Value::as_bool)?;
     if !logged_in {
         return Some(AuthStatus {

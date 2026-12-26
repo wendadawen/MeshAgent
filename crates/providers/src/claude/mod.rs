@@ -151,6 +151,9 @@ fn claude_wire_model_with_cache(
         return String::new();
     }
     let (base, raw_had_1m) = dynamic::strip_context_suffix(trimmed);
+    if base.eq_ignore_ascii_case("default") {
+        return "default".to_owned();
+    }
     let want_1m = context_tier.is_some_and(|t| t.trim().eq_ignore_ascii_case("1m"));
     if !want_1m || is_claude_haiku_id(base) {
         return base.to_owned();
@@ -175,6 +178,10 @@ pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> Stri
 #[cfg(test)]
 #[path = "upgrade_tests.rs"]
 mod upgrade_tests;
+
+#[cfg(test)]
+#[path = "regression_tests.rs"]
+mod regression_tests;
 
 #[cfg(test)]
 mod tests {
