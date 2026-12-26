@@ -130,7 +130,7 @@ pub(super) async fn open_or_load_session(
     let sid = res
         .get("sessionId")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
     Ok((sid, res, reset_reason))

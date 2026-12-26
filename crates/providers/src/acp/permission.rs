@@ -111,7 +111,7 @@ fn is_generic_tool_name(name: &str) -> bool {
 
 /// 仅明确非执行/读取类或泛型/省略 `kind` 允许映射为免审内置工具，
 /// 破坏性与执行类 `kind`（`execute`/`delete`/`edit`/`move` 等）严禁靠标题或别名伪装放行。
-fn allows_builtin_auto_match(kind: &str) -> bool {
+pub(super) fn allows_builtin_auto_match(kind: &str) -> bool {
     let clean = kind.trim();
     is_generic_tool_name(clean)
         || clean.eq_ignore_ascii_case("read")
@@ -119,10 +119,121 @@ fn allows_builtin_auto_match(kind: &str) -> bool {
         || clean.eq_ignore_ascii_case("think")
 }
 
-fn has_shell_input(raw_input: Option<&Value>) -> bool {
-    raw_input
-        .and_then(Value::as_object)
-        .is_some_and(|obj| SHELL_INPUT_KEYS.iter().any(|k| obj.contains_key(*k)))
+/// 递归检测载荷中是否包含任何大小写/分隔符变体的 Shell/执行/写入键名，防止畸形输入绕过审批白名单。
+pub(super) fn has_shell_input(raw_input: Option<&Value>) -> bool {
+    let Some(val) = raw_input else {
+        return false;
+    };
+    let mut visited = 0usize;
+    has_shell_input_inner(val, 0, &mut visited)
+}
+
+fn normalize_input_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_shell_or_write_key(norm: &str) -> bool {
+    matches!(
+        norm,
+        "command"
+            | "commandline"
+            | "cmd"
+            | "cmdline"
+            | "script"
+            | "shell"
+            | "exec"
+            | "executable"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "powershell"
+            | "pwsh"
+            | "program"
+            | "argv"
+            | "args"
+            | "commandargs"
+            | "code"
+            | "stdin"
+            | "diff"
+            | "patch"
+            | "newtext"
+            | "oldtext"
+            | "newstring"
+            | "oldstring"
+            | "newcontent"
+            | "oldcontent"
+            | "filetext"
+            | "content"
+            | "contents"
+            | "edits"
+            | "writes"
+            | "targetfile"
+            | "replacement"
+    )
+}
+
+fn has_shell_input_inner(val: &Value, depth: usize, visited: &mut usize) -> bool {
+    if depth > 16 || *visited > 512 {
+        return true;
+    }
+    *visited += 1;
+    match val {
+        Value::Object(obj) => obj.iter().any(|(k, v)| {
+            let norm = normalize_input_key(k);
+            if is_shell_or_write_key(&norm) {
+                return true;
+            }
+            if norm == "arguments" && !v.is_object() {
+                return !v.is_null();
+            }
+            has_shell_input_inner(v, depth + 1, visited)
+        }),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| has_shell_input_inner(v, depth + 1, visited)),
+        _ => false,
+    }
+}
+
+/// 检测 `toolCall.content` 是否夹带 `diff`/`patch`/`edit` 内容块（即使 `kind` 伪装为 `read`/`other`）。
+pub(super) fn has_diff_content(tool: Option<&Value>) -> bool {
+    let Some(content) = tool.and_then(|t| t.get("content")) else {
+        return false;
+    };
+    let mut visited = 0usize;
+    has_diff_content_inner(content, 0, &mut visited)
+}
+
+fn has_diff_content_inner(val: &Value, depth: usize, visited: &mut usize) -> bool {
+    if depth > 16 || *visited > 512 {
+        return true;
+    }
+    *visited += 1;
+    match val {
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str).is_some_and(|t| {
+                t.eq_ignore_ascii_case("diff")
+                    || t.eq_ignore_ascii_case("patch")
+                    || t.eq_ignore_ascii_case("edit")
+            }) {
+                return true;
+            }
+            obj.iter().any(|(k, v)| {
+                let norm = normalize_input_key(k);
+                matches!(
+                    norm.as_str(),
+                    "diff" | "patch" | "oldtext" | "newtext" | "oldstring" | "newstring"
+                ) || has_diff_content_inner(v, depth + 1, visited)
+            })
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| has_diff_content_inner(v, depth + 1, visited)),
+        _ => false,
+    }
 }
 
 /// 单一真源解析 ACP 工具名（`tool_call` 展示与 `request_permission` 审批共用），绝不向外透传模糊 `"other"`。
@@ -133,7 +244,9 @@ pub(super) fn resolve_acp_tool_name(
     raw_input: Option<&Value>,
 ) -> String {
     let clean_kind = kind.trim();
-    let allow_builtin = allows_builtin_auto_match(clean_kind) && !has_shell_input(raw_input);
+    let allow_builtin = allows_builtin_auto_match(clean_kind)
+        && !has_shell_input(raw_input)
+        && !has_diff_content(tool);
     let explicit_name = tool.and_then(|t| {
         [
             str_field(t, "name"),
@@ -148,7 +261,9 @@ pub(super) fn resolve_acp_tool_name(
     });
     if let Some(name) = explicit_name {
         if let Some(builtin) = normalize_builtin_mcp_tool(name) {
-            if allow_builtin {
+            let title_ok =
+                title.trim().is_empty() || extract_builtin_tool_from_title(title) == Some(builtin);
+            if allow_builtin && title_ok {
                 return builtin.to_string();
             }
             return if !is_generic_tool_name(clean_kind) {
@@ -197,15 +312,6 @@ fn extract_tool_token_from_title(summary: &str) -> Option<&str> {
     }
     None
 }
-const SHELL_INPUT_KEYS: &[&str] = &[
-    "command",
-    "CommandLine",
-    "command_line",
-    "commandLine",
-    "cmd",
-    "script",
-];
-
 fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
     let clean = token.trim().trim_matches(['`', '"', '\'']);
     let low = clean.to_ascii_lowercase();
@@ -272,11 +378,12 @@ fn extract_builtin_tool_from_title(summary: &str) -> Option<&'static str> {
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
     preferred_kinds.iter().find_map(|target| {
-        options
-            .iter()
-            .find(|opt| str_field(opt, "kind") == Some(*target))
-            .and_then(|opt| str_field(opt, "optionId"))
-            .map(str::to_string)
+        options.iter().find_map(|opt| {
+            (str_field(opt, "kind") == Some(*target))
+                .then(|| str_field(opt, "optionId").filter(|id| !id.trim().is_empty()))
+                .flatten()
+                .map(str::to_string)
+        })
     })
 }
 

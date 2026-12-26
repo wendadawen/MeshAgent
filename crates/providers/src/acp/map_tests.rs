@@ -24,7 +24,7 @@ fn resolves_family_plus_effort_to_acp_model_id() {
     );
     assert_eq!(
         resolve_model("model-alpha", Some("low"), &models, false),
-        Some(("model-alpha-high".into(), Some("low".into())))
+        None
     );
     // 传统模式对已带 `-effort` 后缀的模型 ID 切换 `effort` 时，必须优先切到目标档位而非被原 ID 短路。
     assert_eq!(
@@ -150,7 +150,7 @@ fn maps_acp_session_updates_and_permission_requests() {
         })
     );
 
-    // 含独立 thoughtTokens 的总计口径（raw_input + cached + output + thought == total）同样须还原总输入。
+    // 含独立 thoughtTokens 的总计口径（raw_input + cached + output + thought == total）需还原总输入与含思考总输出。
     let with_thought_total = parse_prompt_usage(&json!({
         "usage": {
             "inputTokens": 17167,
@@ -164,7 +164,7 @@ fn maps_acp_session_updates_and_permission_requests() {
         with_thought_total,
         Some(TurnUsage {
             input_tokens: 29382,
-            output_tokens: 217,
+            output_tokens: 358,
             total_tokens: 29740,
             cache_read_tokens: 12215,
             cache_creation_tokens: 0,

@@ -306,7 +306,12 @@ impl AcpState {
             };
 
         let has_cfg = super::parameters::inspect(&session_res).is_some();
-        let fallback_legacy = if has_cfg {
+        let saved_parameterized = if !has_cfg && parse_legacy_models(&session_res).is_empty() {
+            self.last_parameterized.lock().await.clone()
+        } else {
+            None
+        };
+        let fallback_legacy = if has_cfg || saved_parameterized.is_some() {
             Vec::new()
         } else {
             let legacy_models = parse_legacy_models(&session_res);
@@ -342,10 +347,7 @@ impl AcpState {
                 live_conn.available_models.clone(),
                 live_conn.default_model.clone(),
             ));
-        } else if live_conn.available_models.is_empty()
-            && let Some((cfg_id, models, default_model)) =
-                self.last_parameterized.lock().await.clone()
-        {
+        } else if let Some((cfg_id, models, default_model)) = saved_parameterized {
             live_conn.model_config_id = Some(cfg_id);
             live_conn.available_models = models;
             live_conn.default_model = default_model;

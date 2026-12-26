@@ -196,11 +196,17 @@ impl ToolCallAcc {
             obj.insert("locations".into(), Value::Array(self.locations.clone()));
         }
         let mut content = self.diff_blocks.clone();
-        // 仅当 `content_items` 来自终态更新且含非空文本时才优先于流式 chunk，避免前置占位 content 吞掉流式输出。
+        // 已累计流式 chunk 时，仅当终态文本完整包含已流式文本（或非短占位文本）才允许替换，避免 `"done"` 吞掉 stdout。
         let has_chunk_text = !self.text_chunks.trim().is_empty();
-        let has_terminal_text = self.content_from_terminal_update
-            && self.content_items.iter().any(content_item_has_text);
-        if has_chunk_text && !has_terminal_text {
+        let terminal_covers_chunks = self.content_from_terminal_update
+            && crate::json_util::join_content_text(self.content_items.iter().filter_map(|item| {
+                item.get("content")
+                    .and_then(|inner| str_field(inner, "text"))
+                    .or_else(|| str_field(item, "text"))
+                    .map(str::trim)
+            }))
+            .is_some_and(|term| term.contains(self.text_chunks.trim()));
+        if has_chunk_text && !terminal_covers_chunks {
             content.push(json!({ "type": "text", "text": self.text_chunks }));
         } else {
             content.extend(self.content_items.iter().cloned());

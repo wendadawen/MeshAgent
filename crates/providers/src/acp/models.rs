@@ -76,6 +76,7 @@ pub(crate) fn resolve_model(
         }
     }
 
+    let has_explicit_effort = explicit_effort.is_some();
     let effective_effort = explicit_effort.or_else(|| suffix_effort.map(str::to_owned));
     let base_candidates: [Option<&str>; 2] = if parameterized {
         [Some(base), base_combined.as_deref()]
@@ -86,6 +87,11 @@ pub(crate) fn resolve_model(
         if let Some(found) = find_exact(available, cand) {
             return Some((found.id.clone(), effective_effort));
         }
+    }
+
+    // 传统模式下若调用方显式指定了不受支持的 effort，严禁静默回退到其他强度变体，与参数化模式保持一致。
+    if !parameterized && has_explicit_effort {
+        return None;
     }
 
     available

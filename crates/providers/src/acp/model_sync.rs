@@ -20,11 +20,13 @@ impl AcpState {
         if !cached.is_empty() {
             return cached;
         }
-        if self.probed_legacy_catalog.swap(true, Ordering::SeqCst) {
+        if self.probed_legacy_catalog.load(Ordering::SeqCst) {
             return Vec::new();
         }
         let (_, probed) = self.adapter.probe().await;
         if !probed.is_empty() {
+            // 仅在真正拿到非空目录后置位，避免单次瞬态空探测永久毒化会话回退目录。
+            self.probed_legacy_catalog.store(true, Ordering::SeqCst);
             *self.known_models.lock().await = probed.clone();
             let mut cache = self.cached_models.lock().await;
             if cache.is_empty() {

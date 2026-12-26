@@ -1,6 +1,6 @@
 //! ACP 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可独立单测）。
 
-use crate::json_util::{join_content_text, str_field};
+use crate::json_util::{join_content_text, parse_exit_code_ok, parse_is_error_flag, str_field};
 use mesh_protocol::{ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
@@ -50,57 +50,7 @@ pub(crate) fn detect_resume_capability(init_result: &Value) -> bool {
         .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
 }
 
-/// 解析 `X.Y.Z` 语义版本号（跳过名称内无关数字如 `antigravity2 1.4.0` 或 `(v2) 1.5.30`）。
-pub(crate) fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim();
-    for token in trimmed.split(|c: char| {
-        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '/')
-    }) {
-        if token.is_empty() {
-            continue;
-        }
-        let candidate = token
-            .strip_prefix("agy_acp_server_")
-            .or_else(|| token.strip_prefix('v'))
-            .or_else(|| token.strip_prefix('V'))
-            .unwrap_or(token);
-        // 必须包含 `.` 且以数字开头，避免把 `antigravity2` 或 `(v2)` 误判为主版本号。
-        if !candidate.contains('.') || !candidate.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        {
-            continue;
-        }
-        let mut parts = candidate.split('.');
-        let Ok(major) = parts.next()?.parse::<u32>() else {
-            continue;
-        };
-        let Some(minor_raw) = parts.next() else {
-            continue;
-        };
-        let minor_digits: String = minor_raw
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        let Ok(minor) = minor_digits.parse::<u32>() else {
-            continue;
-        };
-        let patch = parts
-            .next()
-            .map(|p| {
-                p.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-            })
-            .and_then(|p| p.parse::<u32>().ok())
-            .unwrap_or(0);
-        return Some((major, minor, patch));
-    }
-    None
-}
-
-/// 判断版本字符串是否达到指定最低版本。
-pub(crate) fn version_at_least(raw: Option<&str>, min: (u32, u32, u32)) -> bool {
-    raw.and_then(parse_semver).is_some_and(|v| v >= min)
-}
+pub(crate) use super::version::{parse_semver, version_at_least};
 
 /// 判断 `session/update` 是否为子代理转发到父会话流的内部工具事件（`<childUuid>:<toolCallId>`）。
 pub(crate) fn is_forwarded_child_tool_update(params: &Value) -> bool {
@@ -219,10 +169,15 @@ pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
         blocks.push(json!({ "type": "text", "text": input.text }));
     }
     for img in &input.images {
+        let Some((mime, clean)) =
+            crate::claude::sanitize_image_attachment(&img.mime_type, &img.data_base64)
+        else {
+            continue;
+        };
         blocks.push(json!({
             "type": "image",
-            "data": img.data_base64,
-            "mimeType": img.mime_type,
+            "data": clean,
+            "mimeType": mime,
         }));
     }
     if blocks.is_empty() {
@@ -256,11 +211,6 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     let raw_input = pick(&["inputTokens", "input_tokens"]);
     let raw_output = pick(&["outputTokens", "output_tokens"]);
     let thought_tokens = pick(&["thoughtTokens", "thought_tokens"]);
-    let output_tokens = if raw_output > 0 {
-        raw_output
-    } else {
-        thought_tokens
-    };
     let explicit_total = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))
@@ -269,9 +219,29 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`
     // 或含独立 `thoughtTokens` 口径 `raw_input + cached + output + thought == total`），
     // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；已含缓存口径的驱动则保持不变。
+    let thought_is_separate = raw_output > 0
+        && thought_tokens > 0
+        && explicit_total.is_some_and(|t| {
+            t == raw_input
+                .saturating_add(cached_total)
+                .saturating_add(raw_output)
+                .saturating_add(thought_tokens)
+                || t == raw_input
+                    .saturating_add(raw_output)
+                    .saturating_add(thought_tokens)
+        });
+    let output_tokens = if raw_output > 0 {
+        if thought_is_separate {
+            raw_output.saturating_add(thought_tokens)
+        } else {
+            raw_output
+        }
+    } else {
+        thought_tokens
+    };
     let split_base = raw_input
         .saturating_add(cached_total)
-        .saturating_add(output_tokens);
+        .saturating_add(raw_output);
     let split_with_thought =
         (raw_output > 0 && thought_tokens > 0).then(|| split_base.saturating_add(thought_tokens));
     let input_tokens = if cached_total > 0
@@ -422,21 +392,12 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
 
 pub(super) fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
     let raw_output = update.get("rawOutput");
-    let exit_code = raw_output.and_then(|out| {
-        ["exitCode", "exit_code"]
-            .into_iter()
-            .find_map(|key| out.get(key).and_then(Value::as_i64))
-    });
+    let exit_code_ok = parse_exit_code_ok(raw_output);
     let is_mcp_error = raw_output
-        .and_then(|out| {
-            ["isError", "is_error"]
-                .into_iter()
-                .find_map(|key| out.get(key).and_then(Value::as_bool))
-        })
-        .unwrap_or(false);
+        .is_some_and(|out| parse_is_error_flag(out.get("isError").or_else(|| out.get("is_error"))));
     let ok = match str_field(update, "status").unwrap_or("") {
-        // agy run_command 非零退出码或 MCP rawOutput.isError=true 时仍可能上报 completed，必须判败。
-        "completed" => exit_code.is_none_or(|code| code == 0) && !is_mcp_error,
+        // agy run_command 非零退出码、畸形 exitCode 或 MCP rawOutput.isError=true 时必须判败。
+        "completed" => exit_code_ok && !is_mcp_error,
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };

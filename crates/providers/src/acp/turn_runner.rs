@@ -192,6 +192,8 @@ async fn execute_turn(
         .await;
     }
     let mut total_usage: Option<TurnUsage> = None;
+    let mut first_abnormal_reason: Option<String> = None;
+    let mut missing_reason = false;
     let (reason, usage) = loop {
         // 正常推理不限时；仅打断后等待全部在途 prompt（含已派发插话）在 cancel_grace 内收敛，超时断连重建。
         let mut wait_fut = std::pin::pin!(current_waiter.wait());
@@ -235,6 +237,20 @@ async fn execute_turn(
             }
         };
         merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
+        match res
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some("end_turn") => {}
+            Some(other) => {
+                if first_abnormal_reason.is_none() {
+                    first_abnormal_reason = Some(other.to_owned());
+                }
+            }
+            None => missing_reason = true,
+        }
         // 锁内只摘队列项，锁外等待写帧结果并响应取消/超时。
         match next_steered_waiter(
             state,
@@ -253,17 +269,15 @@ async fn execute_turn(
             SteerNext::Cancelled => return Ok(("cancelled".into(), total_usage)),
             SteerNext::None => {}
         }
-        let Some(reason) = res
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        if let Some(abnormal) = first_abnormal_reason {
+            break (abnormal, total_usage);
+        }
+        if missing_reason {
             return Err(AcpTurnError::Driver(ProviderError::Process(
                 "ACP session/prompt 响应缺少有效的 stopReason 字段".into(),
             )));
-        };
-        break (reason.to_owned(), total_usage);
+        }
+        break ("end_turn".to_owned(), total_usage);
     };
     Ok((reason, usage))
 }

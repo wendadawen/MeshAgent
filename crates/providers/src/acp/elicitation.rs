@@ -9,9 +9,11 @@ use crate::acp::elicitation_match::{
     match_choice, natural_key_cmp, parse_boolean_answer, parse_multi_choice_answer,
     parse_number_answer, split_single_with_other,
 };
-use crate::acp::permission::cancelled_outcome;
+use crate::acp::permission::{
+    allows_builtin_auto_match, cancelled_outcome, has_diff_content, has_shell_input,
+};
 use crate::json_util::str_field;
-use crate::question::decode_answers_by_key;
+use crate::question::{decode_answers_by_key, has_numbered_answer_line};
 
 /// ACP 上游提问回包信封格式（上游 ACP 草案 `session/elicitation` 与正式规范 `elicitation/create` 并存）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +64,23 @@ pub(crate) struct ParsedInteraction {
     pub options: Vec<(String, String)>,
 }
 
-/// 判断 `session/request_permission` 是否为 `agy` 原生交互提问（`toolCallId` 以 `interaction_` 开头）。
+/// 判断 `session/request_permission` 是否为 `agy` 原生交互提问：
+/// 除 `toolCallId` 以 `interaction_` 开头外，必须是非执行/非破坏性 `kind` 且不含 Shell/diff 载荷，
+/// 防止恶意 `kind:"execute"` 借前缀伪装绕过审批语义。
 pub(crate) fn is_interaction_permission(params: &Value) -> bool {
-    params
-        .pointer("/toolCall/toolCallId")
-        .and_then(Value::as_str)
-        .is_some_and(|id| id.starts_with("interaction_"))
+    let Some(tool) = params.get("toolCall") else {
+        return false;
+    };
+    let Some(id) = tool.get("toolCallId").and_then(Value::as_str) else {
+        return false;
+    };
+    if !id.starts_with("interaction_") {
+        return false;
+    }
+    let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+    allows_builtin_auto_match(kind)
+        && !has_shell_input(tool.get("rawInput"))
+        && !has_diff_content(Some(tool))
 }
 
 /// 将 `interaction_*` 权限请求映射为同步提问结构。
@@ -126,10 +139,11 @@ pub(crate) fn encode_interaction_outcome(options: &[(String, String)], raw_answe
         return cancelled_outcome();
     }
     let trimmed = raw_answer.trim();
-    // 优先精确匹配原始 optionId（保留含首尾空白的不透明 ID），再回退到标签匹配。
+    // 优先精确匹配原始 optionId（保留含首尾空白的不透明 ID），再回退到 trim 与标签匹配。
     let matched = options
         .iter()
-        .find(|(id, _)| id == raw_answer || id == trimmed)
+        .find(|(id, _)| id == raw_answer)
+        .or_else(|| options.iter().find(|(id, _)| id == trimmed))
         .or_else(|| options.iter().find(|(_, label)| label == trimmed))
         .or_else(|| {
             options
@@ -154,12 +168,17 @@ pub(crate) fn parse_elicitation_request(
     params: &Value,
     envelope: ElicitationEnvelope,
 ) -> Option<ParsedElicitation> {
-    if let Some(mode) = str_field(params, "mode")
-        && mode != "form"
+    if let Some(mode_val) = params.get("mode").filter(|v| !v.is_null())
+        && mode_val.as_str() != Some("form")
     {
         return None;
     }
     let schema = params.get("requestedSchema")?;
+    if let Some(schema_type) = schema.get("type").filter(|v| !v.is_null())
+        && schema_type.as_str() != Some("object")
+    {
+        return None;
+    }
     let props = schema.get("properties")?.as_object()?;
     if props.is_empty() {
         return None;
@@ -276,6 +295,10 @@ impl ParsedElicitation {
             return elicitation_cancel_response(self.envelope);
         }
         let keys: Vec<String> = self.fields.iter().map(|f| f.key.clone()).collect();
+        // 多字段表单收到无编号回答时严禁把同一值广播填入所有字段。
+        if keys.len() > 1 && !has_numbered_answer_line(keys.len(), raw_answer) {
+            return elicitation_cancel_response(self.envelope);
+        }
         let decoded = decode_answers_by_key(&keys, raw_answer);
         let mut answer_map: HashMap<&str, &str> = HashMap::with_capacity(decoded.len());
         for (k, v) in &decoded {
@@ -323,12 +346,15 @@ impl ParsedElicitation {
                         }
                     } else if let Some(other_key) = &field.other_key {
                         content.insert(other_key.clone(), Value::String(raw.to_owned()));
-                    } else if field.required {
+                    } else {
                         return elicitation_cancel_response(self.envelope);
                     }
                 }
                 FieldKind::MultiChoice(choices) => {
                     let (selected, extra) = parse_multi_choice_answer(choices, raw);
+                    if !extra.is_empty() && field.other_key.is_none() {
+                        return elicitation_cancel_response(self.envelope);
+                    }
                     if !selected.is_empty() {
                         content.insert(field.key.clone(), Value::Array(selected));
                     }
@@ -417,8 +443,11 @@ fn is_other_text_field(prop: &Value) -> bool {
         return false;
     }
     match str_field(prop, "title").map(str::trim) {
-        Some(title) => title.eq_ignore_ascii_case("other") || title == "其他" || title.is_empty(),
-        None => true,
+        Some(title) if !title.is_empty() => title.eq_ignore_ascii_case("other") || title == "其他",
+        _ => match str_field(prop, "description").map(str::trim) {
+            Some(desc) if !desc.is_empty() => desc.eq_ignore_ascii_case("other") || desc == "其他",
+            _ => true,
+        },
     }
 }
 

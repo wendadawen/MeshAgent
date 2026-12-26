@@ -18,6 +18,7 @@ mod question_flow;
 pub(crate) mod session;
 mod turn_drain;
 mod turn_runner;
+mod version;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ use crate::traits::{
 
 #[cfg(test)]
 mod elicitation_tests;
+#[cfg(test)]
+mod fix2_tests;
 #[cfg(test)]
 mod inbound_tests;
 #[cfg(test)]

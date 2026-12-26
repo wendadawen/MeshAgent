@@ -17,6 +17,20 @@ pub(super) struct ParameterizedConfig {
     pub default_model: Option<DesiredModel>,
 }
 
+/// 展开扁平或分组格式的 `options` 数组（兼容 `{ group, options: [{ value }] }`）。
+fn flatten_option_items(opt: &Value) -> Option<Vec<Value>> {
+    let raw = opt.get("options")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in raw {
+        if let Some(sub) = entry.get("options").and_then(Value::as_array) {
+            out.extend(sub.iter().cloned());
+        } else {
+            out.push(entry.clone());
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn inspect(session: &Value) -> Option<ParameterizedConfig> {
     let model_opt = option_by(session, MODEL_OPTION_IDS, MODEL_OPTION_CATEGORIES)?;
     let model_config_id = model_opt
@@ -25,7 +39,7 @@ pub(super) fn inspect(session: &Value) -> Option<ParameterizedConfig> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_owned();
-    let items = model_opt.get("options").and_then(Value::as_array)?;
+    let items = flatten_option_items(model_opt)?;
     if items.is_empty()
         || !items.iter().all(|o| {
             o.get("value")
@@ -35,7 +49,7 @@ pub(super) fn inspect(session: &Value) -> Option<ParameterizedConfig> {
     {
         return None;
     }
-    let models = collect_model_entries(Some(items), &["value"]);
+    let models = collect_model_entries(Some(&items), &["value"]);
     let default_effort = option_by(session, EFFORT_OPTION_IDS, EFFORT_OPTION_CATEGORIES)
         .and_then(|opt| opt.get("currentValue"))
         .and_then(Value::as_str)
@@ -122,6 +136,11 @@ fn selection_by<'a>(
         .as_array()
         .into_iter()
         .flatten()
+        .flat_map(|v| {
+            v.get("options")
+                .and_then(Value::as_array)
+                .map_or_else(|| std::slice::from_ref(v), Vec::as_slice)
+        })
         .filter_map(|v| v["value"].as_str())
         .find(|v| v.eq_ignore_ascii_case(value));
     let Some(selected) = selected else {
@@ -141,9 +160,11 @@ pub(super) async fn apply(
     let mut reply = set(live, model_config_id, model).await?;
     let mut expected = None;
     let explicit = effort.map(str::trim).filter(|v| !v.is_empty());
+    // 仅当目标模型与默认模型一致时才用默认 effort 兜底重置；切换到不同模型且未指定 effort 时尊重服务端默认值。
     let fallback = live
         .default_model
         .as_ref()
+        .filter(|d| d.model.eq_ignore_ascii_case(model))
         .and_then(|d| d.effort.as_deref())
         .map(str::trim)
         .filter(|v| !v.is_empty());
