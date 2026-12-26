@@ -15,10 +15,9 @@ const BARE_FILE_LINE_RE =
 const UTF8_PERCENT_UNIT_RE =
   /%[0-7][0-9a-fA-F]|%[cC][2-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[dD][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[eE][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[fF][0-4]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]/g;
 
-function safeDecode(raw: string): string | null {
+function safeDecode(raw: string, maxRounds = 1): string | null {
   let decoded = raw;
-  // 最多迭代 4 轮解码以拦截 %252e%252e 或 javascript%253a 等多重编码绕过。
-  for (let round = 0; round < 4; round += 1) {
+  for (let round = 0; round < maxRounds; round += 1) {
     let next = decoded;
     try {
       next = decodeURIComponent(decoded);
@@ -285,7 +284,7 @@ export function openHtmlPreviewLocalLink(
   }
   const stripped = href.split(/[?#]/)[0] ?? "";
   if (!stripped) return false;
-  const decoded = safeDecode(stripped);
+  const decoded = safeDecode(stripped, 4);
   if (!decoded) return false;
   const rawNormalized = decoded.replace(/\\/g, "/");
   const normalized = rawNormalized.trim();
@@ -376,8 +375,8 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   )
     return;
 
-  // 解码后复检危险协议与 BiDi 控制符，防止 javascript%3aalert(1) 落入本地文件分支。
-  const preDecoded = safeDecode(href);
+  // 解码后复检危险协议与 BiDi 控制符，防止 javascript%3aalert(1) / %253a 落入本地文件分支。
+  const preDecoded = safeDecode(href, 4);
   if (preDecoded === null || DANGEROUS_SCHEME_RE.test(preDecoded.trim())) return;
 
   // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
