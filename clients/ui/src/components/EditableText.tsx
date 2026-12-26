@@ -16,18 +16,26 @@ export function EditableText(props: {
   const { onEditingChange } = props;
   const [draft, setDraft] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const spanRef = useRef<HTMLSpanElement>(null);
   const initialRef = useRef("");
   const editingRef = useRef(false);
+  const restoreFocusRef = useRef(false);
   const prevCancelTickRef = useRef(props.cancelTick);
   const ime = useCompositionGuard();
   const editing = draft !== null && !props.disabled;
 
   useEffect(() => {
-    if (!editing) return;
-    const el = inputRef.current;
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    el.select();
+    if (editing) {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.select();
+      return;
+    }
+    if (restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      spanRef.current?.focus({ preventScroll: true });
+    }
   }, [editing]);
 
   useEffect(() => {
@@ -37,6 +45,7 @@ export function EditableText(props: {
   useEffect(() => {
     if (props.disabled && (draft !== null || editingRef.current)) {
       editingRef.current = false;
+      restoreFocusRef.current = false;
       ime.reset();
       setDraft(null);
     }
@@ -47,6 +56,7 @@ export function EditableText(props: {
     prevCancelTickRef.current = props.cancelTick;
     if (editingRef.current || draft !== null) {
       editingRef.current = false;
+      restoreFocusRef.current = false;
       ime.reset();
       setDraft(null);
     }
@@ -56,19 +66,22 @@ export function EditableText(props: {
     if (props.disabled) return;
     initialRef.current = props.value;
     editingRef.current = true;
+    restoreFocusRef.current = false;
     ime.reset();
     setDraft(props.value);
   };
 
-  const cancelEdit = () => {
+  const cancelEdit = (restoreFocus = false) => {
     editingRef.current = false;
+    restoreFocusRef.current = restoreFocus;
     ime.reset();
     setDraft(null);
   };
 
-  const commit = () => {
+  const commit = (restoreFocus = false) => {
     if (!editingRef.current) return;
     editingRef.current = false;
+    restoreFocusRef.current = restoreFocus;
     ime.reset();
     const next = draft?.trim() ?? "";
     setDraft(null);
@@ -87,18 +100,24 @@ export function EditableText(props: {
         onChange={(e) => setDraft(e.target.value)}
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
-        onBlur={commit}
+        onBlur={() => commit(false)}
         onKeyDown={(e) => {
-          if (ime.shouldIgnoreKeyDown(e)) return;
+          if (ime.shouldIgnoreKeyDown(e)) {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+            return;
+          }
           if (isPlainEnter(e)) {
             e.preventDefault();
-            commit();
+            commit(true);
             return;
           }
           if (e.key === "Escape" && !isComposing(e)) {
             e.preventDefault();
             e.stopPropagation();
-            cancelEdit();
+            cancelEdit(true);
           }
         }}
       />
@@ -106,6 +125,7 @@ export function EditableText(props: {
   }
   return (
     <span
+      ref={spanRef}
       role={props.disabled ? undefined : "button"}
       tabIndex={props.disabled ? undefined : 0}
       className={props.className}

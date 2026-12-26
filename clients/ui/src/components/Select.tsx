@@ -11,7 +11,13 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { Icon } from "./Icon";
-import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
+import {
+  MenuTitle,
+  Popover,
+  registerEscapeHandler,
+  suppressNextClick,
+  useDismissOnObscured,
+} from "./overlays";
 import styles from "./Select.module.css";
 
 interface SelectOption {
@@ -90,6 +96,28 @@ export function Select(props: {
   const initialFocusIdxRef = useRef(0);
   initialFocusIdxRef.current = currentIdx;
 
+  useDismissOnObscured(rootRef, contentRef, open, close);
+
+  useEffect(() => {
+    if (flatOptions.length === 0) {
+      if (activeIdx !== 0) setActiveIdx(0);
+      return;
+    }
+    if (activeIdx >= flatOptions.length) {
+      setActiveIdx(flatOptions.length - 1);
+    }
+  }, [flatOptions.length, activeIdx]);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current.length = flatOptions.length;
+    if (flatOptions.length === 0) return;
+    const cur = document.activeElement;
+    if (!contentRef.current?.contains(cur)) {
+      focusOption(currentIdx);
+    }
+  }, [open, flatOptions, currentIdx, focusOption]);
+
   useEffect(() => {
     if (!open) return;
     focusOption(initialFocusIdxRef.current);
@@ -97,6 +125,12 @@ export function Select(props: {
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (rootRef.current?.contains(target) || contentRef.current?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        contentRef.current?.closest("[data-mesh-popover]")?.contains(target)
+      ) {
+        return;
+      }
       e.stopPropagation();
       suppressNextClick(e);
       close();
@@ -213,7 +247,7 @@ export function Select(props: {
             onKeyDown={handleOpenKeyDown}
           >
             {groups.map((g, gi) => (
-              <Fragment key={g.label ?? `g${gi}`}>
+              <Fragment key={`${gi}-${g.label ?? ""}`}>
                 {g.label ? <MenuTitle>{g.label}</MenuTitle> : null}
                 {g.options.map((opt) => {
                   const idx = flatCursor++;
@@ -227,7 +261,7 @@ export function Select(props: {
                     .join(" ");
                   return (
                     <button
-                      key={opt.value}
+                      key={`${gi}-${opt.value}`}
                       ref={(el) => {
                         optionRefs.current[idx] = el;
                       }}

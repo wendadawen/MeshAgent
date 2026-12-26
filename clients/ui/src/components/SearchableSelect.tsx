@@ -3,7 +3,13 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useCompositionGuard } from "./keys";
-import { MenuTitle, Popover, registerEscapeHandler, suppressNextClick } from "./overlays";
+import {
+  MenuTitle,
+  Popover,
+  registerEscapeHandler,
+  suppressNextClick,
+  useDismissOnObscured,
+} from "./overlays";
 import layout from "./layout.module.css";
 import styles from "./SearchableSelect.module.css";
 
@@ -82,8 +88,21 @@ export function SearchableSelect(props: {
   }, [groups, query]);
 
   const flatOptions = useMemo(() => filteredGroups.flatMap((g) => g.options), [filteredGroups]);
-  const currentIdx = flatOptions.length === 0 ? 0 : Math.min(activeIdx, flatOptions.length - 1);
+  const currentIdx =
+    flatOptions.length === 0 ? 0 : Math.max(0, Math.min(activeIdx, flatOptions.length - 1));
   const activeOptionId = flatOptions.length > 0 ? `${baseId}-opt-${currentIdx}` : undefined;
+
+  useEffect(() => {
+    if (flatOptions.length === 0) {
+      if (activeIdx !== 0) setActiveIdx(0);
+      return;
+    }
+    if (activeIdx >= flatOptions.length) {
+      setActiveIdx(flatOptions.length - 1);
+    }
+  }, [flatOptions.length, activeIdx]);
+
+  useDismissOnObscured(wrapRef, contentRef, open, () => setOpen(false));
 
   useEffect(() => {
     if (!open) return;
@@ -96,6 +115,12 @@ export function SearchableSelect(props: {
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (wrapRef.current?.contains(target) || contentRef.current?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        contentRef.current?.closest("[data-mesh-popover]")?.contains(target)
+      ) {
+        return;
+      }
       e.stopPropagation();
       suppressNextClick(e);
       setOpen(false);
@@ -131,7 +156,13 @@ export function SearchableSelect(props: {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (ime.shouldIgnoreKeyDown(e)) return;
+    if (ime.shouldIgnoreKeyDown(e)) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -162,6 +193,14 @@ export function SearchableSelect(props: {
         ?.querySelectorAll("[role='option']")
         [next]?.scrollIntoView?.({ block: "nearest" });
     } else if (e.key === "Enter") {
+      // 聚焦清空按钮等非选项按钮时放行其原生点击，不劫持误提交高亮选项。
+      if (
+        e.target instanceof HTMLButtonElement &&
+        e.target !== triggerRef.current &&
+        e.target.getAttribute("role") !== "option"
+      ) {
+        return;
+      }
       const target = flatOptions[currentIdx];
       if (target) {
         e.preventDefault();
@@ -262,14 +301,14 @@ export function SearchableSelect(props: {
                 <div className={styles.empty}>{emptyText}</div>
               ) : (
                 filteredGroups.map((g, gi) => (
-                  <div key={g.label ?? `g-${gi}`} className={styles.group}>
+                  <div key={`${gi}-${g.label ?? ""}`} className={styles.group}>
                     {g.label ? <MenuTitle>{g.label}</MenuTitle> : null}
                     {g.options.map((o) => {
                       const idx = flatCursor++;
                       const selected = o.value === value;
                       return (
                         <button
-                          key={`${g.label ?? gi}-${o.value}`}
+                          key={`${gi}-${o.value}`}
                           id={`${baseId}-opt-${idx}`}
                           type="button"
                           role="option"
