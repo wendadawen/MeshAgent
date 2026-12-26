@@ -160,7 +160,7 @@ pub(crate) fn is_newer_version(current: &str, remote: &str) -> Result<bool, Stri
     Ok(rem.cmp_precedence(&cur).is_gt())
 }
 
-/// 清理崩溃进程遗留的陈旧 `.{name}.{pid}.{seq}.tmp` 残留（保留当前进程及近期修改的活跃对端在途写入，防并发互删）。
+/// 清理崩溃进程（含已复用 PID）遗留的陈旧 `.{name}.{pid}.{seq}.tmp` 残留；仅保留宽限期内的在途写入，防止并发互删。
 pub(crate) async fn cleanup_stale_tmps(path: &Path) {
     let (Some(parent), Some(base_name)) =
         (path.parent(), path.file_name().and_then(|n| n.to_str()))
@@ -170,7 +170,6 @@ pub(crate) async fn cleanup_stale_tmps(path: &Path) {
     let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
         return;
     };
-    let my_pid = std::process::id().to_string();
     let prefix = format!(".{base_name}.");
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -188,16 +187,14 @@ pub(crate) async fn cleanup_stale_tmps(path: &Path) {
             && pid_part.bytes().all(|b| b.is_ascii_digit())
             && !seq_part.is_empty()
             && seq_part.bytes().all(|b| b.is_ascii_digit());
-        if !looks_owned_pattern || pid_part == my_pid {
+        if !looks_owned_pattern {
             continue;
         }
         let is_stale = entry
             .metadata()
             .await
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age >= STALE_TMP_MAX_AGE);
+            .is_some_and(|m| is_metadata_stale(&m, now, STALE_TMP_MAX_AGE));
         if is_stale {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
@@ -220,12 +217,13 @@ pub(crate) async fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-/// 原子写盘 JSON 文件（`create_new` + `sync_all` + `rename` + 父目录 `sync_all` + 清理陈旧 `.tmp`）。
+/// 原子写盘 JSON 文件（`0o600` 权限 + `create_new` 撞名递增重试 + `sync_all` + `rename` + 父目录 `sync_all`）。
 pub(crate) async fn save_json_atomic<T: Serialize>(
     path: &Path,
     value: &T,
     label: &str,
 ) -> Result<(), String> {
+    const MAX_CREATE_RETRIES: usize = 64;
     static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -235,22 +233,37 @@ pub(crate) async fn save_json_atomic<T: Serialize>(
     cleanup_stale_tmps(path).await;
     let body =
         serde_json::to_string_pretty(value).map_err(|err| format!("序列化{label}失败: {err}"))?;
-    let seq = SAVE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("updater.json");
-    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..MAX_CREATE_RETRIES {
+        let seq = SAVE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        open_opts.mode(0o600);
+        match open_opts.open(&tmp).await {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("写入临时{label}失败: {err}")),
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err(format!("写入临时{label}失败: 临时文件名连续冲突"));
+    };
     let write_res = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await?;
         file.write_all(body.as_bytes()).await?;
         file.sync_all().await
     }
     .await;
+    drop(file);
     if let Err(err) = write_res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("写入临时{label}失败: {err}"));
@@ -359,6 +372,58 @@ mod tests {
             fresh_peer.exists(),
             "其他进程近期修改的在途 .tmp 绝不能被并发误删"
         );
+        assert!(target.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "原子落盘 JSON 必须为 0o600 私有权限");
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn save_json_atomic_cleans_stale_same_pid_tmp_and_retries_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-updater-util-pid-reuse-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("updater.json");
+        let my_pid = std::process::id();
+        let stale_same_pid = dir.join(format!(".updater.json.{my_pid}.999999.tmp"));
+        tokio::fs::write(&stale_same_pid, b"old-pid-reuse")
+            .await
+            .unwrap();
+        let old_mtime = SystemTime::now()
+            .checked_sub(STALE_TMP_MAX_AGE + Duration::from_secs(60))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_same_pid)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        // 预先占满前 8 个序号模拟 PID 复用后的近期撞名，验证 create_new 重试能跳过而不删他人文件。
+        let fresh_collisions: Vec<_> = (1..=8u64)
+            .map(|seq| dir.join(format!(".updater.json.{my_pid}.{seq}.tmp")))
+            .collect();
+        for p in &fresh_collisions {
+            tokio::fs::write(p, b"peer").await.unwrap();
+        }
+        save_json_atomic(&target, &serde_json::json!({"ok": true}), "测试")
+            .await
+            .unwrap();
+        assert!(
+            !stale_same_pid.exists(),
+            "同 PID 超期残留（PID 复用场景）必须清理"
+        );
+        for p in &fresh_collisions {
+            assert!(p.exists(), "碰撞的在途临时文件绝不能被误删");
+        }
         assert!(target.exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
