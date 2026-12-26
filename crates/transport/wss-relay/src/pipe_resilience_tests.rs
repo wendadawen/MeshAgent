@@ -1,10 +1,13 @@
-//! 中继尾帧优雅冲刷、全局配额耗尽下 Close/EOF 透传与双向 PauseGuard 死链回收测试。
+//! 中继尾帧优雅冲刷、全局配额耗尽下 Close/EOF 透传、双向 PauseGuard 死链回收与停机/半关闭在途保护测试。
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use futures_util::{StreamExt, sink, stream};
-use tokio::io::{DuplexStream, duplex};
-use tokio::sync::Notify;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
+use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant, interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -20,23 +23,71 @@ async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>
     )
 }
 
+struct NotifyOnFirstWrite {
+    inner: DuplexStream,
+    notified: bool,
+    notify: Arc<Notify>,
+}
+
+impl AsyncRead for NotifyOnFirstWrite {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for NotifyOnFirstWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) && !self.notified {
+            self.notified = true;
+            self.notify.notify_waiters();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[tokio::test]
 async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
     let src_seen = AtomicBool::new(false);
     let dst_seen = AtomicBool::new(false);
     let src_paused = AtomicBool::new(false);
     let dst_paused = AtomicBool::new(false);
+    let writing = AtomicBool::new(false);
     let forwarded = AtomicU64::new(0);
+    let (_peer_tx, peer_rx) = watch::channel(false);
     let ctx = PumpContext {
         direction: "link→hub",
         src_seen: &src_seen,
         dst_seen: &dst_seen,
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
+        writing: &writing,
+        src_writing_multi: &AtomicBool::new(false),
+        src_writing_done: &Notify::new(),
+        dst_writing_multi: &AtomicBool::new(false),
+        dst_writing_done: &Notify::new(),
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
         gate_handle: None,
+        shutdown: None,
+        peer_closed: peer_rx,
     };
 
     // 发送 384 KiB（6 片 × 64 KiB）后立即收到优雅 Close；每片写窗口周期 400ms，总耗时约 2.4s (> 2s)。
@@ -79,17 +130,26 @@ async fn graceful_close_with_failed_tail_flush_reports_write_error() {
     let dst_seen = AtomicBool::new(false);
     let src_paused = AtomicBool::new(false);
     let dst_paused = AtomicBool::new(false);
+    let writing = AtomicBool::new(false);
     let forwarded = AtomicU64::new(0);
+    let (_peer_tx, peer_rx) = watch::channel(false);
     let ctx = PumpContext {
         direction: "link→hub",
         src_seen: &src_seen,
         dst_seen: &dst_seen,
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
+        writing: &writing,
+        src_writing_multi: &AtomicBool::new(false),
+        src_writing_done: &Notify::new(),
+        dst_writing_multi: &AtomicBool::new(false),
+        dst_writing_done: &Notify::new(),
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
         gate_handle: None,
+        shutdown: None,
+        peer_closed: peer_rx,
     };
 
     let reader = stream::iter(vec![
@@ -102,8 +162,8 @@ async fn graceful_close_with_failed_tail_flush_reports_write_error() {
         let s = Arc::clone(&started_clone);
         async move {
             s.notify_waiters();
-            Err::<(), _>(WsError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
+            Err::<(), _>(WsError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
                 "tail broken pipe",
             )))
         }
@@ -157,7 +217,9 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
     let dst_seen = AtomicBool::new(false);
     let src_paused = AtomicBool::new(true);
     let dst_paused = AtomicBool::new(true);
+    let writing = AtomicBool::new(false);
     let forwarded = AtomicU64::new(0);
+    let (_peer_tx, peer_rx) = watch::channel(false);
     let timing = BridgeTiming {
         ping_interval: Duration::from_millis(10),
         max_missed_pongs: 1,
@@ -169,10 +231,17 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
         dst_seen: &dst_seen,
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
+        writing: &writing,
+        src_writing_multi: &AtomicBool::new(false),
+        src_writing_done: &Notify::new(),
+        dst_writing_multi: &AtomicBool::new(false),
+        dst_writing_done: &Notify::new(),
         forwarded_bytes: &forwarded,
         timing,
         quota: InflightQuota::default(),
         gate_handle: None,
+        shutdown: None,
+        peer_closed: peer_rx,
     };
 
     let mut pings = 0usize;
@@ -183,7 +252,6 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
         std::future::ready(Ok::<_, WsError>(count))
     }));
     let mut missed = 0u8;
-    // 双向均暂停时，不得继续压制 Ping；首轮发送 Ping，次轮即判定超时回收。
     assert_eq!(on_ping_tick(&mut writer, &ctx, &mut missed).await, None);
     assert_eq!(missed, 1);
     assert_eq!(
@@ -208,7 +276,6 @@ async fn quota_wait_propagates_link_close_immediately_without_hanging() {
         quota.clone(),
     ));
 
-    // Link 发送一条 1 KiB 消息使 pump 进入 acquire_quota_with_ping，随后立刻优雅关闭。
     link.send(Message::binary(vec![0x42u8; 1024]))
         .await
         .expect("send msg");
@@ -229,4 +296,138 @@ async fn quota_wait_propagates_link_close_immediately_without_hanging() {
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(held);
     assert_eq!(quota.available_global(), 64 * 1024);
+}
+
+#[tokio::test]
+async fn half_close_drains_reverse_in_flight_large_frame() {
+    use mesh_transport::shared::send_fragmented;
+    use tokio_tungstenite::tungstenite::Bytes;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
+
+    let first_write = Arc::new(Notify::new());
+    let (link_io, left_raw) = duplex(1024);
+    let (hub_io, right_raw) = duplex(1024);
+    let link = WebSocketStream::from_raw_socket(link_io, Role::Client, None).await;
+    let left_wrapped = NotifyOnFirstWrite {
+        inner: left_raw,
+        notified: false,
+        notify: Arc::clone(&first_write),
+    };
+    let left = WebSocketStream::from_raw_socket(left_wrapped, Role::Server, None).await;
+    let mut hub = WebSocketStream::from_raw_socket(hub_io, Role::Client, None).await;
+    let right_wrapped = NotifyOnFirstWrite {
+        inner: right_raw,
+        notified: false,
+        notify: Arc::new(Notify::new()),
+    };
+    let right = WebSocketStream::from_raw_socket(right_wrapped, Role::Server, None).await;
+    let bridge = tokio::spawn(pipe_bidirectional(left, right, Vec::new()));
+
+    let payload = Bytes::from(vec![0x7Du8; 512 * 1024]);
+    let expected = payload.clone();
+    let send_hub = tokio::spawn(async move {
+        send_fragmented(&mut hub, payload, Data::Binary)
+            .await
+            .expect("hub send");
+        hub
+    });
+
+    // 显式等待 Hub→Link 首片真正写出（处于反向分片直写中途）后再由 Link 半关闭。
+    let (mut link_tx, mut link_rx) = link.split();
+    timeout(Duration::from_secs(2), first_write.notified())
+        .await
+        .expect("等待 Hub→Link 写出首片超时");
+    link_tx.close().await.expect("link half-close");
+
+    let got = timeout(Duration::from_secs(5), link_rx.next())
+        .await
+        .expect("慢消费 Link 半关闭不应丢弃反向 512 KiB 在途帧")
+        .expect("应收到完整大帧")
+        .expect("ok");
+    assert_eq!(got, Message::Binary(expected));
+    let tail = timeout(Duration::from_secs(2), link_rx.next())
+        .await
+        .expect("尾随 Close 超时")
+        .expect("尾随 Close")
+        .expect("ok");
+    assert!(matches!(tail, Message::Close(_)));
+
+    let _hub = timeout(Duration::from_secs(2), send_hub)
+        .await
+        .expect("hub send timeout")
+        .expect("join");
+    let end = timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("bridge exit timeout")
+        .expect("join");
+    assert!(end.to_link >= (512 * 1024) as u64);
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_fragmented_message_without_truncation() {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let src_seen = AtomicBool::new(false);
+    let dst_seen = AtomicBool::new(false);
+    let src_paused = AtomicBool::new(false);
+    let dst_paused = AtomicBool::new(false);
+    let writing = AtomicBool::new(false);
+    let forwarded = AtomicU64::new(0);
+    let (_peer_tx, peer_rx) = watch::channel(false);
+    let ctx = PumpContext {
+        direction: "hub→link",
+        src_seen: &src_seen,
+        dst_seen: &dst_seen,
+        src_read_paused: &src_paused,
+        dst_read_paused: &dst_paused,
+        writing: &writing,
+        src_writing_multi: &AtomicBool::new(false),
+        src_writing_done: &Notify::new(),
+        dst_writing_multi: &AtomicBool::new(false),
+        dst_writing_done: &Notify::new(),
+        forwarded_bytes: &forwarded,
+        timing: BridgeTiming::default(),
+        quota: InflightQuota::default(),
+        gate_handle: None,
+        shutdown: Some(shutdown_rx),
+        peer_closed: peer_rx,
+    };
+
+    // 发送 8 片 × 64 KiB = 512 KiB；第 2 片后显式触发 shutdown，必须完整写完全部 8 片才返回 relay_shutdown。
+    let payload = vec![0x99u8; 8 * 64 * 1024];
+    let expected_bytes = payload.len() as u64;
+    let reader =
+        stream::iter(vec![Ok::<_, WsError>(Message::binary(payload))]).chain(stream::pending());
+    let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut written_frames = 0usize;
+    let mut writer = Box::pin(sink::unfold(
+        (&mut written_frames, hit_tx),
+        |(count, tx), _msg: Message| async move {
+            *count += 1;
+            let _ = tx.send(*count);
+            tokio::task::yield_now().await;
+            Ok::<_, WsError>((count, tx))
+        },
+    ));
+
+    let pump_task = async { pump(reader, &mut writer, ctx).await };
+    let trigger = async {
+        while let Some(c) = hit_rx.recv().await {
+            if c == 2 {
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+        }
+    };
+    let (reason, _) = timeout(Duration::from_secs(3), async {
+        tokio::join!(pump_task, trigger)
+    })
+    .await
+    .expect("优雅停机冲刷在途多片消息超时");
+    drop(writer);
+    assert_eq!(reason, "relay_shutdown");
+    assert_eq!(
+        written_frames, 8,
+        "优雅停机不得在 FIN=0 分片中途强插 Close 截断消息"
+    );
+    assert_eq!(forwarded.load(Ordering::Relaxed), expected_bytes);
 }

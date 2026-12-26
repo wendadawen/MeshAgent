@@ -1,46 +1,37 @@
-//! 中继双向 WebSocket 桥接、双向 Ping 探活、在途字节反压与 64 KiB 标准 RFC 6455 分片直写转发。
+//! 中继双向 WebSocket 桥接、半关闭/优雅停机在途冲刷与 64 KiB 标准 RFC 6455 分片直写转发。
+
+#[path = "pipe_probe.rs"]
+mod probe;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt, stream};
-use mesh_transport::shared::{LimitedStream, WS_WRITE_TIMEOUT, send_fragmented};
+use mesh_transport::shared::{LimitedStream, send_fragmented};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Bytes;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, warn};
 
 use crate::frame_gate::{FrameGate, FrameQuotaHandle};
 use crate::guard::PrefixedStream;
 pub(crate) use crate::quota::InflightQuota;
-use crate::quota::QuotaPermit;
+#[cfg(test)]
+use probe::on_ping_tick;
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::Bytes;
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
+use probe::{
+    Incoming, NotifyGuard, PauseGuard, PendingFrame, PumpContext, QuotaWait,
+    acquire_quota_with_ping, classify_incoming, is_graceful_read_end, is_multi_fragment, wait_stop,
+};
+pub(crate) use probe::BridgeTiming;
 
 const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// 桥接数据通道单侧静默探活周期：对端超过该时长无任何入站帧时主动发送 WebSocket Ping。
-const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(20);
-/// 连续错失 3 次 Ping 回执（第 4 轮静默，约 60–80 秒，与 `/hub` 控制通道一致）即判定死桥并回收，
-/// 避免移动端短时息屏/切网/弱网抖动被过早误杀。
-const BRIDGE_MAX_MISSED_PONGS: u8 = 3;
-
-struct PauseGuard<'a>(&'a AtomicBool);
-
-impl<'a> PauseGuard<'a> {
-    fn enter(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::Release);
-        Self(flag)
-    }
-}
-
-impl Drop for PauseGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 
 /// 单次桥接结束摘要（仅含脱敏计数与原因，供可观测日志定位断连根因）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,25 +39,6 @@ pub(crate) struct BridgeEnd {
     pub reason: &'static str,
     pub to_link: u64,
     pub to_hub: u64,
-}
-
-#[derive(Clone)]
-pub(crate) struct BridgeTiming {
-    pub(crate) ping_interval: Duration,
-    pub(crate) max_missed_pongs: u8,
-    #[cfg(test)]
-    pub(crate) paused_tick_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-}
-
-impl Default for BridgeTiming {
-    fn default() -> Self {
-        Self {
-            ping_interval: BRIDGE_PING_INTERVAL,
-            max_missed_pongs: BRIDGE_MAX_MISSED_PONGS,
-            #[cfg(test)]
-            paused_tick_tx: None,
-        }
-    }
 }
 
 pub(crate) type WsStream = WebSocketStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>;
@@ -178,6 +150,14 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let hub_seen = AtomicBool::new(false);
     let link_read_paused = AtomicBool::new(false);
     let hub_read_paused = AtomicBool::new(false);
+    let to_hub_writing = AtomicBool::new(false);
+    let to_link_writing = AtomicBool::new(false);
+    let to_hub_multi = AtomicBool::new(false);
+    let to_link_multi = AtomicBool::new(false);
+    let to_hub_done = Notify::new();
+    let to_link_done = Notify::new();
+    let (hub_stop_tx, hub_stop_rx) = watch::channel(false);
+    let (link_stop_tx, link_stop_rx) = watch::channel(false);
     let to_hub = AtomicU64::new(0);
     let to_link = AtomicU64::new(0);
     let to_hub_ctx = PumpContext {
@@ -186,10 +166,17 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         dst_seen: &hub_seen,
         src_read_paused: &link_read_paused,
         dst_read_paused: &hub_read_paused,
+        writing: &to_hub_writing,
+        src_writing_multi: &to_hub_multi,
+        src_writing_done: &to_hub_done,
+        dst_writing_multi: &to_link_multi,
+        dst_writing_done: &to_link_done,
         forwarded_bytes: &to_hub,
         timing: opts.timing.clone(),
         quota: opts.quota.clone(),
         gate_handle: opts.link_gate,
+        shutdown: opts.shutdown.clone(),
+        peer_closed: hub_stop_rx,
     };
     let to_link_ctx = PumpContext {
         direction: "hub→link",
@@ -197,208 +184,71 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         dst_seen: &link_seen,
         src_read_paused: &hub_read_paused,
         dst_read_paused: &link_read_paused,
+        writing: &to_link_writing,
+        src_writing_multi: &to_link_multi,
+        src_writing_done: &to_link_done,
+        dst_writing_multi: &to_hub_multi,
+        dst_writing_done: &to_hub_done,
         forwarded_bytes: &to_link,
         timing: opts.timing,
         quota: opts.quota,
         gate_handle: opts.hub_gate,
+        shutdown: opts.shutdown,
+        peer_closed: link_stop_rx,
     };
-    let shutdown = opts.shutdown;
-    let wait_shutdown = async move {
-        if let Some(mut rx) = shutdown {
-            while !*rx.borrow_and_update() {
-                if rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
+    let (reason, other_reason) = {
+        let to_hub_fut = pump(link_rx, &mut hub_tx, to_hub_ctx);
+        let to_link_fut = pump(hub_rx, &mut link_tx, to_link_ctx);
+        tokio::pin!(to_hub_fut);
+        tokio::pin!(to_link_fut);
+        tokio::select! {
+            r = &mut to_hub_fut => {
+                let drain = is_graceful_read_end(r) || r == "relay_shutdown";
+                let other = if drain {
+                    let _ = link_stop_tx.send(true);
+                    if to_link_writing.load(Ordering::Acquire) || r == "relay_shutdown" {
+                        Some(to_link_fut.as_mut().await)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (r, other)
             }
-        } else {
-            std::future::pending::<()>().await;
+            r = &mut to_link_fut => {
+                let drain = is_graceful_read_end(r) || r == "relay_shutdown";
+                let other = if drain {
+                    let _ = hub_stop_tx.send(true);
+                    if to_hub_writing.load(Ordering::Acquire) || r == "relay_shutdown" {
+                        Some(to_hub_fut.as_mut().await)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (r, other)
+            }
         }
     };
-    let reason = tokio::select! {
-        biased;
-        () = wait_shutdown => "relay_shutdown",
-        r = pump(link_rx, &mut hub_tx, to_hub_ctx) => r,
-        r = pump(hub_rx, &mut link_tx, to_link_ctx) => r,
+    let final_reason = match other_reason {
+        Some(other)
+            if !is_graceful_read_end(other)
+                && other != "relay_shutdown"
+                && other != "peer_closed" =>
+        {
+            other
+        }
+        _ => reason,
     };
-    if is_graceful_read_end(reason) || reason == "relay_shutdown" {
+    if is_graceful_read_end(final_reason) || final_reason == "relay_shutdown" {
         tokio::join!(close_ws(&mut hub_tx, "hub"), close_ws(&mut link_tx, "link"));
     }
     BridgeEnd {
-        reason,
+        reason: final_reason,
         to_link: to_link.load(Ordering::Relaxed),
         to_hub: to_hub.load(Ordering::Relaxed),
-    }
-}
-
-struct PumpContext<'a> {
-    direction: &'static str,
-    src_seen: &'a AtomicBool,
-    dst_seen: &'a AtomicBool,
-    src_read_paused: &'a AtomicBool,
-    dst_read_paused: &'a AtomicBool,
-    forwarded_bytes: &'a AtomicU64,
-    timing: BridgeTiming,
-    quota: InflightQuota,
-    gate_handle: Option<FrameQuotaHandle>,
-}
-
-struct PendingFrame {
-    payload: Bytes,
-    opcode: Data,
-    permit: Option<QuotaPermit>,
-}
-
-enum Incoming {
-    Data(Bytes, Data),
-    Control,
-    End(&'static str),
-}
-
-enum QuotaWait {
-    Acquired(QuotaPermit),
-    Closed(&'static str),
-}
-
-fn is_graceful_read_end(reason: &str) -> bool {
-    matches!(reason, "hub_close" | "link_close" | "hub_eof" | "link_eof")
-}
-
-fn classify_incoming(
-    item: Option<Result<Message, WsError>>,
-    direction: &'static str,
-    src_seen: &AtomicBool,
-) -> Incoming {
-    let to_link = direction == "hub→link";
-    let Some(item) = item else {
-        debug!(direction, "中继对端已断开");
-        return Incoming::End(if to_link { "hub_eof" } else { "link_eof" });
-    };
-    let msg = match item {
-        Ok(msg) => msg,
-        Err(err) => {
-            debug!(direction, error = %err, "中继读取失败");
-            return Incoming::End(if to_link {
-                "hub_read_error"
-            } else {
-                "link_read_error"
-            });
-        }
-    };
-    src_seen.store(true, Ordering::Release);
-    match msg {
-        Message::Binary(data) => Incoming::Data(data, Data::Binary),
-        Message::Text(data) => Incoming::Data(data.into(), Data::Text),
-        Message::Close(frame) => {
-            debug!(direction, code = ?frame.map(|f| f.code), "中继收到对端关闭帧");
-            Incoming::End(if to_link { "hub_close" } else { "link_close" })
-        }
-        // Ping/Pong 只属于当前这条连接，继续读取会驱动协议栈刷出自动回执。
-        _ => Incoming::Control,
-    }
-}
-
-async fn on_ping_tick(
-    writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
-    ctx: &PumpContext<'_>,
-    missed_pongs: &mut u8,
-) -> Option<&'static str> {
-    let direction = ctx.direction;
-    let to_link = direction == "hub→link";
-    if ctx.dst_seen.swap(false, Ordering::AcqRel) {
-        *missed_pongs = 0;
-        return None;
-    }
-    let dst_paused = ctx.dst_read_paused.load(Ordering::Acquire);
-    let src_paused = ctx.src_read_paused.load(Ordering::Acquire);
-    if dst_paused && !src_paused {
-        // 仅单侧受背压暂停读取时免除对端探活误杀；双侧同时暂停时必须恢复探活，防止双黑洞死链永不回收。
-        *missed_pongs = 0;
-        #[cfg(test)]
-        if let Some(notify_tx) = &ctx.timing.paused_tick_tx {
-            let _ = notify_tx.send(());
-        }
-        return None;
-    }
-    if *missed_pongs >= ctx.timing.max_missed_pongs {
-        warn!(
-            direction,
-            missed_pongs = *missed_pongs,
-            "中继桥接对端连续失活，强制关闭死桥"
-        );
-        return Some(if to_link {
-            "link_ping_timeout"
-        } else {
-            "hub_ping_timeout"
-        });
-    }
-    match timeout(
-        WS_WRITE_TIMEOUT,
-        writer.send(Message::Ping(Vec::new().into())),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            *missed_pongs = missed_pongs.saturating_add(1);
-            None
-        }
-        Ok(Err(err)) => {
-            warn!(direction, error = %err, "中继桥接发送探活 Ping 失败");
-            Some(if to_link {
-                "link_ping_error"
-            } else {
-                "hub_ping_error"
-            })
-        }
-        Err(_) => {
-            warn!(direction, "中继桥接发送探活 Ping 超时");
-            Some(if to_link {
-                "link_ping_write_timeout"
-            } else {
-                "hub_ping_write_timeout"
-            })
-        }
-    }
-}
-
-/// 等待全局在途字节配额：期间挂起本侧读并置位 `PauseGuard`，同时继续驱动对端 Ping 探活
-/// 并持续轮询本侧 `reader.next()`（帧级门控已阻断超额数据帧），保证 Link 断开后秒级传播 Close/EOF。
-async fn acquire_quota_with_ping(
-    reader: &mut (impl StreamExt<Item = Result<Message, WsError>> + Unpin),
-    writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
-    ctx: &PumpContext<'_>,
-    ticker: &mut tokio::time::Interval,
-    missed_pongs: &mut u8,
-    pending: &mut Option<PendingFrame>,
-    cost: usize,
-) -> QuotaWait {
-    let _paused = PauseGuard::enter(ctx.src_read_paused);
-    let acquire = ctx.quota.acquire_cost(cost);
-    tokio::pin!(acquire);
-    loop {
-        tokio::select! {
-            biased;
-            _ = ticker.tick() => {
-                if let Some(reason) = on_ping_tick(writer, ctx, missed_pongs).await {
-                    return QuotaWait::Closed(reason);
-                }
-            }
-            permit = &mut acquire => return QuotaWait::Acquired(permit),
-            item = reader.next(), if pending.is_none() => match classify_incoming(item, ctx.direction, ctx.src_seen) {
-                Incoming::Data(p, op) => {
-                    let p_permit = ctx
-                        .gate_handle
-                        .as_ref()
-                        .and_then(FrameQuotaHandle::pop_completed);
-                    *pending = Some(PendingFrame {
-                        payload: p,
-                        opcode: op,
-                        permit: p_permit,
-                    });
-                }
-                Incoming::Control => {}
-                Incoming::End(reason) => return QuotaWait::Closed(reason),
-            }
-        }
     }
 }
 
@@ -407,6 +257,8 @@ async fn pump(
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
     ctx: PumpContext<'_>,
 ) -> &'static str {
+    let mut shutdown = ctx.shutdown.clone();
+    let mut peer_closed = ctx.peer_closed.clone();
     let mut ticker = interval_at(
         Instant::now() + ctx.timing.ping_interval,
         ctx.timing.ping_interval,
@@ -418,10 +270,11 @@ async fn pump(
     let to_link = direction == "hub→link";
 
     loop {
-        // 探活优先于单向洪泛：即便源端持续推流或已有待发消息，对端静默失活也能按期触发 Ping 并及时收尾。
+        // 探活与停机信号优先于单向洪泛；若反向正在直写多片大帧，暂缓读本侧以免过早读入 Close 触发 SendAfterClosing。
         let next_frame = if pending.is_some() {
             tokio::select! {
                 biased;
+                stop = wait_stop(&mut shutdown, &mut peer_closed) => return stop,
                 _ = ticker.tick() => {
                     if let Some(reason) = on_ping_tick(writer, &ctx, &mut missed_pongs).await {
                         return reason;
@@ -430,16 +283,41 @@ async fn pump(
                 }
                 () = std::future::ready(()) => pending.take(),
             }
-        } else {
-            // 即使全局配额暂时归零，空闲桥接仍须持续轮询 reader.next() 以及时传播 Close/EOF 并释放槽位。
+        } else if ctx.dst_writing_multi.load(Ordering::Acquire) {
+            let notified = ctx.dst_writing_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !ctx.dst_writing_multi.load(Ordering::Acquire) {
+                continue;
+            }
             tokio::select! {
                 biased;
+                stop = wait_stop(&mut shutdown, &mut peer_closed) => return stop,
+                _ = ticker.tick() => {
+                    if let Some(reason) = on_ping_tick(writer, &ctx, &mut missed_pongs).await {
+                        return reason;
+                    }
+                }
+                () = &mut notified => {}
+            }
+            continue;
+        } else {
+            let started = ctx.dst_writing_done.notified();
+            tokio::pin!(started);
+            started.as_mut().enable();
+            if ctx.dst_writing_multi.load(Ordering::Acquire) {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                stop = wait_stop(&mut shutdown, &mut peer_closed) => return stop,
                 _ = ticker.tick() => {
                     if let Some(reason) = on_ping_tick(writer, &ctx, &mut missed_pongs).await {
                         return reason;
                     }
                     continue;
                 }
+                () = &mut started => continue,
                 item = reader.next() => match classify_incoming(item, direction, ctx.src_seen) {
                     Incoming::Data(payload, opcode) => {
                         let permit = ctx
@@ -487,21 +365,30 @@ async fn pump(
                 }
             }
         };
+        let _writing_guard = PauseGuard::enter(ctx.writing);
+        let _multi_guard = is_multi_fragment(payload_len)
+            .then(|| NotifyGuard::enter(ctx.src_writing_multi, ctx.src_writing_done));
         let send_fut = send_fragmented(writer, payload, opcode);
         tokio::pin!(send_fut);
+        let mut stop_after_send: Option<&'static str> = None;
 
-        // 分片直写期间按单方向字节上限与全局剩余配额动态决定是否继续监听读端：
-        // 超过单方向反压阈值、已暂存一帧或全局剩余不足单方向预算时提前暂停上游预读，防止内存放大。
+        // 分片直写期间遇停机或对端半关闭时不中途截断多片消息，暂停预读并等待当前 FIN=1 冲刷完成。
         let write_res = loop {
             if pending.is_some()
                 || payload_len >= ctx.quota.dir_limit()
                 || ctx.quota.available() < ctx.quota.dir_limit()
+                || ctx.dst_writing_multi.load(Ordering::Acquire)
             {
                 let _paused = PauseGuard::enter(ctx.src_read_paused);
                 break send_fut.await;
             }
             tokio::select! {
                 res = &mut send_fut => break res,
+                stop = wait_stop(&mut shutdown, &mut peer_closed) => {
+                    stop_after_send = Some(stop);
+                    let _paused = PauseGuard::enter(ctx.src_read_paused);
+                    break send_fut.await;
+                }
                 item = reader.next() => match classify_incoming(item, direction, ctx.src_seen) {
                     Incoming::Data(p, op) => {
                         let p_permit = ctx
@@ -518,31 +405,24 @@ async fn pump(
                     Incoming::Control => {}
                     Incoming::End(reason) => {
                         if is_graceful_read_end(reason) {
-                            // 复用 send_fragmented 自带的进展/总超时，避免 2s 截断尾帧并误发干净 Close。
-                            match send_fut.await {
-                                Ok(()) => {
-                                    ctx.forwarded_bytes.fetch_add(bytes, Ordering::Relaxed);
-                                    return reason;
-                                }
-                                Err(err) => {
-                                    warn!(direction, bytes, error = %err, "优雅关闭前冲刷在途尾帧失败");
-                                    return if to_link {
-                                        "link_write_error"
-                                    } else {
-                                        "hub_write_error"
-                                    };
-                                }
-                            }
+                            stop_after_send = Some(reason);
+                            let _paused = PauseGuard::enter(ctx.src_read_paused);
+                            break send_fut.await;
                         }
                         return reason;
                     }
                 }
             }
         };
+        drop(_multi_guard);
+        drop(_writing_guard);
         drop(inflight_permit);
         match write_res {
             Ok(()) => {
                 ctx.forwarded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                if let Some(reason) = stop_after_send {
+                    return reason;
+                }
             }
             Err(err) => {
                 warn!(direction, bytes, error = %err, "中继转发失败");
