@@ -12,8 +12,8 @@ mod handlers;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use mesh_transport::shared::{
@@ -22,7 +22,7 @@ use mesh_transport::shared::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -51,6 +51,8 @@ const MAX_REQUEST_LINE_CONNS: usize = 256;
 const MAX_HUB_PRE_HANDSHAKE_CONNS: usize = 128;
 const MAX_LINK_PRE_HANDSHAKE_CONNS: usize = 128;
 const MAX_LINK_CONNS: usize = 640;
+/// `/hub` 控制通道与 `/bridge` 数据连接独立限额，避免桥接打满时同 `node_id` Hub 重连自锁 503。
+const MAX_HUB_CONTROL_CONNS: usize = 128;
 const MAX_HUB_BRIDGE_CONNS: usize = 384;
 
 /// 中继运行配置。
@@ -80,12 +82,16 @@ impl Default for PreHandshakeLimits {
 }
 
 struct HubEntry {
+    generation: u64,
+    slot: OwnedSemaphorePermit,
     stop: oneshot::Sender<()>,
     tx: mpsc::Sender<String>,
 }
 
 struct ActiveLink {
     node_id: String,
+    /// 登记该 Link 时所属的 Hub 代际，防止旧 Hub 凭接管前收到的 `conn_id` 劫持流量。
+    hub_gen: u64,
     // 仅待建桥阶段持有发送端；/bridge 只可领取一次。
     waiter: Option<oneshot::Sender<(WsStream, OwnedSemaphorePermit)>>,
     budget: Arc<AtomicUsize>,
@@ -96,12 +102,15 @@ struct RelayState {
     token: Option<String>,
     trusted_proxies: Vec<IpAddr>,
     client_ip_header: ClientIpHeader,
-    hubs: Mutex<HashMap<String, HubEntry>>,
-    active_links: Mutex<HashMap<String, ActiveLink>>,
+    next_hub_gen: AtomicU64,
+    /// 锁顺序铁律：同时需要两把锁时必须先锁 `hubs` 再锁 `active_links`，且严禁跨 `.await` 持锁。
+    hubs: StdMutex<HashMap<String, HubEntry>>,
+    active_links: StdMutex<HashMap<String, ActiveLink>>,
     hub_pre_handshake_slots: Arc<Semaphore>,
     link_pre_handshake_slots: Arc<Semaphore>,
     link_slots: Arc<Semaphore>,
-    hub_slots: Arc<Semaphore>,
+    hub_control_slots: Arc<Semaphore>,
+    bridge_slots: Arc<Semaphore>,
     ip_guard: Arc<IpGuard>,
     inflight_quota: InflightQuota,
     shutdown: watch::Sender<bool>,
@@ -110,13 +119,16 @@ struct RelayState {
 enum Route {
     Hub {
         node_id: String,
+        slot: Option<OwnedSemaphorePermit>,
     },
     Link {
         node_id: String,
         ip_permit: IpConnPermit,
+        slot: OwnedSemaphorePermit,
     },
     Bridge {
         conn_id: String,
+        slot: OwnedSemaphorePermit,
     },
 }
 
@@ -131,16 +143,26 @@ impl RelayState {
             token: config.token.filter(|t| !t.trim().is_empty()),
             trusted_proxies: config.trusted_proxies.into_iter().map(unmap_ipv4).collect(),
             client_ip_header,
-            hubs: Mutex::new(HashMap::new()),
-            active_links: Mutex::new(HashMap::new()),
+            next_hub_gen: AtomicU64::new(1),
+            hubs: StdMutex::new(HashMap::new()),
+            active_links: StdMutex::new(HashMap::new()),
             hub_pre_handshake_slots: Arc::new(Semaphore::new(limits.hub)),
             link_pre_handshake_slots: Arc::new(Semaphore::new(limits.link)),
             link_slots: Arc::new(Semaphore::new(MAX_LINK_CONNS)),
-            hub_slots: Arc::new(Semaphore::new(MAX_HUB_BRIDGE_CONNS)),
+            hub_control_slots: Arc::new(Semaphore::new(MAX_HUB_CONTROL_CONNS)),
+            bridge_slots: Arc::new(Semaphore::new(MAX_HUB_BRIDGE_CONNS)),
             ip_guard: Arc::new(IpGuard::default()),
             inflight_quota: InflightQuota::default(),
             shutdown,
         }
+    }
+
+    fn lock_hubs(&self) -> MutexGuard<'_, HashMap<String, HubEntry>> {
+        self.hubs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_links(&self) -> MutexGuard<'_, HashMap<String, ActiveLink>> {
+        self.active_links.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(test)]
@@ -410,19 +432,30 @@ async fn handle_tcp(
                                 state.ip_guard.record_auth_fail(client_ip);
                                 return Err(err);
                             }
-                            let route = if is_hub_route {
-                                Route::Hub {
-                                    node_id: require_param(&params, "node_id")?,
-                                }
+                            if is_hub_route {
+                                let node_id = require_param(&params, "node_id")?;
+                                let slot = match Arc::clone(&state.hub_control_slots)
+                                    .try_acquire_owned()
+                                {
+                                    Ok(s) => Some(s),
+                                    Err(_) if state.lock_hubs().contains_key(&node_id) => None,
+                                    Err(_) => {
+                                        return Err(http_reply(
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            "hub busy",
+                                        ));
+                                    }
+                                };
+                                Route::Hub { node_id, slot }
                             } else {
-                                Route::Bridge {
-                                    conn_id: require_param(&params, "conn_id")?,
-                                }
-                            };
-                            let slot = Arc::clone(&state.hub_slots)
-                                .try_acquire_owned()
-                                .map_err(|_| http_reply(StatusCode::SERVICE_UNAVAILABLE, "hub busy"))?;
-                            (route, slot)
+                                let conn_id = require_param(&params, "conn_id")?;
+                                let slot = Arc::clone(&state.bridge_slots)
+                                    .try_acquire_owned()
+                                    .map_err(|_| {
+                                        http_reply(StatusCode::SERVICE_UNAVAILABLE, "hub busy")
+                                    })?;
+                                Route::Bridge { conn_id, slot }
+                            }
                         }
                         "/link" => {
                             if req.headers().contains_key(ORIGIN) {
@@ -438,7 +471,11 @@ async fn handle_tcp(
                                 .ip_guard
                                 .try_enter_link(client_ip)
                                 .map_err(|msg| http_reply(StatusCode::TOO_MANY_REQUESTS, msg))?;
-                            (Route::Link { node_id, ip_permit }, slot)
+                            Route::Link {
+                                node_id,
+                                ip_permit,
+                                slot,
+                            }
                         }
                         _ => return Err(http_reply(StatusCode::NOT_FOUND, "not found")),
                     });
@@ -455,22 +492,27 @@ async fn handle_tcp(
     drop(handshake_permit);
     drop(raw_ip_permit);
 
-    let (route, permit) = chosen_route.ok_or("缺少中继路由")?;
+    let route = chosen_route.ok_or("缺少中继路由")?;
     match route {
-        Route::Hub { node_id } => {
+        Route::Hub { node_id, slot } => {
             read_budget.store(usize::MAX, Ordering::Release);
-            handle_hub(ws, node_id, state).await
+            handle_hub(ws, node_id, slot, state).await
         }
-        Route::Link { node_id, ip_permit } => {
-            handle_link(ws, read_budget, ip_permit, node_id, state).await
-        }
-        Route::Bridge { conn_id } => {
+        Route::Link {
+            node_id,
+            ip_permit,
+            slot: _permit,
+        } => handle_link(ws, read_budget, ip_permit, node_id, state).await,
+        Route::Bridge { conn_id, slot } => {
             read_budget.store(usize::MAX, Ordering::Release);
-            handle_bridge(ws, conn_id, state, permit).await
+            handle_bridge(ws, conn_id, state, slot).await
         }
     }
 }
 
+#[cfg(test)]
+#[path = "relay_lifecycle_tests.rs"]
+mod lifecycle_tests;
 #[cfg(test)]
 #[path = "relay_tests.rs"]
 mod tests;

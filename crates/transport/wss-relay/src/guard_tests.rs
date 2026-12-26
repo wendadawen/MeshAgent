@@ -219,3 +219,87 @@ async fn prefixed_stream_releases_prefix_buffer_after_draining() {
     prefixed.read_to_end(&mut rest).await.expect("read tail");
     assert_eq!(&rest, b"tail");
 }
+
+#[test]
+fn forwarded_headers_parse_ports_bracketed_ipv6_and_skip_empty_second_header() {
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let proxy: IpAddr = "10.0.0.2".parse().expect("proxy");
+    let v4_client: IpAddr = "203.0.113.9".parse().expect("v4");
+    let v6_client: IpAddr = "2001:db8::42".parse().expect("v6");
+
+    let xff_v4_port = build_request(&[
+        ("x-forwarded-for", b"203.0.113.9:54321, [::ffff:10.0.0.2]"),
+        ("x-forwarded-for", b"   "),
+    ]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &xff_v4_port,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        v4_client
+    );
+    let xff_v4_port2 = build_request(&[
+        ("x-forwarded-for", b"203.0.113.9:54321"),
+        ("x-forwarded-for", b"   "),
+    ]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &xff_v4_port2,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        v4_client
+    );
+
+    let xff_v6_bracket =
+        build_request(&[("x-forwarded-for", b"[2001:db8::42]:443, 10.0.0.2:8080")]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &xff_v6_bracket,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        v6_client
+    );
+
+    let xff_v6_bare_bracket = build_request(&[("x-forwarded-for", b"[2001:db8::42]")]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &xff_v6_bare_bracket,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        v6_client
+    );
+
+    let real_v6_port = build_request(&[("x-real-ip", b"[2001:db8::42]:9000"), ("x-real-ip", b"")]);
+    assert_eq!(
+        resolve_client_ip(loopback, &real_v6_port, &[proxy], ClientIpHeader::XRealIp),
+        v6_client
+    );
+
+    let real_v4_port = build_request(&[("x-real-ip", b"203.0.113.9:12345")]);
+    assert_eq!(
+        resolve_client_ip(loopback, &real_v4_port, &[proxy], ClientIpHeader::XRealIp),
+        v4_client
+    );
+}
+
+#[test]
+fn unauth_link_cap_allows_eight_way_reconnect_storm() {
+    let guard = Arc::new(IpGuard::default());
+    let ip: IpAddr = "198.51.100.7".parse().expect("ip");
+    let mut permits = Vec::new();
+    for _ in 0..8 {
+        permits.push(guard.try_enter_link(ip).expect("8 路重连风暴不应触发 429"));
+    }
+    while permits.len() < MAX_UNAUTH_LINKS_PER_IP {
+        permits.push(guard.try_enter_link(ip).expect("上限内应允许"));
+    }
+    assert!(guard.try_enter_link(ip).is_err(), "超出上限仍须返回拒绝");
+}

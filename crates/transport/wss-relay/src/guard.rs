@@ -2,14 +2,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use mesh_transport::shared::{normalize_ip, percent_decode, unmap_ipv4};
+use mesh_transport::shared::{is_valid_relay_id, normalize_ip, percent_decode, unmap_ipv4};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -22,8 +22,8 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_TRACKED_IPS: usize = 4096;
 /// 单 IP 同时活跃 `/link` 连接上限（已认证可复用至 32）。
 pub(crate) const MAX_LINK_CONNS_PER_IP: usize = 32;
-/// 单 IP 同时活跃「未解锁（预认证）」`/link` 上限，远小于 Hub 的 `MAX_INFLIGHT_BRIDGES` 防止单 IP 占满建桥槽。
-pub(crate) const MAX_UNAUTH_LINKS_PER_IP: usize = 4;
+/// 单 IP 同时活跃「未解锁（预认证）」`/link` 上限，放宽至 12 以容忍 8 路重连风暴且仍远小于 Hub 建桥并发上限。
+pub(crate) const MAX_UNAUTH_LINKS_PER_IP: usize = 12;
 /// 单非反代 IP 同时在途裸 TCP 预握手上限，防单机占满 `pre_handshake_slots`。
 const MAX_RAW_HANDSHAKES_PER_IP: usize = 16;
 /// 单 IP 每分钟 `/link` 握手请求上限。
@@ -199,10 +199,31 @@ fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpAddr]) -> bool {
     trusted_proxies.iter().any(|&proxy| unmap_ipv4(proxy) == ip)
 }
 
+/// 解析转发头中的客户端 IP，兼容纯 IP、`IPv4:port`、`[IPv6]` 与 `[IPv6]:port` 并归一化 IPv4-mapped IPv6。
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(unmap_ipv4(ip));
+    }
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return Some(unmap_ipv4(sock.ip()));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return inner
+            .parse::<Ipv6Addr>()
+            .ok()
+            .map(|v6| unmap_ipv4(IpAddr::V6(v6)));
+    }
+    None
+}
+
 /// 仅当 TCP 对端属于可信反代且显式指定转发头模式时解析客户端真实 IP。
 ///
 /// - `ClientIpHeader::Peer`（默认）：始终使用 `peer_ip`，防止未显式配置时信任客户端伪造头；
-/// - `ClientIpHeader::XForwardedFor`：逆序遍历所有 `X-Forwarded-For` 头，遇首个非法项立即回退 `peer_ip`，绝不回退 `X-Real-IP`；
+/// - `ClientIpHeader::XForwardedFor`：逆序遍历所有非空 `X-Forwarded-For` 头，遇首个非法项立即回退 `peer_ip`，绝不回退 `X-Real-IP`；
 /// - `ClientIpHeader::XRealIp`：仅读取最后一个 `X-Real-IP` 头，彻底忽略可能被客户端伪造透传的 `X-Forwarded-For`。
 pub(crate) fn resolve_client_ip(
     peer_ip: IpAddr,
@@ -224,8 +245,12 @@ pub(crate) fn resolve_client_ip(
             let xff_headers: Vec<_> = req.headers().get_all("x-forwarded-for").iter().collect();
             for hdr in xff_headers.into_iter().rev() {
                 let lossy = String::from_utf8_lossy(hdr.as_bytes());
+                // 跳过整行为空的附加 XFF 头，但保留非空头内 `, ,` 非法项的严格回退语义。
+                if lossy.trim().is_empty() {
+                    continue;
+                }
                 for raw in lossy.rsplit(',') {
-                    let Ok(ip) = raw.trim().parse::<IpAddr>().map(unmap_ipv4) else {
+                    let Some(ip) = parse_forwarded_ip(raw) else {
                         return peer_ip;
                     };
                     if !ip.is_loopback() && !is_trusted_proxy(ip, trusted_proxies) {
@@ -236,11 +261,17 @@ pub(crate) fn resolve_client_ip(
             peer_ip
         }
         ClientIpHeader::XRealIp => {
-            let Some(hdr) = req.headers().get_all("x-real-ip").iter().next_back() else {
+            let Some(hdr) = req
+                .headers()
+                .get_all("x-real-ip")
+                .iter()
+                .rev()
+                .find(|h| !h.as_bytes().trim_ascii().is_empty())
+            else {
                 return peer_ip;
             };
             let lossy = String::from_utf8_lossy(hdr.as_bytes());
-            let Ok(ip) = lossy.trim().parse::<IpAddr>().map(unmap_ipv4) else {
+            let Some(ip) = parse_forwarded_ip(&lossy) else {
                 return peer_ip;
             };
             if !ip.is_loopback() && !is_trusted_proxy(ip, trusted_proxies) {
@@ -508,9 +539,7 @@ pub(crate) fn require_param(
     key: &str,
 ) -> Result<String, ErrorResponse> {
     match params.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        Some(val) if val.len() <= 128 && val.bytes().all(|b| b.is_ascii_graphic()) => {
-            Ok(val.to_string())
-        }
+        Some(val) if is_valid_relay_id(val) => Ok(val.to_string()),
         _ => Err(http_reply(StatusCode::BAD_REQUEST, "invalid query param")),
     }
 }

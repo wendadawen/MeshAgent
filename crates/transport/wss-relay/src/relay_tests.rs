@@ -153,16 +153,19 @@ async fn immediate_control_write_error_removes_hub_while_reader_is_open() {
     let ws =
         WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Server, None).await;
     let state = Arc::new(RelayState::new(RelayConfig::default()));
-    let control = handle_hub(ws, "hub-fail".into(), Arc::clone(&state));
+    let slot = Arc::clone(&state.hub_control_slots)
+        .try_acquire_owned()
+        .expect("slot");
+    let control = handle_hub(ws, "hub-fail".into(), Some(slot), Arc::clone(&state));
     tokio::pin!(control);
     assert!(futures_util::poll!(&mut control).is_pending());
-    let tx = state.hubs.lock().await["hub-fail"].tx.clone();
+    let tx = state.lock_hubs()["hub-fail"].tx.clone();
     tx.try_send("通知".into()).expect("投递通知");
     tokio::time::timeout(Duration::from_secs(1), control)
         .await
         .expect("即时写错未退出控制循环")
         .expect("控制循环收尾");
-    assert!(!state.hubs.lock().await.contains_key("hub-fail"));
+    assert!(!state.lock_hubs().contains_key("hub-fail"));
 }
 
 #[tokio::test]
@@ -175,15 +178,21 @@ async fn replacement_interrupts_a_blocked_control_write() {
     let (new, _new_peer) = tokio::io::duplex(32);
     let old = WebSocketStream::from_raw_socket(old, Role::Server, None).await;
     let new = WebSocketStream::from_raw_socket(new, Role::Server, None).await;
-    let first = handle_hub(old, "重复节点".into(), Arc::clone(&state));
+    let slot1 = Arc::clone(&state.hub_control_slots)
+        .try_acquire_owned()
+        .expect("slot1");
+    let slot2 = Arc::clone(&state.hub_control_slots)
+        .try_acquire_owned()
+        .expect("slot2");
+    let first = handle_hub(old, "重复节点".into(), Some(slot1), Arc::clone(&state));
     tokio::pin!(first);
     assert!(futures_util::poll!(&mut first).is_pending());
     // 故意保留旧发送端，且让写入卡在满管道上。仅依赖 rx.recv() 返回 None 无法退出。
-    let old_tx = state.hubs.lock().await["重复节点"].tx.clone();
+    let old_tx = state.lock_hubs()["重复节点"].tx.clone();
     old_tx.try_send("a".repeat(128)).expect("通知旧 Hub");
     assert!(futures_util::poll!(&mut first).is_pending());
     assert_eq!(old_tx.capacity(), HUB_NOTICE_QUEUE);
-    let second = handle_hub(new, "重复节点".into(), Arc::clone(&state));
+    let second = handle_hub(new, "重复节点".into(), Some(slot2), Arc::clone(&state));
     tokio::pin!(second);
     assert!(futures_util::poll!(&mut second).is_pending());
     tokio::time::timeout(Duration::from_secs(1), first)
@@ -191,7 +200,7 @@ async fn replacement_interrupts_a_blocked_control_write() {
         .expect("旧控制任务未被中止")
         .expect("旧控制任务退出");
     assert!(old_tx.is_closed());
-    assert!(!state.hubs.lock().await["重复节点"].tx.is_closed());
+    assert!(!state.lock_hubs()["重复节点"].tx.is_closed());
 }
 
 #[tokio::test]

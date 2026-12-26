@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT};
+use mesh_transport::shared::{HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, is_valid_relay_id};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
@@ -25,30 +25,78 @@ pub(super) const HUB_NOTICE_QUEUE: usize = 64;
 const MAX_PENDING_GLOBAL: usize = 256;
 const MAX_PENDING_PER_HUB: usize = 32;
 
-/// 只有限时内写入成功才保留在线状态；即时写错和超时都必须进入同一清理路径。
-async fn control_write<E>(write: impl Future<Output = Result<(), E>>) -> bool {
-    matches!(
-        tokio::time::timeout(WS_WRITE_TIMEOUT, write).await,
-        Ok(Ok(()))
-    )
+/// 只有限时内写入成功且未触发停机才保留在线状态；停机、写错或超时立即进入清理路径。
+pub(super) async fn control_write<E>(
+    write: impl Future<Output = Result<(), E>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown_rx) => false,
+        res = tokio::time::timeout(WS_WRITE_TIMEOUT, write) => matches!(res, Ok(Ok(()))),
+    }
+}
+
+/// 清理指定 Hub 代际下尚未建桥的孤儿 Link：立即释放未认证槽位并唤醒 `wait_for_bridge` 断开连接。
+fn cancel_orphan_pending_links(
+    links: &mut std::collections::HashMap<String, ActiveLink>,
+    node_id: &str,
+    hub_gen: u64,
+) {
+    links.retain(|_, link| {
+        if link.node_id == node_id && link.hub_gen == hub_gen && link.waiter.is_some() {
+            link.unauth.release();
+            let _ = link.waiter.take();
+            return false;
+        }
+        true
+    });
 }
 
 pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
     ws: tokio_tungstenite::WebSocketStream<S>,
     node_id: String,
+    incoming_slot: Option<OwnedSemaphorePermit>,
     state: Arc<RelayState>,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::channel(HUB_NOTICE_QUEUE);
     let owner = tx.downgrade();
     let (stop, replaced) = oneshot::channel();
-    if let Some(old) = state
-        .hubs
-        .lock()
-        .await
-        .insert(node_id.clone(), HubEntry { tx, stop })
-    {
-        let _ = old.stop.send(());
-        warn!(%node_id, "同 node_id 新 Hub 已替换旧控制连接");
+    let generation = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
+    let old_gen = {
+        let mut hubs = state.lock_hubs();
+        let old = hubs.remove(&node_id);
+        let (resolved_slot, prev_gen) = match (incoming_slot, old) {
+            (Some(s), prev) => (
+                s,
+                prev.map(|p| {
+                    let _ = p.stop.send(());
+                    p.generation
+                }),
+            ),
+            (None, Some(prev)) => {
+                let _ = prev.stop.send(());
+                (prev.slot, Some(prev.generation))
+            }
+            (None, None) => return Err("hub busy".to_owned()),
+        };
+        hubs.insert(
+            node_id.clone(),
+            HubEntry {
+                generation,
+                slot: resolved_slot,
+                stop,
+                tx,
+            },
+        );
+        if let Some(old_gen) = prev_gen {
+            let mut links = state.lock_links();
+            cancel_orphan_pending_links(&mut links, &node_id, old_gen);
+        }
+        prev_gen
+    };
+    if let Some(prev_gen) = old_gen {
+        warn!(%node_id, old_gen = prev_gen, new_gen = generation, "同 node_id 新 Hub 已替换旧控制连接");
     }
     info!(%node_id, "Hub 已接入中继");
 
@@ -58,16 +106,27 @@ pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
         _ = replaced => return Ok(()),
         _ = hub_control(ws, &node_id, &state, rx) => {}
     }
-    let mut hubs = state.hubs.lock().await;
+    cleanup_hub_on_exit(&state, &node_id, generation, owner);
+    Ok(())
+}
+
+fn cleanup_hub_on_exit(
+    state: &RelayState,
+    node_id: &str,
+    generation: u64,
+    owner: mpsc::WeakSender<String>,
+) {
+    let mut hubs = state.lock_hubs();
     if let Some(owner) = owner.upgrade()
         && hubs
-            .get(&node_id)
+            .get(node_id)
             .is_some_and(|entry| owner.same_channel(&entry.tx))
     {
-        hubs.remove(&node_id);
+        hubs.remove(node_id);
+        let mut links = state.lock_links();
+        cancel_orphan_pending_links(&mut links, node_id, generation);
         info!(%node_id, "Hub 已断开中继");
     }
-    Ok(())
 }
 
 async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
@@ -90,7 +149,7 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
             }
             maybe_notice = rx.recv() => {
                 let Some(text) = maybe_notice else { break; };
-                if !control_write(ws.send(Message::Text(text.into()))).await {
+                if !control_write(ws.send(Message::Text(text.into())), &mut shutdown_rx).await {
                     break;
                 }
             }
@@ -98,7 +157,7 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                 match incoming {
                     Some(Ok(Message::Ping(_))) => {
                         missed_pongs = 0;
-                        if !control_write(ws.flush()).await {
+                        if !control_write(ws.flush(), &mut shutdown_rx).await {
                             break;
                         }
                     }
@@ -106,8 +165,12 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(Ok(Message::Text(ref t))) => {
                         missed_pongs = 0;
                         if let Ok(HubCommand::Unlock { conn_id }) = serde_json::from_str(t) {
+                            if !is_valid_relay_id(&conn_id) {
+                                warn!(%node_id, conn_id_len = conn_id.len(), "忽略非法 unlock 连接编号");
+                                continue;
+                            }
                             let ok = {
-                                let links = state.active_links.lock().await;
+                                let links = state.lock_links();
                                 if let Some(active) = links.get(&conn_id)
                                     && active.node_id == node_id
                                 {
@@ -120,7 +183,7 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                             };
                             let ack = RelayControlNotice::UnlockAck { conn_id, ok };
                             let Ok(text) = serde_json::to_string(&ack) else { break; };
-                            if !control_write(ws.send(Message::Text(text.into()))).await {
+                            if !control_write(ws.send(Message::Text(text.into())), &mut shutdown_rx).await {
                                 break;
                             }
                         }
@@ -137,7 +200,7 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                     debug!(node_id = %node_id, missed_pongs, "Hub 控制连接连续 Pong 超时，强制踢出死连接");
                     break;
                 }
-                if !control_write(ws.send(Message::Ping(Vec::new().into()))).await {
+                if !control_write(ws.send(Message::Ping(Vec::new().into())), &mut shutdown_rx).await {
                     break;
                 }
                 missed_pongs = missed_pongs.saturating_add(1);
@@ -155,37 +218,37 @@ pub(super) async fn handle_link(
 ) -> Result<(), String> {
     let conn_id = Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    let active = ActiveLink {
-        node_id: node_id.clone(),
-        waiter: Some(tx),
-        budget: link_budget,
-        unauth: ip_permit.unauth_lease(),
-    };
     let mut shutdown_rx = state.shutdown.subscribe();
     let result = async {
         let notice = serde_json::to_string(&RelayControlNotice::Accept {
             conn_id: conn_id.clone(),
         })
         .map_err(|e| format!("序列化通知失败: {e}"))?;
-        // 必须先登记再通知，避免早到的 unlock 丢失。建桥与放行共用同一条连接记录。
+        // 严格按 hubs -> active_links 顺序加锁，原子绑定 Hub 代际、登记待建桥并投递通知。
         {
-            let mut links = state.active_links.lock().await;
+            let hubs = state.lock_hubs();
+            let hub = hubs
+                .get(&node_id)
+                .ok_or_else(|| format!("目标 Hub 未在线: {node_id}"))?;
+            let mut links = state.lock_links();
             let pending = links.values().filter(|entry| entry.waiter.is_some());
             if pending.clone().count() >= MAX_PENDING_GLOBAL
                 || pending.filter(|entry| entry.node_id == node_id).count() >= MAX_PENDING_PER_HUB
             {
                 return Err(format!("待建桥队列已满: {node_id}"));
             }
+            let active = ActiveLink {
+                node_id: node_id.clone(),
+                hub_gen: hub.generation,
+                waiter: Some(tx),
+                budget: link_budget,
+                unauth: ip_permit.unauth_lease(),
+            };
             links.insert(conn_id.clone(), active);
-        }
-        {
-            let hubs = state.hubs.lock().await;
-            let hub = hubs
-                .get(&node_id)
-                .ok_or_else(|| format!("目标 Hub 未在线: {node_id}"))?;
-            hub.tx
-                .try_send(notice)
-                .map_err(|_| format!("Hub 控制通道拥塞或已关闭: {node_id}"))?;
+            if hub.tx.try_send(notice).is_err() {
+                links.remove(&conn_id);
+                return Err(format!("Hub 控制通道拥塞或已关闭: {node_id}"));
+            }
         }
         wait_for_bridge(&mut link_ws, &conn_id, rx, &mut shutdown_rx).await
     }
@@ -204,7 +267,7 @@ pub(super) async fn handle_link(
             )
             .instrument(debug_span!("中继桥接", %node_id, %conn_id))
             .await;
-            state.active_links.lock().await.remove(&conn_id);
+            state.lock_links().remove(&conn_id);
             info!(
                 %node_id,
                 conn = short_id,
@@ -218,7 +281,7 @@ pub(super) async fn handle_link(
         }
         Err(err) => {
             // 失败后立即移除待建桥占位，避免 close_ws 阻塞期间继续占满队列或接受迟到的 /bridge / unlock。
-            state.active_links.lock().await.remove(&conn_id);
+            state.lock_links().remove(&conn_id);
             close_ws(&mut link_ws, "link").await;
             Err(err)
         }
@@ -251,25 +314,35 @@ async fn wait_for_bridge(
     }
 }
 
+pub(super) fn claim_bridge_waiter(
+    state: &RelayState,
+    conn_id: &str,
+) -> Result<oneshot::Sender<(WsStream, OwnedSemaphorePermit)>, String> {
+    let hubs = state.lock_hubs();
+    let mut links = state.lock_links();
+    let Some(link) = links.get_mut(conn_id) else {
+        return Err(format!("桥接编号不存在或已过期: {conn_id}"));
+    };
+    if !hubs
+        .get(&link.node_id)
+        .is_some_and(|entry| entry.generation == link.hub_gen)
+    {
+        return Err(format!("桥接所属 Hub 代际已失效: {conn_id}"));
+    }
+    link.waiter
+        .take()
+        .ok_or_else(|| format!("桥接编号不存在或已过期: {conn_id}"))
+}
+
 pub(super) async fn handle_bridge(
     ws: WsStream,
     conn_id: String,
     state: Arc<RelayState>,
     permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
-    let waiter = state
-        .active_links
-        .lock()
-        .await
-        .get_mut(&conn_id)
-        .and_then(|link| link.waiter.take());
-    match waiter {
-        Some(tx) => {
-            if tx.send((ws, permit)).is_err() {
-                warn!(conn_id = %conn_id, "Link 在桥接完成前已断开");
-            }
-            Ok(())
-        }
-        None => Err(format!("桥接编号不存在或已过期: {conn_id}")),
+    let tx = claim_bridge_waiter(&state, &conn_id)?;
+    if tx.send((ws, permit)).is_err() {
+        warn!(conn_id = %conn_id, "Link 在桥接完成前已断开");
     }
+    Ok(())
 }

@@ -10,6 +10,40 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const MIN_RELAY_TOKEN_LEN: usize = 24;
+const CLI_USAGE: &str = "\
+用法: mesh-wss-relay [选项]
+
+选项:
+  -h, --help     显示本帮助信息并退出
+  -V, --version  显示版本号并退出
+
+环境变量:
+  RELAY_ADDR              监听地址（默认 127.0.0.1:39780）
+  RELAY_TOKEN             Hub 注册口令（至少 24 字节）
+  RELAY_TRUSTED_PROXIES   逗号分隔的可信反向代理 IP 列表
+  RELAY_CLIENT_IP_HEADER  真实 IP 头模式：peer / x-forwarded-for / x-real-ip
+  RELAY_ALLOW_ANONYMOUS   显式设为 1/true 允许本地匿名调试";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run,
+    Help,
+    Version,
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliAction, String> {
+    let mut action = CliAction::Run;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => action = CliAction::Version,
+            other => {
+                return Err(format!("未知参数: {other}\n\n{CLI_USAGE}"));
+            }
+        }
+    }
+    Ok(action)
+}
 
 /// 严格解析逗号分隔的 `RELAY_TRUSTED_PROXIES`，统一做 IPv4-mapped IPv6 归一化；含空项或非法 IP 直接报错。
 fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpAddr>, String> {
@@ -52,6 +86,22 @@ async fn wait_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    match parse_cli_args(env::args().skip(1)) {
+        Ok(CliAction::Run) => {}
+        Ok(CliAction::Help) => {
+            println!("{CLI_USAGE}");
+            return;
+        }
+        Ok(CliAction::Version) => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -176,5 +226,16 @@ mod tests {
                 "必须拒绝非法代理配置: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_cli_args_handles_help_version_and_rejects_unknown_flags() {
+        assert_eq!(parse_cli_args(Vec::<String>::new()), Ok(CliAction::Run));
+        assert_eq!(parse_cli_args(["-h".into()]), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(["--help".into()]), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(["-V".into()]), Ok(CliAction::Version));
+        assert_eq!(parse_cli_args(["--version".into()]), Ok(CliAction::Version));
+        assert!(parse_cli_args(["--definitely-invalid-flag".into()]).is_err());
+        assert!(parse_cli_args(["unexpected-arg".into()]).is_err());
     }
 }
