@@ -35,6 +35,10 @@ impl SessionDriver for GatedQuotaDriver {
         self.invalidations.fetch_add(1, Ordering::SeqCst);
     }
 
+    async fn invalidate_quota_caches(&self) {
+        self.invalidations.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn probe(&self) -> ProviderInfo {
         let seq = self.model_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((entered, release)) = &self.model_gate {
@@ -294,5 +298,153 @@ async fn concurrent_probe_all_does_not_advance_snapshot_seq_or_mask_refresh_chan
     assert!(
         changed,
         "并发 probe_all 不得推进 snapshot_seq 吞掉在途 refresh_all 的变更检测"
+    );
+}
+
+#[tokio::test]
+async fn transient_failure_clears_fresh_at_quota_uses_quota_invalidate_and_ignores_stale_diff() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct SplitInvalidateDriver {
+        model_inval: AtomicUsize,
+        quota_inval: AtomicUsize,
+        model_calls: AtomicUsize,
+        fail_next: std::sync::atomic::AtomicBool,
+        invalidate_gate: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        ver: std::sync::Mutex<String>,
+    }
+
+    #[async_trait]
+    impl SessionDriver for SplitInvalidateDriver {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Agy
+        }
+        fn display_meta(&self) -> (&'static str, &'static str) {
+            ("Agy", "acp")
+        }
+        async fn invalidate_probe_caches(&self) {
+            self.model_inval.fetch_add(1, Ordering::SeqCst);
+            let gate = self.invalidate_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        async fn invalidate_quota_caches(&self) {
+            self.quota_inval.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn probe(&self) -> ProviderInfo {
+            self.model_calls.fetch_add(1, Ordering::SeqCst);
+            let mut info =
+                crate::session_kit::unavailable_provider_info(ProviderKind::Agy, "Agy", "acp");
+            if !self.fail_next.swap(false, Ordering::SeqCst) {
+                info.available = true;
+                info.version = Some(self.ver.lock().unwrap().clone());
+                info.models = vec![test_model_info("m1", "M1")];
+            } else {
+                info.available = true; // 可用但模型为空 = 瞬态失败
+            }
+            info
+        }
+        async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+            ProviderQuotaSnapshot {
+                logged_in: true,
+                ..Default::default()
+            }
+        }
+        async fn open(
+            &self,
+            _spec: SessionLaunchSpec,
+        ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>
+        {
+            Err(ProviderError::Unsupported("test".into()))
+        }
+    }
+
+    let driver = Arc::new(SplitInvalidateDriver {
+        model_inval: AtomicUsize::new(0),
+        quota_inval: AtomicUsize::new(0),
+        model_calls: AtomicUsize::new(0),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+        invalidate_gate: std::sync::Mutex::new(None),
+        ver: std::sync::Mutex::new("v1".into()),
+    });
+    let mut reg = ProviderRegistry::new();
+    reg.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
+    let reg = Arc::new(reg);
+
+    // 1) probe_quotas 只调用 invalidate_quota_caches，绝不调用 invalidate_probe_caches。
+    let _ = reg.probe_quotas(Some(ProviderKind::Agy)).await;
+    assert_eq!(driver.quota_inval.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.model_inval.load(Ordering::SeqCst), 0);
+
+    // 2) 冷启基线带 stale: Some(true) 时，refresh_all 返回相同内容且 stale: None 须报 changed=false。
+    let mut warm_info =
+        crate::session_kit::unavailable_provider_info(ProviderKind::Agy, "Agy", "acp");
+    warm_info.available = true;
+    warm_info.version = Some("v1".into());
+    warm_info.models = vec![test_model_info("m1", "M1")];
+    warm_info.stale = Some(true);
+    reg.state.cache.lock().await.insert(
+        ProviderKind::Agy,
+        CachedProbe {
+            at: None,
+            checked_at: 1000,
+            disk_warm: true,
+            info: warm_info,
+        },
+    );
+    let _ = reg.probe_all().await;
+    let (_, changed_stale_only) = reg.refresh_all().await;
+    assert!(
+        !changed_stale_only,
+        "仅 stale 字段变化不得误报 changed=true"
+    );
+
+    // 3) refresh_all 瞬态失败保旧标 stale 时必须清空新鲜 at，随后 probe_one 触发重试。
+    driver
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (after_fail, _) = reg.refresh_all().await;
+    assert_eq!(after_fail[0].stale, Some(true));
+    assert!(
+        reg.state.cache.lock().await[&ProviderKind::Agy]
+            .at
+            .is_none(),
+        "瞬态失败不得保留新鲜 at 锁死 5 分钟 TTL"
+    );
+    let before_calls = driver.model_calls.load(Ordering::SeqCst);
+    let _ = reg.probe_one(ProviderKind::Agy).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while driver.model_calls.load(Ordering::SeqCst) == before_calls {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("probe_one 必须触发后台自愈重试");
+
+    // 4) 并发 refresh_all 阻塞在 invalidate_probe_caches().await 时，后进入的较新调用须获更高 snapshot_seq。
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *driver.invalidate_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let task_a = tokio::spawn({
+        let reg = Arc::clone(&reg);
+        async move { reg.refresh_all().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("task_a entered invalidate");
+    *driver.ver.lock().unwrap() = "v2".into();
+    let (_, _) = reg.refresh_all().await;
+    *driver.ver.lock().unwrap() = "v3".into();
+    release.notify_waiters();
+    let (res_a, changed_a) = tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("task_a done")
+        .expect("join");
+    assert_eq!(res_a[0].version.as_deref(), Some("v3"));
+    assert!(
+        changed_a,
+        "invalidate 后分配序号的较新航班必须正确上报 changed=true"
     );
 }

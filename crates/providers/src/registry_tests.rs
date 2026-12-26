@@ -362,6 +362,10 @@ impl SessionDriver for PanickingDriver {
         self.invalidated.fetch_add(1, Ordering::SeqCst);
     }
 
+    async fn invalidate_quota_caches(&self) {
+        self.invalidated.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn probe(&self) -> ProviderInfo {
         if self.panic_next_model.swap(false, Ordering::SeqCst) {
             panic!("模拟模型探测任务崩溃");

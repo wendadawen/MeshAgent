@@ -63,9 +63,10 @@ pub(super) fn apply_model_probe(
             info.checked_at = Some(now_ms);
             (info, had_cache)
         }
-        // 超时或 CLI 可用但模型列表瞬态为空：有旧缓存则保旧标 `stale`，绝不抹除有效清单。
+        // 超时或 CLI 可用但模型列表瞬态为空：保旧标 `stale` 并清空新鲜时间戳，允许后续探测自愈重试。
         transient => {
             if let Some(prev) = cache.get_mut(&kind) {
+                prev.at = None;
                 prev.disk_warm = false;
                 prev.info.stale = Some(true);
                 prev.info.checked_at = Some(prev.checked_at);

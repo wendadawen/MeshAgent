@@ -417,8 +417,6 @@ impl ProviderRegistry {
     }
 
     async fn probe_with_policy(&self, force_refresh: bool) -> (Vec<ProviderInfo>, bool) {
-        let snapshot_seq =
-            force_refresh.then(|| self.state.next_snapshot_seq.fetch_add(1, Ordering::SeqCst));
         let cached_hits: HashMap<ProviderKind, (ProviderInfo, bool)> = if force_refresh {
             HashMap::new()
         } else {
@@ -436,6 +434,17 @@ impl ProviderRegistry {
                 .collect()
         };
 
+        if force_refresh {
+            for kind in &self.order {
+                if let Some(driver) = self.drivers.get(kind).cloned() {
+                    driver.invalidate_probe_caches().await;
+                }
+            }
+        }
+        // 须在所有 invalidate_probe_caches().await 之后再分配快照序号，避免并发刷新序号与航班号倒挂。
+        let snapshot_seq =
+            force_refresh.then(|| self.state.next_snapshot_seq.fetch_add(1, Ordering::SeqCst));
+
         let mut tasks = tokio::task::JoinSet::new();
         let mut collected: Vec<(usize, ProviderInfo)> = Vec::with_capacity(self.order.len());
         for (idx, kind) in self.order.iter().enumerate() {
@@ -447,9 +456,6 @@ impl ProviderRegistry {
                 continue;
             }
             if let Some(driver) = self.drivers.get(kind).cloned() {
-                if force_refresh {
-                    driver.invalidate_probe_caches().await;
-                }
                 let (label, protocol) = driver.display_meta();
                 let rx = ensure_model_flight(Arc::clone(&self.state), *kind, driver, force_refresh);
                 let kind = *kind;
@@ -505,6 +511,7 @@ fn strip_checked_at(providers: &[ProviderInfo]) -> Vec<ProviderInfo> {
         .cloned()
         .map(|mut info| {
             info.checked_at = None;
+            info.stale = None;
             info
         })
         .collect()
@@ -560,7 +567,7 @@ fn ensure_quota_flight(
         force_new,
         move |task_state, id| async move {
             if invalidate_caches {
-                driver.invalidate_probe_caches().await;
+                driver.invalidate_quota_caches().await;
             }
             let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
             let mut cache = task_state.quota_cache.lock().await;

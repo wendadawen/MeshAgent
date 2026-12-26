@@ -218,6 +218,8 @@ pub trait SessionDriver: Send + Sync {
     }
     /// 强制刷新前清空驱动私有冷却/节流缓存（如 `agy`），默认无操作。
     async fn invalidate_probe_caches(&self) {}
+    /// 仅清空额度探测缓存而不作废模型探测缓存或失败冷却，默认无操作。
+    async fn invalidate_quota_caches(&self) {}
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
     /// 探测本机该厂商的登录态、套餐与官方剩余额度（各厂商独立封装在各自的 `quota.rs` 中，失败时安全降级）。
