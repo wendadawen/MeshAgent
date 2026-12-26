@@ -426,12 +426,12 @@ jobs:
 
   publish:
     name: 正式发布 Release
-    needs: [prepare, release-macos, release-relay, release-android]
+    needs: [prepare, release-macos, release-wss-relay, release-android]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped') &&
-      (needs.release-relay.result == 'success' || needs.release-relay.result == 'skipped') &&
+      (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
       (needs.release-android.result == 'success' || needs.release-android.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
