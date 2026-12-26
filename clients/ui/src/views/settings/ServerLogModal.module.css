@@ -2,6 +2,7 @@
 
 .logBar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -9,6 +10,8 @@
 }
 
 .logMeta {
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
@@ -16,6 +19,8 @@
 
 .logActs {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }

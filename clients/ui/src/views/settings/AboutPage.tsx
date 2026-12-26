@@ -21,6 +21,7 @@ export function AboutPage() {
   const connection = useMesh((s) => s.connection);
   const supported = useUpdater((s) => s.supported);
   const config = useUpdater((s) => s.config);
+  const checking = useUpdater((s) => s.checking);
   const [customDraft, setCustomDraft] = useState<string | null>(null);
   const [editingCustom, setEditingCustom] = useState(false);
   const customUrl = customDraft ?? config.customUrl;
@@ -74,6 +75,7 @@ export function AboutPage() {
   })();
 
   const busy =
+    checking ||
     update.status === "checking" ||
     update.status === "downloading" ||
     update.status === "installing";
@@ -118,7 +120,7 @@ export function AboutPage() {
               </span>
             ) : (
               <Button size="sm" disabled={busy} onClick={() => void triggerCheckForUpdates()}>
-                {update.status === "checking" ? "检查中…" : "检查更新"}
+                {checking || update.status === "checking" ? "检查中…" : "检查更新"}
               </Button>
             )
           ) : (

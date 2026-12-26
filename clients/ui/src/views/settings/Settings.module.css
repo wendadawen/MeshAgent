@@ -69,7 +69,8 @@
   min-width: 0;
   font-size: var(--fs-ui);
   font-weight: 500;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .hint {

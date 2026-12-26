@@ -27,9 +27,12 @@ export function ServerLogModal(props: {
   const [sizeBytes, setSizeBytes] = useState(0);
   const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const guard = useHubSlotGuard<"log">();
   const initialHubRef = useRef(hubId);
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
 
   useEffect(
     () => () => {
@@ -48,6 +51,7 @@ export function ServerLogModal(props: {
   }, [hubId, online, props.onClose]);
 
   const load = useCallback(async () => {
+    if (!onlineRef.current || useMesh.getState().hubId !== initialHubRef.current) return;
     const alive = guard.begin("log");
     setLoading(true);
     try {
@@ -72,8 +76,9 @@ export function ServerLogModal(props: {
 
   useModalBack(props.onClose);
   useEffect(() => {
+    if (!online || hubId !== initialHubRef.current) return;
     void load();
-  }, [load]);
+  }, [hubId, online, load]);
 
   const filterResult = useMemo(() => filterLogLines(content, filter), [content, filter]);
 
@@ -114,6 +119,7 @@ export function ServerLogModal(props: {
       </div>
       <FilterInput
         className={styles.logFilter}
+        inputRef={filterInputRef}
         value={filter}
         placeholder="筛选日志…"
         ariaLabel="筛选 Hub 服务日志"
