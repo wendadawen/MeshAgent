@@ -24,12 +24,27 @@ export async function writeClipboardText(
     }
   }
   if (typeof document === "undefined" || !document.body) return false;
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const selection = typeof window !== "undefined" ? window.getSelection?.() : null;
+  const savedRanges: Range[] = [];
+  if (selection) {
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      savedRanges.push(selection.getRangeAt(i).cloneRange());
+    }
+  }
   const box = document.createElement("textarea");
   box.value = text;
   box.setAttribute("readonly", "");
   box.style.position = "fixed";
   box.style.opacity = "0";
   box.style.pointerEvents = "none";
+  // 通过 copy 事件直写原始文本，防止 <textarea> 规范化改写 CRLF/CR。
+  const onCopy = (event: ClipboardEvent) => {
+    if (!event.clipboardData) return;
+    event.clipboardData.setData("text/plain", text);
+    event.preventDefault();
+  };
+  document.addEventListener("copy", onCopy, true);
   document.body.appendChild(box);
   try {
     box.focus({ preventScroll: true });
@@ -39,6 +54,20 @@ export async function writeClipboardText(
   } catch {
     return false;
   } finally {
-    document.body.removeChild(box);
+    document.removeEventListener("copy", onCopy, true);
+    if (box.parentNode) box.parentNode.removeChild(box);
+    if (selection) {
+      try {
+        selection.removeAllRanges();
+        for (const range of savedRanges) selection.addRange(range);
+      } catch {
+        // 原选区节点已卸载时忽略
+      }
+    }
+    try {
+      prevActive?.focus({ preventScroll: true });
+    } catch {
+      // 原焦点元素已卸载时忽略
+    }
   }
 }

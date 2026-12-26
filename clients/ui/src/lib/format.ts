@@ -10,11 +10,13 @@ function toValidDate(ts: number): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** 按本地自然日计算相差天数（经 UTC 零点消除夏令时 23/25 小时偏移）。 */
+/** 按本地自然日计算相差天数（经 setUTCFullYear 消除夏令时与公元 0..99 年 1900 偏移）。 */
 function calendarDaysAgo(d: Date, n: Date): number {
-  const utcD = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
-  const utcN = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
-  return Math.round((utcN - utcD) / 86_400_000);
+  const utcD = new Date(0);
+  utcD.setUTCFullYear(d.getFullYear(), d.getMonth(), d.getDate());
+  const utcN = new Date(0);
+  utcN.setUTCFullYear(n.getFullYear(), n.getMonth(), n.getDate());
+  return Math.round((utcN.getTime() - utcD.getTime()) / 86_400_000);
 }
 
 export function clock(ts: number): string {
@@ -26,7 +28,8 @@ export function clock(ts: number): string {
 export function fullTime(ts: number): string {
   const d = toValidDate(ts);
   if (!d) return "—";
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const year = String(d.getFullYear()).padStart(4, "0");
+  return `${year}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 /** 「刚刚 / 3 分钟前 / 2 小时前 / 昨天 19:28 / 4 天前」 */
@@ -40,8 +43,9 @@ export function relAgo(ts: number, now: number): string {
   if (s < 3570) return `${Math.max(1, Math.round(s / 60))} 分钟前`;
   if (s < 86400) return `${Math.max(1, Math.floor(s / 3600))} 小时前`;
   const daysAgo = calendarDaysAgo(d, n);
+  if (daysAgo <= 0) return `${Math.max(1, Math.floor(s / 3600))} 小时前`;
   if (daysAgo === 1) return `昨天 ${clock(ts)}`;
-  return `${Math.max(2, daysAgo)} 天前`;
+  return `${daysAgo} 天前`;
 }
 
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
@@ -90,8 +94,9 @@ export function relShort(ts: number, now: number): string {
   if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
   if (s < 86400) return `${Math.floor(s / 3600)} 小时`;
   const daysAgo = calendarDaysAgo(d, n);
+  if (daysAgo <= 0) return `${Math.max(1, Math.floor(s / 3600))} 小时`;
   if (daysAgo === 1) return "昨天";
-  if (daysAgo < 30) return `${Math.max(2, daysAgo)} 天`;
+  if (daysAgo < 30) return `${daysAgo} 天`;
   return `${Math.floor(daysAgo / 30)} 个月`;
 }
 
@@ -146,6 +151,7 @@ export function compactDuration(ms: number): string {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m${pad2(s % 60)}s`;
   const h = Math.floor(m / 60);
+  if (h >= 24 * 365) return `${Math.floor(h / (24 * 365))}y+`;
   return `${h}h${pad2(m % 60)}m`;
 }
 
@@ -202,14 +208,15 @@ export function tokens(n: number): string {
   if (v < 1000) return String(v);
   // 先按 0.1k 舍入边界判断，避免输出 "1000.0k"。
   if (v < 999_950) return `${(v / 1000).toFixed(1)}k`;
+  if (v >= 1e15) return "≥1P";
   return `${(v / 1e6).toFixed(2).replace(/\.0+$|(\.\d*[1-9])0+$/, "$1")}M`;
 }
 
 /** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */
 export function formatResetIn(resetsAt: number | null, now: number): string | null {
-  if (resetsAt === null || !Number.isFinite(resetsAt) || !Number.isFinite(now)) return null;
+  if (resetsAt === null || !toValidDate(resetsAt) || !toValidDate(now)) return null;
   const diffMs = resetsAt - now;
-  if (!Number.isFinite(diffMs)) return null;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return null;
   if (diffMs <= 60_000) return "即将重置";
   const totalMins = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMins / (60 * 24));
@@ -223,63 +230,76 @@ export function formatResetIn(resetsAt: number | null, now: number): string | nu
 /** 上下文上限「256k / 1M」 */
 export function limit(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n < 1000) return String(Math.round(n));
+  const rounded = Math.round(n);
+  if (rounded < 1000) return String(rounded);
   const k = Math.round(n / 1000);
   return k >= 1000 ? `${Math.round(n / 1e5) / 10}M` : `${k}k`;
 }
 
 export function homePath(path: string): string {
   const norm = path.replace(/\\/g, "/");
-  return norm.replace(/^\/(?:Users|home)\/[^/]+/, "~").replace(/^[A-Za-z]:\/users\/[^/]+/i, "~");
+  return norm
+    .replace(/^\/(?:Users|home)\/(?![.]{1,2}(?:\/|$))[^/]+/, "~")
+    .replace(/^[A-Za-z]:\/users\/(?![.]{1,2}(?:\/|$))[^/]+/i, "~");
 }
 
 /** 长路径只留末尾 n 段：「…/sessions/abc/workspace」 */
 export function tailPath(path: string, n = 2): string {
   const raw = homePath(path);
   if (!raw) return "";
-  const trimmed = raw.replace(/\/+$/, "");
+  const isUnc = raw.startsWith("//");
+  const collapsed = isUnc ? `//${raw.slice(2).replace(/\/+/g, "/")}` : raw.replace(/\/+/g, "/");
+  const trimmed = collapsed.replace(/\/+$/, "");
   const norm = trimmed
-    ? /^[A-Za-z]:$/.test(trimmed) && raw.includes("/")
+    ? /^[A-Za-z]:$/.test(trimmed) && collapsed.includes("/")
       ? `${trimmed}/`
       : trimmed
-    : "/";
+    : isUnc
+      ? "//"
+      : "/";
+  if (n === Number.POSITIVE_INFINITY) return norm;
   const count = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 2;
-  const seg = norm.split("/");
+  const body = isUnc ? norm.slice(2) : norm;
+  const seg = body.split("/");
   return seg.length > count + 1 ? `…/${seg.slice(-count).join("/")}` : norm;
 }
 
 export function baseName(path: string): string {
-  const parts = path.replace(/[/\\]+$/, "").split(/[/\\]/);
-  return parts[parts.length - 1] || path;
+  const trimmed = path.replace(/[/\\]+$/, "");
+  if (!trimmed) return path.includes("\\") ? "\\" : "/";
+  if (/^[A-Za-z]:$/.test(trimmed)) return path.includes("\\") ? `${trimmed}\\` : `${trimmed}/`;
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] || trimmed;
 }
 
 /** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */
 export function formatFileMention(path: string, line?: number, endLine?: number): string {
-  if (!line || !Number.isFinite(line) || line <= 0) return `@${path}`;
-  const start = Math.floor(line);
-  if (endLine && Number.isFinite(endLine) && Math.floor(endLine) > start) {
+  const start = line !== undefined && Number.isFinite(line) ? Math.floor(line) : 0;
+  if (start <= 0) return `@${path}`;
+  if (endLine !== undefined && Number.isFinite(endLine) && Math.floor(endLine) > start) {
     return `@${path}:L${start}-L${Math.floor(endLine)}`;
   }
   return `@${path}:L${start}`;
 }
 
-/** 比较两个语义化版本号（如 `"0.3.3"` 与 `"0.3.2"`，遵循 SemVer 2.0 预发布规则），前者更新返回正数。 */
+const SEMVER_RE =
+  /^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** 比较两个语义化版本号（遵循 SemVer 2.0 规则，BigInt 防精度丢失），前者更新返回正数，非法串返回 NaN。 */
 export function compareSemver(a: string, b: string): number {
   const parse = (raw: string) => {
-    const noBuild = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
-    const dashIdx = noBuild.indexOf("-");
-    const corePart = dashIdx === -1 ? noBuild : noBuild.slice(0, dashIdx);
-    const prePart = dashIdx === -1 ? "" : noBuild.slice(dashIdx + 1);
-    const core = corePart.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    const pre = prePart ? prePart.split(".") : [];
-    return { core, pre };
+    const m = SEMVER_RE.exec(raw.trim());
+    if (!m) return null;
+    return {
+      core: [BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!)] as const,
+      pre: m[4] ? m[4].split(".") : [],
+    };
   };
   const pa = parse(a);
   const pb = parse(b);
-  const len = Math.max(pa.core.length, pb.core.length);
-  for (let i = 0; i < len; i += 1) {
-    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
-    if (diff !== 0) return diff;
+  if (!pa || !pb) return Number.NaN;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i]! !== pb.core[i]!) return pa.core[i]! < pb.core[i]! ? -1 : 1;
   }
   if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
   if (pa.pre.length === 0) return 1;
@@ -293,21 +313,37 @@ export function compareSemver(a: string, b: string): number {
     if (ai === bi) continue;
     const aNum = /^\d+$/.test(ai);
     const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum && bNum) {
+      const ba = BigInt(ai);
+      const bb = BigInt(bi);
+      if (ba !== bb) return ba < bb ? -1 : 1;
+      continue;
+    }
     if (aNum !== bNum) return aNum ? -1 : 1;
     return ai < bi ? -1 : 1;
   }
   return 0;
 }
 
-/** 校验并解析安全的外部 HTTP(S) URL（阻断控制字符、内嵌凭证与空/纯点号非法主机名）。 */
+const UNSAFE_URL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+/** 校验并解析安全的外部 HTTP(S) URL（阻断控制/BiDi 字符、首尾空白控制符、空/实凭证与非法主机名）。 */
 export function parseSafeHttpUrl(raw: string): URL | null {
+  if (!raw || UNSAFE_URL_CHAR_RE.test(raw)) return null;
   const clean = raw.trim();
-  if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return null;
+  if (!clean) return null;
+  const schemeEnd = clean.indexOf("://");
+  if (schemeEnd !== -1) {
+    const after = clean.slice(schemeEnd + 3);
+    const pathIdx = after.search(/[/?#\\]/);
+    const authority = pathIdx === -1 ? after : after.slice(0, pathIdx);
+    if (authority.includes("@")) return null;
+  }
   try {
     const u = new URL(clean);
     if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
-    const host = u.hostname.replace(/\.+$/, "").trim();
+    if (u.hostname.endsWith("..")) return null;
+    const host = u.hostname.replace(/\.$/, "").trim();
     if (!host || host.startsWith(".") || host.includes("..")) return null;
     return u;
   } catch {
@@ -321,8 +357,8 @@ export function formatCacheSummary(
   write: number,
   style: "long" | "short" | "step" = "short",
 ): string | null {
-  const safeRead = Number.isFinite(read) && read > 0 ? read : 0;
-  const safeWrite = Number.isFinite(write) && write > 0 ? write : 0;
+  const safeRead = Number.isFinite(read) && Math.round(read) > 0 ? read : 0;
+  const safeWrite = Number.isFinite(write) && Math.round(write) > 0 ? write : 0;
   if (safeRead <= 0 && safeWrite <= 0) return null;
   const labels =
     style === "long"
@@ -337,19 +373,21 @@ export function formatCacheSummary(
   return `${labels[1]}${tokens(safeWrite)}`;
 }
 
-/** 「v2.4.1」：只取版本号部分。 */
+/** 「v2.4.1」或保留预发布后缀「v1.2.3-beta.1」，非版本号原文返回。 */
 export function version(raw: string | null): string {
   const clean = raw?.trim();
   if (!clean) return "未知版本";
-  const v = clean.match(/\d+(\.\d+)+/)?.[0] ?? clean;
-  return v.startsWith("v") ? v : `v${v}`;
+  const matched = clean.match(/\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?/)?.[0];
+  if (matched) return `v${matched}`;
+  if (/^[vV]\d/.test(clean)) return `v${clean.slice(1)}`;
+  return clean;
 }
 
 /** 格式化文件与日志字节数（B / KB / MB）。 */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes)) return "0 B";
-  const b = Math.max(0, bytes);
-  if (b < 1024) return `${Math.round(b)} B`;
+  const b = Math.round(Math.max(0, bytes));
+  if (b < 1024) return `${b} B`;
   // 先按 0.1 KB 舍入后再判进位，避免出现 "1024.0 KB"。
   const kb = Math.round((b / 1024) * 10) / 10;
   if (kb < 1024) return `${kb.toFixed(1)} KB`;
@@ -362,8 +400,9 @@ export function memorySize(bytes: number | null): string {
   const mb = bytes / (1024 * 1024);
   const roundedMb = Math.round(mb);
   if (roundedMb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-  if (mb >= 1) return `${roundedMb} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  if (kb >= 1024) return `${Math.max(1, roundedMb)} MB`;
+  return `${kb} KB`;
 }
 
 /** 上下文窗口档位展示标签（如 `200k` → `200K`，`1m` → `1M`）。 */
@@ -398,10 +437,10 @@ export const NARROW_MEDIA_QUERY = "(max-width: 959px)";
 
 /** 当前视口是否处于窄屏布局。 */
 export function isNarrowViewport(): boolean {
-  return typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MEDIA_QUERY).matches);
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MEDIA_QUERY)?.matches);
 }
 
-/** 规范化中继地址展示与同步值：去首尾空白、剥离内嵌凭证/查询口令/#fragment 并收掉末尾斜杠。 */
+/** 规范化中继地址展示与同步值：去首尾空白、剥离内嵌凭证/查询口令/#fragment（反斜杠亦终止 authority）并收掉末尾斜杠。 */
 export function normalizeRelayUrl(raw: string | null | undefined): string {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return "";
@@ -410,12 +449,13 @@ export function normalizeRelayUrl(raw: string | null | undefined): string {
   let cleaned = noQueryHash;
   if (schemeEnd !== -1) {
     const afterScheme = schemeEnd + 3;
-    const pathStart = noQueryHash.indexOf("/", afterScheme);
-    const authority =
-      pathStart === -1 ? noQueryHash.slice(afterScheme) : noQueryHash.slice(afterScheme, pathStart);
+    const after = noQueryHash.slice(afterScheme);
+    const pathStart = after.search(/[/\\]/);
+    const authority = pathStart === -1 ? after : after.slice(0, pathStart);
+    if (!authority) return "";
     const atIdx = authority.lastIndexOf("@");
     if (atIdx !== -1) {
-      const rest = pathStart === -1 ? "" : noQueryHash.slice(pathStart);
+      const rest = pathStart === -1 ? "" : after.slice(pathStart);
       cleaned = `${noQueryHash.slice(0, afterScheme)}${authority.slice(atIdx + 1)}${rest}`;
     }
   }
@@ -431,7 +471,7 @@ export function cleanId(value: unknown): string | undefined {
 
 /** Hub 对未命名会话存空标题，界面统一显示占位文字。 */
 export function titleOf(session: Pick<Session, "title"> | null | undefined): string {
-  return session?.title || "新会话";
+  return session?.title?.trim() || "新会话";
 }
 
 export const VENDOR_NAME: Record<ProviderKind, string> = {
@@ -458,7 +498,9 @@ export function idleCountdownText(
   const elapsed = compact ? compactDuration(idleMs) : duration(idleMs);
   const base = compact ? elapsed : `闲置 ${elapsed}`;
   if (!idleMinutes || !Number.isFinite(idleMinutes) || idleMinutes <= 0) return base;
-  const remainRaw = idleMinutes * 60_000 - idleMs;
+  const budgetMs = idleMinutes * 60_000;
+  if (!Number.isFinite(budgetMs)) return base;
+  const remainRaw = budgetMs - idleMs;
   const remainMs = Number.isFinite(remainRaw) ? Math.max(0, remainRaw) : 0;
   if (remainMs === 0) return `${base} · 即将休眠`;
   return compact
@@ -476,7 +518,8 @@ export function modelLabel(
   contextTier?: string | null,
 ): string {
   const parts = [models.find((m) => m.id === id)?.label ?? id];
-  if (contextTier) parts.push(formatContextTier(contextTier));
+  const cleanTier = formatContextTier(contextTier);
+  if (cleanTier) parts.push(cleanTier);
   if (effort) parts.push(effort);
   if (thinking) parts.push("Thinking");
   if (fast) parts.push("Fast");
@@ -487,8 +530,13 @@ export function modelLabel(
 export function describeModel(models: ModelInfo[], raw: string): string {
   const [id = raw, ...rest] = raw.split(" · ");
   const tier = rest.find((p) => /^\d+[km]$/i.test(p)) ?? null;
-  const effort = rest.find((p) => p !== "fast" && p !== "thinking" && p !== tier) ?? null;
-  return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"), tier);
+  const lowerSet = new Set(rest.map((p) => p.toLowerCase()));
+  const effort =
+    rest.find((p) => {
+      const low = p.toLowerCase();
+      return low !== "fast" && low !== "thinking" && p !== tier;
+    }) ?? null;
+  return modelLabel(models, id, effort, lowerSet.has("fast"), lowerSet.has("thinking"), tier);
 }
 
 /** 驱动下发的参数「demo-model-a · 256K · medium · fast」 */

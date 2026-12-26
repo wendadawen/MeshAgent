@@ -16,7 +16,14 @@ export function runWithConcurrency<T>(
   const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 1;
   const count = Math.min(safeLimit, items.length);
   const loop = async () => {
-    while (cursor < items.length && shouldContinue()) {
+    while (cursor < items.length) {
+      let keepGoing = false;
+      try {
+        keepGoing = shouldContinue();
+      } catch {
+        return;
+      }
+      if (!keepGoing) return;
       const item = items[cursor++]!;
       try {
         await worker(item);
