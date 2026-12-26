@@ -133,7 +133,8 @@ describe("P0/P1 对话与浮层核心修复", () => {
       answerGate.resolve(true);
       await Promise.resolve();
     });
-    await waitFor(() => expect(optBtn.disabled).toBe(false));
+    // 本会话决策 RPC 成功后乐观撤出对应卡片（BUG-318），避免按钮重新可点却吞掉重复提交。
+    await waitFor(() => expect(screen.queryByRole("button", { name: "方案A" })).toBeNull());
   });
 
   it("TurnFooter 忽略已取消的审批/提问，并在离线时禁用错误重试", () => {

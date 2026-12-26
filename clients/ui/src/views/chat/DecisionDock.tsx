@@ -14,7 +14,7 @@ import {
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { answer, decide, selectSession } from "../../state/actions";
-import { capabilities } from "../../state/connection";
+import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
 import { loadPending } from "../../state/hubActions";
 import { useQuestionDraft } from "../../state/questionDrafts";
@@ -161,19 +161,28 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
 
   const hasWaitingChild = waitingChildIds.length > 0;
   const [childPending, setChildPending] = useState<PendingItem[]>([]);
-  // 乐观已决集合 + 在途提交锁：拦截弱网下提交成功与事件回推之间的双击，并阻止在途 loadPending 复活已决子会话项。
-  const [optimisticChildResolved, setOptimisticChildResolved] =
+  // 乐观已决集合 + 在途提交锁：统一拦截本会话与子会话提交成功至事件回推间的重复提交，并阻止在途 loadPending 复活已决项。
+  const [optimisticResolved, setOptimisticResolved] =
     useState<ReadonlySet<string>>(EMPTY_STRING_SET);
   const optimisticResolvedRef = useRef<Set<string>>(new Set());
   const submittingKeysRef = useRef<Set<string>>(new Set());
   const refreshKey = `${hubId ?? ""}|${session.id}|${pendingVersion}|${waitingChildIds}`;
 
-  // 切 Hub 或切主会话立即清空旧子会话待决与乐观已决集合，防跨会话残影。
+  const [collapsed, setCollapsed] = useState(false);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const seenKeysRef = useRef<Set<string>>(new Set());
+  const pendingFocusReqRef = useRef<{ sessionId: string | null; requestId: string } | null>(null);
+
+  // 切 Hub 或切主会话立即清空待决、乐观已决与折叠/焦点状态，防跨 Hub 同 ID 误折叠或残影。
   useEffect(() => {
     setChildPending([]);
     optimisticResolvedRef.current.clear();
-    setOptimisticChildResolved(EMPTY_STRING_SET);
+    setOptimisticResolved(EMPTY_STRING_SET);
     submittingKeysRef.current.clear();
+    setCollapsed(false);
+    setActiveKey(null);
+    seenKeysRef.current.clear();
+    pendingFocusReqRef.current = null;
   }, [hubId, session.id]);
 
   // 缓存子会话收到解决事件后，同步剔除本地 childPending 对应项。
@@ -188,13 +197,13 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   const markResolved = useCallback((sid: string, requestId: string, isChildSource: boolean) => {
     const key = `${sid}:${requestId}`;
     optimisticResolvedRef.current.add(key);
+    setOptimisticResolved((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
     if (isChildSource) {
-      setOptimisticChildResolved((prev) => {
-        if (prev.has(key)) return prev;
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
       setChildPending((prev) => {
         const next = prev.filter((it) => !(it.sessionId === sid && it.id === requestId));
         return next.length === prev.length ? prev : next;
@@ -209,6 +218,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       isChildSource: boolean,
       action: () => Promise<boolean>,
     ): Promise<boolean> => {
+      if (useMesh.getState().connection.state !== "connected") return false;
       const key = `${sid}:${requestId}`;
       if (submittingKeysRef.current.has(key) || optimisticResolvedRef.current.has(key)) {
         return false;
@@ -246,19 +256,18 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     }
     const expectedHubId = hubId;
     const expectedSessionId = session.id;
+    const epoch = currentHubEpoch();
     let stale = false;
+    const isCurrent = () =>
+      !stale &&
+      isHubEpoch(epoch) &&
+      scopeRef.current.hubId === expectedHubId &&
+      scopeRef.current.sessionId === expectedSessionId &&
+      useMesh.getState().hubId === expectedHubId &&
+      useMesh.getState().connection.state === "connected";
     loadPending()
       .then((list) => {
-        if (stale) return;
-        const cur = scopeRef.current;
-        if (
-          cur.hubId !== expectedHubId ||
-          cur.sessionId !== expectedSessionId ||
-          useMesh.getState().hubId !== expectedHubId ||
-          useMesh.getState().connection.state !== "connected"
-        ) {
-          return;
-        }
+        if (!isCurrent()) return;
         const titles = childTitleMapRef.current;
         const resolved = optimisticResolvedRef.current;
         setChildPending(
@@ -267,7 +276,10 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
           ),
         );
       })
-      .catch(reportError);
+      .catch((err) => {
+        if (!isCurrent()) return;
+        reportError(err);
+      });
     return () => {
       stale = true;
     };
@@ -279,6 +291,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       const parts = inspectTimelineDecisions(useMesh.getState().timelines[session.id]).pendingParts;
       for (const part of parts) {
         const key = `${session.id}:${part.id}`;
+        if (optimisticResolved.has(key)) continue;
         own.push({
           key,
           sessionId: session.id,
@@ -295,7 +308,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       for (const item of childPending) {
         if (!waitingChildIdSet.has(item.sessionId)) continue;
         const key = `${item.sessionId}:${item.id}`;
-        if (resolvedChildSet.has(key) || optimisticChildResolved.has(key)) continue;
+        if (resolvedChildSet.has(key) || optimisticResolved.has(key)) continue;
         const title = childTitleMap.get(item.sessionId);
         if (!title) continue;
         bubbled.push(pendingItemToDocked(item, title));
@@ -310,16 +323,12 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     childPending,
     waitingChildIdSet,
     resolvedChildSet,
-    optimisticChildResolved,
+    optimisticResolved,
     childTitleMap,
   ]);
 
-  const [collapsed, setCollapsed] = useState(false);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
-  const seenKeysRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef<DockedDecisionItem[]>(items);
   itemsRef.current = items;
-  const pendingFocusReqRef = useRef<string | null>(null);
   const baseId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const altKeyLabel = capabilities().platform === "macos" ? "⌥" : "Alt+";
@@ -327,9 +336,16 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     s.notificationTarget && s.notificationTarget.hubId === s.hubId ? s.notificationTarget : null,
   );
 
-  useEffect(() => {
-    pendingFocusReqRef.current = null;
-  }, [hubId, session.id]);
+  // 锁存首张活跃卡片至 activeKey，防止更早时间戳的子会话待决项异步到达时劫持当前卡片并销毁未保存草稿。
+  useLayoutEffect(() => {
+    if (items.length === 0) {
+      if (activeKey !== null) setActiveKey(null);
+      return;
+    }
+    if (activeKey === null || !items.some((it) => it.key === activeKey)) {
+      setActiveKey(items[0]!.key);
+    }
+  }, [items, activeKey]);
 
   // 出现新的待决请求时自动展开停靠区，避免用户错过新审批/新提问。
   useEffect(() => {
@@ -343,7 +359,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     if (hasNew) setCollapsed(false);
   }, [items]);
 
-  // 在父级 useChatScroll 消费 notificationTarget 之前先行锁存 requestId，待待决列表就绪即展开并切到对应项。
+  // 在父级 useChatScroll 消费 notificationTarget 之前先行锁存 { sessionId, requestId }，待待决列表就绪即展开并切到对应项。
   useLayoutEffect(() => {
     if (
       notificationTarget?.requestId &&
@@ -352,11 +368,23 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
           notificationTarget.sessionId &&
           childTitleMap.has(notificationTarget.sessionId)))
     ) {
-      pendingFocusReqRef.current = notificationTarget.requestId;
+      pendingFocusReqRef.current = {
+        sessionId: notificationTarget.sessionId,
+        requestId: notificationTarget.requestId,
+      };
     }
-    const reqId = pendingFocusReqRef.current;
-    if (!reqId) return;
-    const hit = items.find((it) => it.requestId === reqId);
+    const target = pendingFocusReqRef.current;
+    if (!target) return;
+    // 优先精确匹配 sessionId+requestId（防父子同 ID 误聚焦）；若通知源自当前主会话且无自身同 ID 项，允许命中冒泡子会话卡。
+    const hit =
+      items.find(
+        (it) =>
+          it.requestId === target.requestId &&
+          (!target.sessionId || it.sessionId === target.sessionId),
+      ) ??
+      (!session.parent_id && target.sessionId === session.id
+        ? items.find((it) => it.requestId === target.requestId)
+        : undefined);
     if (!hit) return;
     pendingFocusReqRef.current = null;
     setCollapsed(false);
@@ -371,12 +399,16 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     items,
   ]);
 
-  // 响应消息流内「已停靠在输入舱上方」占位条点击：自动展开停靠区并切到对应请求卡。
+  // 响应消息流内「已停靠在输入舱上方」占位条点击：自动展开停靠区并严格按 sessionId+requestId 切到对应请求卡。
   useEffect(() => {
     const onFocusDecision = (e: Event) => {
-      const reqId = (e as CustomEvent<{ requestId?: string }>).detail?.requestId;
+      const detail = (e as CustomEvent<{ sessionId?: string; requestId?: string }>).detail;
+      const reqId = detail?.requestId;
       if (!reqId) return;
-      const hit = itemsRef.current.find((it) => it.requestId === reqId);
+      const sid = detail?.sessionId ?? null;
+      const hit = itemsRef.current.find(
+        (it) => it.requestId === reqId && (!sid || it.sessionId === sid),
+      );
       if (!hit) return;
       pendingFocusReqRef.current = null;
       setCollapsed(false);
@@ -520,7 +552,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             key={active.key}
             hubId={hubId}
             item={active as DockedDecisionItem & { part: QuestionPart }}
-            enableHotkeys
+            enableHotkeys={connected}
             altKeyLabel={altKeyLabel}
             onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             onCollapse={() => setCollapsed(true)}
