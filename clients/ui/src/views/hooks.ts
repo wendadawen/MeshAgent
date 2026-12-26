@@ -140,6 +140,33 @@ interface SharedClock {
 }
 
 const clocks = new Map<number, SharedClock>();
+let clocksVisListening = false;
+
+function stopClockTimer(clock: SharedClock) {
+  if (clock.timer !== null) {
+    window.clearInterval(clock.timer);
+    clock.timer = null;
+  }
+}
+
+function startClockTimer(ms: number, clock: SharedClock) {
+  if (clock.timer !== null || (typeof document !== "undefined" && document.hidden)) return;
+  clock.timer = window.setInterval(() => {
+    clock.now = Date.now();
+    clock.listeners.forEach((fn) => fn());
+  }, ms);
+}
+
+function onClocksVisibilityChange() {
+  const hidden = typeof document !== "undefined" && document.hidden;
+  const now = hidden ? 0 : Date.now();
+  clocks.forEach((clock, ms) => {
+    if (hidden) return stopClockTimer(clock);
+    clock.now = now;
+    clock.listeners.forEach((fn) => fn());
+    startClockTimer(ms, clock);
+  });
+}
 
 function getSharedClock(ms: number): SharedClock {
   let entry = clocks.get(ms);
@@ -152,27 +179,29 @@ function getSharedClock(ms: number): SharedClock {
 
 const noopSubscribe = () => () => undefined;
 
-/** 共享单例时钟：相同刷新周期的所有组件复用同一个定时器，`ms = null` 时冻结在最近一次时刻而不回跳。 */
+/** 共享单例时钟：相同刷新周期复用定时器，后台隐藏自动暂停，回前台即时追平；`ms = null` 时冻结在最近时刻。 */
 export function useNow(ms: number | null): number {
   const lastNow = useRef(Date.now());
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (ms === null || ms <= 0) return noopSubscribe();
       const clock = getSharedClock(ms);
-      if (clock.timer === null) {
-        clock.now = Date.now();
-        clock.timer = window.setInterval(() => {
-          clock.now = Date.now();
-          clock.listeners.forEach((fn) => fn());
-        }, ms);
-      }
+      if (clock.listeners.size === 0) clock.now = Date.now();
       clock.listeners.add(onStoreChange);
+      startClockTimer(ms, clock);
+      if (!clocksVisListening && typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onClocksVisibilityChange);
+        clocksVisListening = true;
+      }
       return () => {
         clock.listeners.delete(onStoreChange);
-        if (clock.listeners.size === 0 && clock.timer !== null) {
-          window.clearInterval(clock.timer);
-          clock.timer = null;
+        if (clock.listeners.size === 0) {
+          stopClockTimer(clock);
           clocks.delete(ms);
+          if (clocks.size === 0 && clocksVisListening && typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", onClocksVisibilityChange);
+            clocksVisListening = false;
+          }
         }
       };
     },
@@ -209,6 +238,7 @@ export function useScheduledText(
     };
     const refresh = () => {
       clear();
+      if (typeof document !== "undefined" && document.hidden) return;
       const now = Date.now();
       const next = compute(now);
       setText((prev) => (prev === next ? prev : next));
@@ -219,7 +249,8 @@ export function useScheduledText(
     };
     refresh();
     const onVis = () => {
-      if (typeof document === "undefined" || !document.hidden) refresh();
+      if (typeof document !== "undefined" && document.hidden) clear();
+      else refresh();
     };
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -277,6 +308,20 @@ export function useNarrow(): boolean {
 // 异步核查结束时可能已有另一个菜单打开。切到模态操作前先收起旧菜单，
 // 不能仅靠提高遮罩层级，否则菜单仍会抢占键盘和系统返回。
 const openMenus = new Set<() => void>();
+const claimedPopovers = new Set<Element>();
+
+function dismissUnclaimedMenus() {
+  if (typeof document === "undefined") return;
+  for (const el of document.querySelectorAll('[data-mesh-popover][role="menu"]')) {
+    if (claimedPopovers.has(el)) continue;
+    const ev =
+      typeof PointerEvent === "function"
+        ? new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" })
+        : new Event("pointerdown", { bubbles: true });
+    document.documentElement.dispatchEvent(ev);
+    return;
+  }
+}
 
 export function useModalBack(onClose: () => void, open = true) {
   const close = useRef(onClose);
@@ -284,6 +329,7 @@ export function useModalBack(onClose: () => void, open = true) {
   useLayoutEffect(() => {
     if (!open) return;
     for (const dismiss of openMenus) dismiss();
+    dismissUnclaimedMenus();
   }, [open]);
   useEffect(() => {
     if (!open) return;
@@ -294,19 +340,51 @@ export function useModalBack(onClose: () => void, open = true) {
   }, [open]);
 }
 
-/** 点击 ref 之外的区域或触发返回键时关闭（兼容鼠标与触控，同时忽略 Portal 弹层内部点击）。 */
-export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
+/** 点击 ref/所属弹层之外的区域或触发返回键时关闭（捕获阶段监听防外部 stopPropagation 吞事件）。 */
+export function useDismiss(
+  ref: RefObject<HTMLElement | null>,
+  open: boolean,
+  onClose: () => void,
+  contentRef?: RefObject<HTMLElement | null>,
+) {
   // 回调更新不应重新入栈，避免背景弹层因重绘跳到前面。
   const close = useRef(onClose);
   close.current = onClose;
+  const wasOpenRef = useRef(false);
+  const preOpenPopoversRef = useRef<Set<Element>>(new Set());
+  const ownedPopoversRef = useRef<Set<Element>>(new Set());
+  if (open && !wasOpenRef.current) {
+    preOpenPopoversRef.current =
+      typeof document !== "undefined"
+        ? new Set(document.querySelectorAll("[data-mesh-popover]"))
+        : new Set();
+  }
+  wasOpenRef.current = open;
+  useLayoutEffect(() => {
+    if (!open || contentRef) return;
+    const owned = new Set<Element>();
+    for (const el of document.querySelectorAll("[data-mesh-popover]")) {
+      if (!preOpenPopoversRef.current.has(el) && !claimedPopovers.has(el)) {
+        owned.add(el);
+        claimedPopovers.add(el);
+      }
+    }
+    ownedPopoversRef.current = owned;
+    return () => {
+      for (const el of owned) claimedPopovers.delete(el);
+      ownedPopoversRef.current = new Set();
+    };
+  }, [open, contentRef]);
   useEffect(() => {
     if (!open) return;
     const dismiss = () => close.current();
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (ref.current?.contains(target)) return;
-      if (target instanceof Element && target.closest("[data-mesh-popover]")) return;
+      if (ref.current?.contains(target) || contentRef?.current?.contains(target)) return;
+      for (const pop of ownedPopoversRef.current) {
+        if (pop.contains(target)) return;
+      }
       suppressNextClick(e);
       dismiss();
     };
@@ -319,14 +397,14 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
       dismiss();
       return true;
     }, BACK_PRIORITY.overlay);
-    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("pointerdown", onDown, true);
     return () => {
       openMenus.delete(dismiss);
       offEscape();
       offBack();
-      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("pointerdown", onDown, true);
     };
-  }, [ref, open]);
+  }, [ref, open, contentRef]);
 }
 
 function avoidSplitSurrogate(text: string, index: number): number {
