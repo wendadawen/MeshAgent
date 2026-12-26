@@ -28,12 +28,23 @@ const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) struct ManagedBrowser {
     pub(super) port: u16,
     child: Child,
+    /// 记录拉起时的独立进程组 ID（主 PID 退出并被 `try_wait` 回收后，`child.id()` 会变 `None`，需靠此字段清理残余子进程）。
+    pgid: Option<u32>,
+}
+
+impl Drop for ManagedBrowser {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            mesh_execution::kill_process_group_now(pgid);
+        }
+    }
 }
 
 impl ManagedBrowser {
     #[cfg(test)]
     pub(super) fn for_test(port: u16, child: Child) -> Self {
-        Self { port, child }
+        let pgid = child.id();
+        Self { port, child, pgid }
     }
 
     pub(super) fn is_running(&mut self) -> bool {
@@ -41,21 +52,25 @@ impl ManagedBrowser {
     }
 
     pub(super) async fn shutdown(&mut self) -> bool {
-        if !self.is_running() {
-            return true;
+        if self.is_running() {
+            request_browser_close(self.port).await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                mesh_execution::terminate(&mut self.child).await;
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await,
+                    Ok(Ok(_))
+                ) {
+                    return false;
+                }
+            }
         }
-        request_browser_close(self.port).await;
-        if matches!(
-            tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            return true;
+        if let Some(pgid) = self.pgid.take() {
+            mesh_execution::kill_process_group_now(pgid);
         }
-        mesh_execution::terminate(&mut self.child).await;
-        matches!(
-            tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await,
-            Ok(Ok(_))
-        )
+        true
     }
 }
 
@@ -172,7 +187,8 @@ async fn boot_browser_once(bin: &Path, profile_dir: &Path) -> Result<ManagedBrow
             ))));
         }
         if probe_cdp_port(port).await {
-            return Ok(ManagedBrowser { port, child });
+            let pgid = child.id();
+            return Ok(ManagedBrowser { port, child, pgid });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }

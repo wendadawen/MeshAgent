@@ -46,6 +46,14 @@ impl WebFrames {
         }
     }
 
+    /// 弹窗已关闭或顶层导航完成时，撤回本代际尚未下发的过时 `WebDialogOpening` 通知。
+    pub(super) fn clear_dialogs(&self, generation: u64) {
+        let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        inner
+            .control_queue
+            .retain(|(id, ev)| *id != generation || !is_blocking_dialog(ev));
+    }
+
     /// 写入当前代际的最新帧；若覆盖了尚未消费的旧帧，返回其 `frame_id` 以便调用方立即注销在途占位。
     pub(super) fn publish(&self, generation: u64, frame: EventEnvelope) -> Option<u64> {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);

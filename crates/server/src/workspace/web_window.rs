@@ -73,8 +73,54 @@ where
 pub(super) fn history_target_entry(val: &Value, delta: i64) -> Option<i64> {
     let cur = val.pointer("/result/currentIndex")?.as_i64()?;
     let entries = val.pointer("/result/entries")?.as_array()?;
-    let idx = usize::try_from(cur + delta).ok()?;
+    let idx = usize::try_from(cur.checked_add(delta)?).ok()?;
     entries.get(idx)?.get("id")?.as_i64()
+}
+
+/// 批量销毁指定 `BrowserContext` 列表（复用单条浏览器级 CDP WS），返回已确认销毁或已不存在的上下文 ID。
+pub(super) async fn cdp_dispose_browser_contexts(port: u16, context_ids: &[String]) -> Vec<String> {
+    if context_ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(raw_ws) = crate::workspace::web_browser::probe_cdp_browser_ws(port).await else {
+        return Vec::new();
+    };
+    let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws) else {
+        return Vec::new();
+    };
+    let timeout = crate::workspace::web_http::HTTP_TIMEOUT;
+    let Ok(Ok((mut ws, _))) =
+        tokio::time::timeout(timeout, tokio_tungstenite::connect_async(&ws_url)).await
+    else {
+        return Vec::new();
+    };
+    let mut disposed = Vec::with_capacity(context_ids.len());
+    for (idx, ctx_id) in context_ids.iter().enumerate() {
+        let res = cdp_call_once(
+            &mut ws,
+            idx as u64 + 1,
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": ctx_id }),
+            timeout,
+        )
+        .await;
+        match res {
+            Ok(_) => disposed.push(ctx_id.clone()),
+            Err(WorkspaceError::BrowserConnection(msg)) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("failed to find context") || lower.contains("not found") {
+                    disposed.push(ctx_id.clone());
+                } else {
+                    tracing::warn!(port, context_id = %ctx_id, "销毁隔离 BrowserContext 失败: {msg}");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(port, context_id = %ctx_id, "销毁隔离 BrowserContext 失败: {err}");
+            }
+        }
+    }
+    let _ = ws.close(None).await;
+    disposed
 }
 
 /// 探测指定 CDP 页面是否仍具备基本渲染能力（用于区分单页加载慢与整个浏览器失去渲染能力）。
@@ -117,4 +163,19 @@ pub(super) async fn page_renders(ws_url: &str, reset_blank: bool, timeout: Durat
     .ok()
     .flatten()
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_target_entry_handles_i64_overflow_without_panic() {
+        let max_val = json!({"result": {"currentIndex": i64::MAX, "entries": [{"id": 1}]}});
+        assert_eq!(history_target_entry(&max_val, 1), None);
+        let min_val = json!({"result": {"currentIndex": i64::MIN, "entries": [{"id": 1}]}});
+        assert_eq!(history_target_entry(&min_val, -1), None);
+        let ok_val = json!({"result": {"currentIndex": 1, "entries": [{"id": 10}, {"id": 20}]}});
+        assert_eq!(history_target_entry(&ok_val, -1), Some(10));
+    }
 }

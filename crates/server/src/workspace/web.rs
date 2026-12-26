@@ -440,20 +440,30 @@ impl WebPreviewManager {
         let drop_key = tab_key;
 
         tokio::spawn(async move {
-            let exit = run_cdp_loop_with_ctx(
+            let sid_for_err = sid.clone();
+            let tid_for_err = tid.clone();
+            let frames_for_loop = frames.clone();
+            let loop_res = tokio::spawn(run_cdp_loop_with_ctx(
                 ws_stream,
                 ctrl_rx,
-                frames.clone(),
+                frames_for_loop,
                 CdpLoopCtx {
                     generation,
-                    session_id: sid.clone(),
-                    tab_id: tid.clone(),
+                    session_id: sid_for_err,
+                    tab_id: tid_for_err,
                     viewport,
                     interactive: true,
                     target_stream_lease: Some(lease),
                 },
-            )
+            ))
             .await;
+            let exit = match loop_res {
+                Ok(exit) => exit,
+                Err(join_err) => {
+                    tracing::error!(tab_id = %tid, "CDP 实况推流任务异常中止: {join_err}");
+                    CdpLoopExit::Disconnected
+                }
+            };
             {
                 let mut map = tabs.lock().await;
                 if !map

@@ -46,14 +46,17 @@ impl CdpViewport {
         }
     }
 
+    /// 对公开字段做二次边界夹紧，杜绝绕过 `from_request` 构造的超大尺寸或非法 DPR。
+    pub fn clamped(self) -> Self {
+        Self::from_request(self.width, self.height, Some(self.dpr), Some(self.mobile))
+    }
+
     /// 实时推流物理像素上限（控制单帧编码与传输体积，静止后由 WebP 补帧恢复完整视网膜锐度）。
     pub fn screencast_pixels(self) -> (u32, u32) {
-        let scale = u32::from(self.dpr);
-        let pw = self
-            .width
-            .saturating_mul(scale)
-            .clamp(320, MAX_STREAM_WIDTH);
-        let ph = self
+        let vp = self.clamped();
+        let scale = u32::from(vp.dpr);
+        let pw = vp.width.saturating_mul(scale).clamp(320, MAX_STREAM_WIDTH);
+        let ph = vp
             .height
             .saturating_mul(scale)
             .clamp(320, MAX_STREAM_HEIGHT);
@@ -63,6 +66,7 @@ impl CdpViewport {
 
 /// 构造 `Emulation.setDeviceMetricsOverride` 参数（让宿主机 Chrome 按客户端真实宽高自适应重排）。
 pub(super) fn device_metrics_params(vp: CdpViewport) -> Value {
+    let vp = vp.clamped();
     json!({
         "width": vp.width,
         "height": vp.height,
@@ -269,9 +273,11 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
         )],
         WebCdpInputEvent::Key { key } => {
-            let (code, vk, text, modifiers) = map_cdp_key(&key);
+            const MAX_KEY_NAME_CHARS: usize = 64;
+            let bounded: String = key.chars().take(MAX_KEY_NAME_CHARS).collect();
+            let (code, vk, text, modifiers) = map_cdp_key(&bounded);
             key_event_pair(
-                &key,
+                &bounded,
                 &code,
                 vk,
                 (modifiers != 0).then_some(modifiers),
@@ -280,8 +286,10 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             )
         }
         WebCdpInputEvent::Shortcut { key, modifiers } => {
-            let (code, vk, commands) = map_cdp_shortcut(&key, modifiers);
-            key_event_pair(&key, &code, vk, Some(modifiers), None, &commands)
+            const MAX_KEY_NAME_CHARS: usize = 64;
+            let bounded: String = key.chars().take(MAX_KEY_NAME_CHARS).collect();
+            let (code, vk, commands) = map_cdp_shortcut(&bounded, modifiers);
+            key_event_pair(&bounded, &code, vk, Some(modifiers), None, &commands)
         }
         WebCdpInputEvent::Text { text } => {
             const MAX_INSERT_TEXT_CHARS: usize = 16_384;
@@ -373,43 +381,46 @@ fn map_cdp_key(key: &str) -> (String, u32, Option<String>, u8) {
         return (code.to_owned(), vk, text.map(str::to_owned), 0);
     }
     let mut chars = key.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next())
-        && ch.is_ascii_graphic()
-    {
-        if ch.is_ascii_lowercase() {
-            let up = ch.to_ascii_uppercase();
-            return (
-                format!("Key{up}"),
-                u32::from(up as u8),
-                Some(key.to_owned()),
-                0,
-            );
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii_graphic() {
+            if ch.is_ascii_lowercase() {
+                let up = ch.to_ascii_uppercase();
+                return (
+                    format!("Key{up}"),
+                    u32::from(up as u8),
+                    Some(key.to_owned()),
+                    0,
+                );
+            }
+            if ch.is_ascii_uppercase() {
+                return (
+                    format!("Key{ch}"),
+                    u32::from(ch as u8),
+                    Some(key.to_owned()),
+                    8,
+                );
+            }
+            if ch.is_ascii_digit() {
+                return (
+                    format!("Digit{ch}"),
+                    u32::from(ch as u8),
+                    Some(key.to_owned()),
+                    0,
+                );
+            }
+            if let Some((code, vk, shift)) = map_ascii_symbol(ch) {
+                return (
+                    code.to_owned(),
+                    vk,
+                    Some(key.to_owned()),
+                    if shift { 8 } else { 0 },
+                );
+            }
+            return (String::new(), u32::from(ch as u8), Some(key.to_owned()), 0);
         }
-        if ch.is_ascii_uppercase() {
-            return (
-                format!("Key{ch}"),
-                u32::from(ch as u8),
-                Some(key.to_owned()),
-                8,
-            );
+        if !ch.is_control() {
+            return (String::new(), 0, Some(key.to_owned()), 0);
         }
-        if ch.is_ascii_digit() {
-            return (
-                format!("Digit{ch}"),
-                u32::from(ch as u8),
-                Some(key.to_owned()),
-                0,
-            );
-        }
-        if let Some((code, vk, shift)) = map_ascii_symbol(ch) {
-            return (
-                code.to_owned(),
-                vk,
-                Some(key.to_owned()),
-                if shift { 8 } else { 0 },
-            );
-        }
-        return (String::new(), u32::from(ch as u8), Some(key.to_owned()), 0);
     }
     (key.to_owned(), 0, None, 0)
 }
@@ -564,5 +575,22 @@ mod tests {
         assert_eq!(digit[0].1["code"], "Digit7");
         assert_eq!(digit[0].1["windowsVirtualKeyCode"], 55);
         assert_eq!(digit[0].1["text"], "7");
+
+        let cjk = cdp_input_messages(WebCdpInputEvent::Key { key: "中".into() });
+        assert_eq!(cjk[0].1["text"], "中");
+        assert_eq!(cjk[0].1["unmodifiedText"], "中");
+
+        let huge_key = cdp_input_messages(WebCdpInputEvent::Key {
+            key: "x".repeat(500),
+        });
+        assert_eq!(huge_key[0].1["key"].as_str().unwrap().len(), 64);
+        let huge_vp = CdpViewport {
+            width: 100_000,
+            height: 100_000,
+            dpr: 255,
+            mobile: false,
+        };
+        assert_eq!(device_metrics_params(huge_vp)["width"], 1920);
+        assert_eq!(device_metrics_params(huge_vp)["deviceScaleFactor"], 2);
     }
 }

@@ -159,7 +159,7 @@ pub(in crate::workspace) fn parse_select_probe_result(
                     item.get("value").and_then(Value::as_str).unwrap_or(""),
                     MAX_SELECT_TEXT_CHARS,
                 ),
-                index: item.get("index")?.as_u64()? as u32,
+                index: u32::try_from(item.get("index")?.as_u64()?).ok()?,
                 selected: item
                     .get("selected")
                     .and_then(Value::as_bool)
@@ -186,8 +186,10 @@ pub(in crate::workspace) fn parse_select_probe_result(
 
 /// 构造将用户所选索引回填到目标 `<select>` 并派发 `input`/`change` 事件的 JS 表达式。
 pub(in crate::workspace) fn build_apply_select_expr(selector_id: &str, indices: &[u32]) -> String {
-    let sid_json = serde_json::to_string(selector_id).unwrap_or_else(|_| "\"\"".to_owned());
-    let idx_json = serde_json::to_string(indices).unwrap_or_else(|_| "[]".to_owned());
+    let sid_clipped = clip_chars(selector_id, MAX_SELECT_ID_CHARS);
+    let idx_clipped: Vec<u32> = indices.iter().copied().take(MAX_SELECT_OPTIONS).collect();
+    let sid_json = serde_json::to_string(&sid_clipped).unwrap_or_else(|_| "\"\"".to_owned());
+    let idx_json = serde_json::to_string(&idx_clipped).unwrap_or_else(|_| "[]".to_owned());
     format!(
         r#"(() => {{
   const id = {sid_json};
@@ -520,4 +522,42 @@ pub async fn validate_file_input_paths_async(
     })
     .await
     .map_err(|err| WorkspaceError::Io(format!("文件上传路径校验任务异常: {err}")))?
+}
+
+#[cfg(test)]
+mod bug_tests {
+    use super::*;
+
+    #[test]
+    fn select_probe_rejects_overflowing_indices_and_apply_bounds_inputs() {
+        let raw = json!({
+            "result": {
+                "result": {
+                    "value": {
+                        "selector_id": "s1",
+                        "multiple": false,
+                        "options": [
+                            { "label": "wrap-zero", "value": "a", "index": 4294967296u64 },
+                            { "label": "wrap-one", "value": "b", "index": 4294967297u64 },
+                            { "label": "ok", "value": "c", "index": 2u64 }
+                        ]
+                    }
+                }
+            }
+        });
+        let Some(Event::WebSelectMenu { options, .. }) =
+            parse_select_probe_result("t1", 1, 2, &raw)
+        else {
+            panic!("应解析出有效选项");
+        };
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].label, "ok");
+        assert_eq!(options[0].index, 2);
+
+        let huge_id = "x".repeat(500);
+        let huge_idx: Vec<u32> = (0..1000).collect();
+        let expr = build_apply_select_expr(&huge_id, &huge_idx);
+        assert!(!expr.contains(&"x".repeat(129)));
+        assert!(!expr.contains("512"));
+    }
 }

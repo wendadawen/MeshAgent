@@ -105,13 +105,14 @@ struct CdpStreamLoop<S> {
     first_frame_deadline: Instant,
     refine_deadline: Option<Instant>,
     dialog_open: bool,
+    dialog_handled: bool,
     cur_url: String,
 }
 
 impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
     fn new(sink: S, frames: Arc<WebFrames>, ctx: CdpLoopCtx) -> Self {
         let now = Instant::now();
-        let vp = ctx.viewport;
+        let vp = ctx.viewport.clamped();
         let stream_state = FrameStreamState::new(ctx.interactive);
         Self {
             sink,
@@ -140,6 +141,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             first_frame_deadline: now + FIRST_FRAME_STALL_TIMEOUT,
             refine_deadline: None,
             dialog_open: false,
+            dialog_handled: false,
             cur_url: String::new(),
         }
     }
@@ -197,12 +199,28 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
         }
         match val.get("method").and_then(Value::as_str) {
             Some("Page.javascriptDialogOpening") => {
-                self.dialog_open = true;
-                self.refine_deadline = None;
+                // 仅在事件参数合法可解析时才置位 dialog_open，防止畸形事件永久冻结截屏与首帧超时。
+                let parsed = val.get("params").and_then(|p| {
+                    crate::workspace::web_dialog::parse_js_dialog_opening(&self.ctx.tab_id, p)
+                });
+                if let Some(ev) = parsed {
+                    self.dialog_open = true;
+                    self.dialog_handled = false;
+                    self.refine_deadline = None;
+                    if self.ctx.interactive {
+                        self.push_ext_event(ev);
+                    }
+                } else {
+                    tracing::warn!(tab_id = %self.ctx.tab_id, "忽略畸形 Page.javascriptDialogOpening 事件");
+                }
+                return None;
             }
             Some("Page.javascriptDialogClosed") => {
-                if self.dialog_open {
-                    self.dialog_open = false;
+                let was_open = self.dialog_open;
+                self.dialog_open = false;
+                self.dialog_handled = false;
+                self.frames.clear_dialogs(self.ctx.generation);
+                if was_open {
                     let now = Instant::now();
                     if self.last_frame_at.is_none() {
                         self.first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
@@ -233,6 +251,8 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                     .is_none()
                 {
                     self.dialog_open = false;
+                    self.dialog_handled = false;
+                    self.frames.clear_dialogs(self.ctx.generation);
                     self.reset_view_transition(true, false);
                     self.nav_seq += 1;
                     self.cur_url = val
@@ -516,3 +536,7 @@ where
 #[cfg(test)]
 #[path = "web_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "web_bug_tests.rs"]
+mod bug_tests;

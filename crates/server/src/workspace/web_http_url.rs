@@ -90,6 +90,13 @@ fn check_ipv6_host(v6: Ipv6Addr) -> Result<bool, WorkspaceError> {
             "安全限制：禁止访问链路本地地址".into(),
         ));
     }
+    // 拦截 AWS EC2 IPv6 实例元数据段（fd00:ec2::254）。
+    let segs = v6.segments();
+    if segs[0] == 0xfd00 && segs[1] == 0x0ec2 {
+        return Err(WorkspaceError::InvalidPath(
+            "安全限制：禁止访问云元数据地址".into(),
+        ));
+    }
     if v6.is_loopback() || v6.is_unspecified() {
         return Ok(true);
     }
@@ -300,6 +307,9 @@ mod tests {
             "http://[fe80::1]/",
             "http://[fe80::1%25en0]/",
             "http://[febf::1]/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[FD00:EC2::0254]/",
+            "http://[fd00:ec2::254%25eth0]/",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://metadata.google.internal./computeMetadata/v1/",
             "http://sub.metadata.google.internal/",

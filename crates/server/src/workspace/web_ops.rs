@@ -10,9 +10,10 @@ use uuid::Uuid;
 
 use super::{WebPreviewManager, detach_matching, now_millis};
 use crate::workspace::traits::WorkspaceError;
-use crate::workspace::web_browser::cdp_close_tab;
+use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab, probe_cdp_port};
 use crate::workspace::web_http::{cdp_list_targets, validate_target_id};
 use crate::workspace::web_stream::CdpControl;
+use crate::workspace::web_window::cdp_dispose_browser_contexts;
 
 /// 在独立任务中完成带副作用的浏览器生命周期操作，防止 Link 断连取消 RPC Future 时泄漏进程组或留半初始化状态。
 pub(super) async fn run_cancel_safe<T, Fut>(fut: Fut) -> Result<T, WorkspaceError>
@@ -30,6 +31,14 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let _ = tokio::spawn(fut).await;
+}
+
+#[derive(Default)]
+struct TabsCloseOutcome {
+    closed_ids: Vec<String>,
+    all_closed: bool,
+    remaining_empty: bool,
+    browser_gone: bool,
 }
 
 impl WebPreviewManager {
@@ -221,7 +230,7 @@ impl WebPreviewManager {
         if let Some(browser) = guard.as_ref() {
             let port = browser.port;
             let live_opt = cdp_list_targets(port).await.ok();
-            let (other_has_tabs, own_tabs) = {
+            let (other_has_tabs, own_tabs, own_contexts) = {
                 let mut quota = crate::util::lock_unpoisoned(&self.quota);
                 if let Some(live) = live_opt {
                     quota.prune_missing(&live);
@@ -232,17 +241,37 @@ impl WebPreviewManager {
                 } else {
                     Vec::new()
                 };
-                (other, own)
+                let ctxs = if other {
+                    quota.session_context_ids(owner_id)
+                } else {
+                    Vec::new()
+                };
+                (other, own, ctxs)
             };
-            // 其他活跃会话仍持有标签时，仅关闭当前会话自己的全部标签并保留共享浏览器；仅确认关闭成功后再清理账本。
+            // 其他活跃会话仍持有标签时，仅关闭当前会话自己的全部标签并核实真正消失后再清理账本与隔离上下文。
             if other_has_tabs {
-                for tid in own_tabs {
-                    if cdp_close_tab(port, &tid).await.is_ok() {
-                        self.detach_target_streams(&tid).await;
-                        crate::util::lock_unpoisoned(&self.quota).remove_tab(&tid);
+                let outcome = self
+                    .close_and_confirm_tabs(&mut guard, port, &own_tabs)
+                    .await;
+                if outcome.browser_gone {
+                    drop(guard);
+                    self.notify_targets_changed(None);
+                    return Ok(());
+                }
+                for tid in &outcome.closed_ids {
+                    self.detach_target_streams(tid).await;
+                    crate::util::lock_unpoisoned(&self.quota).remove_tab(tid);
+                }
+                if outcome.all_closed && !own_contexts.is_empty() {
+                    let disposed = cdp_dispose_browser_contexts(port, &own_contexts).await;
+                    let mut quota = crate::util::lock_unpoisoned(&self.quota);
+                    for ctx_id in disposed {
+                        quota.remove_browser_context(&ctx_id);
                     }
                 }
-                crate::util::lock_unpoisoned(&self.quota).remove_session_contexts(owner_id);
+                if outcome.remaining_empty {
+                    self.arm_zero_tab_timer();
+                }
                 self.notify_targets_changed_for_owner(owner_id, None);
                 return Ok(());
             }
@@ -289,54 +318,143 @@ impl WebPreviewManager {
         safe_id: &str,
         owner_id: &str,
     ) -> Result<(), WorkspaceError> {
-        let _guard = self.browser.lock().await;
+        let mut guard = self.browser.lock().await;
         self.check_instance(port).await?;
         if !self.is_target_strictly_owned_by(safe_id, owner_id) {
             return Err(WorkspaceError::InvalidPath(
                 "安全限制：无权关闭未归属当前会话的浏览器标签".into(),
             ));
         }
-        cdp_close_tab(port, safe_id).await?;
-        // Chrome `/json/close` 会先返回 "Target is closing" 再异步销毁页面；
-        // 先确认目标真正从 `/json/list` 消失再清理账本与实况流，防止被 beforeunload 弹窗阻拦时遗失账本。
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
-        let mut confirmed_gone = false;
-        let mut remaining_empty = false;
-        loop {
-            match cdp_list_targets(port).await {
-                Ok(live) => {
-                    if !live.iter().any(|t| t.id == safe_id) {
-                        confirmed_gone = true;
-                        let mut quota = crate::util::lock_unpoisoned(&self.quota);
-                        quota.remove_tab(safe_id);
-                        remaining_empty = !quota.has_real_tabs(&live);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(port, target_id = %safe_id, "关页后核实剩余标签失败: {err}");
-                    break;
-                }
+        let close_res = cdp_close_tab(port, safe_id).await;
+        if close_res.is_err() {
+            // 若浏览器进程恰好已随最后标签退出，直接清理流与账本而非误报关页失败。
+            if self.cleanup_if_browser_exited(&mut guard, port).await {
+                drop(guard);
+                self.notify_targets_changed(None);
+                return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            close_res?;
         }
-        if !confirmed_gone {
+        let outcome = self
+            .confirm_tabs_closed(&mut guard, port, &[safe_id.to_owned()])
+            .await;
+        if outcome.browser_gone {
+            drop(guard);
+            self.notify_targets_changed(None);
+            return Ok(());
+        }
+        if !outcome.closed_ids.iter().any(|id| id == safe_id) {
             return Err(WorkspaceError::Io(
                 "标签页未能关闭，请确认页面弹窗后重试".into(),
             ));
         }
+        crate::util::lock_unpoisoned(&self.quota).remove_tab(safe_id);
         self.detach_target_streams(safe_id).await;
         self.notify_targets_changed_for_owner(owner_id, None);
-        if remaining_empty {
+        if outcome.remaining_empty {
             self.arm_zero_tab_timer();
         }
         Ok(())
     }
 
-    /// 会话归档时关闭其持有的全部真实标签页并回收推流（独立任务执行，确认关闭后再清理账本）。
+    async fn cleanup_if_browser_exited(
+        &self,
+        guard: &mut Option<ManagedBrowser>,
+        port: u16,
+    ) -> bool {
+        let proc_exited = guard
+            .as_mut()
+            .is_some_and(|b| b.port == port && !b.is_running());
+        let endpoint_gone = proc_exited || !probe_cdp_port(port).await;
+        if !proc_exited && !endpoint_gone {
+            return false;
+        }
+        if proc_exited {
+            guard.take();
+            self.clear_all_streams().await;
+            let _ = self.monitor.lock().await.take();
+            self.reset_browser_meta();
+            return true;
+        }
+        false
+    }
+
+    async fn confirm_tabs_closed(
+        &self,
+        guard: &mut Option<ManagedBrowser>,
+        port: u16,
+        requested: &[String],
+    ) -> TabsCloseOutcome {
+        let mut outcome = TabsCloseOutcome::default();
+        if requested.is_empty() {
+            outcome.all_closed = true;
+            return outcome;
+        }
+        // Chrome `/json/close` 会先返回 "Target is closing" 再异步销毁页面；
+        // 核实目标真正从 `/json/list` 消失再清理账本，若浏览器随最后标签自动退出则立即全量收尾。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            match cdp_list_targets(port).await {
+                Ok(live) => {
+                    outcome.closed_ids = requested
+                        .iter()
+                        .filter(|id| !live.iter().any(|t| t.id == **id))
+                        .cloned()
+                        .collect();
+                    outcome.all_closed = outcome.closed_ids.len() == requested.len();
+                    if outcome.all_closed || tokio::time::Instant::now() >= deadline {
+                        let mut quota = crate::util::lock_unpoisoned(&self.quota);
+                        for id in &outcome.closed_ids {
+                            quota.remove_tab(id);
+                        }
+                        outcome.remaining_empty = !quota.has_real_tabs(&live);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if self.cleanup_if_browser_exited(guard, port).await {
+                        outcome.browser_gone = true;
+                        outcome.all_closed = true;
+                        outcome.remaining_empty = true;
+                        outcome.closed_ids = requested.to_vec();
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        tracing::warn!(port, "关页后核实剩余标签失败: {err}");
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        outcome
+    }
+
+    async fn close_and_confirm_tabs(
+        &self,
+        guard: &mut Option<ManagedBrowser>,
+        port: u16,
+        target_ids: &[String],
+    ) -> TabsCloseOutcome {
+        let mut sent = Vec::with_capacity(target_ids.len());
+        for tid in target_ids {
+            if cdp_close_tab(port, tid).await.is_ok() {
+                sent.push(tid.clone());
+            } else if self.cleanup_if_browser_exited(guard, port).await {
+                return TabsCloseOutcome {
+                    closed_ids: target_ids.to_vec(),
+                    all_closed: true,
+                    remaining_empty: true,
+                    browser_gone: true,
+                };
+            }
+        }
+        let mut outcome = self.confirm_tabs_closed(guard, port, &sent).await;
+        outcome.all_closed = outcome.all_closed && sent.len() == target_ids.len();
+        outcome
+    }
+
+    /// 会话归档时关闭其持有的全部真实标签页并回收推流（独立任务执行，确认关闭后再清理账本与隔离上下文）。
     pub async fn detach_for_session(&self, session_id: &str) {
         let mgr = self.clone();
         let sid = session_id.to_owned();
@@ -345,31 +463,35 @@ impl WebPreviewManager {
 
     async fn detach_for_session_inner(&self, session_id: &str) {
         self.detach_streams_for_session(session_id).await;
-        let guard = self.browser.lock().await;
-        let owned_tabs = {
-            let mut quota = crate::util::lock_unpoisoned(&self.quota);
-            quota.remove_session_contexts(session_id);
-            quota.session_tab_ids(session_id)
+        let mut guard = self.browser.lock().await;
+        let (owned_tabs, owned_contexts) = {
+            let quota = crate::util::lock_unpoisoned(&self.quota);
+            (
+                quota.session_tab_ids(session_id),
+                quota.session_context_ids(session_id),
+            )
         };
-        if owned_tabs.is_empty() {
-            return;
-        }
         let Some(port) = guard.as_ref().map(|b| b.port) else {
             let _ = crate::util::lock_unpoisoned(&self.quota).take_session_tabs(session_id);
             return;
         };
-        for tid in &owned_tabs {
-            if cdp_close_tab(port, tid).await.is_ok() {
-                crate::util::lock_unpoisoned(&self.quota).remove_tab(tid);
+        let outcome = self
+            .close_and_confirm_tabs(&mut guard, port, &owned_tabs)
+            .await;
+        if outcome.browser_gone {
+            drop(guard);
+            self.notify_targets_changed(None);
+            return;
+        }
+        if outcome.all_closed && !owned_contexts.is_empty() {
+            let disposed = cdp_dispose_browser_contexts(port, &owned_contexts).await;
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            for ctx_id in disposed {
+                quota.remove_browser_context(&ctx_id);
             }
         }
-        if let Ok(live) = cdp_list_targets(port).await {
-            let mut quota = crate::util::lock_unpoisoned(&self.quota);
-            quota.prune_missing(&live);
-            if !quota.has_real_tabs(&live) {
-                drop(quota);
-                self.arm_zero_tab_timer();
-            }
+        if outcome.remaining_empty {
+            self.arm_zero_tab_timer();
         }
     }
 

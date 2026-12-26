@@ -150,10 +150,27 @@ impl SessionTabQuota {
         if self.browser_contexts.len() >= MAX_TRACKED_BROWSER_CONTEXTS
             && !self.browser_contexts.contains_key(context_id)
         {
-            return;
+            // Chrome 侧已创建成功时绝不静默丢弃归属记录（否则会导致新建上下文永久自锁），仅告警提示上层尽快清理。
+            tracing::warn!(
+                count = self.browser_contexts.len(),
+                limit = MAX_TRACKED_BROWSER_CONTEXTS,
+                "隔离 BrowserContext 归属记录超出软上限，仍登记以避免上下文自锁"
+            );
         }
         self.browser_contexts
             .insert(context_id.to_owned(), owner_session_id.to_owned());
+    }
+
+    /// 列出指定根会话当前持有的全部 `browserContextId`（不修改账本，供真实销毁确认后再清理）。
+    pub fn session_context_ids(&self, owner_session_id: &str) -> Vec<String> {
+        if owner_session_id.is_empty() {
+            return Vec::new();
+        }
+        self.browser_contexts
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == owner_session_id)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub fn is_browser_context_owned_by(&self, context_id: &str, owner_session_id: &str) -> bool {
@@ -363,5 +380,24 @@ impl SessionTabQuota {
             }
         }
         to_evict
+    }
+}
+
+#[cfg(test)]
+mod bug_tests {
+    use super::*;
+
+    #[test]
+    fn records_257th_browser_context_instead_of_dropping() {
+        let mut quota = SessionTabQuota::default();
+        for i in 0..=MAX_TRACKED_BROWSER_CONTEXTS {
+            quota.record_browser_context(&format!("ctx-{i}"), "sess-a");
+        }
+        let last = format!("ctx-{MAX_TRACKED_BROWSER_CONTEXTS}");
+        assert!(quota.is_browser_context_owned_by(&last, "sess-a"));
+        assert_eq!(
+            quota.session_context_ids("sess-a").len(),
+            MAX_TRACKED_BROWSER_CONTEXTS + 1
+        );
     }
 }

@@ -110,9 +110,19 @@ impl WebPreviewManager {
                 ));
             }
             let targets = self.activate_browser(port).await?;
+            // 复用处于零标签宽限期尾声的浏览器时续期宽限期，防止刚交付 Ok(port) 即被 Reaper 误杀。
+            if self.zero_tab_since_ms.load(Ordering::Relaxed) > 0 {
+                self.zero_tab_since_ms
+                    .store(now_millis().max(1), Ordering::Relaxed);
+            }
             return Ok(WebBrowserInfo { port, targets });
         }
-        guard.take();
+        let had_old = guard.take().is_some();
+        self.clear_all_streams().await;
+        if had_old {
+            let _ = self.monitor.lock().await.take();
+        }
+        self.reset_browser_meta();
         let launched = launch_managed_browser(&self.data_dir).await?;
         self.activate_fresh_browser(guard, launched).await
     }
@@ -146,14 +156,20 @@ impl WebPreviewManager {
         let endpoint = cdp_browser_endpoint(port).await?;
         let live = cdp_list_targets(port).await?;
         self.last_port.store(port, Ordering::Relaxed);
-        let is_fresh = {
+        let (is_fresh, had_prev) = {
             let mut ep = crate::util::lock_unpoisoned(&self.browser_endpoint);
+            let had_prev = ep.is_some();
             let changed = ep.as_deref() != Some(endpoint.as_str());
             *ep = Some(endpoint.clone());
-            changed
+            (changed, had_prev)
         };
         if is_fresh {
-            crate::util::lock_unpoisoned(&self.quota).mark_boot_blanks(&live);
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            if had_prev {
+                // 浏览器实例端点已切换（例如崩溃重启），先清空旧实例的隔离上下文与标签归属账本。
+                quota.clear();
+            }
+            quota.mark_boot_blanks(&live);
         }
         self.sync_zero_tab_state(&live);
         if let Err(err) = self.ensure_monitor(&endpoint, is_fresh).await {
@@ -452,7 +468,6 @@ impl WebPreviewManager {
         {
             return;
         }
-        self.last_recover_ms.store(now_ms, Ordering::Relaxed);
 
         if let Ok(targets) = cdp_list_targets(port).await {
             if let Some(target) = targets
@@ -491,6 +506,8 @@ impl WebPreviewManager {
         if !self.shutdown_browser_locked(&mut guard, true).await {
             return;
         }
+        // 仅在确认整体渲染失效并实际执行重启时消耗冷却期，避免单页健康探测锁死后续真恢复。
+        self.last_recover_ms.store(now_millis(), Ordering::Relaxed);
         tracing::warn!(port, "已确认托管浏览器渲染故障并正常退出，正在重新拉起");
         let launched = match launch_managed_browser(&self.data_dir).await {
             Ok(launched) => launched,

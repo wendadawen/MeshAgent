@@ -56,6 +56,15 @@ impl TargetStreamLease {
         }
     }
 
+    /// 查询当前租约是否为同 `target_id` 的唯一持有者（不提前释放计数）。
+    pub(super) fn is_only_holder(&self) -> bool {
+        if self.released {
+            return false;
+        }
+        let map = crate::util::lock_unpoisoned(&self.counts);
+        matches!(map.get(&self.target_id), Some(&count) if count == 1)
+    }
+
     /// 释放当前流租约并返回是否已无同 `target_id` 的其他活跃/待附着流。
     pub(super) fn release_and_is_last(&mut self) -> bool {
         if self.released {
@@ -266,6 +275,11 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 accept,
                 prompt_text,
             } => {
+                // 弹窗已关闭或已被响应时丢弃过时指令，防止多 Link 并发误答下一个弹窗。
+                if !self.dialog_open || self.dialog_handled {
+                    return Ok(());
+                }
+                self.dialog_handled = true;
                 self.send_ok(
                     "Page.handleJavaScriptDialog",
                     handle_js_dialog_params(accept, prompt_text.as_deref()),
@@ -294,6 +308,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
                 .await?;
             }
             CdpControl::Resize(next_vp) => {
+                let next_vp = next_vp.clamped();
                 if next_vp == self.vp {
                     return Ok(());
                 }
@@ -453,6 +468,19 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
         true
     }
 
+    pub(super) fn push_ext_event(&self, ev: Event) {
+        // 网页交互事件直接写入本连接私有的 WebFrames 控制队列，彻底杜绝经全局 ephemeral_tx 跨连接串推与 Lagged 丢失。
+        self.frames.push_control(
+            self.ctx.generation,
+            EventEnvelope {
+                seq: 0,
+                ts: Utc::now().timestamp_millis(),
+                session_id: Some(self.ctx.session_id.clone()),
+                event: ev,
+            },
+        );
+    }
+
     pub(super) fn handle_ext_event(&mut self, val: &Value) -> bool {
         if !self.ctx.interactive {
             return false;
@@ -473,16 +501,7 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
             }
         };
         if let Some(ev) = event {
-            // 网页交互事件直接写入本连接私有的 WebFrames 控制队列，彻底杜绝经全局 ephemeral_tx 跨连接串推与 Lagged 丢失。
-            self.frames.push_control(
-                self.ctx.generation,
-                EventEnvelope {
-                    seq: 0,
-                    ts: Utc::now().timestamp_millis(),
-                    session_id: Some(self.ctx.session_id.clone()),
-                    event: ev,
-                },
-            );
+            self.push_ext_event(ev);
             return true;
         }
         false
@@ -490,17 +509,20 @@ impl<S: Sink<Message> + Unpin> CdpStreamLoop<S> {
 
     pub(super) async fn shutdown(mut self) {
         self.pending_evals.clear();
-        // 仅当同 target_id 已无其他活跃/待附着流时才显式停止推流与清视口，避免打断双端或重连新流。
-        let is_last = self
-            .ctx
-            .target_stream_lease
-            .as_mut()
-            .is_none_or(TargetStreamLease::release_and_is_last);
-        if is_last {
+        // 发送清理命令期间保持租约有效，且在 clearDeviceMetricsOverride 前二次核验无新流接管，杜绝 TOCTOU 误清视口。
+        let only_holder = |lease: &Option<TargetStreamLease>| {
+            lease.as_ref().is_none_or(TargetStreamLease::is_only_holder)
+        };
+        if only_holder(&self.ctx.target_stream_lease) {
             let _ = self.send_cmd("Page.stopScreencast", json!({})).await;
-            let _ = self
-                .send_cmd("Emulation.clearDeviceMetricsOverride", json!({}))
-                .await;
+            if only_holder(&self.ctx.target_stream_lease) {
+                let _ = self
+                    .send_cmd("Emulation.clearDeviceMetricsOverride", json!({}))
+                    .await;
+            }
+        }
+        if let Some(mut lease) = self.ctx.target_stream_lease.take() {
+            let _ = lease.release_and_is_last();
         }
     }
 }
@@ -539,13 +561,25 @@ pub(super) fn complete_eval_reply(
 }
 
 pub(super) fn parse_screencast_dims(params: &Value, default_w: u32, default_h: u32) -> (u32, u32) {
-    let w = params
-        .pointer("/metadata/deviceWidth")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_w as u64) as u32;
-    let h = params
-        .pointer("/metadata/deviceHeight")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_h as u64) as u32;
-    (w, h)
+    const MAX_FRAME_DIM: u32 = 16_384;
+    let parse_dim = |ptr: &str, fallback: u32| -> u32 {
+        let raw = params.pointer(ptr).and_then(|v| {
+            if let Some(n) = v.as_u64() {
+                u32::try_from(n).ok()
+            } else if let Some(f) = v.as_f64() {
+                (f.is_finite() && f >= 1.0 && f <= f64::from(MAX_FRAME_DIM))
+                    .then(|| f.round() as u32)
+            } else {
+                None
+            }
+        });
+        match raw.filter(|&n| n > 0 && n <= MAX_FRAME_DIM) {
+            Some(n) => n,
+            None => fallback.clamp(1, MAX_FRAME_DIM),
+        }
+    };
+    (
+        parse_dim("/metadata/deviceWidth", default_w),
+        parse_dim("/metadata/deviceHeight", default_h),
+    )
 }
