@@ -41,7 +41,9 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
       </div>
     );
   }
-  if (turn.parts.at(-1)?.kind === "think") {
+  const tail = turn.parts.at(-1);
+  // 首段独立思考已自带本段计时，避免与页脚整轮计时完全重复；多步回合再思考时在页脚保留整轮累计耗时。
+  if (tail?.kind === "think" && turn.parts.length === 1) {
     return null;
   }
   const waited = turn.parts.reduce(
@@ -51,12 +53,18 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
         : ms,
     0,
   );
+  const thinkingTail = tail?.kind === "think";
+  const elapsed = tick(now - turn.ts - waited);
   return (
     <div className={styles.footWrap}>
       <div className={`${styles.foot} ${styles.footLive}`}>
         <span className={styles.footLiveText}>
-          <Icon name="spin" size={12} spin className={styles.run} />
-          <span className={layout.truncate}>{tick(now - turn.ts - waited)}</span>
+          {thinkingTail ? (
+            <Icon name="clock" size={12} />
+          ) : (
+            <Icon name="spin" size={12} spin className={styles.run} />
+          )}
+          <span className={layout.truncate}>{thinkingTail ? `本轮 ${elapsed}` : elapsed}</span>
         </span>
       </div>
     </div>

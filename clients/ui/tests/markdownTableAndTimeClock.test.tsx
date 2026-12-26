@@ -270,4 +270,104 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
     expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);
   });
+
+  it("多步回合再次进入思考时按当前思考段独立计时，页脚同步展示整轮累计耗时", () => {
+    vi.useFakeTimers();
+    const base = new Date("2026-06-01T10:00:00Z").getTime();
+    vi.setSystemTime(base + 12 * 60_000 + 41_000);
+
+    const session = makeSession({
+      id: "s-think-timer",
+      title: "思考分段计时测试",
+      provider: "agy",
+      model: "gemini-4-neon",
+      thinking: true,
+      status: "running",
+      created_at: base,
+      updated_at: base,
+    });
+
+    // 1) 首段独立思考：只展示本段思考耗时，不渲染重复页脚计时
+    const singleThinkTl = foldEvents(
+      [
+        testEnvelope(1, session.id, { type: "turn_started", turn_id: "t1", kind: "chat" }, base),
+        testEnvelope(
+          2,
+          session.id,
+          { type: "thinking_delta", text: "第一步思考" },
+          base + 12 * 60_000 + 11_000,
+        ),
+      ],
+      EMPTY_TIMELINE,
+    );
+    const singleView = render(
+      <Flow
+        session={session}
+        entries={singleThinkTl.entries}
+        loaded
+        loadingMore={false}
+        range={{ start: 0, end: singleThinkTl.entries.length - 1, topPx: 0, bottomPx: 0 }}
+        topSpacerRef={createRef<HTMLDivElement>()}
+        bottomSpacerRef={createRef<HTMLDivElement>()}
+        active
+      />,
+    );
+    expect(singleView.container.textContent).toContain("思考中");
+    expect(singleView.container.textContent).toContain("0:30");
+    expect(singleView.container.textContent).not.toContain("本轮");
+    singleView.unmount();
+
+    // 2) 多步回合在工具之后再次思考：思考头显示当前段 2:52，页脚显示整轮 12:41
+    const multiStepTl = foldEvents(
+      [
+        testEnvelope(1, session.id, { type: "turn_started", turn_id: "t2", kind: "chat" }, base),
+        testEnvelope(2, session.id, { type: "thinking_delta", text: "首步分析" }, base + 5_000),
+        testEnvelope(
+          3,
+          session.id,
+          { type: "tool_started", call_id: "c1", name: "read_file", input_summary: "a.ts" },
+          base + 60_000,
+        ),
+        testEnvelope(
+          4,
+          session.id,
+          { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" },
+          base + 65_000,
+        ),
+        testEnvelope(
+          5,
+          session.id,
+          { type: "thinking_delta", text: "二次思考开头" },
+          base + 9 * 60_000 + 49_000,
+        ),
+        testEnvelope(
+          6,
+          session.id,
+          { type: "thinking_delta", text: "继续思考" },
+          base + 11 * 60_000,
+        ),
+        testEnvelope(
+          7,
+          session.id,
+          { type: "stream_rollback", channel: "thinking", chars: 2 },
+          base + 11 * 60_000 + 1_000,
+        ),
+      ],
+      EMPTY_TIMELINE,
+    );
+    const multiView = render(
+      <Flow
+        session={session}
+        entries={multiStepTl.entries}
+        loaded
+        loadingMore={false}
+        range={{ start: 0, end: multiStepTl.entries.length - 1, topPx: 0, bottomPx: 0 }}
+        topSpacerRef={createRef<HTMLDivElement>()}
+        bottomSpacerRef={createRef<HTMLDivElement>()}
+        active
+      />,
+    );
+    expect(multiView.container.textContent).toContain("· 2:52");
+    expect(multiView.container.textContent).toContain("本轮 12:41");
+  });
 });

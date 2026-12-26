@@ -349,6 +349,7 @@ function withOpenStream(
       kind,
       text,
       env.seq,
+      env.ts,
       draft.parts,
     );
     draft.parts = parts;

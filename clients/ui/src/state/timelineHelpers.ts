@@ -58,13 +58,22 @@ export function appendStream(
   kind: "text" | "think",
   text: string,
   seq: number,
+  ts: number,
   owned?: Part[],
 ) {
   const last = parts.at(-1);
   const previous = last?.kind === kind ? last : undefined;
   const raw = previous?.text ?? "";
   const combined = raw + text;
-  const part: Part = { kind, id: previous?.id ?? `${kind}${seq}`, text: combined };
+  const part: Part =
+    kind === "think"
+      ? {
+          kind,
+          id: previous?.id ?? `${kind}${seq}`,
+          text: combined,
+          ts: previous?.kind === "think" ? previous.ts : ts,
+        }
+      : { kind, id: previous?.id ?? `${kind}${seq}`, text: combined };
   const next = parts === owned ? parts : parts.slice();
   if (previous) next[next.length - 1] = part;
   else next.push(part);
@@ -173,7 +182,7 @@ function rollbackParts(
     const { text, trimmed } = trimTrailingChars(last.text, remaining);
     remaining -= trimmed;
     if (text.length === 0) next.pop();
-    else next[next.length - 1] = { kind: last.kind, id: last.id, text };
+    else next[next.length - 1] = { ...last, text };
   }
   return { parts: next, remaining };
 }

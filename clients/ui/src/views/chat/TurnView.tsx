@@ -108,16 +108,6 @@ export const TurnView = memo(function TurnView(props: {
   );
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
-  const waitedMs = live
-    ? turn.parts.reduce(
-        (ms, p) =>
-          (p.kind === "approval" || p.kind === "question") && p.resolvedAt
-            ? ms + p.resolvedAt - p.ts
-            : ms,
-        0,
-      )
-    : 0;
-  const liveStartTs = live ? turn.ts + waitedMs : undefined;
   const [expanded, setExpanded] = useState(false);
   const stepsScrollRef = useRef<HTMLDivElement>(null);
   const [stepsFade, setStepsFade] = useState<FadeState>("none");
@@ -246,7 +236,6 @@ export const TurnView = memo(function TurnView(props: {
               isChild={isChild}
               part={block.part}
               live={live && block.isTail}
-              startTs={live && block.isTail ? liveStartTs : undefined}
               active={props.active}
             />
           </div>
@@ -307,7 +296,6 @@ const PartView = memo(function PartView(props: {
   isChild: boolean;
   part: Part;
   live: boolean;
-  startTs?: number;
   active?: boolean;
 }) {
   const { part, sessionId, isChild } = props;
@@ -319,7 +307,7 @@ const PartView = memo(function PartView(props: {
         <Thinking
           text={part.text}
           live={props.live}
-          startTs={props.startTs}
+          startTs={props.live ? part.ts : undefined}
           active={props.active}
         />
       );

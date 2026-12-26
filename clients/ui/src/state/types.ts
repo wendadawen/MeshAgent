@@ -88,7 +88,7 @@ export interface QuestionPart {
 
 export type Part =
   | { kind: "steer"; id: string; text: string; images: ImageAttachment[]; ts: number }
-  | { kind: "think"; id: string; text: string }
+  | { kind: "think"; id: string; text: string; ts: number }
   | { kind: "text"; id: string; text: string }
   | ToolPart
   | ApprovalPart
