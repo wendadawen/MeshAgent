@@ -1,12 +1,27 @@
 // 验证 Android 清单、Gradle 补丁、自动源码扫描复制与原生源码关键不变量。
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { applyAndroidPatches, patchBuildGradleKts, patchManifestXml } from "./patch-android-manifest.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  applyAndroidPatches,
+  isCliEntrypoint,
+  patchBuildGradleKts,
+  patchManifestXml,
+} from "./patch-android-manifest.mjs";
 
 const ANDROID_SRC_DIR = fileURLToPath(
   new URL("../android-src", import.meta.url),
@@ -90,15 +105,9 @@ test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 
   assert.match(once, /android\.permission\.ACCESS_NETWORK_STATE/);
   assert.match(once, /android\.permission\.CAMERA/);
   assert.match(once, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
-  assert.match(
-    once,
-    /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/,
-  );
+  assert.match(once, /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/);
   assert.match(once, /android\.permission\.POST_NOTIFICATIONS/);
-  assert.match(
-    once,
-    /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/,
-  );
+  assert.match(once, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
   assert.match(once, /android:allowBackup="false"/);
   assert.match(once, /android:fullBackupContent="false"/);
   assert.equal(once.match(/android:allowBackup=/g)?.length, 1);
@@ -158,35 +167,68 @@ test("patchBuildGradleKts 注入去重复 Rust 编译、跳过 lintVital 与按�
   assert.equal(normalizedCrlf.match(/^\/\/ MESHAGENT_SKIP_DUP_RUST_END\r?$/gm)?.length, 1);
 });
 
-test("关键正则或标记失配时 patchManifestXml 与 patchBuildGradleKts 立即 fail-fast 抛错", () => {
+test("patchManifestXml 跳过 XML 注释、兼容单引号与无空格自闭合且支持软链 CLI 入口", () => {
+  const commented = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 旧配置示例 <application android:allowBackup="true"><uses-permission android:name="android.permission.CAMERA" /><activity android:name=".MainActivity" /></application> -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name = 'android.permission.CAMERA'/>
+    <application android:label='android:allowBackup="true"' android:allowBackup = 'true'>
+        <activity android:name = '.MainActivity' android:launchMode='standard' android:windowSoftInputMode = 'stateHidden' />
+    </application>
+</manifest>`;
+  const patched = patchManifestXml(commented);
+  // 注释保持原样，权限与属性必须注入真实标签而非注释内部。
+  assert.match(patched, /<!-- 旧配置示例 <application android:allowBackup="true"><uses-permission android:name="android\.permission\.CAMERA" \/><activity android:name="\.MainActivity" \/><\/application> -->/);
+  const noComment = patched.replace(/<!--[\s\S]*?-->/g, "");
+  assert.equal(noComment.match(/android\.permission\.INTERNET/g)?.length, 1);
+  assert.equal(noComment.match(/android\.permission\.CAMERA/g)?.length, 1);
+  assert.equal(noComment.match(/android\.permission\.POST_NOTIFICATIONS/g)?.length, 1);
+  assert.equal(noComment.match(/android:allowBackup="false"/g)?.length, 1);
+  assert.doesNotMatch(noComment, /android:allowBackup\s*=\s*'true'/);
+  assert.match(noComment, /android:label='android:allowBackup="true"'/);
+  assert.equal(noComment.match(/android:launchMode="singleTop"/g)?.length, 1);
+  assert.equal(noComment.match(/android:windowSoftInputMode="adjustResize"/g)?.length, 1);
+  assert.match(noComment, /android:name="\.ApkUpdateFileProvider"/);
+  assert.match(noComment, /android:name="\.KeepAliveService"/);
+  assert.equal(patchManifestXml(patched), patched);
+
+  // 仅注释里出现 <application> 时必须 fail-fast 抛错。
   assert.throws(
-    () => patchManifestXml("<manifest></manifest>"),
+    () => patchManifestXml(`<manifest><!-- <application></application> --></manifest>`),
     /缺少 <application> 标签/,
   );
+
+  // 软链路径调用 CLI 入口不得静默空转。
+  const scriptPath = fileURLToPath(new URL("./patch-android-manifest.mjs", import.meta.url));
+  withTempDir((dir) => {
+    const linkPath = path.join(dir, "patch-link.mjs");
+    symlinkSync(scriptPath, linkPath);
+    assert.equal(isCliEntrypoint(linkPath, pathToFileURL(scriptPath).href), true);
+    assert.equal(isCliEntrypoint(path.join(dir, "other.mjs"), pathToFileURL(scriptPath).href), false);
+    const genManifest = path.join(ANDROID_SRC_DIR, "../src-tauri/gen/android/app/src/main/AndroidManifest.xml");
+    if (!existsSync(genManifest)) {
+      assert.throws(() => execFileSync(process.execPath, [linkPath], { stdio: "pipe" }), /找不到.*AndroidManifest\.xml/);
+    }
+  });
+});
+
+test("关键正则或标记失配时 patchManifestXml 与 patchBuildGradleKts 立即 fail-fast 抛错", () => {
+  assert.throws(() => patchManifestXml("<manifest></manifest>"), /缺少 <application> 标签/);
   assert.throws(
-    () =>
-      patchManifestXml(
-        `<manifest><application><activity android:name=".OtherActivity" /></application></manifest>`,
-      ),
+    () => patchManifestXml(`<manifest><application><activity android:name=".OtherActivity" /></application></manifest>`),
     /缺少 android:name="\.MainActivity" 的 <activity> 标签/,
   );
   assert.throws(
-    () =>
-      patchBuildGradleKts(`android { buildTypes { getByName("release") {} } }`),
+    () => patchBuildGradleKts(`android { buildTypes { getByName("release") {} } }`),
     /缺少预期的 optimization \{ enable = true \} 配置块/,
   );
   assert.throws(
-    () =>
-      patchBuildGradleKts(
-        `${SAMPLE_BUILD_GRADLE}\n// MESHAGENT_SKIP_DUP_RUST\n// broken\n`,
-      ),
+    () => patchBuildGradleKts(`${SAMPLE_BUILD_GRADLE}\n// MESHAGENT_SKIP_DUP_RUST\n// broken\n`),
     /跳过重复编译块标记不完整/,
   );
   assert.throws(
-    () =>
-      patchBuildGradleKts(
-        `${SAMPLE_BUILD_GRADLE}\n// MESHAGENT_SKIP_DUP_RUST_END\n`,
-      ),
+    () => patchBuildGradleKts(`${SAMPLE_BUILD_GRADLE}\n// MESHAGENT_SKIP_DUP_RUST_END\n`),
     /跳过重复编译块标记不完整/,
   );
 });
@@ -209,23 +251,9 @@ test("applyAndroidPatches 自动扫描复制全部 8 个 .kt 与资源文件，�
       );
     }
 
+    assert.equal(readFileSync(path.join(res.xmlDir, "apk_update_paths.xml"), "utf8"), readAndroidSrc("apk_update_paths.xml"));
     assert.equal(
-      readFileSync(path.join(res.xmlDir, "apk_update_paths.xml"), "utf8"),
-      readAndroidSrc("apk_update_paths.xml"),
-    );
-    assert.equal(
-      readFileSync(
-        path.join(
-          genRoot,
-          "app",
-          "src",
-          "main",
-          "res",
-          "drawable",
-          "ic_stat_meshagent.xml",
-        ),
-        "utf8",
-      ),
+      readFileSync(path.join(genRoot, "app", "src", "main", "res", "drawable", "ic_stat_meshagent.xml"), "utf8"),
       readAndroidSrc("ic_stat_meshagent.xml"),
     );
 
@@ -242,18 +270,12 @@ test("applyAndroidPatches 自动扫描复制全部 8 个 .kt 与资源文件，�
 
   withTempDir((missingManifestRoot) => {
     setupFakeGenRoot(missingManifestRoot, { manifest: null });
-    assert.throws(
-      () => applyAndroidPatches(missingManifestRoot),
-      /找不到.*AndroidManifest\.xml/,
-    );
+    assert.throws(() => applyAndroidPatches(missingManifestRoot), /找不到.*AndroidManifest\.xml/);
   });
 
   withTempDir((missingGradleRoot) => {
     setupFakeGenRoot(missingGradleRoot, { gradle: null });
-    assert.throws(
-      () => applyAndroidPatches(missingGradleRoot),
-      /找不到.*build\.gradle\.kts/,
-    );
+    assert.throws(() => applyAndroidPatches(missingGradleRoot), /找不到.*build\.gradle\.kts/);
   });
 
   withTempDir((root) => {
@@ -263,46 +285,17 @@ test("applyAndroidPatches 自动扫描复制全部 8 个 .kt 与资源文件，�
     mkdirSync(badSrcDir, { recursive: true });
     writeFileSync(path.join(badSrcDir, "apk_update_paths.xml"), "<paths />");
     writeFileSync(path.join(badSrcDir, "ic_stat_meshagent.xml"), "<vector />");
-    writeFileSync(
-      path.join(badSrcDir, "Helper.kt"),
-      "package dev.meshagent.mobile\n",
-    );
-    assert.throws(
-      () => applyAndroidPatches(genRoot, { srcDir: badSrcDir }),
-      /缺少入口文件 MainActivity\.kt/,
-    );
+    writeFileSync(path.join(badSrcDir, "Helper.kt"), "package dev.meshagent.mobile\n");
+    assert.throws(() => applyAndroidPatches(genRoot, { srcDir: badSrcDir }), /缺少入口文件 MainActivity\.kt/);
     // 补上入口与自定义 .kt 后，应自动扫描复制新文件而非依赖硬编码白名单，并清理已删除的旧 .kt。
-    writeFileSync(
-      path.join(badSrcDir, "MainActivity.kt"),
-      "package dev.meshagent.mobile\n",
-    );
-    const pkgDir = path.join(
-      genRoot,
-      "app",
-      "src",
-      "main",
-      "java",
-      "dev",
-      "meshagent",
-      "mobile",
-    );
+    writeFileSync(path.join(badSrcDir, "MainActivity.kt"), "package dev.meshagent.mobile\n");
+    const pkgDir = path.join(genRoot, "app", "src", "main", "java", "dev", "meshagent", "mobile");
     mkdirSync(pkgDir, { recursive: true });
-    writeFileSync(
-      path.join(pkgDir, "DeletedLegacy.kt"),
-      "package dev.meshagent.mobile\n",
-    );
+    writeFileSync(path.join(pkgDir, "DeletedLegacy.kt"), "package dev.meshagent.mobile\n");
     writeFileSync(path.join(pkgDir, "README.txt"), "keep non-kt\n");
     const customRes = applyAndroidPatches(genRoot, { srcDir: badSrcDir });
-    assert.deepEqual(
-      readdirSync(customRes.pkgDir)
-        .filter((name) => name.endsWith(".kt"))
-        .sort(),
-      ["Helper.kt", "MainActivity.kt"],
-    );
-    assert.equal(
-      readFileSync(path.join(customRes.pkgDir, "README.txt"), "utf8"),
-      "keep non-kt\n",
-    );
+    assert.deepEqual(readdirSync(customRes.pkgDir).filter((name) => name.endsWith(".kt")).sort(), ["Helper.kt", "MainActivity.kt"]);
+    assert.equal(readFileSync(path.join(customRes.pkgDir, "README.txt"), "utf8"), "keep non-kt\n");
   });
 });
 
