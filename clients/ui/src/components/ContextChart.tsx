@@ -78,7 +78,7 @@ export const ContextChart = memo(function ContextChart({
   autoCompactThreshold = null,
 }: ContextChartProps) {
   const gradId = useId();
-  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   if (points.length === 0) return null;
 
   const maxPointUsed = points.reduce(
@@ -123,8 +123,10 @@ export const ContextChart = memo(function ContextChart({
       measured: isMeasured(pt),
     };
   });
-  const found = coords.findIndex((point) => point.pt.seq === selectedSeq);
-  const activeIdx = found >= 0 ? found : coords.length - 1;
+  const activeIdx =
+    selectedIdx !== null && selectedIdx >= 0 && selectedIdx < coords.length
+      ? selectedIdx
+      : coords.length - 1;
   const active = coords[activeIdx]!;
   const activePt = active.pt;
   const activePointLimit = safePositiveFinite(activePt.limit) || effectiveLimit;
@@ -154,7 +156,7 @@ export const ContextChart = memo(function ContextChart({
     : "—";
 
   return (
-    <div className={styles.wrap} onMouseLeave={() => setSelectedSeq(null)}>
+    <div className={styles.wrap} onMouseLeave={() => setSelectedIdx(null)}>
       <div className={styles.head}>
         <span className={styles.title}>上下文变化</span>
         <span className={styles.stats}>
@@ -198,7 +200,7 @@ export const ContextChart = memo(function ContextChart({
             event.preventDefault();
             const offset = event.key === "ArrowLeft" ? -1 : 1;
             const index = Math.max(0, Math.min(coords.length - 1, activeIdx + offset));
-            setSelectedSeq(coords[index]!.pt.seq);
+            setSelectedIdx(index);
           }}
         >
           <defs>
@@ -220,12 +222,18 @@ export const ContextChart = memo(function ContextChart({
             />
           ) : null}
 
-          {pathsFor(coords).map((segment) => {
+          {pathsFor(coords).map((segment, segIdx) => {
             const first = segment[0]!;
             const last = segment[segment.length - 1]!;
             if (segment.length === 1) {
               return (
-                <circle key={first.pt.seq} cx={first.x} cy={first.y} r={2} className={styles.dot} />
+                <circle
+                  key={`seg-${segIdx}-${Number.isFinite(first.pt.seq) ? first.pt.seq : "nan"}`}
+                  cx={first.x}
+                  cy={first.y}
+                  r={2}
+                  className={styles.dot}
+                />
               );
             }
             const line = segment
@@ -233,7 +241,7 @@ export const ContextChart = memo(function ContextChart({
               .join(" ");
             const area = `${line} L${last.x.toFixed(2)},${BASELINE_Y} L${first.x.toFixed(2)},${BASELINE_Y} Z`;
             return (
-              <g key={first.pt.seq}>
+              <g key={`seg-${segIdx}-${Number.isFinite(first.pt.seq) ? first.pt.seq : "nan"}`}>
                 <path d={area} fill={`url(#${gradId})`} />
                 <path d={line} className={styles.line} />
               </g>
@@ -242,9 +250,9 @@ export const ContextChart = memo(function ContextChart({
 
           {coords
             .filter((p) => p.pt.reset)
-            .map((p) => (
+            .map((p, bIdx) => (
               <line
-                key={p.pt.seq}
+                key={`bnd-${bIdx}-${Number.isFinite(p.pt.seq) ? p.pt.seq : "nan"}`}
                 x1={p.x}
                 x2={p.x}
                 y1={PAD_T}
@@ -263,14 +271,14 @@ export const ContextChart = memo(function ContextChart({
               idx === coords.length - 1 ? VIEW_W - PAD_R : (c.x + coords[idx + 1]!.x) / 2;
             return (
               <rect
-                key={c.pt.seq}
+                key={`hit-${idx}-${Number.isFinite(c.pt.seq) ? c.pt.seq : "nan"}`}
                 x={left}
                 y={0}
                 width={Math.max(0, right - left)}
                 height={VIEW_H}
                 className={styles.hit}
-                onMouseEnter={() => setSelectedSeq(c.pt.seq)}
-                onClick={() => setSelectedSeq(c.pt.seq)}
+                onMouseEnter={() => setSelectedIdx(idx)}
+                onClick={() => setSelectedIdx(idx)}
               />
             );
           })}

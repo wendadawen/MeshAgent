@@ -5,6 +5,23 @@ import type { ImageAttachment } from "../protocol";
 import { Icon } from "./Icon";
 import styles from "./ImageAttachments.module.css";
 
+const SAFE_RASTER_MIME_RE = /^image\/(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+const VALID_BASE64_RE = /^[A-Za-z0-9+/]+=*$/;
+const BIDI_AND_CONTROL_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
+function sanitizeDisplayName(raw: string): string {
+  return raw.replace(BIDI_AND_CONTROL_RE, "");
+}
+
+function isSafeBase64Image(mime: string, rawBase64: string): string | null {
+  const cleanMime = mime.trim().toLowerCase();
+  if (!SAFE_RASTER_MIME_RE.test(cleanMime)) return null;
+  const compact = rawBase64.replace(/\s+/g, "");
+  if (!compact || !VALID_BASE64_RE.test(compact)) return null;
+  return `data:${cleanMime};base64,${compact}`;
+}
+
 export const ImageAttachments = memo(function ImageAttachments(props: {
   images: ImageAttachment[];
   align?: "end" | "composer";
@@ -26,10 +43,9 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
   return (
     <div className={cls}>
       {props.images.map((img, i) => {
-        const data = img.data_base64.trim();
-        const hasData = data.length > 0;
-        const src = hasData ? `data:${img.mime_type};base64,${data}` : "";
-        const canShow = hasData && !failedSrcs.has(src);
+        const src = isSafeBase64Image(img.mime_type, img.data_base64) ?? "";
+        const safeName = sanitizeDisplayName(img.name);
+        const canShow = src.length > 0 && !failedSrcs.has(src);
         const canOpen = Boolean(props.onOpen && canShow);
         const itemKey = `${i}:${img.name}`;
         const thumb = canShow ? (
@@ -53,11 +69,13 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
               key={itemKey}
               type="button"
               className={`${styles.att} ${styles.attZoom}`}
-              title={img.name}
+              title={safeName}
               onClick={() => props.onOpen?.(src)}
             >
               {thumb}
-              <span className={styles.attName}>{img.name}</span>
+              <span className={styles.attName}>
+                <bdi>{safeName}</bdi>
+              </span>
             </button>
           );
         }
@@ -66,7 +84,7 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
           <div
             key={itemKey}
             className={canOpen ? `${styles.att} ${styles.attZoom}` : styles.att}
-            title={img.name}
+            title={safeName}
             role={canOpen ? "button" : undefined}
             tabIndex={canOpen ? 0 : undefined}
             onClick={canOpen ? () => props.onOpen?.(src) : undefined}
@@ -82,7 +100,9 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
             }
           >
             {thumb}
-            <span className={styles.attName}>{img.name}</span>
+            <span className={styles.attName}>
+              <bdi>{safeName}</bdi>
+            </span>
             {props.onRemove ? (
               <button
                 type="button"

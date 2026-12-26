@@ -138,10 +138,11 @@ export function useKeyedLock(onError?: (err: unknown) => void) {
   return { busyKeys, run, reset };
 }
 
-/** 统一的复制 + 1600ms 成功回执 Hook（供代码块、Mermaid 与 ToolCard 共用，自动清理定时器与卸载态）。 */
+/** 统一的复制 + 1600ms 成功回执 Hook（带单调序号守卫防乱序覆写，自动清理定时器与卸载态）。 */
 export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef(0);
+  const seqRef = useRef(0);
   const mountedRef = useMountedRef();
 
   useEffect(() => {
@@ -153,17 +154,26 @@ export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
   const copy = useCallback(
     (text: string) => {
       if (!text) return;
+      const mySeq = (seqRef.current += 1);
+      window.clearTimeout(timerRef.current);
+      setCopied(false);
       const task: Promise<boolean> = onCopy ? onCopy(text) : writeClipboardText(text);
       void task.then(
         (ok) => {
-          if (!ok || !mountedRef.current) return;
+          if (!mountedRef.current || seqRef.current !== mySeq) return;
+          if (!ok) {
+            setCopied(false);
+            return;
+          }
           setCopied(true);
           window.clearTimeout(timerRef.current);
           timerRef.current = window.setTimeout(() => {
-            if (mountedRef.current) setCopied(false);
+            if (mountedRef.current && seqRef.current === mySeq) setCopied(false);
           }, 1600);
         },
-        () => undefined,
+        () => {
+          if (mountedRef.current && seqRef.current === mySeq) setCopied(false);
+        },
       );
     },
     [onCopy, mountedRef],

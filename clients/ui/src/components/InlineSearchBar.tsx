@@ -68,6 +68,9 @@ export function InlineSearchBar(props: {
         if (window.getComputedStyle(cur).display === "none") return false;
         cur = cur.parentElement;
       }
+      // 多搜索栏并存时优先让当前聚焦的搜索栏响应 Escape，不按纯 LIFO 误关未聚焦实例。
+      const activeSearch = document.activeElement?.closest("[data-inline-search-bar]");
+      if (activeSearch && activeSearch !== bar) return false;
       if (hasBlockingOverlay(bar)) return false;
       closeWithRestore();
       return true;
@@ -75,15 +78,19 @@ export function InlineSearchBar(props: {
   }, [closeWithRestore]);
 
   const hasQuery = props.query.trim().length > 0;
+  const safeTotal = Number.isFinite(props.total) && props.total > 0 ? Math.trunc(props.total) : 0;
+  const rawActive = Number.isFinite(props.activeIndex) ? Math.trunc(props.activeIndex) : 0;
+  const clampedActive = safeTotal > 0 ? Math.min(Math.max(0, rawActive), safeTotal - 1) : 0;
   const counter = !hasQuery
     ? ""
-    : props.total === 0
+    : safeTotal === 0
       ? "0 / 0"
-      : `${props.activeIndex + 1} / ${props.total}`;
+      : `${clampedActive + 1} / ${safeTotal}`;
 
   return (
     <div
       ref={barRef}
+      data-inline-search-bar=""
       className={boxed ? `${styles.bar} ${styles.compact}` : styles.bar}
       role={props.barAriaLabel ? "search" : undefined}
       aria-label={props.barAriaLabel}
@@ -166,7 +173,7 @@ export function InlineSearchBar(props: {
       >
         <Icon name="down" size={13} />
       </IconButton>
-      <IconButton size="sm" title={props.closeTitle ?? "关闭搜索"} onClick={props.onClose}>
+      <IconButton size="sm" title={props.closeTitle ?? "关闭搜索"} onClick={closeWithRestore}>
         <Icon name="x" size={13} />
       </IconButton>
     </div>

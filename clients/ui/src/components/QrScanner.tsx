@@ -47,6 +47,7 @@ export function QrScanner(props: {
     let mounted = true;
     let scanned = false;
     let failed = false;
+    let permissionDenied = false;
     let starting = false;
     let runSeq = 0;
     let stream: MediaStream | null = null;
@@ -153,6 +154,7 @@ export function QrScanner(props: {
           if (!isCurrent()) return;
           if (!granted) {
             failed = true;
+            permissionDenied = true;
             setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
             return;
           }
@@ -192,10 +194,17 @@ export function QrScanner(props: {
         if (!isCurrent()) return;
         releaseCamera();
         failed = true;
-        const raw = err instanceof Error ? err.message : String(err);
-        const hintMsg = /denied|permission/i.test(raw)
+        const errName =
+          err && typeof err === "object" && "name" in err && typeof err.name === "string"
+            ? err.name
+            : "";
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const combined = `${errName} ${errMsg}`;
+        const isDenied = /NotAllowedError|PermissionDeniedError|denied|permission/i.test(combined);
+        if (isDenied) permissionDenied = true;
+        const hintMsg = isDenied
           ? "未获得摄像头权限"
-          : /notfound|device/i.test(raw)
+          : /NotFoundError|DevicesNotFoundError|notfound|device/i.test(combined)
             ? "未检测到可用摄像头"
             : "摄像头启动失败";
         setError(`${hintMsg}，请返回手动粘贴配对码。`);
@@ -209,7 +218,8 @@ export function QrScanner(props: {
         stopScanner();
       } else if (mounted && !scanned && !stream && !starting) {
         if (failed) {
-          // 从系统设置切回前台后自动重置并重新挂载 video 尝试重扫。
+          // 权限已被明确拒绝时不再在切回前台时自动重复弹窗索权，交由用户显式点击重试。
+          if (permissionDenied) return;
           failed = false;
           setError(null);
           setHint("对准配对二维码");

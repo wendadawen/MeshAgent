@@ -14,12 +14,14 @@
   align-items: center;
   gap: 8px;
   min-height: calc(var(--top-h) + env(safe-area-inset-top, 0px));
-  padding: env(safe-area-inset-top, 0px) 12px 0;
+  padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0
+    calc(12px + env(safe-area-inset-left, 0px));
   background: var(--color-lightbox);
 }
 
 .closeBtn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 34px;
@@ -30,13 +32,18 @@
 
 @media (hover: hover) and (pointer: fine) {
   .closeBtn:hover {
-    background: var(--color-hover);
+    background: color-mix(in srgb, var(--color-on-accent) 16%, transparent);
   }
 }
 
 .title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--fs-ui);
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage {
@@ -70,9 +77,9 @@
 
 .hintWrap {
   position: absolute;
-  right: 16px;
+  right: calc(16px + env(safe-area-inset-right, 0px));
   bottom: calc(36px + env(safe-area-inset-bottom, 0px));
-  left: 16px;
+  left: calc(16px + env(safe-area-inset-left, 0px));
   display: flex;
   justify-content: center;
   pointer-events: none;
@@ -108,6 +115,7 @@
 .errorBox p {
   color: var(--color-text-2);
   font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
 }
 
 .errorActs {
