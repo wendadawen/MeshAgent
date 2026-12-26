@@ -443,7 +443,7 @@ describe("turn timing", () => {
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
-    const region = screen.getByRole("region", { name: "逐次推理明细" });
+    const region = screen.getByRole("region", { name: "逐次推理" });
     const table = screen.getByRole("table", { name: "逐次推理明细" });
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(4);
@@ -541,7 +541,7 @@ describe("turn timing", () => {
         .getAllByRole("row")
         .slice(1),
     ).toHaveLength(MAX_TURN_INFERENCES);
-    expect(screen.getByRole("region", { name: "逐次推理明细" }).textContent).toContain("前 64 步");
+    expect(screen.getByRole("region", { name: "逐次推理" }).textContent).toContain("前 64 步");
   });
 });
 

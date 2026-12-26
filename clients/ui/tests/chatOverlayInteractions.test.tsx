@@ -487,10 +487,9 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
 
     useMesh.setState({ connection: { state: "disconnected", reason: null } });
     render(<ModelMenu session={session} busy={false} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
-    expect(
-      (screen.getByRole("button", { name: "离线不可切换" }) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect((screen.getByRole("tab", { name: "Claude Code" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
   it("InboxMenu 长选项使用独立多行选项按钮而非通用单行 xs Button，点击即可提交回答", async () => {

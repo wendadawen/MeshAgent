@@ -212,10 +212,10 @@ describe("BUG-932：FileMentionPopover 扣除顶栏净空且抬升层叠避免�
     });
     expect(popover.style.getPropertyValue("--mention-max-h")).toBe("72px");
 
-    // ChatView.module.css 抬升 .dock 层叠上下文至 --z-popover，确保浮层永远压过 TopBar(--z-top)
+    // ChatView.module.css 抬升 .dock 层叠上下文至 --z-side（高于 TopBar --z-top 且低于 Dialog --z-modal）
     const chatCss = readSrcCss("views/chat/ChatView.module.css");
     expect(chatCss).toMatch(
-      /\.dock:has\(\[data-file-mention="true"\]\)\s*\{[^}]*z-index:\s*var\(--z-popover\)/s,
+      /\.dock:has\(\[data-file-mention="true"\]\)\s*\{[^}]*z-index:\s*var\(--z-side\)/s,
     );
   });
 });

@@ -319,7 +319,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
         onSelect={() => undefined}
       />,
     );
-    const listEl = pop.container.querySelector('[role="listbox"] > div:last-child') as HTMLElement;
+    const listEl = pop.container.querySelector('[role="listbox"]') as HTMLElement;
     const item1 = listEl.children[1] as HTMLElement;
     vi.spyOn(listEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 260, 80));
     vi.spyOn(item1, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 190, 260, 32));
