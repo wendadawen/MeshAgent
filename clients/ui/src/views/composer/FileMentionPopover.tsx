@@ -198,24 +198,42 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
     }
   }, [activeIndex]);
 
-  // 按输入框上方可用可视高度动态钳位弹层上限，避免高输入框或移动端软键盘顶出视口上沿。
+  // 按输入框与顶栏（及搜索栏）之间的可用可视高度动态钳位弹层上限，避免软键盘态被 TopBar 压盖。
   useLayoutEffect(() => {
     const pop = popRef.current;
     if (!pop) return;
+    const parent = pop.parentElement;
+    if (!parent) return;
     const clampHeight = () => {
-      const parent = pop.parentElement;
-      if (!parent) return;
       const parentRect = parent.getBoundingClientRect();
       if (parentRect.top <= 0 && parentRect.height <= 0) return;
       const vpTop = window.visualViewport?.offsetTop ?? 0;
-      const availAbove = Math.max(88, Math.floor(parentRect.top - vpTop - 12));
+      const chatSection = pop.closest("section");
+      const headerRect = chatSection?.querySelector("header")?.getBoundingClientRect();
+      const searchRect = chatSection?.querySelector('[role="search"]')?.getBoundingClientRect();
+      const measuredTop = Math.max(
+        headerRect && headerRect.height > 0 ? headerRect.bottom : 0,
+        searchRect && searchRect.height > 0 ? searchRect.bottom : 0,
+      );
+      const topBarVar = parseFloat(
+        window.getComputedStyle(document.documentElement).getPropertyValue("--top-h"),
+      );
+      const fallbackTopBar = Number.isFinite(topBarVar) && topBarVar > 0 ? topBarVar : 52;
+      const safeTop = Math.max(vpTop, measuredTop > 0 ? measuredTop : vpTop + fallbackTopBar);
+      const availAbove = Math.max(64, Math.floor(parentRect.top - safeTop - 12));
       pop.style.setProperty("--mention-max-h", `${Math.min(260, availAbove)}px`);
     };
     clampHeight();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(clampHeight);
+      ro.observe(parent);
+    }
     window.addEventListener("resize", clampHeight);
     window.visualViewport?.addEventListener("resize", clampHeight);
     window.visualViewport?.addEventListener("scroll", clampHeight);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("resize", clampHeight);
       window.visualViewport?.removeEventListener("resize", clampHeight);
       window.visualViewport?.removeEventListener("scroll", clampHeight);

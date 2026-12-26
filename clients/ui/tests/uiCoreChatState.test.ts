@@ -126,14 +126,14 @@ describe("UI state 核心缺陷回归", () => {
     syncWebTabs("s1", 9222, [t1, t2], null, oldGen);
     expect(useMesh.getState().panels.s1?.tabs.map((x) => x.cdpTarget?.id)).toEqual(["t2"]);
 
-    // 切 Hub 时 clearHubState 会清空关闭中标记与同步代际。
+    // 切 Hub 时 clearHubState 会清空关闭中标记并单调推进同步代际，阻止旧 Hub 预期代际串写新 Hub（BUG-979）。
     markWebTargetClosing("s1", "t2");
     const h = makeHarness({ "hub-a": [sess("s1", "A")], "hub-b": [sess("s2", "B")] });
     stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
     await connectHub("hub-b");
     expect(isWebTargetClosing("s1", "t2")).toBe(false);
-    expect(getWebSyncGen("s1")).toBe(0);
+    expect(getWebSyncGen("s1")).toBeGreaterThan(newGen);
   });
 
   it("P1-D8：hubActions 整表设置写操作按 epoch 串行排队，并发跨厂商修改互不覆盖", async () => {

@@ -122,15 +122,53 @@
 .dock {
   position: relative;
   z-index: var(--z-dock);
-  flex: none;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: calc(100% - 52px);
   padding: 0 var(--space-6) 14px;
   background: var(--color-bg);
 }
 
+/* @ 文件提及浮层打开时抬升层叠上下文，避免被 TopBar(--z-top) 压盖。 */
+.dock:has([data-file-mention="true"]) {
+  z-index: var(--z-popover);
+}
+
 .dockIn {
   position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
   max-width: var(--read-w);
   margin: 0 auto;
+}
+
+/* 停靠决策区与排队托盘优先收缩并内部滚动，确保输入舱按钮行始终完整留在视口内。 */
+.dockIn > [data-decision-dock] {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.dockIn > [data-decision-dock] > :last-child {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dockIn > [data-decision-dock-collapsed],
+.dockIn > [data-empty] {
+  flex: none;
+}
+
+.dockIn
+  > :not(.jump):not([data-decision-dock]):not([data-decision-dock-collapsed]):not([data-empty]) {
+  flex: 0 1 auto;
+  min-height: 0;
 }
 
 .jump {
@@ -190,5 +228,33 @@
     height: 34px;
     padding: 0 var(--space-4);
     border-radius: var(--radius-full);
+  }
+}
+
+/* 软键盘或短视口保护：为消息流与回底胶囊保留顶栏下方净空，限制输入区增高并防止底栏溢出裁切。 */
+@media (max-height: 560px) {
+  .dock {
+    max-height: calc(100% - 48px);
+    padding-bottom: var(--space-2);
+  }
+
+  .dock:not(:has(.jump)):not(:has([data-file-mention="true"])) {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  .dockIn > [data-empty] textarea {
+    max-height: min(calc(var(--lh-input) * 3 + 14px), 20dvh);
+  }
+
+  .jump {
+    bottom: calc(100% + var(--space-2));
+    height: 30px;
+  }
+}
+
+@media (max-height: 300px) {
+  .jump {
+    display: none;
   }
 }

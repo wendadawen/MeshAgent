@@ -10,6 +10,7 @@ import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
 import { limit, tailPath, titleOf, tokens } from "../../lib/format";
 import { useSession } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
 import { useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -180,19 +181,25 @@ export const TopBar = memo(
       void markSessionRead(session.id);
     }, [session.id, props.narrow]);
 
+    const hasParent = Boolean(parent);
     const parentBackTitle = parent ? `返回主会话：${titleOf(parent)}` : "返回主会话";
+    const navigateBack = () => {
+      markVisibleRead();
+      const s = useMesh.getState();
+      if (session.parent_id && sessionById(s.sessions, session.parent_id)) {
+        selectSession(session.parent_id);
+      } else {
+        setNarrowView("list");
+      }
+    };
 
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
           <IconButton
-            title={session.parent_id ? parentBackTitle : "返回"}
-            aria-label={session.parent_id ? "返回主会话" : "返回"}
-            onClick={() => {
-              markVisibleRead();
-              if (session.parent_id) selectSession(session.parent_id);
-              else setNarrowView("list");
-            }}
+            title={hasParent ? parentBackTitle : "返回"}
+            aria-label={hasParent ? "返回主会话" : "返回"}
+            onClick={navigateBack}
           >
             <Icon name="back" />
           </IconButton>
@@ -232,16 +239,13 @@ export const TopBar = memo(
         </div>
 
         <div className={styles.right}>
-          {!props.narrow && session.parent_id ? (
+          {!props.narrow && hasParent ? (
             <button
               type="button"
               className={styles.ctx}
               title={parentBackTitle}
               aria-label="返回主会话"
-              onClick={() => {
-                markVisibleRead();
-                selectSession(session.parent_id!);
-              }}
+              onClick={navigateBack}
             >
               <Icon name="back" size={12} />
               <span>返回主会话</span>

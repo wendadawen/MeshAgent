@@ -4,6 +4,8 @@
 }
 
 .docked {
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: min(46dvh, 360px);
   overflow-y: auto;
   overscroll-behavior-y: contain;
@@ -233,9 +235,38 @@
   }
 }
 
+/* 短视口 / 软键盘态：放宽高度预算并改为紧凑横向吸底操作栏，避免审批按钮沉底不可见。 */
 @media (max-height: 520px) {
   .docked {
-    max-height: min(30dvh, 180px);
+    max-height: min(44dvh, 210px);
+    padding: var(--space-3) var(--space-4);
+    scroll-padding-bottom: var(--touch-target);
+  }
+
+  .docked .actionsDocked {
+    position: sticky;
+    bottom: calc(var(--space-3) * -1);
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: var(--space-3) calc(var(--space-4) * -1) calc(var(--space-3) * -1);
+    padding: var(--space-2) var(--space-4);
+    border-top: 1px solid var(--color-line);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-1);
+  }
+
+  .docked .actionsDocked > button {
+    flex: 1 1 auto;
+    width: auto;
+    min-height: 36px;
+    justify-content: center;
+  }
+
+  .docked .denyToggle {
+    flex: 0 0 auto;
+    min-height: 36px;
   }
 }
 

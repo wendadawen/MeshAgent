@@ -22,7 +22,10 @@ export function useComposerHeightDrag(
 
   useEffect(
     () => () => {
-      if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
     },
     [],
   );
@@ -66,6 +69,7 @@ export function useComposerDraft(opts: {
   const lastSyncedStoreRef = useRef<Draft | undefined>(storeDraft);
   const draftTimerRef = useRef<number | null>(null);
   const resizeRafRef = useRef<number | null>(null);
+  const cancelledResizeRef = useRef(false);
   const lastTaHRef = useRef(0);
   const lastWidthRef = useRef(0);
   const resizeShrinkRef = useRef(false);
@@ -254,18 +258,25 @@ export function useComposerDraft(opts: {
     return () => ro.disconnect();
   }, [inputRef, scheduleResize]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (cancelledResizeRef.current) {
+      cancelledResizeRef.current = false;
+      scheduleResize(false);
+    }
+    return () => {
       clearDraftTimer();
       if (dirtyRef.current) {
         dirtyRef.current = false;
         const scope = prevScopeRef.current;
         syncDraftTextForHub(scope.hubId, scope.sid, textRef.current);
       }
-      if (resizeRafRef.current !== null) window.cancelAnimationFrame(resizeRafRef.current);
-    },
-    [clearDraftTimer],
-  );
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+        cancelledResizeRef.current = true;
+      }
+    };
+  }, [clearDraftTimer, scheduleResize]);
 
   return { hasText, textRef, flushText, commitLocalText };
 }

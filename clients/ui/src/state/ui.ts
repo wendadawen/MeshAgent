@@ -118,9 +118,17 @@ export function togglePanel(sessionId: string, narrow: boolean) {
     });
     return;
   }
-  const prevOpen = useMesh.getState().panels[sessionId]?.open ?? DEFAULT_PANEL.open;
-  const nextOpen = !prevOpen;
-  updatePanel(sessionId, (p) => ({ ...p, open: nextOpen }));
+  let nextOpen = false;
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    nextOpen = !prev.open;
+    const panels = { ...s.panels, [sessionId]: { ...prev, open: nextOpen } };
+    // 宽屏手动收起工作区时同步清理残留的窄屏 panel 视图，避免平板旋回竖屏时工作区死灰复燃。
+    if (!nextOpen && s.narrowView === "panel") {
+      return { panels, narrowView: "chat" };
+    }
+    return { panels };
+  });
   usePrefs
     .getState()
     .set(nextOpen ? { panelExpanded: true } : { panelExpanded: false, panelMaximized: false });
@@ -173,6 +181,8 @@ export function closeTab(sessionId: string, tabId: string) {
 
 const closingWebTargets = new Map<string, Set<string>>();
 const webSyncGens = new Map<string, number>();
+let webSyncBaseGen = 1;
+let webSyncMaxGen = 1;
 
 /** 标记指定会话的网页标签正在关闭，阻止并发刷新或慢列表回包将其复活。 */
 export function markWebTargetClosing(sessionId: string, targetId: string) {
@@ -199,20 +209,23 @@ export function isWebTargetClosing(sessionId: string, targetId: string): boolean
 
 /** 读取指定会话当前的网页标签同步代际号。 */
 export function getWebSyncGen(sessionId: string): number {
-  return webSyncGens.get(sessionId) ?? 0;
+  return webSyncGens.get(sessionId) ?? webSyncBaseGen;
 }
 
 /** 递增并返回指定会话的网页标签同步代际号，使更早发出的慢列表同步自动失效。 */
 export function bumpWebSyncGen(sessionId: string): number {
-  const next = (webSyncGens.get(sessionId) ?? 0) + 1;
+  const next = getWebSyncGen(sessionId) + 1;
   webSyncGens.set(sessionId, next);
+  if (next > webSyncMaxGen) webSyncMaxGen = next;
   return next;
 }
 
-/** 清空当前 Hub 的网页标签关闭中标记与同步代际号（切换或移除 Hub 时调用）。 */
+/** 推进全局代际基线并清空当前 Hub 的网页标签关闭中标记（切换或移除 Hub 时调用，永不归零以防跨 Hub 串写）。 */
 export function clearWebTargetSyncState() {
   closingWebTargets.clear();
   webSyncGens.clear();
+  webSyncBaseGen = webSyncMaxGen + 1;
+  webSyncMaxGen = webSyncBaseGen;
 }
 
 /** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不补占位空白标签）。 */

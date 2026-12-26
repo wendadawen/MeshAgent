@@ -59,6 +59,9 @@ export function AppShell() {
   const panelPendingRef = useRef(0);
   const hubId = useMesh((s) => s.hubId);
   const activeId = useMesh((s) => s.activeId);
+  const hasActiveSession = useMesh((s) =>
+    Boolean(s.activeId && sessionById(s.sessions, s.activeId)),
+  );
   const mode = useMesh((s) => s.mode);
   const view = useMesh((s) => s.narrowView);
   const dialog = useMesh((s) => s.dialog);
@@ -80,6 +83,13 @@ export function AppShell() {
     recordMruSession(activeId);
   }, [activeId]);
 
+  // 活跃会话归零或已被移除时，窄屏面板视图立即复位为列表，防止三栏全 inert 白屏死锁。
+  useEffect(() => {
+    if (!hasActiveSession && view === "panel") {
+      setNarrowView("list");
+    }
+  }, [hasActiveSession, view]);
+
   useEffect(() => {
     if (narrow || hydratedPanelRef.current || !activeId) return;
     hydratedPanelRef.current = true;
@@ -96,7 +106,7 @@ export function AppShell() {
       const isNarrow = narrowRef.current;
       const s = useMesh.getState();
       if (isNarrow && s.narrowView === "panel") {
-        setNarrowView("chat");
+        setNarrowView(s.activeId && sessionById(s.sessions, s.activeId) ? "chat" : "list");
         return true;
       }
       if (s.mode === "settings") {
@@ -121,8 +131,14 @@ export function AppShell() {
 
   useEffect(
     () => () => {
-      if (sideRafRef.current !== null) window.cancelAnimationFrame(sideRafRef.current);
-      if (panelRafRef.current !== null) window.cancelAnimationFrame(panelRafRef.current);
+      if (sideRafRef.current !== null) {
+        window.cancelAnimationFrame(sideRafRef.current);
+        sideRafRef.current = null;
+      }
+      if (panelRafRef.current !== null) {
+        window.cancelAnimationFrame(panelRafRef.current);
+        panelRafRef.current = null;
+      }
     },
     [],
   );
@@ -258,14 +274,17 @@ export function AppShell() {
   const modalOpen = dialog !== null || lightbox !== null || quickOpen;
   const platform = capabilities().platform;
   const isMac = platform === "macos";
+  const effectiveView = !hasActiveSession && view === "panel" ? "list" : view;
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelLayoutMax = panelLayoutOpen && panelMaximized;
-  const panelActive = narrow ? view === "panel" : panelLayoutOpen;
-  const panelMount = narrow ? panelOpen || view === "panel" : panelLayoutOpen;
+  const panelActive = narrow ? effectiveView === "panel" : panelLayoutOpen;
+  const panelMount = narrow
+    ? (hasActiveSession && panelOpen) || effectiveView === "panel"
+    : panelLayoutOpen;
   const panelShown = !modalOpen && panelActive;
-  const sideActive = narrow ? view === "list" : !sideCollapsed;
+  const sideActive = narrow ? effectiveView === "list" : !sideCollapsed;
   const sideShown = !modalOpen && sideActive;
-  const mainShown = !modalOpen && !panelLayoutMax && (!narrow || view === "chat");
+  const mainShown = !modalOpen && !panelLayoutMax && (!narrow || effectiveView === "chat");
 
   const closeQuickSwitcher = useCallback(() => setQuickOpen(false), []);
   return (
@@ -274,7 +293,7 @@ export function AppShell() {
       className={styles.app}
       data-platform={platform}
       data-narrow={narrow || undefined}
-      data-view={narrow ? view : undefined}
+      data-view={narrow ? effectiveView : undefined}
       data-collapsed={sideCollapsed || undefined}
       data-panel={panelLayoutOpen || undefined}
       data-panel-max={panelLayoutMax || undefined}

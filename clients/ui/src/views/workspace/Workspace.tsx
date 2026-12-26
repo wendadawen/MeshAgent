@@ -44,6 +44,12 @@ export function Workspace(props: { narrow: boolean }) {
   const narrowView = useMesh((s) => s.narrowView);
   const desktopOpen = useMesh((s) => s.mode === "chat" && panel.open);
   const mounted = props.narrow ? panel.open || narrowView === "panel" : desktopOpen;
+  // 兜底防线：独立渲染或瞬态切换中若活跃会话消失，立即退回列表视图避免滞留空面板。
+  useEffect(() => {
+    if (props.narrow && narrowView === "panel" && !session) {
+      setNarrowView("list");
+    }
+  }, [props.narrow, narrowView, session]);
   if (!session || !mounted) return null;
   const panelActive = !props.narrow || narrowView === "panel";
   return <Panel session={session} panel={panel} narrow={props.narrow} panelActive={panelActive} />;
