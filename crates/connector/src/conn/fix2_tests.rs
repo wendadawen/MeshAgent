@@ -129,22 +129,28 @@ async fn v50_310_fail_pending_preserves_rejected_unauthorized_code() {
 
 #[tokio::test(start_paused = true)]
 async fn v50_309_relay_key_mismatch_does_not_abort_healthy_lan_dial() {
-    struct RaceDialer;
+    struct RaceDialer {
+        relay_failed: watch::Sender<bool>,
+    }
     #[async_trait]
     impl Dialer for RaceDialer {
         async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
             match endpoint {
                 Endpoint::WssRelay { .. } => {
+                    let _ = self.relay_failed.send(true);
                     Err(TransportError::PublicKeyMismatch("relay bad".into()))
                 }
                 Endpoint::LanWs { .. } => {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let mut rx = self.relay_failed.subscribe();
+                    let _ = rx.wait_for(|failed| *failed).await;
+                    tokio::task::yield_now().await;
                     Ok(mock_pair("lan-ok").0)
                 }
             }
         }
     }
-    let dialer: Arc<dyn Dialer> = Arc::new(RaceDialer);
+    let (relay_failed, _) = watch::channel(false);
+    let dialer: Arc<dyn Dialer> = Arc::new(RaceDialer { relay_failed });
     let (_ch, via) =
         dial_candidates_ordered(&dialer, &auto_cfg(), Duration::from_secs(2), true, None)
             .await
