@@ -51,6 +51,7 @@ export function bindHubFocusSync(
   let lastHubId: string | null = null;
   let lastConnKey: string | null = null;
   let pageHidden = false;
+  let windowBlurred = false;
   let watched: string | null = null;
   let hadRestrictionOnConn = false;
   let pushSeq = 0;
@@ -116,7 +117,7 @@ export function bindHubFocusSync(
     const winFocused =
       !desktop || typeof document === "undefined" || typeof document.hasFocus !== "function"
         ? true
-        : document.hasFocus();
+        : !windowBlurred && document.hasFocus();
     const active = !forceInactive && !pageHidden && docVisible && winFocused;
     const sessionId = active && s.activeId && isViewingSession(s, s.activeId) ? s.activeId : null;
     const nextWatched = resolveWatchedSession(desktop, active, s);
@@ -249,12 +250,24 @@ export function bindHubFocusSync(
       });
   };
 
-  const onVisible = () => {
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.hidden) {
+      pageHidden = true;
+      push(true);
+      return;
+    }
+    pageHidden = false;
+    push();
+  };
+  const onFocus = () => {
+    windowBlurred = false;
     if (typeof document === "undefined" || !document.hidden) pageHidden = false;
     push();
   };
   const onBlur = () => {
-    if (desktop) push();
+    if (!desktop) return;
+    windowBlurred = true;
+    push(true);
   };
   const onPageHide = () => {
     pageHidden = true;
@@ -262,6 +275,17 @@ export function bindHubFocusSync(
   };
   const onPageShow = () => {
     pageHidden = false;
+    if (
+      !desktop ||
+      typeof document === "undefined" ||
+      typeof document.hasFocus !== "function" ||
+      document.hasFocus()
+    ) {
+      windowBlurred = false;
+    }
+    push();
+  };
+  const onNarrowChange = () => {
     push();
   };
 
@@ -282,14 +306,15 @@ export function bindHubFocusSync(
   });
   const narrow =
     typeof window !== "undefined" ? window.matchMedia?.(NARROW_MEDIA_QUERY) : undefined;
-  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
+  if (typeof document !== "undefined")
+    document.addEventListener("visibilitychange", onVisibilityChange);
   if (typeof window !== "undefined") {
-    window.addEventListener("focus", onVisible);
+    window.addEventListener("focus", onFocus);
     window.addEventListener("blur", onBlur);
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
   }
-  narrow?.addEventListener?.("change", onVisible);
+  narrow?.addEventListener?.("change", onNarrowChange);
   push();
 
   const cleanup = (() => {
@@ -299,15 +324,15 @@ export function bindHubFocusSync(
     clearWatchedStreamSession();
     offStore();
     if (typeof document !== "undefined")
-      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     if (typeof window !== "undefined") {
-      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
     }
-    narrow?.removeEventListener?.("change", onVisible);
+    narrow?.removeEventListener?.("change", onNarrowChange);
   }) as FocusSyncCleanup;
-  cleanup.onHostResume = onVisible;
+  cleanup.onHostResume = onFocus;
   return cleanup;
 }

@@ -394,6 +394,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(useMesh.getState().runStartedAt["p-main"]).toBeUndefined();
     expect(useMesh.getState().sessions.find((s) => s.id === "p-main")?.unread).toBe(true);
 
+    // 已有独立运行的旧子会话转为待审批时，不再静音父会话后续直聊回合；新派发直属子会话进入待审批则仍抑制本轮早报，并保留失败提醒。
     expect(
       ingest([
         {
@@ -405,7 +406,10 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
         fin(4, "p-main", "t-wait"),
         fin(5, "p-main", "t-fail-busy", false),
       ]).map((a) => [a.kind, a.target?.turnId]),
-    ).toEqual([["failed", "t-fail-busy"]]);
+    ).toEqual([
+      ["done", "t-wait"],
+      ["failed", "t-fail-busy"],
+    ]);
 
     // 2. 协作已空闲但父有用户排队时同样抑制（即使同批随后出队开始下一轮），失败/审批/提问/停止语义均不变。
     const mixed = ingest([

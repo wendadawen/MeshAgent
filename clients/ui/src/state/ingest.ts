@@ -1,7 +1,7 @@
 // 实时事件批次合入与重连会话列表恢复（与 store.ts 单向解耦，零运行时环依赖）。
 
 import type { StoreApi } from "zustand";
-import type { EventEnvelope } from "../protocol";
+import type { CollabChild, EventEnvelope } from "../protocol";
 import {
   applyCollabTurnUpdated,
   dropRunningCollabDetails,
@@ -12,7 +12,7 @@ import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
 import { consumePendingSend, hasPendingSends } from "./pendingSends";
-import { applyQueueHeldUpdates, isFreshQueueSeq, recordQueueSeq } from "./queueMeta";
+import { applyQueueHeldUpdates, isFreshQueueSeq, isQueueHeld, recordQueueSeq } from "./queueMeta";
 import {
   applyContextWatermark,
   buildAlertTarget,
@@ -33,8 +33,59 @@ import {
   invalidateSessionHydration,
   pruneTimelines,
 } from "./timelineCache";
-import type { Alert, Session } from "./types";
+import { isStatusBusy, type Alert, type QueuedMessage, type Session } from "./types";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
+
+/** 记录经 `queue_updated(held: true)` 进入搁置态的队列快照引用，随快照替换自动失效且零内存泄漏。 */
+const heldQueues = new WeakSet<QueuedMessage[]>();
+/** 记录父会话当前回合内新派发的直属子会话 ID（按 parentId 归属），避免独立运行的旧子会话永久静音父完成通知。 */
+const dispatchedChildrenByParent = new Map<string, Set<string>>();
+let trackedHubId: string | null = null;
+let trackedLastSeq = 0;
+
+function syncTurnCollabScope(hubId: string | null, lastSeq: number) {
+  if (hubId !== trackedHubId || (lastSeq === 0 && trackedLastSeq > 0)) {
+    dispatchedChildrenByParent.clear();
+  }
+  trackedHubId = hubId;
+  trackedLastSeq = lastSeq;
+}
+
+function recordDispatchedChild(parentId: string, childId: string) {
+  let set = dispatchedChildrenByParent.get(parentId);
+  if (!set) {
+    set = new Set();
+    dispatchedChildrenByParent.set(parentId, set);
+  }
+  set.add(childId);
+}
+
+function clearDispatchedChild(parentId: string, childId: string) {
+  const set = dispatchedChildrenByParent.get(parentId);
+  if (!set) return;
+  set.delete(childId);
+  if (set.size === 0) dispatchedChildrenByParent.delete(parentId);
+}
+
+function hasBusyDispatchedChild(
+  parentId: string,
+  findSession: (id: string) => Session | undefined,
+  collabs: Record<string, CollabChild[]>,
+): boolean {
+  const set = dispatchedChildrenByParent.get(parentId);
+  if (!set || set.size === 0) return false;
+  const collabList = collabs[parentId];
+  for (const childId of set) {
+    const child = findSession(childId);
+    if (child?.archived) continue;
+    if (child && isStatusBusy(child.status)) return true;
+    const collab = collabList?.find((c) => c.child_id === childId);
+    if (collab && !collab.archived && collab.turns.some((t) => t.status === "running")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface DeferredPendingItem {
   text: string;
@@ -76,6 +127,9 @@ export function runRestoreSessionList(
       s.queues,
       s.runStartedAt,
     );
+    for (const id of droppedIds) {
+      dispatchedChildrenByParent.delete(id);
+    }
     for (const id of [...droppedIds, ...contradictedIds]) {
       clearPendingTimeline(id);
       invalidatedIds.add(id);
@@ -139,6 +193,7 @@ export function runIngest(
     }
   }
   store.setState((s) => {
+    syncTurnCollabScope(s.hubId, s.lastSeq);
     const batchSessions = new SessionBatch(s.sessions);
     let {
       queues,
@@ -188,9 +243,24 @@ export function runIngest(
         collabTurnEvents = patched.collabTurnEvents;
         if (ev.session.archived) {
           heldUpdates.push({ sid: ev.session.id, held: false });
+          dispatchedChildrenByParent.delete(ev.session.id);
+          if (ev.session.parent_id) clearDispatchedChild(ev.session.parent_id, ev.session.id);
           if (queues[ev.session.id]?.length) {
             const { [ev.session.id]: _cleared, ...restQueues } = queues;
             queues = restQueues;
+          }
+        } else if (ev.session.parent_id) {
+          const isStaleUpdate =
+            prevSess !== undefined && prevSess.updated_at > ev.session.updated_at;
+          if (!isStaleUpdate) {
+            const wasBusy = Boolean(
+              prevSess && !prevSess.archived && isStatusBusy(prevSess.status),
+            );
+            if (!wasBusy && ev.session.status === "running") {
+              recordDispatchedChild(ev.session.parent_id, ev.session.id);
+            } else if (!isStatusBusy(ev.session.status)) {
+              clearDispatchedChild(ev.session.parent_id, ev.session.id);
+            }
           }
         }
       }
@@ -211,6 +281,18 @@ export function runIngest(
         collabs = updated.collabs;
         collabDirty = updated.collabDirty;
         collabTurnEvents = updated.collabTurnEvents;
+        const { parent_id: parentId, child_id: childId, turn_id: turnId, status } = ev.turn;
+        if (parentId && childId) {
+          const mergedChild = collabs[parentId]?.find((c) => c.child_id === childId);
+          if (status === "running") {
+            const mergedTurn = mergedChild?.turns.find((t) => t.turn_id === turnId);
+            if (!mergedTurn || mergedTurn.status === "running") {
+              recordDispatchedChild(parentId, childId);
+            }
+          } else if (!mergedChild || !mergedChild.turns.some((t) => t.status === "running")) {
+            clearDispatchedChild(parentId, childId);
+          }
+        }
         continue;
       }
       if (!sid) continue;
@@ -235,8 +317,11 @@ export function runIngest(
       } else if (ev.type === "queue_updated") {
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
+          const isHeld = Boolean(ev.held && ev.queue.length > 0);
+          if (isHeld) heldQueues.add(ev.queue);
+          else heldQueues.delete(ev.queue);
           queues = { ...queues, [sid]: ev.queue };
-          heldUpdates.push({ sid, held: Boolean(ev.held && ev.queue.length > 0) });
+          heldUpdates.push({ sid, held: isHeld });
         }
       } else if (ev.type === "context_updated") {
         const session = batchSessions.get(sid);
@@ -244,16 +329,32 @@ export function runIngest(
       } else if (ev.type === "turn_started") {
         if (!(tl?.loaded && env.seq > 0 && env.seq <= tl.lastSeq)) {
           runStartedAt = { ...runStartedAt, [sid]: env.ts };
+          // 新回合开始时清空上一轮协作派发记录，确保独立运行的旧子会话不会静默本轮完成通知。
+          dispatchedChildrenByParent.delete(sid);
         }
       } else if (ev.type === "turn_finished") {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
         pendingVersion += 1;
+        const queue = queues[sid];
+        let latestHeld: boolean | undefined;
+        for (let i = heldUpdates.length - 1; i >= 0; i -= 1) {
+          if (heldUpdates[i]?.sid === sid) {
+            latestHeld = heldUpdates[i]?.held;
+            break;
+          }
+        }
+        const queueIsHeld =
+          latestHeld !== undefined
+            ? latestHeld
+            : Boolean(queue && heldQueues.has(queue)) || isQueueHeld(sid);
+        const hasActiveQueue = Boolean(queue && queue.length > 0 && !queueIsHeld);
+        const waitingDispatchedCollab = hasBusyDispatchedChild(sid, batchSessions.get, collabs);
+        dispatchedChildrenByParent.delete(sid);
         if (
           !ev.interrupted &&
           !isCollabChild(batchSessions.sessions, collabs, sid, batchSessions.get) &&
-          (!ev.ok ||
-            (!ev.suppress_notify && !queues[sid]?.length && !batchSessions.hasBusyChild(sid)))
+          (!ev.ok || (!ev.suppress_notify && !hasActiveQueue && !waitingDispatchedCollab))
         ) {
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
@@ -307,6 +408,7 @@ export function runIngest(
     }
     if (invalidatedAny) sessionLoadGen += 1;
     if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
+    trackedLastSeq = lastSeq;
     const sessions = batchSessions.finish();
     sessionsChanged = sessions !== s.sessions;
     const patch = {

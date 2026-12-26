@@ -31,13 +31,21 @@ export function recordQueueSeq(sessionId: string, seq: number) {
   if (seq > prev) queueSeqBySession.set(sessionId, seq);
 }
 
+/** 同步读取指定会话的排队队列当前是否处于搁置态（供非 React 状态模块使用）。 */
+export function isQueueHeld(sessionId: string): boolean {
+  return Boolean(useQueueMetaStore.getState().held[sessionId]);
+}
+
 /** 读取指定会话的排队队列当前是否处于搁置态。 */
 export function useQueueHeld(sessionId: string): boolean {
   return useQueueMetaStore((s) => Boolean(s.held[sessionId]));
 }
 
 export function setQueueHeld(sessionId: string, held: boolean, seq = 0) {
-  if (seq > 0) recordQueueSeq(sessionId, seq);
+  if (seq > 0) {
+    if (!isFreshQueueSeq(sessionId, seq)) return;
+    recordQueueSeq(sessionId, seq);
+  }
   useQueueMetaStore.setState((s) => {
     const prev = Boolean(s.held[sessionId]);
     if (prev === held) return s;

@@ -22,7 +22,11 @@ export function isEphemeralWorkspaceEvent(env: EventEnvelope): boolean {
 
 export function emitWorkspaceEvent(env: EventEnvelope) {
   for (const fn of listeners) {
-    fn(env);
+    try {
+      fn(env);
+    } catch (err) {
+      console.error("[workspaceEvents] 监听器异常", err);
+    }
   }
 }
 

@@ -147,13 +147,13 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
     // 移动端由 Rust 原生层直发系统通知，不再叠加应用内 Toast；
-    // 桌面端窗口在前台聚焦时：其他会话完成/出错只靠侧栏状态安静提示，绝不弹窗打断当前会话；
-    // 仅在真正卡住等待人工审批/提问时给可点击轻 Toast，窗口失焦/后台时再发系统原生通知。
+    // 桌面端窗口在前台聚焦时：正在直视该会话本身（!alert.away）不打扰，
+    // 其他会话（alert.away）的完成/出错与审批/提问统一经应用内可点击跳转 Toast 提醒；
+    // 窗口失焦/后台时再发系统原生通知。
     const focused =
       typeof document !== "undefined" &&
       !document.hidden &&
       (typeof document.hasFocus === "function" ? document.hasFocus() : true);
-    const blockingDecision = alert.kind === "approval" || alert.kind === "question";
     if (!focused) {
       if (native) {
         const sendNotify = alert.target
@@ -164,7 +164,6 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
     } else if (
       !bridge?.capabilities.nativeBackgroundNotify &&
       alert.away &&
-      blockingDecision &&
       alert.target &&
       hasNotifyToastNavigator()
     ) {
