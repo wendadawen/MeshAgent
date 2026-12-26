@@ -86,6 +86,8 @@ pub struct TeamCoordinator {
     dedup: SpawnDedup,
     /// 派发失败回收子会话时触发的外部资源清理回调（吊销 `bg_mcp`、停 `bg_tasks`、摘除 `web_preview`）。
     on_child_archived: StdMutex<Option<ChildArchiveCleanupFn>>,
+    /// 持久停机闩锁：避免 `Notify::notify_waiters()` 先于监听/新派工到达而丢失停机信号（V50-360）。
+    stopping: AtomicBool,
     shutdown: Arc<Notify>,
 }
 
@@ -176,6 +178,7 @@ impl TeamCoordinator {
             inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
+            stopping: AtomicBool::new(false),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -407,6 +410,9 @@ impl TeamCoordinator {
         parent_id: &str,
         child_id: &str,
     ) -> Result<SpawnReservation, String> {
+        if self.is_stopping() {
+            return Err("协作服务正在关闭，拒绝新派工".into());
+        }
         let lock = self.spawn_locks.get_or_create(parent_id);
         let result = {
             let _guard = lock.lock().await;
@@ -540,6 +546,23 @@ impl TeamCoordinator {
         tools::call_tool(self, parent_id, tool, args).await
     }
 
+    /// 返回本机协作 MCP 回环监听端口（供 SSRF 禁访端口表注册，V50-946）。
+    pub fn listen_port(&self) -> u16 {
+        self.rpc_addr.port()
+    }
+
+    /// 判断协作协调器是否已进入停机流程（V50-360）。
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// 先置位持久停机闩锁，再广播停机通知并清理令牌（V50-360）。
+    pub fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+        self.cleanup_all_tokens();
+    }
+
     /// 返回可用于统一停机的通知句柄。
     pub fn shutdown_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.shutdown)
@@ -547,8 +570,7 @@ impl TeamCoordinator {
 
     /// 停止协作后台监听并清理运行时令牌文件。
     pub fn shutdown(&self) {
-        self.shutdown.notify_waiters();
-        self.cleanup_all_tokens();
+        self.begin_shutdown();
     }
 }
 

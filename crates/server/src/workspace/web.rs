@@ -134,6 +134,7 @@ pub struct WebPreviewManager {
     browser_endpoint: Arc<StdMutex<Option<String>>>,
     last_port: Arc<AtomicU16>,
     proxy_port: Arc<AtomicU16>,
+    extra_blocked_ports: Arc<StdMutex<Vec<u16>>>,
     cdp_tabs: Arc<Mutex<HashMap<TabKey, CdpSessionHandle>>>,
     pending: Arc<Mutex<HashMap<TabKey, PendingAttach>>>,
     target_streams: Arc<StdMutex<HashMap<String, usize>>>,
@@ -158,6 +159,7 @@ impl WebPreviewManager {
             browser_endpoint: Arc::new(StdMutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             proxy_port: Arc::new(AtomicU16::new(0)),
+            extra_blocked_ports: Arc::new(StdMutex::new(Vec::new())),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::default(),
             target_streams: Arc::default(),
@@ -171,6 +173,14 @@ impl WebPreviewManager {
             reaper_wake: Arc::new(Notify::new()),
             quota: Arc::default(),
             ephemeral_tx,
+        }
+    }
+
+    /// 注册动态绑定的内部回环监听端口（网关、Team MCP、`bg_mcp`），纳入 SSRF 禁访表（V50-946）。
+    pub fn add_blocked_loopback_port(&self, port: u16) {
+        let mut guard = crate::util::lock_unpoisoned(&self.extra_blocked_ports);
+        if port > 0 && !guard.contains(&port) {
+            guard.push(port);
         }
     }
 

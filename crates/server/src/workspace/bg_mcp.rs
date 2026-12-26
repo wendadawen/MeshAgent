@@ -139,6 +139,11 @@ impl BgMcpServer {
         Ok(server)
     }
 
+    /// 返回本机后台任务 MCP 回环监听端口（供 SSRF 禁访端口表注册，V50-946）。
+    pub fn listen_port(&self) -> u16 {
+        self.rpc_addr.port()
+    }
+
     pub fn mcp_for_session(&self, session_id: &str, cwd: PathBuf) -> Option<ExternalMcpServer> {
         let exe = std::env::current_exe().ok()?;
         let token_path = self.ensure_cred(session_id, cwd)?;

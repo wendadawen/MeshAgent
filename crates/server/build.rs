@@ -67,11 +67,10 @@ fn parse_workspace_release_version(manifest: &str) -> Option<String> {
         }
         if line.starts_with('[') {
             let header = strip_toml_comment(line).trim();
-            let inner = header
-                .strip_prefix("[[")
-                .and_then(|s| s.strip_suffix("]]"))
-                .or_else(|| header.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
-            if let Some(body) = inner
+            // 始终先重置当前表，避免 `[[array]]` 或非法表头沿用上一个表上下文（V50-174）。
+            current_table.clear();
+            if !header.starts_with("[[")
+                && let Some(body) = header.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                 && let Some(segments) = parse_dotted_key(body)
             {
                 current_table = segments;
@@ -80,15 +79,135 @@ fn parse_workspace_release_version(manifest: &str) -> Option<String> {
         }
         if let Some((raw_key, raw_val)) = split_key_value(line) {
             if let Some(key_parts) = parse_dotted_key(raw_key)
-                && matches_target_key(&current_table, &key_parts)
-                && let Some(ver) = parse_toml_string_value(raw_val)
+                && let Some(ver) = extract_target_version(&current_table, &key_parts, raw_val)
             {
-                return Some(ver);
+                return is_valid_semver(&ver).then_some(ver);
             }
             advance_toml_state(raw_val, &mut bracket_depth, &mut multiline);
         }
     }
     None
+}
+
+fn extract_target_version(table: &[String], key: &[String], raw_val: &str) -> Option<String> {
+    if matches_target_key(table, key) {
+        return parse_toml_string_value(raw_val);
+    }
+    let prefix_len = table.len() + key.len();
+    if prefix_len >= TARGET_KEY.len()
+        || !table
+            .iter()
+            .chain(key.iter())
+            .zip(TARGET_KEY)
+            .all(|(seg, expected)| seg == expected)
+    {
+        return None;
+    }
+    let trimmed = strip_toml_comment(raw_val).trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    for entry in split_inline_entries(inner)? {
+        let (entry_key, entry_val) = split_key_value(entry)?;
+        let entry_parts = parse_dotted_key(entry_key)?;
+        let mut next_table = Vec::with_capacity(prefix_len);
+        next_table.extend_from_slice(table);
+        next_table.extend_from_slice(key);
+        if let Some(ver) = extract_target_version(&next_table, &entry_parts, entry_val) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn split_inline_entries(inner: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.checked_sub(1)?,
+                ',' if depth == 0 => {
+                    let seg = inner[start..idx].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_single || in_double || depth != 0 {
+        return None;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+fn is_valid_semver(version: &str) -> bool {
+    let (core_and_pre, build) = match version.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (version, None),
+    };
+    if let Some(b) = build
+        && (b.is_empty()
+            || !b.split('.').all(|seg| {
+                !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }))
+    {
+        return false;
+    }
+    let (core, pre) = match core_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (core_and_pre, None),
+    };
+    if let Some(p) = pre
+        && (p.is_empty()
+            || !p.split('.').all(|seg| {
+                !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }))
+    {
+        return false;
+    }
+    let mut nums = core.split('.');
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    let Some(minor) = nums.next() else {
+        return false;
+    };
+    let Some(patch) = nums.next() else {
+        return false;
+    };
+    if nums.next().is_some() {
+        return false;
+    }
+    [major, minor, patch].into_iter().all(|n| {
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (n.len() == 1 || !n.starts_with('0'))
+    })
 }
 
 fn matches_target_key(table: &[String], key: &[String]) -> bool {
@@ -192,20 +311,39 @@ fn parse_dotted_key(raw: &str) -> Option<Vec<String>> {
 
 fn parse_basic_quoted(inner: &str) -> Option<(String, &str)> {
     let mut out = String::new();
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some((out, &inner[idx + 1..]));
-        } else {
-            out.push(ch);
+    let mut chars = inner.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &inner[idx + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                let decoded = match esc {
+                    'b' => '\u{0008}',
+                    't' => '\t',
+                    'n' => '\n',
+                    'f' => '\u{000C}',
+                    'r' => '\r',
+                    '"' => '"',
+                    '\\' => '\\',
+                    'u' => parse_unicode_escape(&mut chars, 4)?,
+                    'U' => parse_unicode_escape(&mut chars, 8)?,
+                    _ => return None,
+                };
+                out.push(decoded);
+            }
+            _ => out.push(ch),
         }
     }
     None
+}
+
+fn parse_unicode_escape(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Option<char> {
+    let mut value: u32 = 0;
+    for _ in 0..digits {
+        let (_, ch) = chars.next()?;
+        value = value.checked_mul(16)?.checked_add(ch.to_digit(16)?)?;
+    }
+    char::from_u32(value)
 }
 
 fn parse_toml_string_value(raw: &str) -> Option<String> {
@@ -312,5 +450,46 @@ fn advance_toml_state(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_workspace_release_version;
+
+    #[test]
+    fn v50_174_parses_semver_inline_and_unicode_and_rejects_bad_headers() {
+        assert_eq!(
+            parse_workspace_release_version(
+                "[workspace.metadata.meshagent]\nversion = \"\\u0030.8.53\"\n"
+            )
+            .as_deref(),
+            Some("0.8.53")
+        );
+        assert_eq!(
+            parse_workspace_release_version(
+                "[workspace.metadata]\nmeshagent = { version = '0.8.53-rc.1+build.2' }\n"
+            )
+            .as_deref(),
+            Some("0.8.53-rc.1+build.2")
+        );
+        assert_eq!(
+            parse_workspace_release_version(
+                "[workspace.metadata.meshagent]\n[[other]]\nversion = \"1.0.0\"\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_workspace_release_version(
+                "[workspace.metadata.meshagent]\n[broken\nversion = \"1.0.0\"\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_workspace_release_version(
+                "[workspace.metadata.meshagent]\nversion = \"not-semver\"\n"
+            ),
+            None
+        );
     }
 }

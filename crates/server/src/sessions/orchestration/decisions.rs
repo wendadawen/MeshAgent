@@ -189,10 +189,11 @@ impl SessionManager {
                 let pre = {
                     let state = live.inner.lock().await;
                     Self::check_owned_child(&state.session, parent_id)?;
+                    // 阻塞与异步待父提问均须核验模型派工授权，防部分撤销后父仍可代答失权子会话（V50-119）。
                     state
                         .pending_questions
                         .iter()
-                        .any(|item| item.id == question_id && item.deferred && item.awaiting_parent)
+                        .any(|item| item.id == question_id && item.awaiting_parent)
                         .then(|| (state.session.provider, state.session.model.clone()))
                 };
                 if let Some((provider, model)) = pre {
@@ -239,8 +240,8 @@ impl SessionManager {
                 if item.deferred && expected_parent.is_some() && is_busy(state.session.status) {
                     return Err(SessionError::Busy);
                 }
-                let need_probe = item.deferred
-                    && expected_parent.is_some()
+                let need_probe = expected_parent.is_some()
+                    && item.awaiting_parent
                     && checked_delegated.as_ref().is_none_or(|(p, m)| {
                         *p != state.session.provider || m != &state.session.model
                     });

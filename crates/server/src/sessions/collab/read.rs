@@ -18,6 +18,8 @@ const MAX_COLLAB_READ_CHARS: usize = 64_000;
 const COLLAB_EVENT_PAGE_LIMIT: u32 = 256;
 const COLLAB_MAX_EVENT_PAGES: usize = 32;
 const MAX_COLLAB_TURN_EVENTS_LIMIT: u32 = 500;
+/// 协作轮次事件分页单次 JSON 字节预算（至少返回首条确保游标推进，S2-110 #3）。
+const MAX_COLLAB_TURN_EVENTS_BYTES: usize = 8 * 1024 * 1024;
 /// 提取协作正文仅需的 4 类事件，在 SQLite 层过滤掉高频思考/工具事件，避免长轮次触及页上限截丢末尾答案。
 const COLLAB_TEXT_EVENT_TYPES: &[&str] = &[
     "text_delta",
@@ -220,11 +222,20 @@ impl SessionManager {
             .list_session_events_range(child_id, Some(effective_start), end_seq, page_limit)
             .await
             .map_err(engine::map_store)?;
-        if end_seq.is_some() {
-            return Ok(raw);
-        }
         let mut bounded = Vec::with_capacity(raw.len());
+        let mut total_bytes = 0usize;
         for env in raw {
+            let est_bytes = serde_json::to_vec(&env).map_or(0, |b| b.len());
+            if !bounded.is_empty()
+                && total_bytes.saturating_add(est_bytes) > MAX_COLLAB_TURN_EVENTS_BYTES
+            {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(est_bytes);
+            if end_seq.is_some() {
+                bounded.push(env);
+                continue;
+            }
             match classify_turn_event(&env.event, &turn.turn_id) {
                 TurnBoundary::NextTurn => break,
                 TurnBoundary::Finished => {

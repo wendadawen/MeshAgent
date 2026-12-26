@@ -21,6 +21,7 @@ use model::validate_optional_cli_token;
 pub(in crate::sessions) use model::{
     ResolvedModel, normalize_model_params, resolve_provider_model,
 };
+pub use validate::{MAX_SESSION_TITLE_CHARS, reject_system_dir};
 pub(in crate::sessions) use validate::{
     bounded_not_found, is_unsafe_display_char, load_pending_deferred_questions,
     validate_session_id, validate_session_title,
@@ -43,6 +44,9 @@ pub struct CreateParams {
 impl SessionManager {
     /// 浏览目录不等于能用它启动 Agent。预选和实际创建都按真实路径校验，并返回规范化绝对路径。
     pub(crate) async fn validate_project_dir(&self, dir: &str) -> Result<String, SessionError> {
+        if dir.contains('\0') {
+            return Err(SessionError::InvalidInput("工作目录不能包含空字符".into()));
+        }
         let path = tokio::fs::canonicalize(dir)
             .await
             .map_err(|_| SessionError::PathNotFound(dir.into()))?;
@@ -52,6 +56,7 @@ impl SessionManager {
         {
             return Err(SessionError::PathNotFound(dir.into()));
         }
+        validate::reject_system_dir(&path).map_err(SessionError::InvalidInput)?;
         let data = tokio::fs::canonicalize(&self.engine.data_dir)
             .await
             .unwrap_or_else(|_| self.engine.data_dir.components().collect());

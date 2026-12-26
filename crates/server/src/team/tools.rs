@@ -33,6 +33,9 @@ pub(super) async fn call_tool(
     tool: &str,
     args: &Value,
 ) -> Result<String, String> {
+    if coord.is_stopping() {
+        return Err("协作服务正在关闭，拒绝工具调用".into());
+    }
     let parent = coord
         .sessions
         .get_session(parent_id)

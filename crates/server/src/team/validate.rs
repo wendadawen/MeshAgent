@@ -6,12 +6,13 @@ use std::sync::Arc;
 use mesh_protocol::ModelInfo;
 use serde_json::Value;
 
+use crate::sessions::{MAX_SESSION_TITLE_CHARS, reject_system_dir as shared_reject_system_dir};
 use crate::team::TeamCoordinator;
 
 /// 单次派工任务/子会话消息/回答的最大 UTF-8 字节数（与网关单条消息上限保持一致）。
 pub(super) const MAX_TASK_BYTES: usize = 512 * 1024;
-/// 显式子会话标题最大字符数。
-const MAX_TITLE_CHARS: usize = 128;
+/// 显式子会话标题最大字符数（复用 `sessions` 单一真源）。
+const MAX_TITLE_CHARS: usize = MAX_SESSION_TITLE_CHARS;
 
 /// 拒绝 ASCII/C1 控制符、零宽格式符与双向文本覆写符。
 pub(super) fn has_forbidden_text_char(text: &str) -> bool {
@@ -175,58 +176,7 @@ pub(super) fn validate_model_option_choices(
 
 /// 拒绝将已规范化后的系统敏感目录（含其子目录或根目录）作为子会话工作目录。
 pub(super) fn reject_system_dir(canonical: &Path) -> Result<(), String> {
-    if canonical.parent().is_none() {
-        return Err("禁止将文件系统根目录作为子会话工作目录".into());
-    }
-    #[cfg(unix)]
-    {
-        const BLOCKED_PREFIXES: &[&str] = &[
-            "/etc",
-            "/private/etc",
-            "/proc",
-            "/sys",
-            "/dev",
-            "/boot",
-            "/root",
-            "/bin",
-            "/sbin",
-            "/usr/bin",
-            "/usr/sbin",
-            "/lib",
-            "/lib64",
-            "/System",
-            "/Library",
-            "/var/run",
-            "/private/var/run",
-            "/var/db",
-            "/private/var/db",
-        ];
-        for prefix in BLOCKED_PREFIXES {
-            if canonical.starts_with(Path::new(prefix)) {
-                return Err(format!(
-                    "禁止将系统敏感目录作为子会话工作目录: {}",
-                    canonical.display()
-                ));
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let lowered = canonical.to_string_lossy().to_ascii_lowercase();
-        for prefix in [
-            "c:\\windows",
-            "c:\\program files",
-            "c:\\program files (x86)",
-        ] {
-            if lowered == prefix || lowered.starts_with(&format!("{prefix}\\")) {
-                return Err(format!(
-                    "禁止将系统敏感目录作为子会话工作目录: {}",
-                    canonical.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    shared_reject_system_dir(canonical)
 }
 
 /// 计算单个字符在 JSON 字符串内容（不含外层双引号）中的转义字节长度。

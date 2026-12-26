@@ -210,6 +210,26 @@ fn classify_host_loopback(raw_host: &str) -> Result<bool, WorkspaceError> {
     Ok(bare == "localhost" || bare.ends_with(".localhost"))
 }
 
+pub(in crate::workspace) fn collect_blocked_ports(
+    chrome: u16,
+    proxy: u16,
+    extra: &std::sync::Mutex<Vec<u16>>,
+) -> Vec<u16> {
+    let mut ports = vec![39771];
+    for p in [chrome, proxy] {
+        if p > 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    let guard = crate::util::lock_unpoisoned(extra);
+    for &p in guard.iter() {
+        if p > 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
 fn validate_uri_ssrf(uri: &Uri, blocked_loopback_ports: &[u16]) -> Result<(), WorkspaceError> {
     let raw_host = uri
         .host()
@@ -427,5 +447,12 @@ mod tests {
                 "SSRF 必须拦截 {bad}"
             );
         }
+    }
+
+    #[test]
+    fn v50_946_collect_blocked_ports_deduplicates_dynamic_ports() {
+        let extra = std::sync::Mutex::new(vec![0, 41001, 41002, 41001, 39771]);
+        let ports = collect_blocked_ports(9222, 41234, &extra);
+        assert_eq!(ports, vec![39771, 9222, 41234, 41001, 41002]);
     }
 }

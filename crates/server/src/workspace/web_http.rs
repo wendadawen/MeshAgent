@@ -9,7 +9,7 @@ use crate::workspace::traits::WorkspaceError;
 
 #[path = "web_http_url.rs"]
 mod url_guard;
-pub(super) use url_guard::parse_cdp_navigate_url;
+pub(super) use url_guard::{collect_blocked_ports, parse_cdp_navigate_url};
 
 pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_millis(250);

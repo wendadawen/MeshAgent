@@ -52,19 +52,11 @@ impl WebPreviewManager {
     }
 
     pub(in crate::workspace) fn blocked_loopback_ports(&self) -> Vec<u16> {
-        let mut ports = Vec::with_capacity(3);
-        let chrome = self.last_port.load(Ordering::Relaxed);
-        if chrome > 0 {
-            ports.push(chrome);
-        }
-        let proxy = self.proxy_port.load(Ordering::Relaxed);
-        if proxy > 0 && !ports.contains(&proxy) {
-            ports.push(proxy);
-        }
-        if !ports.contains(&39771) {
-            ports.push(39771);
-        }
-        ports
+        crate::workspace::web_http::collect_blocked_ports(
+            self.last_port.load(Ordering::Relaxed),
+            self.proxy_port.load(Ordering::Relaxed),
+            &self.extra_blocked_ports,
+        )
     }
 
     /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。

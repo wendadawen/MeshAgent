@@ -12,7 +12,7 @@ pub(in crate::gateway::router) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1
 pub(in crate::gateway::router) const MAX_MESSAGE_IMAGES_BASE64_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_IMAGES_PER_MESSAGE: usize = 16;
 
-const MAX_SESSION_TITLE_CHARS: usize = 128;
+use crate::sessions::MAX_SESSION_TITLE_CHARS;
 const MAX_IMAGE_NAME_CHARS: usize = 255;
 const ALLOWED_IMAGE_MIMES: &[&str] = &[
     "image/png",

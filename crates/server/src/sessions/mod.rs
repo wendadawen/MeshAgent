@@ -37,4 +37,7 @@ pub use error::SessionError;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
 pub use orchestration::CreateChildParams;
 pub use prompt::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
-pub use records::{CreateParams as CreateSessionParams, normalize_model_options};
+pub use records::{
+    CreateParams as CreateSessionParams, MAX_SESSION_TITLE_CHARS, normalize_model_options,
+    reject_system_dir,
+};

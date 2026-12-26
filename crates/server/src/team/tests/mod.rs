@@ -157,6 +157,7 @@ pub(super) async fn make_manual_coordinator(
         inflight_spawns: std::sync::Mutex::new(HashMap::new()),
         dedup: crate::team::dedup::SpawnDedup::default(),
         on_child_archived: std::sync::Mutex::new(None),
+        stopping: AtomicBool::new(false),
         shutdown: Arc::new(Notify::new()),
     });
     hub.manager

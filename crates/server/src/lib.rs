@@ -186,7 +186,7 @@ impl StartupRollback {
     async fn rollback(mut self) {
         self.armed = false;
         if let Some(team) = &self.team {
-            team.shutdown_handle().notify_waiters();
+            team.begin_shutdown();
         }
         if let Some(proxy) = &self.web_proxy {
             proxy.shutdown_handle().notify_waiters();
@@ -237,8 +237,7 @@ impl Drop for StartupRollback {
             return;
         }
         if let Some(team) = self.team.take() {
-            team.shutdown_handle().notify_waiters();
-            team.cleanup_all_tokens();
+            team.begin_shutdown();
         }
         if let Some(bg_mcp) = self.bg_mcp.take() {
             bg_mcp.cleanup_all_tokens();
@@ -334,6 +333,9 @@ async fn start_server_inner(
     rollback.bg_mcp = Some(Arc::clone(&bg_mcp));
 
     let web_preview = WebPreviewManager::new(config.data_dir.clone(), ephemeral_tx.clone());
+    // 注册动态绑定的内部回环 MCP 端口至 SSRF 禁访表（V50-946）。
+    web_preview.add_blocked_loopback_port(team.listen_port());
+    web_preview.add_blocked_loopback_port(bg_mcp.listen_port());
     rollback.web_preview = Some(web_preview.clone());
     let web_proxy = WebCdpProxy::start(web_preview.clone())
         .await
@@ -401,6 +403,7 @@ async fn start_server_inner(
     let team_cleanup = Arc::clone(&team);
     let bg_cleanup = Arc::clone(&bg_mcp);
     let proxy_cleanup = Arc::clone(&web_proxy);
+    let web_preview_for_port = web_preview.clone();
     let mut server = gateway::serve(
         GatewayConfig {
             bind_addr: config.bind_addr,
@@ -420,13 +423,17 @@ async fn start_server_inner(
             bg_mcp: Arc::clone(&bg_mcp),
             shutdown_notifiers: vec![team.shutdown_handle(), web_proxy.shutdown_handle()],
             on_shutdown: vec![
-                Box::new(move || team_cleanup.cleanup_all_tokens()),
+                Box::new(move || team_cleanup.begin_shutdown()),
                 Box::new(move || bg_cleanup.cleanup_all_tokens()),
                 Box::new(move || proxy_cleanup.cleanup_all_tokens()),
             ],
         },
     )
     .await?;
+    // 注册实际绑定的网关监听端口（包括 `127.0.0.1:0` 动态分配端口）至 SSRF 禁访表（V50-946）。
+    if let Ok(addr) = server.listen_addr.parse::<std::net::SocketAddr>() {
+        web_preview_for_port.add_blocked_loopback_port(addr.port());
+    }
 
     let Some(inner_done) = server.done_rx.take() else {
         server.shutdown();
