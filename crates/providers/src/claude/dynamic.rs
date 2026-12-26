@@ -45,6 +45,16 @@ impl AppliedEffort {
     }
 }
 
+/// 最近一次已成功应用的目标模型快照，用于延迟 `set_model` 失败后回滚恢复（V50-740）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ModelTarget {
+    pub model: String,
+    pub context_tier: Option<String>,
+    pub effort: Option<String>,
+    pub fast: bool,
+    pub thinking: bool,
+}
+
 /// 收拢当前目标模型/窗口/强度/快速档/思考模式及存活进程已应用态，避免多把碎片锁并发错位。
 #[derive(Default)]
 pub(super) struct ClaudeModelState {
@@ -58,9 +68,32 @@ pub(super) struct ClaudeModelState {
     pub applied_fast: Option<bool>,
     pub applied_thinking: Option<bool>,
     pub applied_model: Option<String>,
+    pub last_good_target: Option<ModelTarget>,
 }
 
 impl ClaudeModelState {
+    pub(super) fn snapshot_target(&self) -> ModelTarget {
+        ModelTarget {
+            model: self.model.clone(),
+            context_tier: self.context_tier.clone(),
+            effort: self.effort.clone(),
+            fast: self.fast,
+            thinking: self.thinking,
+        }
+    }
+
+    pub(super) fn restore_target(&mut self, target: ModelTarget) {
+        self.model = target.model;
+        self.context_tier = target.context_tier;
+        self.effort = target.effort;
+        self.fast = target.fast;
+        self.thinking = target.thinking;
+    }
+
+    pub(super) fn mark_current_target_good(&mut self) {
+        self.last_good_target = Some(self.snapshot_target());
+    }
+
     pub(super) fn set_target(
         &mut self,
         model: String,
@@ -197,6 +230,27 @@ pub(super) fn is_official_claude_1m_family(id: &str) -> bool {
         || lower.starts_with("claude-opus-")
 }
 
+fn dedup_efforts(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for eff in items {
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&eff))
+        {
+            out.push(eff);
+        }
+    }
+    out
+}
+
+fn pick_default_effort(efforts: &[String]) -> Option<String> {
+    efforts
+        .iter()
+        .find(|e| e.eq_ignore_ascii_case("high"))
+        .cloned()
+        .or_else(|| efforts.first().cloned())
+}
+
 /// 从 `initialize` 回包同时解析模型目录与各模型的 `[1m]` 线协议后缀支持映射。
 ///
 /// 规则：
@@ -246,12 +300,13 @@ pub(super) fn parse_initialize_models_with_1m_map(
             .get("supportedEffortLevels")
             .and_then(Value::as_array)
             .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
+                dedup_efforts(
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                )
             })
             .unwrap_or_default();
         let supports_effort = item
@@ -263,11 +318,7 @@ pub(super) fn parse_initialize_models_with_1m_map(
         } else {
             Vec::new()
         };
-        let default_effort = if efforts.iter().any(|e| e == "high") {
-            Some("high".to_owned())
-        } else {
-            efforts.first().cloned()
-        };
+        let default_effort = pick_default_effort(&efforts);
         let supports_fast = item
             .get("supportsFastMode")
             .and_then(Value::as_bool)
@@ -301,15 +352,16 @@ pub(super) fn parse_initialize_models_with_1m_map(
             }
             if !efforts.is_empty() {
                 for eff in efforts {
-                    if !acc.info.efforts.iter().any(|e| e == &eff) {
+                    if !acc
+                        .info
+                        .efforts
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&eff))
+                    {
                         acc.info.efforts.push(eff);
                     }
                 }
-                acc.info.default_effort = if acc.info.efforts.iter().any(|e| e == "high") {
-                    Some("high".to_owned())
-                } else {
-                    acc.info.efforts.first().cloned()
-                };
+                acc.info.default_effort = pick_default_effort(&acc.info.efforts);
             }
             acc.info.supports_fast |= supports_fast;
             acc.info.supports_thinking |= supports_thinking;

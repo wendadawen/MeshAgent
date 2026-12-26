@@ -14,13 +14,18 @@ use crate::question::{
 use crate::redact::redact_mcp_secrets;
 use crate::traits::{ProviderError, TurnInput};
 
-/// 常驻进程退出或握手前 `result` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
+/// 常驻进程退出或握手期 `result`/`control_response` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
 pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
 pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
+pub(super) const CONTROL_ERROR_PREFIX: &str = "Claude 控制指令错误";
 
-/// 判定工具名是否属于交互提问工具（命中后绝不允许降级落入普通工具审批或 Auto 自动放行）。
+/// 单条用户消息允许携带的最大图片附件数量（V50-367）。
+pub(super) const MAX_IMAGE_ATTACHMENTS: usize = 16;
+
+/// 判定工具名是否属于交互提问工具（大小写不敏感，命中后绝不允许降级落入普通工具审批或 Auto 自动放行，V50-068）。
 pub(crate) fn is_question_tool(tool_name: &str) -> bool {
-    matches!(tool_name.trim(), "AskUserQuestion" | "AskQuestion")
+    let trimmed = tool_name.trim();
+    trimmed.eq_ignore_ascii_case("AskUserQuestion") || trimmed.eq_ignore_ascii_case("AskQuestion")
 }
 
 /// 解析反向 `control_request` / `can_use_tool` 的公共头部与输入负载。
@@ -58,7 +63,41 @@ pub(crate) struct ParsedClaudeQuestion {
     pub input: Value,
 }
 
-/// 过滤空图片、剥离 `data:` URI 前缀与空白换行，返回 `(mime_type, clean_base64)`。
+fn normalize_image_mime(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ';')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "image/png" => Some("image/png".to_owned()),
+        "image/jpg" | "image/jpeg" => Some("image/jpeg".to_owned()),
+        "image/gif" => Some("image/gif".to_owned()),
+        "image/webp" => Some("image/webp".to_owned()),
+        _ => None,
+    }
+}
+
+fn is_valid_base64(s: &str) -> bool {
+    if s.is_empty() || s.len() % 4 == 1 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !bytes.len().is_multiple_of(4)) {
+        return false;
+    }
+    bytes[..bytes.len() - pad]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// 严格校验图片附件：仅放行安全栅格图片 MIME（拒绝 SVG/HTML/CRLF 注入，归一 `image/jpg`），
+/// 要求 `data:` URI 含逗号与合法 base64 正文（V50-238 / V50-367）。
 pub(crate) fn sanitize_image_attachment(
     mime_type: &str,
     raw_data: &str,
@@ -67,41 +106,45 @@ pub(crate) fn sanitize_image_attachment(
     if trimmed.is_empty() {
         return None;
     }
-    let (data_mime, payload) = if let Some(rest) = trimmed.strip_prefix("data:") {
-        if let Some((header, body)) = rest.split_once(',') {
-            let inferred_mime = header
-                .split(';')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            (inferred_mime, body)
-        } else {
-            (None, rest)
-        }
+    let (data_mime, payload) = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let rest = &trimmed[5..];
+        let (header, body) = rest.split_once(',')?;
+        let inferred_mime = header
+            .split(';')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (inferred_mime, body)
     } else {
         (None, trimmed)
     };
-    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() {
+    let clean: String = payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if !is_valid_base64(&clean) {
         return None;
     }
     let mime = {
         let m = mime_type.trim();
         if !m.is_empty() {
-            m.to_owned()
+            normalize_image_mime(m)?
+        } else if let Some(inferred) = data_mime {
+            normalize_image_mime(inferred)?
         } else {
-            data_mime.unwrap_or("image/png").to_owned()
+            "image/png".to_owned()
         }
     };
     Some((mime, clean))
 }
 
-/// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块）。
+/// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块，最多 16 张）。
 pub(crate) fn build_user_frame(input: &TurnInput) -> Value {
     let images: Vec<(String, String)> = input
         .images
         .iter()
         .filter_map(|img| sanitize_image_attachment(&img.mime_type, &img.data_base64))
+        .take(MAX_IMAGE_ATTACHMENTS)
         .collect();
     if images.is_empty() {
         return json!({
@@ -280,7 +323,7 @@ pub(crate) struct ClaudeLaunchArgs<'a> {
 }
 
 /// 校验传递给 Claude CLI 选项的标识符参数，拒绝 `-` 前缀、空白或控制字符防参数注入混淆。
-fn validate_cli_token(field: &str, raw: &str) -> Result<String, ProviderError> {
+pub(super) fn validate_cli_token(field: &str, raw: &str) -> Result<String, ProviderError> {
     let value = raw.trim();
     if value.starts_with('-') || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(ProviderError::InvalidInput(format!(
@@ -313,7 +356,9 @@ pub(crate) fn build_claude_args_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !limit.bytes().all(|b| b.is_ascii_digit()) {
+        if !limit.bytes().all(|b| b.is_ascii_digit())
+            || limit.parse::<u64>().ok().is_none_or(|n| n == 0)
+        {
             return Err(ProviderError::InvalidInput(
                 "非法 Claude autocompact 参数值".into(),
             ));
@@ -334,7 +379,7 @@ pub(crate) fn build_claude_args_with_options(
         args.push(format!("--effort={eff}"));
     }
     if let Some(mcp_path) = opts.mcp_config_path.filter(|p| !p.is_empty()) {
-        if mcp_path.starts_with('-') || mcp_path.contains('\0') {
+        if mcp_path.starts_with('-') || mcp_path.chars().any(char::is_control) {
             return Err(ProviderError::InvalidInput(
                 "非法 Claude mcp-config 路径".into(),
             ));
@@ -371,17 +416,37 @@ pub(super) fn exit_reason(raw_stderr: &str, mcp_servers: &[ExternalMcpServer]) -
     }
 }
 
-/// 判定握手失败是否明确源于旧 `--resume` 会话已不存在（进程退出 stderr 或握手期 `result` 帧带会话缺失特征）。
+/// 判定握手失败是否明确源于旧 `--resume` 会话缺失或历史 JSONL 损坏（V50-737 / V50-739）。
 /// 超时、通道瞬断与启动 I/O 失败均不属于此类，必须保留原 `external_id` 上抛。
 pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
     let ProviderError::Process(detail) = err else {
         return false;
     };
     let lowered = detail.to_lowercase();
-    (detail.starts_with(EXIT_REASON_PREFIX) || detail.starts_with(RESULT_ERROR_PREFIX))
-        && ["no conversation found", "session not found"]
-            .iter()
-            .any(|marker| lowered.contains(marker))
+    let has_prefix = detail.starts_with(EXIT_REASON_PREFIX)
+        || detail.starts_with(RESULT_ERROR_PREFIX)
+        || detail.starts_with(CONTROL_ERROR_PREFIX);
+    if !has_prefix {
+        return false;
+    }
+    [
+        "no conversation found",
+        "conversation not found",
+        "session not found",
+        "failed to load conversation",
+        "failed to load session",
+        "failed to read session",
+        "could not load session",
+        "could not load conversation",
+        "invalid jsonl",
+        "malformed jsonl",
+        "corrupt jsonl",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+        || (lowered.contains("jsonl") && lowered.contains("parse"))
+        || ((lowered.contains("session") || lowered.contains("conversation"))
+            && lowered.contains("corrupt"))
 }
 
 #[cfg(test)]

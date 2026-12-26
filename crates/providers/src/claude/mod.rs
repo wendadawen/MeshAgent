@@ -140,6 +140,43 @@ pub(super) fn is_claude_haiku_id(id: &str) -> bool {
     lower == "haiku" || lower.contains("claude-haiku")
 }
 
+/// 校验 Claude 会话启动/热切参数：拒绝未知 `context_tier`、非法 `effort` 与越界 `auto_compact`（V50-377）。
+pub(super) fn validate_claude_tier_and_effort(
+    context_tier: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), ProviderError> {
+    if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty())
+        && !matches!(tier.to_ascii_lowercase().as_str(), "200k" | "1m")
+    {
+        return Err(ProviderError::InvalidInput(format!(
+            "未知的 Claude context_tier 参数值: {tier}"
+        )));
+    }
+    if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        control::validate_cli_token("effort", eff)?;
+        if !matches!(
+            eff.to_ascii_lowercase().as_str(),
+            "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            return Err(ProviderError::InvalidInput(format!(
+                "非法的 Claude effort 参数值: {eff}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_claude_auto_compact(raw: Option<&str>) -> Result<(), ProviderError> {
+    if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty())
+        && crate::auto_compact::parse_claude_launch_auto_compact(Some(val)).is_none()
+    {
+        return Err(ProviderError::InvalidInput(format!(
+            "非法的 Claude auto_compact 参数值: {val}"
+        )));
+    }
+    Ok(())
+}
+
 /// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名。
 /// 仅当入参自带 `[1m]`、`init_cache` 实探支持 `[1m]` 变体或未探测时属官方 Sonnet/Opus 族才附加 `[1m]`。
 fn claude_wire_model_with_cache(
@@ -183,6 +220,12 @@ mod upgrade_tests;
 #[cfg(test)]
 #[path = "regression_tests.rs"]
 mod regression_tests;
+
+#[cfg(test)]
+mod v50_tests;
+
+#[cfg(test)]
+mod v50_control_tests;
 
 #[cfg(test)]
 mod tests {

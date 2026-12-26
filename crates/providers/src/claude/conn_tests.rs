@@ -33,9 +33,11 @@ impl ClaudeState {
             }),
             permission: Mutex::new(permission),
             channel: ConnSlot::default(),
+            active_channel: std::sync::Mutex::new(None),
             ready_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
+            in_flight_control_ids: std::sync::Mutex::new(HashSet::new()),
             control_waiters: std::sync::Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(ext)),
             quota_cache: Arc::new(ClaudeQuotaCache::default()),
@@ -49,7 +51,7 @@ impl ClaudeState {
         (state, rx)
     }
 
-    pub(super) async fn wait_sent_turn_nonzero(&self) {
+    pub(in crate::claude) async fn wait_sent_turn_nonzero(&self) {
         loop {
             let notified = self.sent_turn_notify.notified();
             tokio::pin!(notified);

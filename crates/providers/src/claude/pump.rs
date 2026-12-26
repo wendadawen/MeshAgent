@@ -10,9 +10,9 @@ use uuid::Uuid;
 
 use crate::claude::conn::{ClaudeState, ControlWaiter, PendingApproval, PendingQuestion};
 use crate::claude::control::{
-    RESULT_ERROR_PREFIX, build_control_error, build_control_request, build_permission_response,
-    exit_reason, is_question_tool, parse_can_use_tool_raw, parse_control_approval,
-    parse_control_question, result_error_with_code,
+    CONTROL_ERROR_PREFIX, RESULT_ERROR_PREFIX, build_control_error, build_control_request,
+    build_permission_response, exit_reason, is_question_tool, parse_can_use_tool_raw,
+    parse_control_approval, parse_control_question, result_error_with_code,
 };
 use crate::claude::result_class::classify_result;
 use crate::json_util::str_field;
@@ -375,7 +375,10 @@ async fn resolve_control_response(state: &ClaudeState, channel: &Arc<NdjsonChann
             .and_then(Value::as_str)
             .unwrap_or("Claude 控制指令被拒绝");
         let detail = redact_mcp_secrets(detail, &state.mcp_servers);
-        let _ = waiter.send(Err(ProviderError::Process(detail)));
+        // 统一附加 CONTROL_ERROR_PREFIX，使 `--resume` 经 control_response 报缺失时可命中回退（V50-737）。
+        let _ = waiter.send(Err(ProviderError::Process(format!(
+            "{CONTROL_ERROR_PREFIX}: {detail}"
+        ))));
     } else {
         let _ = waiter.send(Ok(resp.clone()));
     }
@@ -420,7 +423,20 @@ async fn handle_control_request(
         reject_control_request(channel, msg, true).await;
         return;
     };
+    let owner_ptr = Arc::as_ptr(channel) as usize;
+    let raw_req_id = parse_can_use_tool_raw(msg).map(|(id, _, _)| id);
+    if let Some(ref req_id) = raw_req_id
+        && !state
+            .in_flight_control_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((owner_ptr, req_id.clone()))
+    {
+        // 重复的在途 request_id 直接忽略，避免生成多张审批/提问卡或重复写回响应（V50-738）。
+        return;
+    }
     if let Some(parsed_q) = parse_control_question(msg) {
+        let req_id_copy = parsed_q.request_id.clone();
         let pending = PendingQuestion {
             channel: Arc::clone(channel),
             request_id: parsed_q.request_id,
@@ -435,6 +451,7 @@ async fn handle_control_request(
             )
             .await
         else {
+            state.release_control_id(channel, &req_id_copy);
             reject_control_request(channel, msg, true).await;
             return;
         };
@@ -454,11 +471,15 @@ async fn handle_control_request(
         return;
     }
     let Some(parsed) = parse_control_approval(msg) else {
+        if let Some(ref req_id) = raw_req_id {
+            state.release_control_id(channel, req_id);
+        }
         reject_control_request(channel, msg, true).await;
         return;
     };
     if *state.permission.lock().await == PermissionMode::Auto {
         if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
+            state.release_control_id(channel, &parsed.request_id);
             reject_control_request(channel, msg, true).await;
             return;
         }
@@ -471,6 +492,7 @@ async fn handle_control_request(
         let _ = channel.send(&reply).await;
         return;
     }
+    let req_id_copy = parsed.request_id.clone();
     let pending = PendingApproval {
         channel: Arc::clone(channel),
         request_id: parsed.request_id,
@@ -484,6 +506,7 @@ async fn handle_control_request(
         )
         .await
     else {
+        state.release_control_id(channel, &req_id_copy);
         reject_control_request(channel, msg, true).await;
         return;
     };

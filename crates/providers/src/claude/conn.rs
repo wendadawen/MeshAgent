@@ -1,17 +1,17 @@
 //! Claude Code 常驻进程连接管理、参数拼装与在线模型同步。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::{Arc, Mutex as SyncMutex, Weak};
 
 use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 use crate::claude::control::{
-    ClaudeLaunchArgs, build_claude_args_with_options, build_permission_response, encode_mcp_config,
-    resume_session_missing,
+    CONTROL_ERROR_PREFIX, ClaudeLaunchArgs, build_claude_args_with_options,
+    build_permission_response, encode_mcp_config, resume_session_missing,
 };
 pub(super) use crate::claude::dynamic::{AppliedEffort, ClaudeModelState, ReconcileOutcome};
 use crate::claude::dynamic::{
@@ -66,10 +66,14 @@ pub(super) struct ClaudeState {
     pub model_state: Mutex<ClaudeModelState>,
     pub permission: Mutex<PermissionMode>,
     pub channel: ConnSlot<NdjsonChannel>,
+    /// 活跃/握手期通道弱引用镜像，供无 Tokio runtime 的同步 `Drop` 兜底强杀进程组（V50-062）。
+    pub active_channel: SyncMutex<Option<Weak<NdjsonChannel>>>,
     /// 串行化进程启动与握手，绝不持 `channel` 锁跨越子进程初始化，确保 `stop()`/`process_status()` 零阻塞。
     pub ready_gate: Mutex<()>,
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
+    /// 按 `(channel_ptr, request_id)` 去重在途审批与提问请求（V50-738）。
+    pub in_flight_control_ids: SyncMutex<HashSet<(usize, String)>>,
     pub control_waiters: SyncMutex<HashMap<String, ControlWaiter>>,
     pub parser: Mutex<ClaudeTurnParser>,
     pub quota_cache: Arc<ClaudeQuotaCache>,
@@ -89,6 +93,22 @@ impl ClaudeState {
         super::claude_wire_model_with_cache(model, context_tier, Some(&self.init_cache))
     }
 
+    pub(super) fn release_control_id(&self, channel: &Arc<NdjsonChannel>, request_id: &str) {
+        let owner_ptr = Arc::as_ptr(channel) as usize;
+        self.in_flight_control_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(owner_ptr, request_id.to_owned()));
+    }
+
+    pub(super) fn abort_channel_sync(&self) -> Option<Arc<NdjsonChannel>> {
+        self.active_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .and_then(|weak| weak.upgrade())
+    }
+
     /// 主动摘槽回收常驻通道、广播 `alive: false` 并清空已应用模型态。
     pub(super) async fn detach_channel_and_reset_applied(&self, ch: &Arc<NdjsonChannel>) {
         self.channel
@@ -103,6 +123,7 @@ impl ClaudeState {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
         let (
+            target_rev,
             raw_model,
             raw_tier,
             desired_model,
@@ -120,6 +141,7 @@ impl ClaudeState {
                 return Ok(Arc::clone(ch));
             }
             (
+                m.revision,
                 m.model.clone(),
                 m.context_tier.clone(),
                 target,
@@ -138,11 +160,21 @@ impl ClaudeState {
                     desired_fast,
                     desired_thinking,
                 )
-                .await?
+                .await
             {
-                ReconcileOutcome::Applied => return Ok(existing),
-                ReconcileOutcome::NeedsRestart => {
+                Ok(ReconcileOutcome::Applied) => return Ok(existing),
+                Ok(ReconcileOutcome::NeedsRestart) => {
                     self.detach_channel_and_reset_applied(&existing).await;
+                }
+                Err(err) => {
+                    // 活跃轮延迟的 set_model 在下轮 ensure_channel 被拒后须回滚至最近有效目标，避免永久卡死（V50-740）。
+                    let mut m = self.model_state.lock().await;
+                    if m.revision == target_rev
+                        && let Some(prev) = m.last_good_target.clone()
+                    {
+                        m.restore_target(prev);
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -204,7 +236,7 @@ impl ClaudeState {
         target_fast: bool,
         target_thinking: bool,
     ) -> Result<ReconcileOutcome, ProviderError> {
-        let (can_live, need_model, need_flags) = {
+        let (can_live, need_model, need_flags, prev_model, prev_effort, prev_fast) = {
             let m = self.model_state.lock().await;
             let can_live = can_apply_flag_settings_live(
                 &m.applied_effort,
@@ -216,6 +248,9 @@ impl ClaudeState {
                 can_live,
                 m.applied_model.as_deref() != Some(target_model),
                 !m.applied_effort.matches(target_effort) || m.applied_fast != Some(target_fast),
+                m.applied_model.clone(),
+                m.applied_effort.clone(),
+                m.applied_fast,
             )
         };
         if !can_live {
@@ -223,9 +258,18 @@ impl ClaudeState {
         }
         if need_model {
             self.model_state.lock().await.applied_model = None;
-            self.apply_model(channel, target_model).await?;
-            if self.channel.generation_of(channel).await.is_some() {
-                self.model_state.lock().await.applied_model = Some(target_model.to_owned());
+            match self.apply_model(channel, target_model).await {
+                Ok(()) => {
+                    if self.channel.generation_of(channel).await.is_some() {
+                        self.model_state.lock().await.applied_model = Some(target_model.to_owned());
+                    }
+                }
+                Err(err) => {
+                    if is_explicit_control_rejection(&err, channel) {
+                        self.model_state.lock().await.applied_model = prev_model;
+                    }
+                    return Err(err);
+                }
             }
         }
         if need_flags {
@@ -247,8 +291,19 @@ impl ClaudeState {
                 Err(err) if is_flag_settings_unsupported(&err) => {
                     return Ok(ReconcileOutcome::NeedsRestart);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    // 远端明确拒绝且通道存活时恢复原 applied_*，避免下轮误触发重启（V50-743）。
+                    if is_explicit_control_rejection(&err, channel) {
+                        let mut m = self.model_state.lock().await;
+                        m.applied_effort = prev_effort;
+                        m.applied_fast = prev_fast;
+                    }
+                    return Err(err);
+                }
             }
+        }
+        if self.channel.generation_of(channel).await.is_some() {
+            self.model_state.lock().await.mark_current_target_good();
         }
         Ok(ReconcileOutcome::Applied)
     }
@@ -280,12 +335,19 @@ impl ClaudeState {
         self.channel
             .install_and_notify(Arc::clone(&channel), &self.flags, &self.events)
             .await?;
+        // 进程重启安装新通道后清空已消费 result 去重集合，防止新进程复用 uuid/request_id 吞掉 TurnFinished（V50-628）。
+        self.parser.lock().await.clear_consumed_results();
+        *self
+            .active_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&channel));
         {
             let mut m = self.model_state.lock().await;
             m.applied_effort = AppliedEffort::from_option(effort);
             m.applied_fast = Some(fast);
             m.applied_thinking = Some(thinking);
             m.applied_model = Some(model);
+            m.mark_current_target_good();
         }
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;
@@ -335,6 +397,10 @@ impl ClaudeState {
         );
         let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &env)?;
         let channel = Arc::new(channel);
+        *self
+            .active_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&channel));
         let (activate_tx, activate_rx) = oneshot::channel();
         let handshake_error = new_handshake_error_slot();
         let state_loop = Arc::clone(self);
@@ -439,6 +505,7 @@ impl ClaudeState {
         }) else {
             return;
         };
+        self.sent_turn_notify.notify_waiters();
         let _ = tokio::time::timeout(
             STOP_DRAIN_TIMEOUT,
             self.cancel_pending_requests(channel, false),
@@ -447,11 +514,15 @@ impl ClaudeState {
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
     }
 
-    /// `ClaudeSession::drop` 异步兜底回收：关停通道并清空待决请求表，断开强引用链。
+    /// `ClaudeSession::drop` 异步兜底回收：先立刻关停通道避免干等 STOP_DRAIN_TIMEOUT（V50-243），再清空待决请求表。
     pub(super) async fn shutdown_for_drop(&self) {
         self.channel.shutdown().await;
         let _ = self.approvals.drain().await;
         let _ = self.questions.drain().await;
+        self.in_flight_control_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub(super) async fn cancel_pending_requests(
@@ -459,6 +530,19 @@ impl ClaudeState {
         channel: Option<&Arc<NdjsonChannel>>,
         interrupt: bool,
     ) {
+        {
+            let mut ids = self
+                .in_flight_control_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match channel {
+                Some(ch) => {
+                    let owner_ptr = Arc::as_ptr(ch) as usize;
+                    ids.retain(|(ptr, _)| *ptr != owner_ptr);
+                }
+                None => ids.clear(),
+            }
+        }
         let approvals = self
             .approvals
             .drain_matching(channel, |item, ch| Arc::ptr_eq(&item.channel, ch))
@@ -481,6 +565,12 @@ impl ClaudeState {
             let _ = ch.send(&reply).await;
         }
     }
+}
+
+fn is_explicit_control_rejection(err: &ProviderError, channel: &NdjsonChannel) -> bool {
+    matches!(err, ProviderError::Process(msg) if msg.starts_with(CONTROL_ERROR_PREFIX))
+        && !channel.is_closed()
+        && channel.is_writable()
 }
 
 #[cfg(test)]

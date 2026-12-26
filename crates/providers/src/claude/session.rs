@@ -1,6 +1,6 @@
 //! Claude Code `DriverSession` 实现：发送轮次、审批与提问回包、热切模型/权限与原生打断。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +32,8 @@ use crate::traits::{
 
 const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
 const DEFAULT_CANCEL_GRACE_MS: u64 = 5_000;
+/// 写 `user` 帧遇 `BrokenPipe` 时等待 `pump_claude` 排空 stdout 尾帧（如结构化 429 错误）的有界上限（略大于 500ms 看门狗）。
+const BROKEN_PIPE_WAIT_LIMIT: Duration = Duration::from_millis(650);
 
 pub(crate) struct ClaudeSession {
     state: Arc<ClaudeState>,
@@ -44,6 +46,11 @@ impl ClaudeSession {
         quota_cache: Arc<ClaudeQuotaCache>,
         init_cache: Arc<ClaudeInitCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        super::validate_claude_tier_and_effort(
+            spec.context_tier.as_deref(),
+            spec.effort.as_deref(),
+        )?;
+        super::validate_claude_auto_compact(spec.auto_compact.as_deref())?;
         let external_id = trim_non_empty(spec.external_id.as_deref());
         let (events, rx) = mpsc::unbounded_channel();
         let mut env = Vec::new();
@@ -80,12 +87,15 @@ impl ClaudeSession {
                 applied_fast: None,
                 applied_thinking: None,
                 applied_model: None,
+                last_good_target: None,
             }),
             permission: Mutex::new(spec.permission),
             channel: ConnSlot::default(),
+            active_channel: std::sync::Mutex::new(None),
             ready_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
+            in_flight_control_ids: std::sync::Mutex::new(HashSet::new()),
             control_waiters: std::sync::Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             quota_cache,
@@ -131,6 +141,13 @@ impl Drop for ClaudeSession {
     fn drop(&mut self) {
         self.state.flags.mark_stopped();
         let _ = self.state.stopped_tx.send(true);
+        // 无论是否存在 Tokio runtime，同步终止通道并强杀进程组，避免孤儿与僵尸残留（V50-062 / V50-243）。
+        if let Some(ch) = self.state.abort_channel_sync() {
+            ch.abort_sync();
+            if let Some(pid) = ch.pid() {
+                mesh_execution::kill_process_group_now(pid);
+            }
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(&self.state);
             handle.spawn(async move {
@@ -231,14 +248,32 @@ impl DriverSession for ClaudeSession {
             };
             // 不持 `sent_turn` 跨越 stdin 写入，避免子进程 stdout 背压与入站泵/interrupt 互锁。
             let result = channel.send(&build_user_frame(&input)).await;
-            if result.is_err() {
-                let mut sent = state.sent_turn.lock().await;
-                if *sent == turn_gen {
-                    *sent = 0;
-                }
-            }
             if let Err(err) = result {
                 let cancelled = state.flags.was_cancelled(turn_gen);
+                // BrokenPipe 后 stdout 仍保持排空：暂不清 sent_turn，有界等待尾帧（如结构化 429）被入站泵收尾（V50-986）。
+                if !cancelled && !channel.is_closed() && !channel.is_writable() {
+                    let _ = tokio::time::timeout(BROKEN_PIPE_WAIT_LIMIT, async {
+                        loop {
+                            let notified = state.sent_turn_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if state.flags.current() != Some(turn_gen) || channel.is_closed() {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await;
+                    if state.flags.current() != Some(turn_gen) {
+                        return;
+                    }
+                }
+                {
+                    let mut sent = state.sent_turn.lock().await;
+                    if *sent == turn_gen {
+                        *sent = 0;
+                    }
+                }
                 let error = if cancelled {
                     None
                 } else {
@@ -280,6 +315,8 @@ impl DriverSession for ClaudeSession {
             .approvals
             .take(approval_id, "未找到待处理的审批请求")
             .await?;
+        self.state
+            .release_control_id(&pending.channel, &pending.request_id);
         let reply = build_permission_response(&pending.request_id, decision, &pending.input, false);
         pending.channel.send(&reply).await
     }
@@ -290,6 +327,8 @@ impl DriverSession for ClaudeSession {
             .questions
             .take(question_id, "未找到待回答的提问")
             .await?;
+        self.state
+            .release_control_id(&pending.channel, &pending.request_id);
         let reply = build_question_response(
             &pending.request_id,
             &pending.input,
@@ -343,18 +382,23 @@ impl DriverSession for ClaudeSession {
         thinking: bool,
         context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
+        let trimmed_model = model.trim();
+        if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
+            super::control::validate_cli_token("model", trimmed_model)?;
+        }
+        super::validate_claude_tier_and_effort(context_tier, effort)?;
         let next_effort = trim_non_empty(effort);
         let next_tier = trim_non_empty(context_tier);
         let (my_rev, prev_target) = {
             let mut m = self.state.model_state.lock().await;
-            let prev = (
-                m.model.clone(),
-                m.context_tier.clone(),
-                m.effort.clone(),
-                m.fast,
-                m.thinking,
+            let prev = m.snapshot_target();
+            let rev = m.set_target(
+                trimmed_model.to_string(),
+                next_tier,
+                next_effort,
+                fast,
+                thinking,
             );
-            let rev = m.set_target(model.to_string(), next_tier, next_effort, fast, thinking);
             (rev, prev)
         };
         if self.state.flags.is_active() {
@@ -386,11 +430,7 @@ impl DriverSession for ClaudeSession {
                     // 远端拒绝后回滚目标态，防止后续正常轮次持续套用非法模型反复失败。
                     let mut m = self.state.model_state.lock().await;
                     if m.revision == my_rev {
-                        m.model = prev_target.0;
-                        m.context_tier = prev_target.1;
-                        m.effort = prev_target.2;
-                        m.fast = prev_target.3;
-                        m.thinking = prev_target.4;
+                        m.restore_target(prev_target);
                     }
                     return Err(err);
                 }
@@ -488,101 +528,5 @@ fn spawn_claude_cancel_grace(state: Arc<ClaudeState>, turn_gen: u64) {
 }
 
 #[cfg(all(test, unix))]
-mod drop_tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::*;
-    use mesh_protocol::ExternalMcpServer;
-
-    #[tokio::test]
-    async fn dropping_claude_session_terminates_child_releases_state_and_removes_mcp_temp_file() {
-        let dir = std::env::temp_dir().join(format!("mesh-claude-drop-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create dir");
-        let bin = dir.join("fake-claude");
-        let args_log = dir.join("args.log");
-        let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-printf '%s\n' "$@" > "{}"
-IFS= read -r line
-id=${{line#*\"request_id\":\"}}
-id=${{id%%\"*}}
-printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
-while IFS= read -r _; do :; done
-"#,
-            args_log.display()
-        );
-        std::fs::write(&bin, script).expect("write script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert!(
-            std::process::Command::new(&bin)
-                .arg("--warmup")
-                .status()
-                .expect("warmup")
-                .success()
-        );
-
-        let spec = SessionLaunchSpec {
-            cwd: dir.clone(),
-            model: "sonnet".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: PermissionMode::Auto,
-            external_id: None,
-            mcp_servers: vec![ExternalMcpServer {
-                name: "secret_srv".into(),
-                command: "/bin/true".into(),
-                args: vec![],
-                env: vec![("API_TOKEN".into(), "super-secret-value".into())],
-            }],
-            auto_compact: None,
-            system_prompt: None,
-        };
-        let (session, mut rx) = ClaudeSession::open(
-            bin,
-            spec,
-            Arc::new(ClaudeQuotaCache::default()),
-            Arc::new(ClaudeInitCache::default()),
-        )
-        .expect("open session");
-        session.warm_up().await.expect("warm up");
-
-        let pid = session.process_status().await.pid.expect("child pid");
-        let mcp_path = std::fs::read_to_string(&args_log)
-            .expect("read args")
-            .lines()
-            .find_map(|line| line.strip_prefix("--mcp-config="))
-            .map(PathBuf::from)
-            .expect("应传递 --mcp-config= 路径");
-        assert!(mcp_path.is_file(), "运行期 MCP 临时密钥文件应存在");
-
-        let weak_state = Arc::downgrade(&session.state);
-        // 直接 drop 会话（不调用 stop()），验证零进程、State 与密钥文件泄漏。
-        drop(session);
-
-        // 等待事件通道彻底关闭（仅当全部 Arc<ClaudeState> 与 pump_claude 释放后发生）。
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while rx.recv().await.is_some() {}
-        })
-        .await
-        .expect("drop 后 ClaudeState 与后台泵必须在有界时间内彻底退出");
-
-        assert!(
-            weak_state.upgrade().is_none(),
-            "ClaudeState 不得残留强引用环"
-        );
-        assert!(
-            !mcp_path.exists(),
-            "含 MCP 密钥的 PrivateTempFile 必须已删除"
-        );
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(!alive, "drop 后常驻子进程 PID {pid} 必须已终止");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "session_drop_tests.rs"]
+mod drop_tests;
