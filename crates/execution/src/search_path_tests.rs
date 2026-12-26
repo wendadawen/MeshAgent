@@ -412,6 +412,77 @@ fn latest_nvm_node_bin_ranks_stable_above_prerelease_of_same_version() -> std::i
         Some(node_root.join("v22.14.1-rc.1/bin"))
     );
 
+    // 严格 SemVer 2.0.0：拒绝多重 `v`、短版本、前导零预发布、空预发布及非法构建元数据。
+    for invalid in [
+        "vvv99.0.0",
+        "v2026",
+        "v22.14",
+        "v22.14.0.1",
+        "v022.14.0",
+        "v22.14.0-rc.02",
+        "v22.14.0-",
+        "v22.14.0-rc..1",
+        "v22.14.0+",
+        "v22.14.0+bad_meta",
+    ] {
+        assert_eq!(
+            parse_nvm_version(invalid),
+            None,
+            "应拒绝非法版本: {invalid}"
+        );
+        std::fs::create_dir_all(node_root.join(invalid).join("bin"))?;
+    }
+    // 合法构建元数据与单个 0 预发布仍应正常解析。
+    assert!(parse_nvm_version("v22.14.1+build.1").is_some());
+    assert!(parse_nvm_version("v22.14.1-rc.0").is_some());
+    assert_eq!(
+        latest_nvm_node_bin(&root),
+        Some(node_root.join("v22.14.1-rc.1/bin"))
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_blank_and_missing_base_path_segments_fall_back_safely() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("mesh-path-rel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let cwd_bin = root.join("bin");
+    std::fs::create_dir_all(&cwd_bin)?;
+    let fake = cwd_bin.join("mesh-fake-exec");
+    std::fs::write(&fake, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+
+    // relative PATH（`.` 与 `./bin`）必须被过滤，不出现在增强后的 PATH 中，也不被 find_binary_in_path 解析。
+    let rel_path = OsStr::new(".:./bin:relative/dir:   :/nonexistent/mesh-missing-dir");
+    let augmented = augment_path(Some(rel_path), None, false).expect("应兜底 Unix 系统目录");
+    let dirs: Vec<_> = std::env::split_paths(&augmented).collect();
+    assert!(
+        dirs.iter().all(|d| d.is_absolute()),
+        "不得保留相对路径段: {dirs:?}"
+    );
+    assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+    assert!(dirs.contains(&PathBuf::from("/bin")));
+    assert_eq!(find_binary_in_path("sh", &augmented), find_binary("sh"));
+
+    // 纯空白或仅含不存在绝对目录的 PATH 均须兜底 `/usr/bin` 与 `/bin`，保证 `sh` 可查找。
+    for raw in ["   ", "\t  \t", "/nonexistent/mesh-missing-dir"] {
+        let out = augment_path(Some(OsStr::new(raw)), None, false).expect("应兜底系统目录");
+        let out_dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert!(out_dirs.contains(&PathBuf::from("/usr/bin")));
+        assert!(out_dirs.contains(&PathBuf::from("/bin")));
+    }
+
+    // `find_binary_in_path` 本身也必须跳过相对目录，避免 CWD 二进制劫持。
+    assert_eq!(
+        find_binary_in_path("Cargo.toml", OsStr::new(".:./crates/execution")),
+        None
+    );
+
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }

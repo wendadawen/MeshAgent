@@ -197,6 +197,12 @@ fn resolve_candidate_with_exts(
     None
 }
 
+/// 仅接受非空、非纯空白且为绝对路径的 `PATH` 目录段（阻断 `.`、`./bin` 等相对路径导致的 CWD 劫持）。
+fn is_safe_base_dir(dir: &Path) -> bool {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    !bytes.is_empty() && !bytes.iter().all(|b| b.is_ascii_whitespace()) && dir.is_absolute()
+}
+
 fn find_in_path_with_exts(
     name: &str,
     search_path: &OsStr,
@@ -211,7 +217,7 @@ fn find_in_path_with_exts(
         return resolve_candidate_with_exts(candidate, pathext, &check_file);
     }
     std::env::split_paths(search_path)
-        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter(|dir| is_safe_base_dir(dir))
         .find_map(|dir| resolve_candidate_with_exts(&dir.join(name), pathext, &check_file))
 }
 
@@ -300,16 +306,18 @@ fn augment_path_with_env(
     if prefer_local && let Some(local) = &local {
         add(local.clone());
     }
-    let mut added_base = false;
+    let mut has_existing_base = false;
     if let Some(base) = base {
         for dir in std::env::split_paths(base) {
-            if !dir.as_os_str().is_empty() {
-                added_base = true;
+            if is_safe_base_dir(&dir) {
+                if dir.is_dir() {
+                    has_existing_base = true;
+                }
                 add(dir);
             }
         }
     }
-    if !added_base {
+    if !has_existing_base {
         #[cfg(unix)]
         for sys in ["/usr/bin", "/bin"] {
             add(PathBuf::from(sys));
@@ -422,7 +430,7 @@ impl PartialOrd for PreIdent {
 
 #[derive(Debug, PartialEq, Eq)]
 struct NvmVersion {
-    core: Vec<u32>,
+    core: [u32; 3],
     is_stable: bool,
     prerelease: Vec<PreIdent>,
 }
@@ -443,30 +451,60 @@ impl PartialOrd for NvmVersion {
     }
 }
 
+fn is_valid_semver_ident(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_semver_num_no_leading_zero<T: std::str::FromStr>(part: &str) -> Option<T> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return None;
+    }
+    part.parse::<T>().ok()
+}
+
 fn parse_nvm_version(name: &str) -> Option<NvmVersion> {
-    let trimmed = name.trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    // SemVer 2.0.0：最多允许单个前导 `v`/`V`，拒绝多重 `vvv...`。
+    let trimmed = name.strip_prefix(['v', 'V']).unwrap_or(name);
+    let (without_build, build_meta) = match trimmed.split_once('+') {
+        Some((base, build)) => (base, Some(build)),
+        None => (trimmed, None),
+    };
+    if let Some(build) = build_meta
+        && (build.is_empty() || !build.split('.').all(is_valid_semver_ident))
+    {
+        return None;
+    }
     let (core_str, pre_str) = match without_build.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (without_build, None),
     };
-    let core: Vec<u32> = core_str
-        .split('.')
-        .map(|part| part.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if core.is_empty() {
+    let mut core_parts = core_str.split('.');
+    let core = [
+        parse_semver_num_no_leading_zero(core_parts.next()?)?,
+        parse_semver_num_no_leading_zero(core_parts.next()?)?,
+        parse_semver_num_no_leading_zero(core_parts.next()?)?,
+    ];
+    if core_parts.next().is_some() {
         return None;
     }
     let (is_stable, prerelease) = match pre_str {
-        None | Some("") => (pre_str.is_none(), Vec::new()),
+        None => (true, Vec::new()),
+        Some("") => return None,
         Some(pre) => {
-            let idents = pre
-                .split('.')
-                .map(|part| match part.parse::<u64>() {
-                    Ok(num) => PreIdent::Numeric(num),
-                    Err(_) => PreIdent::Text(part.to_owned()),
-                })
-                .collect();
+            let mut idents = Vec::new();
+            for part in pre.split('.') {
+                if !is_valid_semver_ident(part) {
+                    return None;
+                }
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    idents.push(PreIdent::Numeric(parse_semver_num_no_leading_zero(part)?));
+                } else {
+                    idents.push(PreIdent::Text(part.to_owned()));
+                }
+            }
             (false, idents)
         }
     };
