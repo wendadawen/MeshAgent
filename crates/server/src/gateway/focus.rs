@@ -5,10 +5,24 @@
 //! 2. 按连接显式上报的 `StreamFilter` 跳过非关注会话的高频正文/工具流水，节省移动网络与中继带宽。
 
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{Event, EventEnvelope, StreamFilter};
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
+
+/// 同一 Link 共享的常规在途请求上限（防止多连接倍增并发）。
+pub(super) const LINK_MAX_INFLIGHT_RPCS: usize = 64;
+/// 同一 Link 共享的紧急控制指令在途上限。
+pub(super) const LINK_MAX_EMERGENCY_INFLIGHT_RPCS: usize = 16;
+/// 同一 Link 允许同时存活（含待踢下线旧连接）的最大连接数上限。
+pub(super) const MAX_CONNS_PER_LINK: usize = 4;
+
+struct LinkQuota {
+    inflight: Arc<Semaphore>,
+    emergency_inflight: Arc<Semaphore>,
+    active_conns: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FocusState {
@@ -19,10 +33,17 @@ struct FocusState {
     stream: StreamFilter,
 }
 
-#[derive(Debug, Clone)]
 struct ConnMeta {
     link_id: String,
     superseded: bool,
+    kick_tx: watch::Sender<bool>,
+}
+
+/// 新认证连接注册成功后的共享配额与被取代通知句柄。
+pub(super) struct RegisteredConn {
+    pub(super) superseded_rx: watch::Receiver<bool>,
+    pub(super) inflight: Arc<Semaphore>,
+    pub(super) emergency_inflight: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -30,28 +51,37 @@ struct FocusInner {
     conns: HashMap<Uuid, FocusState>,
     conn_meta: HashMap<Uuid, ConnMeta>,
     link_latest: HashMap<String, Uuid>,
+    link_quotas: HashMap<String, LinkQuota>,
 }
 
 impl FocusInner {
-    /// 将 `conn_id` 激活为该 Link 当前唯一有效连接，并立即驱逐并标记该 Link 的旧连接焦点失效。
-    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) {
+    /// 将 `conn_id` 激活为该 Link 当前唯一有效连接，立即驱逐并向旧连接广播踢下线信号。
+    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) -> Option<watch::Receiver<bool>> {
         if let Some(prev_id) = self.link_latest.insert(link_id.to_owned(), conn_id)
             && prev_id != conn_id
         {
             self.conns.remove(&prev_id);
             if let Some(prev_meta) = self.conn_meta.get_mut(&prev_id) {
                 prev_meta.superseded = true;
+                let _ = prev_meta.kick_tx.send(true);
             }
         }
         self.conns
             .retain(|id, state| *id == conn_id || state.link_id.as_deref() != Some(link_id));
+        if let Some(meta) = self.conn_meta.get_mut(&conn_id) {
+            meta.superseded = false;
+            return None;
+        }
+        let (kick_tx, kick_rx) = watch::channel(false);
         self.conn_meta.insert(
             conn_id,
             ConnMeta {
                 link_id: link_id.to_owned(),
                 superseded: false,
+                kick_tx,
             },
         );
+        Some(kick_rx)
     }
 }
 
@@ -77,13 +107,35 @@ fn normalize_stream(stream: StreamFilter) -> StreamFilter {
 }
 
 impl FocusRegistry {
-    /// 新认证连接上线时登记其所属 Link，并立即清理该 Link 滞留的旧连接焦点记录。
-    pub(crate) fn register_conn(&self, conn_id: Uuid, link_id: &str) {
+    /// 新认证连接上线时登记其所属 Link：校验单 Link 最大连接数、分配共享并发信号量，并踢下线同 Link 旧连接。
+    pub(super) fn register_conn(&self, conn_id: Uuid, link_id: &str) -> Option<RegisteredConn> {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
-        inner.activate_conn(conn_id, link_id);
+        let quota = inner
+            .link_quotas
+            .entry(link_id.to_owned())
+            .or_insert_with(|| LinkQuota {
+                inflight: Arc::new(Semaphore::new(LINK_MAX_INFLIGHT_RPCS)),
+                emergency_inflight: Arc::new(Semaphore::new(LINK_MAX_EMERGENCY_INFLIGHT_RPCS)),
+                active_conns: 0,
+            });
+        if quota.active_conns >= MAX_CONNS_PER_LINK {
+            return None;
+        }
+        quota.active_conns += 1;
+        let inflight = Arc::clone(&quota.inflight);
+        let emergency_inflight = Arc::clone(&quota.emergency_inflight);
+        let superseded_rx = inner
+            .activate_conn(conn_id, link_id)
+            .unwrap_or_else(|| watch::channel(false).1);
+        Some(RegisteredConn {
+            superseded_rx,
+            inflight,
+            emergency_inflight,
+        })
     }
 
-    /// 按所属 Link 更新指定连接的聚焦会话、前后台状态与高频流过滤模式；已被新连接取代的旧连接更新将被忽略。
+    /// 按所属 Link 更新指定连接的聚焦会话、前后台状态与高频流过滤模式；
+    /// 返回 `false` 表示该连接已被新连接取代并被拒绝更新。
     pub(crate) fn set_for_link(
         &self,
         conn_id: Uuid,
@@ -92,21 +144,21 @@ impl FocusRegistry {
         active: bool,
         desktop: bool,
         stream: StreamFilter,
-    ) {
+    ) -> bool {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
         match inner.conn_meta.get(&conn_id) {
-            Some(meta) if meta.superseded => return,
+            Some(meta) if meta.superseded => return false,
             Some(meta) if meta.link_id == link_id => {
                 if inner
                     .link_latest
                     .get(link_id)
                     .is_some_and(|latest| *latest != conn_id)
                 {
-                    return;
+                    return false;
                 }
             }
             _ => {
-                inner.activate_conn(conn_id, link_id);
+                let _ = inner.activate_conn(conn_id, link_id);
             }
         }
         let cleaned = session_id
@@ -122,6 +174,7 @@ impl FocusRegistry {
                 stream: normalize_stream(stream),
             },
         );
+        true
     }
 
     /// 更新指定连接的聚焦会话、前后台状态与高频流过滤模式（单测无 Link 身份辅助入口）。
@@ -149,17 +202,24 @@ impl FocusRegistry {
         );
     }
 
-    /// 连接断开时清理其聚焦状态与连接元数据，且不误删已被新连接接管的 `link_latest`。
+    /// 连接断开时清理其聚焦状态、连接元数据与共享配额引用计数，且不误删已被新连接接管的 `link_latest`。
     pub(crate) fn remove(&self, conn_id: Uuid) {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
         inner.conns.remove(&conn_id);
-        if let Some(meta) = inner.conn_meta.remove(&conn_id)
-            && inner
+        if let Some(meta) = inner.conn_meta.remove(&conn_id) {
+            if inner
                 .link_latest
                 .get(&meta.link_id)
                 .is_some_and(|latest| *latest == conn_id)
-        {
-            inner.link_latest.remove(&meta.link_id);
+            {
+                inner.link_latest.remove(&meta.link_id);
+            }
+            if let Some(quota) = inner.link_quotas.get_mut(&meta.link_id) {
+                quota.active_conns = quota.active_conns.saturating_sub(1);
+                if quota.active_conns == 0 {
+                    inner.link_quotas.remove(&meta.link_id);
+                }
+            }
         }
     }
 
@@ -192,8 +252,15 @@ impl FocusRegistry {
         })
     }
 
-    /// 仅在非打断成功回合且存在另一台前台直视同会话的桌面端时置位 `suppress_notify`，实时与补齐路径共用。
+    /// 仅在非打断成功回合、接收端非桌面端且存在另一台前台直视同会话的桌面端时置位 `suppress_notify`。
     pub(crate) fn apply_suppress_notify(&self, conn_id: Uuid, envelope: &mut EventEnvelope) {
+        let receiver_is_desktop = crate::util::lock_unpoisoned(&self.inner)
+            .conns
+            .get(&conn_id)
+            .is_some_and(|state| state.desktop);
+        if receiver_is_desktop {
+            return;
+        }
         if let Event::TurnFinished {
             ok: true,
             interrupted: false,
@@ -351,5 +418,60 @@ mod tests {
                 ..
             }
         ));
+
+        // 另一台桌面端也不得被置位 suppress_notify（V50-846）。
+        let desktop2 = Uuid::new_v4();
+        reg.set(desktop2, Some("s1".into()), true, true, StreamFilter::All);
+        let mut env_desktop = mk(true, false);
+        reg.apply_suppress_notify(desktop2, &mut env_desktop);
+        assert!(matches!(
+            env_desktop.event,
+            Event::TurnFinished {
+                suppress_notify: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn register_conn_kicks_old_conn_shares_quota_and_caps_conns_per_link() {
+        let reg = FocusRegistry::default();
+        let c1 = Uuid::new_v4();
+        let c2 = Uuid::new_v4();
+        let r1 = reg.register_conn(c1, "link-a").expect("c1 registered");
+        assert!(reg.set_for_link(
+            c1,
+            "link-a",
+            Some("s1".into()),
+            true,
+            true,
+            StreamFilter::All
+        ));
+        let r2 = reg.register_conn(c2, "link-a").expect("c2 registered");
+        assert!(*r1.superseded_rx.borrow(), "旧连接必须收到被取代断开信号");
+        assert!(
+            !reg.set_for_link(
+                c1,
+                "link-a",
+                Some("s1".into()),
+                true,
+                true,
+                StreamFilter::All
+            ),
+            "被取代连接重发 SetFocus 必须返回 false"
+        );
+        assert!(Arc::ptr_eq(&r1.inflight, &r2.inflight));
+        assert!(Arc::ptr_eq(&r1.emergency_inflight, &r2.emergency_inflight));
+        let mut extra = vec![c1, c2];
+        while extra.len() < MAX_CONNS_PER_LINK {
+            let cid = Uuid::new_v4();
+            assert!(reg.register_conn(cid, "link-a").is_some());
+            extra.push(cid);
+        }
+        assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_none());
+        for cid in extra {
+            reg.remove(cid);
+        }
+        assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_some());
     }
 }

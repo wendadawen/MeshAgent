@@ -307,8 +307,15 @@ async fn run_writer(
                     }
                 }
             }
-            // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
-            if prefer_data && let Ok(item) = data_rx.try_recv() {
+            // 控制帧优先于心跳与数据帧，防止持续心跳 + 数据队列满载饿死 InterruptSession/StopHub/RateLimited 回包。
+            if let Ok(item) = control_rx.try_recv() {
+                let mut slot = crate::util::lock_unpoisoned(&heartbeat_ack);
+                if slot.is_none() {
+                    *slot = Some(ts);
+                }
+                item
+            } else if prefer_data && let Ok(item) = data_rx.try_recv() {
+                // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
                 let mut slot = crate::util::lock_unpoisoned(&heartbeat_ack);
                 if slot.is_none() {
                     *slot = Some(ts);
@@ -458,17 +465,45 @@ pub(super) async fn wait_revoked(
 
 #[derive(serde::Deserialize)]
 struct RequestHeader<'a> {
-    frame: &'a str,
+    frame: std::borrow::Cow<'a, str>,
     id: u64,
 }
 
-/// 轻量提取未知请求帧的 `id`（不分配 `serde_json::Value` 树，防止大帧二次解析放大）。
+#[derive(serde::Deserialize)]
+struct RequestCommandHeader<'a> {
+    #[serde(default)]
+    command: Option<CommandTag<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct CommandTag<'a> {
+    #[serde(rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// 轻量提取请求帧的 `id`（不分配 `serde_json::Value` 树，且不对 > 64 KiB 帧直接失明断开连接）。
 pub(super) fn request_id(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
     let header: RequestHeader<'_> = serde_json::from_slice(bytes).ok()?;
     (header.frame == "request").then_some(header.id)
+}
+
+/// 区分已知指令的参数错误（`InvalidInput`）与未知指令（`Unsupported`）。
+pub(super) fn classify_decode_error(bytes: &[u8]) -> (mesh_protocol::ErrorCode, &'static str) {
+    let Ok(header) = serde_json::from_slice::<RequestCommandHeader<'_>>(bytes) else {
+        return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
+    };
+    let Some(kind) = header.command.and_then(|cmd| cmd.kind) else {
+        return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
+    };
+    // 复用协议枚举自身反序列化校验 tag 是否已知，保持单一真源。
+    let probe = serde_json::json!({ "type": kind.as_ref() });
+    match serde_json::from_value::<mesh_protocol::Command>(probe) {
+        Ok(_) => (mesh_protocol::ErrorCode::InvalidInput, "指令参数无效"),
+        Err(err) if err.to_string().contains("unknown variant") => {
+            (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式")
+        }
+        Err(_) => (mesh_protocol::ErrorCode::InvalidInput, "指令参数无效"),
+    }
 }
 
 #[cfg(test)]

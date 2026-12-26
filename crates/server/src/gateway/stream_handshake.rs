@@ -68,11 +68,9 @@ impl UnauthGuard {
             Ok(frame) => frame,
             Err(err) => {
                 if authenticated && let Some(id) = request_id(bytes) {
-                    tracing::warn!("不支持的指令: {err}");
-                    let result = RpcResult::Err(ErrorPayload::new(
-                        ErrorCode::Unsupported,
-                        "不支持的指令格式",
-                    ));
+                    let (code, detail) = crate::gateway::stream_sync::classify_decode_error(bytes);
+                    tracing::warn!(?code, "请求帧解析失败: {err}");
+                    let result = RpcResult::Err(ErrorPayload::new(code, detail));
                     if matches!(
                         writer.try_send_control(ServerFrame::Response { id, result }),
                         SendState::Sent
@@ -313,7 +311,7 @@ async fn read_hello(
             protocol_version,
             token,
             since_seq,
-        }) => Ok((protocol_version, token.filter(|v| !v.is_empty()), since_seq)),
+        }) => Ok((protocol_version, token, since_seq)),
         Ok(_) => Err(ErrorPayload::new(
             ErrorCode::ProtocolMismatch,
             "首帧不是 Hello",
@@ -352,5 +350,28 @@ mod tests {
         assert_eq!(welcome_ahead, 19);
         assert!(sync_ahead.force_resync);
         assert_eq!(sync_ahead.catchup_until, Some(19));
+    }
+
+    #[test]
+    fn large_request_id_and_decode_error_classification_work() {
+        use crate::gateway::stream_sync::{classify_decode_error, request_id};
+        let pad = "a".repeat(70 * 1024);
+        let unknown = format!(
+            r#"{{"frame":"request","id":42,"command":{{"type":"no_such_cmd","pad":"{pad}"}}}}"#
+        );
+        assert_eq!(request_id(unknown.as_bytes()), Some(42));
+        assert_eq!(
+            classify_decode_error(unknown.as_bytes()).0,
+            ErrorCode::Unsupported
+        );
+
+        let bad_arg = format!(
+            r#"{{"frame":"request","id":43,"command":{{"type":"send_message","session_id":123,"pad":"{pad}"}}}}"#
+        );
+        assert_eq!(request_id(bad_arg.as_bytes()), Some(43));
+        assert_eq!(
+            classify_decode_error(bad_arg.as_bytes()).0,
+            ErrorCode::InvalidInput
+        );
     }
 }

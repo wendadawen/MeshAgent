@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mesh_protocol::{
     ClientFrame, Command, ErrorCode, ErrorPayload, EventEnvelope, Reply, RpcResult, ServerFrame,
+    StreamFilter,
 };
 use mesh_transport::Channel;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
@@ -20,13 +21,25 @@ use crate::gateway::stream_sync::{
 
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// 单条连接允许同时在途的常规 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
+/// 拒帧关闭前最长等待时间，防止写阻塞连接拖住焦点回收与连接退出。
+const REJECT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 单条连接允许同时在途的常规 RPC 请求上限（仅用于未认证连接兜底）。
 const MAX_INFLIGHT_RPCS: usize = 64;
 /// 紧急控制指令（中断会话、停止 Hub）的独立并发槽位上限，避免被常规慢请求饿死同时防滥用。
 pub(super) const MAX_EMERGENCY_INFLIGHT_RPCS: usize = 16;
 
 /// 处理一条传输通道的完整生命周期。
+#[cfg(test)]
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
+    handle_connection_with_cancel(channel, state, None).await;
+}
+
+/// 处理一条传输通道的完整生命周期，并支持外部取消信号（如热切/清空 `relay_url` 时立即断开旧中继通道）。
+pub(crate) async fn handle_connection_with_cancel(
+    channel: Box<dyn Channel>,
+    state: Arc<AppState>,
+    extra_cancel: Option<watch::Receiver<bool>>,
+) {
     let channel: Arc<dyn Channel> = Arc::from(channel);
     let peer = channel.peer_label();
     let hs = match handshake(channel.as_ref(), &peer, &state).await {
@@ -40,8 +53,34 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             return;
         }
     };
+    let conn_id = uuid::Uuid::new_v4();
+    let (superseded_rx, inflight, emergency_inflight) =
+        if let Some(principal) = hs.principal.as_ref() {
+            match state.focus.register_conn(conn_id, &principal.link_id) {
+                Some(reg) => (
+                    Some(reg.superseded_rx),
+                    reg.inflight,
+                    reg.emergency_inflight,
+                ),
+                None => {
+                    reject(
+                        channel.as_ref(),
+                        ErrorPayload::new(ErrorCode::RateLimited, "同一设备并发连接数已达上限"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            (
+                None,
+                Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
+                Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
+            )
+        };
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
     if !writer.send_and_wait(true, hs.welcome).await {
+        state.focus.remove(conn_id);
         writer.abort();
         drop(writer);
         let _ = channel.close().await;
@@ -50,10 +89,6 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let conn_id = uuid::Uuid::new_v4();
-    if let Some(principal) = hs.principal.as_ref() {
-        state.focus.register_conn(conn_id, &principal.link_id);
-    }
     let conn = Connection {
         conn_id,
         channel: &channel,
@@ -62,22 +97,24 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         state: &state,
         principal: hs.principal,
         cancel_rx,
-        inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
+        inflight,
     };
-    run_loop(
-        conn,
-        hs.events,
-        hs.ephemeral,
-        hs.revocations,
-        hs.child_cache,
-        hs.sync,
-    )
-    .await;
+    let loop_ctx = LoopContext {
+        events: hs.events,
+        ephemeral: hs.ephemeral,
+        revocations: hs.revocations,
+        child_cache: hs.child_cache,
+        sync: hs.sync,
+        emergency_inflight,
+        superseded_rx,
+        extra_cancel,
+    };
+    run_loop(conn, loop_ctx).await;
     drop(hs.unauth_permit);
+    state.focus.remove(conn_id);
     let _ = cancel_tx.send(true);
     // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
     cancel_tx.closed().await;
-    state.focus.remove(conn_id);
     state.web_preview.detach_for_conn(conn_id).await;
     drop(writer);
     let mut writer_task = writer_task;
@@ -101,14 +138,28 @@ pub(super) struct Connection<'a> {
     pub(super) inflight: Arc<Semaphore>,
 }
 
-async fn run_loop(
-    conn: Connection<'_>,
-    mut events: Option<broadcast::Receiver<EventEnvelope>>,
-    mut ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
+struct LoopContext {
+    events: Option<broadcast::Receiver<EventEnvelope>>,
+    ephemeral: Option<broadcast::Receiver<EventEnvelope>>,
     revocations: broadcast::Receiver<String>,
-    mut child_cache: ChildSessionCache,
-    mut sync: SyncCursor,
-) {
+    child_cache: ChildSessionCache,
+    sync: SyncCursor,
+    emergency_inflight: Arc<Semaphore>,
+    superseded_rx: Option<watch::Receiver<bool>>,
+    extra_cancel: Option<watch::Receiver<bool>>,
+}
+
+async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
+    let LoopContext {
+        mut events,
+        mut ephemeral,
+        revocations,
+        mut child_cache,
+        mut sync,
+        emergency_inflight,
+        mut superseded_rx,
+        mut extra_cancel,
+    } = ctx;
     let (channel, writer, state, peer, principal) = (
         conn.channel,
         conn.writer,
@@ -128,14 +179,16 @@ async fn run_loop(
     let mut prefer_sync = false;
     let mut frames_enabled = false;
     let mut catchup = CatchupPage::default();
-    let emergency_inflight = Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS));
     if sync.force_resync {
         catchup.schedule_resync(sync.catchup_until.unwrap_or(sync.last_sent));
         sync.force_resync = false;
     }
 
     loop {
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow()
+            || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow())
+            || superseded_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        {
             writer.abort();
             break;
         }
@@ -158,17 +211,32 @@ async fn run_loop(
                 writer.abort();
                 break;
             }
+            _ = wait_watch_true(&mut extra_cancel) => {
+                writer.abort();
+                break;
+            }
+            _ = wait_watch_true(&mut superseded_rx) => {
+                state.focus.remove(conn.conn_id);
+                reject_with_timeout(
+                    writer,
+                    ErrorPayload::new(ErrorCode::Disconnected, "同设备已在其他连接上线"),
+                )
+                .await;
+                break;
+            }
             _ = &mut revoked => {
+                // 先移除焦点再有界等待拒绝帧写出，杜绝写阻塞撤销连接误压制移动端通知。
+                state.focus.remove(conn.conn_id);
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => writer.abort(),
-                    _ = writer.reject_and_close(ErrorCode::Unauthorized.into()) => {}
+                    _ = reject_with_timeout(writer, ErrorCode::Unauthorized.into()) => {}
                 }
                 break;
             }
             _ = writer.closed() => break,
             _ = unauth.wait_deadline() => {
-                writer.reject_and_close(ErrorCode::Timeout.into()).await;
+                reject_with_timeout(writer, ErrorCode::Timeout.into()).await;
                 break;
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
@@ -334,15 +402,23 @@ pub(super) async fn handle_client_with_emergency(
                 let result = match conn.principal.as_ref() {
                     Some(principal) => match conn.state.auth.link(&principal.link_id).await {
                         Ok(_) => {
-                            conn.state.focus.set_for_link(
+                            if let Err(err) = validate_focus_args(session_id.as_deref(), &stream) {
+                                router::fail(err)
+                            } else if conn.state.focus.set_for_link(
                                 conn.conn_id,
                                 &principal.link_id,
                                 session_id,
                                 active,
                                 desktop,
                                 stream,
-                            );
-                            router::ok(Reply::Ok)
+                            ) {
+                                router::ok(Reply::Ok)
+                            } else {
+                                router::fail(ErrorPayload::new(
+                                    ErrorCode::Disconnected,
+                                    "当前连接已被同设备的新连接取代",
+                                ))
+                            }
                         }
                         Err(err) => router::fail(err),
                     },
@@ -465,6 +541,46 @@ fn settle_catchup_step(
         *catchup = CatchupPage::default();
         sync.catchup_until = None;
     }
+}
+
+async fn reject_with_timeout(writer: &OutboundWriter, error: ErrorPayload) {
+    if tokio::time::timeout(REJECT_CLOSE_TIMEOUT, writer.reject_and_close(error))
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
+}
+
+async fn wait_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(receiver) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        if *receiver.borrow() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+fn validate_focus_args(
+    session_id: Option<&str>,
+    stream: &StreamFilter,
+) -> Result<(), ErrorPayload> {
+    if let Some(sid) = session_id
+        && !sid.is_empty()
+    {
+        router::validate_id(sid, "会话 ID")?;
+    }
+    if let StreamFilter::Session { session_id: sid } = stream
+        && !sid.is_empty()
+    {
+        router::validate_id(sid, "会话 ID")?;
+    }
+    Ok(())
 }
 
 async fn next_broadcast<T: Clone>(
