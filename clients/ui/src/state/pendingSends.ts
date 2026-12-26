@@ -178,6 +178,25 @@ export function consumePendingSend(
   if (droppedKey) clearTimer(sessionId, droppedKey);
 }
 
+/** 清理单个会话的乐观发送气泡与在途兜底定时器（供会话删除或移除时调用）。 */
+export function clearPendingSendsForSession(sessionId: string) {
+  if (!isSafeKey(sessionId)) return;
+  const prefix = `${sessionId}\0`;
+  for (const [tk, handle] of Array.from(cleanupTimers.entries())) {
+    if (tk.startsWith(prefix)) {
+      clearTimeout(handle);
+      cleanupTimers.delete(tk);
+    }
+  }
+  preDispatchChains.delete(sessionId);
+  usePendingSendsStore.setState((s) => {
+    if (!ownGet(s.bySession, sessionId)) return s;
+    const rest = Object.assign(nullRecord(), s.bySession);
+    delete rest[sessionId];
+    return { bySession: rest };
+  });
+}
+
 export function clearAllPendingSends() {
   for (const handle of cleanupTimers.values()) clearTimeout(handle);
   cleanupTimers.clear();

@@ -199,7 +199,9 @@ let sessionMutationSeq = 0;
 const localCreatedSeq = new Map<string, number>();
 
 type DroppedSessionsListener = (hubId: string | null, droppedIds: readonly string[]) => void;
+type ReconciledSessionsListener = (hubId: string | null, keepIds: ReadonlySet<string>) => void;
 const droppedListeners = new Set<DroppedSessionsListener>();
+const reconciledListeners = new Set<ReconciledSessionsListener>();
 
 /** 注册会话列表权威裁剪后的清理回调（解开 ingest 与 notifyToast/reviewAnnotations 之间的环依赖）。 */
 export function onSessionsDropped(listener: DroppedSessionsListener): () => void {
@@ -209,9 +211,21 @@ export function onSessionsDropped(listener: DroppedSessionsListener): () => void
   };
 }
 
+/** 注册会话列表权威对账后的孤儿裁剪回调（即便 droppedIds 为空也裁剪历史孤儿分桶）。 */
+export function onSessionsReconciled(listener: ReconciledSessionsListener): () => void {
+  reconciledListeners.add(listener);
+  return () => {
+    reconciledListeners.delete(listener);
+  };
+}
+
 export function emitSessionsDropped(hubId: string | null, droppedIds: readonly string[]) {
   if (droppedIds.length === 0) return;
   for (const listener of [...droppedListeners]) listener(hubId, droppedIds);
+}
+
+export function emitSessionsReconciled(hubId: string | null, keepIds: ReadonlySet<string>) {
+  for (const listener of [...reconciledListeners]) listener(hubId, keepIds);
 }
 
 function compareSessions(a: Session, b: Session): number {

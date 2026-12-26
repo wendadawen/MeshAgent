@@ -272,14 +272,32 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
-/** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */
+const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const BIDI_STRIP_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+
+/** 将 BiDi 方向控制字符转义为 `[U+XXXX]` 可见标记，配合 `<bdi>` 隔离渲染（V50-720）。 */
+export function safeBidiText(text: string): string {
+  return text.replace(
+    BIDI_DISPLAY_RE,
+    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
+  );
+}
+
+/** 归一化官方额度百分比：非有限值转为 null，其余钳位到 [0, 100]（V50-514）。 */
+export function normalizeQuotaPercent(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.min(100, Math.max(0, value));
+}
+
+/** 构造插入聊天输入框的工作区文件引用（剥离 BiDi 与换行，含可选行号范围）。 */
 export function formatFileMention(path: string, line?: number, endLine?: number): string {
+  const safePath = path.replace(BIDI_STRIP_RE, "").replace(/[\r\n]+/g, " ");
   const start = line !== undefined && Number.isFinite(line) ? Math.floor(line) : 0;
-  if (start <= 0) return `@${path}`;
+  if (start <= 0) return `@${safePath}`;
   if (endLine !== undefined && Number.isFinite(endLine) && Math.floor(endLine) > start) {
-    return `@${path}:L${start}-L${Math.floor(endLine)}`;
+    return `@${safePath}:L${start}-L${Math.floor(endLine)}`;
   }
-  return `@${path}:L${start}`;
+  return `@${safePath}:L${start}`;
 }
 
 const SEMVER_RE =

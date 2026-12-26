@@ -54,8 +54,9 @@ import { clearDispatchedChildren } from "./ingest";
 import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
+import { clearQueueHeld } from "./queueMeta";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
-import { clearReviewAnnotations, clearReviewAnnotationsForHub } from "./reviewAnnotations";
+import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import * as rpc from "./rpc";
 import { clearSessionMergeState, onSessionsDropped } from "./sessionIndex";
 import { ingest, loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
@@ -236,8 +237,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offActiveSession = bindActiveSessionSync(b);
   const offHubFocus = bindHubFocusSync(b, () => drain("flush"));
   const offNotifyToast = bindNotifyToastCleanup(b);
-  const offDroppedCleanup = onSessionsDropped((droppedHubId, droppedIds) => {
-    for (const sid of droppedIds) clearReviewAnnotations(sid, droppedHubId);
+  const offDroppedCleanup = onSessionsDropped((_droppedHubId, droppedIds) => {
     const curActive = useMesh.getState().activeId;
     if ((!curActive || droppedIds.includes(curActive)) && usePrefs.getState().panelMaximized) {
       usePrefs.getState().set({ panelMaximized: false });
@@ -288,6 +288,8 @@ export function startConnection(b: ClientBridge): () => void {
     catchupCtrl.cancel();
     if (rpc.isGeneration(gen)) {
       cancelAllCacheWrites();
+      clearReviewAnnotationsForHub(useMesh.getState().hubId);
+      clearQueueHeld();
       hubListSeq += 1;
       rpc.nextGeneration();
       resetHubEpoch();
@@ -540,8 +542,7 @@ function onConnection(next: HubConnectionState) {
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
   if (prev !== "connected" || seqRolledBack) {
-    // 仅在静默闪断宽限期内且本地无活跃/常驻会话时信任 since_seq 跳过全量切片；
-    // 超出宽限期或存在忙碌态（如 Hub 重启同库恢复不补发 session_updated）必须重拉 sessions 校准。
+    // 静默闪断宽限期且无活跃/常驻会话时信任 since_seq 跳过全量切片；其余重连必须重拉 sessions 校准。
     const hasVolatileSession =
       prevState.sessions.some((s) => !s.archived && (isStatusBusy(s.status) || s.process_alive)) ||
       Object.values(prevState.collabs).some((list) =>

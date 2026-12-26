@@ -1,6 +1,7 @@
 // 行内代码审查批注暂存池：按 (hubId, sessionId) 分桶隔离收集多条批注，一键格式化汇总回流至当前会话输入框。
 
 import { useSyncExternalStore } from "react";
+import { onSessionsReconciled } from "./sessionIndex";
 import { useMesh } from "./store";
 import { insertToComposer } from "./ui";
 
@@ -218,6 +219,10 @@ export function pruneReviewAnnotations(keepSessionIds: ReadonlySet<string>, hubI
   byBucket = rest;
   emit();
 }
+
+onSessionsReconciled((hubId, keepIds) => {
+  pruneReviewAnnotations(keepIds, hubId);
+});
 
 /** 将暂存的全部批注格式化插入当前会话输入框并清空暂存池（严禁跨 Hub 注入或丢失归档会话批注）。 */
 export function flushReviewAnnotationsToComposer(sessionId: string, hubId?: string | null): number {

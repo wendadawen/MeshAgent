@@ -11,12 +11,26 @@ import {
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
-import { applyQueueHeldUpdates, isFreshQueueSeq, isQueueHeld, recordQueueSeq } from "./queueMeta";
+import {
+  clearPendingSendsForSession,
+  computePendingImageDigest,
+  consumePendingSend,
+  hasPendingSends,
+} from "./pendingSends";
+import { clearQuestionDraftsForSession } from "./questionDrafts";
+import {
+  applyQueueHeldUpdates,
+  clearQueueSession,
+  isFreshQueueSeq,
+  isQueueHeld,
+  pruneQueueMeta,
+  recordQueueSeq,
+} from "./queueMeta";
 import {
   applyContextWatermark,
   buildAlertTarget,
   emitSessionsDropped,
+  emitSessionsReconciled,
   mergeRestoredSessions,
   reconcileRestoredTimelines,
   recordLocalSessionCreated,
@@ -182,8 +196,16 @@ export function runRestoreSessionList(
           : (sessions.find((x) => !x.archived && !x.parent_id)?.id ?? null),
     };
   });
+  for (const id of droppedList) {
+    clearPendingSendsForSession(id);
+    clearQuestionDraftsForSession(currentHubId, id);
+    clearQueueSession(id);
+  }
+  const keepSessionIds = new Set(store.getState().sessions.map((x) => x.id));
+  pruneQueueMeta(keepSessionIds);
   for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
   emitSessionsDropped(currentHubId, droppedList);
+  emitSessionsReconciled(currentHubId, keepSessionIds);
   const next = store.getState();
   if (next.hubId && next.sessions.length > 0) {
     scheduleShellCacheWrite(next.hubId, next.sessions, next.activeId);
@@ -218,6 +240,7 @@ export function runIngest(
   }> = [];
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
   const heldBySid = new Map<string, boolean>();
+  const archivedIds = new Set<string>();
   const settledTimelines: string[] = [];
   let sessionsChanged = false;
   for (const env of regular) {
@@ -285,6 +308,7 @@ export function runIngest(
           collabDirty = { ...collabDirty, [patched.markDirty]: true };
         }
         if (ev.session.archived && !isStaleUpdate) {
+          archivedIds.add(ev.session.id);
           heldBySid.set(ev.session.id, false);
           heldUpdates.push({ sid: ev.session.id, held: false });
           dispatchedChildrenByParent.delete(ev.session.id);
@@ -293,12 +317,17 @@ export function runIngest(
             if (queues === s.queues) queues = { ...queues };
             delete queues[ev.session.id];
           }
-        } else if (ev.session.parent_id && !isStaleUpdate) {
-          const wasBusy = Boolean(prevSess && !prevSess.archived && isStatusBusy(prevSess.status));
-          if (!wasBusy && ev.session.status === "running") {
-            recordDispatchedChild(ev.session.parent_id, ev.session.id);
-          } else if (!isStatusBusy(ev.session.status)) {
-            clearDispatchedChild(ev.session.parent_id, ev.session.id);
+        } else if (!ev.session.archived && !isStaleUpdate) {
+          archivedIds.delete(ev.session.id);
+          if (ev.session.parent_id) {
+            const wasBusy = Boolean(
+              prevSess && !prevSess.archived && isStatusBusy(prevSess.status),
+            );
+            if (!wasBusy && ev.session.status === "running") {
+              recordDispatchedChild(ev.session.parent_id, ev.session.id);
+            } else if (!isStatusBusy(ev.session.status)) {
+              clearDispatchedChild(ev.session.parent_id, ev.session.id);
+            }
           }
         }
       }
@@ -473,6 +502,7 @@ export function runIngest(
     return changed ? patch : s;
   });
   applyQueueHeldUpdates(heldUpdates);
+  for (const sid of archivedIds) clearQueueSession(sid);
   for (const item of consumedPending) {
     consumePendingSend(item.sid, item.text, item.imageCount, undefined, item.imageDigest);
   }

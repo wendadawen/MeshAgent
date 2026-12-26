@@ -365,6 +365,31 @@ function clearQuestionDraft(hubId: string | null, sessionId: string, requestId: 
   emit();
 }
 
+export function clearQuestionDraftsForSession(hubId: string | null, sessionId: string): void {
+  if (!sessionId) return;
+  const targetHub = hubId ?? "";
+  ensureSynced();
+  let changed = false;
+  const now = Date.now();
+  for (const key of Array.from(memory.keys())) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed[0] === targetHub && parsed[1] === sessionId) {
+        memory.delete(key);
+        dirtyWrites.delete(key);
+        pendingDeletes.set(key, now);
+        changed = true;
+      }
+    } catch {
+      // 忽略异常键
+    }
+  }
+  if (!changed) return;
+  dirtyPersist = true;
+  flushQuestionDrafts();
+  emit();
+}
+
 export function clearQuestionDraftsForHub(hubId: string | null): void {
   if (!hubId) return;
   ensureSynced();

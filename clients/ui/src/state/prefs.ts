@@ -54,7 +54,7 @@ export const SIZE = {
 const PREFS_STORAGE_KEY = "meshagent.v4.prefs";
 const FONT_SCALE_MIN = 0.75;
 const FONT_SCALE_MAX = 1.5;
-const PANEL_WIDTH_MAX = 1600;
+export const PANEL_WIDTH_MAX = 1600;
 const INPUT_MIN_MAX = 800;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);

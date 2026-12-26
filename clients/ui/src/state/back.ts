@@ -7,6 +7,7 @@ export const BACK_PRIORITY = {
   view: 1,
   overlay: 2,
   modal: 3,
+  lightbox: 4,
 } as const;
 
 const stack: Array<{ id: number; priority: number; handler: BackHandler }> = [];
