@@ -84,11 +84,11 @@ pub enum Command {
         browser_mcp_enabled: Option<bool>,
         /// 更新各厂商隐藏模型黑名单（省略保持不变；显式传空表清空全部隐藏）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
+        #[cfg_attr(test, ts(optional = nullable))]
         hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 更新各厂商置顶模型列表（省略保持不变；显式传空表清空全部置顶）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
+        #[cfg_attr(test, ts(optional = nullable))]
         pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     },
     /// 生成一次性 Link 配对码，配对后各端平等（拒绝附带未知字段）。

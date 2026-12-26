@@ -178,10 +178,10 @@ export function createMockHub(
           browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
           model_prefs: {
             ...(settings.model_prefs ?? { by_provider: {} }),
-            ...(command.hidden_models !== undefined
+            ...(command.hidden_models != null
               ? { hidden_models: cleanModels(command.hidden_models) }
               : {}),
-            ...(command.pinned_models !== undefined
+            ...(command.pinned_models != null
               ? { pinned_models: cleanModels(command.pinned_models) }
               : {}),
           },
