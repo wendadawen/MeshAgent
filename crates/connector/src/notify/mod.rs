@@ -14,8 +14,10 @@ mod target;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
+use mesh_protocol::{ApprovalRequest, Event, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
+
+use crate::traits::ConnectionVia;
 
 use self::state::{
     ConnectedTransition, HubNotifyState, RequestKey, dismissals_in_ring, effective_session_id,
@@ -102,6 +104,7 @@ impl NotifyEngine {
     }
 
     /// 连接就绪时同步游标，返回稳态、正向跳号或清库重置迁移结果。
+    #[cfg(test)]
     fn on_connected(&self, hub_id: &str, latest_seq: u64) -> ConnectedTransition {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
@@ -109,21 +112,77 @@ impl NotifyEngine {
             .on_connected(latest_seq)
     }
 
+    /// 结合在线态与链路类型同步游标（无感热切链不重置 `catchup_until`）。
+    fn on_connected_state(
+        &self,
+        hub_id: &str,
+        latest_seq: u64,
+        via: ConnectionVia,
+        conn_gen: u64,
+        was_online: bool,
+    ) -> ConnectedTransition {
+        lock_unpoisoned(&self.hubs)
+            .entry(hub_id.to_owned())
+            .or_default()
+            .on_connected_state(latest_seq, via, conn_gen, was_online)
+    }
+
+    fn on_disconnected(&self, hub_id: &str) {
+        if let Some(state) = lock_unpoisoned(&self.hubs).get_mut(hub_id) {
+            state.on_disconnected();
+        }
+    }
+
+    /// 广播 `Lagged` 时清空全部 Hub 的易脏排队与子会话运行态缓存，防止漏帧后永久静音。
+    fn reset_volatile_sessions(&self) {
+        for state in lock_unpoisoned(&self.hubs).values_mut() {
+            state.sessions.reset_volatile_state();
+        }
+    }
+
     /// 广播 `Lagged` 后对账在线 Hub 游标：新上线、清库重建（序号倒退）或切链跳号时同步补齐窗口。
     fn reconcile_connected(
         &self,
         hub_id: &str,
         latest_seq: u64,
+        via: ConnectionVia,
+        conn_gen: u64,
         was_connected: bool,
     ) -> ConnectedTransition {
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        if !was_connected || state.last_seen_seq != latest_seq || state.reconciled_seq > latest_seq
+        let transition = if !was_connected
+            || state.last_seen_seq != latest_seq
+            || state.reconciled_seq > latest_seq
         {
             state.on_connected(latest_seq)
         } else {
             ConnectedTransition::Steady
-        }
+        };
+        state.last_via = Some(via);
+        state.last_conn_gen = conn_gen;
+        transition
+    }
+
+    fn has_active_deferred_questions(&self, hub_id: &str) -> bool {
+        lock_unpoisoned(&self.hubs)
+            .get(hub_id)
+            .is_some_and(HubNotifyState::has_any_active_deferred_questions)
+    }
+
+    fn has_active_catchup(&self, hub_id: &str) -> bool {
+        lock_unpoisoned(&self.hubs)
+            .get(hub_id)
+            .is_some_and(|state| state.catchup_until.is_some())
+    }
+
+    /// 补齐窗口静默超时收敛：解除 `catchup_until` 抑制并释放滞留的未决审批/提问汇总。
+    fn finish_catchup_timeout(&self, hub_id: &str) -> Option<BuiltNotice> {
+        let prefs = *lock_unpoisoned(&self.prefs);
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.get_mut(hub_id)?;
+        state.catchup_until?;
+        state.finish_catchup(hub_id, prefs)
     }
 
     /// 返回发起 `ListPending` 对账前该 Hub 已知的权威水位。
@@ -295,44 +354,10 @@ impl NotifyEngine {
 
     /// 从常规 RPC 返回中被动缓存会话标题与真实归属（`parent_id`），用于协作降噪与友好标题展示。
     pub fn observe_reply(&self, hub_id: &str, reply: &Reply) {
-        let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.entry(hub_id.to_owned()).or_default();
-        match reply {
-            Reply::Sessions { sessions } => {
-                for session in sessions {
-                    state.sessions.record_session(session, None);
-                }
-            }
-            Reply::Session(session) => {
-                state.sessions.record_session(session, None);
-            }
-            Reply::SessionDetail {
-                session,
-                queue,
-                pending_questions,
-                stats,
-                events,
-                collab,
-                ..
-            } => {
-                // 队列和父会话可用详情游标；子会话有独立事件流，不能冒用父会话水位。
-                let seq = stats
-                    .as_ref()
-                    .map(|s| s.as_of_seq)
-                    .or_else(|| events.last().map(|e| e.seq));
-                state.sessions.record_session(session, seq);
-                state.sessions.record_queue(
-                    Some(&session.id),
-                    !session.archived && !queue.is_empty(),
-                    seq,
-                );
-                state.record_session_deferred(&session.id, pending_questions, seq.unwrap_or(0));
-                for child in collab {
-                    state.sessions.record_collab_child(&session.id, child);
-                }
-            }
-            _ => {}
-        }
+        lock_unpoisoned(&self.hubs)
+            .entry(hub_id.to_owned())
+            .or_default()
+            .observe_reply(reply);
     }
 
     /// 消费单条实时事件：在 `seq > last_seen_seq` 锁域内同步计算过期通知撤回 ID 与待展示载荷，
@@ -364,7 +389,10 @@ impl NotifyEngine {
             if envelope.seq <= target_seq {
                 state.apply_state_event(envelope.seq, sid, &envelope.event);
                 state.track_catchup_event(envelope.seq, sid, &envelope.event);
-                if envelope.seq == target_seq
+                if let Event::TurnFinished { turn_id, .. } = &envelope.event {
+                    state.sessions.take_finished_turn(sid, turn_id);
+                }
+                if envelope.seq >= target_seq
                     && let Some(summary) = state.finish_catchup(hub_id, prefs)
                 {
                     out.push(summary);
@@ -442,16 +470,10 @@ impl NotifyEngine {
 
     /// 服务端显式要求重同步时对齐游标（清库倒退时复位状态并返回 `true`）并彻底清空旧补齐暂存。
     fn on_stream_resync(&self, hub_id: &str, latest_seq: u64) -> bool {
-        let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.entry(hub_id.to_owned()).or_default();
-        let reset = state.last_seen_seq > latest_seq || state.reconciled_seq > latest_seq;
-        if reset {
-            *state = HubNotifyState::default();
-        }
-        state.last_seen_seq = latest_seq;
-        state.catchup_until = None;
-        state.clear_catchup_pending();
-        reset
+        lock_unpoisoned(&self.hubs)
+            .entry(hub_id.to_owned())
+            .or_default()
+            .on_stream_resync(latest_seq)
     }
 
     /// 重同步拉取 `ListPending` 快照后在 `hubs -> sent_targets` 原子锁域内对账未决审批与提问：

@@ -1,13 +1,20 @@
 //! 通知的会话归属、排队事实及各自的快照新鲜度。
-use mesh_protocol::{CollabChild, Session, SessionStatus};
+use mesh_protocol::{CollabChild, CollabTurn, CollabTurnStatus, Session, SessionStatus, TurnKind};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 const MAX_SESSION_CACHE: usize = 512;
 
+#[derive(Debug, Clone)]
+struct ActiveTurnMeta {
+    turn_id: String,
+    kind: TurnKind,
+    dispatched_collab: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SessionMeta {
     title: Option<String>,
-    /// 真实父会话归属：仅来自协议 `Session.parent_id`，绝不根据标题或正文猜测。
+    /// 真实父会话归属：仅来自协议 `Session.parent_id` 或协作快照，绝不根据标题或正文猜测。
     parent_id: Option<String>,
     status: SessionStatus,
     archived: bool,
@@ -15,6 +22,14 @@ struct SessionMeta {
     queue_seq: u64,
     updated_at: Option<i64>,
     has_queued: bool,
+    /// 队列是否处于搁置态（自动续跑暂停时不再因队列或子会话静音父完成提醒）。
+    queue_held: bool,
+    /// 当前会话最近一次观测到的活跃回合（区分用户直聊、手动压缩与协作唤醒）。
+    active_turn: Option<ActiveTurnMeta>,
+    /// 仅子会话使用：当前父派工的活跃协作轮次 ID。
+    running_collab_turn: Option<String>,
+    /// 仅子会话使用：明确标记当前运行态是否属于父派工协作（`Some(false)` 表示非阻塞或已结协作）。
+    collab_active: Option<bool>,
     /// 最近一次已知权威序号，防止乱序或较旧的 `SessionUpdated` 倒灌覆盖新状态。
     last_seq: u64,
     touched: u64,
@@ -73,18 +88,68 @@ impl SessionCache {
         );
     }
 
-    pub(super) fn record_collab_child(&mut self, parent_id: &str, c: &CollabChild) {
-        if !parent_id.trim().is_empty() {
-            self.record_meta(
-                &c.child_id,
-                &c.title,
-                SessionMeta {
-                    parent_id: Some(parent_id.to_owned()),
-                    status: c.status,
-                    archived: c.archived,
-                    ..SessionMeta::default()
-                },
-            );
+    pub(super) fn record_collab_child(
+        &mut self,
+        parent_id: Option<&str>,
+        c: &CollabChild,
+        parent_seq: Option<u64>,
+    ) {
+        let sid = c.child_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let resolved_parent = parent_id
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                c.turns.iter().find_map(|t| {
+                    let p = t.parent_id.trim();
+                    (!p.is_empty()).then_some(p)
+                })
+            });
+        let turn_seq = c
+            .turns
+            .iter()
+            .filter_map(|t| t.end_seq.or(t.start_seq))
+            .max()
+            .unwrap_or(0);
+        let entry = self.get_mut(sid);
+        // CollabChild 无 updated_at 字段：仅当携带明确更旧的详情游标 parent_seq 时拒绝倒灌，
+        // 绝不因 updated_at 为 None 或协作轮次 created_at 早于会话 updated_at 而丢弃自愈。
+        if let Some(p_seq) = parent_seq
+            && p_seq > 0
+            && turn_seq.max(p_seq) < entry.last_seq
+        {
+            return;
+        }
+        if !c.title.trim().is_empty() {
+            entry.title = Some(c.title.clone());
+        }
+        if let Some(p) = resolved_parent {
+            entry.parent_id = Some(p.to_owned());
+        }
+        entry.status = c.status;
+        entry.archived = c.archived;
+        entry.last_seq = entry.last_seq.max(turn_seq);
+        if !is_busy(c.status) || c.archived {
+            entry.active_turn = None;
+            entry.running_collab_turn = None;
+            entry.collab_active = None;
+        } else if let Some(running) = c
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.status == CollabTurnStatus::Running)
+        {
+            entry.running_collab_turn = Some(running.turn_id.trim().to_owned());
+            entry.collab_active = Some(true);
+        } else if !c.turns.is_empty() {
+            entry.running_collab_turn = None;
+            entry.collab_active = Some(false);
+        }
+        if entry.archived {
+            entry.has_queued = false;
+            entry.queue_held = false;
         }
     }
 
@@ -104,10 +169,10 @@ impl SessionCache {
             return;
         }
         let entry = self.get_mut(sid);
-        // 旧版无游标 RPC 仅可用更晚的会话时间戳更新实时元信息；子项快照只作冷启动补全。
+        // 无游标 RPC 快照允许同毫秒或更晚的时间戳自愈更新，仅拒绝严格更早的旧时间戳。
         if incoming.last_seq == 0 {
-            if incoming.updated_at < entry.updated_at
-                || (entry.last_seq > 0 && incoming.updated_at <= entry.updated_at)
+            if let (Some(in_ts), Some(cur_ts)) = (incoming.updated_at, entry.updated_at)
+                && in_ts < cur_ts
             {
                 return;
             }
@@ -124,10 +189,16 @@ impl SessionCache {
             .filter(|p| !p.is_empty());
         entry.status = incoming.status;
         entry.archived = incoming.archived;
-        entry.updated_at = incoming.updated_at;
+        entry.updated_at = entry.updated_at.max(incoming.updated_at);
         entry.last_seq = entry.last_seq.max(incoming.last_seq);
+        if !is_busy(entry.status) || entry.archived {
+            entry.active_turn = None;
+            entry.running_collab_turn = None;
+            entry.collab_active = None;
+        }
         if entry.archived && incoming.last_seq >= entry.queue_seq {
             entry.has_queued = false;
+            entry.queue_held = false;
             entry.queue_seq = incoming.last_seq;
         }
     }
@@ -136,6 +207,7 @@ impl SessionCache {
         &mut self,
         session_id: Option<&str>,
         has_queued: bool,
+        held: bool,
         seq: Option<u64>,
     ) {
         let Some(sid) = session_id.map(str::trim).filter(|sid| !sid.is_empty()) else {
@@ -143,11 +215,101 @@ impl SessionCache {
         };
         let entry = self.get_mut(sid);
         let seq = seq.unwrap_or_default();
-        if seq < entry.queue_seq || (entry.queue_seq > 0 && seq == entry.queue_seq) {
+        if seq < entry.queue_seq {
             return;
         }
-        entry.has_queued = has_queued && !entry.archived;
+        entry.has_queued = has_queued && !held && !entry.archived;
+        entry.queue_held = held && !entry.archived;
         entry.queue_seq = seq;
+    }
+
+    pub(super) fn record_turn_started(
+        &mut self,
+        session_id: Option<&str>,
+        turn_id: &str,
+        kind: TurnKind,
+    ) {
+        let Some(sid) = session_id.map(str::trim).filter(|sid| !sid.is_empty()) else {
+            return;
+        };
+        let entry = self.get_mut(sid);
+        entry.active_turn = Some(ActiveTurnMeta {
+            turn_id: turn_id.trim().to_owned(),
+            kind,
+            dispatched_collab: false,
+        });
+    }
+
+    pub(super) fn record_collab_turn(&mut self, turn: &CollabTurn) {
+        let parent_id = turn.parent_id.trim();
+        let child_id = turn.child_id.trim();
+        let turn_id = turn.turn_id.trim();
+        if !child_id.is_empty() {
+            let child = self.get_mut(child_id);
+            if !parent_id.is_empty() {
+                child.parent_id = Some(parent_id.to_owned());
+            }
+            match turn.status {
+                CollabTurnStatus::Running => {
+                    child.running_collab_turn = Some(turn_id.to_owned());
+                    child.collab_active = Some(true);
+                }
+                CollabTurnStatus::Done
+                | CollabTurnStatus::Error
+                | CollabTurnStatus::Interrupted => {
+                    if child.running_collab_turn.is_none()
+                        || child.running_collab_turn.as_deref() == Some(turn_id)
+                    {
+                        child.running_collab_turn = None;
+                        child.collab_active = Some(false);
+                    }
+                }
+            }
+        }
+        if turn.status == CollabTurnStatus::Running
+            && !parent_id.is_empty()
+            && let Some(parent) = self.sessions.get_mut(parent_id)
+            && let Some(active) = parent.active_turn.as_mut()
+        {
+            active.dispatched_collab = true;
+        }
+    }
+
+    pub(super) fn take_finished_turn(
+        &mut self,
+        session_id: Option<&str>,
+        turn_id: &str,
+    ) -> Option<(TurnKind, bool)> {
+        let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let meta = self.sessions.get_mut(sid)?;
+        let clean = turn_id.trim();
+        if !clean.is_empty() && meta.running_collab_turn.as_deref() == Some(clean) {
+            meta.running_collab_turn = None;
+            meta.collab_active = Some(false);
+        }
+        let active = meta.active_turn.take()?;
+        if clean.is_empty() || active.turn_id.is_empty() || active.turn_id == clean {
+            Some((active.kind, active.dispatched_collab))
+        } else {
+            None
+        }
+    }
+
+    /// 漏帧（`StreamResync` / `RecvError::Lagged`）后清理易脏的排队与运行态缓存并复位游标，
+    /// 保留标题、父子归属与归档标记以持续提供正确标题与子会话降噪。
+    pub(super) fn reset_volatile_state(&mut self) {
+        for meta in self.sessions.values_mut() {
+            meta.has_queued = false;
+            meta.queue_held = false;
+            meta.queue_seq = 0;
+            meta.last_seq = 0;
+            meta.active_turn = None;
+            meta.running_collab_turn = None;
+            meta.collab_active = None;
+            if is_busy(meta.status) {
+                meta.status = SessionStatus::Idle;
+            }
+        }
     }
 
     pub(super) fn archived(&self, sid: Option<&str>) -> bool {
@@ -162,14 +324,47 @@ impl SessionCache {
             .is_some_and(|meta| meta.parent_id.is_some())
     }
 
-    pub(super) fn has_pending_followup(&self, session_id: Option<&str>) -> bool {
+    pub(super) fn has_pending_followup(
+        &self,
+        session_id: Option<&str>,
+        finished_turn: Option<(TurnKind, bool)>,
+    ) -> bool {
         let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
-        self.sessions.get(sid).is_some_and(|meta| meta.has_queued)
-            || self.sessions.values().any(|meta| {
-                !meta.archived && meta.parent_id.as_deref() == Some(sid) && is_busy(meta.status)
-            })
+        if let Some(meta) = self.sessions.get(sid) {
+            if meta.has_queued {
+                return true;
+            }
+            if meta.queue_held {
+                return false;
+            }
+        }
+        // 用户直聊或手动压缩回合若本轮未派发新协作，不受后台早已驻留的忙碌子会话静音。
+        if let Some((TurnKind::Chat | TurnKind::Compact, false)) = finished_turn {
+            return false;
+        }
+        self.has_blocking_busy_child(sid)
+    }
+
+    fn has_blocking_busy_child(&self, parent_sid: &str) -> bool {
+        self.sessions.values().any(|meta| {
+            if meta.archived
+                || meta.parent_id.as_deref() != Some(parent_sid)
+                || !is_busy(meta.status)
+            {
+                return false;
+            }
+            if meta.collab_active == Some(false) {
+                return false;
+            }
+            if let Some(active) = meta.active_turn.as_ref()
+                && meta.running_collab_turn.as_deref() != Some(active.turn_id.as_str())
+            {
+                return false;
+            }
+            true
+        })
     }
 
     pub(super) fn title_for(&self, session_id: Option<&str>) -> String {

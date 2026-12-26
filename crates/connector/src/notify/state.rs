@@ -2,7 +2,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use mesh_protocol::{ErrorCode, Event, QuestionRequest};
+use mesh_protocol::{ErrorCode, Event, QuestionRequest, Reply};
+
+use crate::traits::ConnectionVia;
 
 use super::session_cache::{BoundedKeyMap, BoundedKeySet, SessionCache};
 use super::target::SentTargetRing;
@@ -65,6 +67,9 @@ pub(super) struct HubNotifyState {
     /// 当前未决的异步提问键 `(session_id, question_id) -> 观测序号`，
     /// 用于抑制紧随其后的 `Done` 通知覆写提问提醒，并在异步对账时保留快照后新到的实时提问。
     pub(super) active_deferred_questions: BoundedKeyMap<RequestKey, u64>,
+    /// 最近一次在线连接使用的链路类型与传输代际，用于识别在线态 Relay↔LAN 无感热切链。
+    pub(super) last_via: Option<ConnectionVia>,
+    pub(super) last_conn_gen: u64,
 }
 
 impl HubNotifyState {
@@ -89,6 +94,119 @@ impl HubNotifyState {
         } else {
             ConnectedTransition::Steady
         }
+    }
+
+    /// 结合在线态、链路类型与连接代际同步游标：在线态 Relay↔LAN 无感热切链不新开 `catchup_until` 抑制窗口。
+    pub(super) fn on_connected_state(
+        &mut self,
+        latest_seq: u64,
+        via: ConnectionVia,
+        conn_gen: u64,
+        was_online: bool,
+    ) -> ConnectedTransition {
+        let reset = self.last_seen_seq > latest_seq || self.reconciled_seq > latest_seq;
+        if reset {
+            *self = Self::default();
+            self.last_via = Some(via);
+            self.last_conn_gen = conn_gen;
+            if latest_seq > 0 {
+                self.catchup_until = Some(latest_seq);
+            }
+            return ConnectedTransition::Reset;
+        }
+        let hot_cutover = was_online && self.last_via.is_some_and(|prev| prev != via);
+        self.last_via = Some(via);
+        self.last_conn_gen = conn_gen;
+        let prev_catchup = self.catchup_until;
+        let jumped = latest_seq > 0 && self.last_seen_seq < latest_seq;
+        if hot_cutover {
+            if let Some(existing) = self.catchup_until {
+                self.catchup_until = Some(existing.max(latest_seq));
+            }
+            return if jumped {
+                ConnectedTransition::Jumped
+            } else {
+                ConnectedTransition::Steady
+            };
+        }
+        if jumped {
+            self.catchup_until = Some(latest_seq);
+        } else if self.catchup_pending.is_empty() {
+            self.catchup_until = None;
+            self.catchup_deferred.clear();
+        }
+        if jumped && prev_catchup != Some(latest_seq) {
+            ConnectedTransition::Jumped
+        } else {
+            ConnectedTransition::Steady
+        }
+    }
+
+    pub(super) fn on_disconnected(&mut self) {
+        self.last_via = None;
+        self.last_conn_gen = 0;
+    }
+
+    pub(super) fn observe_reply(&mut self, reply: &Reply) {
+        match reply {
+            Reply::Sessions { sessions } => {
+                for session in sessions {
+                    self.sessions.record_session(session, None);
+                }
+            }
+            Reply::Session(session) => self.sessions.record_session(session, None),
+            Reply::CollabSnapshot { collab } => {
+                for child in collab {
+                    self.sessions.record_collab_child(None, child, None);
+                }
+            }
+            Reply::SessionDetail {
+                session,
+                queue,
+                queue_held,
+                pending_questions,
+                stats,
+                events,
+                collab,
+                ..
+            } => {
+                // 队列和父会话可用详情游标；子会话有独立事件流，不能冒用父会话水位。
+                let seq = stats
+                    .as_ref()
+                    .map(|s| s.as_of_seq)
+                    .or_else(|| events.last().map(|e| e.seq));
+                self.sessions.record_session(session, seq);
+                self.sessions.record_queue(
+                    Some(&session.id),
+                    !session.archived && !queue.is_empty() && !*queue_held,
+                    !session.archived && *queue_held,
+                    seq,
+                );
+                self.record_session_deferred(&session.id, pending_questions, seq.unwrap_or(0));
+                for child in collab {
+                    self.sessions
+                        .record_collab_child(Some(&session.id), child, seq);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_stream_resync(&mut self, latest_seq: u64) -> bool {
+        let reset = self.last_seen_seq > latest_seq || self.reconciled_seq > latest_seq;
+        if reset {
+            *self = Self::default();
+        } else {
+            self.sessions.reset_volatile_state();
+        }
+        self.last_seen_seq = latest_seq;
+        self.catchup_until = None;
+        self.clear_catchup_pending();
+        reset
+    }
+
+    pub(super) fn has_any_active_deferred_questions(&self) -> bool {
+        self.active_deferred_questions.iter().next().is_some()
     }
 
     /// 返回发起 `ListPending` 对账前该 Hub 已知的权威水位（严格区分在途快照之前/之后的实时请求）。
@@ -221,9 +339,18 @@ impl HubNotifyState {
                     self.drop_session_pending(session.id.trim(), false, seq);
                 }
             }
-            Event::QueueUpdated { queue, .. } => {
+            Event::QueueUpdated { queue, held } => self.sessions.record_queue(
+                session_id,
+                !queue.is_empty() && !*held,
+                *held,
+                Some(seq),
+            ),
+            Event::TurnStarted { turn_id, kind } => {
                 self.sessions
-                    .record_queue(session_id, !queue.is_empty(), Some(seq))
+                    .record_turn_started(session_id, turn_id, *kind);
+            }
+            Event::CollabTurnUpdated { turn } => {
+                self.sessions.record_collab_turn(turn);
             }
             Event::ApprovalResolved { approval_id, .. } => {
                 self.mark_request_resolved(session_id, approval_id);
@@ -278,6 +405,7 @@ impl HubNotifyState {
                 suppress_notify,
                 ..
             } => {
+                let finished_turn = self.sessions.take_finished_turn(session_id, turn_id);
                 let clean_turn = turn_id.trim();
                 if !clean_turn.is_empty()
                     && !self.handled_turns.insert(
@@ -292,7 +420,9 @@ impl HubNotifyState {
                 }
                 let (kind, body) = if *ok {
                     if *suppress_notify
-                        || self.sessions.has_pending_followup(session_id)
+                        || self
+                            .sessions
+                            .has_pending_followup(session_id, finished_turn)
                         || self.has_active_deferred_question(session_id)
                     {
                         return None;

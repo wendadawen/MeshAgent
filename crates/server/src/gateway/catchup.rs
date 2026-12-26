@@ -96,6 +96,8 @@ pub(in crate::gateway) struct CatchupPage<'a> {
     pending_resync: Option<u64>,
     budget: CatchupBudget,
     exhausted: bool,
+    /// 记录最近一条处理的事件是否被流过滤或子会话过滤跳过，避免 `target_seq` 末尾被吞后客户端补齐窗口永不收敛。
+    skipped_tail: bool,
     #[cfg(test)]
     reads: usize,
 }
@@ -107,6 +109,7 @@ impl<'a> CatchupPage<'a> {
         self.loading = None;
         self.pending_resync = Some(target_seq);
         self.exhausted = true;
+        self.skipped_tail = false;
     }
 
     /// 是否仍有待下发的 `StreamResync` 帧。
@@ -196,6 +199,7 @@ impl<'a> CatchupPage<'a> {
                     break;
                 };
                 cursor = envelope.seq;
+                self.skipped_tail = true;
                 continue;
             }
             // 先预留发送槽位再记账，通道满时直接让出而不重复扣减补齐预算。
@@ -213,10 +217,21 @@ impl<'a> CatchupPage<'a> {
                 break;
             };
             cursor = envelope.seq;
+            self.skipped_tail = false;
             if let Some(id) = conn_id {
                 state.focus.apply_suppress_notify(id, &mut envelope);
             }
             permit.send((ServerFrame::Event { envelope }, None));
+        }
+        // 补齐到达 target_seq 但末尾事件被过滤跳过时，补发 StreamResync 锚点确保客户端收敛补齐窗口。
+        if let Some(target) = target_seq
+            && self.skipped_tail
+            && (self.exhausted || cursor >= target)
+        {
+            self.skipped_tail = false;
+            self.exhausted = true;
+            self.pending_resync = Some(target.max(cursor));
+            return self.drain_resync(writer, cursor);
         }
         (cursor, true, self.exhausted)
     }
@@ -245,6 +260,7 @@ impl<'a> CatchupPage<'a> {
         );
         self.rows.clear();
         self.exhausted = true;
+        self.skipped_tail = false;
         self.pending_resync = Some(target);
         self.drain_resync(writer, cursor)
     }
@@ -267,3 +283,111 @@ impl<'a> CatchupPage<'a> {
 #[cfg(test)]
 #[path = "catchup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod filter_tail_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mesh_protocol::{ApprovalRequest, Event, StreamFilter};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+    use crate::gateway::tests::{TestChannel, new_test_session, test_app_state};
+
+    #[tokio::test]
+    async fn filtered_tail_at_target_seq_emits_stream_resync_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state) = test_app_state().await?;
+        let s1 = new_test_session(&state).await;
+        let s2 = new_test_session(&state).await;
+        let cursor = state.store.latest_seq().await?;
+        let ap_seq = state
+            .store
+            .append_event(
+                Some(&s2.id),
+                Event::ApprovalRequested {
+                    request: ApprovalRequest {
+                        id: "ap-tail".into(),
+                        session_id: s2.id.clone(),
+                        tool_name: "Bash".into(),
+                        summary: "echo hi".into(),
+                        detail: None,
+                        created_at: 1,
+                    },
+                },
+            )
+            .await?
+            .seq;
+        let tail_seq = state
+            .store
+            .append_event(
+                Some(&s2.id),
+                Event::TextDelta {
+                    text: "filtered-tail".into(),
+                },
+            )
+            .await?
+            .seq;
+
+        let conn_id = uuid::Uuid::new_v4();
+        state.focus.set(
+            conn_id,
+            Some(s1.id.clone()),
+            true,
+            false,
+            StreamFilter::Session {
+                session_id: s1.id.clone(),
+            },
+        );
+
+        let (ch, _, _) = TestChannel::pair(None, None);
+        let (mut writer, task) = OutboundWriter::spawn(Arc::from(ch));
+        let (tx, mut rx) = mpsc::channel::<(ServerFrame, Option<oneshot::Sender<bool>>)>(1);
+        writer.data_tx = tx;
+        let mut cache = ChildSessionCache::default();
+        let mut page = CatchupPage::default();
+
+        // 第 1 步先发出审批事件填满 cap=1，再跳过被 StreamFilter 过滤的 tail_seq，
+        // 触发尾部锚点挂起并在槽位释放后补发 StreamResync(tail_seq)。
+        let (c1, alive1, done1) = page
+            .step_to(
+                &writer,
+                &state,
+                &mut cache,
+                Some(conn_id),
+                cursor,
+                Some(tail_seq),
+            )
+            .await;
+        assert_eq!((c1, alive1, done1), (tail_seq, true, false));
+        assert!(page.has_pending_resync());
+        assert!(matches!(
+            rx.try_recv()?.0,
+            ServerFrame::Event { envelope } if envelope.seq == ap_seq
+        ));
+
+        let (c2, alive2, done2) = page
+            .step_to(
+                &writer,
+                &state,
+                &mut cache,
+                Some(conn_id),
+                c1,
+                Some(tail_seq),
+            )
+            .await;
+        assert_eq!((c2, alive2, done2), (tail_seq, true, true));
+        assert!(!page.has_pending_resync());
+        assert_eq!(
+            rx.try_recv()?.0,
+            ServerFrame::StreamResync {
+                latest_seq: tail_seq
+            }
+        );
+
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+        Ok(())
+    }
+}

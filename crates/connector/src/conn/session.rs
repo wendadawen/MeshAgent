@@ -304,18 +304,26 @@ impl ConnMachine {
         if !self.is_current() {
             return;
         }
-        self.last_seq = latest_seq;
+        // 真正的清库重置已在握手 Welcome 阶段通过 aligned_last_seq 回退游标；
+        // 切链（如 Relay→LAN 回切）携带旧 since_seq 触发的滞后 StreamResync 严禁倒退 last_seq，
+        // 否则会重放已消费事件并误触发通知引擎清库重置。
+        if self.synced && latest_seq < self.last_seq {
+            return;
+        }
+        let next_seq = self.last_seq.max(latest_seq);
+        self.last_seq = next_seq;
         self.synced = true;
         self.save_cursor();
-        if view.latest_seq != latest_seq {
-            view.latest_seq = latest_seq;
+        let next_view_seq = view.latest_seq.max(next_seq);
+        if view.latest_seq != next_view_seq {
+            view.latest_seq = next_view_seq;
             self.state_tx.send_modify(|(state, _)| {
                 if let ConnectionState::Connected {
                     latest_seq: state_seq,
                     ..
                 } = state
                 {
-                    *state_seq = latest_seq;
+                    *state_seq = next_view_seq;
                 }
             });
         }
@@ -323,7 +331,7 @@ impl ConnMachine {
             self.args.conn_gen,
             crate::traits::HubEvent::StreamLagged {
                 hub_id: self.hub_id().to_owned(),
-                latest_seq,
+                latest_seq: next_seq,
             },
         );
     }

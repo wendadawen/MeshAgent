@@ -13,6 +13,9 @@ use crate::traits::{ConnectionState, HubEvent};
 use super::state::ConnectedTransition;
 use super::{BuiltNotice, NotificationPayload, NotifyEngine};
 
+/// 补齐窗口内事件流持续静默时的收敛超时（防止服务端流过滤跳过尾部目标序号导致 `catchup_pending` 永久滞留）。
+const CATCHUP_QUIET_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 连接态变化对在途待决对账的控制指令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionAction {
@@ -34,9 +37,15 @@ pub(super) fn apply_connection_state(
     state: &ConnectionState,
 ) -> ConnectionAction {
     match state {
-        ConnectionState::Connected { latest_seq, .. } => {
+        ConnectionState::Connected {
+            latest_seq,
+            via,
+            conn_gen,
+            ..
+        } => {
             let became_connected = connected_hubs.insert(hub_id.to_owned());
-            match engine.on_connected(hub_id, *latest_seq) {
+            match engine.on_connected_state(hub_id, *latest_seq, *via, *conn_gen, !became_connected)
+            {
                 ConnectedTransition::Steady => ConnectionAction::Connected { became_connected },
                 ConnectedTransition::Jumped => ConnectionAction::Jumped { became_connected },
                 ConnectedTransition::Reset => ConnectionAction::Reset,
@@ -46,6 +55,7 @@ pub(super) fn apply_connection_state(
         | ConnectionState::Disconnected { .. }
         | ConnectionState::Reconnecting { .. } => {
             connected_hubs.remove(hub_id);
+            engine.on_disconnected(hub_id);
             ConnectionAction::Disconnected
         }
     }
@@ -57,18 +67,28 @@ pub(super) fn reconcile_connection_states(
     engine: &NotifyEngine,
     snapshots: &[(String, ConnectionState)],
 ) -> Vec<String> {
+    engine.reset_volatile_sessions();
     let mut next_connected = HashSet::new();
     let mut reset_hubs = Vec::new();
     for (hub_id, state) in snapshots {
-        if let ConnectionState::Connected { latest_seq, .. } = state {
+        if let ConnectionState::Connected {
+            latest_seq,
+            via,
+            conn_gen,
+            ..
+        } = state
+        {
             let was_connected = connected_hubs.contains(hub_id);
             next_connected.insert(hub_id.clone());
-            if engine.reconcile_connected(hub_id, *latest_seq, was_connected)
+            if engine.reconcile_connected(hub_id, *latest_seq, *via, *conn_gen, was_connected)
                 == ConnectedTransition::Reset
             {
                 reset_hubs.push(hub_id.clone());
             }
         }
+    }
+    for vanished in connected_hubs.difference(&next_connected) {
+        engine.on_disconnected(vanished);
     }
     *connected_hubs = next_connected;
     reset_hubs
@@ -129,6 +149,30 @@ fn cancel_reconcile(gens: &mut HashMap<String, ReconcileSlot>, hub_id: &str) {
     if let Some((_, handle)) = gens.remove(hub_id) {
         handle.abort();
     }
+}
+
+fn sync_catchup_deadline(
+    engine: &NotifyEngine,
+    deadlines: &mut HashMap<String, tokio::time::Instant>,
+    hub_id: &str,
+) {
+    if engine.has_active_catchup(hub_id) {
+        deadlines.insert(
+            hub_id.to_owned(),
+            tokio::time::Instant::now() + CATCHUP_QUIET_TIMEOUT,
+        );
+    } else {
+        deadlines.remove(hub_id);
+    }
+}
+
+fn next_catchup_deadline(
+    deadlines: &HashMap<String, tokio::time::Instant>,
+) -> Option<(String, tokio::time::Instant)> {
+    deadlines
+        .iter()
+        .min_by_key(|(_, deadline)| **deadline)
+        .map(|(hub_id, deadline)| (hub_id.clone(), *deadline))
 }
 
 fn spawn_pending_reconcile(
@@ -210,7 +254,15 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
     let mut next_epoch: u64 = 0;
     let mut reconcile_gens: HashMap<String, ReconcileSlot> = HashMap::new();
     let mut reconcile_tasks: JoinSet<PendingReconcileResult> = JoinSet::new();
+    let mut catchup_deadlines: HashMap<String, tokio::time::Instant> = HashMap::new();
     loop {
+        let next_catchup = next_catchup_deadline(&catchup_deadlines);
+        let catchup_sleep = async {
+            match next_catchup {
+                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         let stamped = tokio::select! {
             biased;
             Some(done) = reconcile_tasks.join_next(), if !reconcile_tasks.is_empty() => {
@@ -226,6 +278,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                 {
                     reconcile_gens.remove(&hub_id);
                     if !event_current(&owner, &hub_id, slot_gen, false) {
+                        catchup_deadlines.remove(&hub_id);
                         continue;
                     }
                     if let Some((approvals, questions)) = pending {
@@ -253,6 +306,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                                 )
                                 .await;
                             }
+                            sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                         }
                     } else if let Some(fallback) = engine.drain_catchup_for_hub(&hub_id)
                         && event_current(&owner, &hub_id, slot_gen, false)
@@ -263,6 +317,31 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                             &hub_id,
                             fallback,
                             "补齐汇总通知发送失败",
+                        )
+                        .await;
+                        sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
+                    }
+                }
+                continue;
+            }
+            _ = catchup_sleep, if next_catchup.is_some() => {
+                if let Some((hub_id, _)) = next_catchup {
+                    catchup_deadlines.remove(&hub_id);
+                    if !hub_alive(&owner, &hub_id)
+                        || !connected_hubs.contains(&hub_id)
+                        || reconcile_gens.contains_key(&hub_id)
+                    {
+                        continue;
+                    }
+                    if let Some(summary) = engine.finish_catchup_timeout(&hub_id)
+                        && hub_alive(&owner, &hub_id)
+                    {
+                        deliver_notice(
+                            &engine,
+                            &mut deliver,
+                            &hub_id,
+                            summary,
+                            "补齐静默收敛汇总通知发送失败",
                         )
                         .await;
                     }
@@ -336,6 +415,10 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                             hub_id,
                         );
                     }
+                    catchup_deadlines.retain(|id, _| connected_hubs.contains(id));
+                    for hub_id in &connected_hubs {
+                        sync_catchup_deadline(&engine, &mut catchup_deadlines, hub_id);
+                    }
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -350,18 +433,28 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                 }
                 match apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state) {
                     ConnectionAction::Connected { became_connected } => {
-                        if became_connected && needs_reconcile.contains(&hub_id) {
-                            spawn_pending_reconcile(
-                                &mut reconcile_tasks,
-                                &mut reconcile_gens,
-                                &mut next_epoch,
-                                &owner,
-                                &engine,
-                                hub_id,
-                            );
+                        if became_connected {
+                            // 重连时若仍有残留异步提问，触发 ListPending 对账清理 Hub 重启后已消失的提问。
+                            if engine.has_active_deferred_questions(&hub_id) {
+                                needs_reconcile.insert(hub_id.clone());
+                            }
+                            if needs_reconcile.contains(&hub_id) {
+                                spawn_pending_reconcile(
+                                    &mut reconcile_tasks,
+                                    &mut reconcile_gens,
+                                    &mut next_epoch,
+                                    &owner,
+                                    &engine,
+                                    hub_id.clone(),
+                                );
+                            }
                         }
+                        sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                     }
-                    ConnectionAction::Jumped { .. } => {
+                    ConnectionAction::Jumped { became_connected } => {
+                        if became_connected && engine.has_active_deferred_questions(&hub_id) {
+                            needs_reconcile.insert(hub_id.clone());
+                        }
                         if needs_reconcile.contains(&hub_id) {
                             spawn_pending_reconcile(
                                 &mut reconcile_tasks,
@@ -369,22 +462,26 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                                 &mut next_epoch,
                                 &owner,
                                 &engine,
-                                hub_id,
+                                hub_id.clone(),
                             );
                         } else {
                             cancel_reconcile(&mut reconcile_gens, &hub_id);
                         }
+                        sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                     }
                     ConnectionAction::Reset => {
                         cancel_reconcile(&mut reconcile_gens, &hub_id);
                         needs_reconcile.remove(&hub_id);
+                        catchup_deadlines.remove(&hub_id);
                         let stale_ids = engine.clear_hub_notifications(&hub_id);
                         if !stale_ids.is_empty() {
                             dismiss(stale_ids).await;
                         }
+                        sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                     }
                     ConnectionAction::Disconnected => {
                         cancel_reconcile(&mut reconcile_gens, &hub_id);
+                        catchup_deadlines.remove(&hub_id);
                         if is_disconnected && !hub_alive(&owner, &hub_id) {
                             needs_reconcile.remove(&hub_id);
                         }
@@ -396,6 +493,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     continue;
                 }
                 let (notices, stale_ids) = engine.process_envelope_notices(&hub_id, &envelope);
+                sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                 if !stale_ids.is_empty() {
                     dismiss(stale_ids).await;
                 }
@@ -417,6 +515,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                 if !event_current(&owner, &hub_id, slot_gen, false) {
                     continue;
                 }
+                catchup_deadlines.remove(&hub_id);
                 if engine.on_stream_resync(&hub_id, latest_seq) {
                     let stale_ids = engine.clear_hub_notifications(&hub_id);
                     if !stale_ids.is_empty() {
