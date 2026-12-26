@@ -473,3 +473,65 @@ fn non_leader_child_calling_setsid_during_fast_root_exit_is_still_reaped() {
     refreshed.refresh_snapshot(10, &grace);
     assert_eq!(refreshed.reap_plan(10, &grace), vec![101, 106]);
 }
+
+#[test]
+fn since_snapshot_keeps_self_promoted_descendant_and_exited_sub_leader_with_orphans() {
+    let baseline = parse("10 1 10 hub\n100 10 100 cli\n200 10 200 peer");
+    let before = Children::from_snapshot(100, 10, &baseline).expect("轮次基线");
+
+    // 观测到非组长 101（pgid=100）与独立子组长 102（pgid=102）。
+    let during1 = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         101 100 100 non_leader\n\
+         102 100 102 sub_leader\n\
+         200 10 200 peer",
+    );
+    before.since_snapshot(10, &during1).expect("首次采样");
+
+    // 101 调 setsid() 自举（ppid=1, pgid=101）且 102 已退出但留有 double-fork 同组孤儿 104（ppid=1, pgid=102）。
+    // 105 为外部复用伪造场景（非组长 105 若被外部父进程 999 接管应被拒绝）。
+    let during2 = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         101 1 101 non_leader\n\
+         104 1 102 orphan_leaf\n\
+         200 10 200 peer",
+    );
+    let turn = before.since_snapshot(10, &during2).expect("二次采样");
+    let observed_pids: HashSet<u32> = turn.members.iter().map(|p| p.pid).collect();
+    assert_eq!(observed_pids, HashSet::from([101, 102]));
+    assert_eq!(turn.reap_plan(10, &during2), vec![101, 104]);
+
+    // 后续 101 也退出并留有同组孤儿 103（ppid=1, pgid=101）：因自举时已升级组号，仍应保留并回收 103 与 104。
+    let during3 = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         103 1 101 orphan_from_promoted\n\
+         104 1 102 orphan_leaf\n\
+         200 10 200 peer",
+    );
+    let turn3 = before.since_snapshot(10, &during3).expect("三次采样");
+    assert_eq!(turn3.reap_plan(10, &during3), vec![103, 104]);
+
+    // 停机快照同样应保留 103 与 104；且当组内混入兄弟会话 200 时不再保留已退出子组长。
+    let shutdown = Children::shutdown_snapshot(100, 10, &during3, Some(&before)).expect("停机快照");
+    assert_eq!(shutdown.reap_plan(10, &during3), vec![103, 104]);
+
+    let unsafe_peer = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         104 1 102 orphan_leaf\n\
+         200 10 102 peer",
+    );
+    let safe_turn = before.since_snapshot(10, &unsafe_peer).expect("安全过滤");
+    assert!(!safe_turn.members.iter().any(|p| p.pid == 102));
+
+    // 若非组长 106 自举后在外部父进程（ppid=999）下出现同秒复用，必须驱逐。
+    let before2 = Children::from_snapshot(100, 10, &baseline).expect("基线2");
+    let d_a = parse("10 1 10 hub\n100 10 100 cli\n106 100 100 worker");
+    before2.since_snapshot(10, &d_a).expect("采样A");
+    let d_b = parse("10 1 10 hub\n100 10 100 cli\n106 999 106 worker");
+    let t_b = before2.since_snapshot(10, &d_b).expect("采样B");
+    assert!(t_b.members.is_empty());
+}
