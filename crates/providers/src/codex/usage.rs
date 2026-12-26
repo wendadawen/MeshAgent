@@ -12,6 +12,8 @@ pub(crate) struct CodexUsageTracker {
     turn_last: Option<TurnUsage>,
     /// 当整轮均缺省 `total` 时累计所有 `last` 步骤，防止多步 `last`-only 丢弃前序消耗。
     turn_last_sum: Option<TurnUsage>,
+    /// 当 `total` 步骤之后再出现仅 `last` 的步骤时单独累加，防止被 `sub_usage` 丢弃。
+    turn_post_total_last_sum: Option<TurnUsage>,
 }
 
 impl CodexUsageTracker {
@@ -24,6 +26,7 @@ impl CodexUsageTracker {
         self.turn_end_total = None;
         self.turn_last = None;
         self.turn_last_sum = None;
+        self.turn_post_total_last_sum = None;
     }
 
     /// 进程空闲或 `thread/resume` 阶段提前捕获累计基线，保证下一轮首步即可精确做差。
@@ -49,22 +52,47 @@ impl CodexUsageTracker {
         if let Some(ref l) = last {
             self.turn_last = Some(l.clone());
             if total.is_none() {
-                self.turn_last_sum = Some(match self.turn_last_sum.take() {
-                    Some(prev) => add_usage(&prev, l),
-                    None => l.clone(),
-                });
+                if self.turn_end_total.is_some() {
+                    self.turn_post_total_last_sum =
+                        Some(match self.turn_post_total_last_sum.take() {
+                            Some(prev) => add_usage(&prev, l),
+                            None => l.clone(),
+                        });
+                } else {
+                    self.turn_last_sum = Some(match self.turn_last_sum.take() {
+                        Some(prev) => add_usage(&prev, l),
+                        None => l.clone(),
+                    });
+                }
             }
         }
         if let Some(t) = total {
-            let regressed = self.turn_start_total.as_ref().is_some_and(|base| {
+            let regressed_vs_start = self.turn_start_total.as_ref().is_some_and(|base| {
                 t.input_tokens < base.input_tokens || t.output_tokens < base.output_tokens
             });
-            if self.turn_start_total.is_none() || regressed {
-                self.turn_start_total = Some(match &last {
-                    Some(l) => sub_usage(&t, l),
+            let regressed_vs_end = self.turn_end_total.as_ref().is_some_and(|prev_end| {
+                t.total_tokens < prev_end.total_tokens
+                    || t.input_tokens < prev_end.input_tokens
+                    || t.output_tokens < prev_end.output_tokens
+            });
+            // 同轮内若已观测到更高 total，微回退保留高水位，仅无旧水位或相对 start 倒退才重锚基线。
+            if regressed_vs_end && !regressed_vs_start {
+                return;
+            }
+            if self.turn_start_total.is_none() || regressed_vs_start {
+                let accounted = match (&last, &self.turn_last_sum) {
+                    (Some(l), Some(prior)) => Some(add_usage(prior, l)),
+                    (Some(l), None) => Some(l.clone()),
+                    (None, Some(prior)) => Some(prior.clone()),
+                    (None, None) => None,
+                };
+                self.turn_start_total = Some(match accounted {
+                    Some(a) => sub_usage(&t, &a),
                     None => TurnUsage::default(),
                 });
             }
+            self.turn_last_sum = None;
+            self.turn_post_total_last_sum = None;
             self.thread_total = Some(t.clone());
             self.turn_end_total = Some(t);
         }
@@ -75,9 +103,13 @@ impl CodexUsageTracker {
         let end = self.turn_end_total.take();
         let last = self.turn_last.take();
         let last_sum = self.turn_last_sum.take();
+        let post_last_sum = self.turn_post_total_last_sum.take();
         if let (Some(base), Some(fin)) = (start, end) {
-            let diff = sub_usage(&fin, &base);
-            // 已有前后累计 total 基线时，差值为 0 说明本轮真实零消耗，严禁回退重复计入上一轮 last。
+            let mut diff = sub_usage(&fin, &base);
+            if let Some(extra) = post_last_sum {
+                diff = add_usage(&diff, &extra);
+            }
+            // 已有前后累计 total 基线且无后续 last-only 增量时，差值为 0 说明本轮真实零消耗。
             return (diff.total_tokens > 0).then_some(diff);
         }
         last_sum.or(last)

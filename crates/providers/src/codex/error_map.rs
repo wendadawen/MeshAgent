@@ -3,7 +3,7 @@
 use mesh_protocol::ErrorCode;
 use serde_json::Value;
 
-use crate::json_util::str_field;
+use crate::json_util::{find_json_object, str_field};
 
 /// 结构化归类后的 Codex 错误结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,15 +28,23 @@ pub(crate) fn parse_turn_completed_classified(
         _ => true,
     });
     match turn.get("status") {
-        None => match err {
-            None => (true, false, None),
-            Some(e) => (false, false, Some(classify_codex_error(e))),
-        },
+        None => (false, false, Some(classify_missing_status(err))),
         Some(Value::String(s)) if s.trim() == "completed" && err.is_none() => (true, false, None),
         Some(Value::String(s)) if matches!(s.trim(), "interrupted" | "cancelled") => {
             (false, true, None)
         }
         _ => (false, false, err.map(classify_codex_error)),
+    }
+}
+
+fn classify_missing_status(err: Option<&Value>) -> ClassifiedCodexError {
+    match err {
+        Some(e) => classify_codex_error(e),
+        None => ClassifiedCodexError {
+            code: ErrorCode::TurnFailed,
+            detail: "Codex turn/completed 响应缺少有效的 status 字段".to_string(),
+            reset_thread: false,
+        },
     }
 }
 
@@ -165,10 +173,14 @@ pub(crate) fn extract_codex_error_code(info: &Value) -> Option<&str> {
 
 fn extract_http_status(info: &Value) -> Option<u64> {
     let obj = info.as_object()?;
+    let parse_status = |v: &Value| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    };
     let pick_status = |val: &Value| {
         ["httpStatusCode", "http_status_code", "statusCode"]
             .into_iter()
-            .find_map(|key| val.get(key).and_then(Value::as_u64))
+            .find_map(|key| val.get(key).and_then(parse_status))
     };
     pick_status(info).or_else(|| obj.values().find_map(pick_status))
 }
@@ -186,22 +198,29 @@ fn extract_nested_code(error: &Value) -> Option<String> {
 }
 
 fn extract_json_code_from_str(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-        && let Some(code) = extract_nested_code(&parsed)
-    {
-        return Some(code);
-    }
-    // 扫描每个 '{' 位置以流式反序列化，避免前置非 JSON '{' 破坏整个错误码提取。
-    for (idx, _) in trimmed.match_indices('{') {
-        let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
-        if let Some(Ok(parsed)) = stream.next()
-            && let Some(code) = extract_nested_code(&parsed)
-        {
-            return Some(code);
+    let mut found = None;
+    let _ = find_json_object(text, |parsed| {
+        if let Some(code) = extract_nested_code(parsed) {
+            found = Some(code);
+            return true;
         }
-    }
-    None
+        false
+    });
+    found
+}
+
+/// 坏线程/加密历史错误消息单一真源（供 `error_map.rs` 与 `conn.rs` 共享）。
+pub(super) fn is_corrupted_history_message(lower_msg: &str) -> bool {
+    lower_msg.contains("invalid_encrypted_content")
+        || lower_msg.contains("invalid encrypted content")
+        || lower_msg.contains("invalidencryptedcontent")
+        || lower_msg.contains("decrypt encrypted content")
+        || lower_msg.contains("corrupted encrypted content")
+        || lower_msg.contains("corruptedthreadhistory")
+        || lower_msg.contains("corrupted thread")
+        || lower_msg.contains("corrupt thread")
+        || lower_msg.contains("no rollout found")
+        || lower_msg.contains("no_rollout_found")
 }
 
 fn is_corrupted_history(
@@ -217,12 +236,7 @@ fn is_corrupted_history(
     };
     info_code.is_some_and(code_match)
         || nested_code.is_some_and(code_match)
-        || lower_msg.contains("invalid_encrypted_content")
-        || lower_msg.contains("invalid encrypted content")
-        || lower_msg.contains("decrypt encrypted content")
-        || lower_msg.contains("corrupted encrypted content")
-        || lower_msg.contains("corrupted thread")
-        || lower_msg.contains("corrupt thread")
+        || is_corrupted_history_message(lower_msg)
 }
 
 fn is_rate_limited(
@@ -236,10 +250,10 @@ fn is_rate_limited(
     }
     let code_match = |c: &str| {
         matches!(
-            c,
-            "usageLimitExceeded"
-                | "rateLimitExceeded"
-                | "tooManyRequests"
+            c.to_ascii_lowercase().as_str(),
+            "usagelimitexceeded"
+                | "ratelimitexceeded"
+                | "toomanyrequests"
                 | "usage_limit_exceeded"
                 | "rate_limit_exceeded"
                 | "too_many_requests"
@@ -267,12 +281,12 @@ fn is_connection_error(
     }
     let code_match = |c: &str| {
         matches!(
-            c,
-            "httpConnectionFailed"
-                | "responseStreamDisconnected"
-                | "responseStreamConnectionFailed"
+            c.to_ascii_lowercase().as_str(),
+            "httpconnectionfailed"
+                | "responsestreamdisconnected"
+                | "responsestreamconnectionfailed"
                 | "unauthorized"
-                | "connectionFailed"
+                | "connectionfailed"
                 | "http_connection_failed"
                 | "response_stream_disconnected"
                 | "response_stream_connection_failed"

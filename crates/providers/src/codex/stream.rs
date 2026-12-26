@@ -1,6 +1,6 @@
 //! Codex 单轮流式草稿状态机：按 LIFO 写入栈追踪在途正文/思考与工具去重，遵守前端 `rollbackParts` 尾部边界。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use mesh_protocol::StreamChannel;
 use serde_json::Value;
@@ -10,13 +10,16 @@ use super::map::{TextCompletion, map_agent_message_completed};
 use super::output_buf::CommandOutputBuffer;
 use crate::traits::DriverEvent;
 
-/// 超限不再保留副本，仍记录准确字符数，尾部可用完整快照替换。
+/// 超限不再保留完整副本，仅保留尾部锚点供封口完成帧精确补尾。
 const MAX_PREFIX_BYTES: usize = 1024 * 1024;
+const TAIL_ANCHOR_BYTES: usize = 1024;
 
 struct DraftItem {
     id: Option<String>,
     chars: usize,
+    bytes: usize,
     prefix: Option<String>,
+    tail_anchor: String,
     partially_sealed: bool,
 }
 
@@ -25,7 +28,9 @@ impl DraftItem {
         Self {
             id: id.map(str::to_owned),
             chars: 0,
+            bytes: 0,
             prefix: (channel == StreamChannel::Text).then(String::new),
+            tail_anchor: String::new(),
             partially_sealed: false,
         }
     }
@@ -35,14 +40,48 @@ impl DraftItem {
             self.id = id.map(str::to_owned);
         }
         self.chars = self.chars.saturating_add(text.chars().count());
+        self.bytes = self.bytes.saturating_add(text.len());
         if let Some(prefix) = &mut self.prefix {
             if prefix.len().saturating_add(text.len()) <= MAX_PREFIX_BYTES {
                 prefix.push_str(text);
             } else {
+                self.tail_anchor = suffix_utf8(prefix, TAIL_ANCHOR_BYTES).to_owned();
+                append_tail_anchor(&mut self.tail_anchor, text);
                 self.prefix = None;
             }
+        } else {
+            append_tail_anchor(&mut self.tail_anchor, text);
         }
     }
+}
+
+fn suffix_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) && start < s.len() {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn append_tail_anchor(anchor: &mut String, text: &str) {
+    if text.len() >= TAIL_ANCHOR_BYTES {
+        *anchor = suffix_utf8(text, TAIL_ANCHOR_BYTES).to_owned();
+        return;
+    }
+    anchor.push_str(text);
+    if anchor.len() > TAIL_ANCHOR_BYTES {
+        let keep = suffix_utf8(anchor, TAIL_ANCHOR_BYTES).to_owned();
+        *anchor = keep;
+    }
+}
+
+struct SealedDraft {
+    prefix: Option<String>,
+    total_bytes: usize,
+    tail_anchor: String,
 }
 
 /// 单轮流式草稿与完成去重状态（归属 `CodexState`，随每轮起止统一复位）。
@@ -52,8 +91,10 @@ pub(crate) struct CodexTurnStream {
     active_thinking: Option<DraftItem>,
     /// 未落定草稿通道的连续写入栈（严格对应时间线末尾未落定块序列，供 LIFO 回滚）。
     write_stack: Vec<(StreamChannel, usize)>,
-    /// 已越过通道或工具边界但还未收到完成帧的正文，仅可补尾，不再允许跨界回滚。
-    sealed_text: HashMap<Option<String>, Option<String>>,
+    /// 已越过通道或工具边界但还未收到完成帧的具名正文，仅可补尾，不再允许跨界回滚。
+    sealed_text: HashMap<String, SealedDraft>,
+    /// 已封口的匿名 (`id: None`) 正文队列（FIFO），防止连续两条匿名消息相互覆盖。
+    sealed_anon_text: VecDeque<SealedDraft>,
     /// 正常完成与回滚的条目均已终结，不再接受该编号的任何迟到帧。
     closed_text_ids: HashSet<String>,
     closed_thinking_ids: HashSet<String>,
@@ -92,11 +133,32 @@ impl CodexTurnStream {
         }
     }
 
+    fn store_sealed_text(&mut self, draft: DraftItem) {
+        let entry = SealedDraft {
+            prefix: draft.prefix,
+            total_bytes: draft.bytes,
+            tail_anchor: draft.tail_anchor,
+        };
+        match draft.id {
+            Some(id) => {
+                self.sealed_text.insert(id, entry);
+            }
+            None => self.sealed_anon_text.push_back(entry),
+        }
+    }
+
+    fn take_sealed_text(&mut self, id: Option<&str>) -> Option<SealedDraft> {
+        match id {
+            Some(id) => self.sealed_text.remove(id),
+            None => self.sealed_anon_text.pop_front(),
+        }
+    }
+
     fn seal_all_drafts(&mut self) {
         if let Some(draft) = self.active_text.take()
             && (draft.chars > 0 || draft.partially_sealed)
         {
-            self.sealed_text.insert(draft.id, draft.prefix);
+            self.store_sealed_text(draft);
         }
         self.active_thinking = None;
         self.write_stack.clear();
@@ -137,7 +199,7 @@ impl CodexTurnStream {
                     if let Some(draft) = self.active_text.take()
                         && (draft.chars > 0 || draft.partially_sealed)
                     {
-                        self.sealed_text.insert(draft.id, draft.prefix);
+                        self.store_sealed_text(draft);
                     }
                 }
                 StreamChannel::Thinking => {
@@ -169,7 +231,7 @@ impl CodexTurnStream {
             } else if let Some(draft) = self.active_text.take()
                 && (draft.chars > 0 || draft.partially_sealed)
             {
-                self.sealed_text.insert(draft.id, draft.prefix);
+                self.store_sealed_text(draft);
             }
         }
         if drained_thinking > 0 {
@@ -310,8 +372,30 @@ impl CodexTurnStream {
         self.reset_emitted
     }
 
+    /// 消费工具完成去重权：重复的 `item/completed` 返回 `false`，杜绝双发 `ToolFinished`。
+    pub(super) fn claim_tool_completion(&mut self, params: &Value) -> bool {
+        let Some(item) = params.get("item") else {
+            return true;
+        };
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if !is_tool_item(kind) {
+            return true;
+        }
+        // 缺失前置 item/started 时完成帧仍必须封口草稿，防跨工具回滚。
+        self.seal_all_drafts();
+        let Some(call_id) = non_empty_id(item.get("id")) else {
+            return true;
+        };
+        if self.completed_tools.contains(call_id) {
+            return false;
+        }
+        self.completed_tools.insert(call_id.to_owned());
+        self.started_tools.remove(call_id);
+        true
+    }
+
     pub(super) fn completion_events(&mut self, params: &Value) -> Vec<DriverEvent> {
-        let completion = self.on_item_completed(params);
+        let completion = self.on_item_completed_inner(params);
         let events = map_agent_message_completed(params, completion);
         if events
             .iter()
@@ -322,8 +406,14 @@ impl CodexTurnStream {
         events
     }
 
-    /// 已终结的编号先拦截，不能碰到重试中的新草稿。
+    /// 已终结的编号先拦截，不能碰到重试中的新草稿；直接调用 `on_item_completed` 时同步记录终态防僵尸 ToolStarted。
+    #[cfg(test)]
     pub(super) fn on_item_completed(&mut self, params: &Value) -> TextCompletion {
+        let _ = self.claim_tool_completion(params);
+        self.on_item_completed_inner(params)
+    }
+
+    pub(super) fn on_item_completed_inner(&mut self, params: &Value) -> TextCompletion {
         let Some(item) = params.get("item") else {
             return TextCompletion::Skip;
         };
@@ -341,14 +431,19 @@ impl CodexTurnStream {
                         return TextCompletion::Streamed {
                             prefix: draft.prefix,
                             tail_chars: (at_top && !draft.partially_sealed).then_some(draft.chars),
+                            streamed_bytes: draft.bytes,
+                            tail_anchor: (!draft.tail_anchor.is_empty())
+                                .then_some(draft.tail_anchor),
                         };
                     }
                 }
             }
-            if let Some(prefix) = self.sealed_text.remove(&id.map(str::to_owned)) {
+            if let Some(sealed) = self.take_sealed_text(id) {
                 return TextCompletion::Streamed {
-                    prefix,
+                    prefix: sealed.prefix,
                     tail_chars: None,
+                    streamed_bytes: sealed.total_bytes,
+                    tail_anchor: (!sealed.tail_anchor.is_empty()).then_some(sealed.tail_anchor),
                 };
             }
             return TextCompletion::Fresh;
@@ -361,12 +456,8 @@ impl CodexTurnStream {
                 self.seal_up_through(StreamChannel::Thinking);
             }
         } else if is_tool_item(kind) {
-            // 缺失前置 item/started 时完成帧仍必须封口草稿，防跨工具回滚并记录终态防僵尸 ToolStarted。
+            // 缺失前置 item/started 时完成帧仍必须封口草稿，防跨工具回滚。
             self.seal_all_drafts();
-            if let Some(call_id) = id {
-                self.started_tools.remove(call_id);
-                self.completed_tools.insert(call_id.to_owned());
-            }
         }
         TextCompletion::Skip
     }
@@ -405,9 +496,11 @@ impl CodexTurnStream {
         // 仅具名条目才可跨边界继承已封口前缀，禁止匿名 (`None`) 新消息错接上一段正文。
         if channel == StreamChannel::Text
             && let Some(id) = id
-            && let Some(sealed_prefix) = self.sealed_text.remove(&Some(id.to_owned()))
+            && let Some(sealed) = self.sealed_text.remove(id)
         {
-            draft.prefix = sealed_prefix;
+            draft.prefix = sealed.prefix;
+            draft.bytes = sealed.total_bytes;
+            draft.tail_anchor = sealed.tail_anchor;
             draft.partially_sealed = true;
         }
         draft

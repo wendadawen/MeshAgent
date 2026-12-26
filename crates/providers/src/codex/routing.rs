@@ -166,14 +166,21 @@ async fn deliver(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("completed");
-            let has_error = params.pointer("/item/error").is_some_and(|e| !e.is_null());
-            if !has_error
-                && !matches!(
-                    status,
-                    "failed" | "declined" | "error" | "cancelled" | "interrupted"
-                )
-            {
+            let err_val = params.pointer("/item/error");
+            let has_error = err_val.is_some_and(super::tools::is_non_empty_error);
+            let failed_status = matches!(status, "failed" | "declined" | "error");
+            if !has_error && !failed_status && !matches!(status, "cancelled" | "interrupted") {
                 let _ = state.events.send(DriverEvent::ContextCompacted);
+            } else if has_error || failed_status {
+                let classified = match err_val.filter(|v| super::tools::is_non_empty_error(v)) {
+                    Some(e) => super::error_map::classify_codex_error(e),
+                    None => super::error_map::ClassifiedCodexError {
+                        code: ErrorCode::TurnFailed,
+                        detail: format!("Codex 上下文压缩失败（status={status}）"),
+                        reset_thread: false,
+                    },
+                };
+                state.turn_stream.lock().await.record_error(classified);
             }
         }
         return;
@@ -205,17 +212,22 @@ async fn deliver(
         return;
     }
     if method == "item/completed" {
-        let (events, buffered_output) = {
+        let (events, allow_tool, buffered_output) = {
             let mut stream = state.turn_stream.lock().await;
             let events = stream.completion_events(&params);
-            let output = stream.take_command_output(&params);
-            (events, output)
+            let allow_tool = stream.claim_tool_completion(&params);
+            let output = allow_tool
+                .then(|| stream.take_command_output(&params))
+                .flatten();
+            (events, allow_tool, output)
         };
         for event in events {
             let _ = state.events.send(event);
         }
-        for event in map_tool_completed_with_output(&params, buffered_output) {
-            let _ = state.events.send(event);
+        if allow_tool {
+            for event in map_tool_completed_with_output(&params, buffered_output) {
+                let _ = state.events.send(event);
+            }
         }
         return;
     }

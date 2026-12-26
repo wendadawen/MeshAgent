@@ -186,7 +186,7 @@ async fn start_drains_more_than_channel_capacity_then_replays_only_bound_turn() 
         peer.send(&json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"delta":text}}))
             .await;
     }
-    peer.send(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"new"}}}))
+    peer.send(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"new","status":"completed"}}}))
         .await;
     peer.send(&json!({"id":start["id"],"result":{"turn":{"id":"new"}}}))
         .await;

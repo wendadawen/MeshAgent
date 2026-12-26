@@ -74,12 +74,51 @@ fn forwardable_env(key: &str) -> bool {
                 | "GIT_SEQUENCE_EDITOR"
                 | "GIT_UPLOAD_PACK"
                 | "GIT_RECEIVE_PACK"
+                | "RUSTC"
                 | "RUSTC_WRAPPER"
                 | "RUSTC_WORKSPACE_WRAPPER"
                 | "RUSTFLAGS"
                 | "RUSTDOCFLAGS"
                 | "RUSTUP_HOME"
                 | "RUSTUP_TOOLCHAIN"
+                | "CC"
+                | "CXX"
+                | "CPP"
+                | "LD"
+                | "AR"
+                | "RANLIB"
+                | "AS"
+                | "NM"
+                | "STRIP"
+                | "OBJCOPY"
+                | "OBJDUMP"
+                | "PYTHONBREAKPOINT"
+                | "PYTHONEXECUTABLE"
+                | "PYTHONOPTIMIZE"
+                | "PYTHONMALLOC"
+                | "PYTHONINSPECT"
+                | "PYTHONWARNINGS"
+                | "PYTHONNOUSERSITE"
+                | "NODE_REPL_EXTERNAL_MODULE"
+                | "NODE_PRESERVE_SYMLINKS"
+                | "NODE_REDIRECT_WARNINGS"
+                | "NODE_DISABLE_COLORS"
+                | "KUBECONFIG"
+                | "EDITOR"
+                | "VISUAL"
+                | "BROWSER"
+                | "PAGER"
+                | "HISTFILE"
+                | "INPUTRC"
+                | "TERMINFO"
+                | "TERMCAP"
+                | "TZDIR"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "HOSTALIASES"
+                | "RESOLV_CONF"
+                | "GLIBC_TUNABLES"
+                | "GCONV_PATH"
                 | "GOFLAGS"
                 | "GOENV"
                 | "GOPATH"
@@ -97,7 +136,16 @@ fn forwardable_env(key: &str) -> bool {
             "CLAUDE_",
             "AGY_",
             "CARGO_",
-            "GIT_CONFIG_",
+            "RUSTC_",
+            "RUSTUP_",
+            "GIT_",
+            "OPENSSL_",
+            "NPM_CONFIG_",
+            "BASH_FUNC_",
+            "DOCKER_",
+            "KUBE_",
+            "AWS_",
+            "SSH_",
             "MESHAGENT_",
             "XDG_",
         ]

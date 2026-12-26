@@ -14,7 +14,7 @@ use crate::codex::{find_codex_bin, with_probe_rpc};
 use crate::process::{run_short, strip_noise};
 use crate::quota::{
     FIVE_HOUR_MINS, SEVEN_DAY_MINS, THIRTY_DAY_MINS, logged_out_quota, now_epoch_ms,
-    parse_reset_timestamp, quota_bucket, transient_quota_failure, used_to_remaining,
+    parse_reset_timestamp, quota_bucket, transient_quota_failure, used_to_remaining_opt,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -97,7 +97,8 @@ impl CodexQuotaCache {
     }
 
     fn store_fresh(&self, raw: &Value, snapshot: &ProviderQuotaSnapshot) {
-        if snapshot.buckets.is_empty() && snapshot.plan_label.is_none() {
+        // 全过期过滤后若桶为空，绝不写入 30s TTL 锁死掩盖后续新鲜额度。
+        if snapshot.buckets.is_empty() {
             return;
         }
         if let Ok(mut guard) = self.slot.lock() {
@@ -133,13 +134,24 @@ pub(super) async fn probe_codex_quota(cache: &CodexQuotaCache) -> ProviderQuotaS
     };
     match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
         Ok(out) => {
-            let combined =
-                strip_noise(&format!("{}\n{}", out.stdout, out.stderr)).to_ascii_lowercase();
-            if combined.contains("not logged in") {
+            let stdout_low = strip_noise(&out.stdout).to_ascii_lowercase();
+            let stderr_low = strip_noise(&out.stderr).to_ascii_lowercase();
+            let primary = if stdout_low.trim().is_empty() {
+                &stderr_low
+            } else {
+                &stdout_low
+            };
+            if !out.success
+                && (stdout_low.contains("not logged in") || stderr_low.contains("not logged in"))
+            {
                 cache.clear();
                 return logged_out_quota();
             }
-            if is_api_key_login_status(&combined) {
+            if out.success && stdout_low.contains("not logged in") {
+                cache.clear();
+                return logged_out_quota();
+            }
+            if is_api_key_login_status(primary) {
                 cache.clear();
                 return api_key_skip_snapshot();
             }
@@ -227,13 +239,9 @@ pub(super) fn finalize_codex_rpc_quota(
             ..snap
         };
     };
-    let has_limit_shape = selected.get("primary").is_some_and(Value::is_object)
-        || selected.get("secondary").is_some_and(Value::is_object)
-        || raw_limits.get("rateLimits").is_some_and(Value::is_object)
-        || raw_limits
-            .get("rateLimitsByLimitId")
-            .is_some_and(Value::is_object);
-    if !has_limit_shape && snap.buckets.is_empty() {
+    let has_limit_buckets = selected.get("primary").is_some_and(Value::is_object)
+        || selected.get("secondary").is_some_and(Value::is_object);
+    if !has_limit_buckets && snap.buckets.is_empty() {
         return ProviderQuotaSnapshot {
             logged_in: true,
             transient_failure: true,
@@ -313,9 +321,22 @@ pub(super) fn should_skip_quota_probe(acct: Option<&Value>, cfg: Option<&Value>)
         return true;
     }
     if let Some(cfg) = cfg {
+        let active_provider = cfg
+            .pointer("/config/model_provider")
+            .or_else(|| cfg.get("model_provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let active_provider_url = active_provider.and_then(|name| {
+            cfg.pointer("/config/model_providers")
+                .or_else(|| cfg.get("model_providers"))
+                .and_then(|mp| mp.get(name))
+                .and_then(|p| p.get("base_url"))
+        });
         let base_url = cfg
             .pointer("/config/base_url")
             .or_else(|| cfg.get("base_url"))
+            .or(active_provider_url)
             .or_else(|| cfg.pointer("/config/model_providers/openai/base_url"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -436,7 +457,7 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
             .get("usedPercent")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(used_to_remaining);
+            .and_then(used_to_remaining_opt);
         let resets_at = parse_reset_timestamp(win.get("resetsAt").or_else(|| win.get("resets_at")));
         buckets.push(quota_bucket(
             id,
@@ -451,12 +472,19 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
     (plan, buckets)
 }
 
-/// 合并局部字段更新，保留上一份快照中未被本次推送覆盖的字段。
+/// 深度合并局部字段更新，保留 `primary`/`secondary` 中未被本次推送覆盖的 `resetsAt` 与窗口时长。
 fn merge_rate_limit_values(previous: &Value, incoming: &Value) -> Value {
     let mut out = previous.as_object().cloned().unwrap_or_else(Map::new);
     if let Some(inc) = incoming.as_object() {
         for (k, v) in inc {
-            if !v.is_null() {
+            if v.is_null() {
+                continue;
+            }
+            if let (Some(prev_val), true) = (out.get(k), v.is_object())
+                && prev_val.is_object()
+            {
+                out.insert(k.clone(), merge_rate_limit_values(prev_val, v));
+            } else {
                 out.insert(k.clone(), v.clone());
             }
         }

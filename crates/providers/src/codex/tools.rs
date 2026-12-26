@@ -5,7 +5,9 @@
 //! - `fileChange` 通过 `changes[].path` 与 `changes[].diff` 描述改动文件与补丁；
 //! - `mcpToolCall` 输出字段在 `result.content[].text` / `result.structuredContent` / `error.message`。
 
-use crate::json_util::{join_content_text, str_field, text_part};
+use crate::json_util::{
+    join_content_text, parse_exit_code_ok, parse_is_error_flag, str_field, text_part,
+};
 use serde_json::Value;
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
@@ -53,15 +55,14 @@ pub(crate) fn map_tool_completed_with_output(
     let status = str_field(item, "status").unwrap_or("completed");
     let has_item_error = item.get("error").is_some_and(is_non_empty_error)
         || (kind == "mcpToolCall"
-            && item
-                .pointer("/result/isError")
-                .or_else(|| item.pointer("/result/is_error"))
-                .and_then(Value::as_bool)
-                == Some(true));
+            && parse_is_error_flag(
+                item.pointer("/result/isError")
+                    .or_else(|| item.pointer("/result/is_error")),
+            ));
     let ok = !matches!(
         status,
         "failed" | "declined" | "error" | "cancelled" | "interrupted"
-    ) && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0
+    ) && parse_exit_code_ok(Some(item))
         && !has_item_error;
 
     let backfill_input = match kind {
@@ -239,6 +240,36 @@ fn file_change_output(item: &Value) -> Option<String> {
         return None;
     }
     let sep_chars = sections.len().saturating_sub(1).saturating_mul(2);
+    // 文件数量极端庞大导致分隔符本身已逼近或超过护栏时，按预算保留前缀并追加省略尾行。
+    if sep_chars >= TOOL_PAYLOAD_GUARD_CHARS / 2 {
+        let mut out = String::new();
+        let mut used = 0usize;
+        let mut kept = 0usize;
+        for section in &sections {
+            let first_line = section.lines().next().unwrap_or(section.as_str());
+            let remaining = sections.len().saturating_sub(kept + 1);
+            let reserve = if remaining > 0 { 32 } else { 0 };
+            let sep = usize::from(!out.is_empty()) * 2;
+            let len = first_line.chars().count();
+            if used + sep + len + reserve > TOOL_PAYLOAD_GUARD_CHARS {
+                break;
+            }
+            if sep > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(first_line);
+            used += sep + len;
+            kept += 1;
+        }
+        let omitted = sections.len().saturating_sub(kept);
+        if omitted > 0 {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("… 其余 {omitted} 个文件已省略"));
+        }
+        return Some(truncate_chars(&out, TOOL_PAYLOAD_GUARD_CHARS));
+    }
     let lens: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
     let total_chars: usize = lens.iter().copied().fold(sep_chars, usize::saturating_add);
     if total_chars <= TOOL_PAYLOAD_GUARD_CHARS {
@@ -314,7 +345,7 @@ fn mcp_tool_output(item: &Value) -> Option<String> {
     generic_tool_output(item)
 }
 
-fn is_non_empty_error(val: &Value) -> bool {
+pub(super) fn is_non_empty_error(val: &Value) -> bool {
     match val {
         Value::Null | Value::Bool(false) => false,
         Value::String(s) => !s.trim().is_empty(),
@@ -331,10 +362,15 @@ fn generic_tool_output(item: &Value) -> Option<String> {
         item.get("error").and_then(|e| e.get("message").or(Some(e))),
     ];
     candidates.into_iter().flatten().find_map(|val| {
-        val.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if is_non_empty_error(val) {
+            let raw = val.to_string();
+            return (!raw.is_empty() && raw != "null").then_some(raw);
+        }
+        None
     })
 }
 

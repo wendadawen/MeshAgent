@@ -69,6 +69,7 @@ impl CodexSession {
             stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
+            live_pid: std::sync::atomic::AtomicU32::new(0),
         });
 
         let warm = Arc::downgrade(&state);
@@ -332,6 +333,11 @@ impl Drop for CodexSession {
             handle.spawn(async move {
                 state.shutdown_for_drop().await;
             });
+        } else {
+            let pid = self.state.live_pid.swap(0, Ordering::SeqCst);
+            if pid > 1 && pid <= i32::MAX as u32 {
+                mesh_execution::kill_process_group_now(pid);
+            }
         }
     }
 }

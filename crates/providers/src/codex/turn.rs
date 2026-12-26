@@ -236,21 +236,23 @@ pub(super) async fn run_compact_with_live(
         }
         Err(failure) => {
             let is_remote = matches!(failure, RpcFailure::Remote(_)) && !live.rpc.is_closed();
-            if !is_remote {
-                detach_for_turn(state, turn_gen).await;
+            if is_remote {
+                if state.flags.was_cancelled(turn_gen) {
+                    state.finish_turn(turn_gen, false, true, None).await;
+                } else if state.flags.running(turn_gen) {
+                    let err: ProviderError = failure.into();
+                    finish_remote_turn_rejection(state, turn_gen, &live, &err).await;
+                }
+                return;
             }
+            detach_for_turn(state, turn_gen).await;
             if state.flags.was_cancelled(turn_gen) {
                 finish_cancelled_compact(state, turn_gen).await;
             } else if state.flags.running(turn_gen) {
                 let err: ProviderError = failure.into();
-                let payload = classify_codex_failure(
-                    state,
-                    Some(&live),
-                    &err,
-                    is_remote,
-                    ErrorCode::TurnFailed,
-                )
-                .await;
+                let payload =
+                    classify_codex_failure(state, Some(&live), &err, false, ErrorCode::TurnFailed)
+                        .await;
                 state
                     .finish_turn(turn_gen, false, false, Some(payload))
                     .await;
@@ -392,6 +394,8 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
+        // 缺失或非字符串 turn.id 意味着连接已处于孤儿在途轮次失步状态，必须立即摘槽关停防下轮复用。
+        detach_for_turn(state, turn_gen).await;
         let err = ProviderError::Process("Codex turn/start 未返回 turn.id".into());
         finish_start_failure(state, turn_gen, Some(&live), &err, ErrorCode::TurnFailed).await;
         return;

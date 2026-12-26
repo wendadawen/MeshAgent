@@ -15,7 +15,9 @@ fn will_retry_rolls_back_only_uncommitted_drafts_preserving_committed_text() {
         stream.on_item_completed(&json!({ "item": { "type": "agentMessage", "id": "m1" } })),
         TextCompletion::Streamed {
             prefix: Some("先查进度。".into()),
-            tail_chars: Some(5)
+            tail_chars: Some(5),
+            streamed_bytes: "先查进度。".len(),
+            tail_anchor: None,
         }
     );
 

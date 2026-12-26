@@ -91,6 +91,8 @@ pub(super) struct CodexState {
     pub compacting: AtomicBool,
     /// 原生打断回执成功后的兜底强停宽限期（毫秒）。
     pub cancel_grace_ms: AtomicU64,
+    /// 当前存活子进程 PID（无 Tokio runtime 线程 `Drop` 时用于同步强杀兜底）。
+    pub live_pid: std::sync::atomic::AtomicU32,
 }
 
 impl CodexState {
@@ -178,6 +180,10 @@ impl CodexState {
             ) => match res {
                 Ok(pair) => pair,
                 Err(err) => {
+                    // thread/resume 返回错配 thread.id 时立即清除 external_id，避免后续重试死循环。
+                    if err.to_string().contains("与当前会话不符") {
+                        *self.external_id.lock().await = None;
+                    }
                     rpc.shutdown().await;
                     guard.disarm();
                     return Err(err);
@@ -189,6 +195,8 @@ impl CodexState {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
         });
+        self.live_pid
+            .store(rpc.pid().unwrap_or(0), Ordering::SeqCst);
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
             .await?;
@@ -204,6 +212,7 @@ impl CodexState {
 
     /// `CodexSession::drop` 异步兜底回收：关停底层连接并清空待决请求与早到通知，断开强引用链。
     pub(super) async fn shutdown_for_drop(&self) {
+        self.live_pid.store(0, Ordering::SeqCst);
         self.conn.shutdown().await;
         let _ = self.approvals.drain().await;
         let _ = self.questions.drain().await;
@@ -316,6 +325,7 @@ impl CodexState {
     ) -> Option<(DetachedConn<LiveCodex>, Option<u64>)> {
         let _ready = self.ready_gate.lock().await;
         let detached = self.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await?;
+        self.live_pid.store(0, Ordering::SeqCst);
         let bound_turn = self.flags.current_for_conn(detached.generation());
         if let Some(reason) = reset_reason {
             self.clear_thread_and_emit_reset(reason).await;
@@ -343,41 +353,56 @@ pub(super) struct OpenThreadReq<'a> {
     pub mcp_servers: &'a [ExternalMcpServer],
 }
 
-fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
+fn contains_http_status_token(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let code_bytes = code.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(code) {
+        let start = from + rel;
+        let end = start + code_bytes.len();
+        // 拒绝出现在连字符/下划线/字母数字标识符内（如 `thr-500-429`）的误报数字。
+        let left_ok = start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[start - 1], b'-' | b'_');
+        let right_ok = end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'-' | b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
     // 限流、鉴权、5xx 等瞬态/配置错误绝不能回退新建线程销毁原 external_id。
-    if [
-        "429",
-        "401",
-        "403",
-        "500",
-        "502",
-        "503",
-        "504",
-        "rate limit",
-        "rate_limit",
-        "usage limit",
-        "too many requests",
-        "unauthorized",
-        "forbidden",
-    ]
-    .iter()
-    .any(|m| lower.contains(m))
+    if ["429", "401", "403", "500", "502", "503", "504"]
+        .iter()
+        .any(|code| contains_http_status_token(&lower, code))
+        || [
+            "rate limit",
+            "rate_limit",
+            "usage limit",
+            "too many requests",
+            "unauthorized",
+            "forbidden",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
     {
         return false;
     }
     [
         "not found",
-        "no rollout found",
+        "thread_not_found",
+        "thread not found",
         "unknown thread",
         "does not exist",
-        "invalid_encrypted_content",
-        "invalid encrypted content",
-        "corrupted thread",
-        "corrupt thread",
     ]
     .iter()
     .any(|m| lower.contains(m))
+        || crate::codex::error_map::is_corrupted_history_message(&lower)
 }
 
 pub(super) async fn open_or_resume_thread(

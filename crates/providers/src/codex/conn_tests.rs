@@ -46,6 +46,7 @@ impl CodexState {
             stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(5_000),
+            live_pid: std::sync::atomic::AtomicU32::new(0),
         };
         (state, rx)
     }

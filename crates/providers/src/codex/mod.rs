@@ -16,6 +16,9 @@ mod turn;
 mod usage;
 
 #[cfg(test)]
+#[path = "fix2_tests.rs"]
+mod fix2_tests;
+#[cfg(test)]
 #[path = "protocol_extra_tests.rs"]
 mod protocol_extra_tests;
 #[cfg(test)]

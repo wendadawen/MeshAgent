@@ -137,26 +137,32 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             continue;
         }
         let label = trimmed_field(item, "displayName").unwrap_or(id);
-        let efforts: Vec<String> = item
+        let mut efforts: Vec<String> = Vec::new();
+        if let Some(arr) = item
             .get("supportedReasoningEfforts")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| {
-                        str_field(e, "reasoningEffort")
-                            .or_else(|| e.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        {
+            for e in arr {
+                if let Some(eff) = str_field(e, "reasoningEffort")
+                    .or_else(|| e.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !efforts.iter().any(|x| x.eq_ignore_ascii_case(eff))
+                {
+                    efforts.push(eff.to_string());
+                }
+            }
+        }
         let default_effort = if efforts.is_empty() {
             None
         } else {
             trimmed_field(item, "defaultReasoningEffort")
-                .map(str::to_string)
+                .and_then(|def| {
+                    efforts
+                        .iter()
+                        .find(|e| e.eq_ignore_ascii_case(def))
+                        .cloned()
+                })
                 .or_else(|| efforts.first().cloned())
         };
         let supports_image = item
@@ -168,7 +174,10 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             })
             .unwrap_or(true);
         let supports_fast = item_supports_fast(item);
-        if !models.iter().any(|m: &ModelInfo| m.id == id) {
+        if !models
+            .iter()
+            .any(|m: &ModelInfo| m.id.eq_ignore_ascii_case(id))
+        {
             models.push(ModelInfo {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -256,6 +265,8 @@ pub(super) enum TextCompletion {
     Streamed {
         prefix: Option<String>,
         tail_chars: Option<usize>,
+        streamed_bytes: usize,
+        tail_anchor: Option<String>,
     },
 }
 
@@ -284,7 +295,13 @@ pub(super) fn map_agent_message_completed(
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let TextCompletion::Streamed { prefix, tail_chars } = completion {
+    if let TextCompletion::Streamed {
+        prefix,
+        tail_chars,
+        streamed_bytes,
+        tail_anchor,
+    } = completion
+    {
         if let Some(prefix) = prefix.as_deref()
             && let Some(suffix) = text.strip_prefix(prefix)
         {
@@ -294,6 +311,14 @@ pub(super) fn map_agent_message_completed(
                 channel: mesh_protocol::StreamChannel::Text,
                 chars,
             });
+        } else if let Some(anchor) = tail_anchor.as_deref()
+            && text.len() > streamed_bytes
+            && let Some(head) = text.get(..streamed_bytes)
+            && head.ends_with(anchor)
+            && let Some(suffix) = text.get(streamed_bytes..)
+        {
+            // 超大封口草稿凭尾部字节锚点无损补齐完成帧新增后缀。
+            text = suffix.to_owned();
         } else {
             // 工具边界之后不能跨段回滚，也不能拼接不匹配的快照。
             return out;
@@ -322,11 +347,17 @@ fn map_token_usage(params: &Value) -> Option<DriverEvent> {
         .filter(|&n| n > 0);
     // total 是整条线程的累计开销，缺少 last 时只更新已知窗口规格。
     let current = usage.get("last").unwrap_or(usage);
+    let cache_read = current
+        .get("cachedInputTokens")
+        .or_else(|| current.get("cached_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let raw_in = current
         .get("inputTokens")
         .or_else(|| current.get("input_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(cache_read);
     let raw_out = current
         .get("outputTokens")
         .or_else(|| current.get("output_tokens"))
@@ -439,7 +470,9 @@ mod tests {
                 &plain,
                 TextCompletion::Streamed {
                     prefix: Some("未流式直出文本".into()),
-                    tail_chars: None
+                    tail_chars: None,
+                    streamed_bytes: 0,
+                    tail_anchor: None,
                 }
             )
             .is_empty()

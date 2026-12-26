@@ -264,6 +264,7 @@ async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes
         stopped_tx,
         compacting: std::sync::atomic::AtomicBool::new(false),
         cancel_grace_ms: std::sync::atomic::AtomicU64::new(5000),
+        live_pid: std::sync::atomic::AtomicU32::new(0),
     });
     let invalid_payload = classify_codex_failure(
         &state,
