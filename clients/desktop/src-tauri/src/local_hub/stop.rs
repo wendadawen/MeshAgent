@@ -15,35 +15,53 @@ const KILL_EXIT_WAIT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 优雅停机执行结果，用于严格区分「本次实际停掉进程」与「早已退出 / 核验失配未发信号」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminateOutcome {
+    AlreadyExited,
+    Stopped,
+    SkippedMismatch,
+    StillAlive,
+}
+
 /// 优雅停止本进程直接拉起的子进程：Unix 先发 `SIGTERM` 并限时轮询等待退出，超时再升级 `SIGKILL` 并回收。
-pub(super) fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
+pub(super) fn terminate_child_gracefully(child: &mut Child, timeout: Duration) -> TerminateOutcome {
     if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
+        return TerminateOutcome::AlreadyExited;
     }
     let pid = child.id();
     #[cfg(unix)]
-    {
-        if send_unix_signal(pid, "-TERM") && wait_child_exit(child, timeout) {
-            return;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+    let graceful_sent = send_unix_signal(pid, "-TERM");
+    #[cfg(windows)]
+    let graceful_sent = send_windows_taskkill(pid, false);
+
+    if graceful_sent && wait_child_exit(child, timeout) {
+        return TerminateOutcome::Stopped;
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return if graceful_sent {
+            TerminateOutcome::Stopped
+        } else {
+            TerminateOutcome::AlreadyExited
+        };
     }
     #[cfg(windows)]
-    {
-        if send_windows_taskkill(pid, false) && wait_child_exit(child, timeout) {
-            return;
-        }
-        let _ = send_windows_taskkill(pid, true);
-        let _ = child.kill();
-        let _ = child.wait();
+    let _ = send_windows_taskkill(pid, true);
+    let _ = child.kill();
+    match child.wait() {
+        Ok(_) => TerminateOutcome::Stopped,
+        Err(_) => TerminateOutcome::StillAlive,
     }
 }
 
 /// 优雅停止经可执行文件路径核验后的复用态 PID（`expected_canon` 须在磁盘替换前预规范化）。
-pub(super) fn terminate_pid_gracefully(pid: u32, expected_canon: &Path, timeout: Duration) {
+pub(super) fn terminate_pid_gracefully(
+    pid: u32,
+    expected_canon: &Path,
+    timeout: Duration,
+) -> TerminateOutcome {
     if pid <= 1 || pid == std::process::id() {
-        return;
+        return TerminateOutcome::SkippedMismatch;
     }
     let send_signal = |force: bool| {
         #[cfg(unix)]
@@ -67,7 +85,7 @@ pub(super) fn terminate_pid_gracefully(pid: u32, expected_canon: &Path, timeout:
             },
         },
         cfg!(windows),
-    );
+    )
 }
 
 struct PidTerminateOps<M, G, W, A, F> {
@@ -81,31 +99,59 @@ struct PidTerminateOps<M, G, W, A, F> {
 fn terminate_pid_with<M, G, W, A, F>(
     mut ops: PidTerminateOps<M, G, W, A, F>,
     escalate_on_graceful_fail: bool,
-) where
+) -> TerminateOutcome
+where
     M: FnMut() -> bool,
     G: FnMut() -> bool,
     W: FnMut() -> bool,
     A: FnMut() -> bool,
     F: FnMut(),
 {
-    // 首次发优雅停机信号前必须重验可执行文件路径，防止等待安装期间 PID 已被复用到无关进程。
+    if !(ops.is_alive)() {
+        return TerminateOutcome::AlreadyExited;
+    }
+    // 首次发优雅停机信号前必须重验可执行文件路径，防止等待安装期间 PID 已被复用到无关进程或路径变更。
     if !(ops.matches)() {
-        return;
+        return if (ops.is_alive)() {
+            TerminateOutcome::SkippedMismatch
+        } else {
+            TerminateOutcome::AlreadyExited
+        };
     }
     let graceful_sent = (ops.send_graceful)();
     if graceful_sent {
         if (ops.wait_exit)() {
-            return;
+            return TerminateOutcome::Stopped;
         }
     } else if !escalate_on_graceful_fail {
-        return;
+        return if (ops.is_alive)() {
+            TerminateOutcome::StillAlive
+        } else {
+            TerminateOutcome::AlreadyExited
+        };
     }
     if !(ops.is_alive)() {
-        return;
+        return if graceful_sent {
+            TerminateOutcome::Stopped
+        } else {
+            TerminateOutcome::AlreadyExited
+        };
     }
     // 超时升级强杀前再次核验可执行文件路径，防止等待期间 PID 已被系统复用到无关进程。
-    if (ops.matches)() {
-        (ops.send_force)();
+    if !(ops.matches)() {
+        return if (ops.is_alive)() {
+            TerminateOutcome::SkippedMismatch
+        } else if graceful_sent {
+            TerminateOutcome::Stopped
+        } else {
+            TerminateOutcome::AlreadyExited
+        };
+    }
+    (ops.send_force)();
+    if (ops.is_alive)() {
+        TerminateOutcome::StillAlive
+    } else {
+        TerminateOutcome::Stopped
     }
 }
 
@@ -134,10 +180,8 @@ fn process_executable_candidates(pid: u32) -> Vec<PathBuf> {
     let mut out = Vec::new();
     #[cfg(target_os = "macos")]
     {
+        // 仅信任内核映像路径 lsof ftxt，禁止回退可伪造 argv[0] 的 `ps -o comm=`。
         if let Some(path) = macos_lsof_executable(pid) {
-            out.push(path);
-        }
-        if let Some(path) = macos_ps_comm(pid) {
             out.push(path);
         }
     }
@@ -296,14 +340,6 @@ fn macos_lsof_executable(pid: u32) -> Option<PathBuf> {
     parse_lsof_txt_path(&stdout)
 }
 
-#[cfg(target_os = "macos")]
-fn macos_ps_comm(pid: u32) -> Option<PathBuf> {
-    let pid_arg = pid.to_string();
-    let text = command_stdout("/bin/ps", &["-p", &pid_arg, "-o", "comm="])?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn parse_lsof_txt_path(raw: &str) -> Option<PathBuf> {
     let mut saw_txt = false;
@@ -433,127 +469,5 @@ fn equal_paths(left: &Path, right: &Path, ignore_case: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{
-        PidTerminateOps, equal_paths, parse_lsof_txt_path, parse_tasklist_pid_alive,
-        paths_match_executable_inner, terminate_pid_with,
-    };
-
-    #[test]
-    fn terminate_pid_skips_initial_and_force_signals_when_executable_mismatch() {
-        let run = |first: bool, second: bool, escalate: bool| -> (usize, usize) {
-            let (mut checks, mut graceful, mut force) = (0, 0, 0);
-            terminate_pid_with(
-                PidTerminateOps {
-                    matches: || {
-                        checks += 1;
-                        if checks == 1 { first } else { second }
-                    },
-                    send_graceful: || {
-                        graceful += 1;
-                        true
-                    },
-                    wait_exit: || false,
-                    is_alive: || true,
-                    send_force: || force += 1,
-                },
-                escalate,
-            );
-            (graceful, force)
-        };
-        // 首次核验即不匹配（PID 已复用）：不发初始信号也不升级强杀。
-        assert_eq!(run(false, false, true), (0, 0));
-        // 首次匹配发优雅信号，超时后重验不匹配：不升级强杀。
-        assert_eq!(run(true, false, false), (1, 0));
-        // 两次核验均匹配且超时仍存活：升级强杀。
-        assert_eq!(run(true, true, false), (1, 1));
-    }
-
-    #[test]
-    fn parses_tasklist_csv_pid_liveness_across_locales() {
-        assert!(parse_tasklist_pid_alive(
-            "\"mesh-server.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n",
-            4242
-        ));
-        assert!(!parse_tasklist_pid_alive(
-            "\"mesh-server.exe\",\"42420\",\"Console\",\"1\",\"12,340 K\"\r\n",
-            4242
-        ));
-        assert!(!parse_tasklist_pid_alive(
-            "INFO: No tasks are running which match the specified criteria.\r\n",
-            4242
-        ));
-        assert!(!parse_tasklist_pid_alive(
-            "信息: 没有运行的任务匹配指定标准。\r\n",
-            4242
-        ));
-    }
-
-    #[test]
-    fn parses_first_lsof_txt_entry_including_spaces() {
-        let sample = "p1234\nftxt\nn/Applications/Mesh Agent.app/Contents/MacOS/mesh-server\nftxt\nn/usr/lib/dyld\n";
-        assert_eq!(
-            parse_lsof_txt_path(sample),
-            Some(PathBuf::from(
-                "/Applications/Mesh Agent.app/Contents/MacOS/mesh-server"
-            ))
-        );
-        assert_eq!(parse_lsof_txt_path("p1234\nfcwd\nn/tmp\n"), None);
-    }
-
-    #[test]
-    fn matches_expected_executable_strictly_and_handles_deleted_suffix() -> Result<(), String> {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let embedded = dir.path().join("mesh-server");
-        let external = dir.path().join("external-mesh-server");
-        std::fs::write(&embedded, b"bin").map_err(|e| e.to_string())?;
-        std::fs::write(&external, b"bin").map_err(|e| e.to_string())?;
-
-        assert!(paths_match_executable_inner(
-            &embedded, &embedded, false, false
-        ));
-        assert!(!paths_match_executable_inner(
-            &external, &embedded, false, false
-        ));
-        assert!(!paths_match_executable_inner(
-            Path::new("mesh-server"),
-            &embedded,
-            false,
-            false
-        ));
-
-        let deleted = PathBuf::from(format!("{} (deleted)", embedded.display()));
-        assert!(paths_match_executable_inner(
-            &deleted, &embedded, true, false
-        ));
-        assert!(!paths_match_executable_inner(
-            &deleted, &embedded, false, false
-        ));
-
-        let upper_name = dir.path().join("MESH-SERVER");
-        assert!(paths_match_executable_inner(
-            &upper_name,
-            &embedded,
-            false,
-            true
-        ));
-        assert!(equal_paths(
-            Path::new(r"\\?\C:\Program Files\MeshAgent\MESH-SERVER.EXE"),
-            Path::new(r"C:\program files\meshagent\mesh-server.exe"),
-            true
-        ));
-        assert!(equal_paths(
-            Path::new(r"\\?\UNC\fileserver\share\MeshAgent\MESH-SERVER.EXE"),
-            Path::new(r"\\fileserver\share\meshagent\mesh-server.exe"),
-            true
-        ));
-        assert!(!equal_paths(
-            Path::new("/tmp/MESH-SERVER"),
-            Path::new("/tmp/mesh-server"),
-            false
-        ));
-        Ok(())
-    }
-}
+#[path = "stop_tests.rs"]
+mod tests;

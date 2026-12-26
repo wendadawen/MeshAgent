@@ -303,7 +303,13 @@ read -r line <&3
     async fn stop_embedded_for_update_stops_only_matching_reused_executable() -> TestResult {
         let dir = tempfile::tempdir()?;
         let marker = dir.path().join("reused-term.flag");
-        let mut child = ProcessCommand::new("/bin/sh")
+        // macOS 上 /bin/sh 为指向 /bin/bash 的硬链/包装，内核 lsof ftxt 报告 /bin/bash。
+        let shell = if cfg!(target_os = "macos") {
+            PathBuf::from("/bin/bash")
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        let mut child = ProcessCommand::new(&shell)
             .args([
                 "-c",
                 r#"trap 'printf term > "$1"; exit 0' TERM; printf ready; read -r line"#,
@@ -339,7 +345,7 @@ read -r line <&3
         assert!(!timeout(STOP_WAIT, observer(other).stop_embedded_for_update()).await??);
         assert!(child.try_wait()?.is_none() && !marker.exists());
 
-        let hub = observer(PathBuf::from("/bin/sh"));
+        let hub = observer(shell);
         let (stopped, status) = timeout(STOP_WAIT, async {
             tokio::join!(hub.stop_embedded_for_update(), child.wait())
         })

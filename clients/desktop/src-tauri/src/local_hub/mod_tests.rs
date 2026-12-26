@@ -1,0 +1,348 @@
+//! 同机 Hub 更新闸门、软链防护、快败退出码与停服错误语义单元测试。
+
+use super::*;
+
+#[tokio::test]
+async fn update_without_a_live_hub_does_not_request_restart() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let bin = dir.path().join("embedded");
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(bin.clone()),
+        ..Default::default()
+    });
+    assert_eq!(hub.embedded_server_bin(), Some(bin));
+    assert!(hub.need_spawn()?);
+    assert!(
+        !hub.stop_embedded_for_update()
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    assert!(hub.need_spawn()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_gate_refcounts_overlapping_and_committed_gates() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        ..Default::default()
+    });
+    let g1 = hub.enter_update_gate();
+    let g2 = hub.enter_update_gate();
+    assert!(hub.is_updating());
+    drop(g2);
+    assert!(hub.is_updating(), "重叠闸门未全部释放前必须保持锁闭");
+    let blocked = hub.start().await.expect_err("更新期间应拒绝启动旧版 Hub");
+    assert!(blocked.contains("更新"));
+    drop(g1);
+    assert!(!hub.is_updating());
+
+    let committed = hub.enter_update_gate();
+    committed.commit();
+    // 已 commit 后再进入并回滚一个临时闸门，不得击穿已提交的锁闭状态。
+    let temp = hub.enter_update_gate();
+    drop(temp);
+    assert!(hub.is_updating());
+    assert!(hub.start().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_server_file_with_dead_or_unrelated_pid_never_blocks_start() -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    for pid in [99_999_999_u32, std::process::id()] {
+        let stale = format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{pid}}}"#);
+        std::fs::write(dir.path().join("server.json"), stale).map_err(|err| err.to_string())?;
+
+        let hub = LocalHub::with_options(LocalHubOptions {
+            data_dir: Some(dir.path().to_owned()),
+            server_bin: Some(dir.path().join("missing-server")),
+            port_release_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        });
+        let err = hub
+            .start()
+            .await
+            .expect_err("应跳过陈旧端口文件并继续尝试拉起缺失的测试二进制");
+        assert!(
+            err.contains("无法启动同机 Hub"),
+            "陈旧发现文件不应以端口占用阻断启动: {err}"
+        );
+        assert!(
+            !dir.path().join("server.json").exists(),
+            "已死亡或无关 PID 的陈旧 server.json 应被清理"
+        );
+    }
+    drop(listener);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_data_dir_is_rejected_and_new_dir_uses_0700() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).map_err(|err| err.to_string())?;
+    let secret = outside.join("server.json");
+    std::fs::write(&secret, b"keep").map_err(|err| err.to_string())?;
+    let link = root.path().join("symlink-data");
+    std::os::unix::fs::symlink(&outside, &link).map_err(|err| err.to_string())?;
+
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(link),
+        server_bin: Some(root.path().join("missing")),
+        ..Default::default()
+    });
+    let err = hub.start().await.expect_err("符号链接数据目录必须被拒绝");
+    assert!(err.contains("符号链接"), "unexpected err: {err}");
+    assert!(secret.exists(), "不得跟随软链删除目标 server.json");
+
+    let fresh = root.path().join("fresh-data");
+    ensure_private_data_dir(&fresh)?;
+    let mode = std::fs::metadata(&fresh)
+        .map_err(|err| err.to_string())?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "新建数据目录权限应为 0o700，实际 {mode:#o}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_reports_fast_exit_status_and_concurrent_stop_without_waiting_15s()
+-> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let fast_fail = dir.path().join("fast-fail");
+    std::fs::write(&fast_fail, b"#!/bin/sh\nexit 42\n").map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&fast_fail, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| err.to_string())?;
+
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(fast_fail),
+        ..Default::default()
+    });
+    let err = tokio::time::timeout(Duration::from_secs(3), hub.start())
+        .await
+        .map_err(|_| "快败子进程卡满超时未即时报错")?
+        .expect_err("秒退子进程应报错");
+    assert!(err.contains("意外退出") && err.contains("42"), "err={err}");
+
+    // 模拟已退出托管子进程：stop_embedded_with_plan 必须返回 Ok(false) 而非误返 Ok(true)。
+    let exited_child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let exited_pid = exited_child.id();
+    *lock_child(&hub.child)? = Some(exited_child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while stop::is_pid_alive(exited_pid) && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !hub.stop_embedded_with_plan(EmbeddedStopPlan::default())
+            .await
+            .map_err(|e| e.to_string())?,
+        "已自行退出的内嵌 Hub 不得误报 stopped=true"
+    );
+
+    // 验证 BUG-546：退旧等待循环中旧子进程已退出且其端口仍被占用时，
+    // 必须保留 stopped_managed_pid 并按 owns_port 报端口占用，而非强删 server.json。
+    let busy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let busy_addr = busy_listener.local_addr().map_err(|err| err.to_string())?;
+    let old_child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let old_pid = old_child.id();
+    let old_meta = format!(
+        r#"{{"ws_url":"ws://{busy_addr}/ws","listen_addr":"{busy_addr}","pid":{old_pid}}}"#
+    );
+    let server_json = dir.path().join("server.json");
+    std::fs::write(&server_json, old_meta).map_err(|err| err.to_string())?;
+    let wait_old_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while stop::is_pid_alive(old_pid) && tokio::time::Instant::now() < wait_old_deadline {
+        tokio::task::yield_now().await;
+    }
+    let hub_port = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        port_release_timeout: Some(Duration::from_millis(80)),
+        ..Default::default()
+    });
+    *lock_child(&hub_port.child)? = Some(old_child);
+    let port_err = tokio::time::timeout(Duration::from_secs(1), hub_port.start())
+        .await
+        .map_err(|_| "退旧等待循环未即时感知旧子进程退出")?
+        .expect_err("应保留 stopped_managed_pid 并报端口占用");
+    assert!(port_err.contains("端口"), "unexpected err: {port_err}");
+    assert!(server_json.exists(), "端口仍被占用时不应删除 server.json");
+    drop(busy_listener);
+
+    // 验证 BUG-197：READY_WAIT 期间进入更新闸门必须立刻停止子进程并报错。
+    let sleeper = dir.path().join("sleeper");
+    std::fs::write(&sleeper, b"#!/bin/sh\nsleep 30\n").map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| err.to_string())?;
+    let hub_gate = std::sync::Arc::new(LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(sleeper.clone()),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    }));
+    let gate_task = tokio::spawn({
+        let h = std::sync::Arc::clone(&hub_gate);
+        async move { h.start().await }
+    });
+    let wait_gate_spawn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hub_gate.peek_managed_pid().is_none() && tokio::time::Instant::now() < wait_gate_spawn {
+        tokio::task::yield_now().await;
+    }
+    let gate = hub_gate.enter_update_gate();
+    let gate_err = tokio::time::timeout(Duration::from_secs(3), gate_task)
+        .await
+        .map_err(|_| "READY_WAIT 期间进入更新闸门后 start() 卡满超时")?
+        .map_err(|err| err.to_string())?
+        .expect_err("更新闸门期间应终止旧 Hub 并报错");
+    assert!(gate_err.contains("更新"), "err={gate_err}");
+    assert!(hub_gate.peek_managed_pid().is_none());
+    drop(gate);
+
+    // 并发 stop_managed 夺走 child 时，READY_WAIT 必须立即感知并报错，不卡满 15s。
+    let hub2 = std::sync::Arc::new(LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(sleeper),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    }));
+    let stopper = std::sync::Arc::clone(&hub2);
+    let start_task = tokio::spawn({
+        let h = std::sync::Arc::clone(&hub2);
+        async move { h.start().await }
+    });
+    let wait_spawn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hub2.peek_managed_pid().is_none() && tokio::time::Instant::now() < wait_spawn {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::spawn_blocking(move || stopper.stop_managed())
+        .await
+        .map_err(|err| err.to_string())?;
+    let err = tokio::time::timeout(Duration::from_secs(3), start_task)
+        .await
+        .map_err(|_| "并发 stop_managed 后 start() 卡满超时")?
+        .map_err(|err| err.to_string())?
+        .expect_err("启动途中被停止应报错");
+    assert!(err.contains("停止"), "err={err}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_embedded_preserves_stopped_running_on_port_timeout() -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        port_release_timeout: Some(Duration::from_millis(80)),
+        ..Default::default()
+    });
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    *lock_child(&hub.child)? = Some(child);
+    let plan = EmbeddedStopPlan {
+        target: addr.to_string(),
+        verified_reused: None,
+    };
+    let err = hub
+        .stop_embedded_with_plan(plan)
+        .await
+        .expect_err("端口仍被占用时应返回错误");
+    assert!(
+        err.stopped_running,
+        "已实际杀死托管 Hub 后端口超时必须保留 stopped_running=true"
+    );
+    drop(listener);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_embedded_rejects_mismatched_reused_plan_without_lying() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let pid = child.id();
+    let plan = EmbeddedStopPlan {
+        target: String::new(),
+        verified_reused: Some((pid, PathBuf::from("/nonexistent/moved/mesh-server"))),
+    };
+    let res = hub.stop_embedded_with_plan(plan).await;
+    let alive_after = stop::is_pid_alive(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(alive_after, "路径失配时不得误杀进程");
+    let err = res.expect_err("发 0 信号且进程仍存活时不得谎报 Ok(true)");
+    assert!(!err.stopped_running);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_does_not_reap_exited_child_while_start_lock_is_held() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 7"])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let pid = child.id();
+    *lock_child(&hub.child)? = Some(child);
+
+    // 等待子进程变为可回收状态，但不要提前收割。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while stop::is_pid_alive(pid) && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+
+    let guard = hub.start_lock.lock().await;
+    let status = hub.status().await;
+    assert!(!status.running);
+    assert_eq!(hub.peek_managed_pid(), Some(pid));
+    drop(guard);
+
+    let reaped = hub
+        .reap_exited()?
+        .ok_or("status 不应吞掉已退出子进程状态")?;
+    assert_eq!(reaped.code(), Some(7));
+    Ok(())
+}

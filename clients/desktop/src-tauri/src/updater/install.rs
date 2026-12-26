@@ -13,6 +13,8 @@ use super::cache::{
 };
 use super::{UpdaterState, download_update_bytes, publish};
 use crate::local_hub::LocalHub;
+#[cfg(any(windows, test))]
+use crate::local_hub::StopEmbeddedError;
 use crate::tauri_shared::update_cache_dir;
 
 pub(super) struct DownloadContext<'a> {
@@ -68,13 +70,18 @@ fn finalize_cached_bytes(
     saved: Result<CachedUpdateFile, String>,
     ready_file: &mut Option<CachedUpdateFile>,
 ) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return match saved {
+            Ok(cached) => {
+                remove_cache_file(Some(cached));
+                Err("下载的更新包内容为空".into())
+            }
+            Err(err) => Err(err),
+        };
+    }
     match saved {
         Ok(cached) => *ready_file = Some(cached),
-        Err(err) if bytes.is_empty() => return Err(err),
         Err(err) => tracing::warn!(error = %err, "写入更新缓存失败，继续使用内存安装包"),
-    }
-    if bytes.is_empty() {
-        return Err("下载的更新包内容为空".into());
     }
     Ok(bytes)
 }
@@ -106,7 +113,11 @@ pub(super) async fn execute_platform_install(
     #[cfg(windows)]
     let (restored_update, installed) = {
         let stopped = params.local_hub.stop_embedded_for_update().await;
-        let resume_local_hub = matches!(stopped, Ok(true));
+        let resume_local_hub = match &stopped {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(err) => err.stopped_running,
+        };
         let record_dir = params.app_data_dir.map(Path::to_path_buf);
         let current_ver = params.current.to_owned();
         let target_ver = params.version.to_owned();
@@ -157,9 +168,13 @@ pub(super) async fn execute_platform_install(
     #[cfg(not(windows))]
     {
         let stopped = params.local_hub.stop_embedded_with_plan(stop_plan).await;
-        let resume_local_hub = matches!(stopped, Ok(true));
+        let resume_local_hub = match &stopped {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(err) => err.stopped_running,
+        };
         if let Err(err) = stopped {
-            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {err}");
+            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {}", err.message);
         }
         if let Err(err) = InstallRecord::record_attempt_in_dir(
             params.app_data_dir,
@@ -179,15 +194,18 @@ pub(super) async fn execute_platform_install(
     Ok(())
 }
 
-/// 安装失败时默认清理磁盘缓存以防坏包永久锁死重试；仅对明确与安装包完整性无关的只读卷或用户取消场景保留缓存。
+/// 安装失败时默认清理磁盘缓存以防坏包永久锁死重试；仅对明确与安装包完整性无关的只读卷或明确用户取消场景保留缓存。
 fn should_keep_cache_after_install_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     message.contains("只读磁盘映像")
         || message.contains("App Translocation")
         || message.contains("用户取消")
-        || message.contains("已取消")
-        || lower.contains("cancel")
-        || lower.contains("aborted")
+        || lower.contains("cancelled by user")
+        || lower.contains("canceled by user")
+        || lower.contains("user cancelled")
+        || lower.contains("user canceled")
+        || lower.contains("operation cancelled")
+        || lower.contains("operation canceled")
 }
 
 async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Result<(), String>) {
@@ -204,7 +222,7 @@ async fn install_blocking(update: Update, bytes: Vec<u8>) -> (Option<Update>, Re
 
 #[cfg(any(windows, test))]
 async fn install_on_windows<T, IFut, RFut>(
-    stopped: Result<bool, String>,
+    stopped: Result<bool, StopEmbeddedError>,
     update: T,
     install: impl FnOnce(T) -> IFut,
     release_gate: impl FnOnce(),
@@ -218,7 +236,13 @@ where
         Ok(stopped) => stopped,
         Err(err) => {
             release_gate();
-            return (Some(update), Err(format!("安装前停止内嵌 Hub 失败: {err}")));
+            let mut message = format!("安装前停止内嵌 Hub 失败: {}", err.message);
+            if err.stopped_running
+                && let Err(restart_err) = restart().await
+            {
+                message.push_str(&format!("；恢复内嵌 Hub 失败: {restart_err}"));
+            }
+            return (Some(update), Err(message));
         }
     };
     let (returned, result) = install(update).await;
@@ -257,6 +281,7 @@ mod tests {
             &mut ready,
         );
         assert!(empty_ok.is_err());
+        assert!(ready.is_none(), "空包错误路径不得污染调用方 ready_file");
 
         ready = None;
         let fallback = finalize_cached_bytes(b"pkg".to_vec(), Err("磁盘已满".into()), &mut ready);
@@ -271,6 +296,16 @@ mod tests {
             "invalid gzip archive"
         ));
         assert!(!should_keep_cache_after_install_error("unexpected EOF"));
+        assert!(!should_keep_cache_after_install_error(
+            "corrupt archive: unzip aborted"
+        ));
+        assert!(!should_keep_cache_after_install_error(
+            "signature verification aborted"
+        ));
+        assert!(!should_keep_cache_after_install_error(
+            "download task canceled"
+        ));
+        assert!(!should_keep_cache_after_install_error("更新任务已取消"));
         assert!(should_keep_cache_after_install_error(
             "当前应用正从只读磁盘映像（DMG）运行"
         ));
@@ -357,8 +392,12 @@ mod tests {
         assert!(matches!(result, Err(msg) if msg.contains("磁盘不足") && msg.contains("端口占用")));
         let mut attempted = false;
         let mut released = false;
+        let mut restarted = false;
         let (pending, result) = install_on_windows(
-            Err("无法停止".into()),
+            Err(crate::local_hub::StopEmbeddedError {
+                stopped_running: false,
+                message: "无法停止".into(),
+            }),
             "待安装",
             |_| async {
                 attempted = true;
@@ -367,10 +406,36 @@ mod tests {
             || {
                 released = true;
             },
-            || async { Ok(()) },
+            || async {
+                restarted = true;
+                Ok(())
+            },
         )
         .await;
-        assert!(result.is_err() && !attempted && released);
+        assert!(result.is_err() && !attempted && released && !restarted);
         assert_eq!(pending, Some("待安装"));
+
+        // 已实际杀死托管 Hub 后因端口超时报错时，Windows 必须释放闸门并尝试恢复 Hub。
+        let released_port = std::cell::Cell::new(false);
+        let mut restarted_port = false;
+        let (pending_port, result_port) = install_on_windows(
+            Err(crate::local_hub::StopEmbeddedError {
+                stopped_running: true,
+                message: "端口超时".into(),
+            }),
+            "待安装",
+            |_| async { (None, Ok(())) },
+            || {
+                released_port.set(true);
+            },
+            || async {
+                assert!(released_port.get());
+                restarted_port = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result_port.is_err() && released_port.get() && restarted_port);
+        assert_eq!(pending_port, Some("待安装"));
     }
 }
