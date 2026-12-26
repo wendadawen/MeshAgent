@@ -11,6 +11,40 @@ use crate::sessions::live::{LiveSession, LiveState};
 /// 单批合并的系统唤醒字符上限；积压超长时自动分批，不截断已入队消息（入队总条数受 `MAX_SYSTEM_QUEUE` 保护）。
 const MAX_WAKE_BATCH_CHARS: usize = 12_000;
 const WAKE_SEPARATOR: &str = "\n\n";
+/// 单条消息正文最大字节数（2 MiB，防止超大文本击穿单帧预算）。
+pub(in crate::sessions) const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
+pub(in crate::sessions) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// 校验单条用户消息/拒绝理由/提问回答正文字节数不超过上限。
+pub(in crate::sessions) fn check_message_text_bytes(text: &str) -> Result<(), SessionError> {
+    if text.len() > MAX_MESSAGE_TEXT_BYTES {
+        return Err(SessionError::InvalidInput("消息正文超出长度上限".into()));
+    }
+    Ok(())
+}
+
+/// 统计队列中所有待发消息的正文总字节数。
+pub(in crate::sessions) fn queue_text_bytes(queue: &VecDeque<QueuedMessage>) -> usize {
+    queue.iter().map(|m| m.text.len()).sum()
+}
+
+/// 校验新增或替换文本后队列总字节数不超出 `MAX_QUEUE_TOTAL_BYTES`。
+pub(in crate::sessions) fn check_queue_text_budget(
+    queue: &VecDeque<QueuedMessage>,
+    replaced_bytes: usize,
+    incoming_bytes: usize,
+) -> Result<(), SessionError> {
+    let total = queue_text_bytes(queue)
+        .saturating_sub(replaced_bytes)
+        .saturating_add(incoming_bytes);
+    if total > MAX_QUEUE_TOTAL_BYTES {
+        return Err(SessionError::InvalidInput(
+            "排队消息总量超出上限，请等待处理或取消部分排队消息".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// 会话排队闸门（统一约束用户队列与系统唤醒队列），取代互相牵制的双轨状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +94,10 @@ impl LiveState {
         }
         if self.gate == QueueGate::Promoting {
             self.gate = QueueGate::Open;
+        }
+        // 与 `has_pending_work()` 契约保持一致：Error 态不再自动消费 system_queue。
+        if self.session.status == SessionStatus::Error {
+            return Next::Idle;
         }
         match drain_wake_batch(&mut self.system_queue) {
             Some(text) => Next::System(text),

@@ -83,21 +83,8 @@ pub(in crate::sessions) struct LiveState {
 }
 
 impl LiveState {
-    pub(in crate::sessions) fn session_rev(&self) -> u64 {
-        self.session_rev
-    }
-
-    pub(in crate::sessions) fn next_rev(&self) -> u64 {
-        self.session_rev.saturating_add(1)
-    }
-
     pub(in crate::sessions) fn set_session_rev(&mut self, rev: u64) {
         self.session_rev = self.session_rev.max(rev);
-    }
-
-    pub(in crate::sessions) fn commit_session_rev(&mut self, rev: u64, session: Session) {
-        self.session = session;
-        self.set_session_rev(rev);
     }
 
     pub(in crate::sessions) fn clear_deferred_answer_owner(&mut self, owner: &str) {
@@ -132,6 +119,12 @@ impl LiveState {
 
     pub(in crate::sessions) fn interrupting(&self) -> bool {
         self.current_turn.as_ref().is_some_and(|t| t.interrupting)
+    }
+
+    pub(in crate::sessions) fn interrupt_unconfirmed(&self) -> bool {
+        self.current_turn
+            .as_ref()
+            .is_some_and(|t| t.interrupt_unconfirmed)
     }
 
     pub(in crate::sessions) fn mark_wait_start(&mut self) {
@@ -172,9 +165,12 @@ impl LiveState {
         if turn.reset_context_on_finish {
             self.session.context_limit = 0;
         }
-        // 压缩未测得压缩后水位时旧高水位已失真：成功收尾，或被打断/失败但边界已落下，均须清空。
+        // 压缩未测得压缩后水位时旧高水位已失真：已知压缩前水位且成功收尾，或边界已落下，均须清空。
+        // 若压缩前水位未知且未发边界事件（如直接上报压缩后水位的驱动），保留本轮观测值。
         let emit_compact_boundary = turn.compact.is_some_and(|compact| {
-            if !compact.measured_post && (done || compact.boundary_emitted) {
+            let should_clear = !compact.measured_post
+                && (compact.boundary_emitted || (done && compact.pre_used.is_some()));
+            if should_clear {
                 self.session.context_used = None;
             }
             done && !compact.boundary_emitted
@@ -237,6 +233,7 @@ impl LiveState {
             && self.system_queue.is_empty()
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
+            && self.in_flight_deferred_answers.is_empty()
     }
 
     pub(super) fn driver_matches_config(&self, auto_compact: &Option<String>) -> bool {

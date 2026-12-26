@@ -19,7 +19,10 @@ fn is_safe_cli_token(value: &str) -> bool {
     !value.starts_with('-') && !value.chars().any(char::is_control)
 }
 
-fn validate_optional_cli_token(label: &str, raw: Option<&str>) -> Result<(), SessionError> {
+pub(super) fn validate_optional_cli_token(
+    label: &str,
+    raw: Option<&str>,
+) -> Result<(), SessionError> {
     let Some(raw) = raw else {
         return Ok(());
     };

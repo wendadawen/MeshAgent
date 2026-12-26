@@ -15,6 +15,30 @@ use crate::sessions::records::{ResolvedModel, resolve_provider_model};
 use crate::storage::AgentProfile;
 use crate::util::now_ms;
 
+fn apply_resolved_to_session(
+    session: &mut Session,
+    provider: ProviderKind,
+    resolved: &ResolvedModel,
+    window_reset: bool,
+) {
+    session.model.clone_from(&resolved.model);
+    session.effort.clone_from(&resolved.effort);
+    session.fast = resolved.fast;
+    session.thinking = resolved.thinking;
+    session.context_tier.clone_from(&resolved.context_tier);
+    if let Some(pref) = session.agent_models.get_mut(&provider) {
+        pref.model.clone_from(&resolved.model);
+        pref.effort.clone_from(&resolved.effort);
+        pref.fast = resolved.fast;
+        pref.thinking = resolved.thinking;
+        pref.context_tier.clone_from(&resolved.context_tier);
+    }
+    if window_reset {
+        session.context_used = None;
+        session.context_limit = 0;
+    }
+}
+
 /// 会话中途切换 Agent 的入参。
 pub struct SwitchAgentParams {
     pub session_id: String,
@@ -34,14 +58,17 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         let live = self.live_for(&params.session_id).await?;
         // 预热目标厂商探测缓存，避免首次冷探测持有会话 `action` 锁阻塞其余交互。
-        let _ = self.engine.providers.probe_one(params.provider).await;
+        let probed = self.engine.providers.probe_one(params.provider).await;
         let _action = live.action.lock().await;
         let prev = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if is_busy(state.session.status) || !state.queue.is_empty() {
+            if is_busy(state.session.status)
+                || !state.queue.is_empty()
+                || !state.system_queue.is_empty()
+            {
                 return Err(SessionError::Busy);
             }
             state.session.clone()
@@ -71,10 +98,10 @@ impl SessionManager {
         let default_profile = saved.filter(|_| explicit_model.is_none());
         let ResolvedModel {
             model,
-            effort,
-            fast,
-            thinking,
-            context_tier,
+            mut effort,
+            mut fast,
+            mut thinking,
+            mut context_tier,
         } = resolve_provider_model(
             &self.engine.providers,
             params.provider,
@@ -90,6 +117,18 @@ impl SessionManager {
             },
         )
         .await?;
+        // 跨厂商切到未收录且无历史档案的未知模型时，丢弃未经校验的扩展选项，防止源模型参数泄漏。
+        if prev.provider != params.provider
+            && saved.is_none_or(|p| p.model != model)
+            && !probed
+                .as_ref()
+                .is_some_and(|info| info.models.iter().any(|m| m.id == model))
+        {
+            effort = None;
+            fast = false;
+            thinking = false;
+            context_tier = None;
+        }
 
         // 子会话切 Agent / 模型必须受全局派工授权白名单约束。
         if prev.parent_id.is_some() && !self.is_model_delegated(params.provider, &model).await? {
@@ -108,15 +147,6 @@ impl SessionManager {
             && prev.context_tier == context_tier
         {
             return Ok(self.engine.enrich(prev).await);
-        }
-
-        // 子会话切 Agent / 模型必须受全局派工授权白名单约束。
-        if prev.parent_id.is_some() && !self.is_model_delegated(params.provider, &model).await? {
-            return Err(SessionError::InvalidInput(format!(
-                "模型 {}:{} 未获全局派工授权或当前不可用",
-                params.provider.as_str(),
-                model
-            )));
         }
 
         if prev.provider == params.provider {
@@ -154,7 +184,12 @@ impl SessionManager {
             .first()
             .map(|env| env.seq);
         let should_advance_outgoing = match last_switch_seq {
-            None => true,
+            None => {
+                prev.external_id.is_some()
+                    && self
+                        .has_successful_non_compact_turn_after(&prev.id, 0)
+                        .await?
+            }
             Some(switch_seq) if prev_saved_seq > switch_seq => true,
             Some(switch_seq) if prev.external_id.is_some() => {
                 self.has_successful_non_compact_turn_after(&prev.id, switch_seq)
@@ -304,8 +339,11 @@ impl SessionManager {
             .resolved_auto_compact_for(provider, limit_for_policy)
             .await;
 
-        let mut synced_gen: Option<u64> = None;
-        let mut committed = None;
+        let mut synced_driver: Option<(Arc<dyn mesh_providers::DriverSession>, u64, ModelPref)> =
+            None;
+        let mut taken_driver = None;
+        let mut offline_snap = None;
+        let mut ready = false;
         for _ in 0..=MAX_SYNC_RETRIES {
             let sync_target = {
                 let mut state = live.inner.lock().await;
@@ -317,42 +355,30 @@ impl SessionManager {
                     && state.driver.is_some()
                     && state.applied_auto_compact != next_auto_compact;
                 if !detach_for_auto_compact
-                    && synced_gen != Some(state.driver_gen)
+                    && synced_driver
+                        .as_ref()
+                        .is_none_or(|(_, g, _)| *g != state.driver_gen)
                     && let Some(driver) = state.driver.clone()
                 {
-                    Some((driver, state.driver_gen))
-                } else {
-                    let (taken_driver, offline_snap) = if detach_for_auto_compact {
-                        state.take_driver()
-                    } else {
-                        (None, None)
+                    let prev_pref = ModelPref {
+                        model: state.session.model.clone(),
+                        effort: state.session.effort.clone(),
+                        fast: state.session.fast,
+                        thinking: state.session.thinking,
+                        context_tier: state.session.context_tier.clone(),
                     };
-                    // 仅构造候选快照，待 SQLite 落盘成功后再提交内存模型字段，避免落盘失败导致三方状态分裂。
-                    let mut updated = state.session.clone();
-                    updated.model.clone_from(&resolved.model);
-                    updated.effort.clone_from(&resolved.effort);
-                    updated.fast = resolved.fast;
-                    updated.thinking = resolved.thinking;
-                    updated.context_tier.clone_from(&resolved.context_tier);
-                    if let Some(pref) = updated.agent_models.get_mut(&provider) {
-                        pref.model.clone_from(&resolved.model);
-                        pref.effort.clone_from(&resolved.effort);
-                        pref.fast = resolved.fast;
-                        pref.thinking = resolved.thinking;
-                        pref.context_tier.clone_from(&resolved.context_tier);
+                    Some((driver, state.driver_gen, prev_pref))
+                } else {
+                    if detach_for_auto_compact {
+                        let (drv, off) = state.take_driver();
+                        taken_driver = drv;
+                        offline_snap = off;
                     }
-                    if window_reset {
-                        updated.context_limit = 0;
-                    }
-                    updated.updated_at = now_ms();
-                    let rev = offline_snap
-                        .as_ref()
-                        .map_or_else(|| state.next_rev(), |(r, _)| *r);
-                    committed = Some((rev, updated, taken_driver, offline_snap));
+                    ready = true;
                     None
                 }
             };
-            let Some((driver, generation)) = sync_target else {
+            let Some((driver, generation, prev_pref)) = sync_target else {
                 break;
             };
             if let Err(err) = driver
@@ -370,88 +396,102 @@ impl SessionManager {
                 }
                 return Err(SessionError::Provider(err.to_string()));
             }
-            synced_gen = Some(generation);
+            synced_driver = Some((driver, generation, prev_pref));
         }
-        let Some((rev, mut updated, taken_driver, offline_snap)) = committed else {
+        if !ready {
             return Err(SessionError::Provider("驱动持续重建，未能同步模型".into()));
-        };
+        }
         if let Some(driver) = taken_driver {
             stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
         }
-        // 先写 sessions 快照，落盘成功后再提交内存模型字段与 agent_profiles；
-        // 若 sessions 写入失败且已摘除旧驱动，仍补发离线快照防残留假在线状态。
-        if let Err(err) = live
-            .persist_snapshot(&self.engine, rev, &updated, None)
+        let mut updated = match live
+            .commit_session_update(
+                &self.engine,
+                |state| {
+                    if state.session.archived {
+                        return Err(SessionError::Archived);
+                    }
+                    let mut updated = state.session.clone();
+                    apply_resolved_to_session(&mut updated, provider, &resolved, window_reset);
+                    updated.updated_at = now_ms();
+                    Ok(updated)
+                },
+                |state, saved| {
+                    apply_resolved_to_session(
+                        &mut state.session,
+                        provider,
+                        &resolved,
+                        window_reset,
+                    );
+                    state.session.updated_at = saved.updated_at;
+                    let next_label = state
+                        .current_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.cold_launching)
+                        .then(|| engine::format_model_label(&state.session));
+                    if let Some(turn) = state.current_turn.as_mut() {
+                        if let Some(label) = next_label {
+                            turn.model_label = label;
+                        } else if window_reset {
+                            turn.reset_context_on_finish = true;
+                        }
+                    }
+                },
+            )
             .await
         {
-            if let Some((off_rev, off_snap)) = offline_snap {
-                tracing::warn!(
-                    session_id = %updated.id,
-                    "持久化模型快照失败，仍补发已摘除驱动的离线快照: {err}"
-                );
-                if let Err(persist_err) = live
-                    .persist_snapshot(&self.engine, off_rev, &off_snap, None)
-                    .await
+            Ok(updated) => updated,
+            Err(err) => {
+                // 落盘失败时回滚已同步的活跃驱动模型；回滚失败则摘除驱动并补发离线快照。
+                if let Some((driver, driver_gen, prev_pref)) = synced_driver
+                    && driver
+                        .set_model(
+                            &prev_pref.model,
+                            prev_pref.effort.as_deref(),
+                            prev_pref.fast,
+                            prev_pref.thinking,
+                            prev_pref.context_tier.as_deref(),
+                        )
+                        .await
+                        .is_err()
                 {
-                    tracing::warn!(
-                        session_id = %updated.id,
-                        "补发驱动离线快照失败: {persist_err}"
-                    );
+                    let taken = {
+                        let mut state = live.inner.lock().await;
+                        if state.driver_gen == driver_gen {
+                            state.take_driver()
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    live.retire_and_persist(&self.engine, taken, false).await;
                 }
+                if let Some((off_rev, off_snap)) = offline_snap {
+                    let _ = live
+                        .persist_snapshot(&self.engine, off_rev, &off_snap, None)
+                        .await;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        {
-            let mut state = live.inner.lock().await;
-            if state.session_rev() < rev {
-                state.session.model.clone_from(&resolved.model);
-                state.session.effort.clone_from(&resolved.effort);
-                state.session.fast = resolved.fast;
-                state.session.thinking = resolved.thinking;
-                state
-                    .session
-                    .context_tier
-                    .clone_from(&resolved.context_tier);
-                if let Some(pref) = state.session.agent_models.get_mut(&provider) {
-                    pref.model.clone_from(&resolved.model);
-                    pref.effort.clone_from(&resolved.effort);
-                    pref.fast = resolved.fast;
-                    pref.thinking = resolved.thinking;
-                    pref.context_tier.clone_from(&resolved.context_tier);
-                }
-                if window_reset {
-                    state.session.context_limit = 0;
-                }
-                state.session.updated_at = updated.updated_at;
-                state.set_session_rev(rev);
-            }
-            let next_label = state
-                .current_turn
-                .as_ref()
-                .is_some_and(|turn| turn.cold_launching)
-                .then(|| engine::format_model_label(&state.session));
-            if let Some(turn) = state.current_turn.as_mut() {
-                if let Some(label) = next_label {
-                    turn.model_label = label;
-                } else if window_reset {
-                    turn.reset_context_on_finish = true;
-                }
-            }
-        }
+        };
         if let Ok(Some(pref)) = self
             .sync_existing_profile_model(&session_id, provider, &resolved)
             .await
             && updated.agent_models.get(&provider) != Some(&pref)
+            && let Ok(prof_snap) = live
+                .commit_session_update(
+                    &self.engine,
+                    |state| {
+                        let mut snap = state.session.clone();
+                        snap.agent_models.insert(provider, pref.clone());
+                        Ok(snap)
+                    },
+                    |state, saved| {
+                        state.session.agent_models = saved.agent_models.clone();
+                    },
+                )
+                .await
         {
-            let (prof_rev, prof_snap) = {
-                let mut state = live.inner.lock().await;
-                state.session.agent_models.insert(provider, pref);
-                state.snapshot()
-            };
             updated = prof_snap;
-            let _ = live
-                .persist_snapshot(&self.engine, prof_rev, &updated, None)
-                .await;
         }
         Ok(self.engine.enrich(updated).await)
     }

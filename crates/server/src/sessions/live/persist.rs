@@ -16,15 +16,16 @@ use crate::util::now_ms;
 pub(in crate::sessions) const STOP_DRIVER_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl LiveSession {
-    /// 单事务提交归档/恢复（含 `SessionUpdated` 与可选的 `TurnFinished`/`QueueUpdated`），
-    /// 仅在数据库落盘成功后精准更新内存字段与清理队列/待决审批，绝不覆写并发状态或提前丢态。
+    /// 单事务提交归档/恢复（含 `SessionUpdated` 与可选的 `TurnFinished`/`QueueUpdated`/`*Resolved`），
+    /// 仅在数据库落盘成功后精准更新内存字段、清理队列/待决审批/在途回答并同步摘除驱动返回给调用方停止，
+    /// 绝不在 SQLite 落盘前强杀驱动导致失败后会话永久卡死。
     pub(in crate::sessions) async fn commit_archive(
         &self,
         engine: &Engine,
         next: &Session,
         mut extra_events: Vec<Event>,
         archiving: bool,
-    ) -> Result<Session, SessionError> {
+    ) -> Result<(Session, TakenDriver), SessionError> {
         let mut last = self.persist_gate.lock().await;
         let mut enriched = next.clone();
         engine.enrich_session(&mut enriched).await;
@@ -39,14 +40,15 @@ impl LiveSession {
             .save_session_events(next, events)
             .await
             .map_err(engine::map_store)?;
-        let committed = {
+        let (committed, taken) = {
             let mut state = self.inner.lock().await;
-            if archiving {
+            let taken = if archiving {
                 let _ = state.finish_turn_state(false, true);
                 state.queue.clear();
                 state.system_queue.clear();
                 state.pending.clear();
                 state.pending_questions.clear();
+                state.in_flight_deferred_answers.clear();
                 state.gate = QueueGate::Open;
                 state.consecutive_agent_exits = 0;
                 state.session.archived = true;
@@ -56,22 +58,24 @@ impl LiveSession {
                 state.session.pending_summary = None;
                 state.session.unread = false;
                 state.session.updated_at = next.updated_at;
+                state.take_driver()
             } else {
                 state.session.archived = false;
                 state.session.status = SessionStatus::Idle;
                 state.session.unread = false;
                 state.session.updated_at = next.updated_at;
-            }
+                (None, None)
+            };
             *last = state.advance_rev();
-            state.session.clone()
+            (state.session.clone(), taken)
         };
         for envelope in saved {
             let _ = engine.events.send(envelope);
         }
-        Ok(committed)
+        Ok((committed, taken))
     }
 
-    /// 会话内有序提交。历史快照可以丢弃，独立的审批、上下文等业务事件仍须发布。
+    /// 会话内有序提交。历史快照（`rev <= *last`）可以丢弃，独立的审批、上下文等业务事件仍须发布。
     pub(in crate::sessions) async fn persist_snapshot(
         &self,
         engine: &Engine,
@@ -80,7 +84,7 @@ impl LiveSession {
         event: Option<Event>,
     ) -> Result<(), SessionError> {
         let mut last = self.persist_gate.lock().await;
-        if rev < *last {
+        if rev <= *last {
             if let Some(event) = event {
                 engine::publish(engine, Some(&session.id), event).await?;
             }
@@ -104,6 +108,68 @@ impl LiveSession {
             let _ = engine.events.send(envelope);
         }
         Ok(())
+    }
+
+    /// 按 `persist_gate -> inner -> publish_lock` 顺序原子构造候选快照、落盘并精准提交内存字段；
+    /// SQLite 失败时内存保持不变，彻底杜绝 `rev` 撞号、静默跳过与并发覆盖 `unread`/`process_alive`。
+    pub(in crate::sessions) async fn commit_session_update<F, G>(
+        &self,
+        engine: &Engine,
+        build: F,
+        apply_mem: G,
+    ) -> Result<Session, SessionError>
+    where
+        F: FnOnce(&super::LiveState) -> Result<Session, SessionError>,
+        G: FnOnce(&mut super::LiveState, &Session),
+    {
+        self.commit_session_event(engine, None, build, apply_mem)
+            .await
+    }
+
+    /// 同 `commit_session_update`，并可在同一事务内附带一条业务事件（如 `ApprovalResolved` / `QuestionResolved`）。
+    pub(in crate::sessions) async fn commit_session_event<F, G>(
+        &self,
+        engine: &Engine,
+        event: Option<Event>,
+        build: F,
+        apply_mem: G,
+    ) -> Result<Session, SessionError>
+    where
+        F: FnOnce(&super::LiveState) -> Result<Session, SessionError>,
+        G: FnOnce(&mut super::LiveState, &Session),
+    {
+        let mut gate = self.persist_gate.lock().await;
+        let (rev, candidate) = {
+            let mut state = self.inner.lock().await;
+            let candidate = build(&state)?;
+            (state.advance_rev(), candidate)
+        };
+        let mut enriched = candidate.clone();
+        engine.enrich_session(&mut enriched).await;
+        let saved = {
+            let _guard = engine.publish_lock.lock().await;
+            let mut events = Vec::with_capacity(2);
+            events.extend(event);
+            events.push(Event::SessionUpdated {
+                session: Box::new(enriched),
+            });
+            let saved = engine
+                .store
+                .save_session_events(&candidate, events)
+                .await
+                .map_err(engine::map_store)?;
+            {
+                let mut state = self.inner.lock().await;
+                apply_mem(&mut state, &candidate);
+                state.set_session_rev(rev);
+                *gate = rev;
+            }
+            saved
+        };
+        for envelope in saved {
+            let _ = engine.events.send(envelope);
+        }
+        Ok(candidate)
     }
 
     pub(in crate::sessions) async fn detach_if_idle(
@@ -171,8 +237,49 @@ impl LiveSession {
         retire_driver(taken, wait).await
     }
 
+    #[cfg(test)]
     pub(in crate::sessions) async fn force_stop(&self) {
         let _ = self.detach_driver(true).await;
+    }
+
+    /// 优雅停机专用：先摘除并有界停止驱动；若停机时仍在跑轮次，落盘 `TurnFinished(interrupted=true)` 与离线 `Idle` 快照，
+    /// 避免下次启动误判为异常崩溃；若空闲但标记在线，补发离线快照。
+    pub(in crate::sessions) async fn graceful_stop_for_shutdown(&self, engine: &Engine) {
+        let taken = self.inner.lock().await.take_driver();
+        let offline_snap = retire_driver(taken, true).await;
+        let finish_state = {
+            let mut state = self.inner.lock().await;
+            let collab_parent = state
+                .dispatched()
+                .then(|| state.session.parent_id.clone())
+                .flatten();
+            state
+                .finish_turn_state(false, true)
+                .map(|finished| (finished, collab_parent))
+        };
+        if let Some((finished, collab_parent)) = finish_state {
+            let outcome = crate::sessions::turn::TurnOutcome {
+                ok: false,
+                interrupted: true,
+                error: None,
+                usage: None,
+                git_base_sha: None,
+                git_head_sha: None,
+            };
+            let collab =
+                crate::sessions::collab::CollabFinish::async_turn(collab_parent.as_deref());
+            if let Err(err) =
+                crate::sessions::turn::settle_turn(engine, self, &finished, outcome, collab).await
+            {
+                tracing::warn!(session_id = %self.id, "优雅停机收尾运行中回合失败: {err}");
+            }
+            return;
+        }
+        if let Some((rev, session)) = offline_snap
+            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
+        {
+            tracing::warn!(session_id = %self.id, "优雅停机持久化驱动离线快照失败: {err}");
+        }
     }
 
     /// 立即分离旧驱动并在后台异步终止子进程，返回需广播的离线快照（供事件泵异常中止时无阻塞回收）。

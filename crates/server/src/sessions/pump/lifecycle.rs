@@ -190,8 +190,9 @@ pub(super) async fn on_driver_closed(
                 state.session.status = SessionStatus::Error;
                 state.session.updated_at = now_ms();
                 (Some(state.snapshot()), false, false)
-            } else if state.interrupting() {
-                // 用户主动打断后驱动直接 EOF 退出属于正常打断收尾，绝不误判为崩溃或触发连环退出熔断。
+            } else if state.interrupting() && !state.interrupt_unconfirmed() {
+                // 用户主动打断且驱动已确认后直接 EOF 退出属于正常打断收尾；
+                // 打断超时或失败未确认时不得吞掉崩溃，仍按 AgentExited 上报。
                 (None, false, true)
             } else {
                 state.consecutive_agent_exits = state.consecutive_agent_exits.saturating_add(1);

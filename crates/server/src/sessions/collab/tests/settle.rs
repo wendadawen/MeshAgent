@@ -188,6 +188,10 @@ async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_w
             ..
         }
     ));
+    // V50-358：切入 Error 态后遵循 has_pending_work() 契约，不再自动消费 system_queue；显式恢复后再执行。
+    assert_eq!(m.get_session(&child).await?.status, SessionStatus::Error);
+    assert!(h.sent.lock().await.is_empty());
+    m.resume_queue(&child).await?;
     let done = wait_turn_finished(&mut rx, &child, None).await?;
     assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
     assert_eq!(*h.sent.lock().await, ["系统提醒"]);

@@ -17,11 +17,13 @@ use crate::sessions::turn::begin_compact;
 use crate::util::now_ms;
 
 pub use model::normalize_model_options;
+use model::validate_optional_cli_token;
 pub(in crate::sessions) use model::{
     ResolvedModel, normalize_model_params, resolve_provider_model,
 };
 pub(in crate::sessions) use validate::{
-    bounded_not_found, load_pending_deferred_questions, validate_session_id, validate_session_title,
+    bounded_not_found, is_unsafe_display_char, load_pending_deferred_questions,
+    validate_session_id, validate_session_title,
 };
 
 /// 创建新会话的完整参数。
@@ -187,34 +189,33 @@ impl SessionManager {
             .ok_or_else(|| bounded_not_found(session_id))
     }
 
-    async fn try_mutate<F>(
+    async fn try_mutate<F, G>(
         &self,
         session_id: &str,
         touch_updated_at: bool,
         update: F,
+        apply_mem: G,
     ) -> Result<Session, SessionError>
     where
         F: FnOnce(&mut Session) -> Result<(), SessionError>,
+        G: FnOnce(&mut Session, &Session),
     {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        let (rev, session) = {
-            let state = live.inner.lock().await;
-            let mut candidate = state.session.clone();
-            update(&mut candidate)?;
-            if touch_updated_at {
-                candidate.updated_at = now_ms();
-            }
-            (state.next_rev(), candidate)
-        };
-        live.persist_snapshot(&self.engine, rev, &session, None)
+        let session = live
+            .commit_session_update(
+                &self.engine,
+                |state| {
+                    let mut candidate = state.session.clone();
+                    update(&mut candidate)?;
+                    if touch_updated_at {
+                        candidate.updated_at = now_ms();
+                    }
+                    Ok(candidate)
+                },
+                |state, saved| apply_mem(&mut state.session, saved),
+            )
             .await?;
-        {
-            let mut state = live.inner.lock().await;
-            if state.session_rev() < rev {
-                state.commit_session_rev(rev, session.clone());
-            }
-        }
         Ok(self.engine.enrich(session).await)
     }
 
@@ -237,13 +238,23 @@ impl SessionManager {
         thinking: Option<bool>,
         context_tier: Option<String>,
     ) -> Result<Session, SessionError> {
+        let live = self.live_for(session_id).await?;
+        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行；
+        // 先核查归档态，避免已归档会话对空模型或非法参数误报 InvalidInput。
+        let probed_provider = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            state.session.provider
+        };
         let model = model.trim();
         if model.is_empty() {
             return Err(SessionError::InvalidInput("模型不能为空".into()));
         }
-        let live = self.live_for(session_id).await?;
-        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行；并发切厂商时拒绝写入旧厂商模型。
-        let probed_provider = live.inner.lock().await.session.provider;
+        validate_optional_cli_token("模型", Some(model))?;
+        validate_optional_cli_token("推理强度", effort.as_deref())?;
+        validate_optional_cli_token("上下文档位", context_tier.as_deref())?;
         let probed = self.engine.providers.probe_one(probed_provider).await;
         let _action = live.action.lock().await;
         let current = {
@@ -336,8 +347,12 @@ impl SessionManager {
                 ));
             }
         }
-        let mut synced_gen: Option<u64> = None;
-        let mut committed = None;
+        let mut synced_driver: Option<(
+            Arc<dyn mesh_providers::DriverSession>,
+            u64,
+            PermissionMode,
+        )> = None;
+        let mut ready = false;
         for _ in 0..=MAX_SYNC_RETRIES {
             let sync_target = {
                 let state = live.inner.lock().await;
@@ -345,45 +360,70 @@ impl SessionManager {
                     return Err(SessionError::Archived);
                 }
                 match state.driver.clone() {
-                    // 先落盘再提交内存字段，避免持久化失败时内存与 SQLite 状态分裂。
-                    None => {
-                        let mut updated = state.session.clone();
-                        updated.permission = permission;
-                        updated.updated_at = now_ms();
-                        committed = Some((state.next_rev(), updated));
-                        break;
+                    None => None,
+                    Some(_)
+                        if synced_driver
+                            .as_ref()
+                            .is_some_and(|(_, g, _)| *g == state.driver_gen) =>
+                    {
+                        None
                     }
-                    Some(_) if synced_gen == Some(state.driver_gen) => {
-                        let mut updated = state.session.clone();
-                        updated.permission = permission;
-                        updated.updated_at = now_ms();
-                        committed = Some((state.next_rev(), updated));
-                        break;
-                    }
-                    Some(driver) => (driver, state.driver_gen),
+                    Some(driver) => Some((driver, state.driver_gen, state.session.permission)),
                 }
             };
-            if let Err(err) = sync_target.0.set_permission(permission).await {
-                if live.inner.lock().await.driver_gen != sync_target.1 {
+            let Some((driver, driver_gen, prev_perm)) = sync_target else {
+                ready = true;
+                break;
+            };
+            if let Err(err) = driver.set_permission(permission).await {
+                if live.inner.lock().await.driver_gen != driver_gen {
                     continue;
                 }
                 return Err(SessionError::Provider(err.to_string()));
             }
-            synced_gen = Some(sync_target.1);
+            synced_driver = Some((driver, driver_gen, prev_perm));
         }
-        let Some((rev, updated)) = committed else {
+        if !ready {
             return Err(SessionError::Provider("驱动持续重建，未能同步权限".into()));
-        };
-        live.persist_snapshot(&self.engine, rev, &updated, None)
-            .await?;
-        {
-            let mut state = live.inner.lock().await;
-            if state.session_rev() < rev {
-                state.session.permission = permission;
-                state.session.updated_at = updated.updated_at;
-                state.set_session_rev(rev);
-            }
         }
+        let updated = match live
+            .commit_session_update(
+                &self.engine,
+                |state| {
+                    if state.session.archived {
+                        return Err(SessionError::Archived);
+                    }
+                    let mut updated = state.session.clone();
+                    updated.permission = permission;
+                    updated.updated_at = now_ms();
+                    Ok(updated)
+                },
+                |state, saved| {
+                    state.session.permission = saved.permission;
+                    state.session.updated_at = saved.updated_at;
+                },
+            )
+            .await
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                // 落盘失败时回滚已同步的活跃驱动权限；若回滚失败则摘除驱动并落盘离线快照。
+                if let Some((driver, driver_gen, prev_perm)) = synced_driver
+                    && driver.set_permission(prev_perm).await.is_err()
+                {
+                    let taken = {
+                        let mut state = live.inner.lock().await;
+                        if state.driver_gen == driver_gen {
+                            state.take_driver()
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    live.retire_and_persist(&self.engine, taken, false).await;
+                }
+                return Err(err);
+            }
+        };
         Ok(self.engine.enrich(updated).await)
     }
 
@@ -396,13 +436,21 @@ impl SessionManager {
         if title.is_empty() {
             return Err(SessionError::InvalidInput("标题不能为空".into()));
         }
-        self.try_mutate(session_id, true, move |session| {
-            if session.archived {
-                return Err(SessionError::Archived);
-            }
-            session.title = title;
-            Ok(())
-        })
+        self.try_mutate(
+            session_id,
+            true,
+            move |session| {
+                if session.archived {
+                    return Err(SessionError::Archived);
+                }
+                session.title = title;
+                Ok(())
+            },
+            |session, saved| {
+                session.title.clone_from(&saved.title);
+                session.updated_at = saved.updated_at;
+            },
+        )
         .await
     }
 
@@ -412,16 +460,23 @@ impl SessionManager {
         pinned: bool,
     ) -> Result<Session, SessionError> {
         let _pin_guard = self.reorder_pin_lock.lock().await;
-        self.try_mutate(session_id, false, move |session| {
-            if session.parent_id.is_some() {
-                return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
-            }
-            if session.archived {
-                return Err(SessionError::Archived);
-            }
-            session.pinned_at = pinned.then(|| session.pinned_at.unwrap_or_else(now_ms));
-            Ok(())
-        })
+        self.try_mutate(
+            session_id,
+            false,
+            move |session| {
+                if session.parent_id.is_some() {
+                    return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
+                }
+                if session.archived {
+                    return Err(SessionError::Archived);
+                }
+                session.pinned_at = pinned.then(|| session.pinned_at.unwrap_or_else(now_ms));
+                Ok(())
+            },
+            |session, saved| {
+                session.pinned_at = saved.pinned_at;
+            },
+        )
         .await
     }
 
@@ -449,7 +504,34 @@ impl SessionManager {
         // 能力探测可能拉起外部 CLI，在获取 `live.action` 前完成，避免阻塞会话交互与流式刷盘。
         let mut probed_provider = live.inner.lock().await.session.provider;
         let mut probed_info = self.engine.providers.probe_one(probed_provider).await;
+        // 不持 `live.action` 执行探测与驱动冷启预热，避免 `warm_up()` 产出的 `SessionReset` 被延后穿插进压缩回合。
         let _action = loop {
+            {
+                let _action = live.action.lock().await;
+                let current_provider = {
+                    let state = live.inner.lock().await;
+                    if state.session.archived {
+                        return Err(SessionError::Archived);
+                    }
+                    if is_busy(state.session.status) {
+                        return Err(SessionError::Busy);
+                    }
+                    state.session.provider
+                };
+                if current_provider != probed_provider {
+                    drop(_action);
+                    probed_provider = current_provider;
+                    probed_info = self.engine.providers.probe_one(probed_provider).await;
+                    continue;
+                }
+                if !probed_info.as_ref().is_some_and(|info| info.native_compact) {
+                    return Err(SessionError::InvalidInput(format!(
+                        "{} 不支持原生上下文压缩",
+                        probed_provider.as_str()
+                    )));
+                }
+            }
+            live.ensure_driver_warm_settled(&self.engine).await?;
             let action = live.action.lock().await;
             let current_provider = {
                 let state = live.inner.lock().await;
@@ -468,14 +550,6 @@ impl SessionManager {
             probed_provider = current_provider;
             probed_info = self.engine.providers.probe_one(probed_provider).await;
         };
-        // 先于启动驱动与落盘回合校验能力，避免对不支持原生压缩的厂商制造假失败回合。
-        if !probed_info.is_some_and(|info| info.native_compact) {
-            return Err(SessionError::InvalidInput(format!(
-                "{} 不支持原生上下文压缩",
-                probed_provider.as_str()
-            )));
-        }
-        live.ensure_driver(&self.engine).await?;
         begin_compact(&self.engine, &live).await
     }
 

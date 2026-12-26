@@ -11,18 +11,20 @@ use mesh_protocol::{
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{CollabDispatch, CollabFinish, publish_turn_finished};
+use crate::sessions::collab::{CollabDispatch, CollabFinish};
 use crate::sessions::continuity;
 use crate::sessions::engine::Engine;
 use crate::sessions::handoff;
 use crate::sessions::live::{FinishedTurn, LiveSession, provider_err};
-use crate::sessions::telemetry::context_boundary;
+use crate::sessions::telemetry::context_boundary_with_limit;
 
 mod queue;
 mod reserve;
 
 use queue::resolve_deferred_questions;
-pub(super) use queue::{enqueue, launch_promoted_message, settle_after_turn, try_steer};
+pub(super) use queue::{
+    enqueue, enqueue_preserving_gate, launch_promoted_message, settle_after_turn, try_steer,
+};
 use reserve::{ReserveSpec, Reserved, reserve_turn};
 
 /// 只有入库前失败才允许将消息放回；已提交的启动失败按是否属于驱动不可用决定搁置停步或续跑下一项。
@@ -465,16 +467,11 @@ pub(super) async fn settle_turn(
         outcome.git_base_sha = finished.git_base_sha.clone();
         outcome.git_head_sha = Some(head);
     }
-    let boundary = finished
-        .emit_compact_boundary
-        .then(|| context_boundary(ContextResetKind::Compact));
-    let saved = live
-        .persist_snapshot(engine, finished.rev, &finished.session, boundary)
-        .await;
-    let published = publish_turn_finished(engine, finished, outcome, collab).await;
-    saved?;
-    published?;
-    Ok(())
+    let boundary = finished.emit_compact_boundary.then(|| {
+        context_boundary_with_limit(ContextResetKind::Compact, finished.session.context_limit)
+    });
+    crate::sessions::collab::settle_turn_atomic(engine, live, finished, boundary, outcome, collab)
+        .await
 }
 
 async fn fail_committed_launch(

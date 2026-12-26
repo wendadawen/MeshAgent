@@ -212,7 +212,9 @@ impl SessionManager {
             }
             if let Err(err) = res {
                 if busy_children.is_empty() {
-                    if newly_paused {
+                    // 仅当打断根本未进入 `interrupting` 态（如无驱动）时才回滚暂停；
+                    // 若已置 `interrupting` 后打断调用失败/超时，底层仍可能以 `interrupted=true` 收尾，须保留暂停。
+                    if newly_paused && !live.inner.lock().await.interrupting() {
                         let _ = self
                             .engine
                             .store
@@ -458,11 +460,20 @@ async fn control_locked(
         )),
     };
     if let Err(err) = interrupt_res {
-        // 保留 `turn.interrupting = true` 与 `auto_continue_paused` 不回滚：
-        // 底层可能仍按 `interrupted=true` 收尾，或由用户再次点击升级为二段 Force Stop。
+        // Promote 回滚队序与闸门时一并清除 `interrupting`，避免阻塞后续 steer/系统唤醒与掩盖真实崩溃；
+        // Stop 保留 `interrupting = true` 以支持二段 Force Stop，但标 `interrupt_unconfirmed` 防止后续 EOF 被误吞为正常打断。
+        let is_promote = promoted_from.is_some();
         let restored_held_change = {
             let mut state = live.inner.lock().await;
             if state.turn_id() == turn_id.as_deref() {
+                if let Some(turn) = state.current_turn.as_mut() {
+                    if is_promote {
+                        turn.interrupting = false;
+                        turn.interrupt_unconfirmed = false;
+                    } else {
+                        turn.interrupt_unconfirmed = true;
+                    }
+                }
                 let changed = state.gate != prev_gate;
                 state.gate = prev_gate;
                 changed && !state.queue.is_empty()

@@ -18,7 +18,9 @@ use crate::sessions::SessionError;
 use crate::sessions::collab::clean_delegated_models;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
-use crate::sessions::queue_state::{QueueGate, queue_snapshot};
+use crate::sessions::queue_state::{
+    QueueGate, check_message_text_bytes, check_queue_text_budget, queue_snapshot,
+};
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::SqliteStore;
@@ -34,16 +36,12 @@ const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
 const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
 /// 首屏历史快照字节预算（2 MiB，兼顾移动端弱网首屏速度与多图/超宽工具输出场景）。
 const HISTORY_PAGE_BYTES: usize = 2 * 1024 * 1024;
-/// 单条消息正文最大字节数（2 MiB，防止超大文本击穿单帧预算）。
-const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// 单条消息最多允许携带的图片附件数。
 const MAX_IMAGES_PER_MESSAGE: usize = 16;
 /// 单张图片 Base64 最大字节数（16 MiB）。
 const MAX_SINGLE_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
 /// 单条消息所有图片 Base64 总字节上限（24 MiB，对齐出站 `FRAME_BUDGET = 32 MiB - 64 KiB`）。
 const MAX_TOTAL_IMAGES_BASE64_BYTES: usize = 24 * 1024 * 1024;
-/// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
-const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// 内部外置附件引用前缀，严禁客户端伪造传入。
 const FORGED_BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
 
@@ -60,12 +58,14 @@ fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, Sess
     let mut total_bytes = 0usize;
     for img in images {
         let name = img.name.trim();
-        if name.len() > 255
+        if name.chars().count() > 255
             || name == "."
             || name == ".."
             || name.contains('/')
             || name.contains('\\')
-            || name.chars().any(char::is_control)
+            || name
+                .chars()
+                .any(crate::sessions::records::is_unsafe_display_char)
         {
             return Err(SessionError::InvalidInput("图片文件名无效".into()));
         }
@@ -265,8 +265,9 @@ impl SessionManager {
         if !snapshot.is_empty() {
             let mut tasks = tokio::task::JoinSet::new();
             for live in snapshot {
+                let engine = self.engine.clone();
                 tasks.spawn(async move {
-                    live.force_stop().await;
+                    live.graceful_stop_for_shutdown(&engine).await;
                 });
             }
             let drained = tokio::time::timeout(Duration::from_secs(3), async {
@@ -331,13 +332,15 @@ impl SessionManager {
         Ok(sessions)
     }
 
-    /// 只在活跃会话中保存待决请求。先释放全局表锁，再逐一读取快照，包含已结束轮次的异步提问。
+    /// 查询全部待决审批与提问（先扫内存活跃态，再补扫重启后尚未加载到内存的冷会话持久化 `deferred` 提问）。
     pub async fn list_pending(&self) -> (Vec<ApprovalRequest>, Vec<QuestionRequest>) {
         let lives: Vec<_> = self.lives.lock().await.values().cloned().collect();
         let mut approvals = Vec::new();
         let mut questions = Vec::new();
+        let mut seen_ids = HashSet::with_capacity(lives.len());
         for live in lives {
             let state = live.inner.lock().await;
+            seen_ids.insert(state.session.id.clone());
             if !state.session.archived {
                 approvals.extend_from_slice(&state.pending);
                 questions.extend(
@@ -347,6 +350,24 @@ impl SessionManager {
                         .filter(|q| !q.awaiting_parent)
                         .cloned(),
                 );
+            }
+        }
+        match self.engine.store.list_sessions(false, None).await {
+            Ok(sessions) => {
+                for session in sessions {
+                    if session.archived || seen_ids.contains(&session.id) {
+                        continue;
+                    }
+                    let deferred = crate::sessions::records::load_pending_deferred_questions(
+                        &self.engine,
+                        &session.id,
+                    )
+                    .await;
+                    questions.extend(deferred.into_iter().filter(|q| !q.awaiting_parent));
+                }
+            }
+            Err(err) => {
+                tracing::warn!("list_pending 扫描未加载会话异步提问失败: {err}");
             }
         }
         (approvals, questions)
@@ -409,9 +430,7 @@ impl SessionManager {
         if text.is_empty() && images.is_empty() {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
-        if text.len() > MAX_MESSAGE_TEXT_BYTES {
-            return Err(SessionError::InvalidInput("消息正文超出长度上限".into()));
-        }
+        check_message_text_bytes(text)?;
         let images_bytes = validate_message_images(&mut images)?;
         let images_count = images.len();
         let live = self.live_for(session_id).await?;
@@ -433,12 +452,7 @@ impl SessionManager {
             }
             let busy = is_busy(state.session.status);
             if busy {
-                let queued_bytes: usize = state.queue.iter().map(|m| m.text.len()).sum();
-                if queued_bytes.saturating_add(text.len()) > MAX_QUEUE_TOTAL_BYTES {
-                    return Err(SessionError::InvalidInput(
-                        "排队消息总量超出上限，请等待处理或取消部分排队消息".into(),
-                    ));
-                }
+                check_queue_text_budget(&state.queue, 0, text.len())?;
             }
             (busy, state.session.parent_id.is_none())
         };

@@ -1,12 +1,12 @@
 //! 排队消息原地编辑、搁置队列一键恢复与跨会话全文搜索门面。
 
-use mesh_protocol::SessionSearchHit;
+use mesh_protocol::{SessionSearchHit, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::queue_state::QueueGate;
+use crate::sessions::queue_state::{QueueGate, check_message_text_bytes, check_queue_text_budget};
 use crate::sessions::turn::settle_after_turn;
 
 /// 打断失败后将已提升到队首的排队消息回滚回原位置，失败时显式记录告警。
@@ -58,13 +58,18 @@ impl SessionManager {
             if state.gate == QueueGate::Promoting && pos == 0 {
                 return Err(SessionError::NotFound(queue_id.to_owned()));
             }
-            let Some(item) = state.queue.get_mut(pos) else {
+            let Some(item) = state.queue.get(pos) else {
                 return Err(SessionError::NotFound(queue_id.to_owned()));
             };
             if trimmed.is_empty() && item.images.is_empty() {
                 return Err(SessionError::InvalidInput("消息不能为空".into()));
             }
-            item.text = trimmed.to_owned();
+            check_message_text_bytes(trimmed)?;
+            let old_len = item.text.len();
+            check_queue_text_budget(&state.queue, old_len, trimmed.len())?;
+            if let Some(item) = state.queue.get_mut(pos) {
+                item.text = trimmed.to_owned();
+            }
             Ok(())
         })
         .await
@@ -92,6 +97,9 @@ impl SessionManager {
         }
         live.edit_queue(&self.engine, |state| {
             state.open_gate_for_resume();
+            if !busy && state.session.status == SessionStatus::Error {
+                state.session.status = SessionStatus::Idle;
+            }
             Ok(())
         })
         .await?;

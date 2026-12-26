@@ -18,6 +18,27 @@ use crate::util::now_ms;
 const MAX_LAUNCH_RETRIES: usize = 2;
 
 impl LiveSession {
+    /// 锁外预热驱动后获取 `self.action` 锁并复核驱动仍在线；若间隙期被并发休眠/回收摘除则有界重试（消除 TOCTOU）。
+    pub(in crate::sessions) async fn ensure_driver_and_lock<'a>(
+        self: &'a Arc<Self>,
+        engine: &'a Engine,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, SessionError> {
+        for _ in 0..=MAX_LAUNCH_RETRIES {
+            self.ensure_driver(engine).await?;
+            let action = self.action.lock().await;
+            let mut state = self.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            if state.driver.is_some() {
+                state.mark_active(now_ms());
+                drop(state);
+                return Ok(action);
+            }
+        }
+        Err(SessionError::Provider("会话驱动未就绪".into()))
+    }
+
     /// 预检本次发消息是否需要冷启动或重建驱动（调用方持 `self.action`，本身无副作用；
     /// 冷启动提交时由 `reserve_turn` 原子摘除旧脏驱动，其余直接拉起路径由 `ensure_driver` 退役）。
     pub(in crate::sessions) async fn prepare_cold_launch(
@@ -44,15 +65,23 @@ impl LiveSession {
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, None, false)
+        self.ensure_driver_inner(engine, None, false, false)
     }
 
-    /// 手动唤醒专用：在装入驱动前强制执行 `warm_up()`，预热失败立即回收驱动绝不残留坏句柄。
+    /// 手动唤醒专用：在装入驱动前强制执行 `warm_up()`，预热失败立即回收驱动绝不残留坏句柄（可由调用方持 `action` 锁）。
     pub(in crate::sessions) fn ensure_driver_warm<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, None, true)
+        self.ensure_driver_inner(engine, None, true, false)
+    }
+
+    /// 压缩专用：在未持 `action` 锁的前提下预热驱动并等待启动期事件（如 `SessionReset`）泵完。
+    pub(in crate::sessions) fn ensure_driver_warm_settled<'a>(
+        self: &'a Arc<Self>,
+        engine: &'a Engine,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        self.ensure_driver_inner(engine, None, true, true)
     }
 
     /// 带可选冷启动轮次绑定地拉起驱动：若绑定轮次已停止或替换，立即取消而不重试。
@@ -61,7 +90,8 @@ impl LiveSession {
         engine: &'a Engine,
         expected_turn_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, expected_turn_id, false)
+        let wait_startup = expected_turn_id.is_some();
+        self.ensure_driver_inner(engine, expected_turn_id, false, wait_startup)
     }
 
     fn ensure_driver_inner<'a>(
@@ -69,11 +99,12 @@ impl LiveSession {
         engine: &'a Engine,
         expected_turn_id: Option<&'a str>,
         force_warm_up: bool,
+        wait_startup: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
             for _ in 0..=MAX_LAUNCH_RETRIES {
                 if self
-                    .ensure_driver_once(engine, expected_turn_id, force_warm_up)
+                    .ensure_driver_once(engine, expected_turn_id, force_warm_up, wait_startup)
                     .await?
                 {
                     return Ok(());
@@ -91,6 +122,7 @@ impl LiveSession {
         engine: &Engine,
         expected_turn_id: Option<&str>,
         force_warm_up: bool,
+        wait_startup: bool,
     ) -> Result<bool, SessionError> {
         let _init = self.driver_init.lock().await;
         if engine.is_shutting_down() {
@@ -266,7 +298,7 @@ impl LiveSession {
                 return outcome;
             }
         };
-        let (startup_tx, startup_rx) = if expected_turn_id.is_some() && !rx.is_empty() {
+        let (startup_tx, startup_rx) = if wait_startup && !rx.is_empty() {
             let (tx, wait_rx) = tokio::sync::oneshot::channel();
             (Some(tx), Some(wait_rx))
         } else {

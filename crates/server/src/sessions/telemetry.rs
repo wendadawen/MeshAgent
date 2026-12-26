@@ -25,6 +25,8 @@ pub(super) struct ActiveTurn {
     pub cold_launching: bool,
     /// 本轮是否已发出第一段优雅打断信号；再次触发停止时直接升级为 Force Stop 强停解锁。
     pub interrupting: bool,
+    /// 本轮打断调用已失败或超时（底层未确认）；此时若驱动异常 EOF，须按崩溃上报而非静默视为正常打断。
+    pub interrupt_unconfirmed: bool,
     /// 打断收尾期间用户是否已显式入队新消息或点击恢复队列；为真时收尾不再将闸门翻回 `Held`。
     pub queue_resumed_during_interrupt: bool,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
@@ -57,6 +59,7 @@ impl ActiveTurn {
             dispatched,
             cold_launching,
             interrupting: false,
+            interrupt_unconfirmed: false,
             queue_resumed_during_interrupt: false,
             model_label: engine::format_model_label(session),
             provider: session.provider,
@@ -96,27 +99,37 @@ impl ActiveTurn {
     }
 }
 
-/// 手动压缩轮次追踪：过滤仅反映「旧上下文 + 摘要输出」的膨胀上报，并在缺省边界时收尾补记。
+/// 手动/自动压缩轮次追踪：过滤仅反映「旧上下文 + 摘要输出」的膨胀上报，并在缺省边界时收尾补记。
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CompactTurnState {
     pub pre_used: Option<u64>,
+    pub pre_boundary_used: Option<u64>,
     pub measured_post: bool,
     pub boundary_emitted: bool,
 }
 
 impl CompactTurnState {
-    /// 校验压缩轮次内的上下文更新：过滤掉 ≥ 压缩前水位的摘要调用膨胀值。
+    /// 校验压缩轮次内的上下文更新：过滤掉 ≥ 压缩前水位的摘要调用膨胀值；
+    /// 若压缩前水位未知，边界到达前的上报记录到 `pre_boundary_used` 而不置 `measured_post = true`，
+    /// 既防止摘要膨胀值固化，又兼容未发边界事件直接上报压缩后水位的驱动。
     pub(super) fn observe(
         &mut self,
         used: Option<u64>,
         reset: Option<ContextResetKind>,
     ) -> Option<u64> {
         if reset == Some(ContextResetKind::Compact) {
+            if self.pre_used.is_none() {
+                self.pre_used = self.pre_boundary_used;
+            }
             self.boundary_emitted = true;
         }
         let u = used?;
         if self.pre_used.is_some_and(|pre| pre > 0 && u >= pre) {
             return None;
+        }
+        if !self.boundary_emitted && self.pre_used.is_none() {
+            self.pre_boundary_used = Some(u);
+            return Some(u);
         }
         self.measured_post = true;
         Some(u)
@@ -124,9 +137,13 @@ impl CompactTurnState {
 }
 
 pub(super) fn context_boundary(reset: ContextResetKind) -> Event {
+    context_boundary_with_limit(reset, 0)
+}
+
+pub(super) fn context_boundary_with_limit(reset: ContextResetKind, limit: u64) -> Event {
     Event::ContextUpdated {
         used: 0,
-        limit: 0,
+        limit: limit.min(i64::MAX as u64),
         measured: Some(false),
         reset: Some(reset),
     }
@@ -150,8 +167,28 @@ pub(super) async fn on_context(
     limit: Option<u64>,
     reset: Option<ContextResetKind>,
 ) -> Result<(), SessionError> {
+    // SQLite 仅支持有符号 i64；提前钳制外部上报值，防止触发编码错误并经 abort_pump 误杀健康驱动。
+    let used = used.map(|u| u.min(i64::MAX as u64));
+    let limit = limit.map(|l| l.min(i64::MAX as u64));
     let ((rev, session), effective_used) = {
         let mut state = live.inner.lock().await;
+        // 普通回合发生自动压缩时同样建立高水位守卫，阻断迟到旧高水位把上下文回弹超阈值。
+        if reset == Some(ContextResetKind::Compact)
+            && state
+                .current_turn
+                .as_ref()
+                .is_some_and(|turn| turn.compact.is_none())
+        {
+            let pre_used = state.session.context_used;
+            if let Some(turn) = state.current_turn.as_mut() {
+                turn.compact = Some(CompactTurnState {
+                    pre_used,
+                    pre_boundary_used: None,
+                    measured_post: false,
+                    boundary_emitted: true,
+                });
+            }
+        }
         let manual_measured_post = state
             .current_turn
             .as_ref()
@@ -242,6 +279,7 @@ pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnve
                 reset,
                 measured,
             },
+            peak,
         );
     }
 
@@ -261,7 +299,11 @@ fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionS
 fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
     total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
-    total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+    // 驱动上报矛盾统计（如 total_tokens < input_tokens）时按 input+output 下界校正，避免污染累计总数。
+    let normalized_total = usage
+        .total_tokens
+        .max(usage.input_tokens.saturating_add(usage.output_tokens));
+    total.total_tokens = total.total_tokens.saturating_add(normalized_total);
     total.cache_read_tokens = total
         .cache_read_tokens
         .saturating_add(usage.cache_read_tokens);
@@ -270,9 +312,8 @@ fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
         .saturating_add(usage.cache_creation_tokens);
 }
 
-/// 达到上限时滚动保留最近 `MAX_CONTEXT_SAMPLES` 个连续采样点，避免跨天孤点拉出失真长斜线。
-/// 与 Link 实时追加规则一致，重新加载和持续观看得到同样的采样集合。
-fn push_sample(history: &mut VecDeque<ContextSample>, point: ContextSample) {
+/// 达到上限时优先淘汰最旧的普通采样点，保留压缩边界（`Compact`）与历史峰值点。
+fn push_sample(history: &mut VecDeque<ContextSample>, point: ContextSample, peak: u64) {
     if let Some(prev) = history.back()
         && prev.reset.is_none()
         && point.reset.is_none()
@@ -283,7 +324,14 @@ fn push_sample(history: &mut VecDeque<ContextSample>, point: ContextSample) {
     }
     history.push_back(point);
     if history.len() > MAX_CONTEXT_SAMPLES {
-        history.pop_front();
+        let drop_idx = history
+            .iter()
+            .position(|p| {
+                p.reset != Some(ContextResetKind::Compact)
+                    && !(p.measured != Some(false) && peak > 0 && p.used == peak)
+            })
+            .unwrap_or(0);
+        let _ = history.remove(drop_idx);
     }
 }
 

@@ -7,21 +7,19 @@ mod wake;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, Event, EventEnvelope, ModelInfo, PermissionMode, ProviderKind,
-    Session, TurnKind,
-};
+use mesh_protocol::{CollabTurn, ModelInfo, PermissionMode, ProviderKind, Session, TurnKind};
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
-use crate::sessions::live::{FinishedTurn, is_busy};
+use crate::sessions::live::is_busy;
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{LaunchMode, TurnOutcome, TurnSpec, launch_turn_as};
-use crate::storage::StoreError;
-use crate::util::{now_ms, truncate_chars};
+use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
+use crate::util::now_ms;
 
-pub(in crate::sessions) use live::publish_collab_turn_locked;
+#[cfg(test)]
+pub(super) use live::publish_turn_finished;
+pub(in crate::sessions) use live::{publish_collab_turn_locked, settle_turn_atomic};
 pub use read::CollabTurnOutput;
 pub use wake::PendingCollabQuestion;
 
@@ -55,15 +53,6 @@ impl<'a> CollabFinish<'a> {
             force_handled: false,
         })
     }
-}
-
-/// 协作轮次终态参数：由回合终态推导，供 `finalize_collab_turn` 一次性回写。
-struct TurnEnd<'a> {
-    status: CollabTurnStatus,
-    end_seq: Option<u64>,
-    err_detail: Option<&'a str>,
-    child_archived: bool,
-    force_handled: bool,
 }
 
 /// 父会话并发派工槽位 RAII 守卫：预热与启动期间占据 `MAX_RUNNING_CHILDREN` 名额，退出自动释放。
@@ -130,159 +119,6 @@ async fn load_raw_delegated_models(
             tracing::warn!("全局派工授权配置已损坏，按全拒绝处理：{err}");
             Ok(BTreeMap::new())
         }
-    }
-}
-
-/// 在单把 `publish_lock` 内落盘 `TurnFinished`、先回写协作终态再广播事件，杜绝订阅方先看到完成事件却读到 `Running`。
-pub(super) async fn publish_turn_finished(
-    engine: &Engine,
-    finished: &FinishedTurn,
-    outcome: TurnOutcome,
-    collab: Option<CollabFinish<'_>>,
-) -> Result<EventEnvelope, SessionError> {
-    let TurnOutcome {
-        ok,
-        interrupted,
-        error,
-        usage,
-        git_base_sha,
-        git_head_sha,
-    } = outcome;
-    let err_detail = error.as_ref().map(|e| e.detail.clone());
-    let event = Event::TurnFinished {
-        turn_id: finished.turn_id.clone(),
-        ok,
-        interrupted,
-        error,
-        duration_ms: finished.duration_ms,
-        wait_ms: finished.wait_ms,
-        model: Some(finished.model_label.clone()),
-        provider: Some(finished.provider),
-        usage,
-        suppress_notify: false,
-        git_base_sha,
-        git_head_sha,
-    };
-    let status = if interrupted {
-        CollabTurnStatus::Interrupted
-    } else if ok {
-        CollabTurnStatus::Done
-    } else {
-        CollabTurnStatus::Error
-    };
-    let session_id = finished.session.id.as_str();
-    let guard = engine.publish_lock.lock().await;
-    // 必须先确保 `TurnFinished` 落盘成功，再回写协作轮次终态并广播；
-    // 避免事件落盘失败时静默写入未广播的 `Done` 轮次导致父会话永久丢失唤醒。
-    let envelope = engine
-        .store
-        .append_event(Some(session_id), event)
-        .await
-        .map_err(engine::map_store)?;
-    let collab_res = match collab {
-        Some(meta) => {
-            let end = TurnEnd {
-                status,
-                end_seq: Some(envelope.seq),
-                err_detail: err_detail.as_deref(),
-                child_archived: finished.session.archived,
-                force_handled: meta.force_handled,
-            };
-            finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
-        }
-        None => Ok(None),
-    };
-    // `TurnFinished` 已落盘，无论协作终态是否成功都必须先按序号广播，再处理协作通知或上报错误。
-    let _ = engine.events.send(envelope.clone());
-    match collab_res {
-        Ok(Some(turn)) => {
-            publish_collab_turn_locked(engine, &guard, turn).await?;
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                child_id = session_id,
-                turn_id = %finished.turn_id,
-                "回写协作轮次终态失败: {err}"
-            );
-            return Err(err);
-        }
-    }
-    Ok(envelope)
-}
-
-/// 按精确 `(parent_id, child_id, turn_id)` 将进行中协作轮次推进到终态；已终态或并发闭合冲突安全忽略。
-async fn finalize_collab_turn(
-    engine: &Engine,
-    parent_id: &str,
-    child_id: &str,
-    turn_id: &str,
-    end: TurnEnd<'_>,
-) -> Result<Option<CollabTurn>, SessionError> {
-    let TurnEnd {
-        status,
-        end_seq,
-        err_detail,
-        child_archived,
-        force_handled,
-    } = end;
-    if status == CollabTurnStatus::Running {
-        return Ok(None);
-    }
-    let Some(existing) = engine
-        .store
-        .get_collab_turn(parent_id, child_id, Some(turn_id))
-        .await
-        .map_err(engine::map_store)?
-    else {
-        return Ok(None);
-    };
-    if existing.status != CollabTurnStatus::Running {
-        return Ok(None);
-    }
-    let parent_archived = engine
-        .store
-        .get_session(parent_id)
-        .await
-        .map_err(engine::map_store)?
-        .is_none_or(|p| p.archived);
-    let now = now_ms();
-    let handled_at = if force_handled
-        || status == CollabTurnStatus::Interrupted
-        || child_archived
-        || parent_archived
-    {
-        Some(now)
-    } else {
-        existing.handled_at
-    };
-    let clamped_end = match (existing.start_seq, end_seq) {
-        (Some(start), Some(end)) if end < start => Some(start),
-        (_, end) => end,
-    };
-    let error = if status == CollabTurnStatus::Error {
-        err_detail
-            .map(|d| truncate_chars(d, MAX_COLLAB_ERROR_CHARS))
-            .filter(|d| !d.is_empty())
-    } else {
-        None
-    };
-    let updated = CollabTurn {
-        status,
-        end_seq: clamped_end,
-        summary: None,
-        error,
-        handled_at,
-        finished_at: Some(now),
-        ..existing
-    };
-    match engine.store.upsert_collab_turn(&updated).await {
-        Ok(saved) => Ok(Some(saved)),
-        Err(StoreError::Conflict(reason)) => {
-            tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
-            Ok(None)
-        }
-        Err(err) => Err(engine::map_store(err)),
     }
 }
 
@@ -396,9 +232,23 @@ impl SessionManager {
             .acquire_child_dispatch_slot(parent_id, &preview)
             .await?;
         live.touch().await;
-        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热并强制 Warm 投递。
-        live.ensure_driver(&self.engine).await?;
-        let _action = live.action.lock().await;
+        // 派工方需同步得知拉起失败，锁序固定为 `archive_locks[parent_id] -> child.action`（与归档完全一致），
+        // 消除 ensure_driver 后被并发回收的空窗，并串行阻断父归档插入 reserve_turn 与 upsert_collab_turn 之间。
+        let archive_lock = self.archive_locks.get_or_create(parent_id);
+        let (_archive_guard, _action) = loop {
+            live.ensure_driver(&self.engine).await?;
+            let archive_guard = archive_lock.lock().await;
+            let action = live.action.lock().await;
+            let mut state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            if state.driver.is_some() {
+                state.mark_active(now_ms());
+                drop(state);
+                break (archive_guard, action);
+            }
+        };
         let child_snapshot = {
             let state = live.inner.lock().await;
             Self::check_owned_child(&state.session, parent_id)?;

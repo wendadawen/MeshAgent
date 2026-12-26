@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use mesh_protocol::{
-    DecisionActor, Event, ImageAttachment, QueuedMessage, SessionStatus, TurnKind,
+    DecisionActor, ErrorCode, ErrorPayload, Event, ImageAttachment, QueuedMessage, SessionStatus,
+    TurnKind,
 };
 use mesh_providers::{ProviderError, TurnInput};
 use uuid::Uuid;
@@ -51,7 +52,6 @@ pub(in crate::sessions) async fn try_steer(
     };
     match driver.steer(&input).await {
         Ok(()) => {
-            let answer = input.text.clone();
             engine::publish(
                 engine,
                 Some(&session_id),
@@ -62,7 +62,6 @@ pub(in crate::sessions) async fn try_steer(
                 },
             )
             .await?;
-            resolve_deferred_questions(engine, live, &answer, DecisionActor::Human, None).await;
             Ok(true)
         }
         Err(ProviderError::Unsupported(_)) => Ok(false),
@@ -77,6 +76,26 @@ pub(in crate::sessions) async fn enqueue(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
+    enqueue_inner(engine, live, text, images, true).await
+}
+
+/// 审批拒绝理由回退排队：保留当前 `QueueGate`（不擅自释放打断搁置的旧排队消息）。
+pub(in crate::sessions) async fn enqueue_preserving_gate(
+    engine: &Engine,
+    live: &LiveSession,
+    text: String,
+    images: Vec<ImageAttachment>,
+) -> Result<String, SessionError> {
+    enqueue_inner(engine, live, text, images, false).await
+}
+
+async fn enqueue_inner(
+    engine: &Engine,
+    live: &LiveSession,
+    text: String,
+    images: Vec<ImageAttachment>,
+    resume_gate: bool,
+) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
     let message = QueuedMessage {
         id: id.clone(),
@@ -85,7 +104,9 @@ pub(in crate::sessions) async fn enqueue(
         queued_at: now_ms(),
     };
     live.edit_queue(engine, |state| {
-        state.open_gate_for_resume();
+        if resume_gate {
+            state.open_gate_for_resume();
+        }
         state.queue.push_back(message);
         Ok(())
     })
@@ -154,8 +175,8 @@ async fn launch_next(
     Ok(())
 }
 
-/// 续跑在入库前失败：放回队首、搁置用户队列（让驱动可回收）并把会话标为 Error，避免静默卡死且让用户可见。
-async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
+/// 续跑在入库前失败：放回队首、搁置用户队列（让驱动可回收）、置 `Error`+`unread` 并补发 `TurnFinished(ok=false)`。
+async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err: &SessionError) {
     let parked = live
         .edit_queue(engine, |state| {
             state.restore(next);
@@ -174,10 +195,34 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
             return;
         }
         state.session.status = SessionStatus::Error;
+        state.session.unread = state.session.parent_id.is_none();
         state.session.updated_at = now_ms();
         state.snapshot()
     };
-    if let Err(err) = live.persist_snapshot(engine, rev, &session, None).await {
+    let code = match err {
+        SessionError::Provider(_) => ErrorCode::ProviderUnavailable,
+        SessionError::Storage(_) => ErrorCode::Storage,
+        SessionError::InvalidInput(_) => ErrorCode::InvalidInput,
+        _ => ErrorCode::TurnFailed,
+    };
+    let finished_event = Event::TurnFinished {
+        turn_id: Uuid::new_v4().to_string(),
+        ok: false,
+        interrupted: false,
+        error: Some(ErrorPayload::new(code, err.to_string())),
+        duration_ms: 0,
+        wait_ms: 0,
+        model: Some(engine::format_model_label(&session)),
+        provider: Some(session.provider),
+        usage: None,
+        suppress_notify: false,
+        git_base_sha: None,
+        git_head_sha: None,
+    };
+    if let Err(err) = live
+        .persist_snapshot(engine, rev, &session, Some(finished_event))
+        .await
+    {
         tracing::warn!("持久化续跑失败状态出错: {err}");
     }
 }
@@ -195,9 +240,15 @@ pub(super) async fn resolve_deferred_questions(
     let (removed, snapshot) = {
         let mut state = live.inner.lock().await;
         let mut removed = Vec::new();
-        state.pending_questions.retain(|q| {
+        let state_ref = &mut *state;
+        let in_flight = &state_ref.in_flight_deferred_answers;
+        state_ref.pending_questions.retain(|q| {
             let allowed_actor = !is_parent || q.awaiting_parent;
-            let matched = target_question_id.is_none_or(|tid| q.id == tid);
+            let matched = match target_question_id {
+                Some(tid) => q.id == tid,
+                // 通用回复不误闭合已有在途/排队正式回答的异步提问。
+                None => !in_flight.contains_key(&q.id),
+            };
             if q.deferred && allowed_actor && matched {
                 removed.push(q.id.clone());
                 false
@@ -284,7 +335,7 @@ pub(in crate::sessions) async fn settle_after_turn(
         match launch_next(engine, live, &next, answering_qid.as_deref()).await {
             Ok(()) => return Ok(()),
             Err(LaunchError::BeforeCommit(err)) => {
-                park_failed_launch(engine, live, next).await;
+                park_failed_launch(engine, live, next, &err).await;
                 return Err(err);
             }
             Err(LaunchError::Committed {

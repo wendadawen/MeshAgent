@@ -23,13 +23,32 @@ pub(in crate::sessions) fn validate_session_id(session_id: &str) -> Result<(), S
     Ok(())
 }
 
-/// 校验并规整会话标题（允许为空字符串，仅限制最大字符数）。
+/// 判断字符是否为可伪造界面显示或终端注入的控制/双向/零宽字符。
+pub(in crate::sessions) fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// 校验并规整会话标题（允许为空字符串，限制最大字符数并拒绝控制符与双向/零宽欺骗符）。
 pub(in crate::sessions) fn validate_session_title(title: &str) -> Result<String, SessionError> {
     let trimmed = title.trim();
     if trimmed.chars().count() > MAX_SESSION_TITLE_CHARS {
         return Err(SessionError::InvalidInput(format!(
             "标题过长，最多 {MAX_SESSION_TITLE_CHARS} 个字符"
         )));
+    }
+    if trimmed.chars().any(is_unsafe_display_char) {
+        return Err(SessionError::InvalidInput(
+            "标题不能包含控制字符或不可见格式符".into(),
+        ));
     }
     Ok(trimmed.to_owned())
 }
