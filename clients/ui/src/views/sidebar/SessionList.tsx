@@ -15,7 +15,7 @@ import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
 import { baseName, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
-import { useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
@@ -72,13 +72,18 @@ export function SessionList(props: {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [checkingArchive, setCheckingArchive] = useState(false);
   const checkingArchiveRef = useRef(false);
-  const [pendingArchive, setPendingArchive] = useState<{ plan: ArchivePlan; epoch: number } | null>(
-    null,
-  );
+  const [pendingArchive, setPendingArchive] = useState<{
+    plan: ArchivePlan;
+    epoch: number;
+    hubId: string | null;
+  } | null>(null);
+  const pendingArchiveRef = useRef(pendingArchive);
+  pendingArchiveRef.current = pendingArchive;
   const mountedRef = useMountedRef();
   const checkSeqRef = useRef(0);
   const shiftGuardRef = useRef(createSidebarShiftGuard());
   const userLayoutChangeRef = useRef(false);
+  const lastExpandedActiveRef = useRef<string | null>(null);
   const lastScrolledActiveRef = useRef<string | null>(null);
   const { armed, trigger, disarm } = useConfirmAction();
 
@@ -90,9 +95,15 @@ export function SessionList(props: {
     setClosed({});
     setExpanded({});
     shiftGuardRef.current.reset();
+    lastExpandedActiveRef.current = null;
     lastScrolledActiveRef.current = null;
     disarm();
   }, [hubId, disarm]);
+
+  // 断线/重连后复位整组归档二次确认危险态，避免重连恢复后误点直接归档（V50-009）。
+  useEffect(() => {
+    if (!connected) disarm();
+  }, [connected, disarm]);
 
   const markUserLayoutChange = useCallback(() => {
     userLayoutChangeRef.current = true;
@@ -160,8 +171,15 @@ export function SessionList(props: {
 
   const requestArchive = useCallback(
     async (targets: Session[], title: string) => {
-      if (checkingArchiveRef.current || useMesh.getState().connection.state !== "connected") return;
+      if (
+        checkingArchiveRef.current ||
+        pendingArchiveRef.current !== null ||
+        useMesh.getState().connection.state !== "connected"
+      ) {
+        return;
+      }
       const epoch = currentHubEpoch();
+      const requestHubId = useMesh.getState().hubId;
       const seq = (checkSeqRef.current += 1);
       checkingArchiveRef.current = true;
       setCheckingArchive(true);
@@ -170,7 +188,7 @@ export function SessionList(props: {
         if (!mountedRef.current || checkSeqRef.current !== seq || !isHubEpoch(epoch) || !plan) {
           return;
         }
-        if (plan.reasons.length > 0) setPendingArchive({ plan, epoch });
+        if (plan.reasons.length > 0) setPendingArchive({ plan, epoch, hubId: requestHubId });
         else await archiveIds(plan.sessionIds, epoch);
       } finally {
         if (checkSeqRef.current === seq) {
@@ -186,12 +204,23 @@ export function SessionList(props: {
     const current = pendingArchive;
     if (!current || checkingArchiveRef.current) return;
     setPendingArchive(null);
-    if (!isHubEpoch(current.epoch)) return;
+    if (!isHubEpoch(current.epoch)) {
+      if (useMesh.getState().hubId === current.hubId) {
+        toast("连接已重新建立，归档确认已失效，请重新确认", "alert");
+      }
+      return;
+    }
+    const liveSessions = useMesh.getState().sessions;
+    const remainingIds = current.plan.sessionIds.filter((id) => {
+      const s = sessionById(liveSessions, id);
+      return Boolean(s && !s.archived);
+    });
+    if (remainingIds.length === 0) return;
     const seq = (checkSeqRef.current += 1);
     checkingArchiveRef.current = true;
     setCheckingArchive(true);
     try {
-      await archiveIds(current.plan.sessionIds, current.epoch);
+      await archiveIds(remainingIds, current.epoch);
     } finally {
       if (checkSeqRef.current === seq) {
         checkingArchiveRef.current = false;
@@ -271,6 +300,8 @@ export function SessionList(props: {
     );
   };
 
+  const archiveBusy = checkingArchive || pendingArchive !== null;
+
   const row = (s: Session, note?: string, twoLine?: boolean, project?: string) => {
     const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
     return (
@@ -286,7 +317,7 @@ export function SessionList(props: {
         project={project}
         note={effectiveNoteOf(s, note)}
         twoLine={twoLine}
-        actionsDisabled={!connected || checkingArchive}
+        actionsDisabled={!connected || archiveBusy}
         onSelect={handleSelect}
         onPin={handlePin}
         onArchive={handleArchive}
@@ -318,19 +349,25 @@ export function SessionList(props: {
   const trimmedQuery = props.query.trim();
   const q = trimmedQuery.toLowerCase();
 
-  // 通过快捷键/通知/待处理切换会话（或清空搜索词）时，自动展开所属项目分组并将高亮行在侧栏内最小入屏。
+  // 通过快捷键/通知/待处理切换会话时，自动展开所属项目分组一次并将高亮行最小入屏。
+  // 清空搜索词不重置已处理记录，且虚拟化离屏行同样记为已展开，防止手动折叠后反复回弹（V50-553 / V50-554）。
   useEffect(() => {
-    if (!effectiveActiveId || q) {
+    if (!effectiveActiveId) {
+      lastExpandedActiveRef.current = null;
       lastScrolledActiveRef.current = null;
       return;
     }
-    if (lastScrolledActiveRef.current === effectiveActiveId) return;
-    const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
-    if (ownerGroup && closed[ownerGroup.key]) {
-      markUserLayoutChange();
-      setClosed((m) => (m[ownerGroup.key] ? { ...m, [ownerGroup.key]: false } : m));
-      return;
+    if (q) return;
+    if (lastExpandedActiveRef.current !== effectiveActiveId) {
+      lastExpandedActiveRef.current = effectiveActiveId;
+      const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
+      if (ownerGroup && closed[ownerGroup.key]) {
+        markUserLayoutChange();
+        setClosed((m) => (m[ownerGroup.key] ? { ...m, [ownerGroup.key]: false } : m));
+        return;
+      }
     }
+    if (lastScrolledActiveRef.current === effectiveActiveId) return;
     const esc =
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(effectiveActiveId)
@@ -407,7 +444,7 @@ export function SessionList(props: {
         <div className={styles.cardGroup}>
           <PinnedList
             items={pins}
-            enabled={connected && !checkingArchive}
+            enabled={connected && !archiveBusy}
             renderItem={(s) => row(s, undefined, true, projectNameOf(s))}
             onReorder={handleReorderPinned}
           />
@@ -422,7 +459,7 @@ export function SessionList(props: {
           expanded={Boolean(expanded[g.key])}
           narrow={props.narrow}
           online={connected}
-          checkingArchive={checkingArchive}
+          checkingArchive={archiveBusy}
           armed={armed === g.key}
           activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
+import { reportError } from "../../state/errors";
 import { titleOf, VENDOR_NAME } from "../../lib/format";
 import { sessionById } from "../../state/sessionIndex";
 import { searchSessionsFullText } from "../../state/sessionOps";
@@ -124,7 +125,7 @@ export function useSessionContentSearch(
           }
           setState({ hits: result, resultQuery: trimmed, loading: false });
         })
-        .catch(() => {
+        .catch((err) => {
           if (
             seqRef.current !== seq ||
             !isHubEpoch(epoch) ||
@@ -132,6 +133,8 @@ export function useSessionContentSearch(
           ) {
             return;
           }
+          // 仅静默连接类错误；存储或权限异常如实提示，不伪装成无结果（V50-705）。
+          reportError(err);
           setState({ hits: EMPTY_HITS, resultQuery: trimmed, loading: false });
         });
     }, DEBOUNCE_MS);

@@ -83,6 +83,12 @@ export function SessionGroupCard(props: {
     ? g.sessions
     : g.sessions.filter((s, idx) => idx < PREVIEW || mustKeep(s));
   const hasToggle = isExpanded ? g.sessions.length > PREVIEW : shown.length < g.sessions.length;
+  const hasTwoLine = shown.some(
+    (s) =>
+      !s.archived &&
+      ((s.status === "waiting_approval" && Boolean(s.pending_summary)) ||
+        waitingCollabParents.has(s.id)),
+  );
   const groupAttention = isClosed
     ? summarizeGroupAttention(g.sessions, waitingCollabParents, busyCollabParents)
     : { tone: null as DotTone | null, count: 0, title: "" };
@@ -145,7 +151,7 @@ export function SessionGroupCard(props: {
           {props.scrollRef ? (
             <SidebarVirtualList
               items={shown}
-              rowHeight={sessionRowHeight(props.narrow, false)}
+              rowHeight={sessionRowHeight(props.narrow, hasTwoLine)}
               scrollRef={props.scrollRef}
               renderItem={(s) => props.renderRow(s)}
             />

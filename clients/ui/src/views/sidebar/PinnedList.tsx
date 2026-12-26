@@ -362,6 +362,8 @@ export function PinnedList(props: {
       ref={listRef}
       className={styles.list}
       onClickCapture={(e) => {
+        // 豁免键盘激活（Enter/Space 触发 detail === 0），防止拖拽后误吞键盘操作（V50-937）。
+        if (e.detail === 0) return;
         if (Date.now() < suppressClickUntilRef.current) {
           e.preventDefault();
           e.stopPropagation();

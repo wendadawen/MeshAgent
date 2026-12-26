@@ -27,9 +27,14 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
 
+  const lastScrolledArchRef = useRef<string | null>(null);
+  const lastAutoExpandedArchRef = useRef<string | null>(null);
+
   useEffect(() => {
     setQuery("");
     setArchOpen(false);
+    lastScrolledArchRef.current = null;
+    lastAutoExpandedArchRef.current = null;
   }, [hubId]);
 
   // 搜索词清空时重置滚动位置，避免列表停留在旧搜索滚出的底部偏移。
@@ -73,14 +78,17 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
     if (!effectiveActiveId) return -1;
     return archived.findIndex((s) => s.id === effectiveActiveId);
   }, [archived, effectiveActiveId]);
-  const lastScrolledArchRef = useRef<string | null>(null);
-
-  // 选中已归档会话（或其已归档子会话）时自动展开「已归档」抽屉。
+  // 选中已归档会话（或其已归档子会话）时自动展开「已归档」抽屉（同一会话仅自动展开一次，手动折叠不回弹）。
   useEffect(() => {
-    if (activeArchivedIndex >= 0 && !archOpen) {
+    if (activeArchivedIndex < 0 || !effectiveActiveId) {
+      lastAutoExpandedArchRef.current = null;
+      return;
+    }
+    if (lastAutoExpandedArchRef.current !== effectiveActiveId) {
+      lastAutoExpandedArchRef.current = effectiveActiveId;
       setArchOpen(true);
     }
-  }, [activeArchivedIndex, archOpen]);
+  }, [activeArchivedIndex, effectiveActiveId]);
 
   // 「已归档」展开且激活项位于归档列表内时，滚动虚拟列表容器使其落入可视区。
   useEffect(() => {
@@ -262,6 +270,7 @@ function SidebarFooter(props: { online: boolean }) {
     <div className={styles.foot}>
       <button
         type="button"
+        aria-current={settingsOpen ? "page" : undefined}
         className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
         onClick={() => openSettings()}
       >
