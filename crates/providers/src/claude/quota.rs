@@ -155,15 +155,22 @@ pub(super) fn apply_probe_snapshot(
     init_cache: &ClaudeInitCache,
     snap: &mut ProbeSnapshot,
 ) -> bool {
-    init_cache.record_model_1m_map(std::mem::take(&mut snap.suffix_1m_map));
+    // 先判定账号切换（切号会清空旧映射），再写入本次探测到的新映射（V50-988）。
     if init_cache.record_account(snap.account.as_ref()) {
         cache.clear();
     }
+    init_cache.record_model_1m_map(std::mem::take(&mut snap.suffix_1m_map));
     if snap.usage_ok {
-        cache.replace_usage(
-            snap.overage_name.take(),
-            std::mem::take(&mut snap.usage_buckets),
-        );
+        let now_ms = now_epoch_ms();
+        let active_buckets: Vec<QuotaBucket> = std::mem::take(&mut snap.usage_buckets)
+            .into_iter()
+            .filter(|b| b.resets_at.is_none_or(|ts| ts > now_ms))
+            .collect();
+        // 仅返回已过期桶时不得覆盖旧的有效额度缓存（V50-648）。
+        if active_buckets.is_empty() {
+            return false;
+        }
+        cache.replace_usage(snap.overage_name.take(), active_buckets);
         true
     } else if snap.usage_confirmed_unavailable {
         cache.clear();
@@ -303,7 +310,7 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
     let trimmed = cleaned.trim();
     let val = serde_json::from_str::<Value>(trimmed)
         .ok()
-        .filter(|v| v.get("loggedIn").is_some())
+        .filter(|v| v.get("loggedIn").is_some_and(Value::is_boolean))
         .or_else(|| {
             trimmed.match_indices('{').find_map(|(idx, _)| {
                 let mut stream =
@@ -311,7 +318,7 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
                 stream
                     .next()
                     .and_then(Result::ok)
-                    .filter(|v| v.get("loggedIn").is_some())
+                    .filter(|v| v.get("loggedIn").is_some_and(Value::is_boolean))
             })
         })?;
     let logged_in = val.get("loggedIn").and_then(Value::as_bool)?;
@@ -335,10 +342,14 @@ pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| match auth_method {
-            "oauth_token" => Some("Claude 订阅".into()),
-            _ if is_api_key => Some("API 密钥".into()),
-            _ => None,
+        .or_else(|| {
+            if auth_method.eq_ignore_ascii_case("oauth_token") {
+                Some("Claude 订阅".into())
+            } else if is_api_key {
+                Some("API 密钥".into())
+            } else {
+                None
+            }
         });
     Some(AuthStatus {
         logged_in: true,
@@ -429,7 +440,13 @@ fn parse_window(
         let util = parse_valid_utilization(win.get("utilization"))?;
         match scale {
             UtilizationScale::Percent => util,
-            UtilizationScale::Ratio => util * 100.0,
+            UtilizationScale::Ratio => {
+                let pct = util * 100.0;
+                if !pct.is_finite() {
+                    return None;
+                }
+                pct
+            }
         }
     };
     let remaining_percent = Some(used_to_remaining(used_pct));

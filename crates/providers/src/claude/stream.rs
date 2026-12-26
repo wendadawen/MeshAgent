@@ -108,22 +108,33 @@ impl ActiveStream {
         step
     }
 
-    pub(super) fn observe_usage(&mut self, raw: &Value, is_message_delta: bool) {
-        if let Some(n) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.cache_read_tokens = self.cache_read_tokens.max(n);
-        }
-        if let Some(n) = raw
+    pub(super) fn observe_usage(&mut self, raw: &Value, is_final_output: bool) {
+        let raw_input = raw.get("input_tokens").and_then(Value::as_u64);
+        let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
+        let cache_create = raw
             .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.cache_creation_tokens = self.cache_creation_tokens.max(n);
-        }
-        if let Some(n) = raw.get("input_tokens").and_then(Value::as_u64) {
-            self.has_input = true;
-            self.raw_input_tokens = self.raw_input_tokens.max(n);
+            .and_then(Value::as_u64);
+        // 输入三元组须整体替换，避免缓存命中迁移时分字段独立 .max() 双倍虚增水位（V50-984）。
+        if let Some(inp) = raw_input {
+            let cand_read = cache_read.unwrap_or(0);
+            let cand_create = cache_create.unwrap_or(0);
+            let cand_total = inp.saturating_add(cand_read).saturating_add(cand_create);
+            if !self.has_input || cand_total >= self.input_tokens() {
+                self.has_input = true;
+                self.raw_input_tokens = inp;
+                self.cache_read_tokens = cand_read;
+                self.cache_creation_tokens = cand_create;
+            }
+        } else {
+            if let Some(n) = cache_read {
+                self.cache_read_tokens = self.cache_read_tokens.max(n);
+            }
+            if let Some(n) = cache_create {
+                self.cache_creation_tokens = self.cache_creation_tokens.max(n);
+            }
         }
         if let Some(n) = raw.get("output_tokens").and_then(Value::as_u64) {
-            if is_message_delta {
+            if is_final_output {
                 self.has_final_output = true;
             }
             self.output_tokens = self.output_tokens.max(n);
@@ -143,8 +154,20 @@ impl ActiveStream {
         {
             self.model = Some(model.to_owned());
         }
+        if message
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            self.has_stop_reason = true;
+        }
         if let Some(usage) = message.get("usage") {
-            self.observe_usage(usage, false);
+            // 仅通过 assistant.usage 上报正数 output_tokens（缺 message_delta）时也标记终态输出（V50-990）。
+            let has_out = usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0);
+            self.observe_usage(usage, has_out);
         }
     }
 

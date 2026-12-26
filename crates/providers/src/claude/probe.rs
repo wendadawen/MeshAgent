@@ -58,14 +58,15 @@ impl ClaudeInitCache {
             (None, _) => false,
         };
         *guard = next_key;
+        if switched && let Ok(mut map) = self.suffix_1m_support.lock() {
+            // 账号切换时清空旧账号的 `[1m]` 映射，避免污染新账号（V50-988）。
+            map.clear();
+        }
         switched
     }
 
-    /// 记录 `initialize` 探测到的各模型 `[1m]` 线协议后缀支持表。
+    /// 记录 `initialize` 探测到的各模型 `[1m]` 线协议后缀支持表（空结果也覆盖旧缓存，V50-988）。
     pub(super) fn record_model_1m_map(&self, map: HashMap<String, bool>) {
-        if map.is_empty() {
-            return;
-        }
         if let Ok(mut guard) = self.suffix_1m_support.lock() {
             *guard = map;
         }
@@ -82,12 +83,13 @@ impl ClaudeInitCache {
         is_official_claude_1m_family(&lower)
     }
 
-    /// 在真实会话 `spawn_and_init` 成功握手后更新模型 `[1m]` 能力并核对是否切换账号。
+    /// 在真实会话 `spawn_and_init` 成功握手后更新账号与模型 `[1m]` 能力。
     pub(super) fn record_session_init(&self, init: &Value) -> bool {
+        let account = extract_init_account(init);
+        let switched = self.record_account(account.as_ref());
         let (_, map) = parse_initialize_models_with_1m_map(init);
         self.record_model_1m_map(map);
-        let account = extract_init_account(init);
-        self.record_account(account.as_ref())
+        switched
     }
 
     /// 明确登出时清空账号与模型能力记录。
@@ -246,8 +248,13 @@ pub(super) async fn run_lightweight_probe(
                 (Vec::new(), None, false, true)
             } else {
                 let (buckets, overage) = parse_get_usage_response(&resp);
-                let ok = !buckets.is_empty();
-                (buckets, overage, ok, false)
+                let now_ms = crate::quota::now_epoch_ms();
+                let active: Vec<QuotaBucket> = buckets
+                    .into_iter()
+                    .filter(|b| b.resets_at.is_none_or(|ts| ts > now_ms))
+                    .collect();
+                let ok = !active.is_empty();
+                (active, overage, ok, false)
             }
         }
         Err(_) => (Vec::new(), None, false, false),

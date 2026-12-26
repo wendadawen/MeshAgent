@@ -7,11 +7,12 @@ use serde_json::Value;
 use crate::claude::stream::ActiveStream;
 use crate::traits::DriverEvent;
 
-/// 对齐 `assistant` 文本块的结果：待补发增量文本与本次新增确认的流式字符数。
+/// 对齐 `assistant` 文本块的结果：待补发增量文本、本次新增确认的流式字符数与完全替换前需回滚的流式草稿字符数。
 #[derive(Default)]
 pub(super) struct TextDiffOutcome {
     pub delta: Option<String>,
     pub newly_confirmed_chars: usize,
+    pub rollback_chars: usize,
 }
 
 #[derive(Clone, Default)]
@@ -33,6 +34,8 @@ impl TextBlock {
 pub(super) struct TextOutput {
     current: Option<String>,
     seen_ids: HashSet<String>,
+    /// 经 `begin(None)` 后临时放行的已见 `message_id`；若仅回放空 diff 则不置位 `step_emitted`（V50-080）。
+    reopened_seen_id: Option<String>,
     messages: HashMap<String, Vec<TextBlock>>,
     unnamed_blocks: Vec<TextBlock>,
     step_emitted: bool,
@@ -60,21 +63,28 @@ impl TextOutput {
             self.seen_ids.insert(id.to_owned());
         }
         self.current = id.map(str::to_owned);
+        self.reopened_seen_id = None;
         self.unnamed_blocks.clear();
         self.step_emitted = false;
     }
 
-    /// 有些流缺少 `message_start.id`，允许后续块补全；已出现过的旧消息（即使曾被回滚清空）不能重新占用当前步骤。
+    /// 有些流缺少 `message_start.id`，允许后续块补全；已被新消息替代的旧消息不可重新占用当前步骤。
+    /// `tool_result` 调用 `begin(None)` 后允许同 ID 续写，仅在产生新文本时才推进 `step_emitted`（V50-080）。
     pub(super) fn observe_snapshot(&mut self, id: Option<&str>) -> bool {
         let Some(id) = id else {
             return true;
         };
-        if self.current.as_deref() != Some(id) && self.seen_ids.contains(id) {
+        if self.current.is_some()
+            && self.current.as_deref() != Some(id)
+            && self.seen_ids.contains(id)
+        {
             return false;
         }
+        let was_none_and_seen = self.current.is_none() && self.seen_ids.contains(id);
         self.seen_ids.insert(id.to_owned());
         if self.current.is_none() {
             self.current = Some(id.to_owned());
+            self.reopened_seen_id = was_none_and_seen.then(|| id.to_owned());
             if !self.unnamed_blocks.is_empty() {
                 let migrated = std::mem::take(&mut self.unnamed_blocks);
                 self.messages
@@ -145,9 +155,11 @@ impl TextOutput {
             return TextDiffOutcome::default();
         }
         let is_single_frame = content.len() == 1 && incoming.len() == 1;
+        let is_reopened_id = id.is_some() && self.reopened_seen_id.as_deref() == id;
         let blocks = self.blocks_mut(id);
         let mut delta_out = String::new();
         let mut newly_confirmed_chars = 0usize;
+        let mut rollback_chars = 0usize;
         let mut used_slots = HashSet::new();
 
         for (pos, explicit_idx, snap) in incoming {
@@ -158,14 +170,16 @@ impl TextOutput {
                     .position(|b| b.block_index == Some(idx))
                     .filter(|p| !used_slots.contains(p))
             } else if !is_single_frame {
-                blocks
-                    .iter()
-                    .position(|b| b.block_index == Some(pos))
-                    .filter(|p| !used_slots.contains(p))
-                    // 快照省略前序 thinking/redacted_thinking 时，下标 pos 偏移，回退按文本前缀匹配未占用块。
-                    .or_else(|| find_single_frame_target_unused(blocks, snap, &used_slots))
+                // 缺显式 index 时先按文本前缀匹配未占用块，避免前导 thinking 占去 pos=0 导致错位重复（V50-983）。
+                find_single_frame_target_unused(blocks, snap, &used_slots).or_else(|| {
+                    blocks
+                        .iter()
+                        .position(|b| b.block_index == Some(pos))
+                        .filter(|p| !used_slots.contains(p))
+                })
             } else {
                 find_single_frame_target_unused(blocks, snap, &used_slots)
+                    .or_else(|| find_unconfirmed_stream_unused(blocks, &used_slots))
             };
 
             if let Some(b_pos) = matched_pos {
@@ -197,8 +211,10 @@ impl TextOutput {
                     delta_out.push_str(snap);
                 } else {
                     if blk.from_stream && prev_confirmed < blk.text.len() {
-                        newly_confirmed_chars = newly_confirmed_chars
-                            .saturating_add(blk.text[prev_confirmed..].chars().count());
+                        let replaced = blk.text[prev_confirmed..].chars().count();
+                        newly_confirmed_chars = newly_confirmed_chars.saturating_add(replaced);
+                        // 快照完全替换流式草稿时须先回滚旧草稿，避免正文拼接重复（V50-372）。
+                        rollback_chars = rollback_chars.saturating_add(replaced);
                     }
                     delta_out.push_str(snap);
                     blk.text = snap.to_owned();
@@ -223,11 +239,19 @@ impl TextOutput {
         if !committed.is_empty() {
             self.last_committed_text = Some(committed);
         }
+        if is_reopened_id && delta_out.is_empty() && newly_confirmed_chars == 0 {
+            // `begin(None)` 后收到旧 ID 的纯重复快照：保持步态未发射，避免吞掉 result 兜底正文。
+            self.current = None;
+            self.reopened_seen_id = None;
+            return TextDiffOutcome::default();
+        }
+        self.reopened_seen_id = None;
         self.step_emitted = true;
         self.turn_emitted = true;
         TextDiffOutcome {
             delta: (!delta_out.is_empty()).then_some(delta_out),
             newly_confirmed_chars,
+            rollback_chars,
         }
     }
 
@@ -371,4 +395,11 @@ fn find_single_frame_target_unused(
     blocks.len().checked_sub(1).filter(|&last| {
         !used.contains(&last) && !blocks[last].from_stream && blocks[last].text == snap
     })
+}
+
+fn find_unconfirmed_stream_unused(blocks: &[TextBlock], used: &HashSet<usize>) -> Option<usize> {
+    blocks
+        .iter()
+        .enumerate()
+        .position(|(i, b)| !used.contains(&i) && b.from_stream && b.confirmed < b.text.len())
 }

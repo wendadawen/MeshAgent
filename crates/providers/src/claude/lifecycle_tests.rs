@@ -33,11 +33,11 @@ async fn duplicate_results_cannot_end_next_turn_before_or_after_send() {
     assert!(state.flags.running(second));
     drop(ready);
     assert_eq!(peer.recv().await["type"], "user");
-    handle_inbound_message(&state, &ch, &old).await;
+    // 过时的 finish_turn(first) 不得误结乙轮；但新轮次复用同 uuid 时须正常收尾防永久挂死（V50-628）。
     state.finish_turn(first, false, true, None, None).await;
     assert!(state.flags.running(second));
     assert!(events.try_recv().is_err());
-    handle_inbound_message(&state, &ch, &json!({"type":"result", "request_id":"b"})).await;
+    handle_inbound_message(&state, &ch, &old).await;
     assert!(matches!(
         events.try_recv(),
         Ok(DriverEvent::TurnFinished { ok: true, .. })

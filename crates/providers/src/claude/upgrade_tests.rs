@@ -338,7 +338,8 @@ fn parses_get_usage_windows_model_scoped_and_spend_budget() {
     assert_eq!(buckets[3].remaining_percent, Some(30));
     assert_eq!(buckets[4].id.as_deref(), Some("monthly_spend"));
     assert_eq!(buckets[4].remaining_percent, Some(91));
-    assert_eq!(buckets[4].detail.as_deref(), Some("已达零消费上限"));
+    // 有效 spend 比例存在时不再叠加 extra_usage 零上限提示（V50-079）。
+    assert_eq!(buckets[4].detail, None);
 
     let streamed = parse_claude_rate_limits_with_overage(
         &json!({

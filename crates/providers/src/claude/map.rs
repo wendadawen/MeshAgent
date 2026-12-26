@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use mesh_protocol::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
+use mesh_protocol::{MAX_TURN_INFERENCES, StreamChannel, TurnInference, TurnUsage};
 use serde_json::Value;
 
 use crate::claude::result_class::{ResultClassification, classify_result};
@@ -19,12 +19,23 @@ use crate::traits::DriverEvent;
 /// 单轮结束摘要：`(ok, error, usage)`。
 pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
 
+/// 单个流式 `input_json_delta` 缓冲上限（128 KiB），防异常流撑爆内存。
+const MAX_PENDING_TOOL_JSON_BYTES: usize = 128 * 1024;
+
+struct PendingToolBlock {
+    block: Value,
+    partial_json: String,
+    overflowed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
     output: TextOutput,
     tools: ClaudeToolTracker,
     consumed_results: HashSet<String>,
+    /// 流式 `content_block_start` 的空入参 `tool_use` 块，等待 `input_json_delta` 拼完后发射。
+    pending_tool_blocks: std::collections::HashMap<usize, PendingToolBlock>,
     /// 流式异常收口（无 `message_delta` 且未确认）的在途草稿，遇 `api_retry` 或下一次 `message_start` 时回滚。
     unconfirmed_draft: Option<ActiveStream>,
     active_block_index: Option<usize>,
@@ -48,6 +59,10 @@ impl ClaudeTurnParser {
         self.last_session_id = None;
     }
 
+    pub(super) fn clear_consumed_results(&mut self) {
+        self.consumed_results.clear();
+    }
+
     pub(super) fn take_result_meta(&mut self) -> ResultClassification {
         std::mem::take(&mut self.last_result_meta)
     }
@@ -60,6 +75,9 @@ impl ClaudeTurnParser {
     pub(crate) fn reset_turn(&mut self) {
         self.output = TextOutput::default();
         self.tools.clear();
+        // 每轮开始与进程重启后必须清空去重集合，避免后续轮次复用 result.uuid/request_id 吞掉 TurnFinished（V50-628）。
+        self.consumed_results.clear();
+        self.pending_tool_blocks.clear();
         self.unconfirmed_draft = None;
         self.active_block_index = None;
         self.context.reset();
@@ -80,6 +98,7 @@ impl ClaudeTurnParser {
 
     fn abort_active_or_unconfirmed(&mut self) -> Vec<DriverEvent> {
         self.active_block_index = None;
+        self.pending_tool_blocks.clear();
         let target = match self.active_stream.take() {
             Some(step) if !step.synthetic => Some(step),
             _ => self.unconfirmed_draft.take(),
@@ -122,6 +141,7 @@ impl ClaudeTurnParser {
                 self.active_stream = None;
                 self.unconfirmed_draft = None;
                 self.active_block_index = None;
+                self.pending_tool_blocks.clear();
                 // 压缩边界重置步态，防止吞掉压缩后 result 兜底正文。
                 self.output.confirm_all_current();
                 self.output.begin(None);
@@ -179,7 +199,8 @@ impl ClaudeTurnParser {
                 if is_abandoned_stop(event) {
                     return self.abort_active_or_unconfirmed();
                 }
-                let result = self.emit_stream_context();
+                let mut result = self.flush_all_pending_tool_blocks();
+                result.extend(self.emit_stream_context());
                 if let Some(step) = self.active_stream.take() {
                     if step.has_unconfirmed_draft(&self.output) {
                         self.unconfirmed_draft = Some(step);
@@ -200,26 +221,48 @@ impl ClaudeTurnParser {
                 if self.active_stream.as_ref().is_some_and(|s| s.synthetic) {
                     return Vec::new();
                 }
-                if let Some(idx) = event.get("index").and_then(Value::as_u64) {
-                    self.active_block_index = Some(idx as usize);
+                let block_idx = event
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if let Some(idx) = block_idx {
+                    self.active_block_index = Some(idx);
                 }
                 let Some(block) = event.get("content_block") else {
                     return Vec::new();
                 };
-                if str_field(block, "type") != Some("tool_use")
-                    || block
-                        .get("input")
-                        .map(summarize_input)
-                        .unwrap_or_default()
-                        .is_empty()
-                {
+                if str_field(block, "type") != Some("tool_use") {
                     return Vec::new();
                 }
-                self.emit_tool_started(block)
+                let has_input = !block
+                    .get("input")
+                    .map(summarize_input)
+                    .unwrap_or_default()
+                    .is_empty();
+                if has_input {
+                    return self.emit_tool_started(block);
+                }
+                let key = block_idx.or(self.active_block_index).unwrap_or(0);
+                self.pending_tool_blocks.insert(
+                    key,
+                    PendingToolBlock {
+                        block: block.clone(),
+                        partial_json: String::new(),
+                        overflowed: false,
+                    },
+                );
+                Vec::new()
             }
             "content_block_stop" => {
+                let stop_idx = event
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .or(self.active_block_index);
                 self.active_block_index = None;
-                Vec::new()
+                stop_idx
+                    .map(|idx| self.flush_pending_tool_block(idx))
+                    .unwrap_or_default()
             }
             _ => Vec::new(),
         }
@@ -304,6 +347,22 @@ impl ClaudeTurnParser {
                     }]
                 })
                 .unwrap_or_default(),
+            "input_json_delta" => {
+                if let Some(part) = str_field(delta, "partial_json").filter(|s| !s.is_empty())
+                    && let Some(pending) = self.pending_tool_blocks.get_mut(&block_idx)
+                    && !pending.overflowed
+                {
+                    if pending.partial_json.len().saturating_add(part.len())
+                        <= MAX_PENDING_TOOL_JSON_BYTES
+                    {
+                        pending.partial_json.push_str(part);
+                    } else {
+                        pending.overflowed = true;
+                        pending.partial_json.clear();
+                    }
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -361,12 +420,22 @@ impl ClaudeTurnParser {
                 self.unconfirmed_draft = None;
             }
             if let Some(text) = diff.delta {
+                if diff.rollback_chars > 0 {
+                    out.push(DriverEvent::StreamRollback {
+                        channel: StreamChannel::Text,
+                        chars: diff.rollback_chars,
+                    });
+                }
                 self.seal_pending_drafts();
                 out.push(DriverEvent::TextDelta { text });
             }
         }
         for block in content {
             if str_field(block, "type") == Some("tool_use") {
+                if let Some(id) = block.get("id").filter(|v| !v.is_null()) {
+                    self.pending_tool_blocks
+                        .retain(|_, p| p.block.get("id") != Some(id));
+                }
                 out.extend(self.emit_tool_started(block));
             }
         }
@@ -389,18 +458,20 @@ impl ClaudeTurnParser {
     }
 
     fn on_user(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        let mut flushed = self.flush_all_pending_tool_blocks();
         let output = &mut self.output;
         let active = &mut self.active_stream;
         let unconfirmed = &mut self.unconfirmed_draft;
         let stream_stopped = active.is_none();
-        self.tools.collect_user_results(msg, stream_stopped, || {
+        flushed.extend(self.tools.collect_user_results(msg, stream_stopped, || {
             *unconfirmed = None;
             if let Some(step) = active.as_mut() {
                 step.confirm_tool_boundary();
             }
             output.confirm_all_current();
             output.begin(None);
-        })
+        }));
+        flushed
     }
 
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
@@ -451,6 +522,33 @@ impl ClaudeTurnParser {
             (true, None, usage)
         };
         (out, Some(finish))
+    }
+
+    fn flush_pending_tool_block(&mut self, idx: usize) -> Vec<DriverEvent> {
+        let Some(mut pending) = self.pending_tool_blocks.remove(&idx) else {
+            return Vec::new();
+        };
+        if !pending.overflowed
+            && !pending.partial_json.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Value>(&pending.partial_json)
+            && let Some(obj) = pending.block.as_object_mut()
+        {
+            obj.insert("input".to_owned(), parsed);
+        }
+        self.emit_tool_started(&pending.block)
+    }
+
+    fn flush_all_pending_tool_blocks(&mut self) -> Vec<DriverEvent> {
+        if self.pending_tool_blocks.is_empty() {
+            return Vec::new();
+        }
+        let mut keys: Vec<usize> = self.pending_tool_blocks.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::new();
+        for key in keys {
+            out.extend(self.flush_pending_tool_block(key));
+        }
+        out
     }
 
     fn emit_tool_started(&mut self, block: &Value) -> Vec<DriverEvent> {

@@ -14,14 +14,75 @@ pub(super) struct ResultClassification {
     pub message: Option<String>,
 }
 
-/// 过滤 Claude CLI 内部 `[ede_diagnostic]` 遥测前缀条目，仅返回面向用户的错误文案。
+/// 统一将 bool / 字符串 `"true"` / 非零有限数值识别为真值，避免畸形 `is_error` 绕过失败判定（V50-076）。
+pub(super) fn value_is_truthy(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v.is_finite() && v != 0.0),
+        _ => false,
+    }
+}
+
+fn parse_status_code(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= 0.0
+        && f <= u64::MAX as f64
+    {
+        return Some(f as u64);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(u) = trimmed.parse::<u64>() {
+            return Some(u);
+        }
+        if let Ok(f) = trimmed.parse::<f64>()
+            && f.is_finite()
+            && f.fract() == 0.0
+            && f >= 0.0
+            && f <= u64::MAX as f64
+        {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+fn is_placeholder_ok_text(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "ok" | "okay" | "success" | "succeeded" | "done" | "true" | "none" | "null"
+    )
+}
+
+/// 过滤 Claude CLI 内部 `[ede_diagnostic]` 遥测前缀条目，兼容字符串与对象/其他非空条目（V50-076）。
 pub(super) fn extract_user_facing_errors(msg: &Value) -> Option<String> {
     let arr = msg.get("errors")?.as_array()?;
     let joined = arr
         .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("[ede_diagnostic]"))
+        .filter_map(|item| match item {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty() && !t.starts_with("[ede_diagnostic]")).then(|| t.to_owned())
+            }
+            Value::Object(map) => {
+                let extracted = ["message", "error", "detail", "text"]
+                    .into_iter()
+                    .find_map(|k| map.get(k).and_then(Value::as_str).map(str::trim))
+                    .filter(|s| !s.is_empty() && !s.starts_with("[ede_diagnostic]"))
+                    .map(str::to_owned);
+                extracted.or_else(|| (!map.is_empty()).then(|| item.to_string()))
+            }
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
         .collect::<Vec<_>>()
         .join("；");
     (!joined.is_empty()).then_some(joined)
@@ -100,12 +161,13 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         .map(str::to_owned);
     let user_errors = extract_user_facing_errors(msg);
     let has_user_errors = user_errors.is_some();
-    let failure_hint = user_errors.or_else(|| result_text.clone());
+    let meaningful_result = result_text
+        .as_deref()
+        .filter(|s| !is_placeholder_ok_text(s))
+        .map(str::to_owned);
+    let failure_hint = user_errors.clone().or_else(|| result_text.clone());
 
-    let api_status = msg.get("api_error_status").and_then(|v| {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-    });
+    let api_status = msg.get("api_error_status").and_then(parse_status_code);
     if let Some(status) = api_status
         && status >= 400
     {
@@ -131,11 +193,13 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
                 format!("Claude API 请求失败 (HTTP {status})。"),
             ),
         };
+        // 避免无意义的 `result: "ok"` 覆盖 HTTP 4xx/5xx 默认错误说明（V50-077）。
+        let message = user_errors.or(meaningful_result).unwrap_or(fallback);
         return ResultClassification {
             is_error: true,
             interrupted: false,
             error_code: Some(code),
-            message: Some(failure_hint.unwrap_or(fallback)),
+            message: Some(message),
         };
     }
 
@@ -217,9 +281,9 @@ pub(super) fn classify_result(msg: &Value) -> ResultClassification {
         };
     }
 
-    // 白名单判定成功态：未知失败 subtype（如 "failed"）或非空 user errors 数组一律视为失败。
+    // 白名单判定成功态：未知失败 subtype（如 "failed"）、字符串/布尔 is_error 或非空 errors 数组一律视为失败。
     let subtype = str_field(msg, "subtype").map(str::trim).unwrap_or("");
-    let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
+    let is_err = value_is_truthy(msg.get("is_error"))
         || (!subtype.is_empty() && subtype != "success")
         || has_user_errors;
     if is_err {

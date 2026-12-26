@@ -1,6 +1,6 @@
 //! Claude Code 官方 `get_usage` 控制回包解析（`utilization` 为 0–100 百分比，零钥匙串）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use mesh_protocol::{QuotaBucket, TurnUsage};
 use serde_json::Value;
@@ -35,11 +35,17 @@ pub(super) fn parse_valid_utilization(val: Option<&Value>) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// 构造模型专属 7 天窗口的统一 `(id, scope)` 标识。
+/// 构造模型专属 7 天窗口的统一 `(id, scope)` 标识；非 ASCII 名称使用稳定 FNV-1a 哈希防碰撞（V50-653）。
 pub(super) fn scoped_seven_day_bucket_meta(name: &str) -> (String, String) {
     let slug = slugify(name);
     if slug.is_empty() {
-        ("seven_day_scoped".to_owned(), "scoped".to_owned())
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.trim().as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let scoped = format!("scoped_{hash:016x}");
+        (format!("seven_day_{scoped}"), scoped)
     } else {
         (format!("seven_day_{slug}"), slug)
     }
@@ -111,6 +117,8 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
         ));
     }
     used_pct.map(|pct| {
+        // 已命中有效 spend 比例时不得叠加 extra_usage 零上限提示，避免文案自相矛盾（V50-079）。
+        let note = (zero_spend_cap && spend_pct.is_none()).then(|| "已达零消费上限".into());
         quota_bucket(
             "monthly_spend",
             "global",
@@ -118,7 +126,7 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
             "月度额外消费",
             Some(used_to_remaining(pct)),
             None,
-            zero_spend_cap.then(|| "已达零消费上限".into()),
+            note,
         )
     })
 }
@@ -209,12 +217,17 @@ impl PendingEditTool {
     }
 }
 
+/// 单轮追踪编辑工具补丁映射上限（避免超 64 并发编辑静默丢补丁，V50-991）。
+const MAX_PENDING_EDITS: usize = 512;
+
 /// 跟踪单轮已启动工具及编辑工具补丁映射，供 `ClaudeTurnParser` 映射 `tool_use` 与 `tool_result`。
 #[derive(Default)]
 pub(super) struct ClaudeToolTracker {
     started_tools: HashSet<String>,
     finished_tools: HashSet<String>,
     pending_edits: HashMap<String, PendingEditTool>,
+    next_anon_id: u64,
+    anon_started: VecDeque<String>,
 }
 
 impl ClaudeToolTracker {
@@ -222,16 +235,39 @@ impl ClaudeToolTracker {
         self.started_tools.clear();
         self.finished_tools.clear();
         self.pending_edits.clear();
+        self.next_anon_id = 0;
+        self.anon_started.clear();
+    }
+
+    fn normalize_start_id(&mut self, raw: Option<&Value>) -> String {
+        match raw {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Some(Value::Number(n)) => format!("num:{n}"),
+            _ => {
+                self.next_anon_id = self.next_anon_id.saturating_add(1);
+                let id = format!("claude-tool-{}", self.next_anon_id);
+                self.anon_started.push_back(id.clone());
+                id
+            }
+        }
+    }
+
+    fn normalize_result_id(&mut self, raw: Option<&Value>) -> Option<String> {
+        match raw {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(Value::Number(n)) => Some(format!("num:{n}")),
+            _ => self.anon_started.pop_front(),
+        }
     }
 
     pub(super) fn record_started(&mut self, block: &Value) -> Option<DriverEvent> {
-        let call_id = str_field(block, "id").unwrap_or("tool").to_string();
+        let call_id = self.normalize_start_id(block.get("id"));
         let name = str_field(block, "name").unwrap_or("tool").to_string();
         let is_new = self.started_tools.insert(call_id.clone());
         // content_block_start 可能仅带部分 input，后续完整 assistant 帧到来时须补齐 Edit 兜底 diff。
-        if self.pending_edits.len() < 64
-            && let Some(edit) = PendingEditTool::from_tool_block(&name, block)
-        {
+        let can_track = self.pending_edits.contains_key(&call_id)
+            || self.pending_edits.len() < MAX_PENDING_EDITS;
+        if can_track && let Some(edit) = PendingEditTool::from_tool_block(&name, block) {
             match self.pending_edits.entry(call_id.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(edit);
@@ -277,20 +313,31 @@ impl ClaudeToolTracker {
         if result_blocks.is_empty() {
             return Vec::new();
         }
-        let shared_top_result = msg.get("toolUseResult");
+        // 同帧多个并行 tool_result 时，仅当顶层 toolUseResult 携带 toolUseId 才允许共享匹配（V50-987）。
+        let raw_top_result = msg.get("toolUseResult");
+        let shared_top_result = if result_blocks.len() == 1 {
+            raw_top_result
+        } else {
+            raw_top_result.filter(|r| {
+                r.get("toolUseId")
+                    .or_else(|| r.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+        };
         let mut top_result_consumed = false;
         let mut out = Vec::with_capacity(result_blocks.len());
         for block in result_blocks {
-            let call_id = str_field(block, "tool_use_id")
-                .unwrap_or("tool")
-                .to_string();
+            let Some(call_id) = self.normalize_result_id(block.get("tool_use_id")) else {
+                continue;
+            };
             // 忽略孤立未启动的 tool_result 与重复终态帧，防毒化 seen_ids 或覆盖 Edit diff。
             if !self.started_tools.contains(&call_id)
                 || !self.finished_tools.insert(call_id.clone())
             {
                 continue;
             }
-            let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
+            let ok = !crate::claude::result_class::value_is_truthy(block.get("is_error"));
             let pending_edit = self.pending_edits.remove(&call_id);
             let output = resolve_tool_result_output(
                 block,
@@ -436,13 +483,25 @@ pub(super) fn parse_context_window(msg: &Value, model: Option<&str>) -> Option<u
     let models = msg.get("modelUsage")?.as_object()?;
     let usage = model
         .and_then(|id| {
-            models.get(id).or_else(|| {
-                let target = strip_model_bracket_suffix(id);
-                models
-                    .iter()
-                    .find(|(k, _)| strip_model_bracket_suffix(k).eq_ignore_ascii_case(target))
-                    .map(|(_, v)| v)
-            })
+            models
+                .get(id)
+                .or_else(|| {
+                    // 先做保留 `[1m]`/`[1M]` 后缀的大小写不敏感精确匹配，防止回退误命中 200K 项（V50-078）。
+                    models
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                        .map(|(_, v)| v)
+                })
+                .or_else(|| {
+                    let target = strip_model_bracket_suffix(id);
+                    if target != id {
+                        return None;
+                    }
+                    models
+                        .iter()
+                        .find(|(k, _)| strip_model_bracket_suffix(k).eq_ignore_ascii_case(target))
+                        .map(|(_, v)| v)
+                })
         })
         .or_else(|| {
             (models.len() == 1)
