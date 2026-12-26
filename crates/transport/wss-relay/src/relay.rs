@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use mesh_transport::shared::{
-    LimitedStream, accept_tcp, configure_tcp_keepalive, control_ws_config, unmap_ipv4,
-    ws_config as relay_ws_config,
+    CONTROL_WS_MESSAGE_BYTES, LimitedStream, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, accept_tcp,
+    configure_tcp_keepalive, control_ws_config, unmap_ipv4, ws_config as relay_ws_config,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -30,13 +30,14 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tracing::{debug, warn};
 
+use crate::frame_gate::{FrameGate, MAX_CONTROL_MESSAGE_FRAGMENTS};
 use crate::guard::{
     ClientIpHeader, IpConnPermit, IpGuard, PRE_BRIDGE_READ_LIMIT, PrefixedStream,
     RawHandshakePermit, UnauthLease, bearer_token, check_token, drain_request_headers, http_reply,
     parse_query, read_request_line, require_param, resolve_client_ip,
 };
-use crate::pipe::{InflightQuota, WsStream};
-use handlers::{handle_bridge, handle_hub, handle_link};
+use crate::pipe::InflightQuota;
+use handlers::{BridgeWaiterPayload, handle_bridge, handle_hub, handle_link};
 
 const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,7 +94,7 @@ struct ActiveLink {
     /// 登记该 Link 时所属的 Hub 代际，防止旧 Hub 凭接管前收到的 `conn_id` 劫持流量。
     hub_gen: u64,
     // 仅待建桥阶段持有发送端；/bridge 只可领取一次。
-    waiter: Option<oneshot::Sender<(WsStream, OwnedSemaphorePermit)>>,
+    waiter: Option<oneshot::Sender<BridgeWaiterPayload>>,
     budget: Arc<AtomicUsize>,
     unauth: UnauthLease,
 }
@@ -402,6 +403,24 @@ async fn handle_tcp(
     let init_budget = PRE_BRIDGE_READ_LIMIT.saturating_sub(prefix.len());
     let (limited, read_budget) = LimitedStream::new(stream, init_budget);
     let prefixed = PrefixedStream::new(prefix, limited);
+    let (gated, gate_handle) = if is_hub_route {
+        (
+            FrameGate::control(
+                prefixed,
+                CONTROL_WS_MESSAGE_BYTES,
+                MAX_CONTROL_MESSAGE_FRAGMENTS,
+            ),
+            None,
+        )
+    } else {
+        let (gate, handle) = FrameGate::data(
+            prefixed,
+            state.inflight_quota.clone(),
+            MAX_WS_FRAME_BYTES,
+            MAX_WS_MESSAGE_BYTES,
+        );
+        (gate, Some(handle))
+    };
 
     let mut chosen_route = None;
     let ws = tokio::select! {
@@ -410,7 +429,7 @@ async fn handle_tcp(
         res = tokio::time::timeout_at(
             handshake_deadline,
             tokio_tungstenite::accept_hdr_async_with_config(
-                prefixed,
+                gated,
                 |req: &Request, resp: Response| {
                     let path = req.uri().path();
                     if is_hub_route != (path == "/hub") || is_bridge_route != (path == "/bridge") {
@@ -502,10 +521,14 @@ async fn handle_tcp(
             node_id,
             ip_permit,
             slot: _permit,
-        } => handle_link(ws, read_budget, ip_permit, node_id, state).await,
+        } => {
+            let link_gate = gate_handle.ok_or("缺少 Link 帧配额句柄")?;
+            handle_link(ws, link_gate, read_budget, ip_permit, node_id, state).await
+        }
         Route::Bridge { conn_id, slot } => {
+            let hub_gate = gate_handle.ok_or("缺少 Bridge 帧配额句柄")?;
             read_budget.store(usize::MAX, Ordering::Release);
-            handle_bridge(ws, conn_id, state, slot).await
+            handle_bridge(ws, hub_gate, conn_id, state, slot).await
         }
     }
 }

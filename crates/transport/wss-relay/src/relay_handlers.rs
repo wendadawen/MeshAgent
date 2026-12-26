@@ -14,8 +14,9 @@ use tracing::{Instrument, debug, debug_span, info, warn};
 use uuid::Uuid;
 
 use super::{ActiveLink, HubEntry, RelayState, wait_shutdown};
+use crate::frame_gate::FrameQuotaHandle;
 use crate::guard::IpConnPermit;
-use crate::pipe::{WsStream, close_ws, pipe_bidirectional_with_shutdown};
+use crate::pipe::{WsStream, close_ws, pipe_bidirectional_gated};
 
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -219,6 +220,7 @@ pub(super) async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub(super) async fn handle_link(
     mut link_ws: WsStream,
+    link_gate: FrameQuotaHandle,
     link_budget: Arc<AtomicUsize>,
     ip_permit: IpConnPermit,
     node_id: String,
@@ -262,16 +264,18 @@ pub(super) async fn handle_link(
     }
     .await;
     match result {
-        Ok((hub_ws, _bridge_permit, early)) => {
+        Ok((hub_ws, hub_gate, _bridge_permit, early)) => {
             let started = Instant::now();
             let short_id = &conn_id[..conn_id.len().min(8)];
             info!(%node_id, conn = short_id, "中继桥接已建立");
-            let end = pipe_bidirectional_with_shutdown(
+            let end = pipe_bidirectional_gated(
                 link_ws,
                 hub_ws,
                 early,
                 state.inflight_quota.clone(),
                 shutdown_rx,
+                link_gate,
+                hub_gate,
             )
             .instrument(debug_span!("中继桥接", %node_id, %conn_id))
             .await;
@@ -296,12 +300,14 @@ pub(super) async fn handle_link(
     }
 }
 
+pub(super) type BridgeWaiterPayload = (WsStream, FrameQuotaHandle, OwnedSemaphorePermit);
+
 async fn wait_for_bridge(
     link_ws: &mut WsStream,
     conn_id: &str,
-    mut rx: oneshot::Receiver<(WsStream, OwnedSemaphorePermit)>,
+    mut rx: oneshot::Receiver<BridgeWaiterPayload>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(WsStream, OwnedSemaphorePermit, Vec<Message>), String> {
+) -> Result<(WsStream, FrameQuotaHandle, OwnedSemaphorePermit, Vec<Message>), String> {
     let deadline = Instant::now() + BRIDGE_TIMEOUT;
     let mut early = Vec::new();
     loop {
@@ -309,8 +315,8 @@ async fn wait_for_bridge(
             biased;
             () = wait_shutdown(shutdown_rx) => return Err(format!("中继正在关闭: {conn_id}")),
             res = &mut rx => {
-                let (ws, permit) = res.map_err(|_| format!("Hub 建桥取消: {conn_id}"))?;
-                return Ok((ws, permit, early));
+                let (ws, hub_gate, permit) = res.map_err(|_| format!("Hub 建桥取消: {conn_id}"))?;
+                return Ok((ws, hub_gate, permit, early));
             }
             _ = sleep_until(deadline) => return Err(format!("等待 Hub 建桥超时: {conn_id}")),
             item = link_ws.next() => match item {
@@ -325,7 +331,7 @@ async fn wait_for_bridge(
 pub(super) fn claim_bridge_waiter(
     state: &RelayState,
     conn_id: &str,
-) -> Result<oneshot::Sender<(WsStream, OwnedSemaphorePermit)>, String> {
+) -> Result<oneshot::Sender<BridgeWaiterPayload>, String> {
     let hubs = state.lock_hubs();
     let mut links = state.lock_links();
     let Some(link) = links.get_mut(conn_id) else {
@@ -344,12 +350,13 @@ pub(super) fn claim_bridge_waiter(
 
 pub(super) async fn handle_bridge(
     ws: WsStream,
+    hub_gate: FrameQuotaHandle,
     conn_id: String,
     state: Arc<RelayState>,
     permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
     let tx = claim_bridge_waiter(&state, &conn_id)?;
-    if tx.send((ws, permit)).is_err() {
+    if tx.send((ws, hub_gate, permit)).is_err() {
         warn!(conn_id = %conn_id, "Link 在桥接完成前已断开");
     }
     Ok(())

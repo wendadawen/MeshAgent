@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, warn};
 
+use crate::frame_gate::{FrameGate, FrameQuotaHandle};
 use crate::guard::PrefixedStream;
 pub(crate) use crate::quota::InflightQuota;
 use crate::quota::QuotaPermit;
@@ -68,7 +69,7 @@ impl Default for BridgeTiming {
     }
 }
 
-pub(crate) type WsStream = WebSocketStream<PrefixedStream<LimitedStream<TcpStream>>>;
+pub(crate) type WsStream = WebSocketStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>;
 
 pub(crate) async fn close_ws(
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
@@ -81,39 +82,37 @@ pub(crate) async fn close_ws(
     }
 }
 
+pub(crate) async fn pipe_bidirectional_gated<S: AsyncRead + AsyncWrite + Unpin>(
+    link_ws: WebSocketStream<S>,
+    hub_ws: WebSocketStream<S>,
+    early: Vec<Message>,
+    quota: InflightQuota,
+    shutdown: watch::Receiver<bool>,
+    link_gate: FrameQuotaHandle,
+    hub_gate: FrameQuotaHandle,
+) -> BridgeEnd {
+    pipe_bidirectional_inner(
+        link_ws,
+        hub_ws,
+        early,
+        PipeOptions {
+            timing: BridgeTiming::default(),
+            quota,
+            shutdown: Some(shutdown),
+            link_gate: Some(link_gate),
+            hub_gate: Some(hub_gate),
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 pub(crate) async fn pipe_bidirectional<S: AsyncRead + AsyncWrite + Unpin>(
     link_ws: WebSocketStream<S>,
     hub_ws: WebSocketStream<S>,
     early: Vec<Message>,
 ) -> BridgeEnd {
-    pipe_bidirectional_inner(
-        link_ws,
-        hub_ws,
-        early,
-        BridgeTiming::default(),
-        InflightQuota::default(),
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn pipe_bidirectional_with_shutdown<S: AsyncRead + AsyncWrite + Unpin>(
-    link_ws: WebSocketStream<S>,
-    hub_ws: WebSocketStream<S>,
-    early: Vec<Message>,
-    quota: InflightQuota,
-    shutdown: watch::Receiver<bool>,
-) -> BridgeEnd {
-    pipe_bidirectional_inner(
-        link_ws,
-        hub_ws,
-        early,
-        BridgeTiming::default(),
-        quota,
-        Some(shutdown),
-    )
-    .await
+    pipe_bidirectional_inner(link_ws, hub_ws, early, PipeOptions::default()).await
 }
 
 #[cfg(test)]
@@ -127,9 +126,10 @@ async fn pipe_bidirectional_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
         link_ws,
         hub_ws,
         early,
-        timing,
-        InflightQuota::default(),
-        None,
+        PipeOptions {
+            timing,
+            ..PipeOptions::default()
+        },
     )
     .await
 }
@@ -142,16 +142,33 @@ pub(crate) async fn pipe_bidirectional_with_quota<S: AsyncRead + AsyncWrite + Un
     timing: BridgeTiming,
     quota: InflightQuota,
 ) -> BridgeEnd {
-    pipe_bidirectional_inner(link_ws, hub_ws, early, timing, quota, None).await
+    pipe_bidirectional_inner(
+        link_ws,
+        hub_ws,
+        early,
+        PipeOptions {
+            timing,
+            quota,
+            ..PipeOptions::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct PipeOptions {
+    timing: BridgeTiming,
+    quota: InflightQuota,
+    shutdown: Option<watch::Receiver<bool>>,
+    link_gate: Option<FrameQuotaHandle>,
+    hub_gate: Option<FrameQuotaHandle>,
 }
 
 async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
     link_ws: WebSocketStream<S>,
     hub_ws: WebSocketStream<S>,
     early: Vec<Message>,
-    timing: BridgeTiming,
-    quota: InflightQuota,
-    shutdown: Option<watch::Receiver<bool>>,
+    opts: PipeOptions,
 ) -> BridgeEnd {
     let (mut link_tx, link_rx) = link_ws.split();
     let (mut hub_tx, hub_rx) = hub_ws.split();
@@ -170,8 +187,9 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         src_read_paused: &link_read_paused,
         dst_read_paused: &hub_read_paused,
         forwarded_bytes: &to_hub,
-        timing: timing.clone(),
-        quota: quota.clone(),
+        timing: opts.timing.clone(),
+        quota: opts.quota.clone(),
+        gate_handle: opts.link_gate,
     };
     let to_link_ctx = PumpContext {
         direction: "hub→link",
@@ -180,9 +198,11 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         src_read_paused: &hub_read_paused,
         dst_read_paused: &link_read_paused,
         forwarded_bytes: &to_link,
-        timing,
-        quota,
+        timing: opts.timing,
+        quota: opts.quota,
+        gate_handle: opts.hub_gate,
     };
+    let shutdown = opts.shutdown;
     let wait_shutdown = async move {
         if let Some(mut rx) = shutdown {
             while !*rx.borrow_and_update() {
@@ -219,6 +239,7 @@ struct PumpContext<'a> {
     forwarded_bytes: &'a AtomicU64,
     timing: BridgeTiming,
     quota: InflightQuota,
+    gate_handle: Option<FrameQuotaHandle>,
 }
 
 struct PendingFrame {
@@ -339,13 +360,15 @@ async fn on_ping_tick(
     }
 }
 
-/// 等待全局在途字节配额：期间挂起本侧读并置位 `PauseGuard`，同时继续驱动对端 Ping 探活，
-/// 确保全局背压既不误杀健康上游，也不饿死对端死链回收。
+/// 等待全局在途字节配额：期间挂起本侧读并置位 `PauseGuard`，同时继续驱动对端 Ping 探活
+/// 并持续轮询本侧 `reader.next()`（帧级门控已阻断超额数据帧），保证 Link 断开后秒级传播 Close/EOF。
 async fn acquire_quota_with_ping(
+    reader: &mut (impl StreamExt<Item = Result<Message, WsError>> + Unpin),
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
     ctx: &PumpContext<'_>,
     ticker: &mut tokio::time::Interval,
     missed_pongs: &mut u8,
+    pending: &mut Option<PendingFrame>,
     cost: usize,
 ) -> QuotaWait {
     let _paused = PauseGuard::enter(ctx.src_read_paused);
@@ -360,6 +383,21 @@ async fn acquire_quota_with_ping(
                 }
             }
             permit = &mut acquire => return QuotaWait::Acquired(permit),
+            item = reader.next(), if pending.is_none() => match classify_incoming(item, ctx.direction, ctx.src_seen) {
+                Incoming::Data(p, op) => {
+                    let p_permit = ctx
+                        .gate_handle
+                        .as_ref()
+                        .and_then(FrameQuotaHandle::pop_completed);
+                    *pending = Some(PendingFrame {
+                        payload: p,
+                        opcode: op,
+                        permit: p_permit,
+                    });
+                }
+                Incoming::Control => {}
+                Incoming::End(reason) => return QuotaWait::Closed(reason),
+            }
         }
     }
 }
@@ -403,11 +441,17 @@ async fn pump(
                     continue;
                 }
                 item = reader.next() => match classify_incoming(item, direction, ctx.src_seen) {
-                    Incoming::Data(payload, opcode) => Some(PendingFrame {
-                        payload,
-                        opcode,
-                        permit: None,
-                    }),
+                    Incoming::Data(payload, opcode) => {
+                        let permit = ctx
+                            .gate_handle
+                            .as_ref()
+                            .and_then(FrameQuotaHandle::pop_completed);
+                        Some(PendingFrame {
+                            payload,
+                            opcode,
+                            permit,
+                        })
+                    }
                     Incoming::Control => continue,
                     Incoming::End(reason) => return reason,
                 }
@@ -427,8 +471,16 @@ async fn pump(
             Some(p) => p,
             None => {
                 let cost = ctx.quota.permit_cost(payload_len);
-                match acquire_quota_with_ping(writer, &ctx, &mut ticker, &mut missed_pongs, cost)
-                    .await
+                match acquire_quota_with_ping(
+                    &mut reader,
+                    writer,
+                    &ctx,
+                    &mut ticker,
+                    &mut missed_pongs,
+                    &mut pending,
+                    cost,
+                )
+                .await
                 {
                     QuotaWait::Acquired(p) => p,
                     QuotaWait::Closed(reason) => return reason,
@@ -452,7 +504,11 @@ async fn pump(
                 res = &mut send_fut => break res,
                 item = reader.next() => match classify_incoming(item, direction, ctx.src_seen) {
                     Incoming::Data(p, op) => {
-                        let p_permit = ctx.quota.try_acquire(p.len());
+                        let p_permit = ctx
+                            .gate_handle
+                            .as_ref()
+                            .and_then(FrameQuotaHandle::pop_completed)
+                            .or_else(|| ctx.quota.try_acquire(p.len()));
                         pending = Some(PendingFrame {
                             payload: p,
                             opcode: op,

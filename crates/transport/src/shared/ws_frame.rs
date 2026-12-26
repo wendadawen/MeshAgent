@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 /// 完整消息最大字节数（覆盖 32 MiB 明文与 Noise 分片开销）。
-const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
+pub const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
 /// 单 WebSocket 帧硬上限（64 KiB）：封死解析 14 字节帧头即预分配 36 MiB 的内存放大攻击。
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 /// 业务数据通道写缓冲自动刷出阈值（64 KiB，对齐单帧上限）与硬上限（256 KiB）。
@@ -20,7 +20,7 @@ pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 const DATA_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const DATA_MAX_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 /// 控制通道（中继 `/hub`）单帧上限，仅承载几十字节 JSON 通知。
-const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
+pub const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// 单帧（含刷出）无进展超时与整条消息的绝对上限。
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);

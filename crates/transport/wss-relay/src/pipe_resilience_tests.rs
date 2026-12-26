@@ -36,6 +36,7 @@ async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
+        gate_handle: None,
     };
 
     // 发送 384 KiB（6 片 × 64 KiB）后立即收到优雅 Close；每片写窗口周期 400ms，总耗时约 2.4s (> 2s)。
@@ -88,6 +89,7 @@ async fn graceful_close_with_failed_tail_flush_reports_write_error() {
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
+        gate_handle: None,
     };
 
     let reader = stream::iter(vec![
@@ -170,6 +172,7 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
         forwarded_bytes: &forwarded,
         timing,
         quota: InflightQuota::default(),
+        gate_handle: None,
     };
 
     let mut pings = 0usize;
@@ -188,4 +191,42 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
         Some("link_ping_timeout")
     );
     assert_eq!(pings, 1);
+}
+
+#[tokio::test]
+async fn quota_wait_propagates_link_close_immediately_without_hanging() {
+    let quota = InflightQuota::new(64 * 1024, 32 * 1024);
+    let held = quota.try_acquire(64 * 1024).expect("占满全局配额");
+
+    let (mut link, left) = pair().await;
+    let (mut hub, right) = pair().await;
+    let bridge = tokio::spawn(pipe_bidirectional_with_quota(
+        left,
+        right,
+        Vec::new(),
+        BridgeTiming::default(),
+        quota.clone(),
+    ));
+
+    // Link 发送一条 1 KiB 消息使 pump 进入 acquire_quota_with_ping，随后立刻优雅关闭。
+    link.send(Message::binary(vec![0x42u8; 1024]))
+        .await
+        .expect("send msg");
+    link.close(None).await.expect("link close");
+
+    let started = Instant::now();
+    let got = timeout(Duration::from_secs(1), hub.next())
+        .await
+        .expect("配额耗尽等待期间 Link 关闭必须在 1s 内传播给 Hub")
+        .expect("close frame")
+        .expect("ok");
+    assert!(matches!(got, Message::Close(_)));
+    let end = timeout(Duration::from_secs(1), bridge)
+        .await
+        .expect("桥接退出超时")
+        .expect("join");
+    assert_eq!(end.reason, "link_close");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(held);
+    assert_eq!(quota.available_global(), 64 * 1024);
 }

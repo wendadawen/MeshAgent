@@ -1,5 +1,6 @@
 //! MeshAgent 极简 WSS 盲转中继库入口。
 
+mod frame_gate;
 mod guard;
 mod pipe;
 mod quota;
