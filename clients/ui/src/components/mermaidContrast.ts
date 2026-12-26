@@ -185,56 +185,135 @@ function applyTextFill(target: Element, color: string) {
   target.setAttribute("style", cleaned ? `${cleaned};${decl}` : decl);
 }
 
+type ShapeFillState =
+  | { kind: "color"; rgba: [number, number, number, number] }
+  | { kind: "transparent" }
+  | { kind: "unstyled" }
+  | { kind: "opaque-unknown" };
+
+type GroupBg =
+  { kind: "color"; rgba: [number, number, number, number] } | { kind: "theme-default" };
+
+function inspectShapeFill(shape: Element, groupFill: string | null): ShapeFillState {
+  const opacity = readEffectiveOpacity(shape);
+  if (opacity <= 0.01) return { kind: "transparent" };
+  const raw = readStyleOrAttr(shape, "fill") ?? groupFill;
+  if (raw === null) return { kind: "unstyled" };
+  const lower = raw.trim().toLowerCase();
+  if (!lower || lower === "none" || lower === "transparent") return { kind: "transparent" };
+  const parsed = parseCssColorRgba(raw);
+  if (!parsed) return { kind: "opaque-unknown" };
+  const effAlpha = parsed[3] * opacity;
+  if (effAlpha <= 0.01) return { kind: "transparent" };
+  return { kind: "color", rgba: [parsed[0], parsed[1], parsed[2], effAlpha] };
+}
+
+function collectDirectShapes(group: Element): Element[] {
+  const shapes: Element[] = [];
+  for (const child of Array.from(group.children)) {
+    if (child.matches(SHAPE_SELECTOR)) {
+      shapes.push(child);
+    } else if (child.tagName.toLowerCase() === "g" && child.classList.contains("label-container")) {
+      for (const nested of Array.from(child.children)) {
+        if (nested.matches(SHAPE_SELECTOR)) shapes.push(nested);
+      }
+    }
+  }
+  return shapes;
+}
+
+function inspectGroupBackground(group: Element): GroupBg | null {
+  const shapes = collectDirectShapes(group);
+  if (shapes.length === 0) return null;
+  const groupOpacity = readEffectiveOpacity(group);
+  if (groupOpacity <= 0.01) return null;
+  const groupFill = readStyleOrAttr(group, "fill");
+  let hasOwnThemeShape = false;
+
+  for (const shape of shapes) {
+    const state = inspectShapeFill(shape, groupFill);
+    if (state.kind === "color") {
+      const effAlpha = state.rgba[3] * groupOpacity;
+      if (effAlpha > 0.01) {
+        return { kind: "color", rgba: [state.rgba[0], state.rgba[1], state.rgba[2], effAlpha] };
+      }
+      continue;
+    }
+    if (
+      (state.kind === "unstyled" || state.kind === "opaque-unknown") &&
+      (group.classList.contains("node") ||
+        shape.classList.contains("label-container") ||
+        Boolean(shape.parentElement?.classList.contains("label-container")))
+    ) {
+      hasOwnThemeShape = true;
+    }
+  }
+  return hasOwnThemeShape ? { kind: "theme-default" } : null;
+}
+
+/** 由内向外查找文字节点最近的归属背景，防止外层浅底 subgraph 穿透覆盖深底子节点文字。 */
+function resolveTextBackground(
+  textEl: Element,
+  svg: Element,
+  surfaceRgb: readonly [number, number, number],
+  cache: Map<Element, GroupBg | null>,
+): [number, number, number] | null {
+  const layers: Array<[number, number, number, number]> = [];
+  let foundAny = false;
+
+  for (let cur = textEl.parentElement; cur && cur !== svg; cur = cur.parentElement) {
+    if (cur.tagName.toLowerCase() !== "g") continue;
+    let bg = cache.get(cur);
+    if (bg === undefined) {
+      bg = inspectGroupBackground(cur);
+      cache.set(cur, bg);
+    }
+    if (!bg) continue;
+    foundAny = true;
+    if (bg.kind === "theme-default") break;
+    layers.push(bg.rgba);
+    if (bg.rgba[3] >= 0.99) break;
+  }
+
+  if (!foundAny) return null;
+  let acc: [number, number, number] = [surfaceRgb[0], surfaceRgb[1], surfaceRgb[2]];
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    acc = compositeOver(layers[i]!, acc);
+  }
+  return acc;
+}
+
 /**
  * 暗色模式下自动修正 Mermaid 自定义浅色底节点的白字隐身问题，以及深色底节点的黑字隐身问题；
- * 对 rgba / 低 alpha 填充先与暗色画布混合再判亮度，杜绝半透明浅色蒙层触发对比度反转。
+ * 逐文字节点自内向外解析最近有效背景色，避免浅色 subgraph 穿透覆盖内层深底节点；
+ * 对 rgba / 低 alpha 填充先与下层背景或暗色画布混合再判亮度，杜绝半透明浅色蒙层触发对比度反转。
  */
 export function fixMermaidDarkContrast(svg: Element) {
   const darkInk = resolveThemeInk("dark");
   const lightInk = resolveThemeInk("light");
   const surfaceRgb = readDarkSurfaceRgb();
-  const groups = svg.querySelectorAll("g");
+  const groupBgCache = new Map<Element, GroupBg | null>();
 
-  for (const group of groups) {
-    // 仅处理叶节点容器（避免外层 subgraph 背景色误伤内层独立节点）。
-    const directShapes = Array.from(group.children).filter((child) =>
-      child.matches(SHAPE_SELECTOR),
-    );
-    if (directShapes.length === 0) continue;
-
-    let fillColor: [number, number, number] | null = null;
-    for (const shape of directShapes) {
-      const raw = readStyleOrAttr(shape, "fill");
-      if (!raw) continue;
-      const parsed = parseCssColorRgba(raw);
-      if (!parsed) continue;
-      const effAlpha = parsed[3] * readEffectiveOpacity(shape);
-      if (effAlpha <= 0.01) continue;
-      fillColor = compositeOver([parsed[0], parsed[1], parsed[2], effAlpha], surfaceRgb);
-      break;
-    }
+  for (const textEl of svg.querySelectorAll("text, tspan")) {
+    const fillColor = resolveTextBackground(textEl, svg, surfaceRgb, groupBgCache);
     if (!fillColor) continue;
 
     const bgLum = relativeLuminance(fillColor[0], fillColor[1], fillColor[2]);
     if (bgLum > 0.45) {
       // 浅色糖果节点配深色字，防止暗色主题默认浅字看不清。
-      for (const textEl of group.querySelectorAll("text, tspan")) {
-        applyTextFill(textEl, darkInk);
-      }
+      applyTextFill(textEl, darkInk);
     } else if (bgLum < 0.2) {
-      for (const textEl of group.querySelectorAll("text, tspan")) {
-        const rawTextFill = readStyleOrAttr(textEl, "fill");
-        const parsedText = rawTextFill ? parseCssColorRgba(rawTextFill) : null;
-        if (!parsedText) continue;
-        const textAlpha = parsedText[3] * readEffectiveOpacity(textEl);
-        if (textAlpha <= 0.01) continue;
-        const effText = compositeOver(
-          [parsedText[0], parsedText[1], parsedText[2], textAlpha],
-          fillColor,
-        );
-        if (relativeLuminance(effText[0], effText[1], effText[2]) < 0.35) {
-          applyTextFill(textEl, lightInk);
-        }
+      const rawTextFill = readStyleOrAttr(textEl, "fill");
+      const parsedText = rawTextFill ? parseCssColorRgba(rawTextFill) : null;
+      if (!parsedText) continue;
+      const textAlpha = parsedText[3] * readEffectiveOpacity(textEl);
+      if (textAlpha <= 0.01) continue;
+      const effText = compositeOver(
+        [parsedText[0], parsedText[1], parsedText[2], textAlpha],
+        fillColor,
+      );
+      if (relativeLuminance(effText[0], effText[1], effText[2]) < 0.35) {
+        applyTextFill(textEl, lightInk);
       }
     }
   }

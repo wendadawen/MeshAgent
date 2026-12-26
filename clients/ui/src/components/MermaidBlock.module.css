@@ -63,6 +63,17 @@
   height: auto;
 }
 
+/* 离屏可见渲染沙箱：避免 hidden/display:none 导致 Chromium 下 getBBox() 归零坍缩，同时不占布局且不产生滚动条。 */
+.sandbox {
+  position: fixed;
+  top: 0;
+  left: -10000px;
+  width: 1024px;
+  visibility: hidden;
+  pointer-events: none;
+  contain: layout style;
+}
+
 .source {
   padding: 2px 14px 13px;
   overflow-x: auto;

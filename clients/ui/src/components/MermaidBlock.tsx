@@ -74,6 +74,7 @@ function loadMermaid(): Promise<MermaidApi> {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_CSS_NEST_DEPTH = 4;
+const MAX_CSS_FIXPOINT_PASSES = 4;
 const SVG_DROP_TAGS = new Set([
   "script",
   "foreignobject",
@@ -90,52 +91,108 @@ const SVG_DROP_TAGS = new Set([
 ]);
 const SAFE_SVG_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const SAFE_SVG_HREF_RE = /^(?:#[A-Za-z0-9_.:-]+|https:\/\/[^\s"'<>]+)$/i;
+const SAFE_CSS_PROP_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9_-]*)$/;
+const SAFE_LOCAL_URL_AT_RE =
+  /^url\s*\(\s*(?:"#[A-Za-z0-9_.:-]+"|'#[A-Za-z0-9_.:-]+'|#[A-Za-z0-9_.:-]+)\s*\)/i;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
-const CSS_EXTERNAL_URL_RE = /url\s*\((?!\s*["']?\s*#)[^)]*(?:\)|$)/gi;
-const CSS_DANGEROUS_EXPR_RE =
-  /(?:expression\s*\([^)]*(?:\)|$)|@import[^;]*;?|behavior\s*:[^;]*;?|-moz-binding\s*:[^;]*;?)/gi;
-const CSS_FORBID_BODY_RE = /[{}\\]|(?:^|[^a-z0-9_-])(?:-webkit-)?image-set\s*\(/i;
-const CSS_FORBID_AT_RE = /^@(?:import|charset|namespace|font-face)\b/i;
+const CSS_FORBID_PROPS = new Set(["behavior", "-moz-binding", "binding", "src"]);
+const CSS_DANGEROUS_TOKEN_RE =
+  /[{}\\]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|@import|expression\s*\(|(?:-webkit-)?image-set\s*\(|(?:^|[^a-z0-9_-])(?:image|src)\s*\(|(?:javascript|vbscript|data)\s*:|(?:behavior|-moz-binding)\s*:|\/\*|\*\//i;
 const CSS_NESTED_AT_RE = /^@(?:media|supports|layer)\b/i;
 
-function skipQuoted(css: string, start: number): number {
-  const quote = css[start];
-  let i = start + 1;
-  while (i < css.length && css[i] !== quote) i += css[i] === "\\" ? 2 : 1;
-  return Math.min(css.length, i + 1);
+function skipCssAtom(css: string, i: number): number {
+  const ch = css[i];
+  if (ch === "/" && css[i + 1] === "*") {
+    const end = css.indexOf("*/", i + 2);
+    return end === -1 ? css.length : end + 2;
+  }
+  if (ch === '"' || ch === "'") {
+    let j = i + 1;
+    while (j < css.length && css[j] !== ch) j += css[j] === "\\" ? 2 : 1;
+    return Math.min(css.length, j + 1);
+  }
+  return i;
 }
 
-function splitCssSelectors(raw: string): string[] {
+function stripCssComments(raw: string, replacement: string): string {
+  let cur = raw;
+  for (let i = 0; i < MAX_CSS_FIXPOINT_PASSES; i += 1) {
+    const next = cur.replace(CSS_COMMENT_RE, replacement);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur.replace(/\/\*|\*\//g, replacement);
+}
+
+function hasUnsafeCssUrlIn(text: string): boolean {
+  const re = /url\s*\(/gi;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    if (!SAFE_LOCAL_URL_AT_RE.test(text.slice(m.index))) return true;
+  }
+  return false;
+}
+
+function hasUnsafeCssUrl(raw: string): boolean {
+  return (
+    hasUnsafeCssUrlIn(stripCssComments(raw, " ")) || hasUnsafeCssUrlIn(stripCssComments(raw, ""))
+  );
+}
+
+function hasDangerousCssText(raw: string): boolean {
+  for (const text of [stripCssComments(raw, " "), stripCssComments(raw, "")]) {
+    if (CSS_DANGEROUS_TOKEN_RE.test(text) || hasUnsafeCssUrlIn(text)) return true;
+  }
+  return false;
+}
+
+function splitCssTopLevel(raw: string, sep: "," | ";"): string[] {
   const out: string[] = [];
   let start = 0;
   let paren = 0;
   let bracket = 0;
   for (let i = 0; i < raw.length; i += 1) {
+    const skipped = skipCssAtom(raw, i);
+    if (skipped > i) {
+      i = skipped - 1;
+      continue;
+    }
     const ch = raw[i];
-    if (ch === '"' || ch === "'") {
-      i = skipQuoted(raw, i) - 1;
-    } else if (ch === "(") {
-      paren += 1;
-    } else if (ch === ")") {
-      paren = Math.max(0, paren - 1);
-    } else if (ch === "[") {
-      bracket += 1;
-    } else if (ch === "]") {
-      bracket = Math.max(0, bracket - 1);
-    } else if (ch === "," && paren === 0 && bracket === 0) {
-      out.push(raw.slice(start, i).trim());
+    if (ch === "(") paren += 1;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === sep && paren === 0 && bracket === 0) {
+      out.push(raw.slice(start, i));
       start = i + 1;
     }
   }
-  out.push(raw.slice(start).trim());
-  return out.filter(Boolean);
+  out.push(raw.slice(start));
+  return out;
 }
 
-function cleanCssDeclarations(decls: string): string {
-  return decls
-    .replace(CSS_EXTERNAL_URL_RE, "none")
-    .replace(CSS_DANGEROUS_EXPR_RE, "")
-    .replace(/javascript\s*:/gi, "");
+function cleanSingleDeclaration(rawDecl: string): string | null {
+  if (!rawDecl.trim() || hasDangerousCssText(rawDecl)) return null;
+  const spaced = stripCssComments(rawDecl, " ").trim();
+  const colon = spaced.indexOf(":");
+  if (colon <= 0) return null;
+  const prop = spaced.slice(0, colon).trim();
+  const val = spaced.slice(colon + 1).trim();
+  if (!val || !SAFE_CSS_PROP_RE.test(prop) || CSS_FORBID_PROPS.has(prop.toLowerCase())) return null;
+  return `${prop}:${val}`;
+}
+
+/** 结构化声明清洗 + 不动点校验：整条丢弃含危险函数/协议/外部 url() 的声明，杜绝空串删除拼合绕过。 */
+export function cleanCssDeclarations(decls: string): string {
+  let cur = decls;
+  for (let pass = 0; pass < MAX_CSS_FIXPOINT_PASSES; pass += 1) {
+    const cleaned = splitCssTopLevel(cur, ";")
+      .map(cleanSingleDeclaration)
+      .filter((d): d is string => Boolean(d))
+      .join(";");
+    if (cleaned === cur) break;
+    cur = cleaned;
+  }
+  return cur && !hasDangerousCssText(cur) ? cur : "";
 }
 
 /** 检测紧跟在 `#${scopeId}` 顶层复合选择器之后的兄弟组合器（`+`/`~`），防止样式溢出 SVG 兄弟节点。 */
@@ -144,11 +201,12 @@ function hasTopLevelSiblingCombinator(afterPrefix: string): boolean {
   let paren = 0;
   let bracket = 0;
   while (i < afterPrefix.length) {
-    const ch = afterPrefix[i]!;
-    if (ch === '"' || ch === "'") {
-      i = skipQuoted(afterPrefix, i);
+    const skipped = skipCssAtom(afterPrefix, i);
+    if (skipped > i) {
+      i = skipped;
       continue;
     }
+    const ch = afterPrefix[i]!;
     if (ch === "(") paren += 1;
     else if (ch === ")") paren = Math.max(0, paren - 1);
     else if (ch === "[") bracket += 1;
@@ -184,59 +242,61 @@ function scopeSingleSelector(sel: string, scopeId: string): string | null {
   return scoped;
 }
 
-/** 清洗 SVG 内嵌 `<style>`：剔除危险 @ 规则、@keyframes、CSS Nesting、转义、`image-set(` 与外部 url()，并限制在 `#${scopeId}` 作用域内。 */
-function sanitizeSvgStyle(rawCss: string, scopeId: string, nestDepth = 0): string {
-  const stripped = rawCss.replace(CSS_COMMENT_RE, "");
+/** 清洗 SVG 内嵌 `<style>`：剔除危险 @ 规则、@keyframes、CSS Nesting、转义、外部 url() 与变异载荷，并限制在 `#${scopeId}` 作用域内。 */
+export function sanitizeSvgStyle(rawCss: string, scopeId: string, nestDepth = 0): string {
   const out: string[] = [];
-  let i = 0;
-  const n = stripped.length;
-  while (i < n) {
-    while (i < n && /\s/.test(stripped[i]!)) i += 1;
+  for (let i = 0, n = rawCss.length; i < n;) {
+    while (i < n) {
+      if (/\s/.test(rawCss[i]!)) i += 1;
+      else if (rawCss[i] === "/" && rawCss[i + 1] === "*") i = skipCssAtom(rawCss, i);
+      else break;
+    }
     if (i >= n) break;
     const start = i;
     let brace = -1;
     while (i < n) {
-      const ch = stripped[i];
-      if (ch === '"' || ch === "'") i = skipQuoted(stripped, i);
-      else if (ch === "{") {
+      const skipped = skipCssAtom(rawCss, i);
+      if (skipped > i) i = skipped;
+      else if (rawCss[i] === "{") {
         brace = i;
         break;
-      } else if (ch === ";") {
-        i += 1;
-        break;
-      } else {
-        i += 1;
-      }
+      } else if (rawCss[i++] === ";") break;
     }
     if (brace === -1) continue;
-    const header = stripped.slice(start, brace).trim();
+    const headerRaw = rawCss.slice(start, brace);
     let depth = 1;
-    i = brace + 1;
-    while (i < n && depth > 0) {
-      const ch = stripped[i];
-      if (ch === '"' || ch === "'") i = skipQuoted(stripped, i);
+    for (i = brace + 1; i < n && depth > 0;) {
+      const skipped = skipCssAtom(rawCss, i);
+      if (skipped > i) i = skipped;
       else {
-        if (ch === "{") depth += 1;
-        else if (ch === "}") depth -= 1;
+        if (rawCss[i] === "{") depth += 1;
+        else if (rawCss[i] === "}") depth -= 1;
         i += 1;
       }
     }
     if (depth !== 0) continue;
-    const body = stripped.slice(brace + 1, i - 1);
-    if (!header || header.includes("\\") || CSS_FORBID_AT_RE.test(header)) continue;
-    if (header.startsWith("@")) {
-      if (CSS_NESTED_AT_RE.test(header) && nestDepth < MAX_CSS_NEST_DEPTH) {
-        const inner = sanitizeSvgStyle(body, scopeId, nestDepth + 1);
+    const bodyRaw = rawCss.slice(brace + 1, i - 1);
+    const header = stripCssComments(headerRaw, " ").trim();
+    const headerCollapsed = stripCssComments(headerRaw, "").trim();
+    if (!header || hasDangerousCssText(headerRaw)) continue;
+    if (header.startsWith("@") || headerCollapsed.startsWith("@")) {
+      if (
+        CSS_NESTED_AT_RE.test(header) &&
+        CSS_NESTED_AT_RE.test(headerCollapsed) &&
+        nestDepth < MAX_CSS_NEST_DEPTH
+      ) {
+        const inner = sanitizeSvgStyle(bodyRaw, scopeId, nestDepth + 1);
         if (inner) out.push(`${header}{${inner}}`);
       }
       continue;
     }
-    if (CSS_FORBID_BODY_RE.test(body)) continue;
-    const scoped = splitCssSelectors(header)
-      .map((s) => scopeSingleSelector(s, scopeId))
+    if (/[{}]/.test(stripCssComments(bodyRaw, " "))) continue;
+    const scoped = splitCssTopLevel(header, ",")
+      .map((s) => scopeSingleSelector(s.trim(), scopeId))
       .filter((s): s is string => Boolean(s));
     if (scoped.length > 0) {
-      out.push(`${scoped.join(",")}{${cleanCssDeclarations(body)}}`);
+      const cleanedBody = cleanCssDeclarations(bodyRaw);
+      if (cleanedBody) out.push(`${scoped.join(",")}{${cleanedBody}}`);
     }
   }
   return out.join("\n");
@@ -281,24 +341,17 @@ function sanitizeSvgTree(root: Element) {
           removeSvgAttr(el, attr);
         }
       } else if (name === "style") {
-        const uncommented = attr.value.replace(CSS_COMMENT_RE, "");
-        if (CSS_FORBID_BODY_RE.test(uncommented)) {
-          removeSvgAttr(el, attr);
-        } else {
-          const cleaned = cleanCssDeclarations(uncommented).trim();
-          if (!cleaned) removeSvgAttr(el, attr);
-          else if (cleaned !== attr.value) el.setAttribute(attr.name, cleaned);
-        }
+        const cleaned = cleanCssDeclarations(attr.value);
+        if (!cleaned) removeSvgAttr(el, attr);
+        else if (cleaned !== attr.value) el.setAttribute(attr.name, cleaned);
       } else if ((tag === "a" && name === "target") || name === "xlink:show" || local === "show") {
         removeSvgAttr(el, attr);
       } else if (
         /^(?:javascript|vbscript|data):/i.test(compact) ||
-        CSS_EXTERNAL_URL_RE.test(attr.value)
+        /(?:javascript|vbscript):/i.test(compact) ||
+        hasUnsafeCssUrl(attr.value)
       ) {
-        CSS_EXTERNAL_URL_RE.lastIndex = 0;
         removeSvgAttr(el, attr);
-      } else {
-        CSS_EXTERNAL_URL_RE.lastIndex = 0;
       }
     }
   }
@@ -395,7 +448,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
       const id = `${renderId}-${seq}`;
       const sandbox = document.createElement("div");
       sandbox.setAttribute("aria-hidden", "true");
-      sandbox.hidden = true;
+      sandbox.className = styles.sandbox ?? "";
       document.body.appendChild(sandbox);
       try {
         const { svg } = await withTimeout(api.render(id, code, sandbox), 8_000);
