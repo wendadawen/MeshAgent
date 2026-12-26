@@ -279,7 +279,7 @@ pub enum WebCdpInputEvent {
 }
 
 /// 网页标签 CDP 导航动作。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebCdpNavAction {

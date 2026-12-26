@@ -291,3 +291,206 @@ fn debug_redacts_secrets_while_preserving_wire_serialization() -> Result<(), ser
 
     Ok(())
 }
+
+#[test]
+fn redact_url_closes_all_debug_bypasses_and_keeps_path_handles() {
+    use crate::redact::redact_url_for_debug;
+
+    for (raw, expected, forbidden) in [
+        // 1. 协议相对 URL（含前导空白与反斜杠）
+        (
+            "//admin:secret@relay.example.com/ws?token=abc#frag",
+            "//[REDACTED]@relay.example.com/ws?[REDACTED]#[REDACTED]",
+            &["admin", "secret", "abc", "frag"][..],
+        ),
+        (
+            "  //admin:secret@relay.example.com/ws",
+            "  //[REDACTED]@relay.example.com/ws",
+            &["admin", "secret"][..],
+        ),
+        (
+            "\\\\admin:secret@relay.example.com\\ws",
+            "\\\\[REDACTED]@relay.example.com\\ws",
+            &["admin", "secret"][..],
+        ),
+        // 2. 无协议但路径含 `://`
+        (
+            "user:pass@relay.example.com/redirect/https://other.example.com",
+            "[REDACTED]@relay.example.com/redirect/https://other.example.com",
+            &["user", "pass"][..],
+        ),
+        (
+            "foo/https://admin:secret@evil.example.com/ws",
+            "foo/https://[REDACTED]@evil.example.com/ws",
+            &["admin", "secret"][..],
+        ),
+        (
+            "https://example.com/a:b@c/https://admin:secret@evil.example.com/x",
+            "https://example.com/[REDACTED]@c/https://[REDACTED]@evil.example.com/x",
+            &["a:b", "admin", "secret"][..],
+        ),
+        // 3. 密码/userinfo 含未编码 `/` 或 `\`（含末尾 `/`、纯数字密码、多重 `@`）
+        (
+            "wss://user:p/ass@relay.example.com/ws?k=v",
+            "wss://[REDACTED]@relay.example.com/ws?[REDACTED]",
+            &["user", "p/ass", "k=v"][..],
+        ),
+        (
+            "wss://user:pass/@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["user", "pass"][..],
+        ),
+        (
+            "wss://u:p\\ss@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["u:p", "ss@"][..],
+        ),
+        (
+            "wss://user:1234/5678@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["user", "1234", "5678"][..],
+        ),
+        (
+            "wss://user@foo:bar/baz@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["user", "foo", "bar", "baz"][..],
+        ),
+        // 4. 三斜杠与多斜杠
+        (
+            "wss:///user:pass@relay.example.com/ws",
+            "wss:///[REDACTED]@relay.example.com/ws",
+            &["user", "pass"][..],
+        ),
+        (
+            "///user:pass@relay.example.com/ws",
+            "///[REDACTED]@relay.example.com/ws",
+            &["user", "pass"][..],
+        ),
+        // 5. userinfo 含 `://`
+        (
+            "wss://user:ht://pass@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["user", "ht://", "pass"][..],
+        ),
+        (
+            "user:http://pass@relay.example.com/ws",
+            "[REDACTED]@relay.example.com/ws",
+            &["user", "http://", "pass"][..],
+        ),
+        // 正常 URL、大写 scheme、IPv6 与路径 `@handle` 保持可读
+        (
+            "WSS://user:pass@[::1]:8443/ws?token=t",
+            "WSS://[REDACTED]@[::1]:8443/ws?[REDACTED]",
+            &["user", "pass", "token=t"][..],
+        ),
+        (
+            "https://example.com/@alice/profile",
+            "https://example.com/@alice/profile",
+            &[][..],
+        ),
+        (
+            "http://localhost:3000/@vite/client",
+            "http://localhost:3000/@vite/client",
+            &[][..],
+        ),
+        (
+            "https://unpkg.com/pkg@1.2.3/index.js",
+            "https://unpkg.com/pkg@1.2.3/index.js",
+            &[][..],
+        ),
+        (
+            "https://example.com:8443/users/alice@example.com",
+            "https://example.com:8443/users/alice@example.com",
+            &[][..],
+        ),
+        ("wss://[::1]:8443/ws", "wss://[::1]:8443/ws", &[][..]),
+    ] {
+        let actual = redact_url_for_debug(raw);
+        assert_eq!(actual, expected, "raw: {raw}");
+        for secret in forbidden {
+            assert!(
+                !actual.contains(secret),
+                "脱敏结果残留敏感片段 {secret:?}: raw={raw}, actual={actual}"
+            );
+        }
+    }
+}
+
+#[test]
+fn web_cdp_commands_redact_urls_in_debug_while_preserving_wire() -> Result<(), serde_json::Error> {
+    use crate::WebCdpNavAction;
+
+    let raw_oauth = "https://alice:hunter2@app.example.com/cb?code=oauth_123&api_key=ak_456#access_token=tok_789";
+    let raw_ws = "wss://dev:pw/withslash@127.0.0.1:9222/devtools/page/1?token=ws_secret#frag";
+    let secrets = [
+        "alice",
+        "hunter2",
+        "oauth_123",
+        "ak_456",
+        "tok_789",
+        "dev:pw",
+        "withslash",
+        "ws_secret",
+        "frag",
+    ];
+
+    let new_tab = Command::WebCdpNewTab {
+        port: 9222,
+        url: Some(raw_oauth.into()),
+        session_id: "s-1".into(),
+    };
+    let attach = Command::WebCdpAttach {
+        session_id: "s-1".into(),
+        tab_id: "t-1".into(),
+        ws_url: raw_ws.into(),
+        max_width: 1280,
+        max_height: 720,
+        device_scale_factor: Some(2),
+        mobile: Some(false),
+    };
+    let nav_goto = Command::WebCdpNavigate {
+        tab_id: "t-1".into(),
+        action: WebCdpNavAction::Goto {
+            url: raw_oauth.into(),
+        },
+    };
+    let nav_reload = Command::WebCdpNavigate {
+        tab_id: "t-1".into(),
+        action: WebCdpNavAction::Reload,
+    };
+
+    let new_tab_dbg = format!("{new_tab:?}");
+    assert!(new_tab_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]"));
+    let attach_dbg = format!("{attach:?}");
+    assert!(
+        attach_dbg
+            .contains("wss://[REDACTED]@127.0.0.1:9222/devtools/page/1?[REDACTED]#[REDACTED]")
+    );
+    let nav_dbg = format!("{nav_goto:?}");
+    assert!(nav_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]"));
+    let direct_action_dbg = format!(
+        "{:?}",
+        WebCdpNavAction::Goto {
+            url: raw_oauth.into()
+        }
+    );
+    assert!(
+        direct_action_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]")
+    );
+    assert!(format!("{nav_reload:?}").contains("Reload"));
+    assert_eq!(format!("{:?}", WebCdpNavAction::Back), "Back");
+    assert_eq!(format!("{:?}", WebCdpNavAction::Forward), "Forward");
+
+    for dbg in [&new_tab_dbg, &attach_dbg, &nav_dbg, &direct_action_dbg] {
+        for s in secrets {
+            assert!(!dbg.contains(s), "Debug 输出泄露 {s:?}: {dbg}");
+        }
+    }
+
+    // 线协议 JSON 往返不受 Debug 脱敏影响。
+    for cmd in [new_tab, attach, nav_goto, nav_reload] {
+        let val = serde_json::to_value(&cmd)?;
+        assert_eq!(serde_json::from_value::<Command>(val)?, cmd);
+    }
+    Ok(())
+}

@@ -302,7 +302,11 @@ impl fmt::Debug for Command {
                 port,
                 url,
                 session_id,
-            } => fmt_cmd_struct!(f, "WebCdpNewTab", port, url, session_id),
+            } => {
+                let url = url.as_deref().map(redact_url_for_debug);
+                let url = &url;
+                fmt_cmd_struct!(f, "WebCdpNewTab", port, url, session_id)
+            }
             Self::WebCdpCloseTab {
                 port,
                 target_id,
@@ -316,17 +320,21 @@ impl fmt::Debug for Command {
                 max_height,
                 device_scale_factor,
                 mobile,
-            } => fmt_cmd_struct!(
-                f,
-                "WebCdpAttach",
-                session_id,
-                tab_id,
-                ws_url,
-                max_width,
-                max_height,
-                device_scale_factor,
-                mobile
-            ),
+            } => {
+                let ws_url = redact_url_for_debug(ws_url);
+                let ws_url = &ws_url;
+                fmt_cmd_struct!(
+                    f,
+                    "WebCdpAttach",
+                    session_id,
+                    tab_id,
+                    ws_url,
+                    max_width,
+                    max_height,
+                    device_scale_factor,
+                    mobile
+                )
+            }
             Self::WebCdpResize {
                 tab_id,
                 width,
