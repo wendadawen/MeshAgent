@@ -417,7 +417,7 @@ export function detectIndentStep(lines: readonly string[], lang: string | null):
   let fourCount = 0;
   const sampleLimit = Math.min(lines.length, 200);
   for (let i = 0; i < sampleLimit; i += 1) {
-    const line = lines[i] ?? "";
+    const line = (lines[i] ?? "").replace(/\r$/, "");
     if (!line || line[0] !== " ") continue;
     let spaces = 0;
     while (spaces < line.length && line[spaces] === " ") spaces += 1;
@@ -436,7 +436,7 @@ export function computeLineIndents(lines: readonly string[], step: 2 | 4): Uint8
   const levels = new Uint8Array(n);
   const blank = new Uint8Array(n);
   for (let i = 0; i < n; i += 1) {
-    const line = lines[i] ?? "";
+    const line = (lines[i] ?? "").replace(/\r$/, "");
     let cols = 0;
     let pos = 0;
     while (pos < line.length) {

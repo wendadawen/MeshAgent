@@ -7,7 +7,7 @@ export interface ParsedDiffLine {
   oldLine: number | null;
   newLine: number | null;
   text: string;
-  /** 可选行的规范引用行号（优先取新侧行号，删除行取旧侧行号）。 */
+  /** 可选行的规范引用行号（仅新文件存在行取新侧行号；删除行无新侧对应，为 null）。 */
   targetLine: number | null;
 }
 
@@ -162,13 +162,8 @@ export function parseDiffGitHeader(line: string): { oldPath: string; newPath: st
     }
   }
 
-  const bSep = rest.indexOf(" b/");
-  if (bSep > 0) {
-    return {
-      oldPath: stripPrefix(rest.slice(0, bSep), "a"),
-      newPath: stripPrefix(rest.slice(bSep + 1), "b"),
-    };
-  }
+  const bSplit = findBestBSepSplit(rest);
+  if (bSplit) return bSplit;
 
   const sp = rest.indexOf(" ");
   if (sp > 0) {
@@ -178,6 +173,42 @@ export function parseDiffGitHeader(line: string): { oldPath: string; newPath: st
     };
   }
   return null;
+}
+
+function scoreRenameSplit(oldPath: string, newPath: string): number {
+  let score = 0;
+  const oldSlash = oldPath.lastIndexOf("/");
+  const newSlash = newPath.lastIndexOf("/");
+  const oldDir = oldSlash >= 0 ? oldPath.slice(0, oldSlash + 1) : "";
+  const newDir = newSlash >= 0 ? newPath.slice(0, newSlash + 1) : "";
+  const minDir = Math.min(oldDir.length, newDir.length);
+  let commonDir = 0;
+  while (commonDir < minDir && oldDir.charCodeAt(commonDir) === newDir.charCodeAt(commonDir)) {
+    commonDir += 1;
+  }
+  score += commonDir * 4;
+  const oldBase = oldSlash >= 0 ? oldPath.slice(oldSlash + 1) : oldPath;
+  const newBase = newSlash >= 0 ? newPath.slice(newSlash + 1) : newPath;
+  if (oldBase && oldBase === newBase) score += 2;
+  const oldDot = oldBase.lastIndexOf(".");
+  const newDot = newBase.lastIndexOf(".");
+  if (oldDot > 0 && newDot > 0 && oldBase.slice(oldDot) === newBase.slice(newDot)) score += 1;
+  return score;
+}
+
+function findBestBSepSplit(rest: string): { oldPath: string; newPath: string } | null {
+  let best: { oldPath: string; newPath: string; score: number } | null = null;
+  let searchFrom = 1;
+  while (searchFrom < rest.length) {
+    const bSep = rest.indexOf(" b/", searchFrom);
+    if (bSep === -1) break;
+    const oldPath = stripPrefix(rest.slice(0, bSep), "a");
+    const newPath = stripPrefix(rest.slice(bSep + 1), "b");
+    const score = scoreRenameSplit(oldPath, newPath);
+    if (!best || score >= best.score) best = { oldPath, newPath, score };
+    searchFrom = bSep + 1;
+  }
+  return best ? { oldPath: best.oldPath, newPath: best.newPath } : null;
 }
 
 function finalizeBlock(block: DiffFileBlock, fallbackIdx: number): DiffFileBlock {
@@ -235,12 +266,13 @@ function parseHunkHeader(line: string): ParsedHunkHeader | null {
 /** 将 raw unified / combined diff 解析为结构化文件块列表（保留双栏行号与每个文件的 +A/-D 统计）。 */
 export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[] {
   if (!raw) return [];
-  const normalized = raw.replace(/\r\n?/g, "\n");
+  const normalized = raw.replace(/\r\n/g, "\n");
   const trimmedEnd = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
   if (!trimmedEnd) return [];
   const rawLines = trimmedEnd.split("\n");
   const blocks: DiffFileBlock[] = [];
   let current: DiffFileBlock | null = null;
+  let currentOldPath = "";
   let oldNo = 0;
   let newNo = 0;
   let parentRems: number[] = [];
@@ -249,6 +281,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
   let inHunk = false;
   let sawMinusHeader = false;
   let sawHunk = false;
+  let sawBinary = false;
 
   const hasRemainingLines = () => newRem > 0 || parentRems.some((rem) => rem > 0);
 
@@ -290,9 +323,11 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         hasFileHeader: true,
         synthetic: false,
       };
+      currentOldPath = gitHeader.oldPath || gitHeader.newPath || "";
       inHunk = false;
       sawMinusHeader = false;
       sawHunk = false;
+      sawBinary = false;
       oldNo = 0;
       newNo = 0;
       parentRems = [];
@@ -304,16 +339,26 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     const insideActiveHunk = inHunk && (hasRemainingLines() || line.startsWith("\\"));
     if (!insideActiveHunk && line.startsWith("--- ")) {
       const p = stripPrefix(line.slice(4));
-      // 仅当当前块已见过 `--- ` 或已进入过 hunk 时才封口开新块，避免 `diff --git a/old b/new` 重命名修改裂变成双卡片。
-      if (current && (sawMinusHeader || sawHunk)) {
+      const nextPlus = (rawLines[i + 1] ?? "").startsWith("+++ ")
+        ? stripPrefix((rawLines[i + 1] ?? "").slice(4))
+        : "";
+      const pathChanged =
+        current !== null &&
+        ((p !== "" && p !== current.path && p !== currentOldPath) ||
+          (p === "" && nextPlus !== "" && nextPlus !== current.path));
+      // 前块已含 `--- `/hunk/二进制元信息，或路径指向另一文件时封口开新块；保留 rename 修改为单卡片。
+      if (current && (sawMinusHeader || sawHunk || sawBinary || pathChanged)) {
         blocks.push(finalizeBlock(current, blocks.length));
         current = null;
+        currentOldPath = "";
         inHunk = false;
         sawHunk = false;
+        sawBinary = false;
         parentRems = [];
         newRem = 0;
       }
       ensureBlock(p || fallbackPath, true);
+      if (p) currentOldPath = p;
       sawMinusHeader = true;
       continue;
     }
@@ -326,7 +371,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       continue;
     }
 
-    const hunk = !insideActiveHunk ? parseHunkHeader(line) : null;
+    const hunk = parseHunkHeader(line);
     if (hunk) {
       const b = ensureBlock(fallbackPath, false);
       oldNo = hunk.oldNo;
@@ -362,7 +407,13 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         line.startsWith("GIT binary patch")
       ) {
         const b = ensureBlock(fallbackPath, true);
-        if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+        if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
+          sawBinary = true;
+        }
+        if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+          const src = unquoteGitPath(line.slice(line.indexOf(" from ") + 6));
+          if (src) currentOldPath = src;
+        } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
           const target = unquoteGitPath(line.slice(line.indexOf(" to ") + 4));
           if (target) b.path = target;
         }
@@ -414,7 +465,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
           oldLine: curOld,
           newLine: null,
           text: line,
-          targetLine: curOld,
+          targetLine: null,
         });
       } else if (hasPlus) {
         let curOld: number | null = null;
@@ -479,7 +530,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         oldLine: curOld,
         newLine: null,
         text: line,
-        targetLine: curOld,
+        targetLine: null,
       });
       syncHunkEnd(i);
     } else if (inHunk) {
