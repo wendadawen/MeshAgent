@@ -46,6 +46,9 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
   };
   claimDirty();
   if (slot.task) return slot.task;
+  let committedVersion = 0;
+  const sameHubSlot = () =>
+    isHubEpoch(epoch) && useMesh.getState().hubId === hubId && refreshes.get(key) === slot;
   const run = async (version: number) => {
     try {
       while (current()) {
@@ -73,6 +76,7 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
             collabTurnEvents: next.collabTurnEvents,
           };
         });
+        committedVersion = version;
         claimDirty();
         if (version === slot.version) break;
         version = slot.version;
@@ -92,6 +96,12 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
       }, delay);
       useMesh.setState((s) => ({ collabDirty: { ...s.collabDirty, [parentId]: true } }));
     } finally {
+      // 同 Hub 闪断（reconnecting）导致中途退出但已认领的脏位尚未落盘时，恢复 collabDirty 待重连补取。
+      if (sameHubSlot() && committedVersion < slot.version) {
+        useMesh.setState((s) =>
+          s.collabDirty[parentId] ? s : { collabDirty: { ...s.collabDirty, [parentId]: true } },
+        );
+      }
       slot.task = undefined;
       if (slot.timer === undefined && refreshes.get(key) === slot) refreshes.delete(key);
     }

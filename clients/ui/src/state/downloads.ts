@@ -5,15 +5,20 @@ import type { FileChunk } from "../protocol";
 import { base64ToBytes, isCanonicalBase64 } from "../lib/bytes";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
 import { errorLine, fail, reportError } from "./errors";
-import { expectReply } from "./rpc";
+import { expectReply, subscribeHubEpoch } from "./rpc";
 import { dismissToast, toast, useMesh } from "./store";
 
 const BASE64_CHUNK_CHARS = 512 * 1024;
 const CHUNK_WAIT_MS = 30_000;
 const activeDownloads = new Map<string, AbortController>();
 
-async function saveChunks(input: SaveFileInput): Promise<void> {
+async function saveChunks(
+  input: SaveFileInput,
+  signal?: AbortSignal,
+  isCurrent?: () => boolean,
+): Promise<void> {
   const saved = await saveNativeFile(input);
+  if (signal?.aborted || (isCurrent && !isCurrent())) return;
   if (saved !== null) {
     toast(`已保存到「下载」：${saved}`, "check");
     return;
@@ -21,7 +26,11 @@ async function saveChunks(input: SaveFileInput): Promise<void> {
 
   // 纯浏览器开发模式使用浏览器的本地下载。
   const parts: BlobPart[] = [];
-  for await (const chunk of input.chunks) parts.push(base64ToBytes(chunk));
+  for await (const chunk of input.chunks) {
+    if (signal?.aborted || (isCurrent && !isCurrent())) return;
+    parts.push(base64ToBytes(chunk));
+  }
+  if (signal?.aborted || (isCurrent && !isCurrent())) return;
   const url = URL.createObjectURL(new Blob(parts, { type: input.mimeType }));
   const link = document.createElement("a");
   link.href = url;
@@ -97,20 +106,27 @@ export async function downloadWorkspaceFile(
   fileName: string,
 ): Promise<void> {
   const epoch = currentHubEpoch();
-  const key = JSON.stringify([epoch, sessionId, path]);
+  const startHubId = useMesh.getState().hubId;
+  // 去重键不含 epoch，防止同 Hub 重连重试绕过去重并发落盘同一文件。
+  const key = JSON.stringify([startHubId ?? "", sessionId, path]);
   if (activeDownloads.has(key)) return;
   const controller = new AbortController();
   const { signal } = controller;
   activeDownloads.set(key, controller);
-  const stopWatching = useMesh.subscribe((state, prev) => {
+  const stopWatchingHub = useMesh.subscribe((state, prev) => {
     if (state.hubId !== prev.hubId) controller.abort();
+  });
+  const stopWatchingEpoch = subscribeHubEpoch(() => {
+    controller.abort();
   });
   const toastId = toast(`准备下载 ${fileName}`, "monitor", "", "info", {
     label: "取消下载",
     onClick: () => controller.abort(),
   });
+  const isCurrentEpochAndHub = () => isHubEpoch(epoch) && useMesh.getState().hubId === startHubId;
+  const isCurrent = () => isCurrentEpochAndHub() && !signal.aborted;
   const checkActive = () => {
-    if (!isHubEpoch(epoch)) controller.abort();
+    if (!isCurrentEpochAndHub()) controller.abort();
     signal.throwIfAborted();
   };
   const read = (offset: number, revision: string | null) => {
@@ -161,16 +177,22 @@ export async function downloadWorkspaceFile(
       }
     }
     checkActive();
-    await saveChunks({ fileName: file_name, mimeType: mime_type, chunks: chunks() });
+    await saveChunks(
+      { fileName: file_name, mimeType: mime_type, chunks: chunks() },
+      signal,
+      isCurrent,
+    );
   } catch (err) {
+    if (!isCurrentEpochAndHub()) return;
     if (signal.aborted) {
       toast("已取消下载", "monitor");
     } else {
       toast("下载失败", "alert", errorLine(err), "error");
     }
   } finally {
-    stopWatching();
-    activeDownloads.delete(key);
+    stopWatchingHub();
+    stopWatchingEpoch();
+    if (activeDownloads.get(key) === controller) activeDownloads.delete(key);
     dismissToast(toastId);
   }
 }

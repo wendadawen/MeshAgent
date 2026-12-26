@@ -34,6 +34,8 @@ let hubEpoch = 0;
 let hubGenSeq = 0;
 let hubGenBase = 0;
 const hubGen = new Map<string, number>();
+const hubNetworkSeq = new Map<string, number>();
+const epochListeners = new Set<() => void>();
 
 export const getBridge = () => bridge;
 export const setBridge = (next: ClientBridge | null) => {
@@ -50,7 +52,17 @@ export const isGeneration = (gen: number) => gen === generation;
 
 export const currentHubEpoch = () => hubEpoch;
 export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
-export const bumpHubEpoch = () => (hubEpoch += 1);
+export const bumpHubEpoch = () => {
+  hubEpoch += 1;
+  for (const listener of [...epochListeners]) listener();
+  return hubEpoch;
+};
+export function subscribeHubEpoch(listener: () => void): () => void {
+  epochListeners.add(listener);
+  return () => {
+    epochListeners.delete(listener);
+  };
+}
 
 export const currentHubGen = (hubId: string | null) =>
   hubId ? (hubGen.get(hubId) ?? hubGenBase) : hubGenBase;
@@ -100,15 +112,23 @@ export async function invokeWithQuietWait(
     const recovered = await waitForReconnectIfQuiet(isCurrent);
     if (!recovered || !isCurrent()) throw fail("disconnected");
   }
+  const startConn = useMesh.getState().connection;
+  const startConnGen = startConn.state === "connected" ? startConn.connGen : undefined;
   try {
     return await invokeFn(command);
   } catch (err) {
-    // 幂等操作撞上断线临界竞态（RPC 拒绝早于 state_changed 到达 JS）：若进入静默宽限并恢复则无感补发一次。
+    // 幂等操作撞上断线临界竞态：若在途已无感切链恢复为新 connGen 或进入静默宽限并恢复，则补发一次。
+    const nowConn = useMesh.getState().connection;
+    const alreadyRecovered =
+      startConnGen !== undefined &&
+      nowConn.state === "connected" &&
+      nowConn.connGen !== undefined &&
+      nowConn.connGen !== startConnGen;
     if (
       retryOnDisconnect &&
       toError(err).code === "disconnected" &&
-      (await awaitQuietReconnectAfterDisconnect(isCurrent)) &&
-      isCurrent()
+      isCurrent() &&
+      (alreadyRecovered || ((await awaitQuietReconnectAfterDisconnect(isCurrent)) && isCurrent()))
     ) {
       return await invokeFn(command);
     }
@@ -116,11 +136,14 @@ export async function invokeWithQuietWait(
   }
 }
 
-/** 按判别联合校验预期响应类型，失配时统一抛协议异常（配合外层 invoke 调用可保持测试 spy 透传）。 */
+/** 按判别联合校验预期响应类型，失配或空值时统一抛协议异常（配合外层 invoke 调用可保持测试 spy 透传）。 */
 export function expectReply<T extends Reply["type"]>(
   reply: Reply,
   expected: T,
 ): Extract<Reply, { type: T }> {
+  if (!reply || typeof reply !== "object" || typeof reply.type !== "string") {
+    throw fail("unknown", `意外的返回：${reply === null ? "null" : typeof reply}`);
+  }
   if (reply.type !== expected) throw unexpected(reply);
   return reply as Extract<Reply, { type: T }>;
 }
@@ -144,10 +167,22 @@ export async function runEpoch<T>(
 export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
   const b = requireBridge();
   const gen = generation;
+  const seq = (hubNetworkSeq.get(hubId) ?? 0) + 1;
+  hubNetworkSeq.set(hubId, seq);
   const updated = await b.updateHubNetwork(hubId, patch);
-  if (gen === generation) {
+  if (gen === generation && hubNetworkSeq.get(hubId) === seq) {
+    // 仅合并网络字段，避免乱序旧回包或整对象覆写抹掉在途期间同步的新主机名。
     useMesh.setState((s) => ({
-      hubs: s.hubs.map((item) => (item.hubId === hubId ? updated : item)),
+      hubs: s.hubs.map((item) =>
+        item.hubId === hubId
+          ? {
+              ...item,
+              lanUrls: updated.lanUrls,
+              relayUrl: updated.relayUrl,
+              networkMode: updated.networkMode,
+            }
+          : item,
+      ),
     }));
   }
   return updated;
