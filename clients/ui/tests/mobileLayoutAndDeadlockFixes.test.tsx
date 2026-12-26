@@ -335,13 +335,13 @@ describe("BUG-930 / BUG-933 / BUG-937：短视口软键盘底栏、回底胶囊�
     expect(css).toContain("@media (max-height: 300px)");
   });
 
-  it("DecisionCards.module.css 与 QuestionStepper.module.css 在 max-height: 520px 下提供吸底紧凑操作栏", () => {
+  it("DecisionCards.module.css 与 QuestionStepper.module.css 在 max-height: 520px 下提供紧凑操作栏（审批卡避免吸底遮盖命令）", () => {
     const decisionCss = readSrcCss("components/DecisionCards.module.css");
     expect(decisionCss).toContain("@media (max-height: 520px)");
-    expect(decisionCss).toContain("max-height: min(44dvh, 210px);");
+    expect(decisionCss).toContain("max-height: min(48dvh, 230px);");
     expect(decisionCss).toContain(".docked .actionsDocked");
     expect(decisionCss).toContain("flex-direction: row;");
-    expect(decisionCss).toContain("position: sticky;");
+    expect(decisionCss).toContain("position: static;");
 
     const stepperCss = readSrcCss("components/QuestionStepper.module.css");
     expect(stepperCss).toContain("@media (max-height: 520px)");
