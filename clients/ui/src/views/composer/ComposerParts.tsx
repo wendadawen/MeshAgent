@@ -1,7 +1,7 @@
 // 输入舱图片 MIME 解析与异步读取编码（直连轻量压缩管线）。
 
 import type { ImageAttachment } from "../../state/types";
-import { compressImageIfNeeded } from "./imageCompress";
+import { canCompressImage, compressImageIfNeeded, verifyImageDecodable } from "./imageCompress";
 
 const EXT_IMAGE_MIME: Record<string, string> = {
   png: "image/png",
@@ -47,7 +47,13 @@ export async function readImage(
 ): Promise<ImageAttachment | null> {
   if (file.size === 0) return null;
   const sourceMime = mimeOverride || file.type || "image/png";
-  const { blob, mime } = await compressImageIfNeeded(file, sourceMime);
+  // 小图与 GIF 动图也执行轻量解码校验，拦截损坏或伪造后缀文件。
+  if (!canCompressImage(sourceMime) || file.size <= 350 * 1024) {
+    if (!(await verifyImageDecodable(file))) return null;
+  }
+  const compressed = await compressImageIfNeeded(file, sourceMime);
+  if (!compressed) return null;
+  const { blob, mime } = compressed;
   if (blob.size === 0) return null;
   const url = await blobToDataUrl(blob);
   const comma = url.indexOf(",");

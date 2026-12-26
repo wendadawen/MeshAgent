@@ -53,13 +53,37 @@ export function useComposerHeightDrag(
   });
 }
 
+const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
+
+function readDraftTextFromRaw(raw: string | null, hubId: string, sid: string): string {
+  if (!raw) return "";
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+    const bucket = (parsed as Record<string, unknown>)[hubId];
+    if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) return "";
+    const entry = (bucket as Record<string, unknown>)[sid];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "";
+    const text = (entry as Record<string, unknown>).text;
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
 export function useComposerDraft(opts: {
   sid: string;
   hubId: string | null;
   storeDraft: Draft | undefined;
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  isNewChat?: boolean;
+  onExternalTextChange?: () => void;
 }) {
-  const { sid, hubId, storeDraft, inputRef } = opts;
+  const { sid, hubId, storeDraft, inputRef, isNewChat = false, onExternalTextChange } = opts;
+  const isNewChatRef = useRef(isNewChat);
+  isNewChatRef.current = isNewChat;
+  const onExternalTextChangeRef = useRef(onExternalTextChange);
+  onExternalTextChangeRef.current = onExternalTextChange;
   const initialText = storeDraft?.text ?? "";
   const [hasText, setHasText] = useState(() => initialText.trim().length > 0);
   const textRef = useRef(initialText);
@@ -247,15 +271,22 @@ export function useComposerDraft(opts: {
     lastSyncedStoreRef.current = effectiveDraft;
     if (localText !== storeText || (inputRef.current && inputRef.current.value !== storeText)) {
       applyDomText(storeText, true);
+      onExternalTextChangeRef.current?.();
     }
   }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef, scheduleResize]);
 
-  // 多标签页修改或清空持久化草稿时同步当前已挂载的输入框，避免滞留旧草稿。
+  // 多标签页修改或清空持久化草稿时同步当前已挂载的输入框，过滤非当前 sid 变更并保护防抖内本地输入。
   useEffect(() => {
     if (!hubId || typeof window === "undefined") return;
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== null && e.key !== "meshagent:drafts:v1") return;
+      if (e.key !== null && e.key !== DRAFTS_STORAGE_KEY) return;
       if (useMesh.getState().hubId !== hubId) return;
+      if (dirtyRef.current) return;
+      if (e.key === DRAFTS_STORAGE_KEY && (e.oldValue !== null || e.newValue !== null)) {
+        const oldText = readDraftTextFromRaw(e.oldValue, hubId, sid);
+        const newText = readDraftTextFromRaw(e.newValue, hubId, sid);
+        if (oldText === newText) return;
+      }
       const remoteText = loadPersistedHubDraft(hubId, sid);
       if (
         remoteText === textRef.current &&
@@ -268,6 +299,7 @@ export function useComposerDraft(opts: {
       syncDraftText(sid, remoteText);
       lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
       applyDomText(remoteText, true);
+      onExternalTextChangeRef.current?.();
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -288,25 +320,39 @@ export function useComposerDraft(opts: {
     return () => ro.disconnect();
   }, [inputRef, scheduleResize]);
 
+  // 仅在真正卸载时冲洗未落盘脏草稿（并跳过已提交/已销毁的 NewChat 孤儿 draftKey）。
+  useEffect(
+    () => () => {
+      if (draftTimerRef.current !== null) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        const scope = prevScopeRef.current;
+        if (isNewChatRef.current && useMesh.getState().newChat?.key !== scope.sid) {
+          return;
+        }
+        syncDraftTextForHub(scope.hubId, scope.sid, textRef.current);
+      }
+    },
+    [],
+  );
+
+  // 独立管理 resize rAF 生命周期，避免依赖变化提前冲洗防抖草稿。
   useEffect(() => {
     if (cancelledResizeRef.current) {
       cancelledResizeRef.current = false;
       scheduleResize(false);
     }
     return () => {
-      clearDraftTimer();
-      if (dirtyRef.current) {
-        dirtyRef.current = false;
-        const scope = prevScopeRef.current;
-        syncDraftTextForHub(scope.hubId, scope.sid, textRef.current);
-      }
       if (resizeRafRef.current !== null) {
         window.cancelAnimationFrame(resizeRafRef.current);
         resizeRafRef.current = null;
         cancelledResizeRef.current = true;
       }
     };
-  }, [clearDraftTimer, scheduleResize]);
+  }, [scheduleResize]);
 
   return { hasText, textRef, flushText, commitLocalText };
 }

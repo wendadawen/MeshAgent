@@ -216,6 +216,12 @@
   }
 }
 
+@media (max-height: 600px) {
+  .list {
+    max-height: min(76px, 14dvh);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tray {
     animation: none;

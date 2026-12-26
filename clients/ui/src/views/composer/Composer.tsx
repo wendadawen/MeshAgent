@@ -13,7 +13,7 @@ import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Draft, PermissionMode, Session } from "../../state/types";
-import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
+import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { sameComposerSession } from "./ComposerActions";
 import { ComposerToolbar } from "./ComposerToolbar";
@@ -102,6 +102,7 @@ export const Composer = memo(
     const [modelOpen, setModelOpen] = useState(false);
     const [mention, setMention] = useState<MentionMatch | null>(null);
     const composingRef = useRef(false);
+    const preComposeValueRef = useRef<string | null>(null);
     const mentionPointerRef = useRef(false);
     const mentionPointerTimerRef = useRef<number | null>(null);
     const boxRef = useRef<HTMLDivElement>(null);
@@ -141,6 +142,8 @@ export const Composer = memo(
       hubId,
       storeDraft,
       inputRef: input,
+      isNewChat: Boolean(props.start),
+      onExternalTextChange: closeMention,
     });
 
     const busy = isBusy(props.session);
@@ -195,6 +198,10 @@ export const Composer = memo(
     }, [modelOpen, hasKeyboard, archived]);
 
     useEffect(() => {
+      if (!interactive) setModelOpen(false);
+    }, [interactive]);
+
+    useEffect(() => {
       if (!composerInsert || composerInsert.sessionId !== sid) return;
       if (archived) {
         clearComposerInsert(composerInsert.tick);
@@ -204,9 +211,10 @@ export const Composer = memo(
       const latest = draftOf(sid);
       const sep = latest.text && !/\s$/.test(latest.text) ? " " : "";
       const next = { ...latest, text: `${latest.text}${sep}${composerInsert.text}` };
+      closeMention();
       setDraft(sid, next);
       clearComposerInsert(composerInsert.tick);
-    }, [composerInsert, sid, hubId, archived, flushText]);
+    }, [composerInsert, sid, hubId, archived, flushText, closeMention]);
 
     const prevFocusTickRef = useRef(focusTick);
     const pendingFocusRafRef = useRef<number | null>(null);
@@ -312,6 +320,7 @@ export const Composer = memo(
         sendKey,
         hasKeyboard,
         queue,
+        queueHeld,
         inputRef: input,
         textRef,
         composingRef,
@@ -355,6 +364,7 @@ export const Composer = memo(
       textRef,
       flushText,
       commitLocalText,
+      onTextReplaced: closeMention,
     });
     const dragHeight = useComposerHeightDrag(input, boxRef, (inputMin) => setPrefs({ inputMin }));
 
@@ -410,15 +420,21 @@ export const Composer = memo(
             onPointerDown={dragHeight}
             onDoubleClick={() => setPrefs({ inputMin: 0 })}
           />
-          <ImageAttachments images={draftImages} align="composer" onRemove={removeImage} />
+          <ImageAttachments
+            images={draftImages}
+            align="composer"
+            onOpen={openLightbox}
+            onRemove={removeImage}
+          />
           <div className={styles.grow}>
             <textarea
               ref={input}
               rows={1}
               disabled={archived}
-              aria-expanded={canMention ? showMention : undefined}
+              role={showMention ? "combobox" : undefined}
+              aria-expanded={showMention ? true : undefined}
               aria-controls={showMention ? mentionListId : undefined}
-              aria-autocomplete={canMention ? "list" : undefined}
+              aria-autocomplete={showMention ? "list" : undefined}
               aria-activedescendant={
                 showMention && mentionState.matches[mentionState.activeIndex]
                   ? mentionOptionId(mentionListId, mentionState.activeIndex)
@@ -441,16 +457,22 @@ export const Composer = memo(
                   syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
                 }
               }}
-              onCompositionStart={() => {
+              onCompositionStart={(e) => {
                 composingRef.current = true;
+                preComposeValueRef.current = e.currentTarget.value;
                 ime.onCompositionStart();
                 setMention(null);
               }}
               onCompositionEnd={(e) => {
                 composingRef.current = false;
+                const prevValue = preComposeValueRef.current;
+                preComposeValueRef.current = null;
                 ime.onCompositionEnd(e);
-                syncDraftFromDom(e.currentTarget.value, true);
-                syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
+                const nextValue = e.currentTarget.value;
+                syncDraftFromDom(nextValue, true);
+                if (e.data.length > 0 || (prevValue !== null && nextValue !== prevValue)) {
+                  syncMention(nextValue, e.currentTarget.selectionStart);
+                }
               }}
               onKeyDown={onKeyDown}
               onPaste={onPaste}

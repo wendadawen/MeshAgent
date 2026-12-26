@@ -29,6 +29,7 @@ export function useComposerSubmit(opts: {
   sendKey: SendKey;
   hasKeyboard: boolean;
   queue: readonly QueuedMessage[];
+  queueHeld?: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   textRef: RefObject<string>;
   composingRef: RefObject<boolean>;
@@ -63,6 +64,7 @@ export function useComposerSubmit(opts: {
     sendKey,
     hasKeyboard,
     queue,
+    queueHeld = false,
     inputRef,
     textRef,
     composingRef,
@@ -184,6 +186,10 @@ export function useComposerSubmit(opts: {
       return;
     }
     if (showMention && mention) {
+      if (e.repeat && (e.key === "Enter" || e.key === "Tab")) {
+        e.preventDefault();
+        return;
+      }
       if (mentionResultQuery === mention.query) {
         if (
           handleMentionKeyDown(
@@ -197,13 +203,14 @@ export function useComposerSubmit(opts: {
           return;
         }
       } else if (
-        (e.key === "Enter" || e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
         !e.shiftKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey
+        !e.altKey &&
+        (e.key === "Enter" ||
+          (!e.metaKey &&
+            !e.ctrlKey &&
+            (e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown")))
       ) {
-        // 防抖或检索未完成时拦截回车/Tab/方向键，避免未补全的 @query 被误发给 Agent。
+        // 防抖或检索未完成时拦截 Enter（含 sendKey:"mod" 的 Cmd/Ctrl+Enter）/Tab/方向键，避免误发未补全 @query。
         e.preventDefault();
         return;
       }
@@ -231,6 +238,7 @@ export function useComposerSubmit(opts: {
       !onStartSend &&
       !archived &&
       interactive &&
+      !queueHeld &&
       queue.length > 0 &&
       !promoteCooldown.isCooling() &&
       !sendCooldown.isCooling()

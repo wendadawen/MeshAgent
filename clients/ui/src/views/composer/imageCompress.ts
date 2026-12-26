@@ -73,11 +73,25 @@ export function canCompressImage(mime: string): boolean {
   return mime !== "image/gif" && typeof createImageBitmap === "function";
 }
 
-/** 必要时对静态大图执行异步压缩与等比缩放；任何环境不支持或压缩收益不足时无损回退原图。 */
+/** 校验文件能否被当前运行时真实解码为图片（仅在支持 createImageBitmap 的环境校验）。 */
+export async function verifyImageDecodable(file: Blob): Promise<boolean> {
+  if (typeof createImageBitmap !== "function") return true;
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(file);
+    return bitmap.width > 0 && bitmap.height > 0;
+  } catch {
+    return false;
+  } finally {
+    bitmap?.close();
+  }
+}
+
+/** 必要时对静态大图执行异步压缩与等比缩放；解码失败返回 null，其余情况无损回退原图。 */
 export async function compressImageIfNeeded(
   file: File,
   mime: string,
-): Promise<{ blob: Blob; mime: string }> {
+): Promise<{ blob: Blob; mime: string } | null> {
   if (!canCompressImage(mime) || file.size <= COMPRESS_MIN_BYTES) {
     return { blob: file, mime };
   }
@@ -85,8 +99,12 @@ export async function compressImageIfNeeded(
   let bitmap: ImageBitmap | null = null;
   try {
     bitmap = await createImageBitmap(file);
+  } catch {
+    return null;
+  }
+  try {
     const { width, height } = computeScaledSize(bitmap.width, bitmap.height);
-    if (width <= 0 || height <= 0) return { blob: file, mime };
+    if (width <= 0 || height <= 0) return null;
 
     // WebP 同时兼容透明通道与文字锐度，且被 Claude / Codex / Antigravity 三家全线支持。
     const webp = await encodeCanvasBlob(bitmap, width, height, "image/webp", WEBP_QUALITY);

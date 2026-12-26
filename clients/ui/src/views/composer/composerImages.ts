@@ -98,6 +98,7 @@ function insertClipboardTextAndImages(opts: {
   clipboardData: DataTransfer;
   target: HTMLTextAreaElement;
   onText: (value: string) => void;
+  onTextReplaced?: () => void;
   onFiles: (files: File[]) => void;
   preventDefault: () => void;
 }): void {
@@ -117,6 +118,7 @@ function insertClipboardTextAndImages(opts: {
     const nextCursor = start + plainText.length;
     target.setSelectionRange(nextCursor, nextCursor);
     opts.onText(nextVal);
+    opts.onTextReplaced?.();
   }
   opts.onFiles(files);
 }
@@ -125,12 +127,14 @@ function addComposerImages(opts: {
   sessionId: string;
   files: File[];
   allowImages: boolean;
+  getAllowImages: () => boolean;
   modelName: string;
 }): void {
-  const { sessionId, files, allowImages, modelName } = opts;
+  const { sessionId, files, allowImages, getAllowImages, modelName } = opts;
   const epoch = currentHubEpoch();
   const originHubId = useMesh.getState().hubId;
   const queueKey = `${originHubId ?? ""}:${sessionId}`;
+  const notify = (msg: string) => toast(msg, "alert");
   enqueueImageAdd(queueKey, async () => {
     const stillValid = () =>
       isHubEpoch(epoch) &&
@@ -142,13 +146,12 @@ function addComposerImages(opts: {
       (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
         x.info.kind === "ok" && Boolean(x.info.mime),
     );
-    const hasUnsupported = resolved.some((x) => x.info.kind === "unsupported");
-    if (hasUnsupported) {
-      toast("暂不支持该图片格式，仅支持 PNG/JPG/WebP/GIF", "alert");
+    if (resolved.some((x) => x.info.kind === "unsupported")) {
+      notify("暂不支持该图片格式，仅支持 PNG/JPG/WebP/GIF");
     }
     if (supported.length === 0) return;
-    if (!allowImages) {
-      toast(`${modelName} 不支持图片`, "alert");
+    if (!allowImages || !getAllowImages()) {
+      notify(`${modelName} 不支持图片`);
       return;
     }
     let emptyCount = 0;
@@ -159,8 +162,6 @@ function addComposerImages(opts: {
         emptyCount += 1;
         return false;
       }
-      // 可压缩原图先仅按 50 MB 防解码 OOM 拦截，压缩后再按实际字节做 10 MB / 20 MB 精确校验；
-      // 不可压缩格式（GIF 或无 createImageBitmap 环境）原图大小即最终大小，直接提前拦截省内存。
       if (canCompressImage(info.mime)) {
         if (file.size > MAX_RAW_IMAGE_BYTES) {
           rawExceeded = true;
@@ -174,19 +175,13 @@ function addComposerImages(opts: {
       }
       return true;
     });
-    if (emptyCount > 0) {
-      toast("图片文件为空，无法添加", "alert");
-    }
-    if (rawExceeded) {
-      toast("单张原图不能超过 50 MB", "alert");
-    }
-    if (singleExceeded) {
-      toast("单张图片不能超过 10 MB", "alert");
-    }
+    if (emptyCount > 0) notify("图片文件为空，无法添加");
+    if (rawExceeded) notify("单张原图不能超过 50 MB");
+    if (singleExceeded) notify("单张图片不能超过 10 MB");
     if (valid.length === 0) return;
     const existingImages = draftOf(sessionId).images;
     if (existingImages.length >= MAX_IMAGES) {
-      toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
+      notify(`一次最多 ${MAX_IMAGES} 张图片`);
       return;
     }
     const remainingSlots = MAX_IMAGES - existingImages.length;
@@ -200,25 +195,37 @@ function addComposerImages(opts: {
     let failedCount = 0;
     let duplicateCount = 0;
     let countOverflow = false;
+    const seenIncompMeta = new Set<string>();
     const candidates: typeof valid = [];
     for (const item of valid) {
-      if (!canCompressImage(item.info.mime)) {
-        if (preBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
-          totalExceeded = true;
-          continue;
+      // GIF 与同名同尺寸的不可压缩重复图推迟到指纹去重后再判 20 MB，避免重复 8 MB GIF 误报超限。
+      if (!canCompressImage(item.info.mime) && item.info.mime !== "image/gif") {
+        const metaKey = `${item.info.mime}:${item.file.size}:${item.file.name}:${item.file.lastModified}`;
+        if (!seenIncompMeta.has(metaKey)) {
+          if (preBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
+            totalExceeded = true;
+            continue;
+          }
+          seenIncompMeta.add(metaKey);
+          preBytes += item.file.size;
         }
-        preBytes += item.file.size;
       }
       candidates.push(item);
     }
+    let totalExceededToasted = false;
     if (totalExceeded) {
-      toast("图片总大小不能超过 20 MB", "alert");
+      totalExceededToasted = true;
+      notify("图片总大小不能超过 20 MB");
     }
     if (candidates.length === 0) return;
 
     // 按并发上限 2 分批解码并即时去重：混含重复图时继续顺延读取有效新图，一旦填满剩余槽位立即停止。
     for (let cursor = 0; cursor < candidates.length; cursor += 2) {
       if (!stillValid()) return;
+      if (!getAllowImages()) {
+        notify("已切换至不支持图片的模型，已取消添加图片");
+        return;
+      }
       if (added.length >= remainingSlots) {
         countOverflow = true;
         break;
@@ -262,15 +269,16 @@ function addComposerImages(opts: {
         added.push(img);
       }
     }
-    if (failedCount > 0) {
-      toast("部分图片读取失败，请重试", "alert");
+    if (!getAllowImages()) {
+      notify("已切换至不支持图片的模型，已取消添加图片");
+      return;
     }
-    if (postSingleExceeded && !singleExceeded) {
-      toast("单张图片不能超过 10 MB", "alert");
-    }
+    if (failedCount > 0) notify("部分图片读取失败或已损坏，请重试");
+    if (postSingleExceeded && !singleExceeded) notify("单张图片不能超过 10 MB");
     if (added.length === 0 || !stillValid()) {
-      if (duplicateCount > 0) toast(`已跳过 ${duplicateCount} 张重复图片`, "alert");
-      if (countOverflow) toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
+      if (duplicateCount > 0) notify(`已跳过 ${duplicateCount} 张重复图片`);
+      if (countOverflow) notify(`一次最多 ${MAX_IMAGES} 张图片`);
+      if (totalExceeded && !totalExceededToasted) notify("图片总大小不能超过 20 MB");
       return;
     }
     let latestOverflow = false;
@@ -305,14 +313,10 @@ function addComposerImages(opts: {
       return merged.length !== currentImages.length ? merged : currentImages;
     });
     const totalDup = duplicateCount + latestDup;
-    if (totalDup > 0) {
-      toast(`已跳过 ${totalDup} 张重复图片`, "alert");
-    }
-    if (countOverflow || latestCountOverflow) {
-      toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
-    }
-    if (latestOverflow && !totalExceeded) {
-      toast("图片总大小不能超过 20 MB", "alert");
+    if (totalDup > 0) notify(`已跳过 ${totalDup} 张重复图片`);
+    if (countOverflow || latestCountOverflow) notify(`一次最多 ${MAX_IMAGES} 张图片`);
+    if ((totalExceeded || latestOverflow) && !totalExceededToasted) {
+      notify("图片总大小不能超过 20 MB");
     }
   });
 }
@@ -333,6 +337,7 @@ export function useSingleImagePicker(
   const settleTimerRef = useRef<number | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const originRef = useRef<{ sid: string; hubId: string | null; epoch: number } | null>(null);
+  const invalidatedRef = useRef(false);
   const onPickRef = useRef(onPickFiles);
   onPickRef.current = onPickFiles;
   const scopeRef = useRef(scope);
@@ -360,6 +365,7 @@ export function useSingleImagePicker(
   useEffect(() => release, [release]);
 
   useEffect(() => {
+    if (busyRef.current) invalidatedRef.current = true;
     release();
     if (inputRef.current) inputRef.current.value = "";
   }, [scope?.sid, scope?.hubId, scope?.archived, inputRef, release]);
@@ -367,6 +373,7 @@ export function useSingleImagePicker(
   const openPicker = useCallback(() => {
     const el = inputRef.current;
     if (busyRef.current || !el || scopeRef.current?.archived) return;
+    invalidatedRef.current = false;
     busyRef.current = true;
     sawBackgroundRef.current = false;
     if (scopeRef.current) {
@@ -421,11 +428,12 @@ export function useSingleImagePicker(
     (e: ChangeEvent<HTMLInputElement>) => {
       const origin = originRef.current;
       const cur = scopeRef.current;
+      const wasInvalidated = invalidatedRef.current;
+      invalidatedRef.current = false;
       release();
       const files = Array.from(e.target.files ?? []);
       e.target.value = "";
-      if (files.length === 0) return;
-      if (cur?.archived) return;
+      if (wasInvalidated || files.length === 0 || cur?.archived) return;
       if (origin && cur) {
         if (
           origin.sid !== cur.sid ||
@@ -456,6 +464,7 @@ export function useComposerAttachments(opts: {
   textRef: RefObject<string>;
   flushText: (sid: string, value: string, hubId: string | null) => void;
   commitLocalText: (value: string, immediate?: boolean) => void;
+  onTextReplaced?: () => void;
 }) {
   const {
     sid,
@@ -468,8 +477,11 @@ export function useComposerAttachments(opts: {
     textRef,
     flushText,
     commitLocalText,
+    onTextReplaced,
   } = opts;
   const [dropping, setDropping] = useState(false);
+  const imagesOkRef = useRef(imagesOk);
+  imagesOkRef.current = imagesOk;
 
   // 拖拽取消（如按 Escape 或失焦切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
   useEffect(() => {
@@ -501,6 +513,7 @@ export function useComposerAttachments(opts: {
       sessionId: sid,
       files,
       allowImages: imagesOk,
+      getAllowImages: () => imagesOkRef.current,
       modelName,
     });
   };
@@ -516,6 +529,7 @@ export function useComposerAttachments(opts: {
       clipboardData: e.clipboardData,
       target: inputRef.current ?? e.currentTarget,
       onText: (v) => commitLocalText(v, true),
+      onTextReplaced,
       onFiles: addImages,
       preventDefault: () => e.preventDefault(),
     });
@@ -545,7 +559,19 @@ export function useComposerAttachments(opts: {
       insertToComposer(sid, draggedMention);
       return;
     }
-    addImages(Array.from(e.dataTransfer.files));
+    const items = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+    const files: File[] = [];
+    if (items.length > 0 && items.some((it) => typeof it.webkitGetAsEntry === "function")) {
+      for (const it of items) {
+        if (it.kind !== "file") continue;
+        if (it.webkitGetAsEntry?.()?.isDirectory) continue;
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    } else {
+      files.push(...Array.from(e.dataTransfer.files));
+    }
+    if (files.length > 0) addImages(files);
   };
 
   const removeImage = useCallback(

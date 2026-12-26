@@ -42,7 +42,7 @@ export function ModelMenu({
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const offlineLock = !onChoose && !connected;
+  const offlineLock = !connected;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const [query, setQuery] = useState("");
@@ -77,20 +77,31 @@ export function ModelMenu({
   const tabRefs = useRef<Map<ProviderKind, HTMLButtonElement>>(new Map());
   const availableProviders = useMemo(() => providers.filter((p) => p.available), [providers]);
   const showAgentTabs = availableProviders.length > 1;
-  const isProviderDisabled = (p: (typeof providers)[number]) =>
-    submitting ||
-    (p.models.length > 0 &&
-      !filterVisibleModels(p.models, undefined, {
+  const isProviderDisabled = (p: (typeof providers)[number]) => {
+    if (submitting || offlineLock) return true;
+    if (p.kind === session.provider) return false;
+    return (
+      filterVisibleModels(p.models, undefined, {
         hiddenIds: modelPrefs.hidden_models?.[p.kind],
         pinnedIds: modelPrefs.pinned_models?.[p.kind],
-      }).length &&
-      p.kind !== session.provider);
+      }).length === 0
+    );
+  };
   const draftProviderInfo = draft
     ? availableProviders.find((entry) => entry.kind === draft.provider)
     : undefined;
   const draftProviderAvailable = Boolean(
     draftProviderInfo && !isProviderDisabled(draftProviderInfo),
   );
+
+  // 跨厂商草稿期间若目标模型被服务端下线且厂商仍可用，自动回退至该厂商可用默认模型。
+  useEffect(() => {
+    if (!draft || !draftProviderInfo || current) return;
+    if (models.length === 0) return;
+    const { selection, model: fallback } = resolveProviderModel(draftProviderInfo, models, draft);
+    if (!fallback) return;
+    setDraft({ provider: draft.provider, ...selection });
+  }, [draft, draftProviderInfo, current, models]);
 
   const update = (change: Partial<Selection>) => {
     if (submittingRef.current || submitting || offlineLock) return;
@@ -117,6 +128,7 @@ export function ModelMenu({
   };
 
   const chooseAgent = (provider: ProviderKind) => {
+    if (submittingRef.current || submitting || offlineLock) return;
     setQuery("");
     if (provider === choice.provider) return;
     if (provider === session.provider) {
@@ -136,6 +148,7 @@ export function ModelMenu({
   };
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (offlineLock) return;
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") {
       return;
     }
@@ -393,13 +406,15 @@ export function ModelMenu({
               ? "离线不可切换"
               : !draftProviderAvailable
                 ? "厂商不可用"
-                : busy
-                  ? "空闲后可切换"
-                  : submitting
-                    ? "切换中…"
-                    : onChoose
-                      ? "使用此模型"
-                      : "确认切换"}
+                : !current
+                  ? "模型已下线"
+                  : busy
+                    ? "空闲后可切换"
+                    : submitting
+                      ? "切换中…"
+                      : onChoose
+                        ? "使用此模型"
+                        : "确认切换"}
           </Button>
         ) : busy ? (
           <span>下一轮生效</span>

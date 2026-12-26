@@ -59,6 +59,7 @@ export const QueueTray = memo(function QueueTray(props: {
   const ime = useCompositionGuard();
 
   useEffect(() => {
+    savingIdRef.current = null;
     setEditingId(null);
     setDraftText("");
     setSavingId(null);
@@ -163,6 +164,7 @@ export const QueueTray = memo(function QueueTray(props: {
   };
 
   const cancelEdit = () => {
+    savingIdRef.current = null;
     setEditingId(null);
     setDraftText("");
     setSavingId(null);
@@ -178,6 +180,8 @@ export const QueueTray = memo(function QueueTray(props: {
     }
     const expectedSid = sessionId;
     const expectedEditId = item.id;
+    // 同步武装 ref 守卫，防止同 tick 双击保存并发触发两次 onEdit。
+    savingIdRef.current = expectedEditId;
     setSavingId(expectedEditId);
     try {
       const ok = await onEdit(item.id, trimmed);
@@ -190,12 +194,11 @@ export const QueueTray = memo(function QueueTray(props: {
       }
       if (ok) cancelEdit();
     } finally {
-      if (
-        mountedRef.current &&
-        sessionIdRef.current === expectedSid &&
-        savingIdRef.current === expectedEditId
-      ) {
-        setSavingId(null);
+      if (savingIdRef.current === expectedEditId) {
+        savingIdRef.current = null;
+      }
+      if (mountedRef.current && sessionIdRef.current === expectedSid) {
+        setSavingId((prev) => (prev === expectedEditId ? null : prev));
       }
     }
   };
@@ -242,11 +245,18 @@ export const QueueTray = memo(function QueueTray(props: {
               <button
                 type="button"
                 className={styles.mobileToggle}
-                aria-expanded={mobileExpanded}
-                onClick={() => setMobileExpanded((v) => !v)}
+                aria-expanded={!collapseMobile}
+                disabled={saving && mobileExpanded}
+                onClick={() => {
+                  if (mobileExpanded && editingId !== null) {
+                    if (savingIdRef.current !== null) return;
+                    cancelEdit();
+                  }
+                  setMobileExpanded((v) => !v);
+                }}
               >
-                {mobileExpanded ? "收起" : "展开"}
-                <Icon name={mobileExpanded ? "chevD" : "chevR"} size={12} />
+                {!collapseMobile ? "收起" : "展开"}
+                <Icon name={!collapseMobile ? "chevD" : "chevR"} size={12} />
               </button>
             ) : null}
           </span>
@@ -288,6 +298,7 @@ export const QueueTray = memo(function QueueTray(props: {
                       void commitEdit(item);
                     } else if (e.key === "Escape") {
                       e.preventDefault();
+                      e.stopPropagation();
                       cancelEdit();
                     }
                   }}
