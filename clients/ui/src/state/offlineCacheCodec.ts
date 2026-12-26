@@ -226,14 +226,135 @@ export function compactTimelineForCache(timeline: Timeline): Timeline | null {
   return null;
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === "string";
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+const isNullOrStr = (v: unknown) => v === null || v === undefined || isStr(v);
+const isNullOrFiniteNum = (v: unknown) => v === null || v === undefined || isFiniteNum(v);
+
+const TURN_STATES = new Set(["live", "done", "stopped", "error"]);
+
+function isValidImage(v: unknown): boolean {
+  return isRecord(v) && isStr(v.name) && isStr(v.mime_type) && isStr(v.data_base64);
+}
+
+function isValidImages(v: unknown): boolean {
+  return Array.isArray(v) && v.every(isValidImage);
+}
+
+function isValidSessionItem(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    isStr(v.id) &&
+    v.id.length > 0 &&
+    isStr(v.title) &&
+    isStr(v.provider) &&
+    isStr(v.status) &&
+    isBool(v.archived) &&
+    isBool(v.unread) &&
+    isFiniteNum(v.created_at) &&
+    isFiniteNum(v.updated_at) &&
+    isNullOrStr(v.parent_id) &&
+    isNullOrFiniteNum(v.pinned_at)
+  );
+}
+
+function isValidPart(v: unknown): boolean {
+  if (!isRecord(v) || !isStr(v.id) || !isStr(v.kind)) return false;
+  switch (v.kind) {
+    case "text":
+      return isStr(v.text);
+    case "think":
+      return isStr(v.text) && isFiniteNum(v.ts);
+    case "steer":
+      return isStr(v.text) && isFiniteNum(v.ts) && isValidImages(v.images);
+    case "tool":
+      return (
+        isStr(v.name) &&
+        isStr(v.input) &&
+        (v.output === null || isStr(v.output)) &&
+        (v.ok === null || isBool(v.ok)) &&
+        isFiniteNum(v.startedAt) &&
+        (v.durationMs === null || isFiniteNum(v.durationMs))
+      );
+    case "approval":
+      return (
+        isFiniteNum(v.ts) &&
+        isStr(v.tool) &&
+        isStr(v.command) &&
+        (v.reason === null || isStr(v.reason)) &&
+        isBool(v.cancelled)
+      );
+    case "question":
+      return (
+        isFiniteNum(v.ts) &&
+        Array.isArray(v.items) &&
+        v.items.every(isRecord) &&
+        isBool(v.deferred) &&
+        (v.answer === null || isStr(v.answer)) &&
+        isBool(v.cancelled)
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidStreamSample(v: unknown): boolean {
+  return isRecord(v) && isFiniteNum(v.ts) && isFiniteNum(v.tokens);
+}
+
+function isValidEntry(v: unknown): boolean {
+  if (!isRecord(v) || !isStr(v.key) || !isFiniteNum(v.ts) || !isStr(v.kind)) return false;
+  switch (v.kind) {
+    case "user":
+      return isStr(v.text) && isValidImages(v.images);
+    case "note":
+      return isStr(v.text);
+    case "error":
+      return isRecord(v.error) && isStr(v.error.code) && isStr(v.error.detail);
+    case "turn":
+      return (
+        isStr(v.state) &&
+        TURN_STATES.has(v.state) &&
+        Array.isArray(v.parts) &&
+        v.parts.every(isValidPart) &&
+        Array.isArray(v.streamSamples) &&
+        v.streamSamples.every(isValidStreamSample) &&
+        (v.lastStreamAt === null || isFiniteNum(v.lastStreamAt)) &&
+        isFiniteNum(v.durationMs) &&
+        isFiniteNum(v.waitMs) &&
+        isFiniteNum(v.genMs) &&
+        isFiniteNum(v.genEstTokens) &&
+        (v.retry === null ||
+          (isRecord(v.retry) && isStr(v.retry.text) && isValidImages(v.retry.images)))
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidUsage(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    isFiniteNum(v.input_tokens) &&
+    isFiniteNum(v.output_tokens) &&
+    isFiniteNum(v.total_tokens) &&
+    isFiniteNum(v.cache_read_tokens) &&
+    isFiniteNum(v.cache_creation_tokens)
+  );
+}
+
 export function isValidShellSnapshot(raw: unknown, hubId: string): raw is HubShellSnapshot {
-  const r = raw && typeof raw === "object" ? (raw as Partial<HubShellSnapshot>) : null;
-  return Boolean(
-    r &&
-    r.schemaVersion === CACHE_SCHEMA_VERSION &&
-    r.hubId === hubId &&
-    Array.isArray(r.sessions) &&
-    typeof r.updatedAt === "number",
+  if (!isRecord(raw)) return false;
+  return (
+    raw.schemaVersion === CACHE_SCHEMA_VERSION &&
+    raw.hubId === hubId &&
+    isFiniteNum(raw.updatedAt) &&
+    (raw.lastActiveId === null || isStr(raw.lastActiveId)) &&
+    Array.isArray(raw.sessions) &&
+    raw.sessions.every(isValidSessionItem)
   );
 }
 
@@ -242,15 +363,39 @@ export function isValidTimelineSnapshot(
   hubId: string,
   sessionId: string,
 ): raw is TimelineSnapshot {
-  const r = raw && typeof raw === "object" ? (raw as Partial<TimelineSnapshot>) : null;
-  return Boolean(
-    r &&
-    r.schemaVersion === CACHE_SCHEMA_VERSION &&
-    r.hubId === hubId &&
-    r.sessionId === sessionId &&
-    typeof r.updatedAt === "number" &&
-    r.timeline &&
-    typeof r.timeline === "object" &&
-    Array.isArray(r.timeline.entries),
+  if (!isRecord(raw)) return false;
+  if (
+    raw.schemaVersion !== CACHE_SCHEMA_VERSION ||
+    raw.hubId !== hubId ||
+    raw.sessionId !== sessionId ||
+    !isFiniteNum(raw.updatedAt) ||
+    !isRecord(raw.timeline)
+  ) {
+    return false;
+  }
+  const tl = raw.timeline;
+  return (
+    Array.isArray(tl.entries) &&
+    tl.entries.every(isValidEntry) &&
+    Array.isArray(tl.contextHistory) &&
+    tl.contextHistory.every(isRecord) &&
+    isFiniteNum(tl.lastSeq) &&
+    isFiniteNum(tl.contextPeak) &&
+    isFiniteNum(tl.contextCompactions) &&
+    isFiniteNum(tl.turnCount) &&
+    isFiniteNum(tl.statsSeq) &&
+    (tl.firstSeq === null || isFiniteNum(tl.firstSeq)) &&
+    (tl.open === null || isFiniteNum(tl.open)) &&
+    (tl.context === null || isFiniteNum(tl.context)) &&
+    isBool(tl.loaded) &&
+    isBool(tl.hasMore) &&
+    isBool(tl.loadingMore) &&
+    isBool(tl.loadEarlierFailed) &&
+    isBool(tl.userPending) &&
+    isBool(tl.hasUsage) &&
+    isBool(tl.statsAuthoritative) &&
+    isValidUsage(tl.totalUsage) &&
+    (tl.lastUser === null ||
+      (isRecord(tl.lastUser) && isStr(tl.lastUser.text) && isValidImages(tl.lastUser.images)))
   );
 }
