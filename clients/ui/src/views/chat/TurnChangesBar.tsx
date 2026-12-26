@@ -1,6 +1,6 @@
 // 回合变更文件汇总卡片：完整提取 Claude / Codex / Antigravity 本轮编辑的全部文件与增删统计，点击直达工作区 Diff 审阅页。
 
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { parseUnifiedDiff, type DiffFileBlock } from "../../components/diffParser";
 import { Icon } from "../../components/Icon";
 import {
@@ -12,7 +12,7 @@ import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
-import { releaseChatStick } from "./chatScrollInput";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./TurnChangesBar.module.css";
 
 const EDIT_TOOL_RE =
@@ -254,6 +254,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
   const sessionCwd = useMesh((s) => sessionById(s.sessions, sessionId)?.cwd ?? null);
   const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
 
   if (summary.files.length === 0) return null;
@@ -261,13 +262,14 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   const commitShort = gitHeadSha ? gitHeadSha.slice(0, 7) : null;
 
   return (
-    <div className={styles.wrap} data-turn-changes>
+    <div ref={wrapRef} className={styles.wrap} data-turn-changes>
       <button
         type="button"
         className={styles.head}
         aria-expanded={open}
         onClick={(e) => {
-          if (!open) releaseChatStick(e.currentTarget);
+          if (open) anchorChatCollapse(e.currentTarget, wrapRef.current);
+          else releaseChatStick(e.currentTarget, wrapRef.current);
           setOpen((v) => !v);
         }}
       >

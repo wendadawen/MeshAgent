@@ -64,6 +64,10 @@ export function SessionList(props: {
   const online = useMesh(isInteractive);
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
+  const effectiveActiveId = useMemo(() => {
+    if (!activeId) return null;
+    return sessionById(sessions, activeId)?.parent_id ?? activeId;
+  }, [activeId, sessions]);
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -76,6 +80,7 @@ export function SessionList(props: {
   const checkSeqRef = useRef(0);
   const shiftGuardRef = useRef(createSidebarShiftGuard());
   const userLayoutChangeRef = useRef(false);
+  const lastScrolledActiveRef = useRef<string | null>(null);
   const { armed, trigger, disarm } = useConfirmAction();
 
   useEffect(() => {
@@ -84,6 +89,7 @@ export function SessionList(props: {
     setCheckingArchive(false);
     setPendingArchive(null);
     shiftGuardRef.current.reset();
+    lastScrolledActiveRef.current = null;
     disarm();
   }, [hubId, disarm]);
 
@@ -270,7 +276,7 @@ export function SessionList(props: {
       <SessionRow
         key={s.id}
         session={s}
-        active={!props.narrow && s.id === activeId}
+        active={!props.narrow && s.id === effectiveActiveId}
         unread={s.unread}
         pinned={s.pinned_at !== null}
         runStartedAt={runStartedAt[s.id] ?? null}
@@ -310,6 +316,33 @@ export function SessionList(props: {
 
   const trimmedQuery = props.query.trim();
   const q = trimmedQuery.toLowerCase();
+
+  // 通过快捷键/通知/待处理切换会话时，自动展开所属项目分组并将高亮行在侧栏内最小入屏。
+  useEffect(() => {
+    if (!effectiveActiveId || q) {
+      if (!effectiveActiveId) lastScrolledActiveRef.current = null;
+      return;
+    }
+    if (lastScrolledActiveRef.current === effectiveActiveId) return;
+    const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
+    if (ownerGroup && closed[ownerGroup.key]) {
+      markUserLayoutChange();
+      setClosed((m) => (m[ownerGroup.key] ? { ...m, [ownerGroup.key]: false } : m));
+      return;
+    }
+    const esc =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(effectiveActiveId)
+        : effectiveActiveId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const selector = `[data-session-id="${esc}"]`;
+    const root = scrollRef.current;
+    const target = root
+      ? root.querySelector<HTMLElement>(selector)
+      : document.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    lastScrolledActiveRef.current = effectiveActiveId;
+    target.scrollIntoView?.({ block: "nearest" });
+  }, [effectiveActiveId, q, closed, groups, pins, scrollRef, markUserLayoutChange]);
   const hits = useMemo(() => (q ? searchMainSessions(sessions, q) : []), [q, sessions]);
   const {
     hits: ftsHits,
@@ -390,7 +423,7 @@ export function SessionList(props: {
           online={online}
           checkingArchive={checkingArchive}
           armed={armed === g.key}
-          activeId={activeId}
+          activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}
           busyCollabParents={busyCollabParents}
           onToggleClosed={handleToggleClosed}

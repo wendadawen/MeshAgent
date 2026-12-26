@@ -1,6 +1,15 @@
 // 纯展示结构化 Diff 视图：旧/新双栏行号、按文件折叠与统计、可选行引用回调；单文件与多文件超 200 行均自动虚拟滚动。
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import { useFontScale } from "./asyncHooks";
 import {
   DiffFileHeader,
@@ -26,6 +35,24 @@ const OVERSCAN_LINES = 40;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
 const HEADER_ROW_H = 32;
+/** 纯展示层通过 DOM 冒泡通知上层对话滚动容器，避免引入 views/state 反向依赖。 */
+const RELEASE_STICK_EVENT = "mesh:release-stick";
+const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
+
+function dispatchScrollHint(
+  type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
+  trigger: EventTarget | null,
+  container?: HTMLElement | null,
+) {
+  if (trigger instanceof HTMLElement) {
+    trigger.dispatchEvent(
+      new CustomEvent(type, {
+        bubbles: true,
+        detail: { trigger, container: container ?? null },
+      }),
+    );
+  }
+}
 
 type FlatDiffRow =
   | { kind: "header"; key: string; block: DiffFileBlock }
@@ -74,29 +101,64 @@ export const DiffLines = memo(function DiffLines(props: {
   const hasBlocks = blocks.length > 0;
   const showFileHeaders = collapsibleFiles && hasStructuredHeaders(blocks);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
+  const collapsedRef = useRef(collapsedMap);
+  collapsedRef.current = collapsedMap;
 
   useEffect(() => {
     setCollapsedMap({});
   }, [blocks]);
 
-  const toggleFile = useCallback((key: string) => {
-    setCollapsedMap((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  const toggleFile = useCallback(
+    (key: string) => {
+      const wasCollapsed = Boolean(collapsedRef.current[key]);
+      const root = rootRef.current;
+      const block = blocks.find((b) => b.key === key);
+      const section =
+        root && block
+          ? (Array.from(root.querySelectorAll<HTMLElement>("[data-diff-file]")).find(
+              (el) => el.dataset.diffFile === block.path,
+            ) ?? root)
+          : root;
+      const trigger =
+        (document.activeElement instanceof HTMLElement && root?.contains(document.activeElement)
+          ? document.activeElement
+          : section?.querySelector<HTMLElement>("button")) ??
+        section ??
+        root;
+      if (trigger) {
+        dispatchScrollHint(
+          wasCollapsed ? RELEASE_STICK_EVENT : ANCHOR_COLLAPSE_EVENT,
+          trigger,
+          section,
+        );
+      }
+      setCollapsedMap((prev) => ({ ...prev, [key]: !prev[key] }));
+    },
+    [blocks],
+  );
 
   const allCollapsed = useMemo(
     () => blocks.length > 0 && blocks.every((b) => Boolean(collapsedMap[b.key])),
     [blocks, collapsedMap],
   );
 
-  const toggleAll = useCallback(() => {
-    if (allCollapsed) {
-      setCollapsedMap({});
-      return;
-    }
-    const next: Record<string, boolean> = {};
-    for (const b of blocks) next[b.key] = true;
-    setCollapsedMap(next);
-  }, [allCollapsed, blocks]);
+  const toggleAll = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      dispatchScrollHint(
+        allCollapsed ? RELEASE_STICK_EVENT : ANCHOR_COLLAPSE_EVENT,
+        e.currentTarget,
+        rootRef.current,
+      );
+      if (allCollapsed) {
+        setCollapsedMap({});
+        return;
+      }
+      const next: Record<string, boolean> = {};
+      for (const b of blocks) next[b.key] = true;
+      setCollapsedMap(next);
+    },
+    [allCollapsed, blocks],
+  );
 
   // 按未折叠总行数决定是否启用统一虚拟化布局，避免折叠跨越 200 行阈值时容器结构突变。
   const totalUncollapsedRows = useMemo(

@@ -171,18 +171,27 @@ export const TopBar = memo(
       ) {
         return;
       }
-      if (s.notificationTarget) clearNotificationTarget();
+      if (
+        s.notificationTarget &&
+        (s.notificationTarget.sessionId !== session.id || Boolean(s.timelines[session.id]?.loaded))
+      ) {
+        clearNotificationTarget();
+      }
       void markSessionRead(session.id);
     }, [session.id, props.narrow]);
+
+    const parentBackTitle = parent ? `返回主会话：${titleOf(parent)}` : "返回主会话";
 
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
           <IconButton
-            title="返回"
+            title={session.parent_id ? parentBackTitle : "返回"}
+            aria-label={session.parent_id ? "返回主会话" : "返回"}
             onClick={() => {
               markVisibleRead();
-              setNarrowView("list");
+              if (session.parent_id) selectSession(session.parent_id);
+              else setNarrowView("list");
             }}
           >
             <Icon name="back" />
@@ -223,11 +232,11 @@ export const TopBar = memo(
         </div>
 
         <div className={styles.right}>
-          {session.parent_id ? (
+          {!props.narrow && session.parent_id ? (
             <button
               type="button"
               className={styles.ctx}
-              title={parent ? `返回主会话：${titleOf(parent)}` : "返回主会话"}
+              title={parentBackTitle}
               aria-label="返回主会话"
               onClick={() => {
                 markVisibleRead();
@@ -235,7 +244,7 @@ export const TopBar = memo(
               }}
             >
               <Icon name="back" size={12} />
-              <span>{props.narrow ? "主会话" : "返回主会话"}</span>
+              <span>返回主会话</span>
             </button>
           ) : null}
 

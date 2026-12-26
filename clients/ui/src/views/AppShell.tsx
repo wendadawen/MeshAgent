@@ -10,6 +10,7 @@ import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
 import { SIZE, usePrefs } from "../state/prefs";
 import { isInteractive } from "../state/reconnectGrace";
+import { sessionById } from "../state/sessionIndex";
 import { dismissToast, useMesh } from "../state/store";
 import {
   getNextTriageSession,
@@ -103,6 +104,11 @@ export function AppShell() {
         return true;
       }
       if (isNarrow && s.narrowView === "chat") {
+        const cur = s.activeId ? sessionById(s.sessions, s.activeId) : undefined;
+        if (cur?.parent_id && sessionById(s.sessions, cur.parent_id)) {
+          selectSession(cur.parent_id);
+          return true;
+        }
         setNarrowView("list");
         return true;
       }

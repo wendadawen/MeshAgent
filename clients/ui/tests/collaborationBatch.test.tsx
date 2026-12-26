@@ -14,10 +14,22 @@ import {
 } from "../src/state/collabModel";
 import * as connection from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
+import { ChatSearchBar, findMatchingEntries } from "../src/views/chat/ChatSearchBar";
 import { ChatView } from "../src/views/chat/ChatView";
+import { clearCollabViewMemory } from "../src/views/chat/Collaboration";
+import { Flow } from "../src/views/chat/Flow";
+import { TurnFooter } from "../src/views/chat/TurnFooter";
+import { TurnView } from "../src/views/chat/TurnView";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { stubMatchMedia } from "./fixtures/stubs";
-import { testApprovalEvent, testEnvelope } from "./fixtures/domain";
+import {
+  deferred,
+  testApprovalEvent,
+  testEnvelope,
+  testSession,
+  testTimeline,
+  testTurn,
+} from "./fixtures/domain";
 
 function makeTurn(
   childId: string,
@@ -45,11 +57,13 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
   let stopBoot: (() => void) | null = null;
 
   beforeEach(() => {
+    clearCollabViewMemory();
     stubMatchMedia(false);
   });
 
   afterEach(() => {
     cleanup();
+    clearCollabViewMemory();
     stopBoot?.();
     stopBoot = null;
     vi.restoreAllMocks();
@@ -348,5 +362,191 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     const backBtn = await screen.findByRole("button", { name: "返回主会话" });
     fireEvent.click(backBtn);
     await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
+  });
+
+  it("协作面板 LRU 记忆在主子会话往返后恢复展开态、历史区、展开子项与滚位，且异步拉取后未手滚则再次露出", async () => {
+    useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
+    const bridge = createCollabMockBridge("collaboration");
+    const turnGate = deferred<{ type: "collab_turn_events"; has_more: boolean; events: [] }>();
+    const rawInvoke = bridge.invoke.bind(bridge);
+    vi.spyOn(bridge, "invoke").mockImplementation((hubId, cmd) => {
+      if (cmd.type === "get_collab_turn_events") return turnGate.promise;
+      return rawInvoke(hubId, cmd);
+    });
+    stopBoot = connection.startConnection(bridge);
+    await waitFor(() => {
+      expect(useMesh.getState().sessions.some((s) => s.id === COLLAB_PARENT_ID)).toBe(true);
+    });
+    await act(async () => {
+      useMesh.setState({ activeId: COLLAB_PARENT_ID, mode: "chat", narrowView: "chat" });
+      await ensureLoaded(COLLAB_PARENT_ID);
+    });
+
+    const releaseEvents: CustomEvent<{
+      trigger: HTMLElement | null;
+      container: HTMLElement | null;
+    }>[] = [];
+    const onRelease = (e: Event) => {
+      releaseEvents.push(
+        e as CustomEvent<{ trigger: HTMLElement | null; container: HTMLElement | null }>,
+      );
+    };
+    window.addEventListener("mesh:release-stick", onRelease);
+    try {
+      const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+      const collabRegion = screen.getByRole("region", { name: "协作会话" });
+      fireEvent.click(within(collabRegion).getByRole("button", { name: /协作/ }));
+      fireEvent.click(within(collabRegion).getByRole("button", { name: /历史协作/ }));
+      const row = view.container.querySelector('[data-collab-child="s-collab-1"]') as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: /协议核对/ }));
+      fireEvent.click(within(row).getByRole("button", { name: /第 1 轮/ }));
+      const countBeforeAsync = releaseEvents.length;
+      expect(releaseEvents.at(-1)?.detail.container).toBeTruthy();
+
+      // 异步拉取完成撑高后，未手动滚走会再触发一次入屏露出。
+      await act(async () => {
+        turnGate.resolve({ type: "collab_turn_events", has_more: false, events: [] });
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(releaseEvents.length).toBeGreaterThan(countBeforeAsync));
+
+      const scrollBody = view.container.querySelector('[class*="scrollBody"]') as HTMLElement;
+      scrollBody.scrollTop = 128;
+      fireEvent.scroll(scrollBody);
+
+      // 切入子会话再返回主会话，协作面板展开态、已展开子项与滚动位置原样恢复。
+      fireEvent.click(within(row).getByRole("button", { name: "打开协作完整对话" }));
+      await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
+      fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
+      await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
+      const restoredRow = view.container.querySelector(
+        '[data-collab-child="s-collab-1"]',
+      ) as HTMLElement;
+      expect(within(restoredRow).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
+      const restoredBody = view.container.querySelector('[class*="scrollBody"]') as HTMLElement;
+      expect(restoredBody.scrollTop).toBe(128);
+    } finally {
+      window.removeEventListener("mesh:release-stick", onRelease);
+    }
+  });
+
+  it("TurnView live->done 不瞬间折叠、TurnFooter 标记 data-turn-error 且 details 收起不误触发、搜索精准展开与 Flow 顶部稳态", async () => {
+    const liveTurn = testTurn({
+      key: "turn-live",
+      turnId: "turn-live",
+      state: "live",
+      parts: [
+        { id: "th-1", kind: "think", text: "推理步骤 alpha", ts: 1000 },
+        {
+          id: "tl-1",
+          kind: "tool",
+          name: "bash",
+          input: "echo beta",
+          output: "beta-output",
+          ok: true,
+          startedAt: 1001,
+          durationMs: 10,
+        },
+        { id: "tx-1", kind: "text", text: "最终答复 gamma" },
+      ],
+    });
+    const doneSameTurn = {
+      ...liveTurn,
+      state: "done" as const,
+      finishedAt: 2000,
+      durationMs: 1000,
+    };
+    const view = render(<TurnView sessionId="s1" turn={liveTurn} isLast isChild={false} />);
+    view.rerender(<TurnView sessionId="s1" turn={doneSameTurn} isLast isChild={false} />);
+    // live -> done 保持步骤展开并显示「收起执行过程」供手动收起。
+    expect(screen.getByRole("button", { name: /收起执行过程/ })).toBeTruthy();
+    view.unmount();
+
+    // 历史加载的 done 回合默认折叠，仅当 activeSearchPartId 命中时自动展开对应部件并标记 data-search-part-hit。
+    const matches = findMatchingEntries([doneSameTurn], "beta");
+    expect(matches).toEqual([{ entryKey: "turn-live", partId: "tl-1" }]);
+    const histView = render(<TurnView sessionId="s1" turn={doneSameTurn} isLast isChild={false} />);
+    expect(screen.getByRole("button", { name: /查看执行过程/ })).toBeTruthy();
+    expect(histView.container.querySelector("[data-search-part-hit]")).toBeNull();
+    histView.rerender(
+      <TurnView
+        sessionId="s1"
+        turn={doneSameTurn}
+        isLast
+        isChild={false}
+        activeSearchPartId="tl-1"
+      />,
+    );
+    const hitNode = histView.container.querySelector("[data-search-part-hit]");
+    expect(hitNode).toBeTruthy();
+    expect(hitNode?.textContent).toContain("beta-output");
+    histView.unmount();
+
+    // TurnFooter 失败区挂 data-turn-error，且 details 仅在 open=true 时触发 mesh:release-stick。
+    const errTurn = testTurn({
+      key: "turn-err",
+      state: "error",
+      parts: [],
+      finishedAt: 2000,
+      durationMs: 500,
+      error: { code: "agent_connection", detail: "socket closed" },
+    });
+    const releaseSpy = vi.fn();
+    window.addEventListener("mesh:release-stick", releaseSpy);
+    try {
+      const foot = render(<TurnFooter sessionId="s1" turn={errTurn} isLast />);
+      expect(foot.container.querySelector("[data-turn-error]")).toBeTruthy();
+      const details = foot.container.querySelector("details") as HTMLDetailsElement;
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      details.open = false;
+      fireEvent(details, new Event("toggle"));
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      foot.unmount();
+    } finally {
+      window.removeEventListener("mesh:release-stick", releaseSpy);
+    }
+
+    // Flow 最早一页加载完保留 .moreWrap 轻量提示防顶部突跳；ChatView 未加载完时偶发点击不提前清除 notificationTarget。
+    const session: Session = testSession({
+      id: "s-flow",
+      title: "主会话",
+      model: "gpt-5",
+      cwd: "/tmp/repo",
+      permission: "auto",
+    });
+    const flowView = render(
+      <Flow
+        session={session}
+        entries={[doneSameTurn]}
+        loaded
+        hasMore={false}
+        loadingMore={false}
+        range={{ start: 0, end: 0, topPx: 0, bottomPx: 0 }}
+        topSpacerRef={{ current: null }}
+        bottomSpacerRef={{ current: null }}
+      />,
+    );
+    expect(flowView.container.querySelector("[data-flow-origin]")).toBeTruthy();
+    flowView.unmount();
+
+    useMesh.setState({
+      hubId: MOCK_HUB_ID,
+      sessions: [session],
+      activeId: session.id,
+      timelines: { [session.id]: { ...testTimeline([]), loaded: false } },
+      notificationTarget: {
+        id: 77,
+        hubId: MOCK_HUB_ID,
+        sessionId: session.id,
+        kind: "done",
+        turnId: "turn-live",
+      },
+    });
+    const chat = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    fireEvent.pointerDown(chat.container.firstElementChild as HTMLElement);
+    expect(useMesh.getState().notificationTarget?.id).toBe(77);
+    expect(ChatSearchBar).toBeTruthy();
   });
 });

@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,7 +27,10 @@ import {
   pendingItemToDocked,
   type DockedDecisionItem,
 } from "./decisionDockModel";
+import { forgetScrollPosition } from "./scrollMemory";
 import styles from "./DecisionDock.module.css";
+
+let sourceTargetSeq = 1_000_000;
 
 const DockedQuestionItem = memo(function DockedQuestionItem(props: {
   hubId: string | null;
@@ -313,9 +317,19 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   const [collapsed, setCollapsed] = useState(false);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const seenKeysRef = useRef<Set<string>>(new Set());
+  const itemsRef = useRef<DockedDecisionItem[]>(items);
+  itemsRef.current = items;
+  const pendingFocusReqRef = useRef<string | null>(null);
   const baseId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const altKeyLabel = capabilities().platform === "macos" ? "⌥" : "Alt+";
+  const notificationTarget = useMesh((s) =>
+    s.notificationTarget && s.notificationTarget.hubId === s.hubId ? s.notificationTarget : null,
+  );
+
+  useEffect(() => {
+    pendingFocusReqRef.current = null;
+  }, [hubId, session.id]);
 
   // 出现新的待决请求时自动展开停靠区，避免用户错过新审批/新提问。
   useEffect(() => {
@@ -328,6 +342,68 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     seenKeysRef.current = nextSeen;
     if (hasNew) setCollapsed(false);
   }, [items]);
+
+  // 在父级 useChatScroll 消费 notificationTarget 之前先行锁存 requestId，待待决列表就绪即展开并切到对应项。
+  useLayoutEffect(() => {
+    if (
+      notificationTarget?.requestId &&
+      (notificationTarget.sessionId === session.id ||
+        (!session.parent_id &&
+          notificationTarget.sessionId &&
+          childTitleMap.has(notificationTarget.sessionId)))
+    ) {
+      pendingFocusReqRef.current = notificationTarget.requestId;
+    }
+    const reqId = pendingFocusReqRef.current;
+    if (!reqId) return;
+    const hit = items.find((it) => it.requestId === reqId);
+    if (!hit) return;
+    pendingFocusReqRef.current = null;
+    setCollapsed(false);
+    setActiveKey(hit.key);
+  }, [
+    notificationTarget?.id,
+    notificationTarget?.requestId,
+    notificationTarget?.sessionId,
+    session.id,
+    session.parent_id,
+    childTitleMap,
+    items,
+  ]);
+
+  // 响应消息流内「已停靠在输入舱上方」占位条点击：自动展开停靠区并切到对应请求卡。
+  useEffect(() => {
+    const onFocusDecision = (e: Event) => {
+      const reqId = (e as CustomEvent<{ requestId?: string }>).detail?.requestId;
+      if (!reqId) return;
+      const hit = itemsRef.current.find((it) => it.requestId === reqId);
+      if (!hit) return;
+      pendingFocusReqRef.current = null;
+      setCollapsed(false);
+      setActiveKey(hit.key);
+    };
+    window.addEventListener("mesh:focus-decision", onFocusDecision);
+    return () => window.removeEventListener("mesh:focus-decision", onFocusDecision);
+  }, []);
+
+  // 点击子会话卡「去源会话」时清除旧滚动记忆并携带 requestId，直达该待决项而非落到历史滚位。
+  const openSource = useCallback((item: DockedDecisionItem) => {
+    const curHubId = scopeRef.current.hubId;
+    forgetScrollPosition(`${curHubId ?? ""}:${item.sessionId}`);
+    selectSession(item.sessionId);
+    if (curHubId) {
+      sourceTargetSeq = Math.max(Date.now(), sourceTargetSeq + 1);
+      useMesh.setState({
+        notificationTarget: {
+          id: sourceTargetSeq,
+          hubId: curHubId,
+          sessionId: item.sessionId,
+          kind: item.part.kind === "approval" ? "approval" : "question",
+          requestId: item.requestId,
+        },
+      });
+    }
+  }, []);
 
   if (items.length === 0) return null;
 
@@ -359,7 +435,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
 
   if (collapsed) {
     return (
-      <div className={styles.dock} data-decision-dock="collapsed">
+      <div className={styles.dock} data-decision-dock-collapsed="">
         <button
           type="button"
           className={
@@ -380,7 +456,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   }
 
   return (
-    <section className={styles.dock} aria-label="待处理决策" data-decision-dock="open">
+    <section className={styles.dock} aria-label="待处理决策" data-decision-dock="">
       {items.length > 1 ? (
         <div className={styles.switcher} role="tablist" aria-label="待处理项切换">
           <span className={styles.switcherTitle}>{labelText}</span>
@@ -430,7 +506,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             isChild={active.isChild}
             cancelled={active.part.cancelled}
             sourceTitle={active.sourceTitle}
-            onOpenSource={active.sourceTitle ? () => selectSession(active.sessionId) : undefined}
+            onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             docked
             onCollapse={() => setCollapsed(true)}
             onDecide={(d, reason) =>
@@ -446,7 +522,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             item={active as DockedDecisionItem & { part: QuestionPart }}
             enableHotkeys
             altKeyLabel={altKeyLabel}
-            onOpenSource={active.sourceTitle ? () => selectSession(active.sessionId) : undefined}
+            onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             onCollapse={() => setCollapsed(true)}
             onSubmitAnswer={handleSubmitAnswer}
           />

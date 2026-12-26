@@ -1,8 +1,26 @@
 // 审批命令预览：超长命令头尾双段截断、高亮不可见/控制字符与高危片段（纯展示组件）。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import styles from "./DecisionCommandPreview.module.css";
+
+const RELEASE_STICK_EVENT = "mesh:release-stick";
+const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
+
+function dispatchScrollHint(
+  type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
+  trigger: EventTarget | null,
+  container?: HTMLElement | null,
+) {
+  if (trigger instanceof HTMLElement) {
+    trigger.dispatchEvent(
+      new CustomEvent(type, {
+        bubbles: true,
+        detail: { trigger, container: container ?? null },
+      }),
+    );
+  }
+}
 
 const HEAD_MAX_CHARS = 240;
 const TAIL_MAX_CHARS = 240;
@@ -151,6 +169,7 @@ function renderSegments(segments: Segment[], keyPrefix: string) {
 export function DecisionCommandPreview(props: { command: string; compact?: boolean }) {
   const { command, compact } = props;
   const [expanded, setExpanded] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setExpanded(false);
   }, [command]);
@@ -169,7 +188,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
   );
 
   return (
-    <div className={styles.wrap}>
+    <div ref={wrapRef} className={styles.wrap}>
       {hasInvisible || hasDanger ? (
         <div className={styles.flags}>
           {hasDanger ? (
@@ -195,7 +214,10 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
                 type="button"
                 className={styles.ellipsis}
                 aria-expanded={false}
-                onClick={() => setExpanded(true)}
+                onClick={(e) => {
+                  dispatchScrollHint(RELEASE_STICK_EVENT, e.currentTarget, wrapRef.current);
+                  setExpanded(true);
+                }}
               >
                 … 已省略 {split.omittedChars} 个字符 · 展开全部
               </button>
@@ -209,7 +231,10 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
           type="button"
           className={styles.collapseBtn}
           aria-expanded={true}
-          onClick={() => setExpanded(false)}
+          onClick={(e) => {
+            dispatchScrollHint(ANCHOR_COLLAPSE_EVENT, e.currentTarget, wrapRef.current);
+            setExpanded(false);
+          }}
         >
           收起中间片段
         </button>

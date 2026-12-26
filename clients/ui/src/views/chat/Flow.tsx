@@ -39,6 +39,7 @@ interface FlowProps {
   bottomSpacerRef: RefObject<HTMLDivElement | null>;
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
+  activeMatchPartId?: string | null;
   active?: boolean;
 }
 
@@ -61,6 +62,7 @@ function sameFlowProps(prev: FlowProps, next: FlowProps): boolean {
     prev.bottomSpacerRef !== next.bottomSpacerRef ||
     prev.matchedKeys !== next.matchedKeys ||
     prev.activeMatchKey !== next.activeMatchKey ||
+    prev.activeMatchPartId !== next.activeMatchPartId ||
     prev.active !== next.active
   ) {
     return false;
@@ -158,6 +160,12 @@ export const Flow = memo(function Flow(props: FlowProps) {
             加载更早消息
           </button>
         </div>
+      ) : props.loaded && entries.length > 0 ? (
+        <div className={styles.moreWrap} data-flow-origin="">
+          <span className={styles.moreHint}>已是最初消息</span>
+        </div>
+      ) : entries.length > 0 ? (
+        <div className={styles.moreWrap} aria-hidden="true" />
       ) : null}
       {range.topPx > 0 ? <div ref={props.topSpacerRef} className={styles.virtualSpacer} /> : null}
       {visibleEntries.map((entry, offset) => {
@@ -184,7 +192,8 @@ export const Flow = memo(function Flow(props: FlowProps) {
               isChild={isChild}
               entry={entry}
               isLast={i === last}
-              searching={isMatch}
+              activeSearch={isActiveMatch}
+              activeSearchPartId={isActiveMatch ? (props.activeMatchPartId ?? null) : null}
               wakeOpen={openWakes.has(entry.key)}
               onToggleWake={toggleWake}
               active={props.active}
@@ -225,7 +234,8 @@ const EntryView = memo(function EntryView(props: {
   isChild: boolean;
   entry: Entry;
   isLast: boolean;
-  searching: boolean;
+  activeSearch: boolean;
+  activeSearchPartId: string | null;
   wakeOpen: boolean;
   onToggleWake: (key: string) => void;
   active?: boolean;
@@ -236,7 +246,7 @@ const EntryView = memo(function EntryView(props: {
       return (
         <UserMessage
           entry={entry}
-          searching={props.searching}
+          searching={props.activeSearch}
           wakeKey={entry.key}
           wakeOpen={props.wakeOpen}
           onToggleWake={props.onToggleWake}
@@ -250,7 +260,7 @@ const EntryView = memo(function EntryView(props: {
           isChild={props.isChild}
           turn={entry}
           isLast={props.isLast}
-          searching={props.searching}
+          activeSearchPartId={props.activeSearchPartId}
           active={props.active}
         />
       );

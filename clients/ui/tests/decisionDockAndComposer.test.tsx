@@ -21,8 +21,13 @@ import {
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
 import type { ImageAttachment, Session, TurnEntry } from "../src/state/types";
-import { Collaboration } from "../src/views/chat/Collaboration";
+import { clearCollabViewMemory, Collaboration } from "../src/views/chat/Collaboration";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
+import {
+  clearScrollMemory,
+  readScrollPosition,
+  rememberScrollPosition,
+} from "../src/views/chat/scrollMemory";
 import { TurnView } from "../src/views/chat/TurnView";
 import { UserMessage } from "../src/views/chat/UserMessage";
 import { Composer } from "../src/views/composer/Composer";
@@ -44,8 +49,24 @@ const makeSession = (overrides: Partial<Session> = {}) =>
 const makeTurn = (overrides: Partial<TurnEntry> & Pick<TurnEntry, "key" | "parts">) =>
   testTurn({ model: "m1", ...overrides });
 
+const makeApprovalPart = (id: string, command: string, ts = 1001, reason: string | null = null) =>
+  ({
+    kind: "approval",
+    id,
+    ts,
+    tool: "bash",
+    command,
+    reason,
+    decision: null,
+    by: "human",
+    resolvedAt: null,
+    cancelled: false,
+  }) as const;
+
 beforeEach(() => {
   window.localStorage.clear();
+  clearCollabViewMemory();
+  clearScrollMemory();
   resetQuestionDraftsForTest();
   resetMeshState({
     hubId: "hub-1",
@@ -69,6 +90,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearCollabViewMemory();
+  clearScrollMemory();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -104,20 +127,7 @@ describe("停靠决策卡与子会话原地审批", () => {
     const turn = makeTurn({
       key: "t1",
       turnId: "t1",
-      parts: [
-        {
-          kind: "approval",
-          id: "ap1",
-          ts: 1001,
-          tool: "bash",
-          command: "npm test",
-          reason: "验证改动",
-          decision: null,
-          by: "human",
-          resolvedAt: null,
-          cancelled: false,
-        },
-      ],
+      parts: [makeApprovalPart("ap1", "npm test", 1001, "验证改动")],
     });
     useMesh.setState({
       sessions: [session],
@@ -149,20 +159,7 @@ describe("停靠决策卡与子会话原地审批", () => {
       key: "ct1",
       turnId: "ct1",
       ts: 1500,
-      parts: [
-        {
-          kind: "approval",
-          id: "cap-1",
-          ts: 1501,
-          tool: "bash",
-          command: "cargo test",
-          reason: null,
-          decision: null,
-          by: "human",
-          resolvedAt: null,
-          cancelled: false,
-        },
-      ],
+      parts: [makeApprovalPart("cap-1", "cargo test", 1501)],
     });
     useMesh.setState({
       sessions: [parent, child],
@@ -347,6 +344,99 @@ describe("停靠决策卡与子会话原地审批", () => {
     fireEvent.click(screen.getByRole("button", { name: "收起待处理卡片" }));
     expect(onCollapse).toHaveBeenCalledTimes(1);
   });
+
+  it("流内待决占位条点击、notificationTarget.requestId 均展开并切换 DecisionDock，去源会话清理旧滚位并携带 requestId", async () => {
+    const parent = makeSession({ id: "parent", title: "主会话", status: "waiting_approval" });
+    const child = makeSession({
+      id: "child-src",
+      parent_id: "parent",
+      title: "子任务",
+      status: "waiting_approval",
+    });
+    const turn = makeTurn({
+      key: "t-multi",
+      turnId: "t-multi",
+      parts: [
+        makeApprovalPart("ap-a", "echo a", 1000),
+        {
+          kind: "question",
+          id: "q-b",
+          ts: 1001,
+          items: [
+            {
+              id: "i1",
+              prompt: "确认部署环境",
+              options: [{ id: "o1", label: "测试" }],
+              multi_select: false,
+            },
+          ],
+          answer: null,
+          by: "human",
+          awaitingParent: false,
+          deferred: false,
+          resolvedAt: null,
+          cancelled: false,
+        },
+      ],
+    });
+    useMesh.setState({
+      sessions: [parent, child],
+      activeId: parent.id,
+      timelines: { [parent.id]: makeTimeline([turn]) },
+    });
+    vi.spyOn(connection, "invoke").mockImplementation(async (req) =>
+      req.type === "list_pending"
+        ? {
+            type: "pending",
+            approvals: [
+              {
+                id: "cap-src",
+                session_id: child.id,
+                tool_name: "bash",
+                summary: "make test",
+                detail: null,
+                created_at: 1002,
+              },
+            ],
+            questions: [],
+          }
+        : { type: "ok" },
+    );
+
+    const view = render(
+      <>
+        <TurnView sessionId={parent.id} turn={turn} isLast />
+        <DecisionDock session={parent} />
+      </>,
+    );
+    expect(view.container.querySelector('[data-decision-dock=""]')).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "收起待处理卡片" }));
+    expect(view.container.querySelector("[data-decision-dock]")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /待回答 · 确认部署环境/ }));
+    expect(view.container.querySelector('[data-decision-dock=""]')).toBeTruthy();
+    expect(screen.getByText("确认部署环境")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "收起待处理卡片" }));
+    await screen.findByText(/待处理 3 项/);
+    act(() => {
+      useMesh.setState({
+        notificationTarget: {
+          id: 99,
+          hubId: "hub-1",
+          sessionId: parent.id,
+          kind: "approval",
+          requestId: "cap-src",
+        },
+      });
+    });
+    const srcBtn = await screen.findByRole("button", { name: /子会话 · 子任务/ });
+    rememberScrollPosition("hub-1:child-src", { top: 420, anchorKey: "old", anchorOffset: 0 });
+    fireEvent.click(srcBtn);
+    expect(readScrollPosition("hub-1:child-src")).toBeNull();
+    expect(useMesh.getState().activeId).toBe("child-src");
+    expect(useMesh.getState().notificationTarget?.requestId).toBe("cap-src");
+  });
 });
 
 describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
@@ -475,14 +565,21 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
 });
 
 describe("超长用户消息折叠", () => {
-  it("超长消息默认折叠并支持一键展开全部与收起", () => {
+  it("超长消息默认折叠并支持一键展开全部与收起，收起触发 anchor-collapse", () => {
     const longText = Array.from({ length: 16 }, (_, i) => `第 ${i + 1} 行内容`).join("\n");
-    render(<UserMessage entry={{ text: longText, images: [], ts: 1000 }} />);
-
-    const toggle = screen.getByRole("button", { name: "展开全部" });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle);
-    const collapse = screen.getByRole("button", { name: "收起" });
-    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+    const anchorSpy = vi.fn();
+    window.addEventListener("mesh:anchor-collapse", anchorSpy);
+    try {
+      render(<UserMessage entry={{ text: longText, images: [], ts: 1000 }} />);
+      const toggle = screen.getByRole("button", { name: "展开全部" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
+      const collapse = screen.getByRole("button", { name: "收起" });
+      expect(collapse.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(collapse);
+      expect(anchorSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("mesh:anchor-collapse", anchorSpy);
+    }
   });
 });

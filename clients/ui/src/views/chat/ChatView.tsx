@@ -136,13 +136,11 @@ function ActiveChatView(props: {
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
   const deferredEntries = useDeferredValue(searchEntries);
   const deferredQuery = useDeferredValue(searchQuery);
-  const { matchedKeys, matchedSet } = useChatSearchMatches(
-    deferredEntries,
-    deferredQuery,
-    searchOpen,
-  );
-  const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
-  const activeMatchKey = matchedKeys[safeIdx] ?? null;
+  const { matches, matchedSet } = useChatSearchMatches(deferredEntries, deferredQuery, searchOpen);
+  const safeIdx = matches.length > 0 ? Math.min(activeIdx, matches.length - 1) : 0;
+  const activeMatch = matches[safeIdx] ?? null;
+  const activeMatchKey = activeMatch?.entryKey ?? null;
+  const activeMatchPartId = activeMatch?.partId ?? null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -175,11 +173,11 @@ function ActiveChatView(props: {
 
   const stepMatch = useCallback(
     (delta: number) => {
-      if (matchedKeys.length === 0) return;
+      if (matches.length === 0) return;
       setSearchNavTick((n) => n + 1);
-      setActiveIdx((cur) => (cur + delta + matchedKeys.length) % matchedKeys.length);
+      setActiveIdx((cur) => (cur + delta + matches.length) % matches.length);
     },
-    [matchedKeys.length],
+    [matches.length],
   );
 
   const closeSearch = useCallback(() => {
@@ -221,11 +219,12 @@ function ActiveChatView(props: {
       {searchOpen ? (
         <ChatSearchBar
           query={searchQuery}
-          matchCount={matchedKeys.length}
+          matchCount={matches.length}
           activeIndex={safeIdx}
           onChange={(q) => {
             setSearchQuery(q);
             setActiveIdx(0);
+            setSearchNavTick((n) => n + 1);
           }}
           onPrev={() => stepMatch(-1)}
           onNext={() => stepMatch(1)}
@@ -238,6 +237,7 @@ function ActiveChatView(props: {
           narrow={props.narrow}
           matchedKeys={matchedSet}
           activeMatchKey={activeMatchKey}
+          activeMatchPartId={activeMatchPartId}
           searchNavTick={searchNavTick}
         />
       </div>
@@ -252,6 +252,7 @@ function ChatScroll(props: {
   narrow: boolean;
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
+  activeMatchPartId: string | null;
   searchNavTick: number;
 }) {
   const hubId = useMesh((s) => s.hubId);
@@ -274,11 +275,15 @@ function ChatScroll(props: {
   }, [props.narrow, narrowView, props.session.id]);
   const read = useCallback(() => {
     const s = useMesh.getState();
-    const hasTarget = s.notificationTarget !== null;
+    const target = s.notificationTarget;
+    // 会话仍在加载（!tl.loaded）期间，偶发点击不提前清除尚未消费的 notificationTarget。
+    const canClearTarget =
+      target !== null &&
+      (target.sessionId !== props.session.id || Boolean(s.timelines[props.session.id]?.loaded));
     const isUnread =
       props.session.unread || Boolean(sessionById(s.sessions, props.session.id)?.unread);
-    if (!hasTarget && !isUnread) return;
-    if (hasTarget) clearNotificationTarget();
+    if (!canClearTarget && !isUnread) return;
+    if (canClearTarget) clearNotificationTarget();
     if (
       isUnread &&
       s.mode === "chat" &&
@@ -371,6 +376,7 @@ function ChatScroll(props: {
                 bottomSpacerRef={bottomSpacerRef}
                 matchedKeys={props.matchedKeys}
                 activeMatchKey={props.activeMatchKey}
+                activeMatchPartId={props.activeMatchPartId}
                 active={pageActive}
               />
               {!props.session.parent_id ? (

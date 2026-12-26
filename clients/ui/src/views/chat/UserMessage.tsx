@@ -1,6 +1,6 @@
 // 正式输入、轮内插话与系统唤醒通知：普通输入保持气泡，后台任务与定时唤醒默认折叠为紧凑系统条。
-import { memo, useMemo, useState, type MouseEvent } from "react";
-import { releaseChatStick } from "./chatScrollInput";
+import { memo, useMemo, useRef, useState, type MouseEvent } from "react";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
 import { clock, fullTime } from "../../lib/format";
@@ -54,6 +54,7 @@ export const UserMessage = memo(function UserMessage({
   onToggleWake?: (key: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const bubbleWrapRef = useRef<HTMLDivElement>(null);
   const wake = useMemo(
     () => (!steer && entry.images.length === 0 ? parseSystemWakeMessage(entry.text) : null),
     [steer, entry.images.length, entry.text],
@@ -74,7 +75,8 @@ export const UserMessage = memo(function UserMessage({
     );
   }
   const toggleExpand = (event: MouseEvent<HTMLButtonElement>) => {
-    if (collapsed) releaseChatStick(event.currentTarget);
+    if (collapsed) releaseChatStick(event.currentTarget, bubbleWrapRef.current);
+    else anchorChatCollapse(event.currentTarget, bubbleWrapRef.current);
     setExpanded((v) => !v);
   };
   return (
@@ -83,7 +85,11 @@ export const UserMessage = memo(function UserMessage({
       <ImageAttachments images={entry.images} onOpen={openLightbox} />
       {entry.text ? (
         foldable ? (
-          <div className={wakeStyles.bubbleWrap} data-user-long={collapsed ? "collapsed" : "open"}>
+          <div
+            ref={bubbleWrapRef}
+            className={wakeStyles.bubbleWrap}
+            data-user-long={collapsed ? "collapsed" : "open"}
+          >
             <div
               className={
                 collapsed
@@ -137,16 +143,18 @@ function SystemWakeCard(props: {
 }) {
   const { wake, ts, rawText, forceOpen, wakeKey, wakeOpen, onToggleWake } = props;
   const [localOpen, setLocalOpen] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
   const expanded = onToggleWake ? Boolean(wakeOpen) : localOpen;
   const open = expanded || forceOpen;
   const toggle = (event: MouseEvent<HTMLButtonElement>) => {
-    if (!open) releaseChatStick(event.currentTarget);
+    if (open) anchorChatCollapse(event.currentTarget, cardRef.current);
+    else releaseChatStick(event.currentTarget, cardRef.current);
     if (onToggleWake && wakeKey) onToggleWake(wakeKey);
     else setLocalOpen((v) => !v);
   };
 
   return (
-    <div className={wakeStyles.card} data-system-wake={wake.kind}>
+    <div ref={cardRef} className={wakeStyles.card} data-system-wake={wake.kind}>
       <button type="button" className={wakeStyles.head} aria-expanded={open} onClick={toggle}>
         <span className={wakeStyles.chev}>
           <Icon name={open ? "chevD" : "chevR"} size={12} />

@@ -19,6 +19,7 @@ import * as connection from "../src/state/connection";
 import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
+import { clearCollabViewMemory } from "../src/views/chat/Collaboration";
 import {
   deferred,
   testApprovalEvent,
@@ -73,11 +74,13 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
   }
 
   beforeEach(() => {
+    clearCollabViewMemory();
     stubMatchMedia(false);
   });
 
   afterEach(() => {
     cleanup();
+    clearCollabViewMemory();
     stopBoot?.();
     stopBoot = null;
     vi.restoreAllMocks();

@@ -1,6 +1,6 @@
 // 协作子会话行与按轮只读回放行：将计时叶节点下沉、静态映射状态样式并隔离翻页加载与出错重试。
 
-import { memo, useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
@@ -19,7 +19,7 @@ import { foldEvents } from "../../state/timeline";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import { ReadOnlyEntry } from "./CollabTurnBody";
-import { releaseChatStick } from "./chatScrollInput";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
 type BadgeTone = "active" | "ok" | "error" | "warn";
@@ -96,6 +96,7 @@ export const ChildRow = memo(function ChildRow(props: {
   onOpenChild: (childId: string) => void;
 }) {
   const { child, parent } = props;
+  const itemRef = useRef<HTMLLIElement>(null);
   const models = useModels(child.provider);
   const state = resolveChildState(child, props.metadataOnly);
   const [badgeText, badgeTone] = STATE_VIEW[state];
@@ -105,14 +106,20 @@ export const ChildRow = memo(function ChildRow(props: {
   const canStop = canInterruptChild(parent, child);
 
   return (
-    <li className={styles.item} data-collab-child={child.child_id} data-child-state={state}>
+    <li
+      ref={itemRef}
+      className={styles.item}
+      data-collab-child={child.child_id}
+      data-child-state={state}
+    >
       <div className={styles.childRowHead}>
         <button
           type="button"
           className={styles.childBtn}
           aria-expanded={props.open}
           onClick={(e) => {
-            if (!props.open) releaseChatStick(e.currentTarget);
+            if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
+            else releaseChatStick(e.currentTarget, itemRef.current);
             props.onToggleChild(child.child_id);
           }}
         >
@@ -210,6 +217,9 @@ const TurnRow = memo(function TurnRow(props: {
   onToggleTurn: (childId: string, turnId: string) => void;
 }) {
   const { hubId, parentId, child, turn } = props;
+  const rowRef = useRef<HTMLLIElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const awaitRevealRef = useRef(false);
   const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
   const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
   const [statusText, statusTone] = STATE_VIEW[turn.status];
@@ -232,19 +242,52 @@ const TurnRow = memo(function TurnRow(props: {
     state?.loaded,
   ]);
 
+  // 展开期间若用户手动滚走，则取消异步回放落位后的自动露出。
+  useEffect(() => {
+    if (!props.open) {
+      awaitRevealRef.current = false;
+      return;
+    }
+    const cancel = () => {
+      awaitRevealRef.current = false;
+    };
+    window.addEventListener("wheel", cancel, { passive: true, capture: true });
+    window.addEventListener("touchmove", cancel, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener("wheel", cancel, true);
+      window.removeEventListener("touchmove", cancel, true);
+    };
+  }, [props.open]);
+
   const events = state?.events ?? EMPTY_TURN_EVENTS;
+
+  // 异步拉取完成并撑高后，若尚未手动滚走则再触发一次入屏露出。
+  useEffect(() => {
+    if (!props.open || !awaitRevealRef.current || state?.loading) return;
+    if (!state?.loaded && events.length === 0) return;
+    awaitRevealRef.current = false;
+    releaseChatStick(toggleRef.current ?? rowRef.current, rowRef.current);
+  }, [props.open, state?.loading, state?.loaded, events.length]);
+
   const folded = useMemo(() => (props.open ? foldEvents(events) : null), [props.open, events]);
   const hasEntries = Boolean(folded && folded.entries.length > 0);
   const retryMore = events.length > 0 && Boolean(state?.hasMore);
 
   return (
-    <li className={styles.turn}>
+    <li ref={rowRef} className={styles.turn}>
       <button
+        ref={toggleRef}
         type="button"
         className={styles.turnToggle}
         aria-expanded={props.open}
         onClick={(e) => {
-          if (!props.open) releaseChatStick(e.currentTarget);
+          if (props.open) {
+            awaitRevealRef.current = false;
+            anchorChatCollapse(e.currentTarget, rowRef.current);
+          } else {
+            awaitRevealRef.current = !state?.loaded;
+            releaseChatStick(e.currentTarget, rowRef.current);
+          }
           props.onToggleTurn(child.child_id, turn.turn_id);
         }}
       >
@@ -276,14 +319,16 @@ const TurnRow = memo(function TurnRow(props: {
               <Button
                 size="xs"
                 disabled={!props.connected || state.loading}
-                onClick={() =>
+                onClick={(e) => {
+                  awaitRevealRef.current = true;
+                  releaseChatStick(e.currentTarget, rowRef.current);
                   void loadCollabTurnEvents(
                     parentId,
                     child.child_id,
                     turn.turn_id,
                     retryMore ? { more: true } : { force: true },
-                  )
-                }
+                  );
+                }}
               >
                 重试
               </Button>
@@ -294,9 +339,11 @@ const TurnRow = memo(function TurnRow(props: {
               <Button
                 size="xs"
                 disabled={!props.connected || state.loading}
-                onClick={() =>
-                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { more: true })
-                }
+                onClick={(e) => {
+                  awaitRevealRef.current = true;
+                  releaseChatStick(e.currentTarget, rowRef.current);
+                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { more: true });
+                }}
               >
                 {state.loading ? "加载中…" : "加载更多过程"}
               </Button>

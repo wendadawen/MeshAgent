@@ -6,8 +6,14 @@ import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part, TurnEntry } from "../../state/types";
 
 const SEARCH_STREAM_THROTTLE_MS = 250;
+const EMPTY_MATCHES: ChatSearchMatch[] = [];
 const EMPTY_MATCHED_KEYS: string[] = [];
 const EMPTY_MATCHED_SET: ReadonlySet<string> = new Set();
+
+export interface ChatSearchMatch {
+  entryKey: string;
+  partId?: string;
+}
 
 function partSearchText(p: Part, live: boolean): string {
   switch (p.kind) {
@@ -89,17 +95,49 @@ function liveTurnMatchesTokens(entry: TurnEntry, tokens: readonly string[]): boo
   return true;
 }
 
-export function findMatchingEntryKeys(entries: Entry[], query: string): string[] {
+function collectTurnMatches(entry: TurnEntry, tokens: readonly string[]): ChatSearchMatch[] {
+  const live = entry.state === "live";
+  const matched = live
+    ? liveTurnMatchesTokens(entry, tokens)
+    : tokens.every((t) => entrySearchTextLower(entry).includes(t));
+  if (!matched) return [];
+  const exactParts: ChatSearchMatch[] = [];
+  let firstPartial: string | undefined;
+  for (const part of entry.parts) {
+    const lower = partSearchTextLower(part, live);
+    if (tokens.every((t) => lower.includes(t))) {
+      exactParts.push({ entryKey: entry.key, partId: part.id });
+    } else if (firstPartial === undefined && tokens.some((t) => lower.includes(t))) {
+      firstPartial = part.id;
+    }
+  }
+  if (exactParts.length > 0) return exactParts;
+  return [firstPartial ? { entryKey: entry.key, partId: firstPartial } : { entryKey: entry.key }];
+}
+
+/** 检索命中条目及命中的具体 Part（think / tool / text 等），支持多关键词跨部件回落。 */
+export function findMatchingEntries(entries: Entry[], query: string): ChatSearchMatch[] {
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
-  const keys: string[] = [];
+  const matches: ChatSearchMatch[] = [];
   for (const entry of entries) {
-    if (entry.kind === "turn" && entry.state === "live") {
-      if (liveTurnMatchesTokens(entry, tokens)) keys.push(entry.key);
+    if (entry.kind === "turn") {
+      matches.push(...collectTurnMatches(entry, tokens));
       continue;
     }
     const hay = entrySearchTextLower(entry);
-    if (tokens.every((t) => hay.includes(t))) keys.push(entry.key);
+    if (tokens.every((t) => hay.includes(t))) matches.push({ entryKey: entry.key });
+  }
+  return matches;
+}
+
+export function findMatchingEntryKeys(entries: Entry[], query: string): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const hit of findMatchingEntries(entries, query)) {
+    if (seen.has(hit.entryKey)) continue;
+    seen.add(hit.entryKey);
+    keys.push(hit.entryKey);
   }
   return keys;
 }
@@ -109,7 +147,7 @@ export function useChatSearchMatches(
   entries: Entry[] | undefined,
   query: string,
   enabled: boolean,
-): { matchedKeys: string[]; matchedSet: ReadonlySet<string> } {
+): { matches: ChatSearchMatch[]; matchedKeys: string[]; matchedSet: ReadonlySet<string> } {
   const lastEntry = entries?.[entries.length - 1];
   const streaming = Boolean(lastEntry && lastEntry.kind === "turn" && lastEntry.state === "live");
   const [throttledEntries, setThrottledEntries] = useState(entries);
@@ -149,24 +187,41 @@ export function useChatSearchMatches(
     return clearTimer;
   }, [entries, query, enabled, streaming]);
 
-  const prevMatchRef = useRef<{ keys: string[]; set: ReadonlySet<string> }>({
+  const prevMatchRef = useRef<{
+    matches: ChatSearchMatch[];
+    keys: string[];
+    set: ReadonlySet<string>;
+  }>({
+    matches: EMPTY_MATCHES,
     keys: EMPTY_MATCHED_KEYS,
     set: EMPTY_MATCHED_SET,
   });
 
   return useMemo(() => {
-    const nextKeys =
-      enabled && throttledEntries ? findMatchingEntryKeys(throttledEntries, query) : [];
+    const nextMatches =
+      enabled && throttledEntries ? findMatchingEntries(throttledEntries, query) : EMPTY_MATCHES;
     const prev = prevMatchRef.current;
     if (
-      prev.keys.length === nextKeys.length &&
-      prev.keys.every((key, idx) => key === nextKeys[idx])
+      prev.matches.length === nextMatches.length &&
+      prev.matches.every(
+        (m, idx) =>
+          m.entryKey === nextMatches[idx]?.entryKey && m.partId === nextMatches[idx]?.partId,
+      )
     ) {
-      return { matchedKeys: prev.keys, matchedSet: prev.set };
+      return { matches: prev.matches, matchedKeys: prev.keys, matchedSet: prev.set };
     }
-    const nextSet = nextKeys.length > 0 ? new Set(nextKeys) : EMPTY_MATCHED_SET;
-    prevMatchRef.current = { keys: nextKeys, set: nextSet };
-    return { matchedKeys: nextKeys, matchedSet: nextSet };
+    const nextKeys: string[] = [];
+    const nextSet = nextMatches.length > 0 ? new Set<string>() : EMPTY_MATCHED_SET;
+    if (nextMatches.length > 0) {
+      for (const hit of nextMatches) {
+        if (!nextSet.has(hit.entryKey)) {
+          (nextSet as Set<string>).add(hit.entryKey);
+          nextKeys.push(hit.entryKey);
+        }
+      }
+    }
+    prevMatchRef.current = { matches: nextMatches, keys: nextKeys, set: nextSet };
+    return { matches: nextMatches, matchedKeys: nextKeys, matchedSet: nextSet };
   }, [enabled, throttledEntries, query]);
 }
 

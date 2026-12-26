@@ -24,11 +24,27 @@ const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
 const INLINE_DIFF_MAX_CHARS = 120_000;
 const MAX_RENDER_CHARS = 200_000;
-/** 通过标准 DOM 冒泡通知上层对话滚动容器释放贴底，保持 components 纯展示零跨层依赖。 */
+/** 通过标准 DOM 冒泡通知上层对话滚动容器释放贴底或收起回锚，保持 components 纯展示零跨层依赖。 */
 const RELEASE_STICK_EVENT = "mesh:release-stick";
-function releaseStick(target: EventTarget | null) {
+const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
+function releaseStick(target: EventTarget | null, container?: HTMLElement | null) {
   if (target instanceof HTMLElement) {
-    target.dispatchEvent(new CustomEvent(RELEASE_STICK_EVENT, { bubbles: true }));
+    target.dispatchEvent(
+      new CustomEvent(RELEASE_STICK_EVENT, {
+        bubbles: true,
+        detail: { trigger: target, container: container ?? null },
+      }),
+    );
+  }
+}
+function anchorCollapse(target: EventTarget | null, container?: HTMLElement | null) {
+  if (target instanceof HTMLElement) {
+    target.dispatchEvent(
+      new CustomEvent(ANCHOR_COLLAPSE_EVENT, {
+        bubbles: true,
+        detail: { trigger: target, container: container ?? null },
+      }),
+    );
   }
 }
 const UNIFIED_HUNK_RE = /^@{2,}\s+(?:-\d+(?:,\d+)?\s+)+\+\d+(?:,\d+)?\s+@{2,}/m;
@@ -127,6 +143,8 @@ export const ToolCard = memo(function ToolCard(props: {
   output: string | null;
   ok: boolean | null;
   duration: string | null;
+  forceOpen?: boolean;
+  searchHit?: boolean;
   onCopy?: (text: string) => Promise<boolean>;
   onToggle?: () => void;
 }) {
@@ -134,7 +152,9 @@ export const ToolCard = memo(function ToolCard(props: {
   const [previewDismissed, setPreviewDismissed] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [fullCmd, setFullCmd] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const { copied, copy } = useCopyFeedback(props.onCopy);
+  const isOpen = open || Boolean(props.forceOpen);
   const kind = useMemo(() => kindOf(props.name, props.input), [props.name, props.input]);
   const command = useMemo(() => commandOf(props.input, kind.label), [props.input, kind.label]);
   const output = props.output ?? "";
@@ -158,8 +178,9 @@ export const ToolCard = memo(function ToolCard(props: {
     [props.ok, kind.label, output],
   );
   const inlineDiff = useMemo(
-    () => (open && props.ok !== null ? (editDiff ?? extractInlineDiff(kind.label, output)) : null),
-    [open, props.ok, editDiff, kind.label, output],
+    () =>
+      isOpen && props.ok !== null ? (editDiff ?? extractInlineDiff(kind.label, output)) : null,
+    [isOpen, props.ok, editDiff, kind.label, output],
   );
   const diffSource = inlineDiff ?? editDiff;
   const diffFilePath = useMemo(
@@ -175,13 +196,13 @@ export const ToolCard = memo(function ToolCard(props: {
     () => (editDiff && parsedDiffBlocks ? buildDiffPreview(parsedDiffBlocks) : null),
     [editDiff, parsedDiffBlocks],
   );
-  const showDiffPreview = !open && !previewDismissed && diffPreview !== null;
+  const showDiffPreview = !isOpen && !previewDismissed && diffPreview !== null;
   const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
   const renderedOut = useMemo(() => {
-    if (!open || props.ok === null || inlineDiff !== null) return null;
+    if (!isOpen || props.ok === null || inlineDiff !== null) return null;
     if (!shown) return "无输出";
     return tooLargeToColorize ? shown : colorize(shown);
-  }, [open, props.ok, inlineDiff, shown, tooLargeToColorize]);
+  }, [isOpen, props.ok, inlineDiff, shown, tooLargeToColorize]);
 
   const onCopyOut = useCallback(() => {
     const payload = output || command;
@@ -198,16 +219,21 @@ export const ToolCard = memo(function ToolCard(props: {
     );
 
   return (
-    <div className={open ? `${styles.tool} ${styles.open}` : styles.tool}>
+    <div
+      ref={rootRef}
+      className={isOpen ? `${styles.tool} ${styles.open}` : styles.tool}
+      data-search-part-hit={props.searchHit ? "" : undefined}
+    >
       <button
         type="button"
         className={styles.head}
-        aria-expanded={open}
+        aria-expanded={isOpen}
         onClick={(e) => {
-          if (open) {
+          if (isOpen) {
+            anchorCollapse(e.currentTarget, rootRef.current);
             setPreviewDismissed(true);
           } else {
-            releaseStick(e.currentTarget);
+            releaseStick(e.currentTarget, rootRef.current);
           }
           setOpen((v) => !v);
           props.onToggle?.();
@@ -239,14 +265,14 @@ export const ToolCard = memo(function ToolCard(props: {
           tabIndex={0}
           aria-label="展开完整 Diff"
           onClick={(e) => {
-            releaseStick(e.currentTarget);
+            releaseStick(e.currentTarget, rootRef.current);
             setOpen(true);
             props.onToggle?.();
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              releaseStick(e.currentTarget);
+              releaseStick(e.currentTarget, rootRef.current);
               setOpen(true);
               props.onToggle?.();
             }
@@ -276,7 +302,7 @@ export const ToolCard = memo(function ToolCard(props: {
           ) : null}
         </div>
       ) : null}
-      {open ? (
+      {isOpen ? (
         <div className={inlineDiff ? `${styles.term} ${styles.termDiff}` : styles.term}>
           <div className={styles.termBar}>
             <span className={styles.termTitle}>
@@ -305,7 +331,8 @@ export const ToolCard = memo(function ToolCard(props: {
               type="button"
               className={styles.more}
               onClick={(e) => {
-                if (!fullCmd) releaseStick(e.currentTarget);
+                if (fullCmd) anchorCollapse(e.currentTarget, rootRef.current);
+                else releaseStick(e.currentTarget, rootRef.current);
                 setFullCmd((v) => !v);
               }}
             >
@@ -330,7 +357,8 @@ export const ToolCard = memo(function ToolCard(props: {
                   type="button"
                   className={styles.more}
                   onClick={(e) => {
-                    if (canExpandMore) releaseStick(e.currentTarget);
+                    if (canExpandMore) releaseStick(e.currentTarget, rootRef.current);
+                    else anchorCollapse(e.currentTarget, rootRef.current);
                     setShownLimit((cur) => {
                       if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
                       if (output.length <= COLORIZE_MAX_CHARS) return output.length;
@@ -369,30 +397,37 @@ export const ToolGroup = memo(function ToolGroup(props: {
   items: ToolGroupItem[];
   totalDuration: string | null;
   live: boolean;
+  activeSearchPartId?: string | null;
   onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { items, live, onCopy } = props;
+  const { items, live, activeSearchPartId, onCopy } = props;
   const [expanded, setExpanded] = useState(false);
+  const groupRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [fade, setFade] = useState<FadeState>("none");
+
+  const hasSearchHit = Boolean(
+    activeSearchPartId && items.some((item) => item.id === activeSearchPartId),
+  );
+  const isExpanded = expanded || hasSearchHit;
 
   const { runningCount, failedCount, title, breakdown } = useMemo(
     () => toolSummary(items),
     [items],
   );
-  const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
-  const visible = expanded ? items : preview;
+  const preview = !isExpanded && (runningCount > 0 || live) ? items.slice(-2) : [];
+  const visible = isExpanded ? items : preview;
 
   const updateFade = useCallback(() => {
     const el = scrollRef.current;
-    setFade(expanded && el ? computeFade(el) : "none");
-  }, [expanded]);
+    setFade(isExpanded && el ? computeFade(el) : "none");
+  }, [isExpanded]);
 
   useLayoutEffect(() => {
     updateFade();
-    if (!expanded) return;
+    if (!isExpanded) return;
     return observeElementResize(scrollRef.current, updateFade);
-  }, [expanded, visible.length, updateFade]);
+  }, [isExpanded, visible.length, updateFade]);
 
   const onChildToggle = useCallback(() => {
     window.requestAnimationFrame(updateFade);
@@ -410,13 +445,14 @@ export const ToolGroup = memo(function ToolGroup(props: {
     );
 
   return (
-    <div className={expanded ? `${styles.group} ${styles.open}` : styles.group}>
+    <div ref={groupRef} className={isExpanded ? `${styles.group} ${styles.open}` : styles.group}>
       <button
         type="button"
         className={styles.head}
-        aria-expanded={expanded}
+        aria-expanded={isExpanded}
         onClick={(e) => {
-          if (!expanded) releaseStick(e.currentTarget);
+          if (isExpanded) anchorCollapse(e.currentTarget, groupRef.current);
+          else releaseStick(e.currentTarget, groupRef.current);
           setExpanded((v) => !v);
         }}
       >
@@ -429,34 +465,43 @@ export const ToolGroup = memo(function ToolGroup(props: {
       {visible.length > 0 ? (
         <div
           ref={scrollRef}
-          className={expanded ? `${styles.groupBody} ${styles.groupScroll}` : styles.groupBody}
-          data-fade={expanded ? fade : "none"}
-          onScroll={expanded ? onScroll : undefined}
+          className={
+            isExpanded && !hasSearchHit
+              ? `${styles.groupBody} ${styles.groupScroll}`
+              : styles.groupBody
+          }
+          data-fade={isExpanded && !hasSearchHit ? fade : "none"}
+          onScroll={isExpanded && !hasSearchHit ? onScroll : undefined}
         >
-          {!expanded && items.length > visible.length ? (
+          {!isExpanded && items.length > visible.length ? (
             <button
               type="button"
               className={styles.groupHint}
               onClick={(e) => {
-                releaseStick(e.currentTarget);
+                releaseStick(e.currentTarget, groupRef.current);
                 setExpanded(true);
               }}
             >
               已折叠前 {items.length - visible.length} 项，点击展开全部
             </button>
           ) : null}
-          {visible.map((item) => (
-            <ToolCard
-              key={item.id}
-              name={item.name}
-              input={item.input}
-              output={item.output}
-              ok={item.ok}
-              duration={item.duration}
-              onCopy={onCopy}
-              onToggle={expanded ? onChildToggle : undefined}
-            />
-          ))}
+          {visible.map((item) => {
+            const hit = Boolean(activeSearchPartId && item.id === activeSearchPartId);
+            return (
+              <ToolCard
+                key={item.id}
+                name={item.name}
+                input={item.input}
+                output={item.output}
+                ok={item.ok}
+                duration={item.duration}
+                forceOpen={hit}
+                searchHit={hit}
+                onCopy={onCopy}
+                onToggle={isExpanded ? onChildToggle : undefined}
+              />
+            );
+          })}
         </div>
       ) : null}
     </div>

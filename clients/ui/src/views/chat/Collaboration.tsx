@@ -1,6 +1,6 @@
 // 主对话协作区与工作区协作页：默认聚焦当前活跃批次并自动收纳已结清历史，支持单项停止与跳转。
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import type { CollabChild } from "../../protocol";
@@ -16,10 +16,54 @@ import { useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { ChildRow, resolveChildState } from "./CollabRows";
-import { releaseChatStick } from "./chatScrollInput";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
+const MAX_COLLAB_MEMORY = 32;
+
+interface CollabViewMemory {
+  open: boolean;
+  showHistory: boolean;
+  openChild: Record<string, boolean>;
+  scrollTop: number;
+}
+
+const collabMemory = new Map<string, CollabViewMemory>();
+
+function readCollabMemory(key: string): CollabViewMemory | null {
+  if (!key) return null;
+  const hit = collabMemory.get(key);
+  if (!hit) return null;
+  collabMemory.delete(key);
+  collabMemory.set(key, hit);
+  return hit;
+}
+
+function writeCollabMemory(key: string, value: CollabViewMemory) {
+  if (!key) return;
+  const hasOpenChild = Object.values(value.openChild).some(Boolean);
+  if (!value.open && !value.showHistory && !hasOpenChild && value.scrollTop <= 0) {
+    collabMemory.delete(key);
+    return;
+  }
+  collabMemory.delete(key);
+  collabMemory.set(key, {
+    open: value.open,
+    showHistory: value.showHistory,
+    openChild: { ...value.openChild },
+    scrollTop: Math.max(0, Math.round(value.scrollTop)),
+  });
+  while (collabMemory.size > MAX_COLLAB_MEMORY) {
+    const oldest = collabMemory.keys().next().value;
+    if (oldest === undefined) break;
+    collabMemory.delete(oldest);
+  }
+}
+
+export function clearCollabViewMemory() {
+  collabMemory.clear();
+}
 
 /** 协作列表交互态（主对话底部卡片与工作区协作页共用）：脏快照刷新、展开态、停止锁与跳转。 */
 function useCollabListState(
@@ -27,13 +71,16 @@ function useCollabListState(
   children: readonly CollabChild[],
   pageActive = true,
   metadataOnly = false,
+  initial?: { showHistory?: boolean; openChild?: Record<string, boolean> } | null,
 ) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
   const sessions = useMesh((s) => s.sessions);
-  const [showHistory, setShowHistory] = useState(false);
-  const [openChild, setOpenChild] = useState<Record<string, boolean>>({});
+  const [showHistory, setShowHistory] = useState(() => Boolean(initial?.showHistory));
+  const [openChild, setOpenChild] = useState<Record<string, boolean>>(() =>
+    initial?.openChild ? { ...initial.openChild } : {},
+  );
   const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
     {},
   );
@@ -105,6 +152,7 @@ function useCollabListState(
     hasActiveBatch,
     showHistory,
     setShowHistory,
+    openChild,
     renderChildList,
   };
 }
@@ -114,23 +162,81 @@ export const Collaboration = memo(function Collaboration(props: {
   active?: boolean;
 }) {
   const { session } = props;
+  const hubId = useMesh((s) => s.hubId);
   const children = useMesh((s) =>
     session.parent_id ? EMPTY_COLLAB : (s.collabs[session.id] ?? EMPTY_COLLAB),
   );
   if (session.parent_id || children.length === 0) {
     return null;
   }
-  return <CollaborationPanel session={session} childrenList={children} active={props.active} />;
+  const memoryKey = `${hubId ?? ""}:${session.id}`;
+  return (
+    <CollaborationPanel
+      key={memoryKey}
+      memoryKey={memoryKey}
+      session={session}
+      childrenList={children}
+      active={props.active}
+    />
+  );
 });
 
 function CollaborationPanel(props: {
+  memoryKey: string;
   session: Session;
   childrenList: readonly CollabChild[];
   active?: boolean;
 }) {
-  const { session, childrenList: children } = props;
-  const [open, setOpen] = useState(false);
-  const ctrl = useCollabListState(session, children, props.active ?? true);
+  const { memoryKey, session, childrenList: children } = props;
+  const savedInitRef = useRef<CollabViewMemory | null | undefined>(undefined);
+  if (savedInitRef.current === undefined) {
+    savedInitRef.current = readCollabMemory(memoryKey);
+  }
+  const [open, setOpen] = useState(() => Boolean(savedInitRef.current?.open));
+  const ctrl = useCollabListState(
+    session,
+    children,
+    props.active ?? true,
+    false,
+    savedInitRef.current,
+  );
+  const panelRef = useRef<HTMLElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(savedInitRef.current?.scrollTop ?? 0);
+  const restoredScrollRef = useRef(false);
+  const snapshotRef = useRef<CollabViewMemory>({
+    open,
+    showHistory: ctrl.showHistory,
+    openChild: ctrl.openChild,
+    scrollTop: scrollTopRef.current,
+  });
+  snapshotRef.current = {
+    open,
+    showHistory: ctrl.showHistory,
+    openChild: ctrl.openChild,
+    scrollTop: scrollTopRef.current,
+  };
+
+  useLayoutEffect(() => {
+    if (!open || restoredScrollRef.current) return;
+    const el = scrollBodyRef.current;
+    if (!el) return;
+    restoredScrollRef.current = true;
+    if (scrollTopRef.current > 0) el.scrollTop = scrollTopRef.current;
+  }, [open]);
+
+  useEffect(() => {
+    writeCollabMemory(memoryKey, snapshotRef.current);
+  }, [memoryKey, open, ctrl.showHistory, ctrl.openChild]);
+
+  useLayoutEffect(
+    () => () => {
+      const top = scrollBodyRef.current?.scrollTop ?? scrollTopRef.current;
+      writeCollabMemory(memoryKey, { ...snapshotRef.current, scrollTop: top });
+    },
+    [memoryKey],
+  );
+
   const stats = useMemo(
     () => summarizeCollab(ctrl.hasActiveBatch ? ctrl.active : children),
     [ctrl.hasActiveBatch, ctrl.active, children],
@@ -149,14 +255,15 @@ function CollaborationPanel(props: {
       : null;
 
   return (
-    <section className={styles.panel} aria-label="协作会话">
+    <section ref={panelRef} className={styles.panel} aria-label="协作会话">
       <div className={styles.head}>
         <button
           type="button"
           className={styles.summary}
           aria-expanded={open}
           onClick={(e) => {
-            if (!open) releaseChatStick(e.currentTarget);
+            if (open) anchorChatCollapse(e.currentTarget, panelRef.current);
+            else releaseChatStick(e.currentTarget, panelRef.current);
             setOpen((v) => !v);
           }}
         >
@@ -188,7 +295,13 @@ function CollaborationPanel(props: {
 
       {open ? (
         <div className={styles.drawer}>
-          <div className={styles.scrollBody}>
+          <div
+            ref={scrollBodyRef}
+            className={styles.scrollBody}
+            onScroll={(e) => {
+              scrollTopRef.current = e.currentTarget.scrollTop;
+            }}
+          >
             <CollabListBody ctrl={ctrl} primaryList={primaryList} />
           </div>
         </div>
@@ -204,6 +317,7 @@ function CollabListBody(props: {
   carded?: boolean;
 }) {
   const { ctrl, primaryList, carded } = props;
+  const historyRef = useRef<HTMLDivElement>(null);
   const primaryContent =
     primaryList.length === 0 && props.emptyText ? (
       <div className={styles.emptyNote}>{props.emptyText}</div>
@@ -212,13 +326,14 @@ function CollabListBody(props: {
     );
   const historyContent =
     ctrl.hasActiveBatch && ctrl.history.length > 0 ? (
-      <div className={carded ? styles.paneCard : styles.historyBlock}>
+      <div ref={historyRef} className={carded ? styles.paneCard : styles.historyBlock}>
         <button
           type="button"
           className={styles.historyToggle}
           aria-expanded={ctrl.showHistory}
           onClick={(e) => {
-            if (!ctrl.showHistory) releaseChatStick(e.currentTarget);
+            if (ctrl.showHistory) anchorChatCollapse(e.currentTarget, historyRef.current);
+            else releaseChatStick(e.currentTarget, historyRef.current);
             ctrl.setShowHistory((v) => !v);
           }}
         >

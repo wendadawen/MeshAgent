@@ -9,6 +9,7 @@ import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part } from "../../state/types";
 import { writeClipboard } from "../../state/ui";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
 export const ReadOnlyEntry = memo(function ReadOnlyEntry({
@@ -42,7 +43,13 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
   if (part.kind === "steer") return <div className={styles.prompt}>补充：{part.text}</div>;
   if (part.kind === "think") {
     return (
-      <details className={styles.note}>
+      <details
+        className={styles.note}
+        onToggle={(e) => {
+          if (e.currentTarget.open) releaseChatStick(e.currentTarget, e.currentTarget);
+          else anchorChatCollapse(e.currentTarget, e.currentTarget);
+        }}
+      >
         <summary>思考过程</summary>
         <div>{part.text}</div>
       </details>

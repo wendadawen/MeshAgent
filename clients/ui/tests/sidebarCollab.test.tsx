@@ -10,8 +10,11 @@ import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { AppShell } from "../src/views/AppShell";
+import { TopBar } from "../src/views/chat/TopBar";
 import { testConnectedState } from "./fixtures/bridge";
-import { resetMeshState, testSession, testTask } from "./fixtures/domain";
+import { resetMeshState, testSession, testTask, testTimeline } from "./fixtures/domain";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -38,6 +41,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("默认仅展示顶层主会话，不渲染旧子会话管理树", () => {
@@ -372,5 +376,81 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     useMesh.setState({ activeId: "child-new", newChat: null });
     restoreSessionList([archivedTop, newerChild, liveTop]);
     expect(useMesh.getState().activeId).toBe("child-new");
+  });
+
+  it("查看子会话时侧栏保持父会话高亮，切换会话自动展开折叠分组并最小入屏", () => {
+    const parent = makeSession({ id: "p-active", title: "父会话", cwd: "/tmp/proj-a" });
+    const child = makeSession({
+      id: "c-active",
+      parent_id: "p-active",
+      title: "子会话",
+      cwd: "/tmp/proj-a",
+    });
+    const other = makeSession({ id: "p-other", title: "其他会话", cwd: "/tmp/proj-b" });
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    useMesh.setState({
+      sessions: [parent, child, other],
+      activeId: "p-other",
+      mode: "chat",
+    });
+
+    const view = render(<SessionList query="" narrow={false} />);
+    // 先折叠 proj-a 分组。
+    fireEvent.click(view.getByText("proj-a"));
+    expect(view.container.querySelector('[data-session-id="p-active"]')).toBeNull();
+
+    // 通过外部动作切入子会话 c-active：应自动展开 proj-a、高亮父会话 p-active 并最小入屏。
+    scrollIntoView.mockClear();
+    act(() => {
+      useMesh.setState({ activeId: "c-active" });
+    });
+    const parentRow = view.container.querySelector('[data-session-id="p-active"]');
+    expect(parentRow).toBeTruthy();
+    expect(parentRow?.className).toMatch(/rowOn/);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+  });
+
+  it("移动端在子会话中仅保留单个返回按钮，顶栏返回与系统返回手势优先回到父会话", () => {
+    stubMatchMedia(true);
+    const parent = makeSession({ id: "p-mob", title: "移动主会话" });
+    const child = makeSession({ id: "c-mob", parent_id: "p-mob", title: "移动子会话" });
+    useMesh.setState({
+      sessions: [parent, child],
+      activeId: "c-mob",
+      mode: "chat",
+      narrowView: "chat",
+      timelines: {
+        "p-mob": testTimeline([]),
+        "c-mob": testTimeline([]),
+      },
+    });
+
+    // TopBar 窄屏仅渲染一个返回主会话按钮（不再出现双返回按钮），点击直返父会话。
+    const selectSpy = vi.spyOn(actionsMod, "selectSession");
+    const top = render(<TopBar session={child} narrow collapsed={false} onExpand={() => {}} />);
+    const backButtons = top.getAllByRole("button", { name: /返回/ });
+    expect(backButtons).toHaveLength(1);
+    fireEvent.click(backButtons[0]!);
+    expect(selectSpy).toHaveBeenCalledWith("p-mob");
+    top.unmount();
+
+    // AppShell 移动端系统返回手势：在子会话中先回到父会话，再按一次才退到会话列表。
+    selectSpy.mockRestore();
+    useMesh.setState({ activeId: "c-mob", narrowView: "chat", mode: "chat" });
+    render(<AppShell />);
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    expect(useMesh.getState().activeId).toBe("p-mob");
+    expect(useMesh.getState().narrowView).toBe("chat");
+
+    act(() => {
+      expect(dispatchBack()).toBe(true);
+    });
+    expect(useMesh.getState().narrowView).toBe("list");
   });
 });
