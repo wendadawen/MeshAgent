@@ -534,4 +534,67 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     act(() => view.rerender(<Harness entries={entries} lastSeq={12} />));
     expect(box.scrollTop).toBe(1240);
   });
+
+  it("上方执行步骤自动折叠重组 DOM 后，按语义 data-part-id 锚点同步零跳动回补正文视口位置", () => {
+    const scrollEl = document.createElement("div");
+    const flowEl = document.createElement("div");
+    const entry = document.createElement("div");
+    entry.dataset.entryKey = "t-1";
+    const article = document.createElement("article");
+    const step1 = document.createElement("div");
+    step1.dataset.partId = "tl-1";
+    const step2 = document.createElement("div");
+    step2.dataset.partId = "tl-2";
+    const reply = document.createElement("div");
+    reply.dataset.partId = "tx-1";
+    const para = document.createElement("p");
+    reply.append(para);
+    article.append(step1, step2, reply);
+    entry.append(article);
+    flowEl.append(entry);
+    scrollEl.append(flowEl);
+
+    let scrollH = 4000;
+    let replyDocTop = 1700;
+    let paraDocTop = 1760;
+    Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => scrollH });
+    vi.spyOn(scrollEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 600));
+    vi.spyOn(entry, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 500 - scrollEl.scrollTop, 400, 2700),
+    );
+    vi.spyOn(article, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 500 - scrollEl.scrollTop, 400, 2700),
+    );
+    vi.spyOn(step1, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 500 - scrollEl.scrollTop, 400, 600),
+    );
+    vi.spyOn(step2, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 1100 - scrollEl.scrollTop, 400, 600),
+    );
+    vi.spyOn(reply, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, replyDocTop - scrollEl.scrollTop, 400, 1500),
+    );
+    vi.spyOn(para, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, paraDocTop - scrollEl.scrollTop, 400, 200),
+    );
+
+    // 用户正在阅读正文段落（距视口顶部 20px），位于执行步骤下方。
+    scrollEl.scrollTop = 1740;
+    const anchor = captureViewportAnchor(scrollEl, flowEl);
+    expect(anchor?.sub?.partId).toBe("tx-1");
+
+    // 回合完成自动折叠 step1 + step2 为 1 个摘要按钮：DOM 子节点下标由 2 变 1，正文上移 1172px。
+    const summaryBtn = document.createElement("div");
+    step1.remove();
+    step2.remove();
+    article.insertBefore(summaryBtn, reply);
+    scrollH = 2828;
+    replyDocTop = 528;
+    paraDocTop = 588;
+
+    expect(alignToViewportAnchor(scrollEl, flowEl, anchor, 1740)).toBe(true);
+    // scrollTop 同步回补 -1172px，正文段落像素位置完全锁死（588 - 568 = 20px），零跳动。
+    expect(scrollEl.scrollTop).toBe(568);
+  });
 });

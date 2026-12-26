@@ -23,6 +23,8 @@ export function findEntryNode(flowEl: HTMLDivElement | null, key: string): HTMLE
 }
 
 interface SubAnchor {
+  /** 优先使用稳定的语义部件 ID（data-part-id），上方执行过程自动折叠重组 DOM 时依然精准回补不跳屏。 */
+  partId?: string;
   path: number[];
   tag: string;
   docTop: number;
@@ -37,7 +39,8 @@ export interface ViewportAnchor {
 }
 
 function captureSubAnchor(entryEl: HTMLElement, boxTop: number, baseTop: number): SubAnchor | null {
-  const path: number[] = [];
+  let path: number[] = [];
+  let partId: string | undefined;
   let cur: HTMLElement = entryEl;
   for (let depth = 0; depth < MAX_SUB_DEPTH; depth += 1) {
     const children = cur.children;
@@ -54,25 +57,40 @@ function captureSubAnchor(entryEl: HTMLElement, boxTop: number, baseTop: number)
       break;
     }
     if (!pickedEl || pickedIdx < 0) break;
-    path.push(pickedIdx);
+    if (pickedEl.dataset.partId) {
+      partId = pickedEl.dataset.partId;
+      path = [];
+    } else {
+      path.push(pickedIdx);
+    }
     cur = pickedEl;
     const r = cur.getBoundingClientRect();
     // 命中刚好跨越视口顶边的叶子块或其顶边已落在视口内时停止下钻。
     if (r.top >= boxTop - 2 || cur.children.length === 0) break;
   }
-  if (path.length === 0) return null;
+  if (!partId && path.length === 0) return null;
   const r = cur.getBoundingClientRect();
   if (r.height <= 0) return null;
-  return { path, tag: cur.tagName, docTop: r.top + baseTop };
+  return partId
+    ? { partId, path, tag: cur.tagName, docTop: r.top + baseTop }
+    : { path, tag: cur.tagName, docTop: r.top + baseTop };
 }
 
 function resolveSubNode(entryEl: HTMLElement, sub: SubAnchor): HTMLElement | null {
-  let cur: Element | null = entryEl;
+  const root: Element | null = sub.partId
+    ? entryEl.querySelector<HTMLElement>(`[data-part-id="${escAttr(sub.partId)}"]`)
+    : entryEl;
+  if (!root) return null;
+  let cur: Element | null = root;
   for (const idx of sub.path) {
-    if (!cur || idx < 0 || idx >= cur.children.length) return null;
+    if (!cur || idx < 0 || idx >= cur.children.length) {
+      return sub.partId && root instanceof HTMLElement ? root : null;
+    }
     cur = cur.children[idx] ?? null;
   }
-  if (!(cur instanceof HTMLElement) || cur.tagName !== sub.tag) return null;
+  if (!(cur instanceof HTMLElement) || cur.tagName !== sub.tag) {
+    return sub.partId && root instanceof HTMLElement ? root : null;
+  }
   return cur;
 }
 
@@ -115,10 +133,15 @@ export function alignToViewportAnchor(
   if (!node) return null;
   const boxTop = scrollEl.getBoundingClientRect().top;
   const curTop = scrollEl.scrollTop;
+  const hasMetrics = scrollEl.scrollHeight > 0 && scrollEl.clientHeight > 0;
+  const maxTop = hasMetrics
+    ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+    : Number.POSITIVE_INFINITY;
   const nextNodeDocTop = node.getBoundingClientRect().top - boxTop + curTop;
   let drift = nextNodeDocTop - anchor.docTop;
   anchor.docTop = nextNodeDocTop;
   if (anchor.sub) {
+    const prevPartId = anchor.sub.partId;
     const subNode = resolveSubNode(node, anchor.sub);
     if (subNode) {
       const subRect = subNode.getBoundingClientRect();
@@ -130,14 +153,18 @@ export function alignToViewportAnchor(
       }
     } else {
       anchor.sub = null;
+      // 若正在浏览的执行步骤部件因回合完成而折叠消失，将视口柔和拉回该回合顶部摘要与回复起首，避免落入深处正文。
+      if (prevPartId && nextNodeDocTop < curTop) {
+        const landingTop = Math.max(0, Math.min(maxTop, nextNodeDocTop - ANCHOR_TOP_GAP));
+        if (Math.abs(landingTop - curTop) >= 1) {
+          scrollEl.scrollTop = landingTop;
+          return true;
+        }
+      }
     }
   }
   if (Math.abs(drift) < 1) return false;
   // 若总高骤减导致浏览器先把 scrollTop 被动夹到新底边，必须以夹前位置为基线回补，避免双倍扣减甩飞视口。
-  const hasMetrics = scrollEl.scrollHeight > 0 && scrollEl.clientHeight > 0;
-  const maxTop = hasMetrics
-    ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
-    : Number.POSITIVE_INFINITY;
   const clampedByShrink =
     hasMetrics &&
     prevScrollTop !== undefined &&

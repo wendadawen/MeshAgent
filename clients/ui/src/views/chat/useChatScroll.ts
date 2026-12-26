@@ -430,7 +430,21 @@ export function useChatScroll(options: ChatScrollOptions) {
       const { hideAt } = getPillThresholds(box.clientHeight);
       if (distBottom(box) > hideAt) setPill("fresh");
     }
-    if (box) act.followBottom(box);
+    if (box) {
+      if (s.stick) {
+        act.followBottom(box);
+      } else if (
+        s.opened &&
+        !s.jumping &&
+        s.touch === "idle" &&
+        s.viewAnchor &&
+        s.focusIndex === null
+      ) {
+        // 回合完成自动折叠执行过程或正文变化时，在浏览器 paint 前同步按语义子锚点回补 scrollTop，彻底消除闪跳。
+        act.alignViewport(box);
+      }
+      act.maybeAutoFill(box);
+    }
   }, [lastSeq, tailSig, prepending]);
 
   // 单例增量条目 ResizeObserver：短对话也提前沉淀实测高度，平滑跨过虚拟化阈值且拦截上方异变跳动。

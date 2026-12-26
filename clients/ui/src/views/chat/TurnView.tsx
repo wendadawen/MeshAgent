@@ -129,7 +129,6 @@ export const TurnView = memo(function TurnView(props: {
   );
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
-  const wasLiveRef = useRef(live);
   const prevKeyRef = useRef(scopedKey);
   const [localExpanded, setLocalExpanded] = useState(false);
   const [openThinks, setOpenThinks] = useState<ReadonlySet<string>>(() => new Set());
@@ -146,10 +145,8 @@ export const TurnView = memo(function TurnView(props: {
   const stepsScrollRef = useRef<HTMLDivElement>(null);
   const [stepsFade, setStepsFade] = useState<FadeState>("none");
 
-  // 回合刚从 live 演进为 done 时保持步骤展开，避免结束瞬间自动折叠把正文甩飞；历史或重挂载仍默认折叠。
   const keyChanged = prevKeyRef.current !== scopedKey;
-  const justFinished = !keyChanged && wasLiveRef.current && turn.state === "done";
-  const effectiveExpanded = keyChanged ? false : expanded || justFinished;
+  const effectiveExpanded = keyChanged ? false : expanded;
 
   // 只折叠已有正式答复的成功轮次，保留失败现场，且不把插话后的步骤抽提到插话上方。
   const tail = turn.parts.at(-1);
@@ -167,21 +164,10 @@ export const TurnView = memo(function TurnView(props: {
   useLayoutEffect(() => {
     if (prevKeyRef.current !== scopedKey) {
       prevKeyRef.current = scopedKey;
-      wasLiveRef.current = live;
       setLocalExpanded(false);
       setOpenThinks(new Set());
-      return;
     }
-    if (live) {
-      wasLiveRef.current = true;
-    } else if (wasLiveRef.current) {
-      wasLiveRef.current = false;
-      if (turn.state === "done" && foldable) {
-        if (props.onToggleSteps && !props.stepsOpen) props.onToggleSteps(turn.key);
-        else setLocalExpanded(true);
-      }
-    }
-  }, [scopedKey, live, turn.state, foldable, turn.key, props.onToggleSteps, props.stepsOpen]);
+  }, [scopedKey]);
   const activeSearchPartId = props.activeSearchPartId ?? null;
   const searchInSteps = Boolean(
     foldable &&
@@ -286,6 +272,7 @@ export const TurnView = memo(function TurnView(props: {
                 return (
                   <div
                     key={part.id}
+                    data-part-id={part.id}
                     className={styles.stepItem}
                     data-search-part-hit={
                       isHit && part.kind !== "tool" && part.kind !== "think" ? "" : undefined
@@ -318,6 +305,7 @@ export const TurnView = memo(function TurnView(props: {
         ) : (
           <div
             key={`${props.sessionId}\0${block.part.id}`}
+            data-part-id={block.part.id}
             data-needs-input={pending(block.part) || undefined}
             data-request-id={
               block.part.kind === "approval" || block.part.kind === "question"

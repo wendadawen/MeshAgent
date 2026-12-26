@@ -69,13 +69,15 @@ it("页面可见、恢复前台或补齐历史不替用户已读；操作当前�
   ).toEqual([[mark]]);
 });
 
-it("执行中展示过程且刚完成时保留展开防跳动；历史已完成回合默认折叠，展开能找回原文", () => {
+it("执行中展示过程，完成后默认自动折叠仅留正式答复，手动展开能找回原文", () => {
   act(() => useMesh.setState({ timelines: { s1: reply(false) } }));
   const liveView = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
   expect(screen.getByText("我先看看日志")).toBeTruthy();
   act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
-  expect(screen.getByText("我先看看日志")).toBeTruthy();
+  expect(screen.queryByText("我先看看日志")).toBeNull();
   expect(screen.getByText("这是最终结论").closest("[data-reply-start]")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /查看执行过程/ }));
+  expect(screen.getByText("我先看看日志")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: /收起执行过程/ }));
   expect(screen.queryByText("我先看看日志")).toBeNull();
   liveView.unmount();

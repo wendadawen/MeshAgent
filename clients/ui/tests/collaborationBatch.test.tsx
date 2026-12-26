@@ -430,7 +430,7 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
     }
   });
 
-  it("TurnView live->done 不瞬间折叠、TurnFooter 标记 data-turn-error 且 details 收起不误触发、搜索精准展开与 Flow 顶部稳态", async () => {
+  it("TurnView live->done 默认自动折叠执行过程并标记语义 data-part-id 供滚动锚点零跳动回补", async () => {
     const liveTurn = testTurn({
       key: "turn-live",
       turnId: "turn-live",
@@ -457,9 +457,11 @@ describe("协作批次聚焦、历史收纳与单项停止", () => {
       durationMs: 1000,
     };
     const view = render(<TurnView sessionId="s1" turn={liveTurn} isLast isChild={false} />);
+    expect(view.container.querySelector('[data-part-id="tx-1"]')).toBeTruthy();
     view.rerender(<TurnView sessionId="s1" turn={doneSameTurn} isLast isChild={false} />);
-    // live -> done 保持步骤展开并显示「收起执行过程」供手动收起。
-    expect(screen.getByRole("button", { name: /收起执行过程/ })).toBeTruthy();
+    // live -> done 自动折叠执行过程，把正文直接呈现给用户并保留稳定 data-part-id 锚点。
+    expect(screen.getByRole("button", { name: /查看执行过程/ })).toBeTruthy();
+    expect(view.container.querySelector('[data-part-id="tx-1"]')).toBeTruthy();
     view.unmount();
 
     // 历史加载的 done 回合默认折叠，仅当 activeSearchPartId 命中时自动展开对应部件并标记 data-search-part-hit。
