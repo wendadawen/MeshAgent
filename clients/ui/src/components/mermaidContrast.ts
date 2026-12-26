@@ -2,6 +2,114 @@
 
 const SHAPE_SELECTOR = "rect, polygon, circle, ellipse, path";
 const SVG_NS = "http://www.w3.org/2000/svg";
+const MAX_EXPORT_SVG_DIM = 8192;
+
+const CSS_NAMED_COLORS: Readonly<Record<string, readonly [number, number, number]>> = {
+  black: [0, 0, 0],
+  white: [255, 255, 255],
+  red: [255, 0, 0],
+  green: [0, 128, 0],
+  blue: [0, 0, 255],
+  yellow: [255, 255, 0],
+  cyan: [0, 255, 255],
+  aqua: [0, 255, 255],
+  magenta: [255, 0, 255],
+  fuchsia: [255, 0, 255],
+  gray: [128, 128, 128],
+  grey: [128, 128, 128],
+  darkgray: [169, 169, 169],
+  darkgrey: [169, 169, 169],
+  lightgray: [211, 211, 211],
+  lightgrey: [211, 211, 211],
+  silver: [192, 192, 192],
+  dimgray: [105, 105, 105],
+  dimgrey: [105, 105, 105],
+  whitesmoke: [245, 245, 245],
+  ghostwhite: [248, 248, 255],
+  snow: [255, 250, 250],
+  ivory: [255, 255, 240],
+  linen: [250, 240, 230],
+  beige: [245, 245, 220],
+  cornsilk: [255, 248, 220],
+  aliceblue: [240, 248, 255],
+  azure: [240, 255, 255],
+  lavender: [230, 230, 250],
+  honeydew: [240, 255, 240],
+  mintcream: [245, 255, 250],
+  mistyrose: [255, 228, 225],
+  lightyellow: [255, 255, 224],
+  lightblue: [173, 216, 230],
+  lightgreen: [144, 238, 144],
+  lightpink: [255, 182, 193],
+  lightcyan: [224, 255, 255],
+  lightsteelblue: [176, 196, 222],
+  lightslategray: [119, 136, 153],
+  lightslategrey: [119, 136, 153],
+  slategray: [112, 128, 144],
+  slategrey: [112, 128, 144],
+  darkslategray: [47, 79, 79],
+  darkslategrey: [47, 79, 79],
+  navy: [0, 0, 128],
+  darkblue: [0, 0, 139],
+  midnightblue: [25, 25, 112],
+  indigo: [75, 0, 130],
+  purple: [128, 0, 128],
+  maroon: [128, 0, 0],
+  darkred: [139, 0, 0],
+  darkgreen: [0, 100, 0],
+  teal: [0, 128, 128],
+  olive: [128, 128, 0],
+  orange: [255, 165, 0],
+  gold: [255, 215, 0],
+  pink: [255, 192, 203],
+  coral: [255, 127, 80],
+  salmon: [250, 128, 114],
+  lime: [0, 255, 0],
+  brown: [165, 42, 42],
+  tan: [210, 180, 140],
+  khaki: [240, 230, 140],
+  plum: [221, 160, 221],
+  violet: [238, 130, 238],
+  wheat: [245, 222, 179],
+  gainsboro: [220, 220, 220],
+  rebeccapurple: [102, 51, 153],
+  steelblue: [70, 130, 180],
+  royalblue: [65, 105, 225],
+  dodgerblue: [30, 144, 255],
+  skyblue: [135, 206, 235],
+  powderblue: [176, 224, 230],
+  crimson: [220, 20, 60],
+  tomato: [255, 99, 71],
+};
+
+function parseHueDegrees(raw: string): number {
+  const s = raw.trim().toLowerCase();
+  let deg = Number.NaN;
+  if (s.endsWith("turn")) deg = Number.parseFloat(s.slice(0, -4)) * 360;
+  else if (s.endsWith("rad")) deg = (Number.parseFloat(s.slice(0, -3)) * 180) / Math.PI;
+  else if (s.endsWith("grad")) deg = Number.parseFloat(s.slice(0, -4)) * 0.9;
+  else if (s.endsWith("deg")) deg = Number.parseFloat(s.slice(0, -3));
+  else deg = Number.parseFloat(s);
+  if (!Number.isFinite(deg)) return Number.NaN;
+  return ((deg % 360) + 360) % 360;
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hp = h / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (hp < 1) [r1, g1, b1] = [c, x, 0];
+  else if (hp < 2) [r1, g1, b1] = [x, c, 0];
+  else if (hp < 3) [r1, g1, b1] = [0, c, x];
+  else if (hp < 4) [r1, g1, b1] = [0, x, c];
+  else if (hp < 5) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  const m = l - c / 2;
+  return [(r1 + m) * 255, (g1 + m) * 255, (b1 + m) * 255];
+}
 
 function parseColorChannel(raw: string): number {
   const s = raw.trim();
@@ -25,10 +133,14 @@ function parseAlphaChannel(raw: string | undefined): number {
   return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : Number.NaN;
 }
 
-/** 解析 CSS 颜色字面量（#rgb / #rgba / #rrggbb / #rrggbbaa / rgb / rgba）为 `[r, g, b, a]`。 */
+/** 解析 CSS 颜色字面量（hex / rgb / rgba / hsl / hsla / 具名色）为 `[r, g, b, a]`。 */
 function parseCssColorRgba(raw: string): [number, number, number, number] | null {
   const s = raw.trim().toLowerCase();
   if (!s || s === "none" || s === "transparent" || s.startsWith("url(")) return null;
+  if (Object.hasOwn(CSS_NAMED_COLORS, s)) {
+    const rgb = CSS_NAMED_COLORS[s]!;
+    return [rgb[0], rgb[1], rgb[2], 1];
+  }
   if (s.startsWith("#")) {
     const hex = s.slice(1);
     if ((hex.length === 3 || hex.length === 4) && /^[0-9a-f]+$/.test(hex)) {
@@ -55,14 +167,34 @@ function parseCssColorRgba(raw: string): [number, number, number, number] | null
     /^rgba?\(\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/.exec(
       s,
     );
-  if (!rgbMatch) return null;
-  const r = parseColorChannel(rgbMatch[1] ?? "");
-  const g = parseColorChannel(rgbMatch[2] ?? "");
-  const b = parseColorChannel(rgbMatch[3] ?? "");
-  const a = parseAlphaChannel(rgbMatch[4]);
-  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+  if (rgbMatch) {
+    const r = parseColorChannel(rgbMatch[1] ?? "");
+    const g = parseColorChannel(rgbMatch[2] ?? "");
+    const b = parseColorChannel(rgbMatch[3] ?? "");
+    const a = parseAlphaChannel(rgbMatch[4]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+      return null;
+    }
+    return [r, g, b, a];
+  }
+  const hslMatch =
+    /^hsla?\(\s*([-+]?[\d.]+(?:deg|grad|rad|turn)?)\s*[,\s]\s*([\d.]+)%\s*[,\s]\s*([\d.]+)%(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/.exec(
+      s,
+    );
+  if (!hslMatch) return null;
+  const h = parseHueDegrees(hslMatch[1] ?? "");
+  const sat = Number.parseFloat(hslMatch[2] ?? "") / 100;
+  const light = Number.parseFloat(hslMatch[3] ?? "") / 100;
+  const a = parseAlphaChannel(hslMatch[4]);
+  if (
+    !Number.isFinite(h) ||
+    !Number.isFinite(sat) ||
+    !Number.isFinite(light) ||
+    !Number.isFinite(a)
+  ) {
     return null;
   }
+  const [r, g, b] = hslToRgb(h, Math.min(1, Math.max(0, sat)), Math.min(1, Math.max(0, light)));
   return [r, g, b, a];
 }
 
@@ -153,23 +285,50 @@ function readStyleOrAttr(el: Element, prop: "fill" | "fill-opacity" | "opacity")
   if (styleAttr) {
     const re = STYLE_PROP_RE[prop];
     re.lastIndex = 0;
-    let last: string | null = null;
+    let lastNormal: string | null = null;
+    let lastImportant: string | null = null;
     for (let m = re.exec(styleAttr); m !== null; m = re.exec(styleAttr)) {
-      if (m[1]) last = m[1];
+      if (!m[1]) continue;
+      const raw = m[1].trim();
+      if (IMPORTANT_TAIL_RE.test(raw)) {
+        const val = raw.replace(IMPORTANT_TAIL_RE, "").trim();
+        if (val) lastImportant = val;
+      } else if (raw) {
+        lastNormal = raw;
+      }
     }
-    if (last !== null) {
-      const stripped = last.trim().replace(IMPORTANT_TAIL_RE, "").trim();
-      if (stripped) return stripped;
-    }
+    const chosen = lastImportant ?? lastNormal;
+    if (chosen !== null) return chosen;
   }
   const attr = el.getAttribute(prop);
   return attr ? attr.trim().replace(IMPORTANT_TAIL_RE, "").trim() : null;
 }
 
+/** 优先读取已挂载真实 DOM 上的计算样式（覆盖内嵌 `<style>` 规则），离屏或无值时回退行内样式与属性。 */
+function readComputedOrAttr(el: Element, prop: "fill" | "fill-opacity" | "opacity"): string | null {
+  if (
+    el.isConnected &&
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    const cs = window.getComputedStyle(el);
+    const val = (
+      prop === "fill" ? cs.fill : prop === "fill-opacity" ? cs.fillOpacity : cs.opacity
+    )?.trim();
+    if (
+      val &&
+      (prop !== "fill" || val !== "rgb(0, 0, 0)" || readStyleOrAttr(el, "fill") !== null)
+    ) {
+      return val;
+    }
+  }
+  return readStyleOrAttr(el, prop);
+}
+
 function readEffectiveOpacity(el: Element): number {
   let factor = 1;
   for (const prop of ["fill-opacity", "opacity"] as const) {
-    const raw = readStyleOrAttr(el, prop);
+    const raw = readComputedOrAttr(el, prop);
     if (!raw) continue;
     const parsed = parseAlphaChannel(raw);
     if (Number.isFinite(parsed)) factor *= parsed;
@@ -197,7 +356,7 @@ type GroupBg =
 function inspectShapeFill(shape: Element, groupFill: string | null): ShapeFillState {
   const opacity = readEffectiveOpacity(shape);
   if (opacity <= 0.01) return { kind: "transparent" };
-  const raw = readStyleOrAttr(shape, "fill") ?? groupFill;
+  const raw = readComputedOrAttr(shape, "fill") ?? groupFill;
   if (raw === null) return { kind: "unstyled" };
   const lower = raw.trim().toLowerCase();
   if (!lower || lower === "none" || lower === "transparent") return { kind: "transparent" };
@@ -251,16 +410,14 @@ function inspectGroupBackground(group: Element): GroupBg | null {
   return hasOwnThemeShape ? { kind: "theme-default" } : null;
 }
 
-/** 由内向外查找文字节点最近的归属背景，防止外层浅底 subgraph 穿透覆盖深底子节点文字。 */
+/** 由内向外查找文字节点最近的归属背景，完整乘入所有祖先 `<g opacity>` 防止暗底误判为纯白。 */
 function resolveTextBackground(
   textEl: Element,
   svg: Element,
   surfaceRgb: readonly [number, number, number],
   cache: Map<Element, GroupBg | null>,
 ): [number, number, number] | null {
-  const layers: Array<[number, number, number, number]> = [];
-  let foundAny = false;
-
+  const chain: Array<{ el: Element; bg: GroupBg | null; ownOpacity: number }> = [];
   for (let cur = textEl.parentElement; cur && cur !== svg; cur = cur.parentElement) {
     if (cur.tagName.toLowerCase() !== "g") continue;
     let bg = cache.get(cur);
@@ -268,11 +425,29 @@ function resolveTextBackground(
       bg = inspectGroupBackground(cur);
       cache.set(cur, bg);
     }
+    chain.push({ el: cur, bg, ownOpacity: readEffectiveOpacity(cur) });
+  }
+
+  // 计算每一层从外到内的累积祖先透明度
+  const outerOpacity: number[] = new Array(chain.length).fill(1);
+  let accOpacity = 1;
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    outerOpacity[i] = accOpacity;
+    accOpacity *= chain[i]!.ownOpacity;
+  }
+
+  const layers: Array<[number, number, number, number]> = [];
+  let foundAny = false;
+  for (let i = 0; i < chain.length; i += 1) {
+    const { bg } = chain[i]!;
     if (!bg) continue;
     foundAny = true;
     if (bg.kind === "theme-default") break;
-    layers.push(bg.rgba);
-    if (bg.rgba[3] >= 0.99) break;
+    const effAlpha = Math.min(1, Math.max(0, bg.rgba[3] * outerOpacity[i]!));
+    if (effAlpha > 0.01) {
+      layers.push([bg.rgba[0], bg.rgba[1], bg.rgba[2], effAlpha]);
+    }
+    if (effAlpha >= 0.99) break;
   }
 
   if (!foundAny) return null;
@@ -283,15 +458,36 @@ function resolveTextBackground(
   return acc;
 }
 
+/** 读取文字节点的有效填充色（tspan 无显式填充时向上回退到父 `<text>`）。 */
+function readTextFill(textEl: Element): string | null {
+  const direct = readComputedOrAttr(textEl, "fill");
+  if (direct) return direct;
+  if (textEl.tagName.toLowerCase() === "tspan" && textEl.parentElement) {
+    return readComputedOrAttr(textEl.parentElement, "fill");
+  }
+  return null;
+}
+
+/** 读取浅色模式画布底色 RGB，用于评估低透明自定义色块合成后的真实亮度。 */
+function readLightSurfaceRgb(): [number, number, number] {
+  for (const token of ["--color-surface", "--color-bg"]) {
+    const rgba = parseCssColorRgba(readCssToken(token));
+    if (rgba && rgba[3] >= 0.5 && relativeLuminance(rgba[0], rgba[1], rgba[2]) > 0.5) {
+      return [rgba[0], rgba[1], rgba[2]];
+    }
+  }
+  return [255, 255, 255];
+}
+
 /**
- * 暗色模式下自动修正 Mermaid 自定义浅色底节点的白字隐身问题，以及深色底节点的黑字隐身问题；
- * 逐文字节点自内向外解析最近有效背景色，避免浅色 subgraph 穿透覆盖内层深底节点；
- * 对 rgba / 低 alpha 填充先与下层背景或暗色画布混合再判亮度，杜绝半透明浅色蒙层触发对比度反转。
+ * 自动修正 Mermaid 节点文字对比度问题：
+ * - 暗色模式：修正浅底白字与深底黑字；
+ * - 亮色模式：仅救援显式深色底配深色字的低对比节点。
  */
-export function fixMermaidDarkContrast(svg: Element) {
+export function fixMermaidContrast(svg: Element, isDark: boolean) {
   const darkInk = resolveThemeInk("dark");
   const lightInk = resolveThemeInk("light");
-  const surfaceRgb = readDarkSurfaceRgb();
+  const surfaceRgb = isDark ? readDarkSurfaceRgb() : readLightSurfaceRgb();
   const groupBgCache = new Map<Element, GroupBg | null>();
 
   for (const textEl of svg.querySelectorAll("text, tspan")) {
@@ -299,11 +495,11 @@ export function fixMermaidDarkContrast(svg: Element) {
     if (!fillColor) continue;
 
     const bgLum = relativeLuminance(fillColor[0], fillColor[1], fillColor[2]);
-    if (bgLum > 0.45) {
+    if (isDark && bgLum > 0.45) {
       // 浅色糖果节点配深色字，防止暗色主题默认浅字看不清。
       applyTextFill(textEl, darkInk);
     } else if (bgLum < 0.2) {
-      const rawTextFill = readStyleOrAttr(textEl, "fill");
+      const rawTextFill = readTextFill(textEl);
       const parsedText = rawTextFill ? parseCssColorRgba(rawTextFill) : null;
       if (!parsedText) continue;
       const textAlpha = parsedText[3] * readEffectiveOpacity(textEl);
@@ -317,6 +513,10 @@ export function fixMermaidDarkContrast(svg: Element) {
       }
     }
   }
+}
+
+export function fixMermaidDarkContrast(svg: Element) {
+  fixMermaidContrast(svg, true);
 }
 
 /** 将已渲染的 Mermaid SVG 序列化为 UTF-8 安全的 data:image/svg+xml;base64 URL，并注入主题底色矩形防止灯箱透明底不可读。 */
@@ -351,10 +551,23 @@ export function svgElementToDataUrl(svg: Element): string {
       bgW = String(vbW);
       bgH = String(vbH);
       if (!clone.getAttribute("width") || clone.getAttribute("width") === "100%") {
-        clone.setAttribute("width", String(Math.ceil(vbW)));
-      }
-      if (!clone.getAttribute("height") || clone.getAttribute("height") === "100%") {
-        clone.setAttribute("height", String(Math.ceil(vbH)));
+        const scale = Math.min(1, MAX_EXPORT_SVG_DIM / Math.max(vbW, vbH));
+        const outW = Math.max(1, Math.min(MAX_EXPORT_SVG_DIM, Math.ceil(vbW * scale)));
+        const outH = Math.max(1, Math.min(MAX_EXPORT_SVG_DIM, Math.ceil(vbH * scale)));
+        clone.setAttribute("width", String(outW));
+        clone.setAttribute("height", String(outH));
+      } else {
+        const rawW = Number.parseFloat(clone.getAttribute("width") ?? "");
+        const rawH = Number.parseFloat(clone.getAttribute("height") ?? "");
+        if (
+          Number.isFinite(rawW) &&
+          Number.isFinite(rawH) &&
+          Math.max(rawW, rawH) > MAX_EXPORT_SVG_DIM
+        ) {
+          const scale = MAX_EXPORT_SVG_DIM / Math.max(rawW, rawH);
+          clone.setAttribute("width", String(Math.max(1, Math.ceil(rawW * scale))));
+          clone.setAttribute("height", String(Math.max(1, Math.ceil(rawH * scale))));
+        }
       }
     }
   }
