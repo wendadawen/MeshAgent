@@ -221,6 +221,10 @@ impl OutboundWriter {
         true
     }
 
+    pub(super) async fn send_control(&self, frame: ServerFrame) -> bool {
+        self.control_tx.send((frame, None)).await.is_ok()
+    }
+
     pub(super) async fn send_data(&self, frame: ServerFrame) -> bool {
         self.data_tx.send((frame, None)).await.is_ok()
     }
@@ -288,16 +292,20 @@ async fn run_writer(
     loop {
         let pending_hb = crate::util::lock_unpoisoned(&heartbeat_ack).take();
         let (frame, done) = if let Some(ts) = pending_hb {
-            if let Ok(term) = terminal_rx.try_recv() {
-                match term {
-                    Terminal::Reject(error, done) => {
+            if !terminal_closed {
+                match terminal_rx.try_recv() {
+                    Ok(Terminal::Reject(error, done)) => {
                         let ok =
                             send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
                         let _ = done.send(ok);
+                        break;
                     }
-                    Terminal::Abort => {}
+                    Ok(Terminal::Abort) => break,
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        terminal_closed = true;
+                    }
                 }
-                break;
             }
             // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
             if prefer_data && let Ok(item) = data_rx.try_recv() {

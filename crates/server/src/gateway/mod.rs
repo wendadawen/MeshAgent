@@ -146,12 +146,14 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    /// 已授权的停机请求不随对端断开取消；写出响应或达到上限后通知进程退出。
+    /// 仅在停机响应确认写出后通知进程退出；写出失败、超时或连接取消时不触发停机。
     async fn stop_after_reply(&self, send: impl Future<Output = bool>) -> bool {
         let sent = tokio::time::timeout(Duration::from_secs(2), send)
             .await
             .unwrap_or(false);
-        self.stop_request.notify_one();
+        if sent {
+            self.stop_request.notify_one();
+        }
         sent
     }
 
@@ -351,6 +353,8 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
     })
 }
 
+#[cfg(test)]
+mod critical_fixes_tests;
 #[cfg(test)]
 mod tests;
 

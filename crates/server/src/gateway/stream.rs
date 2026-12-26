@@ -20,8 +20,10 @@ use crate::gateway::stream_sync::{
 
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
+/// 单条连接允许同时在途的常规 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
 const MAX_INFLIGHT_RPCS: usize = 64;
+/// 紧急控制指令（中断会话、停止 Hub）的独立并发槽位上限，避免被常规慢请求饿死同时防滥用。
+pub(super) const MAX_EMERGENCY_INFLIGHT_RPCS: usize = 16;
 
 /// 处理一条传输通道的完整生命周期。
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
@@ -49,6 +51,9 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let conn_id = uuid::Uuid::new_v4();
+    if let Some(principal) = hs.principal.as_ref() {
+        state.focus.register_conn(conn_id, &principal.link_id);
+    }
     let conn = Connection {
         conn_id,
         channel: &channel,
@@ -85,15 +90,15 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let _ = channel.close().await;
 }
 
-struct Connection<'a> {
-    conn_id: uuid::Uuid,
-    channel: &'a Arc<dyn Channel>,
-    writer: &'a OutboundWriter,
-    peer: &'a str,
-    state: &'a Arc<AppState>,
-    principal: Option<Principal>,
-    cancel_rx: watch::Receiver<bool>,
-    inflight: Arc<Semaphore>,
+pub(super) struct Connection<'a> {
+    pub(super) conn_id: uuid::Uuid,
+    pub(super) channel: &'a Arc<dyn Channel>,
+    pub(super) writer: &'a OutboundWriter,
+    pub(super) peer: &'a str,
+    pub(super) state: &'a Arc<AppState>,
+    pub(super) principal: Option<Principal>,
+    pub(super) cancel_rx: watch::Receiver<bool>,
+    pub(super) inflight: Arc<Semaphore>,
 }
 
 async fn run_loop(
@@ -123,6 +128,7 @@ async fn run_loop(
     let mut prefer_sync = false;
     let mut frames_enabled = false;
     let mut catchup = CatchupPage::default();
+    let emergency_inflight = Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS));
     if sync.force_resync {
         catchup.schedule_resync(sync.catchup_until.unwrap_or(sync.last_sent));
         sync.force_resync = false;
@@ -180,7 +186,7 @@ async fn run_loop(
                 };
                 match unauth.decode_frame(&bytes, writer).await {
                     Ok(Some(frame)) => {
-                        if !handle_client(&conn, frame).await {
+                        if !handle_client_with_emergency(&conn, &emergency_inflight, frame).await {
                             break;
                         }
                     }
@@ -278,11 +284,34 @@ async fn run_loop(
     }
 }
 
+fn is_emergency_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::InterruptSession { .. } | Command::InterruptSessionAll { .. } | Command::StopHub
+    )
+}
+
+#[cfg(test)]
 async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
+    let emergency_inflight = Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS));
+    handle_client_with_emergency(conn, &emergency_inflight, frame).await
+}
+
+pub(super) async fn handle_client_with_emergency(
+    conn: &Connection<'_>,
+    emergency_inflight: &Arc<Semaphore>,
+    frame: ClientFrame,
+) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
         ClientFrame::Request { id, command } => {
-            let Ok(permit) = Arc::clone(&conn.inflight).try_acquire_owned() else {
+            let emergency = is_emergency_command(&command);
+            let permits = if emergency {
+                emergency_inflight
+            } else {
+                &conn.inflight
+            };
+            let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
                 let result = RpcResult::Err(ErrorPayload::new(
                     ErrorCode::RateLimited,
                     "在途并发请求过多，请稍后重试",
@@ -305,9 +334,14 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
                 let result = match conn.principal.as_ref() {
                     Some(principal) => match conn.state.auth.link(&principal.link_id).await {
                         Ok(_) => {
-                            conn.state
-                                .focus
-                                .set(conn.conn_id, session_id, active, desktop, stream);
+                            conn.state.focus.set_for_link(
+                                conn.conn_id,
+                                &principal.link_id,
+                                session_id,
+                                active,
+                                desktop,
+                                stream,
+                            );
                             router::ok(Reply::Ok)
                         }
                         Err(err) => router::fail(err),
@@ -324,18 +358,43 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
             let mut cancel = conn.cancel_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                if *cancel.borrow() {
+                    return;
+                }
                 let stop = matches!(command, Command::StopHub);
                 let result = tokio::select! {
                     biased;
                     _ = cancel.changed() => return,
                     result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command) => result,
                 };
+                if *cancel.borrow() {
+                    return;
+                }
                 let stop = stop && matches!(&result, RpcResult::Ok(reply) if **reply == Reply::Ok);
                 let frame = ServerFrame::Response { id, result };
                 let sent = if stop {
-                    state
-                        .stop_after_reply(writer.send_and_wait(false, frame))
-                        .await
+                    let Some(auth_principal) = principal.as_ref() else {
+                        return;
+                    };
+                    // 停机前复查 Link 仍有效且连接未取消，仅在响应确认写出且未被吊销后才触发停机。
+                    if state.auth.link(&auth_principal.link_id).await.is_err() || *cancel.borrow() {
+                        return;
+                    }
+                    let send = async {
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.changed() => false,
+                            sent = writer.send_and_wait(true, frame) => sent,
+                        };
+                        sent && state.auth.link(&auth_principal.link_id).await.is_ok()
+                    };
+                    state.stop_after_reply(send).await
+                } else if emergency {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.changed() => return,
+                        sent = writer.send_control(frame) => sent,
+                    }
                 } else {
                     tokio::select! {
                         biased;
@@ -343,7 +402,7 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
                         sent = writer.send_data(frame) => sent,
                     }
                 };
-                if !sent {
+                if !sent && !*cancel.borrow() {
                     tracing::warn!(id, "发送请求响应失败，关闭连接");
                     writer.abort();
                 }

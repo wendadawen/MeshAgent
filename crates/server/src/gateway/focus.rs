@@ -12,15 +12,52 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FocusState {
+    link_id: Option<String>,
     session_id: Option<String>,
     active: bool,
     desktop: bool,
     stream: StreamFilter,
 }
 
+#[derive(Debug, Clone)]
+struct ConnMeta {
+    link_id: String,
+    superseded: bool,
+}
+
+#[derive(Default)]
+struct FocusInner {
+    conns: HashMap<Uuid, FocusState>,
+    conn_meta: HashMap<Uuid, ConnMeta>,
+    link_latest: HashMap<String, Uuid>,
+}
+
+impl FocusInner {
+    /// 将 `conn_id` 激活为该 Link 当前唯一有效连接，并立即驱逐并标记该 Link 的旧连接焦点失效。
+    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) {
+        if let Some(prev_id) = self.link_latest.insert(link_id.to_owned(), conn_id)
+            && prev_id != conn_id
+        {
+            self.conns.remove(&prev_id);
+            if let Some(prev_meta) = self.conn_meta.get_mut(&prev_id) {
+                prev_meta.superseded = true;
+            }
+        }
+        self.conns
+            .retain(|id, state| *id == conn_id || state.link_id.as_deref() != Some(link_id));
+        self.conn_meta.insert(
+            conn_id,
+            ConnMeta {
+                link_id: link_id.to_owned(),
+                superseded: false,
+            },
+        );
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FocusRegistry {
-    conns: StdMutex<HashMap<Uuid, FocusState>>,
+    inner: StdMutex<FocusInner>,
 }
 
 fn normalize_stream(stream: StreamFilter) -> StreamFilter {
@@ -40,7 +77,55 @@ fn normalize_stream(stream: StreamFilter) -> StreamFilter {
 }
 
 impl FocusRegistry {
-    /// 更新指定连接的聚焦会话、前后台状态与高频流过滤模式。
+    /// 新认证连接上线时登记其所属 Link，并立即清理该 Link 滞留的旧连接焦点记录。
+    pub(crate) fn register_conn(&self, conn_id: Uuid, link_id: &str) {
+        let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        inner.activate_conn(conn_id, link_id);
+    }
+
+    /// 按所属 Link 更新指定连接的聚焦会话、前后台状态与高频流过滤模式；已被新连接取代的旧连接更新将被忽略。
+    pub(crate) fn set_for_link(
+        &self,
+        conn_id: Uuid,
+        link_id: &str,
+        session_id: Option<String>,
+        active: bool,
+        desktop: bool,
+        stream: StreamFilter,
+    ) {
+        let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        match inner.conn_meta.get(&conn_id) {
+            Some(meta) if meta.superseded => return,
+            Some(meta) if meta.link_id == link_id => {
+                if inner
+                    .link_latest
+                    .get(link_id)
+                    .is_some_and(|latest| *latest != conn_id)
+                {
+                    return;
+                }
+            }
+            _ => {
+                inner.activate_conn(conn_id, link_id);
+            }
+        }
+        let cleaned = session_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        inner.conns.insert(
+            conn_id,
+            FocusState {
+                link_id: Some(link_id.to_owned()),
+                session_id: cleaned,
+                active,
+                desktop,
+                stream: normalize_stream(stream),
+            },
+        );
+    }
+
+    /// 更新指定连接的聚焦会话、前后台状态与高频流过滤模式（单测无 Link 身份辅助入口）。
+    #[cfg(test)]
     pub(crate) fn set(
         &self,
         conn_id: Uuid,
@@ -52,9 +137,10 @@ impl FocusRegistry {
         let cleaned = session_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
-        crate::util::lock_unpoisoned(&self.conns).insert(
+        crate::util::lock_unpoisoned(&self.inner).conns.insert(
             conn_id,
             FocusState {
+                link_id: None,
                 session_id: cleaned,
                 active,
                 desktop,
@@ -63,12 +149,21 @@ impl FocusRegistry {
         );
     }
 
-    /// 连接断开时清理其聚焦状态。
+    /// 连接断开时清理其聚焦状态与连接元数据，且不误删已被新连接接管的 `link_latest`。
     pub(crate) fn remove(&self, conn_id: Uuid) {
-        crate::util::lock_unpoisoned(&self.conns).remove(&conn_id);
+        let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        inner.conns.remove(&conn_id);
+        if let Some(meta) = inner.conn_meta.remove(&conn_id)
+            && inner
+                .link_latest
+                .get(&meta.link_id)
+                .is_some_and(|latest| *latest == conn_id)
+        {
+            inner.link_latest.remove(&meta.link_id);
+        }
     }
 
-    /// 是否存在另一台前台活跃的桌面端正在直视同一会话（用于抑制移动端重复完成通知）。
+    /// 是否存在另一台前台活跃的桌面端正在直视同一会话（用于抑制移动端重复完成通知，同一 Link 的过期连接不计入）。
     pub(crate) fn has_other_desktop_viewing(
         &self,
         conn_id: Uuid,
@@ -77,9 +172,20 @@ impl FocusRegistry {
         let Some(sid) = session_id else {
             return false;
         };
-        let map = crate::util::lock_unpoisoned(&self.conns);
-        map.iter().any(|(other_id, state)| {
+        let inner = crate::util::lock_unpoisoned(&self.inner);
+        let self_link_id = inner
+            .conn_meta
+            .get(&conn_id)
+            .map(|meta| meta.link_id.as_str())
+            .or_else(|| {
+                inner
+                    .conns
+                    .get(&conn_id)
+                    .and_then(|state| state.link_id.as_deref())
+            });
+        inner.conns.iter().any(|(other_id, state)| {
             *other_id != conn_id
+                && self_link_id.is_none_or(|lid| state.link_id.as_deref() != Some(lid))
                 && state.desktop
                 && state.active
                 && state.session_id.as_deref() == Some(sid)
@@ -105,8 +211,8 @@ impl FocusRegistry {
         let Some(sid) = session_id else {
             return false;
         };
-        let map = crate::util::lock_unpoisoned(&self.conns);
-        let Some(state) = map.get(&conn_id) else {
+        let inner = crate::util::lock_unpoisoned(&self.inner);
+        let Some(state) = inner.conns.get(&conn_id) else {
             return false;
         };
         match &state.stream {
