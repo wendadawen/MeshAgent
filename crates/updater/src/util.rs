@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use semver::Version;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// SemVer 字符串最大字节上限（兼容预发布与构建号，防止超长 `+build` 触发 `ENAMETOOLONG`）。
 const MAX_SEMVER_LEN: usize = 128;
@@ -101,6 +101,31 @@ pub(crate) async fn open_regular_single_link(
         }
     }
     Ok((file, fd_meta))
+}
+
+/// 安全读取有界常规单链接文件（防 symlink / hardlink / FIFO / 超大文件 / TOCTOU）。
+pub(crate) async fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, RegularFileError> {
+    let (file, meta) = open_regular_single_link(path).await?;
+    if meta.len() > max_bytes {
+        return Err(RegularFileError::Unsafe(format!(
+            "文件超出安全大小上限（{max_bytes} 字节）"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| RegularFileError::Io(err.to_string()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(RegularFileError::Unsafe(format!(
+            "文件超出安全大小上限（{max_bytes} 字节）"
+        )));
+    }
+    Ok(buf)
 }
 
 /// 判断给定 `Metadata` 的修改时间是否已超过 `max_age`。

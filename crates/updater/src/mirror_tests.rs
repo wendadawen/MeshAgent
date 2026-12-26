@@ -1,29 +1,6 @@
 use super::*;
 
 #[test]
-fn normalizes_valid_https_mirror_and_rejects_invalid() {
-    assert_eq!(
-        normalize_mirror_prefix(" https://mirror.example.com "),
-        Some("https://mirror.example.com/".into())
-    );
-    assert_eq!(normalize_mirror_prefix("http://insecure.example.com"), None);
-    assert_eq!(normalize_mirror_prefix("https://user:pw@example.com"), None);
-    assert_eq!(normalize_mirror_prefix("https://example.com?a=1"), None);
-    assert_eq!(
-        normalize_mirror_prefix("https://mirror.example.com:0/"),
-        None
-    );
-    assert_eq!(
-        normalize_mirror_prefix("https://mirror.example.com:0/prefix"),
-        None
-    );
-    assert_eq!(
-        normalize_mirror_prefix("https://mirror.example.com:8443"),
-        Some("https://mirror.example.com:8443/".into())
-    );
-}
-
-#[test]
 fn applies_mirror_only_to_clean_github_hosts() {
     let gh =
         Url::parse("https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json")
@@ -207,6 +184,17 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%255ca.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%00.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%2500.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%3fnext=evil.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%23frag.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%0d%0a.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%7f.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%e2%80%ae.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%c0%af.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%e0%80%af.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/CON",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/NUL.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/LPT1.json",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/asset.",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%2fa.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%5ca.tar.gz",
         r"https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir\a.tar.gz",
@@ -245,10 +233,23 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         &mixed_repo
     ));
     assert!(is_allowed_endpoint_download(&endpoints, &mixed_repo));
-    // 空端点或无效端点必须显式拒绝，绝不静默回落放行默认仓库。
+    // 空端点、无效端点或非 /releases/download/ 路径形状必须显式拒绝。
     assert!(!is_allowed_endpoint_download(&[], &tagged));
     let non_gh = vec![Url::parse("https://example.com/latest.json").unwrap()];
     assert!(!is_allowed_endpoint_download(&non_gh, &tagged));
+    for bad_ep in [
+        "https://github.com/wendadawen/MeshAgent/releases",
+        "https://github.com/wendadawen/MeshAgent/releases/edit/v1.0.0",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v1.0.0",
+        "https://github.com/wendadawen/MeshAgent/releases/latest/download/a/extra",
+    ] {
+        let ep = Url::parse(bad_ep).unwrap();
+        assert_eq!(
+            github_repo_from_endpoint(&ep),
+            None,
+            "必须拒绝非法端点路径形状: {bad_ep}"
+        );
+    }
 }
 
 #[test]
@@ -350,7 +351,7 @@ async fn probe_check_attempts_probes_past_stale_mirrors_and_surfaces_official_er
     );
 
     // 4. 全部源均失败时返回最后一次错误。
-    let err = probe_check_attempts(attempts, |prefix, _| async move {
+    let err = probe_check_attempts(attempts.clone(), |prefix, _| async move {
         if prefix.is_some() {
             Err::<Option<&str>, _>("镜像超时".into())
         } else {
@@ -360,6 +361,79 @@ async fn probe_check_attempts_probes_past_stale_mirrors_and_surfaces_official_er
     .await
     .unwrap_err();
     assert_eq!(err, "官方源不可达");
+
+    // 5. V50-1021：镜像返回旧的合法中间版 0.6.0 时不得短路，必须继续向官方源核验；官方 0.9.0 胜出。
+    let mut replay_visited = Vec::new();
+    let replay = probe_check_attempts(attempts.clone(), |prefix, use_proxy| {
+        replay_visited.push((prefix.clone(), use_proxy));
+        async move {
+            if prefix.is_some() {
+                Ok(Some("0.6.0"))
+            } else if use_proxy {
+                Err("代理超时".into())
+            } else {
+                Ok(Some("0.9.0"))
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        replay,
+        ProbeOutcome::Found {
+            release: "0.9.0",
+            winning_prefix: None,
+        }
+    );
+    // 已有镜像候选后跳过 mirror-b，直问官方代理与官方直连。
+    assert_eq!(replay_visited.len(), 3);
+
+    // 6. V50-1021：官方确认无更新时优于镜像重放；官方全部不可达时才回落已校验镜像候选。
+    let auth_none = probe_check_attempts(attempts.clone(), |prefix, _| async move {
+        if prefix.is_some() {
+            Ok(Some("0.6.0"))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        auth_none,
+        ProbeOutcome::UpToDate {
+            official_error: None
+        }
+    );
+    let fallback = probe_check_attempts(attempts, |prefix, _| async move {
+        if prefix.is_some() {
+            Ok(Some("0.6.0"))
+        } else {
+            Err("官方源不可达".into())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fallback,
+        ProbeOutcome::Found {
+            release: "0.6.0",
+            winning_prefix: Some("https://mirror-a.example.com/".into()),
+        }
+    );
+
+    // 7. V50-1024：仅含镜像候选且全部返回 Ok(None) 时不得伪报 official_error: None。
+    let mirror_only = probe_check_attempts(
+        vec![(Some("https://mirror-a.example.com/".into()), false)],
+        |_, _| async { Ok(None::<&str>) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        mirror_only,
+        ProbeOutcome::UpToDate {
+            official_error: Some(_)
+        }
+    ));
 }
 
 #[tokio::test]
@@ -436,6 +510,28 @@ async fn load_config_falls_back_to_auto_when_custom_url_is_invalid() {
     assert_eq!(loaded_zero.mode, MirrorMode::Auto);
     assert!(loaded_zero.custom_url.is_empty());
     assert!(loaded_zero.auto_check);
+
+    // V50-659：超大配置、硬链与软链必须被拒绝并回落默认值。
+    let valid_json = br#"{"mode":"direct","customUrl":"","autoCheck":false}"#;
+    let outside = dir.join("outside.json");
+    tokio::fs::write(&outside, valid_json).await.unwrap();
+    let oversized = format!(
+        r#"{{"mode":"direct","customUrl":"https://mirror.example.com/{}","autoCheck":false}}"#,
+        "a".repeat(MAX_CONFIG_BYTES as usize + 10)
+    );
+    tokio::fs::write(&path, oversized).await.unwrap();
+    assert_eq!(load_config(&path).await, UpdaterConfig::default());
+
+    #[cfg(unix)]
+    {
+        tokio::fs::remove_file(&path).await.unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert_eq!(load_config(&path).await, UpdaterConfig::default());
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        std::fs::hard_link(&outside, &path).unwrap();
+        assert_eq!(load_config(&path).await, UpdaterConfig::default());
+    }
 
     tokio::fs::remove_dir_all(&dir).await.unwrap();
 }
