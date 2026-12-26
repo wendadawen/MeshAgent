@@ -462,3 +462,85 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
     assert!(!reopened.is_auto_continue_paused("p1").await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn collab_enforces_unique_round_done_error_replay_ownership_and_corrupt_row_skip()
+-> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    seed(
+        &store,
+        &[
+            ("p1", None, false),
+            ("p2", None, false),
+            ("c1", Some("p1"), false),
+        ],
+    )
+    .await?;
+
+    // V50-290: Done 状态不能携带 error。
+    let mut bad_done = turn("t-bad-done", "p1", "c1", 1, Done);
+    bad_done.error = Some("should-fail".into());
+    assert!(matches!(
+        store.upsert_collab_turn(&bad_done).await,
+        Err(StoreError::Codec(_))
+    ));
+
+    // V50-290: 唯一索引拦截同父子重复轮号。
+    let mut r1 = turn("t-r1", "p1", "c1", 1, Running);
+    r1.error = Some("transient".into());
+    store.upsert_collab_turn(&r1).await?;
+    let dup_round = turn("t-r1-dup", "p1", "c1", 1, Running);
+    assert_conflict(store.upsert_collab_turn(&dup_round).await);
+
+    // V50-295: Running -> Running 更新不抹除既有 error。
+    let mut r1_upd = turn("t-r1", "p1", "c1", 1, Running);
+    r1_upd.start_seq = Some(5);
+    r1_upd.error = None;
+    let kept = store.upsert_collab_turn(&r1_upd).await?;
+    assert_eq!(kept.error.as_deref(), Some("transient"));
+
+    // V50-963: 归档或换父后更新既有 Running 轮次必须被拒绝。
+    let mut archived_parent = session("p1", None, true);
+    archived_parent.archived = true;
+    store.save_session(&archived_parent).await?;
+    let mut finish_after_archive = turn("t-r1", "p1", "c1", 1, Done);
+    finish_after_archive.finished_at = Some(200);
+    assert_conflict(store.upsert_collab_turn(&finish_after_archive).await);
+
+    // 恢复未归档后推进到 Done，并验证终态重放回填缺失的 finished_at / handled_at。
+    store.save_session(&session("p1", None, false)).await?;
+    let done_no_ts = turn("t-r1", "p1", "c1", 1, Done);
+    store.upsert_collab_turn(&done_no_ts).await?;
+    let mut replay = turn("t-r1", "p1", "c1", 1, Done);
+    replay.finished_at = Some(250);
+    replay.handled_at = Some(300);
+    let backfilled = store.upsert_collab_turn(&replay).await?;
+    assert_eq!(
+        (backfilled.finished_at, backfilled.handled_at),
+        (Some(250), Some(300))
+    );
+
+    // V50-058: list_collab_turns 逐行跳过损坏状态行。
+    sqlx::query(
+        "INSERT INTO collab_turns (turn_id, parent_id, child_id, round, status, created_at) \
+         VALUES ('t-corrupt', 'p1', 'c1', 99, 'bogus_status', 999)",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+    let listed = store.list_collab_turns("p1", Some("c1"), false).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turn_id, "t-r1");
+
+    // V50-299: u32::MAX 轮号溢出必须返回 Conflict 而非饱和重复。
+    sqlx::query(
+        "INSERT INTO collab_turns (turn_id, parent_id, child_id, round, status, created_at) \
+         VALUES ('t-max', 'p1', 'c1', ?, 'done', 1000)",
+    )
+    .bind(i64::from(u32::MAX))
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+    assert_conflict(store.next_collab_round("p1", "c1", "t-overflow").await);
+    Ok(())
+}

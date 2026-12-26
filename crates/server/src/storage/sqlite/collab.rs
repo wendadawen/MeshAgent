@@ -3,12 +3,12 @@
 use std::collections::HashSet;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Session};
-use sqlx::{Sqlite, Transaction};
+use sqlx::{FromRow, Row, Sqlite, Transaction};
 
 use super::SqliteStore;
 use super::codec::{
-    COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, decode_session_rows, enum_token, opt_i64,
-    opt_u64, parse_enum, query_err,
+    COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, decode_session_rows, enum_token,
+    is_unique_violation, opt_i64, opt_u64, parse_enum, query_err,
 };
 use crate::storage::StoreError;
 
@@ -46,6 +46,41 @@ fn validate_turn_input(turn: &CollabTurn) -> Result<(), StoreError> {
         && end < start
     {
         return Err(StoreError::Codec("end_seq 不能小于 start_seq".into()));
+    }
+    if turn.status == CollabTurnStatus::Done && turn.error.is_some() {
+        return Err(StoreError::Codec(
+            "已完成（done）状态的协作轮次不能携带 error 字段".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_collab_ownership(
+    tx: &mut Transaction<'_, Sqlite>,
+    parent_id: &str,
+    child_id: &str,
+) -> Result<(), StoreError> {
+    let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
+         FROM sessions p JOIN sessions c ON c.id = ?2 WHERE p.id = ?1",
+    )
+    .bind(parent_id)
+    .bind(child_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(query_err)?;
+    let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
+        return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
+    };
+    if p_parent.is_some() || p_archived != 0 {
+        return Err(StoreError::Conflict(
+            "协作轮次的父会话必须为未归档顶层会话".into(),
+        ));
+    }
+    if c_parent.as_deref() != Some(parent_id) || c_archived != 0 {
+        return Err(StoreError::Conflict(
+            "协作轮次的子会话不属于该父会话或已归档".into(),
+        ));
     }
     Ok(())
 }
@@ -146,28 +181,7 @@ impl SqliteStore {
 
         let saved = match existing {
             None => {
-                let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
-                    "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
-                         FROM sessions p JOIN sessions c ON c.id = ?2 WHERE p.id = ?1",
-                )
-                .bind(&turn.parent_id)
-                .bind(&turn.child_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(query_err)?;
-                let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
-                    return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
-                };
-                if p_parent.is_some() || p_archived != 0 {
-                    return Err(StoreError::Conflict(
-                        "协作轮次的父会话必须为未归档顶层会话".into(),
-                    ));
-                }
-                if c_parent.as_deref() != Some(turn.parent_id.as_str()) || c_archived != 0 {
-                    return Err(StoreError::Conflict(
-                        "协作轮次的子会话不属于该父会话或已归档".into(),
-                    ));
-                }
+                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id).await?;
                 sqlx::query(
                     "INSERT INTO collab_turns (
                         turn_id, parent_id, child_id, round, status, start_seq, end_seq,
@@ -187,7 +201,13 @@ impl SqliteStore {
                 .bind(turn.finished_at)
                 .execute(&mut *tx)
                 .await
-                .map_err(query_err)?;
+                .map_err(|err| {
+                    if is_unique_violation(&err) {
+                        StoreError::Conflict("协作轮次轮号冲突（同父子对已存在相同轮号）".into())
+                    } else {
+                        query_err(err)
+                    }
+                })?;
                 CollabTurn {
                     summary: None,
                     ..turn.clone()
@@ -205,9 +225,28 @@ impl SqliteStore {
                 }
                 if existing.status != CollabTurnStatus::Running {
                     check_terminal_replay(&existing, turn)?;
+                    let handled_at = existing.handled_at.or(turn.handled_at);
+                    let finished_at = existing.finished_at.or(turn.finished_at);
+                    if handled_at != existing.handled_at || finished_at != existing.finished_at {
+                        sqlx::query(
+                            "UPDATE collab_turns SET handled_at = ?, finished_at = ? WHERE turn_id = ?",
+                        )
+                        .bind(handled_at)
+                        .bind(finished_at)
+                        .bind(&existing.turn_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(query_err)?;
+                    }
                     tx.commit().await.map_err(query_err)?;
-                    return Ok(existing);
+                    return Ok(CollabTurn {
+                        handled_at,
+                        finished_at,
+                        ..existing
+                    });
                 }
+                // 更新既有 Running 轮次时复核父子归属与归档态，防止归档或换父后继续写入（V50-963）。
+                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id).await?;
                 if let (Some(prev), Some(next)) = (existing.start_seq, turn.start_seq)
                     && prev != next
                 {
@@ -229,6 +268,11 @@ impl SqliteStore {
                 {
                     return Err(StoreError::Codec("end_seq 不能小于 start_seq".into()));
                 }
+                let error = if turn.status == CollabTurnStatus::Done {
+                    None
+                } else {
+                    turn.error.clone().or(existing.error)
+                };
                 let handled_at = existing.handled_at.or(turn.handled_at);
                 let finished_at = if turn.status == CollabTurnStatus::Running {
                     existing.finished_at
@@ -243,7 +287,7 @@ impl SqliteStore {
                 .bind(status_token)
                 .bind(opt_i64(start_seq, "start_seq")?)
                 .bind(opt_i64(end_seq, "end_seq")?)
-                .bind(&turn.error)
+                .bind(&error)
                 .bind(handled_at)
                 .bind(finished_at)
                 .bind(&turn.turn_id)
@@ -259,7 +303,7 @@ impl SqliteStore {
                     start_seq,
                     end_seq,
                     summary: None,
-                    error: turn.error.clone(),
+                    error,
                     handled_at,
                     created_at: existing.created_at,
                     finished_at,
@@ -314,6 +358,11 @@ impl SqliteStore {
         child_id: &str,
         turn_id: &str,
     ) -> Result<Option<u32>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
         let (max_round, exists): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(MAX(round), 0), \
                     EXISTS(SELECT 1 FROM collab_turns WHERE turn_id = ?3) \
@@ -322,15 +371,17 @@ impl SqliteStore {
         .bind(parent_id)
         .bind(child_id)
         .bind(turn_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(query_err)?;
+        tx.commit().await.map_err(query_err)?;
         if exists != 0 {
             return Ok(None);
         }
         let round = u32::try_from(max_round)
             .map_err(|_| StoreError::Codec("round数值无效".into()))?
-            .saturating_add(1);
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Conflict("协作轮次轮号已达到上限 u32::MAX".into()))?;
         Ok(Some(round))
     }
 
@@ -346,14 +397,30 @@ impl SqliteStore {
                AND (?3 = 0 OR handled_at IS NULL) \
              ORDER BY created_at ASC, round ASC, turn_id ASC"
         );
-        let rows: Vec<CollabTurnRow> = sqlx::query_as(&sql)
+        let rows = sqlx::query(&sql)
             .bind(parent_id)
             .bind(child_id)
             .bind(i64::from(unhandled_only))
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        rows.into_iter().map(CollabTurnRow::into_turn).collect()
+        let mut turns = Vec::with_capacity(rows.len());
+        for row in rows {
+            let decoded = CollabTurnRow::from_row(&row)
+                .map_err(query_err)
+                .and_then(CollabTurnRow::into_turn);
+            match decoded {
+                Ok(turn) => turns.push(turn),
+                Err(err) => {
+                    let tid: Option<String> = row.try_get("turn_id").ok();
+                    tracing::warn!(
+                        turn_id = tid.as_deref().unwrap_or("?"),
+                        "跳过无法解码的协作轮次行：{err}"
+                    );
+                }
+            }
+        }
+        Ok(turns)
     }
 
     pub async fn mark_collab_turns_handled(
