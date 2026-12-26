@@ -98,11 +98,14 @@ impl Harness {
     }
 }
 
-// 时间由测试推进，等到终态提交实际持有会话锁，而不是猜测调度次数。
-async fn wait_for_due_commit(gate: &Mutex<()>) {
+// 时间由测试推进，等到定时器实际进入终态落盘提交前（不依赖旧的 wake_gate 抢锁顺序）。
+async fn wait_for_due_commit(task: &Arc<ManagedTask>) {
     tokio::time::advance(Duration::from_millis(100)).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while gate.try_lock().is_ok() {
+    while !task
+        .due_commit_entered
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
         assert!(std::time::Instant::now() < deadline, "定时器未进入终态提交");
         tokio::task::yield_now().await;
     }
@@ -187,7 +190,7 @@ async fn bg_timer_fires_and_cancel_suppresses_wakeup() -> Result<(), String> {
 #[tokio::test(start_paused = true)]
 async fn archive_and_due_conflict_never_wakes_after_stop_for_session() -> Result<(), String> {
     let mut h = Harness::new();
-    let (_, task, wake_gate) = h
+    let (_, task, _wake_gate) = h
         .schedule_timer(
             "s1",
             "归档冲突",
@@ -201,7 +204,7 @@ async fn archive_and_due_conflict_never_wakes_after_stop_for_session() -> Result
     let mut archive_fut = Box::pin(h.mgr.stop_for_session("s1"));
     assert!(poll!(archive_fut.as_mut()).is_pending());
 
-    wait_for_due_commit(&wake_gate).await;
+    wait_for_due_commit(&task).await;
     drop(guard);
 
     tokio::time::timeout(Duration::from_secs(2), archive_fut)
@@ -221,7 +224,7 @@ async fn archive_and_due_conflict_never_wakes_after_stop_for_session() -> Result
 #[tokio::test(start_paused = true)]
 async fn stop_and_due_conflict_guarantees_single_terminal_state() -> Result<(), String> {
     let mut h = Harness::new();
-    let (timer, task, wake_gate) = h
+    let (timer, task, _wake_gate) = h
         .schedule_timer(
             "s1",
             "取消冲突",
@@ -236,7 +239,7 @@ async fn stop_and_due_conflict_guarantees_single_terminal_state() -> Result<(), 
     let mut stop_fut = Box::pin(h.mgr.stop("s1", &timer.id));
     assert!(poll!(stop_fut.as_mut()).is_pending());
 
-    wait_for_due_commit(&wake_gate).await;
+    wait_for_due_commit(&task).await;
     drop(guard);
 
     let stopped = tokio::time::timeout(Duration::from_secs(2), stop_fut)

@@ -21,8 +21,8 @@ mod retention;
 mod store;
 mod task;
 
-use self::clock::now_ms;
-use self::delivery::{TaskCtx, wait_commands};
+use self::delivery::{ProcessGroupDropGuard, TaskCtx, stop_detached, wait_commands};
+use self::retention::compact_timer_wakes_if_oversized;
 use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
 };
@@ -140,6 +140,8 @@ impl BackgroundTaskManager {
             .spawn()
             .map_err(|err| WorkspaceError::Io(format!("启动后台命令失败: {err}")))?;
         let pid = child.id();
+        // 入表前若 Future 被取消，同步强杀整个进程组，防止泄漏孤儿孙进程（BUG-942）。
+        let mut group_guard = pid.map(ProcessGroupDropGuard::new);
         let pid_start = match pid {
             Some(id) => mesh_execution::start_identity(id).await,
             None => None,
@@ -154,10 +156,16 @@ impl BackgroundTaskManager {
         {
             Ok(inserted) => inserted,
             Err(err) => {
+                if let Some(mut g) = group_guard.take() {
+                    g.disarm();
+                }
                 mesh_execution::terminate(&mut child).await;
                 return Err(err);
             }
         };
+        if let Some(mut g) = group_guard.take() {
+            g.disarm();
+        }
         self.emit_changed(session_id);
 
         let out_pump = stdout.map(|out| spawn_log_pump(out, Arc::clone(&task)));
@@ -291,7 +299,7 @@ impl BackgroundTaskManager {
         let task = self.find_task(session_id, task_id).await?;
         Ok(lock_unpoisoned(&task.state)
             .log
-            .text_and_truncated(max_chars.clamp(256, 65_536)))
+            .text_and_truncated(max_chars.clamp(1, 65_536)))
     }
 
     #[cfg(test)]
@@ -314,68 +322,15 @@ impl BackgroundTaskManager {
         session_id: &str,
         task_id: &str,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        let io_lock = self.io_locks.get_or_create(session_id);
-        let _io_guard = io_lock.lock().await;
-
-        let (task, finished_at, prospective) = {
-            let guard = self.tasks.lock().await;
-            let bucket = guard.get(session_id).ok_or_else(|| {
-                WorkspaceError::TaskNotFound(format!("未找到后台任务: {task_id}"))
-            })?;
-            let task = bucket
-                .items
-                .iter()
-                .find(|t| t.id == task_id)
-                .cloned()
-                .ok_or_else(|| {
-                    WorkspaceError::TaskNotFound(format!("未找到后台任务: {task_id}"))
-                })?;
-            if !task.is_running() {
-                let info = task.snapshot();
-                drop(guard);
-                drop(_io_guard);
-                if info.status == BgTaskStatus::Stopped {
-                    wait_commands(&[task]).await;
-                }
-                return Ok(info);
-            }
-            let now = now_ms().max(task.started_at);
-            let snap = build_updated_snapshot(
-                session_id,
-                bucket,
-                &task,
-                BgTaskStatus::Stopped,
-                None,
-                now,
-                None,
-            );
-            (task, now, snap)
-        };
-
-        // 取消必须先成功落盘，否则返回错误且不篡改内存状态；若旧快照超限则降级裁剪元数据，绝不让 stop 被锁死。
-        self.store
-            .write_stop_snapshot(session_id.to_owned(), prospective)
-            .await
-            .map_err(|err| WorkspaceError::Io(format!("持久化取消状态失败: {err}")))?;
-
-        let (info, transitioned) = {
-            let mut guard = self.tasks.lock().await;
-            let still_present = guard
-                .get(session_id)
-                .is_some_and(|b| b.items.iter().any(|t| Arc::ptr_eq(t, &task)));
-            let ok = still_present && task.cancel_running(finished_at);
-            if ok {
-                prune_finished_locked(&mut guard, session_id, Some(&task));
-            }
-            (task.snapshot(), ok)
-        };
-        drop(_io_guard);
-
-        if transitioned {
-            self.emit_changed(session_id);
-        }
-        wait_commands(&[task]).await;
-        Ok(info)
+        stop_detached(
+            self.store.clone(),
+            Arc::clone(&self.tasks),
+            self.io_locks.get_or_create(session_id),
+            self.ephemeral_tx.clone(),
+            session_id.to_owned(),
+            task_id.to_owned(),
+        )
+        .await
     }
 
     /// 停止并取消指定会话下的全部活跃后台任务与定时器，并回收任务表释放日志内存。
@@ -396,15 +351,22 @@ impl BackgroundTaskManager {
                 }
             }
         };
-        // 若有在途唤醒，释放 io_lock 后严格按 wake_gate -> io_lock -> tasks 锁序等待并收尾，
-        // 既避免与并发归档互相让锁活锁，又保证等待期间并发进入持久化的任务被一致清理。
+        // 若有在途唤醒，释放 io_lock 后严格按 wake_gate -> io_lock -> tasks 锁序等待并收尾；
+        // 复核 closed_sessions，避免与并发 reopen_session 竞态误杀重开会话的新任务（BUG-036）。
+        let mut reopened = false;
         if let Some(gate) = pending_gate {
             let _wake = gate.lock().await;
             let _io_guard = io_lock.lock().await;
-            let _ = take_and_cancel_session(&self.tasks, session_id, &mut commands).await;
-            self.remove_session_snapshot(session_id).await;
+            if self.is_session_closed(session_id) {
+                let _ = take_and_cancel_session(&self.tasks, session_id, &mut commands).await;
+                self.remove_session_snapshot(session_id).await;
+            } else {
+                reopened = true;
+            }
         }
-        self.emit_changed(session_id);
+        if !reopened {
+            self.emit_changed(session_id);
+        }
         wait_commands(&commands).await;
         drop(io_lock);
         self.io_locks.prune(session_id);
@@ -460,6 +422,7 @@ impl BackgroundTaskManager {
                 .map(|b| b.items.iter().map(|t| t.to_persisted()).collect())
                 .unwrap_or_default();
             tasks.push(task.to_persisted());
+            compact_timer_wakes_if_oversized(&mut tasks);
             SessionSnapshot {
                 version: SNAPSHOT_VERSION,
                 session_id: session_id.to_owned(),
@@ -467,10 +430,22 @@ impl BackgroundTaskManager {
             }
         };
 
+        // 若调用方在 write_or_remove 挂起点被取消，后台回滚移除尚未入表的幽灵 Running 记录（BUG-364）。
+        let mut rollback = delivery::PersistRollbackGuard::new(
+            self.store.clone(),
+            Arc::clone(&self.tasks),
+            Arc::clone(&io_lock),
+            session_id.to_owned(),
+            task.id.clone(),
+        );
         self.store
             .write_or_remove(session_id.to_owned(), Some(prospective))
             .await
-            .map_err(|err| WorkspaceError::Io(format!("持久化后台任务失败: {err}")))?;
+            .map_err(|err| {
+                rollback.disarm();
+                WorkspaceError::Io(format!("持久化后台任务失败: {err}"))
+            })?;
+        rollback.disarm();
 
         // 全程持有 io_lock 且所有插入均经此入口：仅在持久化成功后挂载防休眠守卫、入表并归还预留名额。
         let mut guard = self.tasks.lock().await;

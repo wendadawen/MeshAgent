@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::BgTaskStatus;
+use mesh_protocol::{BgTaskKind, BgTaskStatus};
 
-use super::store::{PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
+use super::store::{MAX_SNAPSHOT_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
 use super::task::{
     MAX_FINISHED_PER_SESSION, MAX_PENDING_WAKE_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask,
     SessionTasks,
@@ -205,11 +205,53 @@ pub(super) fn build_updated_snapshot(
         tasks.push(rec);
     }
     prune_persisted_tasks(&mut tasks);
+    compact_timer_wakes_if_oversized(&mut tasks);
     SessionSnapshot {
         version: SNAPSHOT_VERSION,
         session_id: session_id.to_owned(),
         tasks,
     }
+}
+
+/// 当整份会话快照超出 4 MiB 时，剥离定时器 `wake_pending` 中与 `command` 重复的正文尾巴，
+/// 仅保留头部标记行；重启恢复时按 `command` 无损还原（BUG-037）。
+pub(super) fn compact_timer_wakes_if_oversized(tasks: &mut [PersistedTask]) {
+    let encoded_len = serde_json::to_vec(tasks)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    // 预留外层 SessionSnapshot JSON 包装开销。
+    if encoded_len <= MAX_SNAPSHOT_BYTES.saturating_sub(1024) {
+        return;
+    }
+    for rec in tasks.iter_mut() {
+        if rec.kind != BgTaskKind::Timer || rec.command.is_empty() {
+            continue;
+        }
+        let Some(pending) = rec.wake_pending.as_deref() else {
+            continue;
+        };
+        let suffix = format!("\n{}", rec.command);
+        if let Some(header) = pending.strip_suffix(&suffix) {
+            rec.wake_pending = Some(header.to_owned());
+        }
+    }
+}
+
+/// 从紧凑头部恢复定时器完整唤醒文案（若已包含正文则原样返回）。
+pub(super) fn expand_timer_wake_pending(
+    kind: BgTaskKind,
+    command: &str,
+    wake_pending: Option<String>,
+) -> Option<String> {
+    let pending = wake_pending?;
+    if kind == BgTaskKind::Timer
+        && !command.is_empty()
+        && pending.ends_with('：')
+        && !pending.ends_with(&format!("\n{command}"))
+    {
+        return Some(format!("{pending}\n{command}"));
+    }
+    Some(pending)
 }
 
 /// 按完成时刻裁剪已结束历史；提供 `promoted` 时先将其移至末尾，与落盘顺序保持一致。

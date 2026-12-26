@@ -8,17 +8,17 @@ use std::time::Duration;
 use mesh_protocol::ExternalMcpServer;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::fs_util::ensure_runtime_subdir;
-use crate::util::truncate_utf8_tail;
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, ReserveOutcome, validate_request_id,
     with_next_hint,
 };
 use crate::workspace::loopback_mcp::{
-    BridgeResponse, StdioBridgeConfig, TokenBook, run_stdio_mcp_bridge, serve_loopback_rpc,
-    sweep_orphan_tokens,
+    BridgeResponse, StdioBridgeConfig, TokenBook, arm_shutdown, run_stdio_mcp_bridge,
+    serve_loopback_rpc, sweep_orphan_tokens,
 };
 
 /// 内置后台任务 MCP 保留名称。
@@ -52,6 +52,8 @@ pub struct BgMcpServer {
     tokens: StdMutex<TokenBook<PathBuf>>,
     /// 异步写工具短期幂等去重缓存（5 分钟 LRU，支持并发占位与总字节上限）。
     dedup: IdempotencyCache,
+    /// 实例级停机信号：Drop 时立即触发以退出环回服务协程并释放端口。
+    shutdown: Arc<Notify>,
 }
 
 impl BgMcpServer {
@@ -65,33 +67,46 @@ impl BgMcpServer {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| format!("读取后台任务环回端口失败: {err}"))?;
-        // 令牌只存在于内存：启动时卸载到阻塞池准备目录并清扫上次崩溃遗留的凭据文件。
+        // 令牌只存在于内存：启动时准备目录并清扫遗留凭据；runtime 为软链等异常必须直接拒绝启动（BUG-235）。
         let sweep_dir = data_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(dir) = ensure_runtime_subdir(&sweep_dir, Some("bg-tokens")) {
-                sweep_orphan_tokens(&dir, "");
-            }
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let dir = ensure_runtime_subdir(&sweep_dir, Some("bg-tokens"))
+                .map_err(|err| format!("初始化后台任务令牌目录失败: {err}"))?;
+            sweep_orphan_tokens(&dir, "");
+            Ok(())
         })
         .await
-        .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))?;
-        let mut stopping = bg.subscribe_shutdown();
-        let stop = async move {
-            let _ = stopping.wait_for(|&stopped| stopped).await;
-        };
+        .map_err(|err| format!("清扫后台任务遗留令牌失败: {err}"))??;
         let server = Arc::new(Self {
-            bg,
+            bg: Arc::clone(&bg),
             data_dir,
             rpc_addr,
             tokens: StdMutex::new(TokenBook::default()),
             dedup: IdempotencyCache::default(),
+            shutdown: Arc::new(Notify::new()),
         });
-        let srv = Arc::clone(&server);
+        let mut stopping = bg.subscribe_shutdown();
+        let local_stop = arm_shutdown(&server.shutdown);
+        let stop = async move {
+            tokio::select! {
+                _ = stopping.wait_for(|&stopped| stopped) => {}
+                _ = local_stop => {}
+            }
+        };
+        // 环回服务仅持弱引用，避免 Arc 强引用环使 Drop 不可达而泄漏端口与令牌文件（BUG-947）。
+        let srv_weak = Arc::downgrade(&server);
         tokio::spawn(async move {
             let handler = {
-                let srv = Arc::clone(&srv);
+                let w = srv_weak.clone();
                 Arc::new(move |req: crate::workspace::loopback_mcp::BridgeRequest| {
-                    let srv = Arc::clone(&srv);
+                    let w = w.clone();
                     async move {
+                        let Some(srv) = w.upgrade() else {
+                            return BridgeResponse {
+                                ok: false,
+                                text: "后台任务服务已停止".into(),
+                            };
+                        };
                         match srv.resolve_session(&req.token) {
                             Some((sid, cwd)) => {
                                 match srv.call_tool(&sid, cwd, &req.tool, &req.arguments).await {
@@ -108,7 +123,9 @@ impl BgMcpServer {
                 })
             };
             serve_loopback_rpc(listener, stop, RPC_TIMEOUT, handler).await;
-            srv.cleanup_all_tokens();
+            if let Some(srv) = srv_weak.upgrade() {
+                srv.cleanup_all_tokens();
+            }
         });
         Ok(server)
     }
@@ -232,7 +249,8 @@ impl BgMcpServer {
                 let delay_secs = args
                     .get("delay_secs")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| "缺少正整数参数 delay_secs".to_owned())?;
+                    .filter(|&n| (1..=86_400).contains(&n))
+                    .ok_or_else(|| "参数 delay_secs 必须为 1..=86400 的整数".to_owned())?;
                 let prompt = arg_trimmed("prompt").to_owned();
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
                 let fp = bg_tool_fingerprint(
@@ -257,22 +275,17 @@ impl BgMcpServer {
             }
             "mesh_bg_logs" => {
                 let task_id = arg_trimmed("task_id");
-                let tail_chars = args
-                    .get("tail_chars")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(8_000);
-                let max_bytes = args
-                    .get("max_bytes")
-                    .and_then(Value::as_u64)
-                    .map(|n| (n as usize).clamp(1, DEFAULT_MCP_OUTPUT_MAX_BYTES))
+                let tail_chars = optional_positive_usize(args, "tail_chars")?.unwrap_or(8_000);
+                let max_bytes = optional_positive_usize(args, "max_bytes")?
+                    .map(|n| n.min(DEFAULT_MCP_OUTPUT_MAX_BYTES))
                     .unwrap_or(DEFAULT_MCP_OUTPUT_MAX_BYTES);
                 let (raw_log, char_truncated) = self
                     .bg
                     .read_log(sid, task_id, tail_chars)
                     .await
                     .map_err(|e| e.to_string())?;
-                let (log, byte_truncated) = truncate_utf8_tail(&raw_log, max_bytes);
+                // 按 JSON 转义后字节数截断尾部，避免 ANSI 控制符（\u001b）经 JSON 转义 6 倍膨胀击穿 24 KiB 上限。
+                let (log, byte_truncated) = truncate_json_escaped_tail(&raw_log, max_bytes);
                 serde_json::to_string_pretty(&json!({
                     "task_id": task_id,
                     "truncated": char_truncated || byte_truncated,
@@ -296,6 +309,7 @@ impl BgMcpServer {
 
 impl Drop for BgMcpServer {
     fn drop(&mut self) {
+        self.shutdown.notify_waiters();
         self.cleanup_all_tokens();
     }
 }
@@ -328,7 +342,53 @@ fn run_blocking_io<T>(op: impl FnOnce() -> T) -> T {
 }
 
 fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {
-    validate_request_id(args.get("client_request_id").and_then(Value::as_str))
+    let Some(val) = args.get("client_request_id") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err("client_request_id 必须是字符串".to_owned());
+    };
+    validate_request_id(Some(raw))
+}
+
+fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64().filter(|&n| n >= 1) else {
+        return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
+    };
+    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
+/// 按 JSON 字符串转义后的字节上限保留尾部（不計外层双引号），杜绝控制字符 6x 膨胀击穿 `max_bytes`。
+fn truncate_json_escaped_tail(text: &str, max_bytes: usize) -> (String, bool) {
+    let encoded_len = |s: &str| {
+        serde_json::to_string(s)
+            .map(|v| v.len().saturating_sub(2))
+            .unwrap_or(usize::MAX)
+    };
+    if encoded_len(text) <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut kept = 0usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let mut buf = [0u8; 4];
+        let cost = encoded_len(ch.encode_utf8(&mut buf));
+        if kept.saturating_add(cost) > max_bytes {
+            break;
+        }
+        kept = kept.saturating_add(cost);
+        start = idx;
+    }
+    (text[start..].to_owned(), true)
 }
 
 fn bg_tool_fingerprint(tool: &str, key_params: &Value) -> String {

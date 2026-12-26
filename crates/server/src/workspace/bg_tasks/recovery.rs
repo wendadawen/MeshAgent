@@ -114,6 +114,7 @@ async fn restore_session(
             }
         }
         prune_persisted_tasks(&mut tasks);
+        super::retention::compact_timer_wakes_if_oversized(&mut tasks);
         (
             SessionSnapshot {
                 version: SNAPSHOT_VERSION,
@@ -263,23 +264,58 @@ fn reconcile_records(
                     extra_log = Some(note.to_owned());
                     transitioned = true;
                 }
-                BgTaskKind::Timer => match rec.fire_at {
-                    Some(fire_at) if fire_at > now => future_timer = true,
-                    fire_at => {
-                        let overdue_ms = fire_at.map(|at| now.saturating_sub(at)).unwrap_or(0);
-                        rec.status = BgTaskStatus::Completed;
-                        rec.exit_code = None;
-                        rec.finished_at = Some(now.max(rec.started_at));
-                        extra_log = Some(format_overdue_log_note(overdue_ms));
-                        rec.wake_pending = Some(format_overdue_wake_message(
-                            &rec.name,
-                            &rec.id,
-                            overdue_ms,
-                            &rec.command,
-                        ));
-                        transitioned = true;
+                BgTaskKind::Timer => {
+                    const MAX_TIMER_MS: i64 = 86_400 * 1000;
+                    match rec.fire_at {
+                        Some(raw_fire_at) => {
+                            // 校验时钟回拨（started_at > now）与 24h 上限，防止 i64::MAX 永久滞留 Running（BUG-418）。
+                            let effective_fire_at = if rec.started_at > now {
+                                let planned = raw_fire_at
+                                    .saturating_sub(rec.started_at)
+                                    .clamp(0, MAX_TIMER_MS);
+                                now.saturating_add(planned)
+                            } else {
+                                raw_fire_at.min(now.saturating_add(MAX_TIMER_MS))
+                            };
+                            if effective_fire_at != raw_fire_at {
+                                rec.fire_at = Some(effective_fire_at);
+                                extra_log = Some(
+                                    "[定时器校准] 检测到异常或回拨的到期时间，已限制在 24 小时上限内。"
+                                        .to_owned(),
+                                );
+                            }
+                            if effective_fire_at > now {
+                                future_timer = true;
+                            } else {
+                                let overdue_ms = now.saturating_sub(effective_fire_at);
+                                rec.status = BgTaskStatus::Completed;
+                                rec.exit_code = None;
+                                rec.finished_at = Some(now.max(rec.started_at));
+                                extra_log = Some(format_overdue_log_note(overdue_ms));
+                                rec.wake_pending = Some(format_overdue_wake_message(
+                                    &rec.name,
+                                    &rec.id,
+                                    overdue_ms,
+                                    &rec.command,
+                                ));
+                                transitioned = true;
+                            }
+                        }
+                        None => {
+                            rec.status = BgTaskStatus::Completed;
+                            rec.exit_code = None;
+                            rec.finished_at = Some(now.max(rec.started_at));
+                            extra_log = Some(format_overdue_log_note(0));
+                            rec.wake_pending = Some(format_overdue_wake_message(
+                                &rec.name,
+                                &rec.id,
+                                0,
+                                &rec.command,
+                            ));
+                            transitioned = true;
+                        }
                     }
-                },
+                }
             }
         }
 

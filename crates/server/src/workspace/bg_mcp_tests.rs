@@ -280,3 +280,110 @@ async fn bg_run_attaches_next_hint_only_when_notify_on_finish_is_true() -> Resul
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn truncate_json_escaped_tail_bounds_ansi_control_expansion() {
+    // BUG-416: ANSI \x1b expands 6x to \u001b in JSON; output must stay strictly <= max_bytes.
+    let raw = "\x1b".repeat(400);
+    let (bounded, truncated) = truncate_json_escaped_tail(&raw, 60);
+    assert!(truncated);
+    let encoded_inner_len = serde_json::to_string(&bounded)
+        .map(|s| s.len().saturating_sub(2))
+        .unwrap_or(usize::MAX);
+    assert!(
+        encoded_inner_len <= 60,
+        "JSON 转义后字节数 {encoded_inner_len} 超过上限 60"
+    );
+}
+
+#[tokio::test]
+async fn rejects_invalid_timer_delay_non_string_request_id_and_non_positive_log_bounds()
+-> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("mesh-bg-mcp-val-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let bg = BackgroundTaskManager::new(tx, dir.clone());
+    let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
+
+    // BUG-417: non-string client_request_id, delay_secs=0, negative max_bytes/tail_chars.
+    assert!(
+        srv.call_tool(
+            "s1",
+            dir.clone(),
+            "mesh_bg_timer",
+            &json!({ "delay_secs": 0, "prompt": "hi" })
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        srv.call_tool(
+            "s1",
+            dir.clone(),
+            "mesh_bg_timer",
+            &json!({ "delay_secs": 5, "prompt": "hi", "client_request_id": 123 })
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        srv.call_tool(
+            "s1",
+            dir.clone(),
+            "mesh_bg_logs",
+            &json!({ "task_id": "missing", "max_bytes": -1 })
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        srv.call_tool(
+            "s1",
+            dir.clone(),
+            "mesh_bg_logs",
+            &json!({ "task_id": "missing", "tail_chars": 0 })
+        )
+        .await
+        .is_err()
+    );
+
+    // BUG-947: dropping BgMcpServer without manual cleanup revokes token files immediately.
+    let mcp = srv
+        .mcp_for_session("s-drop", dir.clone())
+        .ok_or("签发令牌失败")?;
+    let tok_idx = mcp
+        .args
+        .iter()
+        .position(|a| a == "--token-file")
+        .ok_or("缺少 --token-file")?;
+    let tok_path = std::path::PathBuf::from(&mcp.args[tok_idx + 1]);
+    assert!(tok_path.exists());
+    drop(srv);
+    assert!(!tok_path.exists(), "Drop 后应回收 bg-tokens 凭据文件");
+
+    bg.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_rejects_symlink_runtime_dir() -> Result<(), String> {
+    // BUG-235: <data_dir>/runtime symlink must fail startup instead of being swallowed.
+    let dir = std::env::temp_dir().join(format!("mesh-bg-mcp-sym-{}", uuid::Uuid::new_v4()));
+    let outside = std::env::temp_dir().join(format!("mesh-bg-mcp-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&outside).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&outside, dir.join("runtime")).map_err(|e| e.to_string())?;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let bg = BackgroundTaskManager::new(tx, dir.clone());
+    assert!(
+        BgMcpServer::start(Arc::clone(&bg), dir.clone())
+            .await
+            .is_err()
+    );
+    bg.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+    Ok(())
+}

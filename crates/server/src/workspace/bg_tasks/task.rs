@@ -51,6 +51,8 @@ pub(super) struct ManagedTask {
     pub(super) mono_deadline: Option<tokio::time::Instant>,
     pub(super) state: StdMutex<TaskState>,
     pub(super) cancel: watch::Sender<bool>,
+    #[cfg(test)]
+    pub(super) due_commit_entered: std::sync::atomic::AtomicBool,
 }
 
 impl ManagedTask {
@@ -91,6 +93,8 @@ impl ManagedTask {
                 awake_guard: None,
             }),
             cancel,
+            #[cfg(test)]
+            due_commit_entered: std::sync::atomic::AtomicBool::new(false),
         });
         (task, cancel_rx)
     }
@@ -104,6 +108,11 @@ impl ManagedTask {
             log.append_line(line);
         }
         let (cancel, cancel_rx) = watch::channel(record.status != BgTaskStatus::Running);
+        let wake_pending = super::retention::expand_timer_wake_pending(
+            record.kind,
+            &record.command,
+            record.wake_pending,
+        );
         let task = Arc::new(Self {
             id: record.id,
             name: record.name,
@@ -119,18 +128,23 @@ impl ManagedTask {
                 exit_code: record.exit_code,
                 finished_at: record.finished_at,
                 log,
-                wake_pending: record.wake_pending,
+                wake_pending,
                 shutdown_exit: false,
                 awake_guard: None,
             }),
             cancel,
+            #[cfg(test)]
+            due_commit_entered: std::sync::atomic::AtomicBool::new(false),
         });
         (task, cancel_rx)
     }
 
     pub(super) fn to_persisted(&self) -> PersistedTask {
         let guard = crate::util::lock_unpoisoned(&self.state);
-        let (log, log_truncated) = guard.log.persisted_tail(MAX_PERSISTED_LOG_BYTES);
+        let (raw_log, mut log_truncated) = guard.log.persisted_tail(MAX_PERSISTED_LOG_BYTES);
+        // from_utf8_lossy 可能将非法字节 3x 膨胀为 U+FFFD，此处二次收敛字节上限并补标截断（BUG-416）。
+        let (log, extra_trunc) = crate::util::truncate_utf8_tail(&raw_log, MAX_PERSISTED_LOG_BYTES);
+        log_truncated |= extra_trunc;
         PersistedTask {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -143,7 +157,7 @@ impl ManagedTask {
             started_at: self.started_at,
             finished_at: guard.finished_at,
             fire_at: self.fire_at,
-            log,
+            log: log.to_owned(),
             log_truncated,
             wake_pending: guard.wake_pending.clone(),
         }

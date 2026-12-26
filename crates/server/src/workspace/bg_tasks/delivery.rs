@@ -40,12 +40,10 @@ impl BackgroundTaskManager {
             task.mark_shutdown();
             return;
         }
-        let _wake = if end.wake {
-            Some(wake_gate.lock().await)
-        } else {
-            None
-        };
         let io_lock = self.io_locks.get_or_create(session_id);
+        #[cfg(test)]
+        task.due_commit_entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let io_guard = io_lock.lock().await;
         let finished_at = now_ms().max(task.started_at);
         let pending = task.wake_message(&end, finished_at);
@@ -99,8 +97,12 @@ impl BackgroundTaskManager {
         }
         drop(io_guard);
         self.emit_changed(session_id);
-        if needs_delivery {
-            self.deliver_pending(session_id, task, wake_gate).await;
+        // 终态落盘与内存提交完成后再获取唤醒闸门投递，避免慢唤醒阻塞同会话已退出命令收尾（BUG-415）。
+        if needs_delivery && !self.is_session_closed(session_id) {
+            let _wake = wake_gate.lock().await;
+            if !self.is_session_closed(session_id) {
+                self.deliver_pending(session_id, task, wake_gate).await;
+            }
         }
     }
 
@@ -192,6 +194,7 @@ impl BackgroundTaskManager {
                 }
             }
             task::prune_persisted_tasks(&mut tasks);
+            super::retention::compact_timer_wakes_if_oversized(&mut tasks);
             SessionSnapshot {
                 version: SNAPSHOT_VERSION,
                 session_id: sid.to_owned(),
@@ -211,5 +214,185 @@ impl BackgroundTaskManager {
         prune_finished_locked(&mut guard, sid, None);
         tracing::debug!(session_id = sid, task_id = %task.id, "唤醒投递已确认并落盘");
         true
+    }
+}
+
+/// 独立执行的取消逻辑，避免调用方在 `write_stop_snapshot` 挂起点取消后盘/内存状态分裂（BUG-363）。
+pub(super) async fn stop_detached(
+    store: SnapshotStore,
+    tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
+    io_lock: Arc<Mutex<()>>,
+    ephemeral_tx: broadcast::Sender<EventEnvelope>,
+    session_id: String,
+    task_id: String,
+) -> Result<BgTaskInfo, WorkspaceError> {
+    let io_guard = io_lock.lock_owned().await;
+
+    let (task, finished_at, prospective) = {
+        let guard = tasks.lock().await;
+        let bucket = guard
+            .get(&session_id)
+            .ok_or_else(|| WorkspaceError::TaskNotFound(format!("未找到后台任务: {task_id}")))?;
+        let task = bucket
+            .items
+            .iter()
+            .find(|t| t.id == task_id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::TaskNotFound(format!("未找到后台任务: {task_id}")))?;
+        if !task.is_running() {
+            let info = task.snapshot();
+            drop(guard);
+            drop(io_guard);
+            if info.status == BgTaskStatus::Stopped {
+                wait_commands(&[task]).await;
+            }
+            return Ok(info);
+        }
+        let now = now_ms().max(task.started_at);
+        let snap = build_updated_snapshot(
+            &session_id,
+            bucket,
+            &task,
+            BgTaskStatus::Stopped,
+            None,
+            now,
+            None,
+        );
+        (task, now, snap)
+    };
+
+    // 仅将写盘与落盘成功后的内存提交绑定在独立任务内，兼顾首轮同步拿锁与取消不分裂（BUG-363）。
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _io_guard = io_guard;
+        if let Err(err) = store
+            .write_stop_snapshot(session_id.clone(), prospective)
+            .await
+        {
+            let _ = tx.send(Err(WorkspaceError::Io(format!(
+                "持久化取消状态失败: {err}"
+            ))));
+            return;
+        }
+        let (info, transitioned) = {
+            let mut guard = tasks.lock().await;
+            let still_present = guard
+                .get(&session_id)
+                .is_some_and(|b| b.items.iter().any(|t| Arc::ptr_eq(t, &task)));
+            let ok = still_present && task.cancel_running(finished_at);
+            if ok {
+                prune_finished_locked(&mut guard, &session_id, Some(&task));
+            }
+            (task.snapshot(), ok)
+        };
+        drop(_io_guard);
+
+        if transitioned {
+            let _ = ephemeral_tx.send(EventEnvelope {
+                seq: 0,
+                ts: crate::util::now_ms(),
+                session_id: Some(session_id),
+                event: Event::BgTasksChanged,
+            });
+        }
+        wait_commands(&[task]).await;
+        let _ = tx.send(Ok(info));
+    });
+    rx.await
+        .map_err(|_| WorkspaceError::Io("后台任务停止协程异常中断".into()))?
+}
+
+struct RollbackTarget {
+    store: SnapshotStore,
+    tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
+    io_lock: Arc<Mutex<()>>,
+    session_id: String,
+    task_id: String,
+}
+
+/// 持久化入表取消回滚守卫：若调用方在 `write_or_remove` 挂起点被取消，后台清理磁盘残留幽灵记录（BUG-364）。
+pub(super) struct PersistRollbackGuard {
+    target: Option<RollbackTarget>,
+}
+
+impl PersistRollbackGuard {
+    pub(super) fn new(
+        store: SnapshotStore,
+        tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
+        io_lock: Arc<Mutex<()>>,
+        session_id: String,
+        task_id: String,
+    ) -> Self {
+        Self {
+            target: Some(RollbackTarget {
+                store,
+                tasks,
+                io_lock,
+                session_id,
+                task_id,
+            }),
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for PersistRollbackGuard {
+    fn drop(&mut self) {
+        let Some(RollbackTarget {
+            store,
+            tasks,
+            io_lock,
+            session_id,
+            task_id,
+        }) = self.target.take()
+        else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _io = io_lock.lock().await;
+                let snap = {
+                    let guard = tasks.lock().await;
+                    let Some(bucket) = guard.get(&session_id) else {
+                        return;
+                    };
+                    if bucket.items.iter().any(|t| t.id == task_id) {
+                        return;
+                    }
+                    let items: Vec<_> = bucket.items.iter().map(|t| t.to_persisted()).collect();
+                    (!items.is_empty()).then(|| SessionSnapshot {
+                        version: SNAPSHOT_VERSION,
+                        session_id: session_id.clone(),
+                        tasks: items,
+                    })
+                };
+                let _ = store.write_or_remove(session_id, snap).await;
+            });
+        }
+    }
+}
+
+/// 进程组同步强杀守卫：在 `spawn` 与入表之间若 Future 被取消，确保连同孙进程组一并终止（BUG-942）。
+pub(super) struct ProcessGroupDropGuard(Option<u32>);
+
+impl ProcessGroupDropGuard {
+    pub(super) fn new(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupDropGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take() {
+            let _ = mesh_execution::kill_group(pid, mesh_execution::ProcessSignal::Kill);
+        }
     }
 }
