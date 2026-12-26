@@ -182,8 +182,11 @@ fn store_blob(
     // 必须在检查文件存在之前登记活跃计数，封堵清理与复用的检查-删除竞态。
     let guard = tracker.acquire(hex_digest.clone());
     let mut repaired_existing = false;
-    match verify_blob_file(attachments_dir, &path).map_err(fs_err)? {
-        Some(_) => match read_verified_blob(attachments_dir, &path, &hex_digest) {
+    if verify_blob_file(attachments_dir, &path)
+        .map_err(fs_err)?
+        .is_some()
+    {
+        match read_verified_blob(attachments_dir, &path, &hex_digest) {
             Ok(_) => return Ok((blob_ref, None, guard)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
@@ -192,8 +195,7 @@ fn store_blob(
                 repaired_existing = true;
             }
             Err(err) => return Err(fs_err(err)),
-        },
-        None => {}
+        }
     }
     ensure_private_dir(attachments_dir).map_err(fs_err)?;
     // 若与空桶回收并发撞上 NotFound，重试一次重建桶目录。

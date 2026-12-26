@@ -166,7 +166,7 @@ async fn telemetry_scan_skips_corrupt_sql_column_types() -> Result<(), StoreErro
 
     let mut seen = Vec::new();
     store
-        .scan_session_telemetry_events("s", 0, u64::MAX.min(i64::MAX as u64), &mut |e| {
+        .scan_session_telemetry_events("s", 0, i64::MAX as u64, &mut |e| {
             seen.push(e.seq);
         })
         .await?;
