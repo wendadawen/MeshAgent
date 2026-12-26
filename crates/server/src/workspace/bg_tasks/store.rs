@@ -6,7 +6,7 @@
 //! - 写前与读时共用同一大小上限，通过同目录唯一临时文件原子替换，磁盘 I/O 卸载到 `spawn_blocking`。
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -166,11 +166,15 @@ impl SnapshotStore {
 
     pub(super) async fn remove_session_file(&self, path: PathBuf) {
         let store = self.clone();
-        let _ = run_blocking(move || {
+        let target_path = path.clone();
+        if let Err(err) = run_blocking(move || {
             store.remove_verified_file_sync(&path)?;
             Ok(())
         })
-        .await;
+        .await
+        {
+            tracing::warn!(path = %target_path.display(), error = %err, "删除残留后台任务快照失败");
+        }
     }
 
     pub(super) fn write_or_remove_sync(
@@ -278,8 +282,32 @@ impl SnapshotStore {
             );
             return None;
         }
-        let bytes = fs::read(path).ok()?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        crate::workspace::external_files::apply_no_follow_nonblock(&mut options);
+        let file = match options.open(path) {
+            Ok(f) => f,
+            Err(err) => {
+                tracing::warn!(session_id, error = %err, "打开后台任务快照失败");
+                return None;
+            }
+        };
+        let after = file.metadata().ok()?;
+        if !after.is_file()
+            || !crate::fs_util::same_file_identity(&meta, &after)
+            || after.len() > MAX_SNAPSHOT_BYTES as u64
+            || crate::fs_util::verify_single_hardlink(&after, path).is_err()
+        {
+            tracing::warn!(session_id, "后台任务快照文件身份异常或存在硬链接，已忽略");
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SNAPSHOT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_SNAPSHOT_BYTES
+        {
             return None;
         }
         let snapshot: SessionSnapshot = match serde_json::from_slice(&bytes) {

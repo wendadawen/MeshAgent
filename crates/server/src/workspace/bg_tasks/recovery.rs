@@ -285,6 +285,8 @@ fn reconcile_records(
                                 );
                             }
                             if effective_fire_at > now {
+                                // V50-711: 未到期运行中定时器清空脏 wake_pending，避免提前唤醒并到期重复唤醒。
+                                rec.wake_pending = None;
                                 future_timer = true;
                             } else {
                                 let overdue_ms = now.saturating_sub(effective_fire_at);

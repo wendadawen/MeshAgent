@@ -11,13 +11,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 
+#[path = "loopback_mcp_io.rs"]
+mod io_line;
 #[path = "loopback_mcp_tokens.rs"]
 mod tokens;
+use self::io_line::{BoundedLineError, read_bounded_utf8_line, read_stdio_bounded_line};
 pub use self::tokens::TokenBook;
 use self::tokens::remove_token_file;
 
@@ -150,33 +153,6 @@ pub async fn serve_loopback_rpc<F, Fut>(
     .await;
 }
 
-enum BoundedLineError {
-    Eof,
-    TooLarge,
-    InvalidUtf8,
-    Io(std::io::Error),
-}
-
-/// 按字节上限读入单行：先判定长度超限再执行 UTF-8 解码，防止多字节字符跨上限截断被误报为编码错误。
-async fn read_bounded_utf8_line<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
-    max_bytes: usize,
-) -> Result<String, BoundedLineError> {
-    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
-    let mut buf = Vec::new();
-    let n = limited
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(BoundedLineError::Io)?;
-    if n == 0 {
-        return Err(BoundedLineError::Eof);
-    }
-    if buf.len() > max_bytes {
-        return Err(BoundedLineError::TooLarge);
-    }
-    String::from_utf8(buf).map_err(|_| BoundedLineError::InvalidUtf8)
-}
-
 async fn handle_conn<F, Fut>(
     stream: TcpStream,
     conn_timeout: Duration,
@@ -297,34 +273,78 @@ pub async fn run_stdio_mcp_bridge(
     let token = Arc::new(token.to_owned());
     let init_payload = initialize_result(config.server_name, config.instructions);
     let mut in_flight = tokio::task::JoinSet::new();
+    let call_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let mut stdout_closed = false;
     loop {
-        line_buf.clear();
-        let read_n = tokio::select! {
+        let line_res = tokio::select! {
             biased;
             _ = out_tx.closed() => { stdout_closed = true; break; }
-            res = reader.read_until(b'\n', &mut line_buf) => res.map_err(|err| format!("读取 MCP stdin 失败: {err}"))?,
+            res = read_stdio_bounded_line(&mut reader, &mut line_buf, MAX_REQ_BYTES) => res.map_err(|err| format!("读取 MCP stdin 失败: {err}"))?,
         };
-        if read_n == 0 {
+        let Some(overflow) = line_res else {
             break;
-        }
+        };
         if out_tx.is_closed() {
             stdout_closed = true;
             break;
+        }
+        if overflow {
+            let err_reply = jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: line too large".into(),
+            );
+            if out_tx.send(err_reply).await.is_err() {
+                stdout_closed = true;
+                break;
+            }
+            continue;
         }
         let reply = match parse_stdio_message(&line_buf) {
             StdioAction::Skip => continue,
             StdioAction::Reply(err_reply) => Some(err_reply),
             StdioAction::Call { id, method, msg } if method == "tools/call" => {
-                let tool = msg
+                let Some(tool) = msg
                     .pointer("/params/name")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let args = msg
-                    .pointer("/params/arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    let err = jsonrpc_err(
+                        id,
+                        -32602,
+                        "Invalid params: name must be a non-empty string".into(),
+                    );
+                    if out_tx.send(err).await.is_err() {
+                        stdout_closed = true;
+                        break;
+                    }
+                    continue;
+                };
+                let args = match msg.pointer("/params/arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        let err = jsonrpc_err(
+                            id,
+                            -32602,
+                            "Invalid params: arguments must be an object".into(),
+                        );
+                        if out_tx.send(err).await.is_err() {
+                            stdout_closed = true;
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&call_limiter).try_acquire_owned() else {
+                    let err = jsonrpc_err(id, -32000, "Too many concurrent MCP tool calls".into());
+                    if out_tx.send(err).await.is_err() {
+                        stdout_closed = true;
+                        break;
+                    }
+                    continue;
+                };
                 let (tx, tok, timeout, label) = (
                     out_tx.clone(),
                     Arc::clone(&token),
@@ -332,6 +352,7 @@ pub async fn run_stdio_mcp_bridge(
                     config.service_label,
                 );
                 in_flight.spawn(async move {
+                    let _permit = permit;
                     let resp = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
@@ -412,22 +433,36 @@ fn parse_stdio_message(buf: &[u8]) -> StdioAction {
     if !msg.is_object() {
         return StdioAction::Reply(jsonrpc_err(Value::Null, -32600, "Invalid Request".into()));
     }
+    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return StdioAction::Reply(jsonrpc_err(
+            Value::Null,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"".into(),
+        ));
+    }
     let id = match msg.get("id") {
         None => return StdioAction::Skip,
-        Some(v) if v.is_null() => {
+        Some(v) if v.is_string() || v.is_number() => v.clone(),
+        Some(_) => {
             return StdioAction::Reply(jsonrpc_err(
                 Value::Null,
                 -32600,
-                "Invalid Request: id must not be null".into(),
+                "Invalid Request: id must be string or number".into(),
             ));
         }
-        Some(v) => v.clone(),
     };
-    let method = msg
+    let Some(method) = msg
         .get("method")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return StdioAction::Reply(jsonrpc_err(
+            id,
+            -32600,
+            "Invalid Request: method must be a non-empty string".into(),
+        ));
+    };
     StdioAction::Call { id, method, msg }
 }
 

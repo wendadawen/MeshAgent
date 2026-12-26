@@ -387,3 +387,55 @@ async fn start_rejects_symlink_runtime_dir() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&outside);
     Ok(())
 }
+
+#[tokio::test]
+async fn cleanup_latches_token_issuance_and_call_tool_rejects_bad_types() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("mesh-bg-mcp-latch-{}", uuid::Uuid::new_v4()));
+    let cwd = dir.join("ws");
+    std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let bg = BackgroundTaskManager::new(tx, dir.clone());
+    let srv = BgMcpServer::start(Arc::clone(&bg), dir.clone()).await?;
+
+    // V50-709: 严格校验参数类型，禁止静默强转。
+    assert!(
+        srv.call_tool(
+            "s1",
+            cwd.clone(),
+            "mesh_bg_run",
+            &json!({"command": "echo ok", "notify_on_finish": "false"}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        srv.call_tool(
+            "s1",
+            cwd.clone(),
+            "mesh_bg_timer",
+            &json!({"delay_secs": 10, "prompt": "hi", "name": 123}),
+        )
+        .await
+        .is_err()
+    );
+
+    // V50-1010: schedule_timer 对越界延迟直接报错而非静默 clamp。
+    assert!(
+        bg.schedule_timer("s1", None, 0, "bad".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        bg.schedule_timer("s1", None, u64::MAX, "bad".into())
+            .await
+            .is_err()
+    );
+
+    // V50-360: cleanup_all_tokens 置位封禁闩锁后不再重签落盘 .token。
+    srv.cleanup_all_tokens();
+    assert!(srv.mcp_for_session("s1", cwd).is_none());
+
+    bg.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

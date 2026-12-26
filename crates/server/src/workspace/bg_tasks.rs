@@ -156,10 +156,11 @@ impl BackgroundTaskManager {
         {
             Ok(inserted) => inserted,
             Err(err) => {
+                // V50-241: 保持进程组守卫武装直到 terminate 完成，避免宽限期内被取消导致孙进程泄漏。
+                mesh_execution::terminate(&mut child).await;
                 if let Some(mut g) = group_guard.take() {
                     g.disarm();
                 }
-                mesh_execution::terminate(&mut child).await;
                 return Err(err);
             }
         };
@@ -175,7 +176,7 @@ impl BackgroundTaskManager {
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
         tokio::spawn(async move {
-            let (outcome, descendants) = task::wait_child_with_pre_reap_group(
+            let (outcome, mut descendants) = task::wait_child_with_pre_reap_group(
                 &mut child,
                 pid,
                 &mut cancel_rx,
@@ -183,8 +184,17 @@ impl BackgroundTaskManager {
             )
             .await;
             let _ = task::drain_log_pumps([out_pump, err_pump]).await;
-            if matches!(outcome, CommandOutcome::Exited(_)) && !descendants.is_empty() {
-                task::reap_verified_descendants(pid, &descendants).await;
+            if matches!(outcome, CommandOutcome::Exited(_)) {
+                // V50-1008: drain_log_pumps 宽限期内可能派生新后代，回收前再补做一次快照合并。
+                let late = task::snapshot_group_descendants(pid).await;
+                for item in late {
+                    if !descendants.contains(&item) {
+                        descendants.push(item);
+                    }
+                }
+                if !descendants.is_empty() {
+                    task::reap_verified_descendants(pid, &descendants).await;
+                }
             }
             let ctx = TaskCtx {
                 session_id: &sid,
@@ -209,11 +219,12 @@ impl BackgroundTaskManager {
         delay_secs: u64,
         prompt: String,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        let secs = delay_secs.clamp(1, 86_400);
-        if secs != delay_secs {
-            tracing::warn!(session_id, delay_secs, secs, "定时唤醒延迟超界，已校正");
+        if !(1..=86_400).contains(&delay_secs) {
+            return Err(WorkspaceError::InvalidPath(
+                "定时唤醒延迟必须为 1..=86400 秒".into(),
+            ));
         }
-        self.schedule_timer_duration(session_id, name, Duration::from_secs(secs), prompt)
+        self.schedule_timer_duration(session_id, name, Duration::from_secs(delay_secs), prompt)
             .await
     }
 
@@ -407,9 +418,9 @@ impl BackgroundTaskManager {
         slot: Option<SpawnSlotGuard>,
     ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
         let io_lock = self.io_locks.get_or_create(session_id);
-        let _io_guard = io_lock.lock().await;
+        let io_guard = io_lock.lock_owned().await;
 
-        let prospective = {
+        let (prospective, rollback_snap) = {
             self.ensure_accepting(session_id)?;
             let guard = self.tasks.lock().await;
             let other_reserved = self
@@ -417,48 +428,68 @@ impl BackgroundTaskManager {
                 .count(session_id)
                 .saturating_sub(usize::from(slot.is_some()));
             check_capacity_locked(&guard, session_id, other_reserved)?;
-            let mut tasks: Vec<PersistedTask> = guard
+            let mut prev: Vec<PersistedTask> = guard
                 .get(session_id)
                 .map(|b| b.items.iter().map(|t| t.to_persisted()).collect())
                 .unwrap_or_default();
+            let mut tasks = prev.clone();
             tasks.push(task.to_persisted());
             compact_timer_wakes_if_oversized(&mut tasks);
-            SessionSnapshot {
-                version: SNAPSHOT_VERSION,
-                session_id: session_id.to_owned(),
-                tasks,
-            }
+            let prev_snap = (!prev.is_empty()).then(|| {
+                compact_timer_wakes_if_oversized(&mut prev);
+                SessionSnapshot {
+                    version: SNAPSHOT_VERSION,
+                    session_id: session_id.to_owned(),
+                    tasks: prev,
+                }
+            });
+            (
+                SessionSnapshot {
+                    version: SNAPSHOT_VERSION,
+                    session_id: session_id.to_owned(),
+                    tasks,
+                },
+                prev_snap,
+            )
         };
 
-        // 若调用方在 write_or_remove 挂起点被取消，后台回滚移除尚未入表的幽灵 Running 记录（BUG-364）。
-        let mut rollback = delivery::PersistRollbackGuard::new(
-            self.store.clone(),
-            Arc::clone(&self.tasks),
-            Arc::clone(&io_lock),
-            session_id.to_owned(),
-            task.id.clone(),
-        );
-        self.store
-            .write_or_remove(session_id.to_owned(), Some(prospective))
-            .await
-            .map_err(|err| {
-                rollback.disarm();
-                WorkspaceError::Io(format!("持久化后台任务失败: {err}"))
-            })?;
-        rollback.disarm();
-
-        // 全程持有 io_lock 且所有插入均经此入口：仅在持久化成功后挂载防休眠守卫、入表并归还预留名额。
-        let mut guard = self.tasks.lock().await;
-        task.arm_keep_awake();
-        let info = task.snapshot();
-        let bucket = guard
-            .entry(session_id.to_owned())
-            .or_insert_with(|| SessionTasks::new(self.wake_gates.get_or_create(session_id)));
-        bucket.items.push(task);
-        if let Some(s) = slot {
-            s.release();
-        }
-        Ok((info, Arc::clone(&bucket.wake_gate)))
+        // V50-708/V50-122: 将 write_or_remove 与取消回滚/内存入表绑定在同一独立任务且全程持有 io_guard，
+        // 确保 spawn_blocking 写盘完成前绝不释放 io_guard，彻底消除与回滚覆写之间的竞态窗口。
+        let store = self.store.clone();
+        let tasks_map = Arc::clone(&self.tasks);
+        let new_wake_gate = self.wake_gates.get_or_create(session_id);
+        let sid = session_id.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _io_guard = io_guard;
+            if let Err(err) = store.write_or_remove(sid.clone(), Some(prospective)).await {
+                let _ = tx.send(Err(WorkspaceError::Io(format!(
+                    "持久化后台任务失败: {err}"
+                ))));
+                return;
+            }
+            if tx.is_closed() {
+                if let Err(err) = store.write_or_remove(sid.clone(), rollback_snap).await {
+                    tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
+                }
+                return;
+            }
+            let mut guard = tasks_map.lock().await;
+            task.arm_keep_awake();
+            let info = task.snapshot();
+            let bucket = guard
+                .entry(sid)
+                .or_insert_with(|| SessionTasks::new(new_wake_gate));
+            bucket.items.push(task);
+            if let Some(s) = slot {
+                s.release();
+            }
+            let gate = Arc::clone(&bucket.wake_gate);
+            drop(guard);
+            let _ = tx.send(Ok((info, gate)));
+        });
+        rx.await
+            .map_err(|_| WorkspaceError::Io("持久化后台任务协程异常中断".into()))?
     }
 
     #[cfg(test)]

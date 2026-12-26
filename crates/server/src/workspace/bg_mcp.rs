@@ -43,13 +43,19 @@ pub fn is_safe_bg_tool(tool_name: &str) -> bool {
     )
 }
 
+/// 令牌簿与停机封禁闩锁共用同一把锁，彻底消除 `cleanup_all_tokens()` 后重签 `.token` 的竞态。
+struct BgTokenState {
+    closed: bool,
+    book: TokenBook<PathBuf>,
+}
+
 /// Hub 侧环回 RPC 服务，承载各会话 `mesh-server bg-mcp` 桥接调用。
 pub struct BgMcpServer {
     bg: Arc<BackgroundTaskManager>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
     /// 会话令牌簿，元数据为该会话当前工作目录。
-    tokens: StdMutex<TokenBook<PathBuf>>,
+    tokens: StdMutex<BgTokenState>,
     /// 异步写工具短期幂等去重缓存（5 分钟 LRU，支持并发占位与总字节上限）。
     dedup: IdempotencyCache,
     /// 实例级停机信号：Drop 时立即触发以退出环回服务协程并释放端口。
@@ -81,7 +87,10 @@ impl BgMcpServer {
             bg: Arc::clone(&bg),
             data_dir,
             rpc_addr,
-            tokens: StdMutex::new(TokenBook::default()),
+            tokens: StdMutex::new(BgTokenState {
+                closed: false,
+                book: TokenBook::default(),
+            }),
             dedup: IdempotencyCache::default(),
             shutdown: Arc::new(Notify::new()),
         });
@@ -149,29 +158,43 @@ impl BgMcpServer {
 
     /// 吊销并回收指定会话的私有令牌文件与幂等缓存（供会话归档清理调用）。
     pub fn revoke_session(&self, session_id: &str) {
-        crate::util::lock_unpoisoned(&self.tokens).revoke(session_id);
+        crate::util::lock_unpoisoned(&self.tokens)
+            .book
+            .revoke(session_id);
         self.dedup.remove_session(session_id);
     }
 
-    /// 停机或析构时回收全部由本实例签发的私有令牌文件与幂等缓存。
+    /// 停机或析构时关闭签发闩锁并回收全部由本实例签发的私有令牌文件与幂等缓存。
     pub fn cleanup_all_tokens(&self) {
-        crate::util::lock_unpoisoned(&self.tokens).revoke_all();
+        let mut state = crate::util::lock_unpoisoned(&self.tokens);
+        state.closed = true;
+        state.book.revoke_all();
+        drop(state);
         self.dedup.clear();
     }
 
     fn ensure_cred(&self, session_id: &str, cwd: PathBuf) -> Option<PathBuf> {
-        if session_id.trim().is_empty() {
+        if session_id.trim().is_empty() || self.bg.is_session_closed(session_id) {
             return None;
         }
         run_blocking_io(|| {
             let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
-            crate::util::lock_unpoisoned(&self.tokens).ensure(session_id, &dir, "", cwd)
+            let mut state = crate::util::lock_unpoisoned(&self.tokens);
+            if state.closed {
+                return None;
+            }
+            state.book.ensure(session_id, &dir, "", cwd)
         })
     }
 
     fn resolve_session(&self, token: &str) -> Option<(String, PathBuf)> {
-        let book = crate::util::lock_unpoisoned(&self.tokens);
-        book.resolve(token)
+        let state = crate::util::lock_unpoisoned(&self.tokens);
+        if state.closed {
+            return None;
+        }
+        state
+            .book
+            .resolve(token)
             .map(|(sid, cwd)| (sid.to_owned(), cwd.clone()))
     }
 
@@ -223,12 +246,9 @@ impl BgMcpServer {
         let arg_trimmed = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
         match tool {
             "mesh_bg_run" => {
-                let cmd = arg_trimmed("command").to_owned();
-                let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
-                let notify = args
-                    .get("notify_on_finish")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let cmd = required_str(args, "command")?;
+                let name = optional_str(args, "name")?;
+                let notify = optional_bool(args, "notify_on_finish")?.unwrap_or(true);
                 let fp = bg_tool_fingerprint(
                     tool,
                     &json!([
@@ -251,8 +271,8 @@ impl BgMcpServer {
                     .and_then(Value::as_u64)
                     .filter(|&n| (1..=86_400).contains(&n))
                     .ok_or_else(|| "参数 delay_secs 必须为 1..=86400 的整数".to_owned())?;
-                let prompt = arg_trimmed("prompt").to_owned();
-                let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
+                let prompt = required_str(args, "prompt")?;
+                let name = optional_str(args, "name")?;
                 let fp = bg_tool_fingerprint(
                     tool,
                     &json!([
@@ -339,6 +359,42 @@ fn run_blocking_io<T>(op: impl FnOnce() -> T) -> T {
     } else {
         op()
     }
+}
+
+fn required_str(args: &Value, key: &str) -> Result<String, String> {
+    let Some(val) = args.get(key) else {
+        return Err(format!("缺少必填参数 {key}"));
+    };
+    let Some(s) = val.as_str() else {
+        return Err(format!("参数 {key} 必须是字符串"));
+    };
+    Ok(s.trim().to_owned())
+}
+
+fn optional_str(args: &Value, key: &str) -> Result<Option<String>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = val.as_str() else {
+        return Err(format!("参数 {key} 必须是字符串"));
+    };
+    Ok(Some(s.to_owned()))
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(b) = val.as_bool() else {
+        return Err(format!("参数 {key} 必须是布尔值"));
+    };
+    Ok(Some(b))
 }
 
 fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {

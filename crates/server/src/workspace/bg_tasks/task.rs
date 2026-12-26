@@ -446,10 +446,43 @@ pub(super) fn collect_unreused_group_descendants(
     if leader_pid <= 1 || rows.iter().any(|row| row.pid == leader_pid) {
         return Vec::new();
     }
-    rows.iter()
-        .filter(|row| row.pgid == leader_pid)
-        .map(|row| (row.pid, row.started.clone()))
-        .collect()
+    let mut selected = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if row.pgid == leader_pid && selected.insert(row.pid) {
+            out.push((row.pid, row.started.clone()));
+        }
+    }
+    // 沿已命中的同 PGID 子进程向下 BFS 补全尚未被 PID 1 收养的 setsid 孙进程。
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let parent_pid = out[cursor].0;
+        cursor += 1;
+        for row in rows {
+            if row.ppid == parent_pid && selected.insert(row.pid) {
+                out.push((row.pid, row.started.clone()));
+            }
+        }
+    }
+    out
+}
+
+pub(super) async fn snapshot_group_descendants(leader_pid: Option<u32>) -> Vec<(u32, String)> {
+    #[cfg(unix)]
+    {
+        match leader_pid {
+            Some(pid) => mesh_execution::snapshot_processes()
+                .await
+                .map(|rows| collect_unreused_group_descendants(pid, &rows))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = leader_pid;
+        Vec::new()
+    }
 }
 
 /// 零轮询等待根命令退出或取消，并在自然退出后单次快照识别未复用进程组的存活后代。
@@ -471,32 +504,19 @@ pub(super) async fn wait_child_with_pre_reap_group(
         }
         res = child.wait() => CommandOutcome::Exited(res),
     };
-    #[cfg(unix)]
-    let descendants = match leader_pid {
-        Some(pid) => mesh_execution::snapshot_processes()
-            .await
-            .map(|rows| collect_unreused_group_descendants(pid, &rows))
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    #[cfg(not(unix))]
-    let descendants = {
-        let _ = leader_pid;
-        Vec::new()
-    };
+    let descendants = snapshot_group_descendants(leader_pid).await;
     (outcome, descendants)
 }
 
-/// 对组长退出后采样到的同进程组后代逐个复核 `(pgid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
+/// 对组长退出后采样到的后代逐个复核 `(pgid, started)` 或 `(pid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
 pub(super) async fn reap_verified_descendants(
     leader_pid: Option<u32>,
     descendants: &[(u32, String)],
 ) {
     #[cfg(unix)]
-    if let Some(pgid) = leader_pid {
+    if let Some(_pgid) = leader_pid {
         for (pid, expected_start) in descendants {
-            if let Some((cur_pgid, cur_started)) = mesh_execution::process_identity(*pid).await
-                && cur_pgid == pgid
+            if let Some((_cur_pgid, cur_started)) = mesh_execution::process_identity(*pid).await
                 && cur_started == *expected_start
             {
                 let _ = mesh_execution::kill_pid(*pid, mesh_execution::ProcessSignal::Kill);

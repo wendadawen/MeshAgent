@@ -337,3 +337,29 @@ fn parse_stdio_message_rejects_invalid_utf8_arrays_and_null_id() {
         StdioAction::Skip
     ));
 }
+
+#[tokio::test]
+async fn strict_jsonrpc_validation_and_exact_bounded_line_newline() {
+    for bad in [
+        br#"{"id":1,"method":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":1,"method":123}"#.as_slice(),
+    ] {
+        match parse_stdio_message(bad) {
+            StdioAction::Reply(v) => assert_eq!(v["error"]["code"], -32600),
+            _ => panic!("必须拒绝非法 JSON-RPC 2.0 报文"),
+        }
+    }
+    let exact = format!("{}\n", "a".repeat(16));
+    let line = read_bounded_utf8_line(exact.as_bytes(), 16)
+        .await
+        .expect("恰好等于上限加换行应通过");
+    assert_eq!(line.len(), 17);
+    let over = format!("{}\n", "a".repeat(17));
+    assert!(matches!(
+        read_bounded_utf8_line(over.as_bytes(), 16).await,
+        Err(BoundedLineError::TooLarge)
+    ));
+}

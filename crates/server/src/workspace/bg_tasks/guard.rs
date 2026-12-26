@@ -2,6 +2,8 @@
 //!
 //! 供 `mesh_bg` 与 `mesh_team` 复用，防止模型重试重复派发任务。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -14,9 +16,9 @@ use crate::idempotency::{
 pub const DEFAULT_MCP_OUTPUT_MAX_BYTES: usize = 24 * 1024;
 /// 异步写工具幂等去重默认保留窗口（5 分钟）。
 pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(5 * 60);
-/// 幂等去重 LRU 缓存默认条目上限。
+/// 单个会话幂等去重 LRU 缓存默认条目上限（按会话隔离，互不驱逐）。
 pub const DEFAULT_IDEMPOTENCY_MAX_ENTRIES: usize = 128;
-/// 幂等去重缓存默认总字节上限（2 MiB）。
+/// 单个会话幂等去重缓存默认总字节上限（2 MiB）。
 pub const DEFAULT_IDEMPOTENCY_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// 幂等键 `client_request_id` 最大字节长度。
 const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
@@ -25,7 +27,15 @@ const MAX_INFLIGHT_RESERVATIONS: usize = 128;
 /// 异步派发/调度类工具返回 JSON 中附带的防轮询指令。
 const ASYNC_WAKE_NEXT_HINT: &str = "Completion wakes this session automatically. Do not poll or sleep; continue other work or end your turn now.";
 
-/// 校验并提取可选的 `client_request_id`，超长直接拒绝以防内存放大。
+fn is_forbidden_req_id_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// 校验并提取可选的 `client_request_id`，拒绝超长、控制字符与 Unicode BiDi 混淆符。
 pub fn validate_request_id(raw: Option<&str>) -> Result<Option<&str>, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -34,6 +44,9 @@ pub fn validate_request_id(raw: Option<&str>) -> Result<Option<&str>, String> {
         return Err(format!(
             "client_request_id 长度超出上限（最大 {MAX_CLIENT_REQUEST_ID_BYTES} 字节）"
         ));
+    }
+    if trimmed.chars().any(is_forbidden_req_id_char) {
+        return Err("client_request_id 不能包含控制字符或双向文本控制符".into());
     }
     Ok(Some(trimmed))
 }
@@ -56,8 +69,6 @@ pub(crate) fn mark_deduplicated(mut value: Value) -> Value {
     value
 }
 
-type CacheKey = (String, String);
-
 /// 幂等占位结果：首次取得执行权或命中同指纹去重缓存。
 pub enum ReserveOutcome {
     Acquired(IdempotencyGuard),
@@ -66,7 +77,7 @@ pub enum ReserveOutcome {
 
 /// 并发请求按键原子占位守卫：成功时调用 [`Self::complete`] 落盘并广播；失败或取消时 Drop 自动释放占位。
 pub struct IdempotencyGuard {
-    inner: CoreGuard<CacheKey, Value>,
+    inner: CoreGuard<String, Value>,
     key_bytes: usize,
 }
 
@@ -78,9 +89,12 @@ impl IdempotencyGuard {
     }
 }
 
-/// 有界内存 LRU 幂等缓存（按 `(session_id, tool, client_request_id)` 隔离）。
+/// 按会话隔离的有界内存 LRU 幂等缓存，避免单一噪音会话挤占驱逐其他会话有效幂等键。
 pub struct IdempotencyCache {
-    inner: CoreCache<CacheKey, Value>,
+    per_session: Mutex<HashMap<String, Arc<CoreCache<String, Value>>>>,
+    ttl: Duration,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl Default for IdempotencyCache {
@@ -96,15 +110,25 @@ impl Default for IdempotencyCache {
 impl IdempotencyCache {
     fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            inner: CoreCache::new(IdempotencyConfig {
-                ttl,
-                max_entries,
-                max_bytes,
-                max_single_entry_bytes: max_bytes,
+            per_session: Mutex::new(HashMap::new()),
+            ttl,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn session_cache(&self, session_id: &str) -> Arc<CoreCache<String, Value>> {
+        let mut map = crate::util::lock_unpoisoned(&self.per_session);
+        Arc::clone(map.entry(session_id.to_owned()).or_insert_with(|| {
+            Arc::new(CoreCache::new(IdempotencyConfig {
+                ttl: self.ttl,
+                max_entries: self.max_entries,
+                max_bytes: self.max_bytes,
+                max_single_entry_bytes: self.max_bytes,
                 max_inflight: MAX_INFLIGHT_RESERVATIONS,
                 reject_on_overload: true,
-            }),
-        }
+            }))
+        }))
     }
 
     /// 原子占位：同键同指纹命中完成记录返回 `Deduplicated`、在途等待共享结果；异参返回冲突错误，会话吊销立即中止。
@@ -115,8 +139,11 @@ impl IdempotencyCache {
         fingerprint: &str,
     ) -> Result<ReserveOutcome, String> {
         let key_bytes = session_id.len() + request_id.len() + 32;
-        let key = (session_id.to_owned(), request_id.to_owned());
-        match self.inner.reserve(key, Some(fingerprint)).await {
+        let cache = self.session_cache(session_id);
+        match cache
+            .reserve(request_id.to_owned(), Some(fingerprint))
+            .await
+        {
             Ok(inner) => Ok(ReserveOutcome::Acquired(IdempotencyGuard {
                 inner,
                 key_bytes,
@@ -133,12 +160,21 @@ impl IdempotencyCache {
 
     /// 清理指定会话的已完成去重缓存并立即吊销在途等待占位（会话归档/令牌吊销时调用）。
     pub fn remove_session(&self, session_id: &str) {
-        self.inner.retain_keys(|(sid, _)| sid != session_id);
+        let removed = crate::util::lock_unpoisoned(&self.per_session).remove(session_id);
+        if let Some(cache) = removed {
+            cache.retain_keys(|_| false);
+        }
     }
 
     /// 清空全部缓存（服务停机时调用）。
     pub fn clear(&self) {
-        self.inner.clear_completed();
+        let all: Vec<_> = crate::util::lock_unpoisoned(&self.per_session)
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for cache in all {
+            cache.clear_completed();
+        }
     }
 }
 
@@ -155,6 +191,31 @@ mod tests {
         assert!(validate_request_id(Some(&too_long)).is_err());
         assert_eq!(validate_request_id(Some("  req-1  ")), Ok(Some("req-1")));
         assert_eq!(validate_request_id(Some("   ")), Ok(None));
+        assert!(validate_request_id(Some("a\nb")).is_err());
+        assert!(validate_request_id(Some("a\0b")).is_err());
+        assert!(validate_request_id(Some("a\u{202E}b")).is_err());
+    }
+
+    #[tokio::test]
+    async fn noisy_session_cannot_evict_other_session_idempotency_keys() {
+        let cache = IdempotencyCache::default();
+        let g = match cache.reserve("victim", "keep-me", "fp-1").await.unwrap() {
+            ReserveOutcome::Acquired(g) => g,
+            ReserveOutcome::Deduplicated(_) => panic!("首次占位应成功"),
+        };
+        g.complete(json!({ "id": "tmr-1" }));
+        for i in 0..DEFAULT_IDEMPOTENCY_MAX_ENTRIES + 16 {
+            let key = format!("noise-{i}");
+            if let ReserveOutcome::Acquired(ng) =
+                cache.reserve("noisy", &key, "fp-n").await.unwrap()
+            {
+                ng.complete(json!({ "i": i }));
+            }
+        }
+        assert!(matches!(
+            cache.reserve("victim", "keep-me", "fp-1").await.unwrap(),
+            ReserveOutcome::Deduplicated(_)
+        ));
     }
 
     #[tokio::test]
