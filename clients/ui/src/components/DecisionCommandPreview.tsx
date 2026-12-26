@@ -11,17 +11,21 @@ function dispatchScrollHint(
   type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
   trigger: EventTarget | null,
   container?: HTMLElement | null,
+  rafRef?: { current: number | null },
 ) {
   if (!(trigger instanceof HTMLElement)) return;
   if (trigger.closest("[data-docked]")) {
     // 停靠审批卡位于 .scroll 的兄弟节点内，冒泡事件到不了 .scroll；改在停靠卡自身滚动容器内露出锚点。
     if (type === ANCHOR_COLLAPSE_EVENT) {
-      window.requestAnimationFrame(() => {
+      if (rafRef?.current != null) window.cancelAnimationFrame(rafRef.current);
+      const id = window.requestAnimationFrame(() => {
+        if (rafRef) rafRef.current = null;
         const target = container ?? trigger;
         if (typeof target.scrollIntoView === "function") {
           target.scrollIntoView({ block: "nearest" });
         }
       });
+      if (rafRef) rafRef.current = id;
     }
     return;
   }
@@ -38,20 +42,39 @@ const TAIL_MAX_CHARS = 240;
 const COLLAPSE_THRESHOLD = 520;
 const MAX_COLLAPSED_LINES = 10;
 
-// 匹配零宽字符、双向控制字符、NBSP 及常见不可见控制符（保留 \t \n \r）。
+// 匹配零宽字符、双向控制字符（含 U+061C ALM）、NBSP 及常见不可见控制符（保留 \t \n \r）。
 const INVISIBLE_CHAR_RE =
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00a0\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00a0\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
 
 const INVISIBLE_CHAR_GLOBAL_RE =
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00a0\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00a0\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 
-// 常见单片段高危 Shell / Git / SQL 模式（无嵌套/跨词通配量词，严格 O(N) 线性扫描且均含前置词边界）。
+const EMOJI_JOIN_CHAR_RE = /[\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}\uFE0F]/u;
+
+/** 判断 `\u200d` 是否位于合法 Emoji ZWJ 序列两侧，避免拆分家庭 Emoji 并误报告警。 */
+function isValidEmojiZwj(text: string, index: number): boolean {
+  if (text.charCodeAt(index) !== 0x200d || index <= 0 || index + 1 >= text.length) return false;
+  const before = Array.from(text.slice(Math.max(0, index - 2), index)).pop() ?? "";
+  const after = Array.from(text.slice(index + 1, Math.min(text.length, index + 3)))[0] ?? "";
+  return EMOJI_JOIN_CHAR_RE.test(before) && EMOJI_JOIN_CHAR_RE.test(after);
+}
+
+function hasSuspiciousInvisible(text: string): boolean {
+  if (!INVISIBLE_CHAR_RE.test(text)) return false;
+  INVISIBLE_CHAR_GLOBAL_RE.lastIndex = 0;
+  for (let m = INVISIBLE_CHAR_GLOBAL_RE.exec(text); m; m = INVISIBLE_CHAR_GLOBAL_RE.exec(text)) {
+    if (!isValidEmojiZwj(text, m.index)) return true;
+  }
+  return false;
+}
+
+// 常见单片段高危 Shell / Git / SQL 模式（兼容续行符、长选项与常见解释器 -c）。
 const SIMPLE_DANGER_RE =
-  /\brm\s+-[a-eg-qs-z]*[rf][a-zA-Z]*|\bsudo\b|\bmkfs(?:\.\w+)?\b|\bdd\s+if=|\bchmod\s+-R\s+777\b|\bgit\s+reset\s+--hard\b|\bDROP\s+(?:TABLE|DATABASE)\b|\beval\s+/gi;
+  /\brm(?:\\?\s+)+-(?:[a-eg-qs-z]*[rf][a-zA-Z]*|-(?:recursive|force)\b)|\bsudo\b|\bmkfs(?:\.\w+)?\b|\bdd\s+if=|\bchmod\s+-R\s+777\b|\bgit\s+reset\s+--hard\b|\bDROP\s+(?:TABLE|DATABASE)\b|\beval\s+|\b(?:sh|bash|zsh|python3?)\s+-[a-zA-Z]*c\b/gi;
 
 const CMD_SEG_SPLIT_RE = /[\n|;&]/;
 const GIT_PUSH_RE = /\bgit\s+push\b/i;
-const FORCE_FLAG_RE = /--force(?:-with-lease)?\b/i;
+const FORCE_FLAG_RE = /(?:--force(?:-with-lease)?|(?<=^|\s)-[a-zA-Z]*f[a-zA-Z]*)\b/i;
 const FETCH_CMD_RE = /\b(?:curl|wget)\b/i;
 const PIPE_SHELL_HEAD_RE = /^\s*(?:sh|bash|zsh)\b/i;
 
@@ -142,7 +165,7 @@ function invisibleLabel(ch: string): string {
   if (code === 0xfeff) return `BOM ${hex}`;
   if (code === 0x00a0) return `NBSP ${hex}`;
   if (code === 0x2060) return `WJ ${hex}`;
-  if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+  if (code === 0x061c || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
     return `BIDI ${hex}`;
   }
   return `CTRL ${hex}`;
@@ -205,6 +228,7 @@ function tokenizeInvisible(text: string, baseKind: "text" | "danger"): Segment[]
   INVISIBLE_CHAR_GLOBAL_RE.lastIndex = 0;
   let last = 0;
   for (let m = INVISIBLE_CHAR_GLOBAL_RE.exec(text); m; m = INVISIBLE_CHAR_GLOBAL_RE.exec(text)) {
+    if (isValidEmojiZwj(text, m.index)) continue;
     if (m.index > last) out.push({ kind: baseKind, value: text.slice(last, m.index) });
     out.push({ kind: "invisible", value: invisibleLabel(m[0]) });
     last = m.index + m[0].length;
@@ -253,11 +277,21 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
   const { command, compact } = props;
   const [expanded, setExpanded] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
   useEffect(() => {
     setExpanded(false);
   }, [command]);
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    },
+    [],
+  );
   const split = useMemo(() => splitHeadTailCommand(command), [command]);
-  const hasInvisible = useMemo(() => INVISIBLE_CHAR_RE.test(command), [command]);
+  const hasInvisible = useMemo(() => hasSuspiciousInvisible(command), [command]);
   const hasDanger = useMemo(() => hasDangerToken(command), [command]);
 
   const showSplit = split.truncated && !expanded;
@@ -315,7 +349,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
           className={styles.collapseBtn}
           aria-expanded={true}
           onClick={(e) => {
-            dispatchScrollHint(ANCHOR_COLLAPSE_EVENT, e.currentTarget, wrapRef.current);
+            dispatchScrollHint(ANCHOR_COLLAPSE_EVENT, e.currentTarget, wrapRef.current, rafRef);
             setExpanded(false);
           }}
         >

@@ -198,7 +198,7 @@
 }
 
 .del {
-  background: var(--color-err-soft);
+  background: color-mix(in srgb, var(--color-err) 5.5%, transparent);
   color: var(--color-err-fg);
 }
 

@@ -27,7 +27,11 @@ function rowClass(line: ParsedDiffLine, selected: boolean, selectable: boolean):
   else if (line.kind === "del") parts.push(styles.del);
   else if (line.kind === "hunk") parts.push(styles.hunk);
   else if (line.kind === "meta") parts.push(styles.meta);
-  if (selectable && line.kind !== "del" && line.newLine !== null) {
+  if (
+    selectable &&
+    ((line.kind === "del" && line.oldLine !== null) ||
+      (line.kind !== "del" && line.newLine !== null))
+  ) {
     parts.push(styles.selectableRow);
   }
   if (selected) parts.push(styles.selectedRow);
@@ -58,13 +62,14 @@ export const DiffRow = memo(function DiffRow(props: {
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
   const { filePath, line, selectable, selected, onLineClick } = props;
-  const clickable =
-    selectable && line.kind !== "del" && line.newLine !== null && Boolean(onLineClick);
+  const isDel = line.kind === "del";
+  const targetNo = isDel ? line.oldLine : line.newLine;
+  const clickable = selectable && targetNo !== null && Boolean(onLineClick);
   const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
-    if (!clickable || line.newLine === null || !onLineClick) return;
+    if (!clickable || targetNo === null || !onLineClick) return;
     onLineClick({
       filePath,
-      line: line.newLine,
+      line: targetNo,
       oldLine: line.oldLine,
       newLine: line.newLine,
       text: line.text,
@@ -82,7 +87,7 @@ export const DiffRow = memo(function DiffRow(props: {
         <button
           type="button"
           className={styles.gutterBtn}
-          aria-label={`选择第 ${line.newLine} 行`}
+          aria-label={isDel ? `选择已删除第 ${targetNo} 行` : `选择第 ${targetNo} 行`}
           onClick={handleClick}
         >
           <span className={styles.lineNo}>{line.oldLine ?? ""}</span>

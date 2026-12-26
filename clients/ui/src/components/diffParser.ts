@@ -197,16 +197,39 @@ function scoreRenameSplit(oldPath: string, newPath: string): number {
 }
 
 function findBestBSepSplit(rest: string): { oldPath: string; newPath: string } | null {
-  let best: { oldPath: string; newPath: string; score: number } | null = null;
+  // 先收集所有 `" b/"` 候选位置并限制评分次数，避免长重复 `" b/"` 行触发 O(N²) 全行切片。
+  const positions: number[] = [];
   let searchFrom = 1;
   while (searchFrom < rest.length) {
     const bSep = rest.indexOf(" b/", searchFrom);
     if (bSep === -1) break;
+    positions.push(bSep);
+    searchFrom = bSep + 1;
+  }
+  if (positions.length === 0) return null;
+  if (positions.length === 1) {
+    const bSep = positions[0]!;
+    return {
+      oldPath: stripPrefix(rest.slice(0, bSep), "a"),
+      newPath: stripPrefix(rest.slice(bSep + 1), "b"),
+    };
+  }
+  // 候选过多时优先检查中间位置与首尾，杜绝极端输入下重复扫描整行。
+  const candidates =
+    positions.length <= 16
+      ? positions
+      : [
+          positions[0]!,
+          positions[Math.floor(positions.length / 2) - 1]!,
+          positions[Math.floor(positions.length / 2)]!,
+          positions[positions.length - 1]!,
+        ];
+  let best: { oldPath: string; newPath: string; score: number } | null = null;
+  for (const bSep of candidates) {
     const oldPath = stripPrefix(rest.slice(0, bSep), "a");
     const newPath = stripPrefix(rest.slice(bSep + 1), "b");
     const score = scoreRenameSplit(oldPath, newPath);
     if (!best || score >= best.score) best = { oldPath, newPath, score };
-    searchFrom = bSep + 1;
   }
   return best ? { oldPath: best.oldPath, newPath: best.newPath } : null;
 }
@@ -266,7 +289,8 @@ function parseHunkHeader(line: string): ParsedHunkHeader | null {
 /** 将 raw unified / combined diff 解析为结构化文件块列表（保留双栏行号与每个文件的 +A/-D 统计）。 */
 export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[] {
   if (!raw) return [];
-  const normalized = raw.replace(/\r\n/g, "\n");
+  // 仅在纯 CR 文本（无 LF）时将裸 \r 视作换行，保留 CRLF 补丁行内嵌入的孤立 \r（BUG-403）。
+  const normalized = raw.includes("\n") ? raw.replace(/\r\n/g, "\n") : raw.replace(/\r/g, "\n");
   const trimmedEnd = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
   if (!trimmedEnd) return [];
   const rawLines = trimmedEnd.split("\n");
@@ -282,6 +306,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
   let sawMinusHeader = false;
   let sawHunk = false;
   let sawBinary = false;
+  let inBinaryPatch = false;
 
   const hasRemainingLines = () => newRem > 0 || parentRems.some((rem) => rem > 0);
 
@@ -328,6 +353,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       sawMinusHeader = false;
       sawHunk = false;
       sawBinary = false;
+      inBinaryPatch = false;
       oldNo = 0;
       newNo = 0;
       parentRems = [];
@@ -337,7 +363,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
     }
 
     const insideActiveHunk = inHunk && (hasRemainingLines() || line.startsWith("\\"));
-    if (!insideActiveHunk && line.startsWith("--- ")) {
+    if (!insideActiveHunk && !inBinaryPatch && line.startsWith("--- ")) {
       const p = stripPrefix(line.slice(4));
       const nextPlus = (rawLines[i + 1] ?? "").startsWith("+++ ")
         ? stripPrefix((rawLines[i + 1] ?? "").slice(4))
@@ -363,7 +389,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       continue;
     }
 
-    if (!insideActiveHunk && line.startsWith("+++ ")) {
+    if (!insideActiveHunk && !inBinaryPatch && line.startsWith("+++ ")) {
       const p = stripPrefix(line.slice(4));
       const b = ensureBlock(p || fallbackPath, true);
       if (p) b.path = p;
@@ -371,7 +397,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       continue;
     }
 
-    const hunk = parseHunkHeader(line);
+    const hunk = !inBinaryPatch ? parseHunkHeader(line) : null;
     if (hunk) {
       const b = ensureBlock(fallbackPath, false);
       oldNo = hunk.oldNo;
@@ -409,6 +435,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         const b = ensureBlock(fallbackPath, true);
         if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
           sawBinary = true;
+          if (line.startsWith("GIT binary patch")) inBinaryPatch = true;
         }
         if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
           const src = unquoteGitPath(line.slice(line.indexOf(" from ") + 6));
@@ -448,10 +475,11 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
         if (ch === "-") hasMinus = true;
         else if (ch === "+") hasPlus = true;
       }
-      if (hasMinus) {
+      const consumeParents = (matchMinus: boolean) => {
         let curOld: number | null = null;
         for (let p = 0; p < parentCols; p += 1) {
-          if ((line[p] ?? " ") === "-") {
+          const ch = line[p] ?? " ";
+          if (ch === " " || (matchMinus && ch === "-")) {
             if (p === 0) {
               curOld = oldNo;
               oldNo += 1;
@@ -459,25 +487,32 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
             if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
           }
         }
+        return curOld;
+      };
+      if (hasMinus && hasPlus) {
+        const curOld = consumeParents(true);
+        const curNew = newNo;
+        newNo += 1;
+        if (newRem > 0) newRem -= 1;
+        b.added += 1;
+        b.lines.push({
+          kind: "add",
+          oldLine: curOld,
+          newLine: curNew,
+          text: line,
+          targetLine: curNew,
+        });
+      } else if (hasMinus) {
         b.removed += 1;
         b.lines.push({
           kind: "del",
-          oldLine: curOld,
+          oldLine: consumeParents(true),
           newLine: null,
           text: line,
           targetLine: null,
         });
       } else if (hasPlus) {
-        let curOld: number | null = null;
-        for (let p = 0; p < parentCols; p += 1) {
-          if ((line[p] ?? " ") === " ") {
-            if (p === 0) {
-              curOld = oldNo;
-              oldNo += 1;
-            }
-            if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
-          }
-        }
+        const curOld = consumeParents(false);
         const curNew = newNo;
         newNo += 1;
         if (newRem > 0) newRem -= 1;
@@ -490,13 +525,9 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
           targetLine: curNew,
         });
       } else {
-        const curOld = oldNo;
+        const curOld = consumeParents(false);
         const curNew = newNo;
-        oldNo += 1;
         newNo += 1;
-        for (let p = 0; p < parentCols; p += 1) {
-          if ((parentRems[p] ?? 0) > 0) parentRems[p] = parentRems[p]! - 1;
-        }
         if (newRem > 0) newRem -= 1;
         b.lines.push({
           kind: "ctx",

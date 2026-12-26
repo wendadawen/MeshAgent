@@ -38,14 +38,28 @@ function readCustomText(customs: Record<string, string>, id: string): string {
   return typeof raw === "string" ? raw : "";
 }
 
-function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState): string {
-  const selIds = readPickedIds(draft.picked, item.id);
+function hasValidLabel(label: string | undefined): label is string {
+  return typeof label === "string" && label.trim().length > 0;
+}
+
+function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState, key: string): string {
+  const selIds = readPickedIds(draft.picked, key);
   const sel = selIds
     .map((id) => item.options.find((o) => o.id === id)?.label)
-    .filter((label): label is string => Boolean(label));
-  const extra = readCustomText(draft.customs, item.id).trim();
+    .filter(hasValidLabel);
+  const extra = readCustomText(draft.customs, key).trim();
   const parts = extra ? [...sel, extra] : sel;
   return parts.join("、");
+}
+
+/** 为重复 item.id 生成互不串扰的稳定内部键，同时对唯一 id 保持原键不变以兼容外层草稿持久化。 */
+function buildItemKeys(items: QuestionItem[]): string[] {
+  const seen = new Map<string, number>();
+  return items.map((it) => {
+    const count = seen.get(it.id) ?? 0;
+    seen.set(it.id, count + 1);
+    return count === 0 ? it.id : `${it.id}#${count}`;
+  });
 }
 
 export function QuestionStepper(props: {
@@ -74,10 +88,12 @@ export function QuestionStepper(props: {
   const altKeyLabel = props.altKeyLabel ?? "Alt+";
   const autoAdvanceMs = props.autoAdvanceMs ?? DEFAULT_AUTO_ADVANCE_MS;
   const total = items.length;
+  const itemKeys = buildItemKeys(items);
   const rawStep = Number.isFinite(draft.step) ? Math.trunc(draft.step) : 0;
   const safeStep = Math.min(Math.max(0, rawStep), Math.max(0, total - 1));
   const item = items[safeStep];
-  const itemsKey = items.map((it) => it.id).join("\0");
+  const currentItemKey = item ? (itemKeys[safeStep] ?? item.id) : "";
+  const itemsKey = itemKeys.join("\0");
   const baseId = useId();
   const panelId = `${baseId}-panel`;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -134,38 +150,39 @@ export function QuestionStepper(props: {
   );
 
   const selectOption = useCallback(
-    (targetItem: QuestionItem, optionId: string) => {
+    (targetItem: QuestionItem, targetKey: string, optionId: string, skipAutoAdvance = false) => {
       if (submitting) return;
+      const option = targetItem.options.find((o) => o.id === optionId);
+      if (!option || !hasValidLabel(option.label)) return;
       if (instantSingle) {
-        const option = targetItem.options.find((o) => o.id === optionId);
-        if (option) onSubmit(option.label);
+        onSubmit(option.label);
         return;
       }
       clearAdvanceTimer();
       const basePicked = latestPickedRef.current;
-      const cur = readPickedIds(basePicked, targetItem.id);
+      const cur = readPickedIds(basePicked, targetKey);
       if (targetItem.multi_select) {
         const nextIds = cur.includes(optionId)
           ? cur.filter((x) => x !== optionId)
           : [...cur, optionId];
-        const nextPicked = { ...basePicked, [targetItem.id]: nextIds };
+        const nextPicked = { ...basePicked, [targetKey]: nextIds };
         latestPickedRef.current = nextPicked;
         onDraftChange({ picked: nextPicked });
         return;
       }
       // 多题单选模式下再次点击已选选项可取消选中，且不触发自动翻页。
       if (cur.includes(optionId)) {
-        const nextPicked = { ...basePicked, [targetItem.id]: [] };
+        const nextPicked = { ...basePicked, [targetKey]: [] };
         latestPickedRef.current = nextPicked;
         onDraftChange({ picked: nextPicked });
         return;
       }
       // 单选选中后保留已有补充文字（不默默清空手打内容）。
-      const nextPicked = { ...basePicked, [targetItem.id]: [optionId] };
+      const nextPicked = { ...basePicked, [targetKey]: [optionId] };
       latestPickedRef.current = nextPicked;
       onDraftChange({ picked: nextPicked });
-      // 非末题时 200ms 自动翻下一页；末题绝不自动提交，留给用户确认。
-      if (safeStep < total - 1) {
+      // 从自定义输入框内通过修饰键选择时不自动翻页抢焦；非末题常规点击 200ms 自动翻下一页。
+      if (!skipAutoAdvance && safeStep < total - 1) {
         advanceTimerRef.current = window.setTimeout(() => {
           advanceTimerRef.current = null;
           onDraftChangeRef.current({ step: safeStep + 1 });
@@ -184,8 +201,10 @@ export function QuestionStepper(props: {
     ],
   );
 
-  const hasAnyAnswer = items.some((it) => buildItemAnswer(it, draft).length > 0);
-  const currentAnswered = item ? buildItemAnswer(item, draft).length > 0 : false;
+  const hasAnyAnswer = items.some(
+    (it, idx) => buildItemAnswer(it, draft, itemKeys[idx]!).length > 0,
+  );
+  const currentAnswered = item ? buildItemAnswer(item, draft, currentItemKey).length > 0 : false;
   const isLast = safeStep >= total - 1;
   const singleDraftText = typeof draft.singleDraft === "string" ? draft.singleDraft : "";
 
@@ -198,27 +217,34 @@ export function QuestionStepper(props: {
     if (!hasAnyAnswer || submitting) return;
     clearAdvanceTimer();
     if (total === 1 && items[0]) {
-      const only = buildItemAnswer(items[0], draft);
+      const only = buildItemAnswer(items[0], draft, itemKeys[0]!);
       if (only) onSubmit(only);
       return;
     }
     const lines = items
       .map((it, idx) => {
-        const ans = buildItemAnswer(it, draft);
+        const ans = buildItemAnswer(it, draft, itemKeys[idx]!);
         return ans ? `${idx + 1}. ${ans}` : null;
       })
       .filter((line): line is string => line !== null);
     if (lines.length > 0) onSubmit(lines.join("\n"));
-  }, [hasAnyAnswer, submitting, clearAdvanceTimer, total, items, draft, onSubmit]);
+  }, [hasAnyAnswer, submitting, clearAdvanceTimer, total, items, draft, itemKeys, onSubmit]);
 
   useEffect(() => {
     if (!enableHotkeys || !item || submitting) return;
     const inIgnoredZone = (node: EventTarget | null) => {
       const el = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
-      return Boolean(el?.closest("[data-workspace-panel], [inert]"));
+      return Boolean(el?.closest("aside, [data-sidebar], [data-workspace-panel], [inert]"));
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isNativeImeEvent(e) || hasBlockingOverlay(rootRef.current)) return;
+      if (
+        e.repeat ||
+        e.defaultPrevented ||
+        isNativeImeEvent(e) ||
+        hasBlockingOverlay(rootRef.current)
+      ) {
+        return;
+      }
       if (
         rootRef.current?.closest("[inert]") ||
         inIgnoredZone(e.target) ||
@@ -226,10 +252,15 @@ export function QuestionStepper(props: {
       ) {
         return;
       }
+      // 排除 AltGr（Windows/Linux 组合输入字符，如 @），避免在 instantSingle 下误提交选项。
+      const isAltGr =
+        (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) ||
+        (e.ctrlKey && e.altKey);
+      if (isAltGr) return;
       const num = parseDigitHotkey(e);
       if (num === null) return;
       const option = item.options[num - 1];
-      if (!option) return;
+      if (!option || !hasValidLabel(option.label)) return;
       const target = e.target;
       const inEditable = isEditableTarget(target);
       const insideCard =
@@ -241,14 +272,14 @@ export function QuestionStepper(props: {
         return;
       }
       e.preventDefault();
-      selectOption(item, option.id);
+      selectOption(item, currentItemKey, option.id, inEditable);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enableHotkeys, item, submitting, selectOption]);
+  }, [enableHotkeys, item, currentItemKey, submitting, selectOption]);
 
   if (!item) return null;
-  const sel = readPickedIds(draft.picked, item.id);
+  const sel = readPickedIds(draft.picked, currentItemKey);
   const hintPrefix = customFocused ? altKeyLabel : "";
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -273,7 +304,7 @@ export function QuestionStepper(props: {
           </span>
           <div className={styles.dots} role="tablist" aria-label="问题进度">
             {items.map((it, idx) => {
-              const answered = buildItemAnswer(it, draft).length > 0;
+              const answered = buildItemAnswer(it, draft, itemKeys[idx]!).length > 0;
               const cls = [
                 styles.dot,
                 idx === safeStep ? styles.dotActive : "",
@@ -283,7 +314,7 @@ export function QuestionStepper(props: {
                 .join(" ");
               return (
                 <button
-                  key={it.id}
+                  key={itemKeys[idx]}
                   ref={(el) => {
                     tabRefs.current[idx] = el;
                   }}
@@ -325,13 +356,13 @@ export function QuestionStepper(props: {
                 <button
                   key={o.id}
                   type="button"
-                  disabled={submitting}
+                  disabled={submitting || !hasValidLabel(o.label)}
                   aria-label={o.label}
                   aria-pressed={instantSingle ? undefined : on}
                   className={
                     !instantSingle && on ? `${styles.option} ${styles.optionOn}` : styles.option
                   }
-                  onClick={() => selectOption(item, o.id)}
+                  onClick={() => selectOption(item, currentItemKey, o.id)}
                 >
                   {instantSingle ? null : (
                     <span className={item.multi_select ? styles.optCheck : styles.optRadio}>
@@ -384,7 +415,7 @@ export function QuestionStepper(props: {
         ) : (
           <input
             className={styles.input}
-            value={readCustomText(draft.customs, item.id)}
+            value={readCustomText(draft.customs, currentItemKey)}
             disabled={submitting}
             placeholder="补充说明"
             onFocus={() => {
@@ -396,7 +427,7 @@ export function QuestionStepper(props: {
               clearAdvanceTimer();
               const baseCustoms =
                 draft.customs && typeof draft.customs === "object" ? draft.customs : {};
-              onDraftChange({ customs: { ...baseCustoms, [item.id]: e.target.value } });
+              onDraftChange({ customs: { ...baseCustoms, [currentItemKey]: e.target.value } });
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}

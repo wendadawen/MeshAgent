@@ -3,17 +3,6 @@
   border-radius: var(--radius-lg);
 }
 
-.docked {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: min(46dvh, 360px);
-  overflow-y: auto;
-  overscroll-behavior-y: contain;
-  box-shadow:
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
-}
-
 .warn {
   background: var(--color-warn-soft);
   box-shadow:
@@ -32,6 +21,38 @@
   background: var(--color-surface-sub);
   box-shadow:
     inset 3px 0 0 var(--color-line-strong),
+    0 0 0 1px var(--color-line);
+}
+
+.docked {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(46dvh, 360px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 1px var(--color-line);
+}
+
+.docked.warn {
+  box-shadow:
+    inset 3px 0 0 var(--color-warn),
+    var(--shadow-float),
+    0 0 0 1px var(--color-line);
+}
+
+.docked.ask {
+  box-shadow:
+    inset 3px 0 0 var(--color-accent),
+    var(--shadow-float),
+    0 0 0 1px var(--color-line);
+}
+
+.docked.settled {
+  box-shadow:
+    inset 3px 0 0 var(--color-line-strong),
+    var(--shadow-float),
     0 0 0 1px var(--color-line);
 }
 
@@ -220,7 +241,7 @@
 
 @media (max-width: 959px) {
   .docked {
-    max-height: min(36dvh, 260px);
+    max-height: min(52dvh, 380px);
   }
 
   .actionsDocked {
@@ -235,26 +256,22 @@
   }
 }
 
-/* 短视口 / 软键盘态：放宽高度预算并改为紧凑横向吸底操作栏，避免审批按钮沉底不可见。 */
+/* 短视口 / 软键盘态：保持操作栏在文档流内避免吸底压盖标题与命令，同时紧凑化高度预算。 */
 @media (max-height: 520px) {
   .docked {
-    max-height: min(44dvh, 210px);
+    max-height: min(48dvh, 230px);
     padding: var(--space-3) var(--space-4);
-    scroll-padding-bottom: var(--touch-target);
   }
 
   .docked .actionsDocked {
-    position: sticky;
-    bottom: calc(var(--space-3) * -1);
+    position: static;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-    margin: var(--space-3) calc(var(--space-4) * -1) calc(var(--space-3) * -1);
-    padding: var(--space-2) var(--space-4);
+    margin: var(--space-2) 0 0;
+    padding: var(--space-2) 0 0;
     border-top: 1px solid var(--color-line);
-    background: var(--color-surface);
-    box-shadow: var(--shadow-1);
   }
 
   .docked .actionsDocked > button {
