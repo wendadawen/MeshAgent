@@ -1,8 +1,9 @@
 // 「扩展与 MCP」设置页：内置浏览器开关与外部 stdio MCP 增删改校验管理。
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Switch, TextInput } from "../../components/controls";
+import { useCompositionGuard } from "../../components/keys";
 import {
   deleteExternalMcp,
   loadExternalMcps,
@@ -41,6 +42,7 @@ export function McpPage() {
   const [overwriteArmed, setOverwriteArmed] = useState<string | null>(null);
   const [expandedNames, setExpandedNames] = useState<string[]>([]);
   const actionLock = useHubActionLock<string>();
+  const ime = useCompositionGuard();
   const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
 
   const saving = actionLock.busyKey === "save";
@@ -58,10 +60,24 @@ export function McpPage() {
     setOverwriteArmed(null);
   };
 
+  // 仅在切换 Hub 时重置动作锁，避免同 Hub 闪断重连提前解锁在途保存造成并发双写；
+  // 删除二次确认态在断线/重连时仍复位，避免重连后误点确认删除。
   useEffect(() => {
     actionLock.reset();
+    ime.reset();
+  }, [hubId, actionLock.reset, ime.reset]);
+
+  useEffect(() => {
     disarmDel();
-  }, [hubId, connected, interactive, actionLock.reset, disarmDel]);
+  }, [hubId, connected, interactive, disarmDel]);
+
+  // 目标 MCP 被删除或外部移除后，自动清除残留的“确认覆盖”与重名错误提示。
+  useEffect(() => {
+    if (overwriteArmed && !servers.some((s) => s.name === overwriteArmed)) {
+      setOverwriteArmed(null);
+      setFormError(null);
+    }
+  }, [overwriteArmed, servers]);
 
   useEffect(() => {
     setEditingName(null);
@@ -157,19 +173,34 @@ export function McpPage() {
     }
     setFormError(null);
     setOverwriteArmed(null);
+    const oldName = editingName;
     await actionLock.run(
       "save",
-      () =>
-        saveExternalMcp({
+      async () => {
+        const saved = await saveExternalMcp({
           name: cleanName,
           command: cleanCmd,
           args: parsedArgs.args,
           env: parsedEnv.entries,
-        }),
+        });
+        // 编辑已有 MCP 并改名保存成功后，清理旧名配置避免残留双份重复项。
+        if (saved && oldName && oldName !== cleanName) {
+          await deleteExternalMcp(oldName);
+        }
+        return saved;
+      },
       (ok) => {
         if (ok) resetForm();
       },
     );
+  };
+
+  const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (ime.shouldIgnoreKeyDown(e)) return;
+    if (e.key === "Enter" && !writeDisabled && name.trim() && command.trim()) {
+      e.preventDefault();
+      void submit();
+    }
   };
 
   return (
@@ -253,6 +284,9 @@ export function McpPage() {
               setFormError(null);
               setOverwriteArmed(null);
             }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={onInputKeyDown}
           />
           <TextInput
             grow
@@ -263,6 +297,9 @@ export function McpPage() {
               setCommand(e.target.value);
               setFormError(null);
             }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={onInputKeyDown}
           />
         </div>
         <div className={styles.row}>
@@ -275,6 +312,9 @@ export function McpPage() {
               setArgsText(e.target.value);
               setFormError(null);
             }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={onInputKeyDown}
           />
         </div>
         <div className={styles.row}>
@@ -297,7 +337,7 @@ export function McpPage() {
         ) : null}
         <div className={styles.row}>
           <span className={styles.spacer} />
-          {name || command || editingName ? (
+          {name || command || argsText || envText || editingName ? (
             <Button size="sm" disabled={formLocked} onClick={resetForm}>
               {editingName ? "取消编辑" : "清空"}
             </Button>

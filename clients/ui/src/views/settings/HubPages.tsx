@@ -23,6 +23,7 @@ import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useHubActionLock, useNow } from "../hooks";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
@@ -86,11 +87,16 @@ export function HubServicePage() {
   const canStartHere = localStopped && canLocalStart;
   const [editingName, setEditingName] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  const mountedRef = useMountedRef();
   const closeLog = useCallback(() => setLogOpen(false), []);
 
   useEffect(() => {
     disarmStop();
     setLogOpen(false);
+    stoppingRef.current = false;
+    setStopping(false);
   }, [hubId, online, disarmStop]);
   const copyPath = (p: string | undefined, notice: string) => (
     <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
@@ -157,11 +163,23 @@ export function HubServicePage() {
                 <Button
                   variant="danger"
                   size="sm"
-                  disabled={busy}
-                  onClick={() => triggerStop("stop_hub", hubActions.stopHub)}
+                  disabled={busy || stopping}
+                  onClick={() =>
+                    triggerStop("stop_hub", async () => {
+                      if (stoppingRef.current) return;
+                      stoppingRef.current = true;
+                      setStopping(true);
+                      try {
+                        await hubActions.stopHub();
+                      } finally {
+                        stoppingRef.current = false;
+                        if (mountedRef.current) setStopping(false);
+                      }
+                    })
+                  }
                 >
                   <Icon name="power" size={14} />
-                  {stopArmed === "stop_hub" ? "确认停止" : "停止"}
+                  {stopping ? "停止中…" : stopArmed === "stop_hub" ? "确认停止" : "停止"}
                 </Button>
               ) : null}
               {canStartHere ? (
@@ -349,7 +367,7 @@ export function NetworkPage() {
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
   const [draftRelay, setDraftRelay] = useState<string | null>(null);
-  const saveLock = useHubActionLock<"save">();
+  const saveLock = useHubActionLock<"save" | "mode">();
   const ime = useCompositionGuard();
 
   // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
@@ -404,9 +422,16 @@ export function NetworkPage() {
             <Segmented
               value={current.networkMode}
               options={NETWORK_MODE_OPTIONS}
+              disabled={saveLock.busy}
               onChange={(networkMode) => {
-                if (networkMode !== current.networkMode)
-                  void hubActions.setHubNetwork({ networkMode });
+                if (networkMode !== current.networkMode && saveLock.busyKeyRef.current === null) {
+                  void saveLock.run(
+                    "mode",
+                    () => hubActions.setHubNetwork({ networkMode }),
+                    undefined,
+                    { guardEpoch: false },
+                  );
+                }
               }}
             />
           ) : (

@@ -52,9 +52,18 @@ export function ProcessCard(props: { online: boolean }) {
 
   useEffect(() => {
     if (!props.online) return;
-    void refreshProcesses();
-    const timer = window.setInterval(() => void refreshProcesses(), 5000);
-    return () => window.clearInterval(timer);
+    if (!document.hidden) void refreshProcesses();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshProcesses();
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) void refreshProcesses();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [props.online]);
 
   const sleepingSessions = useMemo(

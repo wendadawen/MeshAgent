@@ -70,13 +70,12 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   navStateRef.current = { agent, page };
 
   useEffect(() => {
-    if (!props.narrow) return;
     return registerBackHandler(() => {
       if (navStateRef.current.agent) {
         setAgent(null);
         return true;
       }
-      if (navStateRef.current.page) {
+      if (props.narrow && navStateRef.current.page) {
         setPage(null);
         return true;
       }
@@ -116,7 +115,10 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     else if (props.narrow && activePage) setPage(null);
     else useMesh.setState({ mode: "chat", narrowView: "list" });
   };
-  const notifyEnabledCount = NOTIFY_ROWS.reduce((acc, r) => acc + Number(notify[r.key]), 0);
+  const notifyEnabledCount = NOTIFY_ROWS.reduce(
+    (acc, r) => acc + Number(notify[r.key] === true),
+    0,
+  );
   const notifySummary =
     notifyEnabledCount === 0
       ? "已关闭"
@@ -141,6 +143,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       <button
         key={key}
         type="button"
+        aria-current={!props.narrow && current === key ? "page" : undefined}
         className={
           !props.narrow && current === key
             ? `${navStyles.navBtn} ${navStyles.navOn}`
@@ -215,7 +218,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
           props.narrow && activePage ? `${navStyles.body} ${navStyles.sub}` : navStyles.body
         }
       >
-        <nav className={navStyles.nav}>
+        <nav className={navStyles.nav} aria-label="设置导航">
           <div className={navStyles.navHead}>Link</div>
           <div className={navStyles.navGroup}>{LINK_PAGES.map(navButton)}</div>
           <div className={navStyles.navHead}>Hub</div>

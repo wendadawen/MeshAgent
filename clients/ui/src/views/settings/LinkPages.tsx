@@ -122,15 +122,23 @@ export function NotifyPage() {
   const notify = usePrefs((s) => s.notify);
   const setNotify = usePrefs((s) => s.setNotify);
   const caps = capabilities();
-  const [batteryIgnored, setBatteryIgnored] = useState<boolean | null>(null);
+  const [batteryState, setBatteryState] = useState<"loading" | "ignored" | "restricted" | "error">(
+    "loading",
+  );
 
   useEffect(() => {
     if (!caps.canManageBatteryOptimization) return;
     let active = true;
+    let seq = 0;
     const check = () => {
-      void isIgnoringBatteryOptimizations().then((ignored) => {
-        if (active) setBatteryIgnored(ignored);
-      });
+      const reqId = (seq += 1);
+      isIgnoringBatteryOptimizations()
+        .then((ignored) => {
+          if (active && reqId === seq) setBatteryState(ignored ? "ignored" : "restricted");
+        })
+        .catch(() => {
+          if (active && reqId === seq) setBatteryState("error");
+        });
     };
     check();
     const off = subscribeHostResume(check);
@@ -155,10 +163,16 @@ export function NotifyPage() {
           <Card>
             <Row label="忽略电池优化" hint="允许后台保活，减少系统省电导致的断连与漏通知。">
               <span className={styles.inline}>
-                <Value tone={batteryIgnored ? "ok" : "off"}>
-                  {batteryIgnored === null ? "检测中…" : batteryIgnored ? "已放行" : "受限制"}
+                <Value tone={batteryState === "ignored" ? "ok" : "off"}>
+                  {batteryState === "loading"
+                    ? "检测中…"
+                    : batteryState === "ignored"
+                      ? "已放行"
+                      : batteryState === "error"
+                        ? "检测失败"
+                        : "受限制"}
                 </Value>
-                {batteryIgnored === false ? (
+                {batteryState === "restricted" ? (
                   <Button size="xs" onClick={() => void requestIgnoreBatteryOptimizations()}>
                     去设置
                   </Button>

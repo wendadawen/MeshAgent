@@ -27,8 +27,19 @@ export function ServerLogModal(props: {
   const [sizeBytes, setSizeBytes] = useState(0);
   const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const guard = useHubSlotGuard<"log">();
   const initialHubRef = useRef(hubId);
+
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (hubId !== initialHubRef.current || !online) {
@@ -45,7 +56,9 @@ export function ServerLogModal(props: {
       setContent(res.content);
       setTruncated(res.truncated);
       setSizeBytes(res.size_bytes);
-      requestAnimationFrame(() => {
+      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
         if (guard.isMounted() && preRef.current) {
           preRef.current.scrollTop = preRef.current.scrollHeight;
         }

@@ -191,8 +191,10 @@
 
 .checkRow {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   width: 100%;
   min-height: 34px;
   padding: 6px 8px;
@@ -222,7 +224,7 @@
 }
 
 .checkBoxOn {
-  background: var(--color-accent);
+  background: var(--color-accent-bg);
   box-shadow: none;
 }
 

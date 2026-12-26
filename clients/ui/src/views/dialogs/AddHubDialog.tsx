@@ -4,7 +4,7 @@ import { lazy, Suspense, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
-import { isPlainEnter } from "../../components/keys";
+import { useCompositionGuard } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import { useMesh } from "../../state/store";
 import { capabilities, requestCamera } from "../../state/connection";
@@ -27,6 +27,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
+  const ime = useCompositionGuard();
   const { busy, busyRef, mountedRef, run } = useSubmitLock();
 
   const requestClose = () => {
@@ -46,9 +47,16 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
       return;
     }
     setError("");
+    const prevHubIds = new Set(useMesh.getState().hubs.map((h) => h.hubId));
     run(async () => {
       const added = await addHub(raw);
-      if (mountedRef.current && added) closeDialog();
+      const pairedNewHub = useMesh.getState().hubs.some((h) => !prevHubIds.has(h.hubId));
+      if (!mountedRef.current) return;
+      if (added || pairedNewHub) {
+        // 配对已落盘（一次性配对码已作废），即使首次连接失败也关闭弹窗避免停留在废码上。
+        setCode("");
+        closeDialog();
+      }
     });
   };
 
@@ -98,8 +106,17 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
             setCode(e.target.value);
             if (error) setError("");
           }}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
-            if (isPlainEnter(e)) {
+            if (ime.shouldIgnoreKeyDown(e)) {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+              return;
+            }
+            if (e.key === "Enter") {
               e.preventDefault();
               void connectWith(code);
             }

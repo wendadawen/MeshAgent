@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { errorText } from "../../state/errors";
 import { baseName, homePath } from "../../lib/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
@@ -56,6 +57,10 @@ export function DirPicker(props: {
     lastPathRef.current = path;
     pendingTargetRef.current = { path, initial };
     const reqId = ++reqIdRef.current;
+    const epoch = currentHubEpoch();
+    const originHubId = useMesh.getState().hubId;
+    const stillValid = () =>
+      reqId === reqIdRef.current && isHubEpoch(epoch) && useMesh.getState().hubId === originHubId;
     // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
     onChangeRef.current(null);
     setFilter("");
@@ -63,19 +68,19 @@ export function DirPicker(props: {
     setLoading(true);
     try {
       const next = await listDirs(path);
-      if (reqId !== reqIdRef.current) return;
+      if (!stillValid()) return;
       pendingTargetRef.current = null;
       setListing(next);
       if (path && !next.selection_error) {
         onChangeRef.current(next.current);
       }
     } catch (err) {
-      if (reqId !== reqIdRef.current) return;
+      if (!stillValid()) return;
       if (initial && path) return load(null);
       pendingTargetRef.current = null;
       setError(errorText(err));
     } finally {
-      if (reqId === reqIdRef.current) setLoading(false);
+      if (stillValid()) setLoading(false);
     }
   }, []);
 
@@ -126,7 +131,14 @@ export function DirPicker(props: {
     // 兼容 macOS (/Users/x)、Linux (/home/x) 与 Windows (C:\Users\x / C:\...) 路径面包屑。
     const winRoot = cur.match(/^[A-Za-z]:[\\/]?/)?.[0];
     if (winRoot) {
-      const sep = cur.includes("\\") ? "\\" : "/";
+      const sep = winRoot.endsWith("\\")
+        ? "\\"
+        : winRoot.endsWith("/")
+          ? "/"
+          : cur.includes("\\")
+            ? "\\"
+            : "/";
+      const drive = winRoot.slice(0, 2);
       const winHome = cur.match(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i)?.[0];
       if (winHome) {
         let acc = winHome;
@@ -140,8 +152,8 @@ export function DirPicker(props: {
           });
         return [{ label: "~", path: winHome }, ...parts];
       }
-      const rootPath = winRoot.endsWith(sep) ? winRoot : `${winRoot}${sep}`;
-      let acc = rootPath.replace(/[\\/]+$/, "");
+      const rootPath = `${drive}${sep}`;
+      let acc = drive;
       const parts = cur
         .slice(winRoot.length)
         .split(/[\\/]+/)
@@ -150,7 +162,7 @@ export function DirPicker(props: {
           acc = `${acc}${sep}${part}`;
           return { label: part, path: acc };
         });
-      return [{ label: winRoot.replace(/[\\/]+$/, ""), path: rootPath }, ...parts];
+      return [{ label: drive, path: rootPath }, ...parts];
     }
     const home = cur.match(/^\/(?:Users|home)\/[^/]+/)?.[0] ?? "";
     let base = home;
@@ -271,9 +283,7 @@ export function DirPicker(props: {
               <Button
                 size="xs"
                 disabled={navDisabled}
-                onClick={() =>
-                  void enter(lastPathRef.current, lastPathRef.current === props.initial)
-                }
+                onClick={() => void enter(lastPathRef.current, false)}
               >
                 重试
               </Button>

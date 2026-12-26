@@ -44,9 +44,11 @@ export function AboutPage() {
   } = useUpdateAction();
 
   useEffect(() => {
-    setCustomDraft(null);
-    setEditingCustom(false);
-  }, [config.mode]);
+    // 异步 getUpdateConfig 回包时保留用户正在输入的自定义镜像草稿，仅在无草稿时随模式同步。
+    if (customDraft === null && config.mode !== "custom") {
+      setEditingCustom(false);
+    }
+  }, [config.mode, customDraft]);
 
   const appVer = formatAppVersion(update.current, connection) ?? "—";
 
