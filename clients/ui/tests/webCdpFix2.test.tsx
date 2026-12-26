@@ -209,12 +209,12 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
     const detachSpy = vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
     vi.spyOn(workspace, "resizeCdp").mockResolvedValue(undefined);
 
-    const session = testSession("s1");
-    const target = testWebTarget("t1", "https://example.com");
+    const session = testSession({ id: "s1" });
+    const target = testWebTarget("t1", "Example", "https://example.com");
     const { unmount } = render(
       <WebTab
         session={session}
-        tab={{ id: "web-1", kind: "web", title: "Web", cdpTarget: target, cdpPort: 9222 }}
+        tab={{ id: "web-1", title: "Web", cdpTarget: target, cdpPort: 9222 }}
       />,
     );
     await waitFor(() => expect(workspace.attachCdp).toHaveBeenCalledTimes(1));
@@ -237,12 +237,12 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
     vi.spyOn(workspace, "navigateCdp").mockRejectedValue(new Error("nav boom"));
     vi.spyOn(workspace, "handleCdpDialog").mockResolvedValue(undefined);
 
-    const session = testSession("s1");
+    const session = testSession({ id: "s1" });
     const target = testWebTarget("t1", "OK", "https://ok.example.com");
     const view = render(
       <WebTab
         session={session}
-        tab={{ id: "web-1", kind: "web", title: "Web", cdpTarget: target, cdpPort: 9222 }}
+        tab={{ id: "web-1", title: "Web", cdpTarget: target, cdpPort: 9222 }}
       />,
     );
     await waitFor(() => expect(attachedTabId).not.toBe(""));
@@ -262,6 +262,7 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
     // S2-111 #3: 并发 JS 弹窗按 FIFO 排队，先到 confirm 不被后到 alert 覆盖
     await act(async () => {
       emitWorkspaceEvent({
+        ts: 1,
         session_id: "s1",
         seq: 1,
         event: {
@@ -269,10 +270,11 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
           tab_id: attachedTabId,
           dialog_type: "confirm",
           message: "Delete DB?",
-          default_prompt: null,
+          url: "https://ok.example.com",
         },
       });
       emitWorkspaceEvent({
+        ts: 2,
         session_id: "s1",
         seq: 2,
         event: {
@@ -280,7 +282,7 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
           tab_id: attachedTabId,
           dialog_type: "alert",
           message: "Background notice",
-          default_prompt: null,
+          url: "https://ok.example.com",
         },
       });
     });
@@ -299,12 +301,12 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
     vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
     vi.spyOn(workspace, "resizeCdp").mockResolvedValue(undefined);
 
-    const session = testSession("s1");
+    const session = testSession({ id: "s1" });
     const target = testWebTarget("t1", "OK", "https://ok.example.com");
     const view = render(
       <WebTab
         session={session}
-        tab={{ id: "web-1", kind: "web", title: "Web", cdpTarget: target, cdpPort: 9222 }}
+        tab={{ id: "web-1", title: "Web", cdpTarget: target, cdpPort: 9222 }}
       />,
     );
     await waitFor(() => expect(attachSpy).toHaveBeenCalledTimes(1));
@@ -340,20 +342,44 @@ describe("fix2 Cluster 2: useWebCdpSession / useWebOverlays 会话防护", () =>
       }),
     );
     result.current.handleOverlayEvent({
+      ts: 1,
       session_id: null,
       seq: 1,
-      event: { type: "web_agent_pointer", target_id: "t1", x: 1, y: 2, action: "click" },
+      event: {
+        type: "web_agent_pointer",
+        tab_id: "tab-1",
+        target_id: "t1",
+        x: 1,
+        y: 2,
+        action: "click",
+      },
     });
     result.current.handleOverlayEvent({
+      ts: 2,
       session_id: "s1",
       seq: 2,
-      event: { type: "web_agent_pointer", target_id: null, x: 1, y: 2, action: "click" },
+      event: {
+        type: "web_agent_pointer",
+        tab_id: "tab-1",
+        target_id: "",
+        x: 1,
+        y: 2,
+        action: "click",
+      },
     });
     expect(sink).not.toHaveBeenCalled();
     result.current.handleOverlayEvent({
+      ts: 3,
       session_id: "s1",
       seq: 3,
-      event: { type: "web_agent_pointer", target_id: "t1", x: 10, y: 20, action: "click" },
+      event: {
+        type: "web_agent_pointer",
+        tab_id: "tab-1",
+        target_id: "t1",
+        x: 10,
+        y: 20,
+        action: "click",
+      },
     });
     expect(sink).toHaveBeenCalledTimes(1);
   });
