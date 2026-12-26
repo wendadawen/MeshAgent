@@ -12,8 +12,32 @@ const escapeStack: Array<{ id: number; priority: number; handler: EscapeHandler 
 let escapeSeq = 0;
 let escapeListening = false;
 
+/** WKWebView 中 compositionend 后同帧伴随 Escape 的拦截窗口（毫秒，与 keys.ts 保持一致）。 */
+const POST_COMP_ESCAPE_MS = 24;
+let lastCompositionEndAt: number | null = null;
+
+function onGlobalCompositionStart() {
+  lastCompositionEndAt = null;
+}
+
+function onGlobalCompositionEnd(e: CompositionEvent) {
+  lastCompositionEndAt = e.timeStamp;
+}
+
 function onGlobalEscape(e: KeyboardEvent) {
-  if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
+  if (e.key !== "Escape") {
+    lastCompositionEndAt = null;
+    return;
+  }
+  if (e.defaultPrevented || isNativeImeEvent(e)) {
+    lastCompositionEndAt = null;
+    return;
+  }
+  if (lastCompositionEndAt !== null) {
+    const delta = e.timeStamp - lastCompositionEndAt;
+    lastCompositionEndAt = null;
+    if (delta >= 0 && delta <= POST_COMP_ESCAPE_MS) return;
+  }
   const ordered = [...escapeStack].sort((a, b) => b.priority - a.priority || b.id - a.id);
   for (const item of ordered) {
     if (item.handler(e)) {
@@ -31,6 +55,8 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
   escapeStack.push({ id, priority, handler });
   if (!escapeListening) {
     window.addEventListener("keydown", onGlobalEscape);
+    window.addEventListener("compositionstart", onGlobalCompositionStart, true);
+    window.addEventListener("compositionend", onGlobalCompositionEnd, true);
     escapeListening = true;
   }
   return () => {
@@ -38,10 +64,16 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
     if (idx >= 0) escapeStack.splice(idx, 1);
     if (escapeStack.length === 0 && escapeListening) {
       window.removeEventListener("keydown", onGlobalEscape);
+      window.removeEventListener("compositionstart", onGlobalCompositionStart, true);
+      window.removeEventListener("compositionend", onGlobalCompositionEnd, true);
+      lastCompositionEndAt = null;
       escapeListening = false;
     }
   };
 }
+
+/** 触摸按下后若 pointerup 落入沙箱 iframe 等丢事件场景，超时兜底清理全局捕获监听器。 */
+const SUPPRESS_CLICK_FALLBACK_MS = 2000;
 
 /** 只消耗当前触摸/笔抬起后的合成点击；拖动取消、下一次按下和键盘激活不能被误吞。 */
 export function suppressNextClick(down: PointerEvent) {
@@ -53,6 +85,7 @@ export function suppressNextClick(down: PointerEvent) {
     window.clearTimeout(timer);
     ac.abort();
   };
+  timer = window.setTimeout(cleanup, SUPPRESS_CLICK_FALLBACK_MS);
   document.addEventListener("pointerdown", cleanup, options);
   document.addEventListener("pointercancel", cleanup, options);
   window.addEventListener("blur", cleanup, options);
@@ -60,6 +93,7 @@ export function suppressNextClick(down: PointerEvent) {
     "pointerup",
     (up) => {
       if (up.pointerId !== down.pointerId) return;
+      window.clearTimeout(timer);
       document.addEventListener(
         "click",
         (click) => {
@@ -169,8 +203,55 @@ export function useNarrowSheet(enabled: boolean): boolean {
   return narrow;
 }
 
+/** 当锚点祖先被隐藏/置为 inert，或顶层新挂载外部模态 dialog 时自动收起非模态下拉 Portal，防悬空残留。 */
+export function useDismissOnObscured(
+  anchorRef: RefObject<HTMLElement | null>,
+  contentRef: RefObject<HTMLElement | null>,
+  open: boolean,
+  onClose: () => void,
+) {
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!open || typeof MutationObserver === "undefined") return;
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    const isObscuredByAncestor = () => Boolean(anchor.closest("[hidden], [inert]"));
+    const isObscuredByNewDialog = (initialDialogs: Set<Element>) => {
+      const popHost = contentRef.current?.closest("[data-mesh-popover]") ?? contentRef.current;
+      const dialogs = document.querySelectorAll('[role="dialog"]');
+      for (const dlg of dialogs) {
+        if (initialDialogs.has(dlg)) continue;
+        if (dlg.contains(anchor)) continue;
+        if (popHost && (dlg === popHost || popHost.contains(dlg) || dlg.contains(popHost))) {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    if (isObscuredByAncestor()) {
+      closeRef.current();
+      return;
+    }
+    const initialDialogs = new Set(document.querySelectorAll('[role="dialog"]'));
+    const obs = new MutationObserver(() => {
+      if (isObscuredByAncestor() || isObscuredByNewDialog(initialDialogs)) {
+        closeRef.current();
+      }
+    });
+    let p: Element | null = anchor;
+    while (p) {
+      obs.observe(p, { attributes: true, attributeFilter: ["hidden", "inert"] });
+      p = p.parentElement;
+    }
+    obs.observe(document.body, { childList: true });
+    return () => obs.disconnect();
+  }, [anchorRef, contentRef, open]);
+}
+
 const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type, [tabindex]:not([tabindex="-1"])';
 
 interface FocusTrapEntry {
   container: HTMLElement;
@@ -179,16 +260,7 @@ interface FocusTrapEntry {
 
 const focusTrapStack: FocusTrapEntry[] = [];
 
-function restoreFocus(el: Element | null) {
-  if (el instanceof HTMLElement && el.isConnected) {
-    el.focus({ preventScroll: true });
-  }
-}
-
-/** 过滤 hidden / [inert] / display:none / visibility:hidden 不可见节点，兼容无布局引擎的测试环境。 */
-function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
-  if (el.tabIndex < 0) return false;
-  if (el.closest("[hidden], [inert]")) return false;
+function isElementVisible(el: HTMLElement, boundary?: HTMLElement): boolean {
   let cur: HTMLElement | null = el;
   while (cur) {
     const cs = window.getComputedStyle(cur);
@@ -199,6 +271,43 @@ function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
     cur = cur.parentElement;
   }
   return true;
+}
+
+function isInsideClosedDetails(el: HTMLElement, boundary?: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== boundary) {
+    const parent: HTMLElement | null = cur.parentElement;
+    if (parent instanceof HTMLDetailsElement && !parent.open) {
+      const firstSummary = parent.querySelector(":scope > summary");
+      if (!firstSummary || (cur !== firstSummary && !firstSummary.contains(cur))) {
+        return true;
+      }
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+function canRestoreFocus(el: Element | null): el is HTMLElement {
+  if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) return false;
+  if (el.matches(":disabled") || el.closest("[hidden], [inert]")) return false;
+  if (isInsideClosedDetails(el)) return false;
+  return isElementVisible(el);
+}
+
+function restoreFocus(el: Element | null) {
+  if (el instanceof HTMLElement && el.isConnected) {
+    el.focus({ preventScroll: true });
+  }
+}
+
+/** 过滤 hidden / [inert] / 折叠 details / display:none / visibility:hidden 不可见节点，兼容无布局引擎的测试环境。 */
+function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
+  if (el.tabIndex < 0) return false;
+  if (el.closest("[hidden], [inert]")) return false;
+  if (isInsideClosedDetails(el, boundary)) return false;
+  return isElementVisible(el, boundary);
 }
 
 /** 共享焦点陷阱：自动移入焦点、过滤不可见节点循环 Tab，并在多层叠放时避免非栈顶卸载抢走顶层焦点。 */
@@ -245,6 +354,12 @@ export function useFocusTrap(
       const first = nodes[0]!;
       const last = nodes[nodes.length - 1]!;
       const cur = document.activeElement;
+      // 焦点位于外部桌面 Portal 弹层内时放行 Tab（React 19 子级 Portal 可能先于父弹窗插入 body）。
+      const activePop =
+        cur instanceof Element ? cur.closest("[data-mesh-popover], [data-ss-pop]") : null;
+      if (activePop && !container.contains(cur) && !activePop.contains(container)) {
+        return;
+      }
       if (e.shiftKey) {
         if (cur === first || !container.contains(cur) || cur === container) {
           e.preventDefault();
@@ -272,13 +387,10 @@ export function useFocusTrap(
       }
       // React StrictMode 模拟 unmount/remount（含 React 19 ref 临时置空）时容器仍在文档中且 active 未变，跳过归还防抢走子级 autoFocus 焦点。
       const isStrictRemount = activeRef.current && container.isConnected;
-      if (
-        !isStrictRemount &&
-        wasTop &&
-        (shouldRestoreRef.current ? shouldRestoreRef.current() : true)
-      ) {
-        if (entry.prevFocus instanceof HTMLElement && entry.prevFocus.isConnected) {
-          restoreFocus(entry.prevFocus);
+      if (!isStrictRemount && wasTop) {
+        const shouldRestore = shouldRestoreRef.current ? shouldRestoreRef.current() : true;
+        if (shouldRestore && canRestoreFocus(entry.prevFocus)) {
+          entry.prevFocus.focus({ preventScroll: true });
         } else {
           const fallbackTop = focusTrapStack[focusTrapStack.length - 1];
           if (fallbackTop) restoreFocus(fallbackTop.container);
