@@ -90,15 +90,36 @@ fn expand_external_path_with_home(
     home: Option<&Path>,
 ) -> Result<Option<PathBuf>, ErrorPayload> {
     if raw == "~" {
-        return home
-            .map(|dir| Some(dir.to_path_buf()))
-            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"));
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         let home =
             home.ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"))?;
+        if !home.is_absolute() {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "用户主目录不是绝对路径",
+            ));
+        }
+        return Ok(Some(home.to_path_buf()));
+    }
+    // 仅在 Windows 平台将 `~\` 视为用户主目录前缀，防止 Unix 劫持合法相对文件名 `~\notes.md`。
+    let after_tilde = raw.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            raw.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
+    if let Some(rest) = after_tilde {
+        let home =
+            home.ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"))?;
+        if !home.is_absolute() {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "用户主目录不是绝对路径",
+            ));
+        }
         // 清理 `~/` 后多余的前导斜杠，避免 `PathBuf::join` 丢弃主目录跳转到根目录。
-        let rest = rest.trim_start_matches(['/', '\\']);
+        let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let rest = rest.trim_start_matches(seps);
         let joined = home.join(rest);
         if !joined.starts_with(home) {
             return Err(ErrorPayload::new(
@@ -149,7 +170,7 @@ fn resolve_target(root: Option<&Path>, file_path: Option<&str>) -> Result<PathBu
         }
         let (_, target) = canonicalize_within(
             root,
-            Some(&root.join(raw)),
+            Some(Path::new(raw)),
             ErrorCode::PathNotFound,
             "项目目录不存在",
             ErrorCode::PathNotFound,
@@ -332,6 +353,15 @@ mod tests {
             Some(home.to_path_buf())
         );
         assert!(expand_external_path_with_home("~//etc/hosts", None).is_err());
+        // 相对 HOME 必须被拒绝。
+        assert!(expand_external_path_with_home("~/notes.md", Some(Path::new("rel/home"))).is_err());
+        assert!(expand_external_path_with_home("~", Some(Path::new("rel/home"))).is_err());
+        // Unix 下 `~\notes.md` 是合法项目内相对文件名，不得展开为 $HOME/notes.md。
+        #[cfg(not(windows))]
+        assert_eq!(
+            expand_external_path_with_home(r"~\notes.md", Some(home)).unwrap(),
+            None
+        );
     }
 
     #[test]

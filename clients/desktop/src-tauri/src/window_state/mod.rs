@@ -26,9 +26,22 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// 恢复最大化态后忽略滞后非最大化事件的最长保护窗口。
 const MAXIMIZE_RESTORE_GRACE: Duration = Duration::from_millis(600);
 
+const MAX_WINDOW_STATE_BYTES: u64 = 64 * 1024;
+
 pub fn load_window_state(path: &Path, expected_space: CoordSpace) -> Option<WindowBounds> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_window_state(&raw, expected_space)
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_WINDOW_STATE_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_WINDOW_STATE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    (raw.len() as u64 <= MAX_WINDOW_STATE_BYTES)
+        .then(|| parse_window_state(&raw, expected_space))?
 }
 
 /// 使用同目录临时文件 + 原子 rename 写入窗口状态，避免异常退出留下半截 JSON。

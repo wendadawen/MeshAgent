@@ -104,16 +104,21 @@ impl Default for BoundsConstraints {
     }
 }
 
+const MIN_SCALE_FACTOR: f64 = 0.5;
+const MAX_SCALE_FACTOR: f64 = 8.0;
+
 pub(super) fn safe_scale_factor(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0.0 {
-        scale
+        scale.clamp(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR)
     } else {
         1.0
     }
 }
 
 fn scale_u32(val: u32, scale: f64) -> u32 {
-    ((val as f64) * safe_scale_factor(scale)).round().max(1.0) as u32
+    ((val as f64) * safe_scale_factor(scale))
+        .round()
+        .clamp(1.0, u32::MAX as f64) as u32
 }
 
 /// 将尺寸夹紧在 `[min_dim, max_dim]` 之间；当屏幕本身小于 `min_dim` 时退化为屏幕可用尺寸。
@@ -176,7 +181,11 @@ fn visible_intersection_area(
     let band = scale_u32(TITLEBAR_BAND_HEIGHT, scale).min(outer_h);
     let titlebar_bottom = by + i64::from(band);
     let titlebar_overlap = axis_overlap(by, titlebar_bottom, ay, ab);
-    let req_titlebar = i64::from(scale_u32(MIN_TITLEBAR_VISIBLE_HEIGHT, scale).min(area.height));
+    let req_titlebar = i64::from(
+        scale_u32(MIN_TITLEBAR_VISIBLE_HEIGHT, scale)
+            .min(outer_h)
+            .min(area.height),
+    );
     if titlebar_overlap < req_titlebar {
         return None;
     }
@@ -505,5 +514,34 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn clamps_extreme_scale_factor_and_keeps_small_maximized_window() {
+        assert_eq!(safe_scale_factor(1e-9), MIN_SCALE_FACTOR);
+        assert_eq!(safe_scale_factor(0.01), MIN_SCALE_FACTOR);
+        assert_eq!(safe_scale_factor(100.0), MAX_SCALE_FACTOR);
+        assert_eq!(safe_scale_factor(f64::NAN), 1.0);
+        assert_eq!(safe_scale_factor(-2.0), 1.0);
+        assert_eq!(safe_scale_factor(2.0), 2.0);
+
+        // 小高度屏幕内最大化窗口（<24px @1x 或 <48px @2x）不得被误判不可达而清空 maximized。
+        let small = area(0, 0, 800, 40, 2.0);
+        let saved = bounds(0, 0, 800, 40, true, CoordSpace::Physical);
+        let c = BoundsConstraints {
+            min_width: 100,
+            min_height: 20,
+            default_width: 400,
+            default_height: 40,
+        };
+        let resolved = resolve_window_bounds(
+            Some(saved),
+            &[small],
+            Some(small),
+            c,
+            FrameInsets::default(),
+            CoordSpace::Physical,
+        );
+        assert!(resolved.is_some_and(|b| b.maximized));
     }
 }

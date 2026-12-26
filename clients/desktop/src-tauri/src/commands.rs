@@ -78,6 +78,20 @@ fn computer_name() -> Option<String> {
     std::fs::read_to_string("/etc/hostname").ok()
 }
 
+/// 判断是否为 Unicode BiDi 控制或不可见格式字符（防止文件名伪装与 URL 视觉欺骗）。
+pub(crate) fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// 规范化根目录与可选目标路径，并严格校验根目录为目录且目标位于根目录内部（防符号链接与 `..` 越界）。
 pub(crate) fn canonicalize_within(
     root: &Path,
@@ -98,7 +112,12 @@ pub(crate) fn canonicalize_within(
     let Some(target) = target else {
         return Ok((canon_root.clone(), canon_root));
     };
-    let canon_target = std::fs::canonicalize(target)
+    let resolved_target = if target.is_relative() {
+        canon_root.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    let canon_target = std::fs::canonicalize(&resolved_target)
         .map_err(|err| ErrorPayload::new(target_err_code, format!("目标路径不存在: {err}")))?;
     if !canon_target.starts_with(&canon_root) {
         return Err(ErrorPayload::new(ErrorCode::Forbidden, forbidden_msg));
@@ -106,19 +125,23 @@ pub(crate) fn canonicalize_within(
     Ok((canon_root, canon_target))
 }
 
-/// 剥离 Windows `std::fs::canonicalize` 返回的 verbatim 前缀（先将 `\\?\UNC\` 还原为 `\\`，再剥离 `\\?\`）。
+/// 剥离 Windows `std::fs::canonicalize` 或设备路径前缀（支持 `\\?\`、`//?/`、`\\.\`、`//./` 及对应 `UNC` 变体）。
 pub(crate) fn strip_windows_verbatim_str(raw: &str) -> String {
-    if let Some(rest) = raw
-        .get(..8)
-        .filter(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
-        .and_then(|_| raw.get(8..))
-    {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
+    for prefix in [r"\\?\UNC\", "//?/UNC/"] {
+        if raw
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && let Some(rest) = raw.get(prefix.len()..)
+        {
+            return format!(r"\\{rest}");
+        }
     }
+    for prefix in [r"\\?\", "//?/", r"\\.\", "//./"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
 }
 
 #[cfg(windows)]
@@ -127,12 +150,35 @@ pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const MACOS_REVEAL_BUNDLE_EXTS: &[&str] = &[
+    "app",
+    "pkg",
+    "mpkg",
+    "workflow",
+    "scptd",
+    "action",
+    "prefpane",
+    "saver",
+    "appex",
+    "plugin",
+    "bundle",
+    "xpc",
+    "kext",
+    "qlgenerator",
+    "mdimporter",
+];
+
+#[cfg(any(target_os = "macos", test))]
 fn should_reveal_in_finder(target: &Path, is_file: bool) -> bool {
     is_file
         || target
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            .is_some_and(|ext| {
+                MACOS_REVEAL_BUNDLE_EXTS
+                    .iter()
+                    .any(|b| ext.eq_ignore_ascii_case(b))
+            })
 }
 
 fn invalid_external_url() -> ErrorPayload {
@@ -184,12 +230,20 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
-/// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定无内嵌凭据、有效主机名的 `http://` 与 `https://` 链接。
-#[tauri::command]
-pub async fn mesh_open_external(url: String) -> CommandResult<()> {
-    let clean = url.trim();
-    if clean.chars().any(char::is_control) {
+/// 校验外部链接：仅允许无内嵌凭据、无裸 `@`、无控制/BiDi 格式字符且主机名有效的 `http://`/`https://`。
+fn validate_external_url(raw: &str) -> CommandResult<Url> {
+    let clean = raw.trim();
+    if clean
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_or_invisible_format(ch))
+    {
         return Err(invalid_external_url());
+    }
+    if let Some((_, rest)) = clean.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
+            return Err(invalid_external_url());
+        }
     }
     let parsed = Url::parse(clean).map_err(|_| invalid_external_url())?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -199,6 +253,13 @@ pub async fn mesh_open_external(url: String) -> CommandResult<()> {
     {
         return Err(invalid_external_url());
     }
+    Ok(parsed)
+}
+
+/// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定无内嵌凭据、有效主机名的 `http://` 与 `https://` 链接。
+#[tauri::command]
+pub async fn mesh_open_external(url: String) -> CommandResult<()> {
+    let parsed = validate_external_url(&url)?;
     let safe_url = parsed.as_str();
     #[cfg(target_os = "macos")]
     let cmd = {
@@ -228,8 +289,11 @@ pub async fn mesh_open_local_path(
     state: State<'_, DesktopState>,
     path: String,
 ) -> CommandResult<()> {
-    let clean = path.trim().to_owned();
-    if clean.is_empty() || clean.chars().any(char::is_control) {
+    // 保留首尾空格以支持合法含空格文件名，仅拒绝空串、纯空白与控制字符。
+    if path.is_empty()
+        || path.chars().all(char::is_whitespace)
+        || path.chars().any(char::is_control)
+    {
         return Err(ErrorPayload::new(ErrorCode::InvalidInput, "路径无效"));
     }
     let root = state
@@ -239,7 +303,7 @@ pub async fn mesh_open_local_path(
     let (canon_root, canon_target, is_file) = tokio::task::spawn_blocking(move || {
         let (canon_root, canon_target) = canonicalize_within(
             &root,
-            Some(Path::new(&clean)),
+            Some(Path::new(&path)),
             ErrorCode::Workspace,
             "无法定位数据目录",
             ErrorCode::PathNotFound,
@@ -289,37 +353,74 @@ pub async fn mesh_open_local_path(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_reveal_in_finder, strip_windows_verbatim_str};
+    use super::{
+        canonicalize_within, should_reveal_in_finder, strip_windows_verbatim_str,
+        validate_external_url,
+    };
+    use mesh_protocol::ErrorCode;
     use std::path::Path;
 
     #[test]
-    fn macos_open_reveals_files_and_app_bundles() {
+    fn macos_open_reveals_files_and_executable_bundles() {
         assert!(should_reveal_in_finder(Path::new("/tmp/a.log"), true));
-        assert!(should_reveal_in_finder(Path::new("/tmp/Evil.app"), false));
-        assert!(should_reveal_in_finder(Path::new("/tmp/Evil.APP"), false));
+        for ext in [
+            "app", "APP", "pkg", "mpkg", "workflow", "scptd", "action", "prefPane", "saver",
+            "appex", "plugin", "bundle",
+        ] {
+            let p = format!("/tmp/Evil.{ext}");
+            assert!(should_reveal_in_finder(Path::new(&p), false), "{p}");
+        }
         assert!(!should_reveal_in_finder(Path::new("/tmp/logs"), false));
     }
 
     #[test]
-    fn strips_windows_verbatim_and_unc_prefixes() {
-        assert_eq!(
-            strip_windows_verbatim_str(r"\\?\UNC\server\share\dir\file.rs"),
-            r"\\server\share\dir\file.rs"
-        );
-        assert_eq!(
-            strip_windows_verbatim_str(r"\\?\unc\server\share\dir"),
-            r"\\server\share\dir"
-        );
-        assert_eq!(
-            strip_windows_verbatim_str(r"\\?\C:\Users\dev\project"),
-            r"C:\Users\dev\project"
-        );
-        assert_eq!(
-            strip_windows_verbatim_str(r"\\server\share\dir"),
-            r"\\server\share\dir"
-        );
-        assert_eq!(strip_windows_verbatim_str(r"C:\work\app"), r"C:\work\app");
-        assert_eq!(strip_windows_verbatim_str("/tmp/a/b"), "/tmp/a/b");
-        assert_eq!(strip_windows_verbatim_str("\\\\?\\\u{4e2d}"), "\u{4e2d}");
+    fn strips_windows_verbatim_and_device_prefixes() {
+        for (raw, expected) in [
+            (
+                r"\\?\UNC\server\share\dir\file.rs",
+                r"\\server\share\dir\file.rs",
+            ),
+            (r"\\?\unc\server\share\dir", r"\\server\share\dir"),
+            ("//?/UNC/server/share/dir", r"\\server/share/dir"),
+            ("//?/unc/server/share/dir", r"\\server/share/dir"),
+            (r"\\?\C:\Users\dev\project", r"C:\Users\dev\project"),
+            ("//?/C:/Users/dev/project", "C:/Users/dev/project"),
+            (r"\\.\C:\Users\dev\project", r"C:\Users\dev\project"),
+            ("//./C:/Users/dev/project", "C:/Users/dev/project"),
+            (r"\\server\share\dir", r"\\server\share\dir"),
+            (r"C:\work\app", r"C:\work\app"),
+            ("/tmp/a/b", "/tmp/a/b"),
+            ("\\\\?\\\u{4e2d}", "\u{4e2d}"),
+        ] {
+            assert_eq!(strip_windows_verbatim_str(raw), expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn validate_external_url_blocks_bidi_and_bare_at() {
+        assert!(validate_external_url("https://example.com/docs").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:8080/a").is_ok());
+        assert!(validate_external_url("https://example.com/\u{202e}fdp.exe").is_err());
+        assert!(validate_external_url("https://@example.com/").is_err());
+        assert!(validate_external_url("https://user@example.com/").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn canonicalize_within_resolves_relative_target_against_root() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let spaced = dir.path().join("foo ");
+        std::fs::write(&spaced, b"ok")?;
+        let (canon_root, canon_target) = canonicalize_within(
+            dir.path(),
+            Some(Path::new("foo ")),
+            ErrorCode::Workspace,
+            "root",
+            ErrorCode::PathNotFound,
+            "forbidden",
+        )
+        .map_err(|err| std::io::Error::other(err.detail))?;
+        assert_eq!(canon_target, canon_root.join("foo "));
+        Ok(())
     }
 }

@@ -269,17 +269,34 @@ fn is_windows_reserved_device(stem: &str) -> bool {
     let upper = stem
         .trim_end_matches(|ch: char| ch.is_whitespace())
         .to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
-    let bytes = upper.as_bytes();
-    bytes.len() == 4
-        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if (prefix == "COM" || prefix == "LPT")
+        && let (Some(digit), None) = (chars.next(), chars.next())
+    {
+        return matches!(digit, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+    }
+    false
 }
 
 fn trim_edge_dots_and_space(text: &str) -> &str {
-    text.trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
+    let trimmed = text.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    let lead = trimmed.trim_start_matches(char::is_whitespace);
+    // 保留单个前导点的合法点文件（如 .env、.gitignore），仍剥除多前导点与纯点/空白。
+    if let Some(rest) = lead.strip_prefix('.')
+        && !rest.is_empty()
+        && !rest.starts_with('.')
+        && !rest.starts_with(char::is_whitespace)
+    {
+        return lead;
+    }
+    lead.trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
 }
 
 fn guard_windows_reserved(name: &str) -> String {
@@ -303,12 +320,15 @@ fn non_empty_or_download(text: &str) -> String {
 fn sanitize_download_name(raw: &str) -> String {
     const MAX_NAME_BYTES: usize = 240;
     let cleaned: String = raw
+        .trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .chars()
         .filter(|ch| {
-            !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            !ch.is_control()
+                && !crate::commands::is_bidi_or_invisible_format(*ch)
+                && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
         .collect();
     let trimmed = trim_edge_dots_and_space(&cleaned);
@@ -338,15 +358,40 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     end
 }
 
+/// 拆分下载文件主干与保留扩展名（保护 `.env` 等点文件与 `.tar.*` 双扩展名归档）。
+fn split_download_stem_ext(name: &str) -> (&str, &str) {
+    const COMPOUND_EXTS: &[&str] = &[
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tar.sz",
+        ".tar.z",
+    ];
+    for ext in COMPOUND_EXTS {
+        if name.len() > ext.len() {
+            let split = name.len() - ext.len();
+            if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(ext) {
+                return (&name[..split], &name[split..]);
+            }
+        }
+    }
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => (&name[..stem.len()], &name[stem.len()..]),
+        _ => (name, ""),
+    }
+}
+
 fn publish_file(mut temp: TempPath, dir: &Path, name: &str) -> SaveResult<String> {
-    let (stem, ext) = name
-        .rsplit_once('.')
-        .map_or((name, ""), |(stem, ext)| (stem, ext));
-    for idx in 0..=999 {
+    const MAX_DUPLICATE_INDEX: u64 = 100_000;
+    let (stem, ext) = split_download_stem_ext(name);
+    for idx in 0..=MAX_DUPLICATE_INDEX {
         let candidate = match (idx, ext) {
             (0, _) => name.to_owned(),
             (_, "") => format!("{stem} ({idx})"),
-            _ => format!("{stem} ({idx}).{ext}"),
+            _ => format!("{stem} ({idx}){ext}"),
         };
         match temp.persist_noclobber(dir.join(&candidate)) {
             Ok(()) => return Ok(candidate),

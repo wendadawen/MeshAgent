@@ -30,7 +30,21 @@ fn sanitizes_download_name_and_publishes_without_overwriting() -> Result<(), Str
         ("..hidden.txt", "hidden.txt"),
         ("report.pdf...  ", "report.pdf"),
         ("CON", "_CON"),
+        ("CONIN$", "_CONIN$"),
+        ("CONOUT$", "_CONOUT$"),
+        ("CLOCK$", "_CLOCK$"),
+        ("COM0", "_COM0"),
+        ("LPT0", "_LPT0"),
+        ("COM\u{00B9}.txt", "_COM\u{00B9}.txt"),
+        ("LPT\u{00B3}", "_LPT\u{00B3}"),
         ("nul.txt", "_nul.txt"),
+        ("report\u{202e}fdp.exe", "reportfdp.exe"),
+        (".env", ".env"),
+        (".gitignore", ".gitignore"),
+        (".env...  ", ".env"),
+        ("dir/file.txt/", "file.txt"),
+        ("dir\\file.txt\\\\", "file.txt"),
+        ("///", "download"),
         ("COM1.tar.gz", "_COM1.tar.gz"),
         ("lpt9.", "_lpt9"),
         ("aux .log", "_aux .log"),
@@ -76,6 +90,35 @@ fn sanitizes_download_name_and_publishes_without_overwriting() -> Result<(), Str
         std::fs::read(dir.path().join(saved)).ok().as_deref(),
         Some(b"new".as_slice())
     );
+
+    // 点文件与双扩展名归档重名编号不得写坏文件名。
+    for (orig, expected) in [
+        (".env", ".env (1)"),
+        ("backup.tar.gz", "backup (1).tar.gz"),
+        ("backup.tar.bz2", "backup (1).tar.bz2"),
+        ("backup.tar.xz", "backup (1).tar.xz"),
+        ("backup.tar.zst", "backup (1).tar.zst"),
+    ] {
+        std::fs::write(dir.path().join(orig), b"a").map_err(|e| e.to_string())?;
+        let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(tmp.path(), b"b").map_err(|e| e.to_string())?;
+        let got =
+            publish_file(tmp.into_temp_path(), dir.path(), orig).map_err(|e| e.to_string())?;
+        assert_eq!(got, expected, "orig={orig}");
+    }
+
+    // 超过 999 个同名文件时第 1000 个仍应成功落盘。
+    let dup_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    std::fs::write(dup_dir.path().join("dup.txt"), b"x").map_err(|e| e.to_string())?;
+    for i in 1..=1000 {
+        std::fs::write(dup_dir.path().join(format!("dup ({i}).txt")), b"x")
+            .map_err(|e| e.to_string())?;
+    }
+    let tmp = tempfile::NamedTempFile::new_in(&dup_dir).map_err(|e| e.to_string())?;
+    std::fs::write(tmp.path(), b"y").map_err(|e| e.to_string())?;
+    let got =
+        publish_file(tmp.into_temp_path(), dup_dir.path(), "dup.txt").map_err(|e| e.to_string())?;
+    assert_eq!(got, "dup (1001).txt");
     Ok(())
 }
 
