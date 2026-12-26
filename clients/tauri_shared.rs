@@ -97,12 +97,13 @@ pub fn build_html_preview_response(
 ) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::{Response, StatusCode, header};
 
-    let target = if is_valid_preview_request_uri(request.uri(), request.headers().get(header::HOST))
-    {
-        request.uri().path()
-    } else {
-        ""
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let ok = match (hosts.next(), hosts.next()) {
+        (None, None) => is_valid_preview_request_uri(request.uri(), None),
+        (Some(h), None) => is_valid_preview_request_uri(request.uri(), Some(h)),
+        _ => false, // 拒绝任何重复 Host 头（防双 Host 头绕过）。
     };
+    let target = if ok { request.uri().path() } else { "" };
     let res = build_http_preview_response(store, request.method().as_str(), target);
     let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder()
@@ -186,8 +187,10 @@ fn is_allowed_origin(url: &tauri::Url, allow_dev_localhost: bool) -> bool {
             || (scheme == "http"
                 && host.and_then(|h| h.strip_suffix(".localhost"))
                     == Some(mesh_connector::HTML_PREVIEW_SCHEME)));
-    let is_dev_origin =
-        allow_dev_localhost && scheme == "http" && matches!(host, Some("localhost" | "127.0.0.1"));
+    let is_dev_origin = allow_dev_localhost
+        && scheme == "http"
+        && url.port() == Some(1420)
+        && matches!(host, Some("localhost" | "127.0.0.1"));
     is_app_origin || is_preview_origin || is_dev_origin
 }
 
@@ -455,20 +458,24 @@ mod tests {
         let handle = store.register("<h1>ok</h1>".to_owned())?;
         let id = &handle.id;
 
+        let req = |uri: &str| {
+            tauri::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Vec::new())
+        };
         for allowed in [
             format!("meshpreview://localhost/{id}"),
             format!("http://meshpreview.localhost/{id}"),
             format!("MESHPREVIEW://LOCALHOST/{id}"),
             format!("/{id}"),
         ] {
-            let req = tauri::http::Request::builder()
-                .method("GET")
-                .uri(&allowed)
-                .body(Vec::new())?;
-            let resp = build_html_preview_response(&store, &req);
-            assert_eq!(resp.status(), 200, "{allowed}");
+            assert_eq!(
+                build_html_preview_response(&store, &req(&allowed)?).status(),
+                200,
+                "{allowed}"
+            );
         }
-
         for blocked in [
             format!("meshpreview://evil.example/{id}"),
             format!("meshpreview://localhost:9000/{id}"),
@@ -485,33 +492,35 @@ mod tests {
             format!("////{id}"),
             format!("//evil.example/{id}"),
         ] {
-            let Ok(req) = tauri::http::Request::builder()
-                .method("GET")
-                .uri(&blocked)
-                .body(Vec::new())
-            else {
-                continue;
-            };
-            let resp = build_html_preview_response(&store, &req);
-            assert_eq!(resp.status(), 404, "{blocked}");
+            if let Ok(r) = req(&blocked) {
+                assert_eq!(
+                    build_html_preview_response(&store, &r).status(),
+                    404,
+                    "{blocked}"
+                );
+            }
         }
 
-        let bad_host = tauri::http::Request::builder()
-            .method("GET")
-            .uri(format!("/{id}"))
-            .header(tauri::http::header::HOST, "evil.example")
-            .body(Vec::new())?;
-        assert_eq!(build_html_preview_response(&store, &bad_host).status(), 404);
-
-        let mismatched_host = tauri::http::Request::builder()
-            .method("GET")
-            .uri(format!("meshpreview://localhost/{id}"))
-            .header(tauri::http::header::HOST, "meshpreview.localhost")
-            .body(Vec::new())?;
-        assert_eq!(
-            build_html_preview_response(&store, &mismatched_host).status(),
-            404
-        );
+        for (uri, hosts) in [
+            (format!("/{id}"), &["evil.example"][..]),
+            (
+                format!("meshpreview://localhost/{id}"),
+                &["meshpreview.localhost"][..],
+            ),
+            (
+                format!("meshpreview://localhost/{id}"),
+                &["localhost", "evil.example"][..],
+            ),
+        ] {
+            let mut b = tauri::http::Request::builder().method("GET").uri(&uri);
+            for h in hosts {
+                b = b.header(tauri::http::header::HOST, *h);
+            }
+            assert_eq!(
+                build_html_preview_response(&store, &b.body(Vec::new())?).status(),
+                404
+            );
+        }
 
         let post = tauri::http::Request::builder()
             .method("POST")
@@ -520,7 +529,6 @@ mod tests {
         assert_eq!(build_html_preview_response(&store, &post).status(), 405);
         Ok(())
     }
-
     #[test]
     fn navigation_guard_locks_main_window_to_app_and_preview_origins()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -540,7 +548,6 @@ mod tests {
             assert!(is_allowed_webview_navigation(&url, false), "{allowed}");
             assert!(is_allowed_webview_navigation(&url, true), "{allowed}");
         }
-
         for dev_only in [
             "http://localhost:1420/",
             "http://127.0.0.1:1420/app",
@@ -551,11 +558,14 @@ mod tests {
             assert!(!is_allowed_webview_navigation(&url, false), "{dev_only}");
             assert!(is_allowed_webview_navigation(&url, true), "{dev_only}");
         }
-
         for blocked in [
             "https://evil.example/",
             "http://evil.example/phish",
             "https://localhost:1420/",
+            "http://localhost:9999/evil",
+            "http://127.0.0.1:8080/csrf",
+            "http://127.0.0.1:18080/hub",
+            "blob:http://localhost:9999/550e8400-e29b-41d4-a716-446655440000",
             "http://tauri.localhost:8080/",
             "https://tauri.localhost:8443/",
             "tauri://localhost:1420/",
