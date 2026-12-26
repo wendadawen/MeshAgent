@@ -53,7 +53,7 @@ jobs:
         run: python3 .github/scripts/restore-git-mtime.py
       - name: 安装 mold、Linux 原生壳依赖并激活锁定 Rust 版本
         run: |
-          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+          { sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -0 -r sudo rm -f
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
             mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf

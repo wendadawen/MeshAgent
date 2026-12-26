@@ -4,18 +4,23 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
-ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(ROOT_DIR)/target)
+_SQ := '
+ROOT_DIR := $(shell ml=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value MAKEFILE_LIST))$(_SQ); if [ ! -e "$$ml" ]; then ml=$$(printf "%s" "$$ml" | sed "s/^ //"); fi; d=$$(dirname -- "$$ml"); cd -- "$$d" && pwd -P)
+TARGET_DIR := $(shell t=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value CARGO_TARGET_DIR))$(_SQ); r=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ); if [ -z "$$t" ]; then printf "%s/target" "$$r"; elif [ -d "$$t" ]; then cd -- "$$t" && pwd -P; else d=$$(dirname -- "$$t"); b=$$(basename -- "$$t"); if cd -- "$$d" 2>/dev/null; then p=$$(pwd -P); if [ "$$p" = "/" ]; then printf "/%s" "$$b"; else printf "%s/%s" "$$p" "$$b"; fi; else printf "%s" "$$t"; fi; fi)
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
+
+export ROOT_DIR TARGET_DIR BUNDLE_BIN
 
 UNAME_S := $(shell uname -s)
 HOST = $(shell rustc --print host-tuple)
-VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "$(ROOT_DIR)/Cargo.toml" | head -n 1)
+VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' $(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ)/Cargo.toml | head -n 1)
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
 SCCACHE := $(shell command -v sccache 2>/dev/null)
 RELEASE_WRAPPER := $(if $(RUSTC_WRAPPER),$(RUSTC_WRAPPER),$(SCCACHE))
-RELEASE_CARGO_ENV := $(if $(RELEASE_WRAPPER),RUSTC_WRAPPER="$(RELEASE_WRAPPER)",)
+ifneq ($(RELEASE_WRAPPER),)
+build release: export RUSTC_WRAPPER := $(RELEASE_WRAPPER)
+endif
 RELEASE_CARGO_FLAGS ?= --locked
 # 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
 UI_BUILD_SCRIPT ?= build
@@ -39,9 +44,12 @@ help:
 install:
 	npm --prefix clients ci
 
+dev: export VERSION := $(VERSION)
 dev:
 	cargo build -p mesh-server
-	MESHAGENT_APP_VERSION="$(VERSION)" npm --prefix clients/desktop run dev -- --config '{"version":"$(VERSION)"}'
+	@set -e; \
+		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION}))'); \
+		MESHAGENT_APP_VERSION="$$VERSION" npm --prefix clients/desktop run dev -- --config "$$cfg"
 
 REQUIRE_DARWIN = @test "$(UNAME_S)" = "Darwin" || { echo "错误：make $@ 仅支持 macOS（当前系统：$(UNAME_S)）；Linux 可用 cargo build --release -p mesh-server 或 -p mesh-wss-relay" >&2; exit 1; }
 
@@ -50,40 +58,49 @@ build release: export APPLE_SIGNING_IDENTITY ?= -
 # 与 Tauri 默认 macOS 最低系统版本保持一致，避免 sidecar 与桌面壳因部署目标不同把 ring 等底层依赖重复编译两遍
 build release: export MACOSX_DEPLOYMENT_TARGET ?= 10.13
 release: export CI ?= true
-VERIFY_APP = codesign --verify --deep --strict "$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
+VERIFY_APP = codesign --verify --deep --strict "$$TARGET_DIR/release/bundle/macos/MeshAgent.app"
 endif
+
+build release: export VERSION := $(VERSION)
+build release: export HOST := $(HOST)
 
 # 本地打包独立的 macOS .app 应用（并行编译后台与前端，跳过 Tauri 二次构建前端）
 build:
 	$(REQUIRE_DARWIN)
+	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	@set -e; \
-		$(RELEASE_CARGO_ENV) cargo build --release -p mesh-server & p1=$$!; \
+		cargo build --release -p mesh-server & p1=$$!; \
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
-	mkdir -p "$(TARGET_DIR)/bundle-bin"
-	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
-	$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --bundles app --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'
+	mkdir -p "$$TARGET_DIR/bundle-bin"
+	cp "$$TARGET_DIR/release/mesh-server" "$$BUNDLE_BIN-$$HOST"
+	@set -e; \
+		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {externalBin: [process.env.BUNDLE_BIN]}}))'); \
+		npm --prefix clients/desktop run build -- --bundles app --config "$$cfg"
 	$(VERIFY_APP)
-	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
+	@echo "打包完成：$$TARGET_DIR/release/bundle/macos/MeshAgent.app"
 
 # 正式发版打包 macOS 安装包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新包与签名）
 release:
 	$(REQUIRE_DARWIN)
-	rm -rf "$(TARGET_DIR)/release/bundle"
+	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
+	rm -rf "$$TARGET_DIR/release/bundle"
 	@set -e; \
-		$(RELEASE_CARGO_ENV) cargo build --release $(RELEASE_CARGO_FLAGS) -p mesh-server & p1=$$!; \
+		cargo build --release $(RELEASE_CARGO_FLAGS) -p mesh-server & p1=$$!; \
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
-	mkdir -p "$(TARGET_DIR)/bundle-bin"
-	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
+	mkdir -p "$$TARGET_DIR/bundle-bin"
+	cp "$$TARGET_DIR/release/mesh-server" "$$BUNDLE_BIN-$$HOST"
 	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
-		$(RELEASE_CARGO_ENV) TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}' $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
+		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true, externalBin: [process.env.BUNDLE_BIN]}}))'); \
+		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config "$$cfg" $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
 	else \
 		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
-		$(RELEASE_CARGO_ENV) npm --prefix clients/desktop run build -- --config '{"version":"$(VERSION)","build":{"beforeBuildCommand":""},"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}' $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
+		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {externalBin: [process.env.BUNDLE_BIN]}}))'); \
+		npm --prefix clients/desktop run build -- --config "$$cfg" $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
 	fi
 	$(VERIFY_APP)
-	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
+	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
 
 fmt:
 	cargo fmt --all
@@ -109,7 +126,7 @@ test:
 	@set -e; \
 		(npm --prefix clients/ui run check \
 			&& npm --prefix clients/ui test \
-			&& npm --prefix clients/ui run bundle -- --outDir "$(TARGET_DIR)/ui-dist-check" --emptyOutDir) & p1=$$!; \
+			&& npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir) & p1=$$!; \
 		(cargo clippy --workspace --all-targets -- -D warnings \
 			&& cargo check --locked -p mesh-wss-relay --all-targets \
 			&& cargo check --locked -p mesh-updater --no-default-features \
@@ -118,4 +135,5 @@ test:
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 
 clean:
-	rm -rf "$(TARGET_DIR)" "$(ROOT_DIR)/clients/ui/dist" "$(ROOT_DIR)/clients/ui/target"
+	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
+	rm -rf "$$TARGET_DIR" "$$ROOT_DIR/clients/ui/dist" "$$ROOT_DIR/clients/ui/target"
