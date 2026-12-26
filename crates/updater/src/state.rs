@@ -69,7 +69,9 @@ impl<P> UpdaterCore<P> {
     where
         F: FnOnce(UpdateBridgeEvent<'_>),
     {
-        *lock_unpoisoned(&self.current) = Some(next.clone());
+        // 持锁期间同步触发 emit，防止并发 publish 在释放锁后乱序回调导致订阅端停留在旧状态。
+        let mut current = lock_unpoisoned(&self.current);
+        *current = Some(next.clone());
         emit(UpdateBridgeEvent::UpdateChanged { update: &next });
         next
     }
@@ -289,5 +291,67 @@ mod tests {
             ("storage", "io".to_owned())
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn concurrent_publish_emits_in_state_lock_order() {
+        use std::sync::mpsc;
+
+        let core = Arc::new(UpdaterCore::<String>::default());
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let core_a = Arc::clone(&core);
+        let events_a = Arc::clone(&events);
+        let t_a = std::thread::spawn(move || {
+            core_a.publish(
+                UpdateStateDto::Checking {
+                    current: "1.0.0".into(),
+                },
+                |ev| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let label = serde_json::to_value(ev)
+                        .ok()
+                        .and_then(|v| v["update"]["status"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    lock_unpoisoned(&events_a).push(label);
+                },
+            );
+        });
+
+        // 等待线程 A 进入 emit 并仍持有状态锁。
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (done_b_tx, done_b_rx) = mpsc::channel();
+        let core_b = Arc::clone(&core);
+        let events_b = Arc::clone(&events);
+        let t_b = std::thread::spawn(move || {
+            core_b.publish(
+                UpdateStateDto::UpToDate {
+                    current: "1.0.0".into(),
+                },
+                |ev| {
+                    let label = serde_json::to_value(ev)
+                        .ok()
+                        .and_then(|v| v["update"]["status"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    lock_unpoisoned(&events_b).push(label);
+                },
+            );
+            let _ = done_b_tx.send(());
+        });
+
+        // 线程 B 必须被状态锁阻塞，在 A 完成 emit 前不得抢先回调。
+        assert!(done_b_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        let _ = release_tx.send(());
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        let final_snapshot = serde_json::to_value(core.snapshot("1.0.0")).unwrap();
+        assert_eq!(final_snapshot["status"], "up_to_date");
+        assert_eq!(*lock_unpoisoned(&events), vec!["checking", "up_to_date"]);
     }
 }
