@@ -313,6 +313,7 @@ pub(super) fn resolve_single_file_from_name_status(
     paths: &RepoPaths,
     status_z: &str,
     candidates: &[String],
+    first_cand_in_commit: bool,
 ) -> Result<SingleFilePathspec, WorkspaceError> {
     let denied = || WorkspaceError::FileAccessDenied("禁止查看受保护的敏感凭据文件差异".into());
     let entries = parse_name_status_z(status_z);
@@ -344,9 +345,9 @@ pub(super) fn resolve_single_file_from_name_status(
                 None => SingleFilePathspec::Single(cand.clone()),
             });
         }
-        // 子目录候选 `[prefix/p, p]`：若 `prefix/p` 在磁盘上确实存在，说明用户查询的是子目录同名未修改文件，
-        // 严禁继续回退匹配仓库根目录的 `p`（否则会错泄根文件 Diff 或误报根敏感重命名拒绝）。
-        if idx == 0 && candidates.len() > 1 && paths.root.join(cand).symlink_metadata().is_ok() {
+        // 子目录候选 `[prefix/p, p]`：仅当 `prefix/p` 在目标提交树中确实存在时，说明用户查询的是提交内未改动的子目录同名文件，
+        // 严禁继续回退匹配仓库根目录的 `p`；若 `prefix/p` 仅是工作区未跟踪文件，则允许命中提交内的根路径 `p`。
+        if idx == 0 && candidates.len() > 1 && first_cand_in_commit {
             if paths.sensitive(cand) {
                 return Err(denied());
             }
@@ -365,8 +366,19 @@ pub(super) async fn resolve_single_file_pathspec(
     status_z: String,
     candidates: Vec<String>,
 ) -> Result<SingleFilePathspec, WorkspaceError> {
+    resolve_single_file_pathspec_with_commit_hint(repo_root, data_dir, status_z, candidates, false)
+        .await
+}
+
+pub(super) async fn resolve_single_file_pathspec_with_commit_hint(
+    repo_root: &Path,
+    data_dir: &Path,
+    status_z: String,
+    candidates: Vec<String>,
+    first_cand_in_commit: bool,
+) -> Result<SingleFilePathspec, WorkspaceError> {
     with_repo_paths(repo_root, data_dir, move |paths| {
-        resolve_single_file_from_name_status(paths, &status_z, &candidates)
+        resolve_single_file_from_name_status(paths, &status_z, &candidates, first_cand_in_commit)
     })
     .await?
 }

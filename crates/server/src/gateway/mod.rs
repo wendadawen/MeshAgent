@@ -334,6 +334,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             state.sessions.shutdown_all(),
         );
         drop(_discovery);
+        drop(state);
         let _ = done_tx.send(());
     });
     Ok(ServerHandle {

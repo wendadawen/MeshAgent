@@ -312,9 +312,11 @@ async fn start_server_inner(
     let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), config.data_dir.clone());
     rollback.bg_tasks = Some(Arc::clone(&bg_tasks));
-    let sessions_for_wake = Arc::clone(&sessions);
+    let sessions_for_wake = Arc::downgrade(&sessions);
     bg_tasks.set_wake_callback(Arc::new(move |notice| {
-        let s = Arc::clone(&sessions_for_wake);
+        let Some(s) = sessions_for_wake.upgrade() else {
+            return Box::pin(async { Ok(()) });
+        };
         Box::pin(async move {
             match s.send_system_message(&notice.session_id, notice.message).await {
                 Ok(_) => Ok(()),
@@ -338,40 +340,48 @@ async fn start_server_inner(
         .map_err(|err| ServerError::Runtime(err.to_string()))?;
     rollback.web_proxy = Some(Arc::clone(&web_proxy));
 
-    let bg_mcp_for_team = Arc::clone(&bg_mcp);
-    let bg_tasks_for_team = Arc::clone(&bg_tasks);
+    let bg_mcp_for_team = Arc::downgrade(&bg_mcp);
+    let bg_tasks_for_team = Arc::downgrade(&bg_tasks);
     let web_preview_for_team = web_preview.clone();
     team.set_child_archive_cleanup(Arc::new(move |child_id| {
-        let bg_mcp = Arc::clone(&bg_mcp_for_team);
-        let bg_tasks = Arc::clone(&bg_tasks_for_team);
+        let bg_mcp = bg_mcp_for_team.upgrade();
+        let bg_tasks = bg_tasks_for_team.upgrade();
         let web_preview = web_preview_for_team.clone();
         Box::pin(async move {
-            gateway::workspace::cleanup_child_resources(
-                &bg_mcp,
-                &bg_tasks,
-                &web_preview,
-                &child_id,
-            )
-            .await;
+            if let (Some(bg_mcp), Some(bg_tasks)) = (bg_mcp, bg_tasks) {
+                gateway::workspace::cleanup_child_resources(
+                    &bg_mcp,
+                    &bg_tasks,
+                    &web_preview,
+                    &child_id,
+                )
+                .await;
+            }
         })
     }));
 
-    let team_for_mcp = Arc::clone(&team);
-    let bg_for_mcp = Arc::clone(&bg_mcp);
-    let proxy_for_mcp = Arc::clone(&web_proxy);
+    let team_for_mcp = Arc::downgrade(&team);
+    let bg_for_mcp = Arc::downgrade(&bg_mcp);
+    let proxy_for_mcp = Arc::downgrade(&web_proxy);
     let data_dir_for_mcp = config.data_dir.clone();
     sessions
         .set_extra_mcp_provider(Arc::new(move |session, cwd, browser_mcp_enabled| {
-            let mut list = team_for_mcp.mcp_for_session(session);
+            let mut list = team_for_mcp
+                .upgrade()
+                .map(|t| t.mcp_for_session(session))
+                .unwrap_or_default();
             if !enable_mock {
-                if let Some(bg_server) = bg_for_mcp.mcp_for_session(&session.id, cwd.to_path_buf())
+                if let Some(bg_server) = bg_for_mcp
+                    .upgrade()
+                    .and_then(|bg| bg.mcp_for_session(&session.id, cwd.to_path_buf()))
                 {
                     list.push(bg_server);
                 }
                 let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
                 if browser_mcp_enabled
-                    && let Some(browser_server) =
-                        proxy_for_mcp.mcp_for_owner(owner_id, &data_dir_for_mcp)
+                    && let Some(browser_server) = proxy_for_mcp
+                        .upgrade()
+                        .and_then(|proxy| proxy.mcp_for_owner(owner_id, &data_dir_for_mcp))
                 {
                     list.push(browser_server);
                 }

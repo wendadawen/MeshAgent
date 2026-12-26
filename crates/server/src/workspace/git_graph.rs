@@ -10,8 +10,8 @@ use crate::workspace::git::{
     run_git_stdout as run_git,
 };
 use crate::workspace::git_diff_filter::{
-    SingleFilePathspec, filter_sensitive_diff, parse_commit_files, resolve_single_file_pathspec,
-    with_repo_paths,
+    SingleFilePathspec, filter_sensitive_diff, parse_commit_files,
+    resolve_single_file_pathspec_with_commit_hint, with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -390,9 +390,22 @@ async fn load_commit_single_file_diff_from_status(
     if !status_out.ok {
         return Err(WorkspaceError::Git(status_out.message()));
     }
-    let spec =
-        resolve_single_file_pathspec(repo_root, data_dir, status_out.stdout, candidates.clone())
-            .await?;
+    let first_cand_in_commit = if candidates.len() > 1 {
+        let spec = format!("{sha}:{}", candidates[0]);
+        run_git_raw(repo_root, &["cat-file", "-e", &spec])
+            .await
+            .is_ok_and(|out| out.ok)
+    } else {
+        false
+    };
+    let spec = resolve_single_file_pathspec_with_commit_hint(
+        repo_root,
+        data_dir,
+        status_out.stdout,
+        candidates.clone(),
+        first_cand_in_commit,
+    )
+    .await?;
     let mut diff_args: Vec<&str> = vec![
         "--literal-pathspecs",
         "show",

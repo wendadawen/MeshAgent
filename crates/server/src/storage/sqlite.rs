@@ -41,7 +41,7 @@ pub struct SqliteStore {
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
     search: search_worker::SearchIndexer,
-    _db_lock: Option<std::fs::File>,
+    db_lock: std::sync::Mutex<Option<std::fs::File>>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -165,6 +165,24 @@ impl SqliteStore {
         Self::connect(options, true, false, None, None).await
     }
 
+    /// 以只读模式打开已有 `mesh.db`（不占用写锁且不启动搜索后台线程），供只读诊断与并发核验使用。
+    pub async fn open_readonly(data_dir: &Path) -> Result<Self, StoreError> {
+        let db_path = data_dir.join("mesh.db");
+        let existed = verify_regular_file_or_missing(&db_path).map_err(fs_err)?;
+        if !existed {
+            return Err(StoreError::Init(format!(
+                "只读打开失败，数据库不存在: {}",
+                db_path.display()
+            )));
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(false)
+            .read_only(true)
+            .busy_timeout(Duration::from_millis(5000));
+        Self::connect(options, false, true, None, None).await
+    }
+
     async fn connect(
         options: SqliteConnectOptions,
         memory: bool,
@@ -192,7 +210,7 @@ impl SqliteStore {
             attachments_dir,
             blob_tracker: attachments::BlobTracker::default(),
             search,
-            _db_lock: db_lock,
+            db_lock: std::sync::Mutex::new(db_lock),
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -255,9 +273,11 @@ impl SqliteStore {
         self.search.flush(false).await;
     }
 
-    /// 停机收尾：暂停后续历史回填分片并冲刷在途实时索引，避免释放独占锁前丢尾部索引。
+    /// 停机收尾：暂停后续历史回填分片并冲刷在途实时索引，随后关闭连接池并释放数据库实例锁。
     pub(crate) async fn shutdown_search(&self) {
         self.search.shutdown().await;
+        self.pool.close().await;
+        let _ = crate::util::lock_unpoisoned(&self.db_lock).take();
     }
 
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {

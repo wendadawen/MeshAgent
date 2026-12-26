@@ -129,7 +129,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             pinned_models: BTreeMap::new(),
         }
     );
-    let inspect_store = SqliteStore::open(data1.path())
+    let inspect_store = SqliteStore::open_readonly(data1.path())
         .await
         .map_err(|err| err.to_string())?;
     let raw_meta = inspect_store

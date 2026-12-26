@@ -156,10 +156,7 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     result
 }
 
-async fn mark_session_running(
-    data_dir: &Path,
-    session_id: &str,
-) -> Result<(mesh_server::storage::SqliteStore, u64), String> {
+async fn mark_session_running(data_dir: &Path, session_id: &str) -> Result<u64, String> {
     use mesh_server::storage::SqliteStore;
     let store = SqliteStore::open(data_dir)
         .await
@@ -175,14 +172,18 @@ async fn mark_session_running(
         .await
         .map_err(|err| err.to_string())?;
     let seq = store.latest_seq().await.map_err(|err| err.to_string())?;
-    Ok((store, seq))
+    drop(store);
+    Ok(seq)
 }
 
 async fn assert_running_untouched(
-    store: &mesh_server::storage::SqliteStore,
+    data_dir: &Path,
     session_id: &str,
     expected_seq: u64,
 ) -> Result<(), String> {
+    let store = mesh_server::storage::SqliteStore::open_readonly(data_dir)
+        .await
+        .map_err(|err| err.to_string())?;
     assert_eq!(
         store.latest_seq().await.map_err(|err| err.to_string())?,
         expected_seq
@@ -215,14 +216,14 @@ async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Re
     let bind = occupied
         .local_addr()
         .map_err(|err| format!("读取占位地址失败: {err}"))?;
-    let (store, before) = mark_session_running(data.path(), &id).await?;
+    let before = mark_session_running(data.path(), &id).await?;
     let mut config = server_config(data.path());
     config.bind_addr = bind.to_string();
     assert!(matches!(
         mesh_server::start_server(config).await,
         Err(mesh_server::ServerError::Transport(_))
     ));
-    assert_running_untouched(&store, &id, before).await?;
+    assert_running_untouched(data.path(), &id, before).await?;
     drop(occupied);
     Ok(())
 }
@@ -232,9 +233,18 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
 -> Result<(), String> {
     let (data, work) = (temp_dir()?, temp_dir()?);
     let mut running = Running::boot(data.path()).await?;
-    let (pool, _) = running.connect("e2e-lock").await?;
+    let (pool, mut events) = running.connect("e2e-lock").await?;
     let id = create_session(&pool, "e2e-lock", work.path()).await?;
-    let (store, before) = mark_session_running(data.path(), &id).await?;
+    // 通过真实 [slow] 回合让该会话处于活跃 Running 态（不破坏 SqliteStore 单写者目录锁）。
+    let (queued, _) = send_text(&pool, "e2e-lock", &id, "[slow]", false).await?;
+    assert!(!queued, "空闲时 [slow] 不应排队");
+    wait_turn_started(&mut events, &id, "[slow]", EVENT_TIMEOUT).await?;
+    let before = mesh_server::storage::SqliteStore::open_readonly(data.path())
+        .await
+        .map_err(|err| err.to_string())?
+        .latest_seq()
+        .await
+        .map_err(|err| err.to_string())?;
 
     // 同 data_dir 不同端口启动第二个 Hub，必须在打开数据库前被 hub.lock 拦截且不触发 reset_busy_sessions。
     let err = match mesh_server::start_server(server_config(data.path())).await {
@@ -245,7 +255,7 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
         matches!(&err, mesh_server::ServerError::Runtime(msg) if msg.contains("占用")),
         "应被数据目录独占锁拦截: {err}"
     );
-    assert_running_untouched(&store, &id, before).await?;
+    assert_running_untouched(data.path(), &id, before).await?;
     pool.disconnect("e2e-lock")
         .await
         .map_err(|err| format!("断开连接失败: {err}"))?;
