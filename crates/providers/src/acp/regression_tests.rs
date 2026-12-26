@@ -204,11 +204,11 @@ async fn prompt_handles_placeholder_content_single_frame_terminal_and_missing_ca
         .await;
     assert!(matches!(
         rx.try_recv(),
-        Ok(DriverEvent::ToolStarted { call_id, .. }) if call_id == "call"
+        Ok(DriverEvent::ToolStarted { call_id, .. }) if call_id == "acp-tool-1"
     ));
     assert!(matches!(
         rx.try_recv(),
-        Ok(DriverEvent::ToolFinished { call_id, .. }) if call_id == "call"
+        Ok(DriverEvent::ToolFinished { call_id, .. }) if call_id == "acp-tool-1"
     ));
     assert!(rx.try_recv().is_err());
 

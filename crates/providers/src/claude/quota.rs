@@ -16,7 +16,7 @@ use crate::claude::usage::{
 };
 use crate::process::run_short;
 use crate::quota::{
-    logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure, used_to_remaining,
+    logged_out_quota, now_epoch_ms, quota_bucket, transient_quota_failure, used_to_remaining_opt,
 };
 use crate::traits::ProviderQuotaSnapshot;
 
@@ -307,20 +307,9 @@ fn apply_auth_probe(
 
 pub(super) fn parse_auth_status(raw: &str) -> Option<AuthStatus> {
     let cleaned = crate::process::strip_noise(raw);
-    let trimmed = cleaned.trim();
-    let val = serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .filter(|v| v.get("loggedIn").is_some_and(Value::is_boolean))
-        .or_else(|| {
-            trimmed.match_indices('{').find_map(|(idx, _)| {
-                let mut stream =
-                    serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
-                stream
-                    .next()
-                    .and_then(Result::ok)
-                    .filter(|v| v.get("loggedIn").is_some_and(Value::is_boolean))
-            })
-        })?;
+    let val = crate::json_util::find_json_object(&cleaned, |v| {
+        v.get("loggedIn").is_some_and(Value::is_boolean)
+    })?;
     let logged_in = val.get("loggedIn").and_then(Value::as_bool)?;
     if !logged_in {
         return Some(AuthStatus {
@@ -449,7 +438,7 @@ fn parse_window(
             }
         }
     };
-    let remaining_percent = Some(used_to_remaining(used_pct));
+    let remaining_percent = Some(used_to_remaining_opt(used_pct)?);
     let resets_at = parse_reset_timestamp(win.get("resets_at").or_else(|| win.get("resetsAt")));
     Some(quota_bucket(
         id,

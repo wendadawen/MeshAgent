@@ -20,7 +20,7 @@ pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
 pub(super) const CONTROL_ERROR_PREFIX: &str = "Claude 控制指令错误";
 
 /// 单条用户消息允许携带的最大图片附件数量（V50-367）。
-pub(super) const MAX_IMAGE_ATTACHMENTS: usize = 16;
+pub(crate) const MAX_IMAGE_ATTACHMENTS: usize = 16;
 
 /// 判定工具名是否属于交互提问工具（大小写不敏感，命中后绝不允许降级落入普通工具审批或 Auto 自动放行，V50-068）。
 pub(crate) fn is_question_tool(tool_name: &str) -> bool {

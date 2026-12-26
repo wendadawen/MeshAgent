@@ -45,11 +45,6 @@ pub(crate) fn fraction_to_remaining_opt(remaining_fraction: f64) -> Option<u8> {
         .then(|| (remaining_fraction * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
-/// 将已用百分比（0..=100）换算为整数剩余百分比（保留兼容 `claude/` 签名的薄包装，新调用优先使用 `used_to_remaining_opt`）。
-pub(crate) fn used_to_remaining(used_pct: f64) -> u8 {
-    used_to_remaining_opt(used_pct).unwrap_or(0)
-}
-
 /// JS `Date` 可安全表示的最大正毫秒时间戳（`±8.64e15`）。
 pub(crate) const MAX_JS_EPOCH_MS: i64 = 8_640_000_000_000_000;
 /// 区分 Unix 秒与毫秒时间戳的统一阈值（`10^11`：秒侧覆盖至 5138 年，毫秒侧从 1973-03-03 起算，杜绝 `10^10` 边界回跳 316 年）。

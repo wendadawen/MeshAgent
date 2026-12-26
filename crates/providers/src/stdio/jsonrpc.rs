@@ -91,9 +91,13 @@ impl JsonRpcClient {
                     }
                     q.next_seq
                 };
-                if let Some(event) =
-                    dispatch_frame(msg, &pending_loop, redactor.as_ref(), current_seq)
-                {
+                if let Some(event) = dispatch_frame(
+                    msg,
+                    &pending_loop,
+                    redactor.as_ref(),
+                    current_seq,
+                    &queue_dispatch,
+                ) {
                     let mut q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
                     if q.dead {
                         consumer_dead = true;
@@ -127,7 +131,7 @@ impl JsonRpcClient {
                 format!("底层常驻进程退出: {stderr}")
             };
             let map = std::mem::take(&mut *pending_loop.lock().unwrap_or_else(|e| e.into_inner()));
-            for (_, waiter) in map {
+            for (_, (waiter, _)) in map {
                 let _ = waiter.send((
                     Err(RpcFailure::Local(ProviderError::Process(reason.clone()))),
                     0,
@@ -145,6 +149,7 @@ impl JsonRpcClient {
                     // 积压溢出后直接清空失控队列，确保 `Closed` 立刻送达消费端。
                     q.items.clear();
                 }
+                q.response_fence_seq = None;
                 if !q.dead {
                     q.next_seq = q.next_seq.saturating_add(1);
                     let seq = q.next_seq;
@@ -179,6 +184,15 @@ impl JsonRpcClient {
         let _ = self.inbound_drained.send(true);
     }
 
+    /// 解除 `session/prompt` 响应后暂缓转发迟到通知的栅栏（用于取消收尾等不调用 `drain_inbound_on_turn_end` 的路径）。
+    pub(crate) fn clear_turn_fence(&self) {
+        let mut q = self.inbound_state.lock().unwrap_or_else(|e| e.into_inner());
+        q.response_fence_seq = None;
+        q.last_turn_response_seq = None;
+        drop(q);
+        self.inbound_notify.notify_one();
+    }
+
     /// 回合收尾专用排空：即使管道紧随回包 EOF，仍等在途尾部通知处理完毕再结束回合；
     /// 遇队列积压溢出或消费端失联立即失败关闭，绝不放任积压无限增长。
     pub(crate) async fn drain_inbound_on_turn_end(&self) -> Result<(), ProviderError> {
@@ -190,7 +204,11 @@ impl JsonRpcClient {
         }
         let action = {
             let mut q = self.inbound_state.lock().unwrap_or_else(|e| e.into_inner());
-            let resp_seq = q.last_turn_response_seq.take();
+            let resp_seq = q
+                .last_turn_response_seq
+                .take()
+                .or_else(|| q.response_fence_seq.take());
+            q.response_fence_seq = None;
             if q.overflowed {
                 DrainAction::Overflowed
             } else if q.consumer_dropped && !*self.inbound_drained.borrow() {
@@ -315,7 +333,8 @@ impl JsonRpcClient {
         method: &str,
         params: Value,
     ) -> Result<RpcResponseWaiter, ProviderError> {
-        self.start_call_inner(method, params, true).await
+        self.start_call_inner(method, params, method == "session/prompt")
+            .await
     }
 
     async fn start_call_inner(
@@ -332,7 +351,7 @@ impl JsonRpcClient {
             if self.is_closed() {
                 return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
             }
-            guard.insert(key.clone(), tx);
+            guard.insert(key.clone(), (tx, track_turn_barrier));
         }
         let waiter = RpcResponseWaiter {
             pending: Arc::clone(&self.pending),

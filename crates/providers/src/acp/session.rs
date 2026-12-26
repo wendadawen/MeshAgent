@@ -65,6 +65,7 @@ impl AcpSession {
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(1),
+            live_pid: std::sync::atomic::AtomicU32::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
@@ -357,6 +358,7 @@ impl DriverSession for AcpSession {
         let _ = self.state.stopped_tx.send(true);
         self.state.abort_warm_task();
         // 先关闭底层连接立即唤醒 `shutdown_tx` 中止在途阻塞写帧，再清理待决状态。
+        self.state.live_pid.store(0, Ordering::SeqCst);
         self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
         self.state.active_prompt.lock().await.take();

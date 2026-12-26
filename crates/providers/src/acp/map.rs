@@ -367,12 +367,8 @@ pub(super) fn extract_tool_input_summary(update: &Value) -> Option<String> {
 }
 
 pub(super) fn normalize_tool_call_id(update: &Value) -> String {
-    match update.get("toolCallId") {
-        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => b.to_string(),
-        _ => "call".to_owned(),
-    }
+    crate::json_util::normalize_tool_id(update.get("toolCallId"))
+        .unwrap_or_else(|| "call".to_owned())
 }
 
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {

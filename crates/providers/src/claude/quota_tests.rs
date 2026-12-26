@@ -389,3 +389,39 @@ fn fixed_ratio_scale_handles_overage_above_one_rfc3339_reset_and_authoritative_r
     assert!(after_account_none.buckets.is_empty());
     assert!(after_account_none.transient_failure);
 }
+
+#[test]
+fn v50_629_373_linear_auth_json_scan_and_non_string_error() {
+    use crate::claude::usage::resolve_tool_result_output;
+    use serde_json::json;
+
+    // V50-629: 大量未闭合 `{` 前缀仍可线性时间解析登录态 JSON。
+    let noise = "{\"a\":".repeat(5_000);
+    let raw = format!("{noise}\n{{\"loggedIn\":true,\"subscriptionType\":\"Max\"}}");
+    let parsed = parse_auth_status(&raw).expect("parse auth status");
+    assert!(parsed.logged_in);
+    assert_eq!(parsed.plan_label.as_deref(), Some("Max"));
+
+    // V50-373: 非字符串工具错误对象保留 output_summary。
+    let mut consumed = false;
+    let out = resolve_tool_result_output(
+        &json!({ "is_error": true, "content": { "error": "permission denied" } }),
+        "t1",
+        false,
+        None,
+        false,
+        None,
+        &mut consumed,
+    );
+    assert_eq!(out, "permission denied");
+    let out_obj = resolve_tool_result_output(
+        &json!({ "is_error": true, "content": { "code": 403 } }),
+        "t2",
+        false,
+        None,
+        false,
+        None,
+        &mut consumed,
+    );
+    assert!(out_obj.contains("403"));
+}

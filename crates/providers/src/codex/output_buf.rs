@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 /// 单条命令累计输出上限（UTF-8 字节）。
 pub(crate) const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
-/// 同时跟踪的未完成命令条目上限，防止异常流制造无界哈希表。
-const MAX_TRACKED_ITEMS: usize = 64;
+/// 同时跟踪的未完成命令条目上限，对齐 Claude `MAX_PENDING_EDITS` 防并发工具过早丢输出（V50-991）。
+const MAX_TRACKED_ITEMS: usize = 512;
 
 /// 维护单轮内各命令的增量输出缓冲，随完成/重置及时释放。
 #[derive(Default)]
@@ -61,4 +61,19 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandOutputBuffer;
+
+    #[test]
+    fn v50_991_tracks_more_than_64_concurrent_items() {
+        let mut buf = CommandOutputBuffer::default();
+        for i in 0..80 {
+            buf.append(&format!("cmd-{i}"), &format!("out-{i}"));
+        }
+        assert_eq!(buf.take("cmd-79").as_deref(), Some("out-79"));
+        assert_eq!(buf.take("cmd-0").as_deref(), Some("out-0"));
+    }
 }

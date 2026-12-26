@@ -5,20 +5,32 @@
 //! - `fileChange` 通过 `changes[].path` 与 `changes[].diff` 描述改动文件与补丁；
 //! - `mcpToolCall` 输出字段在 `result.content[].text` / `result.structuredContent` / `error.message`。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::json_util::{
-    join_content_text, parse_exit_code_ok, parse_is_error_flag, str_field, text_part,
+    join_content_text, normalize_tool_id, parse_exit_code_ok, parse_is_error_flag, str_field,
+    text_part,
 };
 use serde_json::Value;
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::traits::DriverEvent;
 
+static NEXT_ANON_ITEM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_codex_item_id(item: &Value) -> String {
+    normalize_tool_id(item.get("id")).unwrap_or_else(|| {
+        let seq = NEXT_ANON_ITEM_ID.fetch_add(1, Ordering::Relaxed);
+        format!("codex-item-{seq}")
+    })
+}
+
 pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
     let kind = str_field(item, "type").unwrap_or("");
-    let call_id = str_field(item, "id").unwrap_or("item").to_string();
+    let call_id = resolve_codex_item_id(item);
     let (name, summary) = match kind {
         "commandExecution" => (
             "shell",
@@ -51,7 +63,7 @@ pub(crate) fn map_tool_completed_with_output(
     ) {
         return Vec::new();
     }
-    let call_id = str_field(item, "id").unwrap_or("item").to_string();
+    let call_id = resolve_codex_item_id(item);
     let status = str_field(item, "status").unwrap_or("completed");
     let has_item_error = item.get("error").is_some_and(is_non_empty_error)
         || (kind == "mcpToolCall"

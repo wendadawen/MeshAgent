@@ -254,10 +254,26 @@ impl DriverSession for CodexSession {
         effort: Option<&str>,
         fast: bool,
         _thinking: bool,
-        _context_tier: Option<&str>,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
+        if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty()) {
+            return Err(ProviderError::InvalidInput(format!(
+                "Codex 不支持自定义 context_tier 参数值: {tier}"
+            )));
+        }
+        let cleaned_effort = trim_non_empty(effort);
+        if let Some(eff) = cleaned_effort.as_deref()
+            && !matches!(
+                eff.to_ascii_lowercase().as_str(),
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        {
+            return Err(ProviderError::InvalidInput(format!(
+                "非法的 Codex effort 参数值: {eff}"
+            )));
+        }
         *self.state.model.lock().await = model.trim().to_string();
-        *self.state.effort.lock().await = trim_non_empty(effort);
+        *self.state.effort.lock().await = cleaned_effort;
         let prev_fast = {
             let mut guard = self.state.fast.lock().await;
             let prev = *guard;

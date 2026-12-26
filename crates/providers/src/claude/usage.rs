@@ -13,7 +13,7 @@ use crate::diff_util::{
 use crate::json_util::{join_content_text, str_field, text_part};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 pub(super) use crate::quota::parse_reset_timestamp;
-use crate::quota::{FIVE_HOUR_MINS, SEVEN_DAY_MINS, quota_bucket, slugify, used_to_remaining};
+use crate::quota::{FIVE_HOUR_MINS, SEVEN_DAY_MINS, quota_bucket, slugify, used_to_remaining_opt};
 use crate::traits::DriverEvent;
 
 /// Claude 官方限额窗口元信息单一真源（供 `usage.rs` 与 `quota.rs` 共用）。
@@ -116,18 +116,19 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
             Some("已达零消费上限".into()),
         ));
     }
-    used_pct.map(|pct| {
+    used_pct.and_then(|pct| {
+        let remaining = used_to_remaining_opt(pct)?;
         // 已命中有效 spend 比例时不得叠加 extra_usage 零上限提示，避免文案自相矛盾（V50-079）。
         let note = (zero_spend_cap && spend_pct.is_none()).then(|| "已达零消费上限".into());
-        quota_bucket(
+        Some(quota_bucket(
             "monthly_spend",
             "global",
             None,
             "月度额外消费",
-            Some(used_to_remaining(pct)),
+            Some(remaining),
             None,
             note,
-        )
+        ))
     })
 }
 
@@ -153,13 +154,16 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
         let Some(util) = parse_valid_utilization(win.get("utilization")) else {
             continue;
         };
+        let Some(remaining) = used_to_remaining_opt(util) else {
+            continue;
+        };
         let resets_at = parse_reset_timestamp(win.get("resets_at").or_else(|| win.get("resetsAt")));
         buckets.push(quota_bucket(
             id,
             scope,
             Some(mins),
             label,
-            Some(used_to_remaining(util)),
+            Some(remaining),
             resets_at,
             None,
         ));
@@ -176,6 +180,9 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
             let Some(util) = parse_valid_utilization(entry.get("utilization")) else {
                 continue;
             };
+            let Some(remaining) = used_to_remaining_opt(util) else {
+                continue;
+            };
             let (id, scope) = scoped_seven_day_bucket_meta(name);
             let resets_at =
                 parse_reset_timestamp(entry.get("resets_at").or_else(|| entry.get("resetsAt")));
@@ -184,7 +191,7 @@ pub(super) fn parse_get_usage_response(resp: &Value) -> (Vec<QuotaBucket>, Optio
                 scope,
                 Some(SEVEN_DAY_MINS),
                 name,
-                Some(used_to_remaining(util)),
+                Some(remaining),
                 resets_at,
                 None,
             ));
@@ -393,7 +400,7 @@ pub(super) fn resolve_tool_result_output(
     shared_top_result: Option<&Value>,
     top_result_consumed: &mut bool,
 ) -> String {
-    let plain = extract_tool_result_text(block.get("content")).unwrap_or_default();
+    let plain = extract_tool_result_text(block.get("content"), ok).unwrap_or_default();
     let preferred = if ok
         && !looks_like_unified_diff(&plain)
         && (pending_edit.is_some() || synthetic_untracked)
@@ -429,11 +436,22 @@ pub(super) fn resolve_tool_result_output(
     )
 }
 
-fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
-    match content? {
+fn extract_tool_result_text(content: Option<&Value>, ok: bool) -> Option<String> {
+    let val = content?;
+    match val {
+        Value::Null => None,
         Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
-        Value::Array(items) => join_content_text(items.iter().filter_map(text_part)),
-        _ => None,
+        Value::Array(items) => join_content_text(items.iter().filter_map(text_part))
+            .or_else(|| (!ok && !items.is_empty()).then(|| val.to_string())),
+        Value::Object(map) => (!ok && !map.is_empty()).then(|| {
+            str_field(val, "message")
+                .or_else(|| str_field(val, "error"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| val.to_string())
+        }),
+        other => (!ok).then(|| other.to_string()),
     }
 }
 

@@ -94,9 +94,11 @@ pub(super) async fn cancel_and_drain(
     state.active_steer.lock().await.take();
     let deadline = tokio::time::Instant::now() + cancel_grace;
     let Ok(first_val) = tokio::time::timeout_at(deadline, first_wait).await else {
+        rpc.clear_turn_fence();
         rpc.shutdown().await;
         return;
     };
+    rpc.clear_turn_fence();
     if let Some(val) = first_val {
         merge_turn_usage(total_usage, parse_prompt_usage(&val));
     }

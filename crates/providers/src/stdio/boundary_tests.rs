@@ -136,17 +136,19 @@ fn dispatch_frame_accepts_response_with_null_or_non_string_method() {
     use tokio::sync::oneshot;
 
     let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+    let queue = StdMutex::new(super::jsonrpc_guard::InboundQueueState::default());
     let (tx1, mut rx1) = oneshot::channel();
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert("n:1".into(), tx1);
+        .insert("n:1".into(), (tx1, false));
     // V50-630：携带 `"method": null` 的合法响应不得被丢弃。
     let ev = dispatch_frame(
         json!({"jsonrpc":"2.0","id":1,"method":null,"result":{"ok":true}}),
         &pending,
         None,
         7,
+        &queue,
     );
     assert!(ev.is_none());
     let (res, seq) = rx1.try_recv().expect("response delivered");
@@ -157,13 +159,14 @@ fn dispatch_frame_accepts_response_with_null_or_non_string_method() {
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert("n:2".into(), tx2);
+        .insert("n:2".into(), (tx2, false));
     // 非字符串 method 但包含 error 时同样按响应交付。
     let _ = dispatch_frame(
         json!({"jsonrpc":"2.0","id":2,"method":42,"error":{"code":-32000,"message":"boom"}}),
         &pending,
         None,
         8,
+        &queue,
     );
     let (res2, seq2) = rx2.try_recv().expect("error response delivered");
     assert!(res2.is_err());

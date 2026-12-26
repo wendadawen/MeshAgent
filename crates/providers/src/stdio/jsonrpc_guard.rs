@@ -15,7 +15,7 @@ use crate::traits::ProviderError;
 
 pub(super) const MAX_BUFFERED_INBOUND: usize = 4096;
 pub(super) type PendingMap =
-    Arc<Mutex<HashMap<String, oneshot::Sender<(Result<Value, RpcFailure>, u64)>>>>;
+    Arc<Mutex<HashMap<String, (oneshot::Sender<(Result<Value, RpcFailure>, u64)>, bool)>>>;
 
 /// 入站有界缓冲队列与终态标记统一受同一短锁保护，杜绝 `Closed`/`done`/`dead` 跨锁竞态。
 /// `items` 携带单调递增入队序号，用于将回合收尾 `Barrier` 精确锚定在响应到达时刻。
@@ -24,6 +24,9 @@ pub(super) struct InboundQueueState {
     pub(super) items: VecDeque<(u64, RpcInbound)>,
     pub(super) next_seq: u64,
     pub(super) last_turn_response_seq: Option<u64>,
+    /// 当 `session/prompt` 成功响应先于迟到通知到达时，暂缓转发 `seq > anchor` 的入站帧，
+    /// 直至 `drain_inbound_on_turn_end()` 锚定栅栏后再放行（V50-633）。
+    pub(super) response_fence_seq: Option<u64>,
     pub(super) done: bool,
     pub(super) dead: bool,
     pub(super) overflowed: bool,
@@ -43,13 +46,22 @@ pub(super) fn spawn_inbound_forwarder(
             notified.as_mut().enable();
             let next = {
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                match q.items.pop_front() {
-                    Some((_, event)) => Some(event),
-                    None if q.done => {
-                        q.dead = true;
-                        break;
+                let fenced = matches!(
+                    (q.response_fence_seq, q.items.front()),
+                    (Some(anchor), Some((seq, ev)))
+                        if *seq > anchor && !matches!(ev, RpcInbound::Barrier(_) | RpcInbound::Closed { .. })
+                );
+                if fenced {
+                    None
+                } else {
+                    match q.items.pop_front() {
+                        Some((_, event)) => Some(event),
+                        None if q.done => {
+                            q.dead = true;
+                            break;
+                        }
+                        None => None,
                     }
-                    None => None,
                 }
             };
             if let Some(event) = next {
@@ -250,6 +262,7 @@ pub(super) fn dispatch_frame(
     pending: &PendingMap,
     redactor: Option<&SecretRedactor>,
     current_seq: u64,
+    queue: &Mutex<InboundQueueState>,
 ) -> Option<RpcInbound> {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         let id = msg.get("id").filter(|val| !val.is_null()).cloned();
@@ -285,7 +298,7 @@ pub(super) fn dispatch_frame(
             if is_parse_or_invalid && guard.len() == 1 {
                 let map = std::mem::take(&mut *guard);
                 drop(guard);
-                for (_, waiter) in map {
+                for (_, (waiter, _)) in map {
                     let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
                 }
             } else {
@@ -299,13 +312,19 @@ pub(super) fn dispatch_frame(
         return None;
     };
     let key = id_key(resp_id);
-    let waiter = pending
+    let (waiter, track_turn_fence) = pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
         let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
     } else if let Some(result) = msg.get("result") {
+        if track_turn_fence {
+            queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .response_fence_seq = Some(current_seq);
+        }
         let _ = waiter.send((Ok(result.clone()), current_seq));
     } else {
         let _ = waiter.send((

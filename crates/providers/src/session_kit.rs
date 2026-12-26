@@ -414,6 +414,13 @@ impl<T> Default for PendingMap<T> {
     }
 }
 
+/// `PendingMap::insert_if_unique` 的插入结果，区分成功插入、重复在途请求与状态拒收（V50-738）。
+pub(crate) enum PendingInsert {
+    Inserted(String),
+    Duplicate,
+    Rejected,
+}
+
 impl<T> PendingMap<T> {
     /// 持锁二次校验状态后插入，杜绝打断竞态下残留孤儿请求。
     pub(crate) async fn insert_if(&self, allow: impl FnOnce() -> bool, item: T) -> Option<String> {
@@ -424,6 +431,25 @@ impl<T> PendingMap<T> {
         let id = Uuid::new_v4().to_string();
         map.insert(id.clone(), item);
         Some(id)
+    }
+
+    /// 持锁校验活跃状态并对在途请求去重后插入，避免重复 `rpc_id` 产生多张审批/提问卡（V50-738）。
+    pub(crate) async fn insert_if_unique(
+        &self,
+        allow: impl FnOnce() -> bool,
+        mut is_duplicate: impl FnMut(&T) -> bool,
+        item: T,
+    ) -> PendingInsert {
+        let mut map = self.items.lock().await;
+        if !allow() {
+            return PendingInsert::Rejected;
+        }
+        if map.values().any(&mut is_duplicate) {
+            return PendingInsert::Duplicate;
+        }
+        let id = Uuid::new_v4().to_string();
+        map.insert(id.clone(), item);
+        PendingInsert::Inserted(id)
     }
 
     pub(crate) async fn take(&self, id: &str, missing_prefix: &str) -> Result<T, ProviderError> {
@@ -497,3 +523,25 @@ pub(crate) fn spawn_cancel_grace<S, Fut>(
 #[cfg(test)]
 #[path = "session_kit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod synergy_tests {
+    use super::{PendingInsert, PendingMap};
+
+    #[tokio::test]
+    async fn v50_738_insert_if_unique_deduplicates_in_flight() {
+        let map: PendingMap<u64> = PendingMap::default();
+        assert!(matches!(
+            map.insert_if_unique(|| true, |&v| v == 42, 42).await,
+            PendingInsert::Inserted(_)
+        ));
+        assert!(matches!(
+            map.insert_if_unique(|| true, |&v| v == 42, 42).await,
+            PendingInsert::Duplicate
+        ));
+        assert!(matches!(
+            map.insert_if_unique(|| false, |&v| v == 99, 99).await,
+            PendingInsert::Rejected
+        ));
+    }
+}

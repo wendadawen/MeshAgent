@@ -1,17 +1,14 @@
 //! 单轮 ACP 入站状态：按 `toolCallId` 聚合增量 `tool_call` / `tool_call_update` / `tool_call_content_chunk`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::map::{
-    is_forwarded_child_tool_update, map_session_update_with_state, map_tool_update,
-    normalize_tool_call_id,
-};
-use crate::json_util::str_field;
+use super::map::{is_forwarded_child_tool_update, map_session_update_with_state, map_tool_update};
+use crate::json_util::{normalize_tool_id, str_field};
 use crate::process::TOOL_PAYLOAD_GUARD_CHARS;
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
 use crate::stdio::jsonrpc::JsonRpcClient;
@@ -254,6 +251,8 @@ pub(super) struct ActivePrompt {
     pending_asks: HashMap<String, PendingAsk>,
     tools: HashMap<String, ToolCallAcc>,
     completed_tools: HashSet<String>,
+    next_anon_id: u64,
+    anon_started: VecDeque<String>,
 }
 
 impl ActivePrompt {
@@ -269,7 +268,34 @@ impl ActivePrompt {
             pending_asks: HashMap::new(),
             tools: HashMap::new(),
             completed_tools: HashSet::new(),
+            next_anon_id: 0,
+            anon_started: VecDeque::new(),
         }
+    }
+
+    fn resolve_start_id(&mut self, update: &Value) -> String {
+        normalize_tool_id(update.get("toolCallId")).unwrap_or_else(|| {
+            self.next_anon_id = self.next_anon_id.saturating_add(1);
+            let id = format!("acp-tool-{}", self.next_anon_id);
+            self.anon_started.push_back(id.clone());
+            id
+        })
+    }
+
+    fn resolve_update_id(&mut self, update: &Value, terminal: bool) -> Option<String> {
+        normalize_tool_id(update.get("toolCallId")).or_else(|| {
+            if terminal {
+                self.anon_started.pop_front()
+            } else {
+                self.anon_started.front().cloned()
+            }
+        })
+    }
+
+    fn with_call_id(value: &Value, id: &str) -> Value {
+        let mut obj = value.as_object().cloned().unwrap_or_default();
+        obj.insert("toolCallId".into(), Value::String(id.to_owned()));
+        Value::Object(obj)
     }
 
     pub(super) fn owns(&self, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
@@ -295,20 +321,21 @@ impl ActivePrompt {
         let session_update = str_field(update, "sessionUpdate");
         match session_update {
             Some("tool_call") => {
-                let id = normalize_tool_call_id(update);
+                let id = self.resolve_start_id(update);
                 if self.completed_tools.contains(&id) {
                     return;
                 }
-                let terminal = is_terminal_status(update);
+                let tagged_update = Self::with_call_id(update, &id);
+                let terminal = is_terminal_status(&tagged_update);
                 let (first, merged_update, merged) = {
                     let acc = self.tools.entry(id.clone()).or_default();
-                    acc.absorb_update_with_terminal(update, terminal);
+                    acc.absorb_update_with_terminal(&tagged_update, terminal);
                     let first = !acc.started_emitted;
                     acc.started_emitted = true;
                     (
                         first,
-                        acc.build_merged_update(update),
-                        acc.build_merged_params(params, update),
+                        acc.build_merged_update(&tagged_update),
+                        acc.build_merged_params(params, &tagged_update),
                     )
                 };
                 if first && !is_ask_question_tool(&merged_update) {
@@ -324,6 +351,7 @@ impl ActivePrompt {
                     self.completed_tools.insert(id.clone());
                     self.tools.remove(&id);
                     self.pending_asks.remove(&id);
+                    self.anon_started.retain(|x| x != &id);
                     for event in map_tool_update(&merged_update, true) {
                         self.forward(event);
                     }
@@ -333,21 +361,26 @@ impl ActivePrompt {
                 return;
             }
             Some("tool_call_content_chunk") => {
-                let id = normalize_tool_call_id(update);
+                let Some(id) = self.resolve_update_id(update, false) else {
+                    return;
+                };
                 if !self.completed_tools.contains(&id) {
                     self.tools.entry(id).or_default().absorb_chunk(update);
                 }
                 return;
             }
             Some("tool_call_update") => {
-                let id = normalize_tool_call_id(update);
                 let terminal = is_terminal_status(update);
+                let Some(id) = self.resolve_update_id(update, terminal) else {
+                    return;
+                };
+                let tagged_update = Self::with_call_id(update, &id);
                 if !terminal {
                     if !self.completed_tools.contains(&id) {
                         let merged_update = {
                             let acc = self.tools.entry(id.clone()).or_default();
-                            acc.absorb_update_with_terminal(update, false);
-                            acc.build_merged_update(update)
+                            acc.absorb_update_with_terminal(&tagged_update, false);
+                            acc.build_merged_update(&tagged_update)
                         };
                         if is_ask_question_tool(&merged_update) {
                             self.record_pending_ask(&id, &merged_update);
@@ -360,9 +393,9 @@ impl ActivePrompt {
                 }
                 let mut acc = self.tools.remove(&id).unwrap_or_default();
                 let already_started = acc.started_emitted;
-                acc.absorb_update_with_terminal(update, true);
+                acc.absorb_update_with_terminal(&tagged_update, true);
                 self.pending_asks.remove(&id);
-                let merged = acc.build_merged_params(params, update);
+                let merged = acc.build_merged_params(params, &tagged_update);
                 for event in map_session_update_with_state(&merged, already_started) {
                     self.forward(event);
                 }

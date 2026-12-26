@@ -202,6 +202,8 @@ pub(super) struct AcpState {
     pub warm_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
     pub session_owners: AtomicUsize,
+    /// 当前存活子进程 PID（无 Tokio runtime 普通线程 `Drop` 时用于同步强杀兜底，V50-243）。
+    pub live_pid: std::sync::atomic::AtomicU32,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub active_steer: Mutex<Option<SteerHandle>>,
 }
@@ -364,6 +366,8 @@ impl AcpState {
             guard.disarm();
             return Err(err);
         }
+        self.live_pid
+            .store(rpc.pid().unwrap_or(0), Ordering::SeqCst);
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
             .await?;
@@ -440,12 +444,18 @@ impl AcpState {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(self);
             handle.spawn(async move {
+                state.live_pid.store(0, Ordering::SeqCst);
                 state.conn.shutdown().await;
                 state.active_steer.lock().await.take();
                 state.active_prompt.lock().await.take();
                 let _ = state.approvals.drain().await;
                 let _ = state.questions.drain().await;
             });
+        } else {
+            let pid = self.live_pid.swap(0, Ordering::SeqCst);
+            if pid > 1 && pid <= i32::MAX as u32 {
+                mesh_execution::kill_process_group_now(pid);
+            }
         }
     }
 
@@ -521,6 +531,7 @@ impl AcpState {
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(0),
+            live_pid: std::sync::atomic::AtomicU32::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });

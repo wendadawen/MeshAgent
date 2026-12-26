@@ -5,6 +5,16 @@ pub(crate) fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
+/// 将工具调用 ID 归一为非碰撞字符串（区分字符串、数值与布尔；缺失/空白返回 `None`，V50-369）。
+pub(crate) fn normalize_tool_id(raw: Option<&Value>) -> Option<String> {
+    match raw {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::Number(n)) => Some(format!("num:{n}")),
+        Some(Value::Bool(b)) => Some(format!("bool:{b}")),
+        _ => None,
+    }
+}
+
 /// 工具结果兼容纯字符串和带 text 的内容块。
 pub(crate) fn text_part(item: &Value) -> Option<&str> {
     str_field(item, "text")

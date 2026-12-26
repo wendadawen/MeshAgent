@@ -97,6 +97,9 @@ pub(super) async fn pump_inbound(
                     |_, _, _| std::future::ready(()),
                 )
                 .await;
+                if owned {
+                    state.live_pid.store(0, Ordering::SeqCst);
+                }
                 // 仅排空并取消仍归属退出连接 `rpc` 的审批与提问，防止误撤新连接请求。
                 state.cancel_pending_approvals(Some(&rpc)).await;
                 cancel_pending_questions(&state, Some(&rpc)).await;

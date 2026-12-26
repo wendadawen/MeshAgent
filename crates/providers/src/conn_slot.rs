@@ -87,14 +87,17 @@ impl<T: LiveProcess> ConnSlot<T> {
             .cloned()
     }
 
-    /// 持槽锁原子核对连接存活且绑定指定活跃轮次 `turn_gen`，防 `warm_up()` 替换连接后把打断发错目标。
+    /// 持槽锁原子核对连接存活且可写并绑定指定活跃轮次 `turn_gen`，防 `warm_up()` 替换连接后把打断发错目标或对 `BrokenPipe` 通道误判存活（V50-101）。
     pub(crate) async fn get_alive_for_turn(
         &self,
         flags: &TurnFlags,
         turn_gen: u64,
     ) -> Option<Arc<T>> {
         let guard = self.inner.lock().await;
-        let conn = guard.conn.as_ref().filter(|conn| !conn.is_closed())?;
+        let conn = guard
+            .conn
+            .as_ref()
+            .filter(|conn| !conn.is_closed() && conn.is_writable())?;
         (flags.current_for_conn(guard.generation) == Some(turn_gen)).then(|| Arc::clone(conn))
     }
 
@@ -269,7 +272,7 @@ impl<T: LiveProcess> ConnSlot<T> {
     pub(crate) async fn process_status(&self) -> DriverProcessStatus {
         let guard = self.inner.lock().await;
         match guard.conn.as_ref() {
-            Some(live) if !live.is_closed() => DriverProcessStatus {
+            Some(live) if !live.is_closed() && live.is_writable() => DriverProcessStatus {
                 alive: true,
                 pid: live.pid(),
             },

@@ -13,7 +13,7 @@ use crate::codex::elicitation::{
     parse_permissions_request, reply_for_cancel, reply_for_decision,
 };
 use crate::codex::map::{ParsedCodexApproval, parse_approval_request, parse_user_question};
-use crate::session_kit::{ConnClosed, on_conn_closed};
+use crate::session_kit::{ConnClosed, PendingInsert, on_conn_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::traits::DriverEvent;
 
@@ -80,6 +80,9 @@ pub(super) async fn pump_inbound(
                     },
                 )
                 .await;
+                if owned {
+                    state.live_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
                 let pending = state.take_pending(Some(&rpc)).await;
                 CodexState::reply_cancelled(pending).await;
                 if !owned {
@@ -104,10 +107,11 @@ pub(super) async fn handle_server_request(
     if method == "item/tool/requestUserInput"
         && let Some(q) = parse_user_question(params)
     {
-        let Some(question_id) = state
+        let question_id = match state
             .questions
-            .insert_if(
+            .insert_if_unique(
                 active,
+                |existing| Arc::ptr_eq(&existing.rpc, rpc) && existing.rpc_id == rpc_id,
                 PendingQuestion {
                     rpc: Arc::clone(rpc),
                     rpc_id: rpc_id.clone(),
@@ -115,9 +119,13 @@ pub(super) async fn handle_server_request(
                 },
             )
             .await
-        else {
-            let _ = rpc.reply_ok(rpc_id, json!({"answers": {}})).await;
-            return;
+        {
+            PendingInsert::Inserted(id) => id,
+            PendingInsert::Duplicate => return,
+            PendingInsert::Rejected => {
+                let _ = rpc.reply_ok(rpc_id, json!({"answers": {}})).await;
+                return;
+            }
         };
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
@@ -178,10 +186,11 @@ async fn dispatch_approval(
         return;
     }
     let cancel_reply = reply_for_cancel(&kind);
-    let Some(approval_id) = state
+    let approval_id = match state
         .approvals
-        .insert_if(
+        .insert_if_unique(
             active,
+            |existing| Arc::ptr_eq(&existing.rpc, rpc) && existing.rpc_id == rpc_id,
             PendingApproval {
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
@@ -189,9 +198,13 @@ async fn dispatch_approval(
             },
         )
         .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
-        return;
+    {
+        PendingInsert::Inserted(id) => id,
+        PendingInsert::Duplicate => return,
+        PendingInsert::Rejected => {
+            let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
+            return;
+        }
     };
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,

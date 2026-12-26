@@ -286,3 +286,48 @@ fn v50_646_088_649_989_codex_quota_guards() {
     assert_eq!(merged.buckets[0].window_duration_mins, Some(300));
     assert!(merged.buckets[0].resets_at.is_some());
 }
+
+#[test]
+fn v50_367_369_image_limit_and_non_colliding_tool_ids() {
+    use crate::codex::map::build_turn_input;
+    use crate::codex::tools::map_tool_started;
+    use crate::traits::TurnInput;
+    use mesh_protocol::ImageAttachment;
+
+    // V50-367: Codex 图片附件上限与 Claude 对齐（16 张）且拦截 SVG/CRLF。
+    let mut images = vec![ImageAttachment {
+        name: "bad.svg".into(),
+        mime_type: "image/svg+xml".into(),
+        data_base64: "AAAA".into(),
+    }];
+    for i in 0..20 {
+        images.push(ImageAttachment {
+            name: format!("ok-{i}.png"),
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+        });
+    }
+    let input = build_turn_input(&TurnInput {
+        text: "hi".into(),
+        images,
+    });
+    let arr = input.as_array().expect("input array");
+    assert_eq!(arr.len(), 1 + crate::claude::MAX_IMAGE_ATTACHMENTS);
+
+    // V50-369: 数值与字符串/缺失工具 ID 互不碰撞。
+    let extract_id = |item: serde_json::Value| {
+        map_tool_started(&json!({ "item": item }))
+            .into_iter()
+            .find_map(|ev| match ev {
+                DriverEvent::ToolStarted { call_id, .. } => Some(call_id),
+                _ => None,
+            })
+            .expect("call_id")
+    };
+    let s1 = extract_id(json!({ "type": "commandExecution", "id": "1", "command": "ls" }));
+    let n1 = extract_id(json!({ "type": "commandExecution", "id": 1, "command": "ls" }));
+    let a1 = extract_id(json!({ "type": "commandExecution", "command": "ls" }));
+    let a2 = extract_id(json!({ "type": "commandExecution", "id": "   ", "command": "ls" }));
+    assert_ne!(s1, n1);
+    assert_ne!(a1, a2);
+}

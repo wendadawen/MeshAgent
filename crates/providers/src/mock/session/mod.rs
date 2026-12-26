@@ -164,13 +164,27 @@ impl DriverSession for MockSession {
     async fn set_model(
         &self,
         model: &str,
-        _effort: Option<&str>,
+        effort: Option<&str>,
         _fast: bool,
         _thinking: bool,
-        _context_tier: Option<&str>,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         if self.shared.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
+        }
+        if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty())
+            && !matches!(tier.to_ascii_lowercase().as_str(), "200k" | "1m")
+        {
+            return Err(ProviderError::InvalidInput(format!(
+                "未知的 Mock context_tier 参数值: {tier}"
+            )));
+        }
+        if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty())
+            && !matches!(eff.to_ascii_lowercase().as_str(), "low" | "medium" | "high")
+        {
+            return Err(ProviderError::InvalidInput(format!(
+                "非法的 Mock effort 参数值: {eff}"
+            )));
         }
         *self.shared.model.lock().await = model.to_string();
         Ok(())
