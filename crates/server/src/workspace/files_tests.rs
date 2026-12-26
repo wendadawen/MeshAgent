@@ -349,3 +349,49 @@ async fn list_files_and_list_dirs_unconditionally_filter_hub_internals_under_roo
     }
     Ok(())
 }
+
+#[test]
+fn ensure_safe_rel_path_blocks_windows_and_backslash_traversals_on_all_platforms() {
+    for bad in [
+        r"..\secret",
+        r"a\..\b",
+        "C:foo",
+        r"C:\Windows\win.ini",
+        r"\\server\share\secret",
+        "/etc/passwd",
+        "a\0b",
+    ] {
+        assert!(
+            ensure_safe_rel_path(bad).is_err(),
+            "跨平台必须拒绝非法相对路径: {bad}"
+        );
+    }
+    assert!(ensure_safe_rel_path("src/main.rs").is_ok());
+    assert!(ensure_safe_rel_path("./src/main.rs").is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_files_hides_sensitive_hardlinks_and_rejects_nul_list_dirs()
+-> Result<(), WorkspaceError> {
+    let base = TestDir::new("files-hl-nul");
+    let data = base.path().join("hub-data");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(data.join("secrets")).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::create_dir_all(&ws).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    let secret = data.join("secrets/noise.key");
+    std::fs::write(&secret, "SECRET_KEY_BYTES").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::hard_link(&secret, ws.join("decoy.txt"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(ws.join("normal.txt"), "ok").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    let fs = LocalFileSystem::with_data_dir(data);
+    let entries = fs.list_files(&ws, None).await?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "normal.txt");
+    assert!(matches!(
+        fs.list_dirs(Some("/tmp/a\0b")).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    Ok(())
+}

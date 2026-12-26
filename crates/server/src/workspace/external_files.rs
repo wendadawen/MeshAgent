@@ -6,8 +6,16 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::fs_util::{apply_no_follow, same_file_identity};
+use crate::fs_util::same_file_identity;
 use crate::workspace::traits::WorkspaceError;
+
+#[path = "external_path_norm.rs"]
+mod path_norm;
+pub(in crate::workspace) use path_norm::apply_no_follow_nonblock;
+pub(in crate::workspace) use path_norm::path_starts_with_safe;
+pub use path_norm::{is_absolute_path_str, normalize_display_path, strip_verbatim_prefix};
+#[cfg(test)]
+use path_norm::{lexical_normalize_for_policy, path_starts_with_mode};
 
 /// 硬链接敏感 inode 扫描单次遍历上限（超出后按 fail-closed 拦截，避免深层目录放大延迟或漏检）。
 const MAX_SENSITIVE_INODE_SCAN: usize = 20_000;
@@ -20,41 +28,6 @@ const SENSITIVE_SUBDIRS: &[&str] = &[
     "browser-output",
     "browser-profile",
 ];
-
-/// 判断请求路径是否为宿主机绝对路径（含 Windows `\\?\` 前缀）或 `~/` 主目录路径。
-pub fn is_absolute_path_str(s: &str) -> bool {
-    if s.starts_with('/') || s.starts_with('\\') || s.starts_with("~/") || s.starts_with("~\\") {
-        return true;
-    }
-    let clean = strip_verbatim_prefix(s);
-    let bytes = clean.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
-/// 剥离 Windows 扩展长度前缀（`\\?\UNC\`、`//?/UNC/`、`\\?\`、`//?/`），保留原始分隔符。
-pub fn strip_verbatim_prefix(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(unc) = raw.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
-    } else if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
-    }
-}
-
-/// 将宿主机路径统一转换为 `/` 分隔并剥离 Windows `\\?\` / `//?/` 扩展长度前缀。
-pub fn normalize_display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    strip_verbatim_prefix(&raw)
-}
 
 /// 展开 `~` / `~/` 前缀为宿主机用户主目录。
 pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
@@ -78,87 +51,8 @@ fn join_slash_segments(base: &Path, rel: &str) -> PathBuf {
         .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
 }
 
-/// 词法归一化路径：剥离扩展长度前缀并折叠 `.`、多余分隔符与 `..`（绝不触碰文件系统）；
-/// Windows 模式下额外剥离每段 NTFS ADS（如 `::$DATA`）以及尾随 `.` 与 ASCII 空格（如 `browser-profile.`、`.. `）。
-fn lexical_normalize_for_policy(path: &Path, strip_win_trailing: bool) -> PathBuf {
-    let stripped = strip_verbatim_prefix(&path.to_string_lossy());
-    let source = if strip_win_trailing {
-        stripped.replace('\\', "/")
-    } else {
-        stripped
-    };
-    let mut out = PathBuf::new();
-    let mut has_root = false;
-    let mut normal_depth = 0usize;
-    let pop_parent = |out: &mut PathBuf, normal_depth: &mut usize, has_root: bool| {
-        if *normal_depth > 0 {
-            out.pop();
-            *normal_depth -= 1;
-        } else if !has_root {
-            out.push("..");
-        }
-    };
-    for comp in Path::new(&source).components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                has_root = true;
-                out.push(comp.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => pop_parent(&mut out, &mut normal_depth, has_root),
-            Component::Normal(seg) => {
-                if strip_win_trailing && let Some(s) = seg.to_str() {
-                    let is_drive = out.as_os_str().is_empty()
-                        && s.len() == 2
-                        && s.as_bytes()[0].is_ascii_alphabetic()
-                        && s.as_bytes()[1] == b':';
-                    if !is_drive {
-                        let base = s.split(':').next().unwrap_or(s);
-                        let no_space = base.trim_end_matches(' ');
-                        if no_space == "." {
-                            continue;
-                        }
-                        if no_space == ".." {
-                            pop_parent(&mut out, &mut normal_depth, has_root);
-                            continue;
-                        }
-                        let trimmed = no_space.trim_end_matches(['.', ' ']);
-                        if !trimmed.is_empty() {
-                            out.push(trimmed);
-                            normal_depth += 1;
-                            continue;
-                        }
-                    }
-                }
-                out.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
 pub(in crate::workspace) fn lexical_normalize(path: &Path) -> PathBuf {
-    lexical_normalize_for_policy(path, cfg!(windows))
-}
-
-/// 跨大小写不敏感文件系统（macOS/Windows）安全的路径前缀判断。
-pub(in crate::workspace) fn path_starts_with_safe(path: &Path, prefix: &Path) -> bool {
-    let p = normalize_display_path(path);
-    let pre = normalize_display_path(prefix);
-    let pre = pre.trim_end_matches('/');
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
-        let pl = p.to_ascii_lowercase();
-        let prel = pre.to_ascii_lowercase();
-        pl == prel || pl.starts_with(&format!("{prel}/"))
-    } else {
-        p == pre || p.starts_with(&format!("{pre}/"))
-    }
+    path_norm::lexical_normalize_for_policy(path, cfg!(windows))
 }
 
 fn is_workspace_segment(name: &std::ffi::OsStr) -> bool {
@@ -288,7 +182,7 @@ impl PathPolicy {
         let plan = self.inspect_confined_regular_file(canon_root, rel)?;
         let mut options = OpenOptions::new();
         options.read(true);
-        apply_no_follow(&mut options);
+        apply_no_follow_nonblock(&mut options);
         let file = options.open(&plan.abs)?;
         let after = file.metadata()?;
         if !after.is_file() || !same_file_identity(&plan.before, &after) {
@@ -423,34 +317,34 @@ fn matches_sensitive_inode_under(
     if !seen_dirs.insert((root_meta.dev(), root_meta.ino())) {
         return false;
     }
+    let mut stack = Vec::new();
     let Ok(root_entries) = fs::read_dir(data_root) else {
         return true;
     };
     for entry in root_entries {
         let Ok(entry) = entry else { return true };
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && is_hub_internal_under(&path, data_root)
-            && (meta.dev(), meta.ino()) == target
-        {
-            return true;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
         }
-    }
-
-    let mut stack = Vec::new();
-    for sub in SENSITIVE_SUBDIRS {
-        let dir = data_root.join(sub);
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => stack.push(dir),
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return true,
+        if meta.is_file() {
+            if is_hub_internal_under(&path, data_root) && (meta.dev(), meta.ino()) == target {
+                return true;
+            }
+        } else if meta.is_dir() {
+            // `sessions` 目录单独处理以跳过用户工作区 `sessions/<sid>/workspace`；
+            // 其余子目录（含 `backups/`、`archive/` 与 `SENSITIVE_SUBDIRS`）统一入栈扫描，与 `is_hub_internal_under` 保持单一真源。
+            if entry.file_name().eq_ignore_ascii_case("sessions") {
+                if collect_sensitive_session_entries(&path, target, &mut stack) {
+                    return true;
+                }
+            } else {
+                stack.push(path);
+            }
         }
-    }
-    if collect_sensitive_session_entries(&data_root.join("sessions"), target, &mut stack) {
-        return true;
     }
 
     stack.reverse();
@@ -474,7 +368,10 @@ fn matches_sensitive_inode_under(
             if let Ok(meta) = fs::symlink_metadata(&path)
                 && !meta.file_type().is_symlink()
             {
-                if meta.is_file() && (meta.dev(), meta.ino()) == target {
+                if meta.is_file()
+                    && (meta.dev(), meta.ino()) == target
+                    && is_hub_internal_under(&path, data_root)
+                {
                     return true;
                 } else if meta.is_dir() {
                     stack.push(path);

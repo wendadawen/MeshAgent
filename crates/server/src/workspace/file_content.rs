@@ -76,7 +76,9 @@ fn decode_text_preview(mut buf: Vec<u8>, read_limit: usize, size: u64) -> (Strin
         return (String::new(), false, true);
     }
     let slice = if truncated {
-        trim_incomplete_utf8_tail(&buf)
+        let trimmed = trim_incomplete_utf8_tail(&buf);
+        // 若截断落在 CRLF 中间，回退末尾孤立 `\r` 避免正文尾部残缺换行。
+        trimmed.strip_suffix(b"\r").unwrap_or(trimmed)
     } else {
         &buf
     };
@@ -88,8 +90,7 @@ fn decode_text_preview(mut buf: Vec<u8>, read_limit: usize, size: u64) -> (Strin
 }
 
 pub(super) fn is_probably_binary(bytes: &[u8]) -> bool {
-    let sample = &bytes[..bytes.len().min(8192)];
-    sample.contains(&0)
+    bytes.contains(&0)
 }
 
 fn file_revision(meta: &Metadata) -> String {
@@ -135,7 +136,7 @@ fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), Work
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    crate::fs_util::apply_no_follow(&mut options);
+    super::external_files::apply_no_follow_nonblock(&mut options);
     let file = options.open(path).map_err(io_error)?;
     let after = file.metadata().map_err(io_error)?;
     if !after.is_file() {
@@ -211,6 +212,8 @@ pub(super) async fn read_file_content(
 ) -> Result<FileContent, WorkspaceError> {
     let (mut file, meta) = open_regular_file(target).await?;
     let size = meta.len();
+    let revision = file_revision(&meta);
+    let changed = || WorkspaceError::Io("预览期间文件已变化，请刷新".into());
     let preview_mime = preview_mime_for_path(target);
     if let Some(mime) = preview_mime
         && mime != "image/svg+xml"
@@ -222,8 +225,11 @@ pub(super) async fn read_file_content(
                 .read_to_end(&mut raw)
                 .await
                 .map_err(io_error)?;
-            if raw.len() as u64 > MAX_BINARY_PREVIEW_BYTES {
-                return Err(WorkspaceError::Io("预览期间文件已变化，请刷新".into()));
+            if raw.len() as u64 > MAX_BINARY_PREVIEW_BYTES
+                || raw.len() as u64 != size
+                || file_revision(&file.metadata().await.map_err(io_error)?) != revision
+            {
+                return Err(changed());
             }
             return Ok(FileContent {
                 path: display_path_str,
@@ -259,6 +265,13 @@ pub(super) async fn read_file_content(
         .read_to_end(&mut buf)
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    // 复核文件版本与实际读取长度，防止并发截断/改写返回自相矛盾的 size/truncated/content。
+    let expected_len = size.min((read_limit + 1) as u64);
+    if buf.len() as u64 != expected_len
+        || file_revision(&file.metadata().await.map_err(io_error)?) != revision
+    {
+        return Err(changed());
+    }
 
     let (content, truncated, binary) = decode_text_preview(buf, read_limit, size);
     if binary {
@@ -308,5 +321,19 @@ mod tests {
             );
             assert!(text.starts_with(&decoded));
         }
+    }
+
+    #[test]
+    fn binary_detection_scans_past_8k_and_crlf_truncation_trims_lone_cr() {
+        let mut buf = vec![b'a'; 9000];
+        buf[8500] = 0;
+        assert!(is_probably_binary(&buf));
+        let (_, _, binary) = decode_text_preview(buf, MAX_CODE_READ_BYTES, 9000);
+        assert!(binary);
+
+        let crlf = b"abc\r\ndef".to_vec();
+        let (decoded, truncated, binary) = decode_text_preview(crlf, 4, 8);
+        assert!(truncated && !binary);
+        assert_eq!(decoded, "abc");
     }
 }

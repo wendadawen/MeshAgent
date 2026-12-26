@@ -44,11 +44,32 @@ pub(crate) fn to_slash_path(path: &Path) -> Option<String> {
     )
 }
 
-/// 校验工作区相对路径安全性：仅拒绝空路径、NUL 字节及越界/绝对路径段（`..`、根路径、盘符前缀）。
+/// 单次目录列表返回的最大条目数（避免超大目录全量加载序列化并灌入 `git check-ignore --stdin`）。
+const MAX_LIST_ENTRIES: usize = 2_000;
+
+fn map_fs_io_err(err: std::io::Error) -> WorkspaceError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
+    } else {
+        WorkspaceError::Io(err.to_string())
+    }
+}
+
+/// 校验工作区相对路径安全性：跨平台拒绝空路径、NUL 字节、前导 `/` 或 `\`、Windows 盘符（含 `C:foo`）与 `..` 穿越段。
 pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     if path.is_empty() || path.contains('\0') {
         return Err(WorkspaceError::InvalidPath(format!(
             "无效的文件路径: {path}"
+        )));
+    }
+    let bytes = path.as_bytes();
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "禁止越界访问路径: {path}"
         )));
     }
     for comp in Path::new(path).components() {
@@ -174,6 +195,9 @@ impl LocalFileSystem {
 
     /// 列出指定路径下的子目录（`path` 为空时默认用户主目录），无条件拦截受保护敏感目录与软链。
     pub async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
+        if path.is_some_and(|p| p.contains('\0')) {
+            return Err(WorkspaceError::InvalidPath("目录路径包含非法空字符".into()));
+        }
         let raw = match path.filter(|s| !s.is_empty()) {
             Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
                 external_files::expand_tilde_path(value)?
@@ -192,7 +216,7 @@ impl LocalFileSystem {
             .map_err(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => WorkspaceError::NotFound(display_path(&raw)),
                 std::io::ErrorKind::PermissionDenied => {
-                    WorkspaceError::InvalidPath(format!("无权访问路径: {}", display_path(&raw)))
+                    WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
                 }
                 _ => WorkspaceError::Io(err.to_string()),
             })?;
@@ -201,9 +225,7 @@ impl LocalFileSystem {
                 "受保护的敏感凭据路径".into(),
             ));
         }
-        let meta = tokio::fs::metadata(&current)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let meta = tokio::fs::metadata(&current).await.map_err(map_fs_io_err)?;
         if !meta.is_dir() {
             return Err(WorkspaceError::InvalidPath(format!(
                 "路径不是目录: {}",
@@ -214,15 +236,10 @@ impl LocalFileSystem {
         if current.to_str().is_none() {
             return Err(WorkspaceError::InvalidPath("目录路径不是 UTF-8".into()));
         }
-        let mut reader = tokio::fs::read_dir(&current)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let mut reader = tokio::fs::read_dir(&current).await.map_err(map_fs_io_err)?;
         let mut entries = Vec::new();
         loop {
-            let next = reader
-                .next_entry()
-                .await
-                .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+            let next = reader.next_entry().await.map_err(map_fs_io_err)?;
             let Some(entry) = next else {
                 break;
             };
@@ -277,21 +294,21 @@ impl LocalFileSystem {
         let policy = self.load_path_policy().await?;
         let (canon_root, target, visited_ancestors) =
             resolve_browse_path_with_policy(root, rel_path, &policy).await?;
-        let meta = tokio::fs::metadata(&target)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let meta = tokio::fs::metadata(&target).await.map_err(map_fs_io_err)?;
         if !meta.is_dir() {
             return Err(WorkspaceError::InvalidPath("目标不是目录".into()));
         }
-        let mut reader = tokio::fs::read_dir(&target)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let mut reader = tokio::fs::read_dir(&target).await.map_err(map_fs_io_err)?;
         let mut entries = Vec::new();
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?
-        {
+        while let Some(entry) = reader.next_entry().await.map_err(map_fs_io_err)? {
+            if entries.len() >= MAX_LIST_ENTRIES {
+                tracing::warn!(
+                    dir = %display_path(&target),
+                    limit = MAX_LIST_ENTRIES,
+                    "目录条目数达到单次列表上限，已截断返回"
+                );
+                break;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -324,6 +341,10 @@ impl LocalFileSystem {
             } else {
                 sym_meta
             };
+            // 同步拦截指向 Hub 敏感文件的硬链接，避免暴露其存在与精确大小。
+            if child_meta.is_file() && policy.is_sensitive_inode(&child_meta) {
+                continue;
+            }
             // 展示路径保留用户访问的软链别名，实际读取和越界检查使用规范路径。
             let logical = Path::new(rel_path.unwrap_or_default()).join(&name);
             let Some(rel) = to_slash_path(&logical) else {

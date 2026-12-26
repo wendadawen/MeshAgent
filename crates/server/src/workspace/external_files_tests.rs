@@ -151,3 +151,85 @@ fn windows_trailing_dots_and_spaces_cannot_bypass_hub_internal_policy() {
     );
     assert!(!is_hub_internal_under(&allowed, &data_root));
 }
+
+#[test]
+fn strips_case_insensitive_unc_and_device_prefixes_and_drive_relative() {
+    assert_eq!(
+        strip_verbatim_prefix(r"\\?\unc\srv\share\a"),
+        r"\\srv\share\a"
+    );
+    assert_eq!(
+        strip_verbatim_prefix("//?/unc/srv/share/a"),
+        "//srv/share/a"
+    );
+    assert_eq!(
+        strip_verbatim_prefix(r"\\.\C:\mesh-data\secrets"),
+        r"C:\mesh-data\secrets"
+    );
+    assert_eq!(
+        strip_verbatim_prefix("//./C:/mesh-data/secrets"),
+        "C:/mesh-data/secrets"
+    );
+    assert_eq!(
+        strip_verbatim_prefix(r"\\.\UNC\srv\share\a"),
+        r"\\srv\share\a"
+    );
+    assert!(is_absolute_path_str("C:foo"));
+    let norm = lexical_normalize_for_policy(Path::new(r"C:secrets\hub.key"), true);
+    assert_eq!(norm, PathBuf::from("C:/secrets/hub.key"));
+}
+
+#[test]
+fn path_starts_with_mode_folds_unicode_case_and_nfd_nfc() {
+    assert!(path_starts_with_mode(
+        Path::new("/tmp/CAFÉ/secrets/hub.key"),
+        Path::new("/tmp/café"),
+        true,
+    ));
+    assert!(path_starts_with_mode(
+        Path::new("/tmp/cafe\u{0301}/secrets/hub.key"),
+        Path::new("/tmp/café"),
+        true,
+    ));
+    assert!(path_starts_with_mode(
+        Path::new("/tmp/café/secrets/hub.key"),
+        Path::new("/tmp/CAFE\u{0301}"),
+        true,
+    ));
+    assert!(!path_starts_with_mode(
+        Path::new("/tmp/cafe\u{0301}/x"),
+        Path::new("/tmp/café"),
+        false,
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn sensitive_inode_scan_catches_backups_and_archive_subdirs() {
+    let tmp = crate::workspace::test_support::TestDir::new("ext-inode-backups");
+    let data = tmp.path().join("hub-data");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(data.join("backups")).unwrap();
+    std::fs::create_dir_all(data.join("archive")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = data.join("backups/mesh.db");
+    let key = data.join("archive/node.key");
+    std::fs::write(&db, "SQLITE").unwrap();
+    std::fs::write(&key, "KEY").unwrap();
+    std::fs::hard_link(&db, ws.join("b.txt")).unwrap();
+    std::fs::hard_link(&key, ws.join("k.txt")).unwrap();
+    let policy = PathPolicy::new(&data);
+    assert!(policy.is_sensitive_file(&ws.join("b.txt")));
+    assert!(policy.is_sensitive_file(&ws.join("k.txt")));
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    assert!(
+        policy
+            .open_confined_regular_file(&canon_ws, "b.txt")
+            .is_err()
+    );
+    assert!(
+        policy
+            .open_confined_regular_file(&canon_ws, "k.txt")
+            .is_err()
+    );
+}

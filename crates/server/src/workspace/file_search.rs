@@ -10,10 +10,15 @@ use super::file_content::is_probably_binary;
 use super::files::to_slash_path;
 use super::git::{repo_relative_prefix_async, resolve_repo_root_with_timeout, run_git_io};
 
+#[path = "file_search_glob.rs"]
+mod glob;
+use glob::glob_match;
+
 pub(super) const MAX_SEARCH_MATCHES: usize = 120;
 pub(super) const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_WALK_FILES: usize = 6_000;
-const MAX_WALK_ENTRIES: usize = 24_000;
+const MAX_NON_GIT_CANDIDATES: usize = 32_000;
+const MAX_WALK_ENTRIES: usize = 64_000;
 const MAX_PREVIEW_CHARS: usize = 200;
 const GIT_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -161,7 +166,7 @@ impl SimpleIgnore {
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        crate::fs_util::apply_no_follow(&mut options);
+        external_files::apply_no_follow_nonblock(&mut options);
         let Ok(file) = options.open(&path) else {
             return self.clone();
         };
@@ -248,35 +253,6 @@ impl SimpleIgnore {
     }
 }
 
-/// 支持 `*` 与 `?` 的轻量通配符匹配。
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_p: Option<usize> = None;
-    let mut star_t = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 /// 统一执行 `.gitignore` 感知的文件名模糊快搜 + 正文检索。
 pub(super) async fn search_workspace(
     canon_root: PathBuf,
@@ -348,7 +324,7 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
     let mut stack = vec![(root.to_path_buf(), SimpleIgnore::default())];
     let mut remaining = MAX_WALK_ENTRIES;
     while let Some((dir, parent_ignore)) = stack.pop() {
-        if out.len() >= MAX_WALK_FILES || remaining == 0 {
+        if out.len() >= MAX_NON_GIT_CANDIDATES || remaining == 0 {
             break;
         }
         let ignore = parent_ignore.with_dir(root, &dir);
@@ -362,7 +338,7 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
             .collect();
         children.sort();
         for path in children {
-            if out.len() >= MAX_WALK_FILES {
+            if out.len() >= MAX_NON_GIT_CANDIDATES {
                 break;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {

@@ -200,3 +200,30 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn glob_match_supports_char_classes_and_fast_rule_matching() {
+    use super::{IgnoreRule, SimpleIgnore, glob};
+    assert!(glob::glob_match("file_[0-9].txt", "file_5.txt"));
+    assert!(!glob::glob_match("file_[0-9].txt", "file_a.txt"));
+    assert!(glob::glob_match("file_[!0-9].txt", "file_a.txt"));
+    assert!(glob::glob_match("*.log", "app.log"));
+    assert!(glob::glob_match("temp_*", "temp_123"));
+    assert!(glob::glob_match("中文_[a-z].txt", "中文_k.txt"));
+    let mut ignore = SimpleIgnore::default();
+    for i in 0..400 {
+        ignore.rules.push(IgnoreRule {
+            base_rel: String::new(),
+            negated: false,
+            dir_only: false,
+            anchored: false,
+            pattern: format!("rule_{i}_*.tmp"),
+        });
+    }
+    let start = std::time::Instant::now();
+    for i in 0..400 {
+        let name = format!("file_{i}.rs");
+        assert!(!ignore.is_ignored(&name, &name, false));
+    }
+    assert!(start.elapsed() < std::time::Duration::from_millis(200));
+}
