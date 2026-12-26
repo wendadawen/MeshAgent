@@ -255,3 +255,63 @@ async fn drain_inbound_on_turn_end_rejects_overflow_and_dead_consumer_fast() {
     assert!(detail.contains("积压超限"), "got: {detail}");
     assert!(detail.contains("upstream burst stderr"), "got: {detail}");
 }
+
+#[tokio::test]
+async fn matches_integral_float_id_fails_id_null_error_and_rejects_malformed_frames() {
+    let (rpc, _inbound, mut peer) = duplex_rpc(4096);
+
+    // 1) 浮点整型 id (e.g. 1.0) 须命中 pending 等待者。
+    let call1 = tokio::spawn({
+        let rpc = Arc::clone(&rpc);
+        async move {
+            rpc.call("ping", json!({}), Some(Duration::from_secs(2)))
+                .await
+        }
+    });
+    let req1 = peer.recv().await;
+    let id1 = req1["id"].as_u64().expect("u64 id") as f64;
+    peer.send(&json!({"jsonrpc": "2.0", "id": id1, "result": {"ok": 1}}))
+        .await;
+    assert_eq!(call1.await.expect("join").expect("ok")["ok"], 1);
+
+    // 2) 非字符串 method 撞在途 id 不得误判为 Ok(null)；随后缺 result 且缺 error 必须报错。
+    let call2 = tokio::spawn({
+        let rpc = Arc::clone(&rpc);
+        async move {
+            rpc.call("bad", json!({}), Some(Duration::from_secs(2)))
+                .await
+        }
+    });
+    let req2 = peer.recv().await;
+    peer.send(&json!({"jsonrpc": "2.0", "id": req2["id"], "method": 123}))
+        .await;
+    peer.send(&json!({"jsonrpc": "2.0", "id": req2["id"]}))
+        .await;
+    let err2 = call2
+        .await
+        .expect("join")
+        .expect_err("缺 result/error 必须失败");
+    assert!(err2.to_string().contains("缺少 result 和 error"));
+
+    // 3) JSON-RPC 2.0 id: null 错误帧必须失败在途请求而非永久挂死。
+    let call3 = tokio::spawn({
+        let rpc = Arc::clone(&rpc);
+        async move {
+            rpc.call("parse", json!({}), Some(Duration::from_secs(2)))
+                .await
+        }
+    });
+    let _req3 = peer.recv().await;
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32700, "message": "Parse error" }
+    }))
+    .await;
+    let err3 = call3
+        .await
+        .expect("join")
+        .expect_err("id:null 错误必须失败");
+    assert!(err3.to_string().contains("Parse error"));
+    rpc.shutdown().await;
+}

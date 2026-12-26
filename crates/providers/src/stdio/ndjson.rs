@@ -8,16 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::debug;
 
+pub(crate) use super::ndjson_io::read_stderr_snapshot;
+use super::ndjson_io::{
+    LineRead, STDERR_DRAIN, append_stderr_bytes, collect_stderr, read_bounded_line,
+};
 use crate::process::spawn_piped;
 use crate::traits::ProviderError;
 
-const STDERR_DRAIN: Duration = Duration::from_millis(100);
-const STDERR_CAP: usize = 8 * 1024;
 /// 单行 NDJSON 上限（16 MiB），防止恶意或异常超长输出撑爆内存。
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const OVERSIZED_LINE_REASON: &str = "NDJSON 单行超过 16 MiB 上限，已主动断开通道";
@@ -93,6 +95,7 @@ pub(crate) struct NdjsonChannel {
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_done: watch::Receiver<bool>,
     closed: Arc<AtomicBool>,
+    writer_dead: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     write_timeout: Duration,
     broken_pipe_grace: Duration,
@@ -175,17 +178,27 @@ impl NdjsonChannel {
     {
         let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
         let closed = Arc::new(AtomicBool::new(false));
+        let writer_dead = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(Mutex::new(Vec::new()));
+        let oversized_flag = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let (drained, stderr_done) = watch::channel(false);
         let stderr_oversize = Arc::clone(&stderr);
-        let stderr_task =
-            stderr_pipe.map(|pipe| tokio::spawn(collect_stderr(pipe, Arc::clone(&stderr))));
+        let stderr_oversize_flag = Arc::clone(&oversized_flag);
+        let reader_oversize_flag = Arc::clone(&oversized_flag);
+        let stderr_task = stderr_pipe.map(|pipe| {
+            tokio::spawn(collect_stderr(
+                pipe,
+                Arc::clone(&stderr),
+                stderr_oversize_flag,
+            ))
+        });
 
         let pid = child.as_ref().and_then(Child::id);
         let child_slot = Arc::new(Mutex::new(child));
         let closed_reader = Arc::clone(&closed);
+        let shutdown_tx_reader = shutdown_tx.clone();
         let child_reaper = Arc::clone(&child_slot);
         let turn = Arc::new(Mutex::new(None));
         let reader_turn = Arc::clone(&turn);
@@ -209,8 +222,12 @@ impl NdjsonChannel {
                 match read {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Oversized) => {
+                        reader_oversize_flag.store(true, Ordering::SeqCst);
                         append_stderr_bytes(&stderr_oversize, OVERSIZED_LINE_REASON.as_bytes())
                             .await;
+                        // 立即置关闭并广播 shutdown_tx，避免在途 send() 傻等 write_timeout。
+                        closed_reader.store(true, Ordering::SeqCst);
+                        let _ = shutdown_tx_reader.send(true);
                         tracing::warn!(
                             "NDJSON 单行超过 {MAX_LINE_BYTES} 字节上限，断开通道防协议永久挂起"
                         );
@@ -219,7 +236,7 @@ impl NdjsonChannel {
                     Ok(LineRead::Line) => {}
                 }
                 let line = String::from_utf8_lossy(&raw);
-                let trimmed = line.trim();
+                let trimmed = line.trim_start_matches('\u{feff}').trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -243,6 +260,7 @@ impl NdjsonChannel {
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
+            let _ = shutdown_tx_reader.send(true);
             drop(buf_reader);
             // 主动关闭时先关闭 tx 送达完成信号；任何退出路径（含接收端提前丢弃）均须回收子进程并等待 stderr 排空。
             let mut tx = Some(tx);
@@ -267,6 +285,7 @@ impl NdjsonChannel {
             stderr,
             stderr_done,
             closed,
+            writer_dead,
             shutdown_tx,
             write_timeout,
             broken_pipe_grace: BROKEN_PIPE_DRAIN_GRACE,
@@ -387,6 +406,7 @@ impl NdjsonChannel {
         };
         // 先释放受损 writer 与互斥锁，再按错误类别触发看门狗或统一 shutdown，避免争锁。
         *write_guard.guard = None;
+        self.writer_dead.store(true, Ordering::SeqCst);
         drop(write_guard);
         let msg = match err {
             SendErr::Closed(msg) => msg,
@@ -435,6 +455,10 @@ impl NdjsonChannel {
         self.closed.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn is_writable(&self) -> bool {
+        !self.is_closed() && !self.writer_dead.load(Ordering::SeqCst)
+    }
+
     /// 返回当前存活子进程的 OS PID；通道已关闭或无子进程时为空。
     pub(crate) fn pid(&self) -> Option<u32> {
         (!self.is_closed()).then_some(self.pid).flatten()
@@ -473,19 +497,6 @@ impl NdjsonChannel {
     }
 }
 
-/// 统一读取 stderr 快照，按需有界等待 `stderr_done` 确保进程退出尾部诊断不丢失。
-pub(crate) async fn read_stderr_snapshot(
-    stderr: &Mutex<Vec<u8>>,
-    stderr_done: &mut watch::Receiver<bool>,
-    wait_done: bool,
-) -> String {
-    if wait_done {
-        let _ = tokio::time::timeout(STDERR_DRAIN, stderr_done.wait_for(|&ready| ready)).await;
-    }
-    let guard = stderr.lock().await;
-    String::from_utf8_lossy(&guard).trim().to_string()
-}
-
 /// 读端退出和主动关闭可能同时到达；只有取得子进程的一方能消耗本轮基线。
 async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProcesses>>) {
     let mut guard = child.lock().await;
@@ -500,71 +511,6 @@ async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProces
 
 async fn wait_closed(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&closed| closed).await;
-}
-
-enum LineRead {
-    Line,
-    Oversized,
-    Eof,
-}
-
-/// 超限立即断流，不能等待异常进程永远不发的换行符。
-async fn read_bounded_line<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-) -> std::io::Result<LineRead> {
-    loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok(if out.is_empty() {
-                LineRead::Eof
-            } else {
-                LineRead::Line
-            });
-        }
-        let newline = buf.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(buf.len(), |idx| idx + 1);
-        if out.len().saturating_add(take) > max_bytes {
-            out.clear();
-            return Ok(LineRead::Oversized);
-        }
-        out.extend_from_slice(&buf[..take]);
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(LineRead::Line);
-        }
-    }
-}
-
-async fn append_stderr_bytes(target: &Mutex<Vec<u8>>, extra: &[u8]) {
-    let mut guard = target.lock().await;
-    if !guard.is_empty() && !guard.ends_with(b"\n") {
-        guard.push(b'\n');
-    }
-    guard.extend_from_slice(extra);
-    if guard.len() > STDERR_CAP {
-        let drop_bytes = guard.len() - STDERR_CAP;
-        guard.drain(..drop_bytes);
-    }
-}
-
-async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<Vec<u8>>>) {
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = reader.read(&mut chunk).await;
-        match read {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut guard = target.lock().await;
-                guard.extend_from_slice(&chunk[..read]);
-                if guard.len() > STDERR_CAP {
-                    let drop_bytes = guard.len() - STDERR_CAP;
-                    guard.drain(..drop_bytes);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

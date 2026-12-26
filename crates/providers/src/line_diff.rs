@@ -18,6 +18,8 @@ const HUNK_HEADER_RESERVE: usize = 48;
 struct HunkWriter<'a> {
     old_lines: &'a [&'a str],
     new_lines: &'a [&'a str],
+    old_has_nl: bool,
+    new_has_nl: bool,
     rem_lines: usize,
     rem_bytes: usize,
     out: String,
@@ -63,7 +65,12 @@ pub(crate) fn format_text_diff(
     old_text: Option<&str>,
     new_text: Option<&str>,
 ) -> Option<String> {
-    let clean_path = path.trim();
+    let clean_path: String = path
+        .trim()
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect();
+    let clean_path = clean_path.trim();
     if clean_path.is_empty() {
         return None;
     }
@@ -105,6 +112,8 @@ pub(crate) fn format_text_diff(
     {
         prefix += 1;
     }
+    let old_has_nl = old.ends_with('\n');
+    let new_has_nl = new.ends_with('\n');
     let mut suffix = 0usize;
     while suffix + prefix < old_lines.len()
         && suffix + prefix < new_lines.len()
@@ -112,18 +121,16 @@ pub(crate) fn format_text_diff(
     {
         suffix += 1;
     }
+    if old_has_nl != new_has_nl && suffix > 0 {
+        // 尾换行状态不同时末行不可作为 Equal 合并，必须纳入 diff 区间输出 No newline 标记。
+        suffix -= 1;
+    }
 
     let old_mid_end = old_lines.len() - suffix;
     let new_mid_end = new_lines.len() - suffix;
     if prefix == old_mid_end && prefix == new_mid_end {
-        return (old.ends_with('\n') != new.ends_with('\n')).then(|| {
-            format_trailing_newline_diff(
-                clean_path,
-                &old_lines,
-                old.ends_with('\n'),
-                new.ends_with('\n'),
-            )
-        });
+        return (old_has_nl != new_has_nl)
+            .then(|| format_trailing_newline_diff(clean_path, &old_lines, old_has_nl, new_has_nl));
     }
 
     let lead_start = prefix.saturating_sub(CONTEXT_LINES);
@@ -155,6 +162,8 @@ pub(crate) fn format_text_diff(
     let mut writer = HunkWriter {
         old_lines: &old_lines,
         new_lines: &new_lines,
+        old_has_nl,
+        new_has_nl,
         rem_lines: MAX_DIFF_LINES,
         rem_bytes: MAX_DIFF_BYTES.saturating_sub(header.len()),
         out: header,
@@ -318,6 +327,8 @@ fn group_hunks(ops: &[EditOp]) -> Vec<(usize, usize)> {
 
 impl HunkWriter<'_> {
     fn emit_hunk(&mut self, hunk_ops: &[EditOp], old_pos: usize, new_pos: usize) -> bool {
+        const NO_NL: &str = "\\ No newline at end of file\n";
+        let nl_changed = self.old_has_nl != self.new_has_nl;
         let body_cap = self.rem_bytes.saturating_sub(HUNK_HEADER_RESERVE);
         if body_cap <= 2 {
             return false;
@@ -362,15 +373,57 @@ impl HunkWriter<'_> {
         let mut body = String::new();
         let (mut ctx_used, mut del_used, mut ins_used) = (0usize, 0usize, 0usize);
         let (mut ctx_b, mut del_b, mut ins_b) = (0usize, 0usize, 0usize);
+        let mut eff_old_pos = old_pos;
+        let mut eff_new_pos = new_pos;
+        let mut truncated_change = false;
+        let mut complete = true;
         for &op in hunk_ops {
+            let emitted = ctx_used + del_used + ins_used;
             match op {
-                EditOp::Equal(i, _) => {
+                EditOp::Equal(i, j) => {
+                    let is_old_last = i + 1 == self.old_lines.len();
+                    let is_new_last = j + 1 == self.new_lines.len();
+                    if nl_changed && is_old_last && is_new_last {
+                        let line = self.old_lines[i];
+                        let cost = (line.len() + 2) * 2 + NO_NL.len();
+                        if !fits_bytes && body.len() + cost > body_cap {
+                            complete = false;
+                            break;
+                        }
+                        body.push('-');
+                        body.push_str(line);
+                        body.push('\n');
+                        if !self.old_has_nl {
+                            body.push_str(NO_NL);
+                        }
+                        body.push('+');
+                        body.push_str(line);
+                        body.push('\n');
+                        if !self.new_has_nl {
+                            body.push_str(NO_NL);
+                        }
+                        del_used += 1;
+                        ins_used += 1;
+                        del_b += line.len() + 2;
+                        ins_b += line.len() + 2;
+                        continue;
+                    }
                     let line = self.old_lines[i];
                     let cost = line.len() + 2;
-                    if ctx_used >= ctx_budget
-                        || (!fits_bytes && (ctx_b + cost > ctx_cap || body.len() + cost > body_cap))
-                    {
-                        continue;
+                    let over_budget = ctx_used >= ctx_budget
+                        || (!fits_bytes
+                            && (ctx_b + cost > ctx_cap || body.len() + cost > body_cap));
+                    if over_budget || truncated_change {
+                        if emitted == 0 {
+                            // 仅在尚未输出任何行时跳过前置超大上下文，并同步前移 @@ 起始行号。
+                            eff_old_pos += 1;
+                            eff_new_pos += 1;
+                            complete = false;
+                            continue;
+                        }
+                        // 已开始输出后绝不丢弃中段上下文或拼接半截后续改动，直接在此干净截断。
+                        complete = false;
+                        break;
                     }
                     body.push(' ');
                     body.push_str(line);
@@ -379,9 +432,12 @@ impl HunkWriter<'_> {
                     ctx_b += cost;
                 }
                 EditOp::Delete(i) => {
+                    let needs_no_nl =
+                        nl_changed && i + 1 == self.old_lines.len() && !self.old_has_nl;
+                    let marker_len = if needs_no_nl { NO_NL.len() } else { 0 };
                     let rem = del_cap
                         .saturating_sub(del_b)
-                        .min(body_cap.saturating_sub(body.len()));
+                        .min(body_cap.saturating_sub(body.len() + marker_len));
                     if let Some(cost) = push_change_line(
                         &mut body,
                         '-',
@@ -390,14 +446,23 @@ impl HunkWriter<'_> {
                         del_budget,
                         rem,
                     ) {
+                        if needs_no_nl {
+                            body.push_str(NO_NL);
+                        }
                         del_used += 1;
                         del_b += cost;
+                    } else {
+                        truncated_change = true;
+                        complete = false;
                     }
                 }
                 EditOp::Insert(j) => {
+                    let needs_no_nl =
+                        nl_changed && j + 1 == self.new_lines.len() && !self.new_has_nl;
+                    let marker_len = if needs_no_nl { NO_NL.len() } else { 0 };
                     let rem = ins_cap
                         .saturating_sub(ins_b)
-                        .min(body_cap.saturating_sub(body.len()));
+                        .min(body_cap.saturating_sub(body.len() + marker_len));
                     if let Some(cost) = push_change_line(
                         &mut body,
                         '+',
@@ -406,8 +471,14 @@ impl HunkWriter<'_> {
                         ins_budget,
                         rem,
                     ) {
+                        if needs_no_nl {
+                            body.push_str(NO_NL);
+                        }
                         ins_used += 1;
                         ins_b += cost;
+                    } else {
+                        truncated_change = true;
+                        complete = false;
                     }
                 }
             }
@@ -419,14 +490,22 @@ impl HunkWriter<'_> {
         }
         let old_count = ctx_used + del_used;
         let new_count = ctx_used + ins_used;
-        let old_start = if old_count == 0 { old_pos } else { old_pos + 1 };
-        let new_start = if new_count == 0 { new_pos } else { new_pos + 1 };
+        let old_start = if old_count == 0 {
+            eff_old_pos
+        } else {
+            eff_old_pos + 1
+        };
+        let new_start = if new_count == 0 {
+            eff_new_pos
+        } else {
+            eff_new_pos + 1
+        };
         let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n");
         self.out.push_str(&header);
         self.out.push_str(&body);
         self.rem_lines = self.rem_lines.saturating_sub(emitted);
         self.rem_bytes = self.rem_bytes.saturating_sub(header.len() + body.len());
-        fits_lines && fits_bytes
+        complete && fits_lines && fits_bytes
     }
 }
 

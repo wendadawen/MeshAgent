@@ -47,25 +47,27 @@ pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<Pars
     let mut items = Vec::new();
     let mut keys = Vec::new();
     for q in raw_questions {
-        let Some(prompt) = q
-            .get("question")
-            .or_else(|| q.get("title"))
-            .or_else(|| q.get("prompt"))
-            .or_else(|| q.get("header"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let Some(prompt) = ["question", "title", "prompt", "header"]
+            .into_iter()
+            .find_map(|key| {
+                q.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_owned)
         else {
             continue;
         };
-        let multi_select = q
-            .get("multiSelect")
-            .or_else(|| q.get("multi_select"))
-            .or_else(|| q.get("is_multi_select"))
-            .or_else(|| q.get("allowMultiple"))
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| detect_multi_select_hint(&prompt));
+        let multi_select = [
+            "multiSelect",
+            "multi_select",
+            "is_multi_select",
+            "allowMultiple",
+        ]
+        .into_iter()
+        .find_map(|key| q.get(key).and_then(Value::as_bool))
+        .unwrap_or_else(|| detect_multi_select_hint(&prompt));
         let key = q
             .get("id")
             .and_then(Value::as_str)
@@ -92,17 +94,22 @@ pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<Pars
 
 /// 解析 ACP（如 `agy acp`）将 `ask_question` 渲染成的编号列表文本（`- [1] ...` / `1. ...`）。
 pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionSet> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut items = Vec::new();
     let mut keys = Vec::new();
     let mut current_prompt: Option<String> = None;
     let mut current_options: Vec<QuestionOption> = Vec::new();
+    let mut used_bracket_options = false;
 
     let flush = |items: &mut Vec<QuestionItem>,
                  keys: &mut Vec<String>,
                  prompt_slot: &mut Option<String>,
-                 opts_slot: &mut Vec<QuestionOption>| {
+                 opts_slot: &mut Vec<QuestionOption>,
+                 bracket_flag: &mut bool| {
+        let is_bracket = std::mem::take(bracket_flag);
         if let Some(prompt) = prompt_slot.take()
             && !opts_slot.is_empty()
+            && (is_bracket || looks_like_question_prompt(&prompt))
         {
             let idx = items.len();
             let multi_select = detect_multi_select_hint(&prompt);
@@ -120,8 +127,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
     };
 
     let mut saw_blank_line = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    for (idx, &line) in lines.iter().enumerate() {
         if line.is_empty() {
             if !current_options.is_empty() {
                 flush(
@@ -129,6 +135,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                     &mut keys,
                     &mut current_prompt,
                     &mut current_options,
+                    &mut used_bracket_options,
                 );
                 saw_blank_line = false;
             } else if current_prompt.is_some() {
@@ -137,9 +144,38 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
             }
             continue;
         }
-        if let Some(opt_label) = parse_numbered_option_line(line) {
+        if let Some(opt_label) = parse_bracket_option_line(line) {
             saw_blank_line = false;
             if current_prompt.is_some() {
+                let opt_idx = current_options.len();
+                used_bracket_options = true;
+                current_options.push(QuestionOption {
+                    id: format!("opt-{opt_idx}"),
+                    label: opt_label.to_owned(),
+                });
+            }
+            continue;
+        }
+        let next_non_empty = lines[idx + 1..].iter().copied().find(|l| !l.is_empty());
+        let followed_by_bracket_opt =
+            next_non_empty.is_some_and(|next| parse_bracket_option_line(next).is_some());
+        if let Some(opt_label) = parse_plain_numbered_option_line(line) {
+            if followed_by_bracket_opt || (current_prompt.is_none() && !used_bracket_options) {
+                if !current_options.is_empty() {
+                    flush(
+                        &mut items,
+                        &mut keys,
+                        &mut current_prompt,
+                        &mut current_options,
+                        &mut used_bracket_options,
+                    );
+                }
+                saw_blank_line = false;
+                current_prompt = Some(opt_label.to_owned());
+                continue;
+            }
+            saw_blank_line = false;
+            if current_prompt.is_some() && !used_bracket_options {
                 let opt_idx = current_options.len();
                 current_options.push(QuestionOption {
                     id: format!("opt-{opt_idx}"),
@@ -157,6 +193,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                 &mut keys,
                 &mut current_prompt,
                 &mut current_options,
+                &mut used_bracket_options,
             );
             saw_blank_line = false;
         }
@@ -179,6 +216,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
         &mut keys,
         &mut current_prompt,
         &mut current_options,
+        &mut used_bracket_options,
     );
     build_question_set(items, keys)
 }
@@ -193,9 +231,13 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
         return vec![(keys[0].clone(), trimmed.to_owned())];
     }
     let mut numbered: Vec<(usize, String)> = Vec::new();
-    for line in trimmed.lines() {
-        let s = line.trim();
-        if let Some((idx, rest)) = parse_answer_line(s, keys.len()) {
+    for raw_line in trimmed.lines() {
+        let is_indented = raw_line.starts_with(char::is_whitespace);
+        let s = raw_line.trim();
+        if !is_indented
+            && let Some((idx, rest)) = parse_answer_line(s, keys.len())
+            && !numbered.iter().any(|(seen, _)| *seen == idx)
+        {
             numbered.push((idx, rest.to_owned()));
         } else if let Some(last) = numbered.last_mut()
             && !s.is_empty()
@@ -225,13 +267,15 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
 fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
     let mut out = Vec::new();
     for item in arr {
-        let Some(label) = item
-            .get("label")
-            .or_else(|| item.get("value"))
-            .and_then(Value::as_str)
-            .or_else(|| item.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let Some(label) = ["label", "value"]
+            .into_iter()
+            .find_map(|key| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
         else {
             continue;
         };
@@ -333,20 +377,41 @@ fn is_empty_numbered_option_line(line: &str) -> bool {
     false
 }
 
-fn parse_numbered_option_line(line: &str) -> Option<&str> {
+fn looks_like_question_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.ends_with(['?', '？']) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ["请选择", "请确认", "哪一个", "哪一项", "哪些"]
+        .iter()
+        .any(|cue| trimmed.contains(cue))
+        || ["select ", "choose ", "pick ", "which "]
+            .iter()
+            .any(|cue| lower.contains(cue))
+}
+
+fn parse_bracket_option_line(line: &str) -> Option<&str> {
     let rest = line
         .strip_prefix("- ")
         .or_else(|| line.strip_prefix("* "))
         .unwrap_or(line)
         .trim_start();
-    if let Some(after_open) = rest.strip_prefix('[')
-        && let Some((num, tail)) = after_open.split_once(']')
-        && !num.is_empty()
-        && num.chars().all(|c| c.is_ascii_digit())
-    {
+    let after_open = rest.strip_prefix('[')?;
+    let (num, tail) = after_open.split_once(']')?;
+    if !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()) {
         let label = tail.trim();
         return (!label.is_empty()).then_some(label);
     }
+    None
+}
+
+fn parse_plain_numbered_option_line(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim_start();
     let (num, tail) = rest.split_once(['.', ')'])?;
     let label = tail.trim();
     (!num.is_empty()
@@ -354,6 +419,11 @@ fn parse_numbered_option_line(line: &str) -> Option<&str> {
         && tail.starts_with(char::is_whitespace)
         && !label.is_empty())
     .then_some(label)
+}
+
+#[cfg(test)]
+fn parse_numbered_option_line(line: &str) -> Option<&str> {
+    parse_bracket_option_line(line).or_else(|| parse_plain_numbered_option_line(line))
 }
 
 fn parse_answer_line(line: &str, max_idx: usize) -> Option<(usize, &str)> {
@@ -383,149 +453,5 @@ fn parse_answer_line(line: &str, max_idx: usize) -> Option<(usize, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn parses_codex_async_and_claude_multi_questions() {
-        let codex = json!([
-            { "title": "你想让我接下来做什么？", "options": ["方案A", "方案B"] }
-        ]);
-        let parsed = parse_structured_questions(codex.as_array().expect("arr")).expect("parsed");
-        assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].prompt, "你想让我接下来做什么？");
-        assert_eq!(parsed.items[0].options.len(), 2);
-
-        let claude = json!([
-            {
-                "question": "选择部署方式",
-                "multiSelect": false,
-                "options": [{ "label": "Docker", "description": "容器部署" }, { "label": "Binary" }]
-            },
-            {
-                "question": "需要哪些模块？",
-                "multiSelect": true,
-                "options": [{ "label": "Relay" }, { "label": "Docs" }]
-            }
-        ]);
-        let multi = parse_structured_questions(claude.as_array().expect("arr")).expect("multi");
-        assert_eq!(multi.items.len(), 2);
-        assert!(!multi.items[0].multi_select);
-        assert!(multi.items[1].multi_select);
-        assert_eq!(multi.items[0].options[0].label, "Docker — 容器部署");
-
-        let mapped = decode_answers_by_key(&multi.keys, "1. Docker\n2. Relay、Docs");
-        assert_eq!(
-            mapped,
-            vec![
-                ("选择部署方式".to_owned(), "Docker".to_owned()),
-                ("需要哪些模块？".to_owned(), "Relay、Docs".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn agy_accepts_numbered_labels_but_not_versions_or_blank_options() {
-        let parsed = parse_numbered_question_text("如何安装？\n1. 源码\n2) 二进制\n* 10.\t容器")
-            .expect("编号选项");
-        let labels: Vec<_> = parsed.items[0]
-            .options
-            .iter()
-            .map(|o| o.label.as_str())
-            .collect();
-        assert_eq!(labels, ["源码", "二进制", "容器"]);
-        for invalid in [
-            "1.2",
-            "2.3.0 更新",
-            "1)选项",
-            "1.  ",
-            "1)\t",
-            ". 空",
-            "A. 字母",
-        ] {
-            assert_eq!(parse_numbered_option_line(invalid), None, "{invalid}");
-        }
-    }
-
-    #[test]
-    fn parses_agy_numbered_question_blocks() {
-        let text = "\n设置页怎么处理？\n- [1] 做成真实功能\n- [2] 删掉按钮\n\n本轮要做哪些？\n- [1] wss-relay\n- [2] README\n";
-        let parsed = parse_numbered_question_text(text).expect("parsed");
-        assert_eq!(parsed.items.len(), 2);
-        assert_eq!(parsed.items[0].prompt, "设置页怎么处理？");
-        assert_eq!(parsed.items[0].options.len(), 2);
-        assert!(!parsed.items[0].multi_select);
-        assert!(parsed.items[1].multi_select);
-        assert_eq!(parsed.items[1].options[1].label, "README");
-
-        let fallback = parse_question_or_prompt(&json!({ "prompt": "输入分支名" }), Some("answer"))
-            .expect("fallback prompt");
-        assert_eq!(fallback.items.len(), 1);
-        assert_eq!(fallback.items[0].prompt, "输入分支名");
-        assert_eq!(fallback.keys, vec!["answer"]);
-    }
-
-    #[test]
-    fn keeps_contiguous_ids_avoids_optionless_bleed_and_tightens_multi_select_heuristic() {
-        // 1) 跳过空题干与空选项时 ID 必须保持连续 q-0/opt-0，不出现断号。
-        let structured = json!([
-            { "question": "   ", "options": ["ignored"] },
-            { "question": "有效问题", "options": ["", { "label": "  " }, "A", "B"] }
-        ]);
-        let parsed = parse_structured_questions(structured.as_array().expect("arr")).expect("ok");
-        assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].id, "q-0");
-        assert_eq!(parsed.items[0].options[0].id, "opt-0");
-        assert_eq!(parsed.items[0].options[1].id, "opt-1");
-
-        // 2) 空选项行与空行前的无选项段落不得串入下一题题干；题干与选项间单个空行仍正常识别。
-        let text = "先确认以下几点：\n- [1]   \n\n目标环境？\n\n- [1] 本地\n- [2] 线上\n";
-        let numbered = parse_numbered_question_text(text).expect("numbered");
-        assert_eq!(numbered.items.len(), 1);
-        assert_eq!(numbered.items[0].prompt, "目标环境？");
-        assert_eq!(numbered.items[0].options.len(), 2);
-
-        // 3) 含普通单词 multiple 或显式单选提示的题干不得误判为多选。
-        assert!(!detect_multi_select_hint("Enable multiple workers?"));
-        assert!(!detect_multi_select_hint("以下哪些方案最合适？（单选）"));
-        assert!(detect_multi_select_hint("Select multiple options"));
-        assert!(detect_multi_select_hint("需要启用哪些插件？"));
-    }
-
-    #[test]
-    fn multi_question_answers_do_not_hijack_versions_times_or_out_of_range_indices() {
-        let keys = vec!["版本与时间".to_owned(), "发布方式".to_owned()];
-        let raw = "1. 升级到\n2.0.1\n10:30 发布\n3. 备注信息\n2. 灰度发布";
-        let mapped = decode_answers_by_key(&keys, raw);
-        assert_eq!(
-            mapped,
-            vec![
-                (
-                    "版本与时间".to_owned(),
-                    "升级到\n2.0.1\n10:30 发布\n3. 备注信息".to_owned(),
-                ),
-                ("发布方式".to_owned(), "灰度发布".to_owned()),
-            ]
-        );
-        assert_eq!(parse_answer_line("2.0.1", 10), None);
-        assert_eq!(parse_answer_line("10:30", 12), None);
-        assert_eq!(parse_answer_line("0. 无效题号", 2), None);
-        assert_eq!(parse_answer_line("3. 越界题号", 2), None);
-        assert_eq!(parse_answer_line("2.", 2), Some((2, "")));
-        assert_eq!(parse_answer_line("2:\t灰度", 2), Some((2, "灰度")));
-        assert_eq!(parse_answer_line("1、方案A", 2), Some((1, "方案A")));
-        assert_eq!(parse_answer_line("2、 方案B", 2), Some((2, "方案B")));
-
-        // 首行仅题号时，续行正文不得带前导换行符；中文顿号正常分题。
-        let no_leading_nl = decode_answers_by_key(&keys, "1.\n首行内容\n2、直接灰度");
-        assert_eq!(
-            no_leading_nl,
-            vec![
-                ("版本与时间".to_owned(), "首行内容".to_owned()),
-                ("发布方式".to_owned(), "直接灰度".to_owned()),
-            ]
-        );
-    }
-}
+#[path = "question_tests.rs"]
+mod tests;

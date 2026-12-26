@@ -92,9 +92,9 @@ fn resolve_windows_candidate(
     extensions: &[String],
     mut is_file: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // 跳过无扩展名或非可执行后缀的 shim（如 npm 生成的 POSIX sh 包装），仅匹配 .exe/.cmd/.bat/.com。
-    if has_allowed_windows_exec_ext(candidate) && is_file(candidate) {
-        return Some(candidate.to_path_buf());
+    // 显式携带合法可执行后缀时不再回落循环拼接双后缀（如 claude.exe.cmd）。
+    if has_allowed_windows_exec_ext(candidate) {
+        return is_file(candidate).then(|| candidate.to_path_buf());
     }
     for ext in extensions {
         let mut path = candidate.as_os_str().to_os_string();
@@ -183,6 +183,13 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
 
 /// 清理嵌套标记变量，补充 `~/.local/bin` 到 `PATH`，注入静默开关与额外环境变量。
 pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)]) {
+    // 先注入外部变量（拦截含 NUL 或非法键名防 spawn EINVAL），再由宿主清理嵌套标记并强制静默开关。
+    for (key, value) in extra_env {
+        if key.is_empty() || key.contains(['\0', '=']) || value.contains('\0') {
+            continue;
+        }
+        cmd.env(key, value);
+    }
     for key in STRIPPED_ENV_KEYS {
         cmd.env_remove(key);
     }
@@ -190,9 +197,6 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
         cmd.env("PATH", path);
     }
     for (key, value) in QUIET_CLI_ENV {
-        cmd.env(key, value);
-    }
-    for (key, value) in extra_env {
         cmd.env(key, value);
     }
 }
@@ -459,105 +463,5 @@ impl Drop for PrivateTempFile {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn capture_keeps_the_prefix_while_draining_the_whole_pipe() {
-        use tokio::io::AsyncWriteExt;
-        let (mut writer, reader) = tokio::io::duplex(4);
-        let feed = async move {
-            writer.write_all(b"123456789").await.unwrap();
-        };
-        let capture = read_optional(Some(reader), 3);
-        let (_, out) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(feed, capture)
-        })
-        .await
-        .unwrap();
-        assert_eq!(out.unwrap(), "123");
-    }
-
-    #[test]
-    fn strip_noise_removes_ansi_and_zero_width() {
-        assert_eq!(
-            strip_noise("\u{feff}\u{1b}[32mhello\u{1b}[0m\u{200b}"),
-            "hello"
-        );
-    }
-
-    #[test]
-    fn configure_command_only_strips_nesting_markers_and_preserves_host_auth() {
-        let mut cmd = Command::new("echo");
-        configure_command(&mut cmd, &[("CUSTOM_FLAG".into(), "1".into())]);
-        let envs: Vec<(String, Option<String>)> = cmd
-            .as_std()
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|val| val.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        for key in STRIPPED_ENV_KEYS {
-            assert!(
-                envs.iter().any(|(k, v)| k == key && v.is_none()),
-                "必须清理嵌套会话环境变量: {key}"
-            );
-        }
-        assert!(!envs.iter().any(|(k, _)| matches!(
-            k.as_str(),
-            "OPENAI_API_KEY"
-                | "ANTHROPIC_BASE_URL"
-                | "ANTHROPIC_API_KEY"
-                | "ANTHROPIC_AUTH_TOKEN"
-                | "CLAUDE_CONFIG_DIR"
-        )));
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "DO_NOT_TRACK" && v.as_deref() == Some("1"))
-        );
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v.as_deref() == Some("true"))
-        );
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "CUSTOM_FLAG" && v.as_deref() == Some("1"))
-        );
-    }
-
-    #[test]
-    fn windows_find_binary_prefers_exec_exts_over_extensionless_shims() {
-        let exts = windows_exec_extensions(Some(".COM;.EXE;.BAT;.CMD;.JS;.VBS"));
-        assert_eq!(exts, vec![".com", ".exe", ".bat", ".cmd"]);
-        // 无扩展名 npm POSIX shim 必须跳过，命中同目录 .cmd/.bat/.exe。
-        let picked = resolve_windows_candidate(Path::new("/npm/claude"), &exts, |p| {
-            matches!(p.to_str(), Some("/npm/claude" | "/npm/claude.cmd"))
-        });
-        assert_eq!(picked, Some(PathBuf::from("/npm/claude.cmd")));
-        let explicit = resolve_windows_candidate(Path::new("/bin/agy.EXE"), &exts, |p| {
-            p == Path::new("/bin/agy.EXE")
-        });
-        assert_eq!(explicit, Some(PathBuf::from("/bin/agy.EXE")));
-        let bat = resolve_windows_candidate(Path::new("/tools/codex"), &exts, |p| {
-            p == Path::new("/tools/codex.bat")
-        });
-        assert_eq!(bat, Some(PathBuf::from("/tools/codex.bat")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_in_agent_path_resolves_bare_command_name_via_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("mesh-proc-find-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let bin = dir.join("fake-agent-cli");
-        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let search = std::env::join_paths([&dir]).expect("join_paths");
-        assert_eq!(find_in_agent_path("fake-agent-cli", &search), Some(bin));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "process_tests.rs"]
+mod tests;

@@ -237,3 +237,36 @@ fn respects_48k_guard_for_huge_single_lines_and_detects_crlf_and_trailing_newlin
         crate::diff_util::ClaudeToolResultDiff::Patch(_)
     ));
 }
+
+#[test]
+fn sanitizes_header_path_emits_no_newline_on_combined_edit_and_keeps_hunk_aligned() {
+    // 路径含换行符不得注入伪造 +++ 头行。
+    let injected = format_text_diff("a.rs\n+++ b/evil.rs", Some("x\n"), Some("y\n")).expect("diff");
+    assert_eq!(
+        injected.lines().filter(|l| l.starts_with("+++ ")).count(),
+        1,
+        "不得注入额外 +++ 头行:\n{injected}"
+    );
+
+    // 末行内容与尾换行同时变更时必须输出 \ No newline at end of file。
+    let combined = format_text_diff("end.txt", Some("a\nb\n"), Some("a\nB")).expect("diff");
+    assert!(
+        combined.contains("-b\n+B\n\\ No newline at end of file"),
+        "got:\n{combined}"
+    );
+    let suffix_nl = format_text_diff("end2.txt", Some("x\nsame\n"), Some("y\nsame")).expect("diff");
+    assert!(
+        suffix_nl.contains("\\ No newline at end of file"),
+        "got:\n{suffix_nl}"
+    );
+
+    // 前置超大上下文被跳过时 @@ 起始行号必须指向首个实际输出行，且中段上下文不被静默丢弃。
+    let huge_ctx = "c".repeat(50 * 1024);
+    let old = format!("{huge_ctx}\nkeep\nold1\nmid1\nmid2\nmid3\nold2\n");
+    let new = format!("{huge_ctx}\nkeep\nnew1\nmid1\nmid2\nmid3\nnew2\n");
+    let diff = format_text_diff("bigctx.txt", Some(&old), Some(&new)).expect("diff");
+    assert!(
+        diff.contains("@@ -2,") || diff.contains("@@ -3,"),
+        "跳过前置 50K 上下文后行号必须前移:\n{diff}"
+    );
+}

@@ -13,6 +13,9 @@ use crate::traits::{DriverEvent, DriverProcessStatus, ProviderError};
 /// 具备存活探测、PID 查询与幂等关闭能力的底层常驻连接抽象。
 pub(crate) trait LiveProcess: Send + Sync {
     fn is_closed(&self) -> bool;
+    fn is_writable(&self) -> bool {
+        !self.is_closed()
+    }
     fn pid(&self) -> Option<u32>;
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
@@ -20,6 +23,10 @@ pub(crate) trait LiveProcess: Send + Sync {
 impl LiveProcess for NdjsonChannel {
     fn is_closed(&self) -> bool {
         NdjsonChannel::is_closed(self)
+    }
+
+    fn is_writable(&self) -> bool {
+        NdjsonChannel::is_writable(self)
     }
 
     fn pid(&self) -> Option<u32> {
@@ -76,7 +83,7 @@ impl<T: LiveProcess> ConnSlot<T> {
             .await
             .conn
             .as_ref()
-            .filter(|c| !c.is_closed())
+            .filter(|c| !c.is_closed() && c.is_writable())
             .cloned()
     }
 
@@ -214,30 +221,45 @@ impl<T: LiveProcess> ConnSlot<T> {
     }
 
     /// 在未停机且连接存活前提下安装新连接并在槽锁内原子广播 `ProcessStateChanged { alive: true }`，
-    /// 消除与 `shutdown_detached` 并发广播 `alive: false` 的乱序竞态；若停机或连接已关闭则拒装并停机。
+    /// 若被替换的旧连接仍绑定活跃轮次，先行收尾防止旧轮次孤儿化锁死后续轮次。
     pub(crate) async fn install_and_notify(
         &self,
         conn: Arc<T>,
         flags: &TurnFlags,
         events: &mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<(), ProviderError> {
-        let replaced = {
+        let (replaced, orphaned_turn) = {
             let mut guard = self.inner.lock().await;
             if flags.is_stopped() {
                 drop(guard);
                 conn.shutdown().await;
                 return Err(ProviderError::Process("会话已停止".into()));
             }
-            if conn.is_closed() {
+            if conn.is_closed() || !conn.is_writable() {
                 drop(guard);
                 conn.shutdown().await;
                 return Err(ProviderError::Process("底层常驻连接在安装前已关闭".into()));
             }
+            let old_gen = guard.generation;
+            let orphaned = guard
+                .conn
+                .as_ref()
+                .and_then(|_| flags.current_and_cancelled_for_conn(old_gen))
+                .and_then(|(turn_gen, _)| flags.finish_turn(turn_gen));
             guard.generation = guard.generation.wrapping_add(1);
             let old = guard.conn.replace(conn);
+            if let Some(cancelled) = orphaned {
+                let error = (!cancelled).then(|| {
+                    ErrorPayload::new(ErrorCode::AgentExited, "底层常驻连接已被新连接替换")
+                });
+                crate::session_kit::emit_turn_finished(
+                    events, cancelled, false, cancelled, error, None,
+                );
+            }
             let _ = events.send(DriverEvent::ProcessStateChanged { alive: true });
-            old
+            (old, orphaned)
         };
+        let _ = orphaned_turn;
         if let Some(old) = replaced {
             old.shutdown().await;
         }

@@ -216,55 +216,69 @@ pub(super) fn trigger_channel_shutdown(weak: &Weak<NdjsonChannel>) {
     }
 }
 
+fn build_rpc_failure(err: &Value, redactor: Option<&SecretRedactor>) -> RpcFailure {
+    let detail = apply_redactor(redactor, &format_rpc_error(err));
+    let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+        ProviderError::Unsupported(detail)
+    } else {
+        ProviderError::Process(detail)
+    };
+    if err.get("code").and_then(Value::as_i64).is_some()
+        && err.get("message").and_then(Value::as_str).is_some()
+    {
+        RpcFailure::Remote(failure)
+    } else {
+        RpcFailure::Local(failure)
+    }
+}
+
 pub(super) fn dispatch_frame(
     msg: Value,
     pending: &PendingMap,
     redactor: Option<&SecretRedactor>,
 ) -> Option<RpcInbound> {
-    let has_method = msg.get("method").and_then(Value::as_str).is_some();
-    let id = msg.get("id").filter(|val| !val.is_null()).cloned();
-
-    if has_method {
-        let method = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+    let raw_method = msg.get("method");
+    if let Some(method_val) = raw_method {
+        let method = method_val.as_str()?;
+        let id = msg.get("id").filter(|val| !val.is_null()).cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         return Some(match id {
             Some(req_id) => RpcInbound::Request {
                 id: req_id,
-                method,
+                method: method.to_string(),
                 params,
             },
-            None => RpcInbound::Notification { method, params },
+            None => RpcInbound::Notification {
+                method: method.to_string(),
+                params,
+            },
         });
     }
 
-    let resp_id = id?;
-    let key = id_key(&resp_id);
+    let id = msg.get("id").filter(|val| !val.is_null());
+    let Some(resp_id) = id else {
+        // JSON-RPC 2.0 允许解析失败/非法请求返回 `id: null` + `error`，此时须失败所有在途等待者防挂死。
+        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+            let map = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            for (_, waiter) in map {
+                let _ = waiter.send(Err(build_rpc_failure(err, redactor)));
+            }
+        }
+        return None;
+    };
+    let key = id_key(resp_id);
     let waiter = pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        let detail = apply_redactor(redactor, &format_rpc_error(err));
-        let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
-            ProviderError::Unsupported(detail)
-        } else {
-            ProviderError::Process(detail)
-        };
-        let failure = if err.get("code").and_then(Value::as_i64).is_some()
-            && err.get("message").and_then(Value::as_str).is_some()
-        {
-            RpcFailure::Remote(failure)
-        } else {
-            RpcFailure::Local(failure)
-        };
-        let _ = waiter.send(Err(failure));
+        let _ = waiter.send(Err(build_rpc_failure(err, redactor)));
+    } else if let Some(result) = msg.get("result") {
+        let _ = waiter.send(Ok(result.clone()));
     } else {
-        let result = msg.get("result").cloned().unwrap_or(Value::Null);
-        let _ = waiter.send(Ok(result));
+        let _ = waiter.send(Err(RpcFailure::Local(ProviderError::Process(
+            "收到畸形 JSON-RPC 响应：缺少 result 和 error 字段".into(),
+        ))));
     }
     None
 }
@@ -272,7 +286,29 @@ pub(super) fn dispatch_frame(
 fn id_key(id: &Value) -> String {
     match id {
         Value::String(text) => format!("s:{text}"),
-        Value::Number(num) => format!("n:{num}"),
+        Value::Number(num) => {
+            if let Some(u) = num.as_u64() {
+                format!("n:{u}")
+            } else if let Some(i) = num.as_i64() {
+                format!("n:{i}")
+            } else if let Some(f) = num.as_f64()
+                && f.is_finite()
+                && f.fract() == 0.0
+                && f >= 0.0
+                && f < (1u64 << 53) as f64
+            {
+                format!("n:{}", f as u64)
+            } else if let Some(f) = num.as_f64()
+                && f.is_finite()
+                && f.fract() == 0.0
+                && f < 0.0
+                && f > -((1u64 << 53) as f64)
+            {
+                format!("n:{}", f as i64)
+            } else {
+                format!("n:{num}")
+            }
+        }
         other => format!("o:{other}"),
     }
 }

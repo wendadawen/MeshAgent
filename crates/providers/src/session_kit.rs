@@ -318,6 +318,8 @@ impl TurnFlags {
             state.cancelled
         };
         self.done_signal.notify_waiters();
+        // 正常收尾同样须唤醒已挂载的 wait_cancelled 等待者，避免永久挂起。
+        self.cancel_signal.notify_waiters();
         Some(cancelled)
     }
 

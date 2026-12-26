@@ -44,7 +44,11 @@ pub fn normalize_auto_compact(provider: ProviderKind, raw: &str) -> Result<Optio
         ProviderKind::Agy => Err(
             "Antigravity ACP 模式暂不支持自定义自动压缩阈值（上游 CLI 仅在交互式终端生效）".into(),
         ),
-        ProviderKind::Mock => Ok(Some(trimmed.to_owned())),
+        ProviderKind::Mock => normalize_configurable(
+            trimmed,
+            MIN_AUTO_COMPACT_TOKENS,
+            "Mock 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）",
+        ),
         ProviderKind::Claude => normalize_configurable(
             trimmed,
             MIN_CLAUDE_AUTO_COMPACT_TOKENS,
@@ -91,7 +95,12 @@ pub fn resolve_launch_auto_compact(
     let trimmed = policy.map(str::trim).filter(|s| !s.is_empty())?;
     match provider {
         ProviderKind::Agy => None,
-        ProviderKind::Claude | ProviderKind::Mock => Some(trimmed.to_owned()),
+        ProviderKind::Claude => normalize_auto_compact(ProviderKind::Claude, trimmed)
+            .ok()
+            .flatten(),
+        ProviderKind::Mock => normalize_auto_compact(ProviderKind::Mock, trimmed)
+            .ok()
+            .flatten(),
         ProviderKind::Codex => {
             if trimmed.eq_ignore_ascii_case("off") {
                 return Some("off".into());
@@ -131,6 +140,9 @@ pub fn auto_compact_threshold(
         ProviderKind::Agy => return None,
     };
     let tokens = if let Some(pct) = parse_percent(trimmed) {
+        if pct == 100 {
+            return None;
+        }
         percent_to_tokens(context_limit, pct)?
     } else if trimmed.ends_with('%') {
         return None;
@@ -188,25 +200,66 @@ fn percent_to_tokens(context_limit: u64, pct: u32) -> Option<u64> {
         return None;
     }
     let scaled = ((u128::from(context_limit) * u128::from(pct)) + 50) / 100;
-    let upper = context_limit.min(MAX_AUTO_COMPACT_TOKENS);
     u64::try_from(scaled)
         .ok()
-        .map(|n| n.clamp(MIN_AUTO_COMPACT_TOKENS, upper))
+        .map(|n| n.clamp(MIN_AUTO_COMPACT_TOKENS, context_limit))
 }
 
 fn parse_percent(raw: &str) -> Option<u32> {
-    let body = raw.strip_suffix('%')?.trim();
-    let pct: u32 = body.parse().ok()?;
+    let body = raw.strip_suffix('%')?;
+    if body.contains(['\n', '\r']) {
+        return None;
+    }
+    let trimmed = body.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pct: u32 = trimmed.parse().ok()?;
     (1..=100).contains(&pct).then_some(pct)
 }
 
+/// 严格校验数字分隔符（禁用首尾/连续 `,`/`_` 及与 `.` 相邻），仅接受纯数字与单小数点。
+fn strip_valid_separators(raw: &str, allow_dot: bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+    let mut seen_dot = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'0'..=b'9' => {
+                out.push(char::from(b));
+                prev_sep = false;
+            }
+            b',' | b'_' => {
+                if prev_sep || idx + 1 == bytes.len() || bytes[idx + 1] == b'.' {
+                    return None;
+                }
+                prev_sep = true;
+            }
+            b'.' if allow_dot && !seen_dot && !prev_sep => {
+                if idx + 1 == bytes.len() || !bytes[idx + 1].is_ascii_digit() {
+                    return None;
+                }
+                out.push('.');
+                seen_dot = true;
+                prev_sep = false;
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn parse_token_count(raw: &str, min_tokens: u64) -> Option<u64> {
-    let compact = raw.replace([',', '_'], "");
-    let tokens = if let Some(prefix) = compact.strip_suffix(['k', 'K']) {
-        scale_tokens(prefix, 1_000.0, min_tokens)?
-    } else if let Some(prefix) = compact.strip_suffix(['m', 'M']) {
-        scale_tokens(prefix, 1_000_000.0, min_tokens)?
+    let tokens = if let Some(prefix) = raw.strip_suffix(['k', 'K']) {
+        scale_tokens(prefix.trim_matches([' ', '\t']), 1_000.0, min_tokens)?
+    } else if let Some(prefix) = raw.strip_suffix(['m', 'M']) {
+        scale_tokens(prefix.trim_matches([' ', '\t']), 1_000_000.0, min_tokens)?
     } else {
+        let compact = strip_valid_separators(raw, false)?;
         compact.parse::<u64>().ok()?
     };
     (min_tokens..=MAX_AUTO_COMPACT_TOKENS)
@@ -215,11 +268,19 @@ fn parse_token_count(raw: &str, min_tokens: u64) -> Option<u64> {
 }
 
 fn scale_tokens(prefix: &str, unit: f64, min_tokens: u64) -> Option<u64> {
-    let val: f64 = prefix.trim().parse().ok()?;
+    let clean = strip_valid_separators(prefix, true)?;
+    let val: f64 = clean.parse().ok()?;
     if !val.is_finite() || val <= 0.0 {
         return None;
     }
-    let scaled = (val * unit).round();
+    let raw_scaled = val * unit;
+    if !raw_scaled.is_finite()
+        || raw_scaled < min_tokens as f64
+        || raw_scaled > MAX_AUTO_COMPACT_TOKENS as f64
+    {
+        return None;
+    }
+    let scaled = raw_scaled.round();
     if scaled < min_tokens as f64 || scaled > MAX_AUTO_COMPACT_TOKENS as f64 {
         return None;
     }
@@ -396,6 +457,42 @@ mod tests {
         assert_eq!(
             auto_compact_threshold(ProviderKind::Codex, Some("900K"), 258_400),
             None
+        );
+        // 超大窗口 >100M 时 100% 仍为 None，85% 不得被腰斩至 100M。
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("100%"), 200_000_000),
+            None
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("85%"), 200_000_000),
+            Some(170_000_000)
+        );
+        // 严格拒绝脏语法、舍入越界与 Mock 非法值。
+        for bad in [
+            ",,,1___000,,,",
+            "85\n%",
+            "+85%",
+            "1e2M",
+            "999.6",
+            "100000.4K",
+        ] {
+            assert!(
+                normalize_auto_compact(ProviderKind::Codex, bad).is_err(),
+                "应拒绝脏值 {bad:?}"
+            );
+        }
+        assert!(normalize_auto_compact(ProviderKind::Mock, "bad").is_err());
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Claude, Some("invalid_garbage"), 200_000),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Claude, Some("50k"), 200_000),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Claude, Some("800k"), 1_000_000),
+            Some("800000".into())
         );
     }
 }

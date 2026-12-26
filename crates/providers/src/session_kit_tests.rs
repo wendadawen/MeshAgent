@@ -329,7 +329,15 @@ async fn get_alive_for_turn_rejects_replaced_connection() {
     .expect("安装 conn2 不得超时")
     .expect("安装 conn2");
     assert!(slot.get_alive_for_turn(&flags, t1).await.is_none());
-    let _ = rx.try_recv();
+    // 替换活跃连接会先发射 TurnFinished 收尾旧轮次，再发射 ProcessStateChanged { alive: true }。
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::TurnFinished { ok: false, .. })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::ProcessStateChanged { alive: true })
+    ));
 
     // 已关闭的死连接必须在槽锁内被拒装且不得广播 alive: true 或覆写原槽位。
     let dead = SlowConn::new();
@@ -382,4 +390,46 @@ async fn was_cancelled_preserves_normal_history_after_stop_and_detects_stdin_tim
         .await
         .expect("看门狗超时应触发回调");
     assert!(fired.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn finish_turn_wakes_wait_cancelled_and_install_closes_orphaned_turn() {
+    let flags = Arc::new(TurnFlags::default());
+    let t1 = flags.try_begin_turn().expect("begin T1");
+    let waiter = tokio::spawn({
+        let flags = Arc::clone(&flags);
+        async move { flags.wait_cancelled(t1).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(flags.finish_turn(t1), Some(false));
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("finish_turn 必须唤醒 wait_cancelled")
+        .expect("waiter join");
+
+    // 替换仍绑定活跃轮次的旧连接时，旧轮次必须立刻收尾并发出 TurnFinished，不得锁死新轮次。
+    let slot = ConnSlot::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let old_conn = SlowConn::new();
+    old_conn.release.notify_one();
+    slot.install_and_notify(Arc::clone(&old_conn), &flags, &tx)
+        .await
+        .expect("install old");
+    let _ = rx.try_recv();
+    let t2 = flags.try_begin_turn().expect("begin T2");
+    assert!(slot.bind_turn(&old_conn, &flags, t2).await.is_some());
+
+    let new_conn = SlowConn::new();
+    new_conn.release.notify_one();
+    slot.install_and_notify(Arc::clone(&new_conn), &flags, &tx)
+        .await
+        .expect("install new");
+    assert!(!flags.is_active(), "旧轮次不得保持 active 锁死会话");
+    let mut saw_finished = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, DriverEvent::TurnFinished { ok: false, .. }) {
+            saw_finished = true;
+        }
+    }
+    assert!(saw_finished, "替换活跃连接必须发射 TurnFinished");
 }
