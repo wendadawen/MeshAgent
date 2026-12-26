@@ -105,15 +105,22 @@ function busyParent(s: Session) {
 function sameSession(a: Session, b: Session) {
   if (a === b) return true;
   if (a.updated_at !== b.updated_at) return false;
-  for (const key of Object.keys(a) as (keyof Session)[]) {
+  const aKeys = Object.keys(a) as (keyof Session)[];
+  const bKeys = Object.keys(b) as (keyof Session)[];
+  for (const key of aKeys) {
     if (key !== "agent_models" && a[key] !== b[key]) return false;
+  }
+  for (const key of bKeys) {
+    if (key !== "agent_models" && !(key in a) && b[key] !== undefined) return false;
   }
   // agent_models 是唯一嵌套字段；反序列化后即使值未变也会换引用。
   if (a.agent_models === b.agent_models) return true;
-  const keys = Object.keys(a.agent_models ?? {}) as ProviderKind[];
+  const aModels = a.agent_models ?? {};
+  const bModels = b.agent_models ?? {};
+  const keys = Object.keys(aModels) as ProviderKind[];
   return (
-    keys.length === Object.keys(b.agent_models ?? {}).length &&
-    keys.every((key) => shallow(a.agent_models?.[key], b.agent_models?.[key]))
+    keys.length === Object.keys(bModels).length &&
+    keys.every((key) => key in bModels && shallow(aModels[key], bModels[key]))
   );
 }
 
@@ -275,6 +282,38 @@ function omitCollabTurnEvents(
   return next;
 }
 
+function pruneRestoredCollabs(
+  prevCollabs: Record<string, CollabChild[]>,
+  droppedIds: readonly string[],
+  nextSessions: readonly Session[],
+): { collabs: Record<string, CollabChild[]>; prunedChildIds: string[] } {
+  const dropped = new Set(droppedIds);
+  const liveIds = new Set(nextSessions.map((s) => s.id));
+  let collabs = prevCollabs;
+  const prunedChildIds: string[] = [];
+  for (const [parentId, list] of Object.entries(prevCollabs)) {
+    if (dropped.has(parentId) || !liveIds.has(parentId)) {
+      if (collabs === prevCollabs) collabs = { ...prevCollabs };
+      delete collabs[parentId];
+      for (const child of list) prunedChildIds.push(child.child_id);
+      continue;
+    }
+    const kept = list.filter(
+      (child) => !dropped.has(child.child_id) && liveIds.has(child.child_id),
+    );
+    if (kept.length === list.length) continue;
+    if (collabs === prevCollabs) collabs = { ...prevCollabs };
+    for (const child of list) {
+      if (dropped.has(child.child_id) || !liveIds.has(child.child_id)) {
+        prunedChildIds.push(child.child_id);
+      }
+    }
+    if (kept.length > 0) collabs[parentId] = kept;
+    else delete collabs[parentId];
+  }
+  return { collabs, prunedChildIds };
+}
+
 /** 对账重连后的权威会话列表与本地缓存时间线：仅按 nextSessions 判矛盾，清理已消失会话的关联切片并标记脏协作父会话。 */
 export function reconcileRestoredTimelines(
   nextSessions: readonly Session[],
@@ -296,8 +335,10 @@ export function reconcileRestoredTimelines(
 } {
   const timelines = { ...omitIds(prevTimelines, droppedIds) };
   const collabDirty = { ...omitIds(prevCollabDirty, droppedIds) };
-  const collabs = omitIds(prevCollabs, droppedIds);
-  const collabTurnEvents = omitCollabTurnEvents(prevCollabTurnEvents, droppedIds);
+  const { collabs, prunedChildIds } = pruneRestoredCollabs(prevCollabs, droppedIds, nextSessions);
+  const droppedForTurns =
+    prunedChildIds.length > 0 ? [...droppedIds, ...prunedChildIds] : droppedIds;
+  const collabTurnEvents = omitCollabTurnEvents(prevCollabTurnEvents, droppedForTurns);
   const queues = omitIds(prevQueues, droppedIds);
   const runStartedAt = omitIds(prevRunStartedAt, droppedIds);
   const contradictedIds: string[] = [];

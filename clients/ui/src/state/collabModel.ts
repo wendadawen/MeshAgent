@@ -82,15 +82,13 @@ function withTurns(child: CollabChild, turns: CollabTurn[], snapshot = false): C
   return { ...child, status, turns };
 }
 
-/** 将快照与本地已有协作态单调合并，保留补取在途期间到达的实时新轮次与子会话。 */
+/** 按权威快照单调合并已有子会话与轮次状态，并裁剪快照中已不存在的被删子会话。 */
 export function mergeCollabSnapshot(
   prevList: readonly CollabChild[] | undefined,
   incoming: readonly CollabChild[],
 ): CollabChild[] {
   const prevByChild = new Map(prevList?.map((c) => [c.child_id, c]));
-  const seenChildren = new Set<string>();
-  const merged = incoming.map((child) => {
-    seenChildren.add(child.child_id);
+  return incoming.map((child) => {
     const prev = prevByChild.get(child.child_id);
     const prevTurns = new Map(prev?.turns.map((t) => [t.turn_id, t]));
     const incomingIds = new Set(child.turns.map((t) => t.turn_id));
@@ -100,12 +98,6 @@ export function mergeCollabSnapshot(
     ]);
     return withTurns(child, turns, true);
   });
-  if (prevList) {
-    for (const prev of prevList) {
-      if (!seenChildren.has(prev.child_id)) merged.push(prev);
-    }
-  }
-  return merged;
 }
 
 function sessionChild(s: Session, turns: CollabTurn[] = []): CollabChild {
@@ -231,7 +223,17 @@ export function commitCollabSnapshot(
   const collab = mergeCollabSnapshot(prevList, incoming);
   if (!hubId || !prevList) return { collab, collabTurnEvents: events };
   const previous = new Map(prevList.map((c) => [c.child_id, c]));
+  const kept = new Set(collab.map((c) => c.child_id));
   let collabTurnEvents = events;
+  for (const prev of prevList) {
+    if (kept.has(prev.child_id)) continue;
+    for (const turn of prev.turns) {
+      const key = collabTurnKey(hubId, turn.parent_id, prev.child_id, turn.turn_id);
+      if (!(key in collabTurnEvents)) continue;
+      if (collabTurnEvents === events) collabTurnEvents = { ...events };
+      delete collabTurnEvents[key];
+    }
+  }
   for (const child of collab)
     collabTurnEvents = invalidateTurnChanges(
       collabTurnEvents,

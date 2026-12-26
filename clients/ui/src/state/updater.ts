@@ -87,6 +87,20 @@ export function onUpdateEvent(update: UpdateState) {
   }));
 }
 
+/** 停止连接或切换桥接实例时取消在途更新初始化与检查并清空桥接引用，避免停机后旧回包触发检查。 */
+export function stopUpdater(bridge?: ClientBridge) {
+  if (bridge && activeBridge !== bridge) return;
+  activeBridge = null;
+  checkSeq += 1;
+  silentCheckRunning = false;
+  configReady = false;
+  installBusy = false;
+  configQueue = Promise.resolve();
+  if (useUpdater.getState().installing) {
+    useUpdater.setState({ installing: false });
+  }
+}
+
 export async function initUpdater(bridge: ClientBridge) {
   const switched = activeBridge !== bridge;
   activeBridge = bridge;

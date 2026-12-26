@@ -46,7 +46,7 @@ import {
   dismissNotifyToastsForHub,
   setNotifyToastNavigator,
 } from "./notifyToast";
-import { clearHubOfflineCache } from "./offlineCache";
+import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
@@ -55,8 +55,9 @@ import * as rpc from "./rpc";
 import { clearSessionMergeState } from "./sessionIndex";
 import { ingest, loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
 import { invalidateAllHydrations } from "./timelineCache";
+import { isStatusBusy } from "./types";
 import { clearWebTargetSyncState } from "./ui";
-import { initUpdater, onUpdateEvent } from "./updater";
+import { initUpdater, onUpdateEvent, stopUpdater } from "./updater";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 
 const BATCH_MS = 16;
@@ -64,6 +65,8 @@ type BatchDrainMode = "flush" | "sync_only" | "discard";
 let drainPendingBatch: (mode?: BatchDrainMode) => void = () => undefined;
 let scheduleCatchupFlush: (hubId: string | null, epoch: number) => void = () => undefined;
 let cancelCatchupFlush: () => void = () => undefined;
+let activeStop: (() => void) | null = null;
+let hubListSeq = 0;
 
 export {
   canNativeHtmlPreview,
@@ -103,8 +106,11 @@ function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
 
 const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotification: true });
 
-/** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
+/** 启动连接，返回停止函数（重复启动时自动回收上一次监听与定时器）。 */
 export function startConnection(b: ClientBridge): () => void {
+  activeStop?.();
+  activeStop = null;
+  hubListSeq += 1;
   rpc.setBridge(b);
   const gen = rpc.nextGeneration();
   resetHubEpoch();
@@ -249,7 +255,12 @@ export function startConnection(b: ClientBridge): () => void {
   });
   void bootstrap(b, gen);
   void initUpdater(b);
-  return () => {
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (activeStop === stop) activeStop = null;
+    stopUpdater(b);
     offNotifyToast();
     offHubFocus();
     offActiveSession();
@@ -263,6 +274,8 @@ export function startConnection(b: ClientBridge): () => void {
     off();
     catchupCtrl.cancel();
     if (rpc.isGeneration(gen)) {
+      cancelAllCacheWrites();
+      hubListSeq += 1;
       rpc.nextGeneration();
       resetHubEpoch();
       drainPendingBatch = () => undefined;
@@ -272,6 +285,16 @@ export function startConnection(b: ClientBridge): () => void {
       alertBatch.reset();
     }
   };
+  activeStop = stop;
+  return stop;
+}
+
+async function refreshHubList(b: ClientBridge, gen: number): Promise<HubEntry[] | null> {
+  const seq = (hubListSeq += 1);
+  const hubs = await b.listHubs();
+  if (!rpc.isGeneration(gen) || seq !== hubListSeq) return null;
+  useMesh.setState({ hubs });
+  return hubs;
 }
 
 async function bootstrap(b: ClientBridge, gen: number) {
@@ -279,8 +302,9 @@ async function bootstrap(b: ClientBridge, gen: number) {
   try {
     await refreshLocalHub(gen).catch(() => undefined);
     if (!rpc.isGeneration(gen)) return;
+    const listSeq = (hubListSeq += 1);
     let hubs = await b.listHubs();
-    if (!rpc.isGeneration(gen)) return;
+    if (!rpc.isGeneration(gen) || listSeq !== hubListSeq) return;
     if (hubs.length === 0) {
       try {
         hubs = await localHub.adoptLocalHubWith(b);
@@ -288,7 +312,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
         if (rpc.isGeneration(gen)) reportError(err);
       }
     }
-    if (!rpc.isGeneration(gen)) return;
+    if (!rpc.isGeneration(gen) || listSeq !== hubListSeq) return;
     useMesh.setState({ hubs });
     const rawCold = await b.takePendingNotification().catch(() => null);
     if (!rpc.isGeneration(gen)) return;
@@ -344,9 +368,14 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
     if (!rpc.isHubEpoch(epoch)) return;
     state = await b.getHubState(hubId);
   } catch (err) {
-    if (rpc.isHubEpoch(epoch)) {
-      useMesh.setState({ connection: { state: "disconnected", reason: null } });
-    }
+    if (!rpc.isHubEpoch(epoch)) return;
+    invalidateLinkScopes();
+    useMesh.setState({
+      connection: { state: "disconnected", reason: null },
+      currentLink: null,
+      links: [],
+      externalMcps: [],
+    });
     throw err;
   }
   if (rpc.isHubEpoch(epoch)) onConnection(state);
@@ -376,9 +405,8 @@ export async function pairHub(code: string): Promise<HubEntry> {
   const gen = rpc.currentGeneration();
   const entry = await b.pairHub(code);
   if (!rpc.isGeneration(gen)) return entry;
-  const hubs = await b.listHubs();
-  if (!rpc.isGeneration(gen)) return entry;
-  useMesh.setState({ hubs });
+  const hubs = await refreshHubList(b, gen);
+  if (!hubs) return entry;
   const currentHubId = useMesh.getState().hubId;
   if (!currentHubId || currentHubId === entry.hubId) await connectHub(entry.hubId);
   return entry;
@@ -412,9 +440,8 @@ export async function removeHub(hubId: string) {
   }
   await Promise.all([cacheCleared, b.removeHub(hubId)]);
   if (!rpc.isGeneration(gen)) return;
-  const hubs = await b.listHubs();
-  if (!rpc.isGeneration(gen)) return;
-  useMesh.setState({ hubs });
+  const hubs = await refreshHubList(b, gen);
+  if (!hubs) return;
   if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
   if (wasCurrent && rpc.isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
 }
@@ -460,10 +487,9 @@ function onConnection(next: HubConnectionState) {
   }
   const lastSeq = prevState.lastSeq;
   const activeHubId = prevState.hubId;
-  alertBatch.onConnected(activeHubId, next.latestSeq, prev !== "connected");
-  scheduleCatchupFlush(activeHubId, epoch);
-  // Hub 重建库导致服务端序号倒退时，清空旧时间线、会话缓存与瞬态并重置游标，防止新事件被旧 seq 拦截。
+  // Hub 重建库导致服务端序号倒退时，递增代际并清空旧时间线、会话缓存与瞬态，防止旧库在途 RPC 复活已删会话。
   const seqRolledBack = lastSeq > 0 && next.latestSeq < lastSeq;
+  let activeEpoch = epoch;
   const connPatch = (s: ReturnType<typeof useMesh.getState>) =>
     buildConnectedStatePatch(s, {
       next,
@@ -473,6 +499,7 @@ function onConnection(next: HubConnectionState) {
       resetLastSeq: seqRolledBack,
     });
   if (seqRolledBack) {
+    activeEpoch = resetHubEpoch("discard");
     void clearHubOfflineCache(activeHubId);
     invalidateLiveState(() => drainPendingBatch("discard"), {
       resetSessions: true,
@@ -483,29 +510,44 @@ function onConnection(next: HubConnectionState) {
     if (prev !== "connected") loadingBuffers.clear();
     useMesh.setState(connPatch);
   }
+  alertBatch.onConnected(activeHubId, next.latestSeq, prev !== "connected");
+  scheduleCatchupFlush(activeHubId, activeEpoch);
   // 仅当断连已超出静默宽限期（用户已感知到重连提示）时才弹“已重连”轻提示，避免短闪断频繁刷屏。
   if (prev === "reconnecting" && prevGrace === null && lastSeq > 0 && next.latestSeq >= lastSeq) {
     const missed = Math.max(0, next.latestSeq - lastSeq);
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
   if (prev !== "connected" || seqRolledBack) {
-    // 同 Hub 携带有效 since_seq 的闪断重连会由服务端增量补齐所有 session_updated / hub_invalidated，
-    // 跳过已完成初始同步的大体积切片（如全量会话列表），大幅压低弱网重连流量突刺。
-    const skipSynced = prev === "reconnecting" && !seqRolledBack && lastSeq > 0;
+    // 仅在静默闪断宽限期内且本地无活跃/常驻会话时信任 since_seq 跳过全量切片；
+    // 超出宽限期或存在忙碌态（如 Hub 重启同库恢复不补发 session_updated）必须重拉 sessions 校准。
+    const hasVolatileSession =
+      prevState.sessions.some((s) => !s.archived && (isStatusBusy(s.status) || s.process_alive)) ||
+      Object.values(prevState.collabs).some((list) =>
+        list.some(
+          (c) =>
+            !c.archived && (isStatusBusy(c.status) || c.turns.some((t) => t.status === "running")),
+        ),
+      );
+    const skipSynced =
+      prev === "reconnecting" &&
+      prevGrace !== null &&
+      !seqRolledBack &&
+      lastSeq > 0 &&
+      !hasVolatileSession;
     void refreshHub(false, { skipSynced });
     const activeId = useMesh.getState().activeId;
     if (activeId && useMesh.getState().collabDirty[activeId]) {
-      void refreshCollabIfDirty(activeId, epoch);
+      void refreshCollabIfDirty(activeId, activeEpoch);
     }
-  } else if (isSessionsScopeSynced(epoch)) {
+  } else if (isSessionsScopeSynced(activeEpoch)) {
     const opened = notifyNav.applyNotificationOnSessionsReady(
       useMesh.getState().hubId,
-      epoch,
+      activeEpoch,
       rpc.isHubEpoch,
     );
     const activeId = opened ?? useMesh.getState().activeId;
     if (activeId && useMesh.getState().collabDirty[activeId]) {
-      void refreshCollabIfDirty(activeId, epoch);
+      void refreshCollabIfDirty(activeId, activeEpoch);
     }
   }
 }

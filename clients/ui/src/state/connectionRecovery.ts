@@ -6,9 +6,11 @@ import type { CollabTurnEventsState } from "./collabModel";
 import { clearCollabRefreshes } from "./collabRefresh";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { clearHubFlights } from "./hubSync";
+import { clearAllPendingModels } from "./modelSwitch";
 import { announceAlerts } from "./notify";
 import { dismissNotifyToastsForHub } from "./notifyToast";
 import { cancelHubCacheWrites } from "./offlineCache";
+import { clearAllPendingSends } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
 import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import { clearSessionMergeState } from "./sessionIndex";
@@ -198,7 +200,7 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
   });
 }
 
-/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉。 */
+/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉；重置会话时同步复位面板、聚焦与在途状态。 */
 export function invalidateLiveState(
   discardPendingBatch: () => void,
   options: {
@@ -209,15 +211,30 @@ export function invalidateLiveState(
 ) {
   discardPendingBatch();
   clearCollabRefreshes();
-  if (options.resetSessions) clearHubFlights();
+  if (options.resetSessions) {
+    clearHubFlights();
+    clearAllPendingSends();
+    clearAllPendingModels();
+    clearWebTargetSyncState();
+    clearSessionMergeState();
+  }
   loadingBuffers.clear();
   forgetTimelines();
   clearQueueHeld();
-  if (options.resetSessions) clearSessionMergeState();
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,
     sessionLoadGen: s.sessionLoadGen + 1,
-    ...(options.resetSessions ? { sessions: [] } : {}),
+    ...(options.resetSessions
+      ? {
+          sessions: [],
+          activeId: null,
+          panels: {},
+          fileOpenRequest: null,
+          gitCommitRequest: null,
+          composerInsert: null,
+          narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
+        }
+      : {}),
     ...(options.nextLastSeq !== undefined ? { lastSeq: options.nextLastSeq } : {}),
     ...(options.extraPatch ? options.extraPatch(s) : {}),
   }));
