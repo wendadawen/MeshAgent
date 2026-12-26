@@ -43,18 +43,30 @@ function compactText(before: number, after: number | undefined) {
     : `上下文已压缩 · ${tokens(before)} → ${tokens(after)}`;
 }
 
+/** 记录已折叠成 compact note 的原回合 turnId，避免重复 turn_finished 二次累加统计。 */
+const compactNoteTurnIds = new WeakMap<Entry, string>();
+
+export function getCompactNoteTurnId(entry: Entry): string | undefined {
+  return compactNoteTurnIds.get(entry);
+}
+
 /** 正常结束和跨页缝合后都按同一规则收尾。 */
 export function finalizeEntry(turn: TurnEntry): Entry {
   if (turn.state === "live") return turn;
-  if (turn.compactFrom !== null && turn.state === "done" && !turn.parts.length) {
+  const hasMeaningfulParts = turn.parts.some(
+    (p) => (p.kind !== "text" && p.kind !== "think") || p.text.length > 0,
+  );
+  if (turn.compactFrom !== null && turn.state === "done" && !hasMeaningfulParts) {
     const after = turn.measuredContext;
-    return {
+    const note: Entry = {
       kind: "note",
       key: turn.key,
       ts: turn.finishedAt ?? turn.ts,
       text: compactText(turn.compactFrom, after),
       ...(turn.compactFrom === 0 && after !== undefined ? { compactTo: after } : {}),
     };
+    if (turn.turnId) compactNoteTurnIds.set(note, turn.turnId);
+    return note;
   }
   return {
     ...turn,
@@ -69,6 +81,7 @@ function dedupeSyntheticPending(
   entries: Entry[],
   open: number | null,
   fallbackOpen: number | null,
+  liveFallback?: TurnEntry | null,
 ): { entries: Entry[]; open: number | null } {
   const realCards = new Set<string>();
   let hasSynthetic = false;
@@ -115,9 +128,12 @@ function dedupeSyntheticPending(
   }
 
   const cleaned: Entry[] = [];
-  let nextOpen = open;
-  for (const entry of entries) {
+  let nextOpen: number | null = null;
+  let fellBack = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
     if (entry.kind !== "turn" || !isSyntheticPendingTurn(entry)) {
+      if (open === i) nextOpen = cleaned.length;
       cleaned.push(entry);
       continue;
     }
@@ -126,21 +142,29 @@ function dedupeSyntheticPending(
       return !key || !realCards.has(key);
     });
     if (remaining.length === 0) {
-      if (nextOpen === cleaned.length) nextOpen = fallbackOpen;
-      else if (nextOpen !== null && nextOpen > cleaned.length) nextOpen -= 1;
+      if (open === i) {
+        nextOpen = fallbackOpen;
+        fellBack = true;
+      }
       continue;
     }
     if (remaining.length !== entry.parts.length) {
       const allDeferred = remaining.every((p) => p.kind === "question" && p.deferred);
-      if (allDeferred && nextOpen === cleaned.length) {
+      if (allDeferred && open === i) {
         cleaned.push({ ...entry, state: "done", parts: remaining });
         nextOpen = fallbackOpen;
+        fellBack = true;
       } else {
+        if (open === i) nextOpen = cleaned.length;
         cleaned.push({ ...entry, parts: remaining });
       }
     } else {
+      if (open === i) nextOpen = cleaned.length;
       cleaned.push(entry);
     }
+  }
+  if (fellBack && nextOpen !== null && liveFallback && cleaned[nextOpen]?.kind === "turn") {
+    cleaned[nextOpen] = { ...(cleaned[nextOpen] as TurnEntry), state: "live" };
   }
   return { entries: cleaned, open: nextOpen };
 }
@@ -154,18 +178,26 @@ export function prependOlderPage(
   fold: (events: EventEnvelope[], base?: Timeline) => Timeline,
 ): Timeline {
   const before = current.firstSeq ?? Infinity;
-  const old = fold(olderEvents.filter((e) => e.seq < before));
+  const old = fold(
+    olderEvents.filter(
+      (e) => typeof e.seq === "number" && Number.isFinite(e.seq) && e.seq < before,
+    ),
+  );
+  // 空页或全重叠页时 firstSeq 无法推进，强制收口 hasMore 防止分页请求死循环。
+  if (old === emptyTimeline) {
+    return { ...current, hasMore: false, loadingMore: false, loadEarlierFailed: false };
+  }
   const flags = { hasMore, loadingMore: false, loadEarlierFailed: false };
-  if (old === emptyTimeline) return { ...current, ...flags };
   if (old.entries === emptyTimeline.entries) old.entries = [];
   const older = openTurn(old);
-  const firstRaw = current.entries[0];
-  const first = firstRaw && !isSyntheticPendingTurn(firstRaw) ? firstRaw : undefined;
-  let skip = 0;
+  const firstRealIdx = current.entries.findIndex((e) => !isSyntheticPendingTurn(e));
+  const first = firstRealIdx >= 0 ? current.entries[firstRealIdx] : undefined;
+  let currentTail = current.entries;
   let context = current.contextSeq ? current.context : old.context;
   let contextSeq = current.contextSeq ?? old.contextSeq;
   let open = current.open === null ? null : current.open + old.entries.length;
   let fallbackOpen: number | null = null;
+  let liveFallback: TurnEntry | null = null;
   if (
     older &&
     old.open !== null &&
@@ -184,12 +216,24 @@ export function prependOlderPage(
       context = turn.measuredContext ?? null;
       contextSeq = first.endSeq;
     }
-    skip = 1;
-    if (open !== null) open--;
+    currentTail = current.entries
+      .slice(0, firstRealIdx)
+      .concat(current.entries.slice(firstRealIdx + 1));
+    if (current.open === null) open = turn.state === "live" ? old.open : null;
+    else if (current.open === firstRealIdx) open = turn.state === "live" ? old.open : null;
+    else if (current.open < firstRealIdx) {
+      open = old.entries.length + current.open;
+      if (turn.state === "live") {
+        fallbackOpen = old.open;
+        liveFallback = turn;
+        old.entries[old.open] = { ...turn, state: "done" };
+      }
+    } else open = old.entries.length + current.open - 1;
   } else if (first) {
     closeOpen(old);
     // 水位更新和 turn_finished 也可能各在一页，保留夹在两页之间的实测值。
     if (
+      firstRealIdx === 0 &&
       !old.entries.length &&
       first.kind === "turn" &&
       !first.hasStart &&
@@ -200,33 +244,51 @@ export function prependOlderPage(
         measuredContext: first.measuredContext ?? old.headContext,
         compactBoundary: old.headCompactBoundary || first.compactBoundary,
       });
-      skip = 1;
-    } else if (first.kind === "note" && first.compactTo !== undefined && old.context !== null) {
+      currentTail = current.entries.slice(1);
+    } else if (
+      firstRealIdx === 0 &&
+      first.kind === "note" &&
+      first.compactTo !== undefined &&
+      old.context !== null
+    ) {
       old.entries.push({
         ...first,
         text: compactText(old.context, first.compactTo),
         compactTo: undefined,
       });
-      skip = 1;
-    } else if (first.kind === "turn" && first.hasStart && old.userPending && !first.retry) {
+      currentTail = current.entries.slice(1);
+    } else if (
+      firstRealIdx === 0 &&
+      first.kind === "turn" &&
+      first.hasStart &&
+      old.userPending &&
+      !first.retry
+    ) {
       old.entries.push({ ...first, retry: old.lastUser });
-      skip = 1;
+      currentTail = current.entries.slice(1);
     }
   } else if (older && old.open !== null) {
     fallbackOpen = old.open;
-    if (open === null) open = old.open;
-    old.entries[old.open] = {
+    const mergedOlder: TurnEntry = {
       ...older,
       measuredContext: current.headContext ?? older.measuredContext,
       compactBoundary: current.headCompactBoundary || older.compactBoundary,
     };
+    if (open === null) {
+      open = old.open;
+      old.entries[old.open] = mergedOlder;
+    } else {
+      // 仅剩合成 pending-* 且其自身为 live 时，先收口旧回合避免出现双 live；若合成项被完全去重再恢复。
+      liveFallback = mergedOlder;
+      old.entries[old.open] = { ...mergedOlder, state: "done" };
+    }
   }
   const unresolved = { ...old.orphanDecisions, ...current.orphanDecisions };
   for (const [key, value] of Object.entries(unresolved)) {
     if (applyDecision(old.entries, key, value)) delete unresolved[key];
   }
-  const rawEntries = old.entries.concat(current.entries.slice(skip));
-  const deduped = dedupeSyntheticPending(rawEntries, open, fallbackOpen);
+  const rawEntries = old.entries.concat(currentTail);
+  const deduped = dedupeSyntheticPending(rawEntries, open, fallbackOpen, liveFallback);
   const { entries } = deduped;
   open = deduped.open;
   const stats = current.statsAuthoritative

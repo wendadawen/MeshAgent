@@ -9,7 +9,12 @@ import { isNarrowViewport } from "../lib/format";
 import { runIngest, runRestoreSessionList, type DeferredPendingItem } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import { clearAllPendingSends, consumePendingSend, hasPendingSends } from "./pendingSends";
+import {
+  clearAllPendingSends,
+  consumePendingSend,
+  hasPendingSends,
+  onPendingSendRemoved,
+} from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
 import { appendCappedToast } from "./sessionIndex";
 import { isSessionStreamWatched } from "./streamWatch";
@@ -202,6 +207,15 @@ export const useMesh = create<MeshState>()(() => ({
 const TOAST_MS = 2000;
 const ERROR_TOAST_MS = 4000;
 let toastSeq = 0;
+const toastTimers = new Map<number, number>();
+
+function clearToastTimer(id: number) {
+  const timer = toastTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    toastTimers.delete(id);
+  }
+}
 
 /** 弹出提示；全局最多同屏显示 3 条（普通 + 通知合并封顶），带原始说明的错误不自动消失需手动关闭。 */
 export function toast(
@@ -213,14 +227,31 @@ export function toast(
 ) {
   const id = (toastSeq += 1);
   const item = { id, text, icon, tone, detail, action };
-  useMesh.setState((s) => ({ toasts: appendCappedToast(s.toasts, item) }));
+  useMesh.setState((s) => {
+    const next = appendCappedToast(s.toasts, item);
+    if (toastTimers.size > 0) {
+      const alive = new Set(next.map((t) => t.id));
+      for (const tid of [...toastTimers.keys()]) {
+        if (!alive.has(tid)) clearToastTimer(tid);
+      }
+    }
+    return { toasts: next };
+  });
   if (!detail && !action) {
-    window.setTimeout(() => dismissToast(id), tone === "error" ? ERROR_TOAST_MS : TOAST_MS);
+    const timer = window.setTimeout(
+      () => {
+        toastTimers.delete(id);
+        dismissToast(id);
+      },
+      tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
+    );
+    toastTimers.set(id, timer);
   }
   return id;
 }
 
 export function dismissToast(id: number) {
+  clearToastTimer(id);
   useMesh.setState((s) => {
     if (!s.toasts.some((t) => t.id === id)) return s;
     return { toasts: s.toasts.filter((t) => t.id !== id) };
@@ -274,6 +305,20 @@ function deferPendingConsume(sid: string, item: DeferredPendingItem) {
   if (list) list.push(item);
   else deferredPendingConsumes.set(sid, [item]);
 }
+
+onPendingSendRemoved((sid, item) => {
+  const list = deferredPendingConsumes.get(sid);
+  if (!list?.length) return;
+  if (!hasPendingSends(sid)) {
+    deferredPendingConsumes.delete(sid);
+    return;
+  }
+  const idx = list.findIndex((x) => x.text === item.text && x.imageCount === item.images.length);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    if (list.length === 0) deferredPendingConsumes.delete(sid);
+  }
+});
 
 useMesh.subscribe((s, prev) => {
   if (s.hubId !== prev.hubId) {

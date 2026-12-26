@@ -85,6 +85,7 @@ export function openNewChat(
   const active = state.sessions.find((s) => s.id === state.activeId);
   const parent = active?.parent_id ? state.sessions.find((s) => s.id === active.parent_id) : active;
   const prefs = usePrefs.getState();
+  if (prefs.panelMaximized) prefs.set({ panelMaximized: false });
   const last = resolveLastChoice(
     state.hubId ? prefs.lastByHub[state.hubId] : undefined,
     prefs.last,
@@ -102,6 +103,9 @@ export function openNewChat(
     mode: "chat",
     narrowView: "chat",
     dialog: null,
+    fileOpenRequest: null,
+    gitCommitRequest: null,
+    composerInsert: null,
     ...prepareNewChatState(s, options, dir, noDir, makeIdempotencyKey),
   }));
 }
@@ -182,17 +186,26 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         }
         claimSyncSeq("modelPrefs", nextSyncSeq());
         recordLocalSessionCreated(session.id);
+        const prefs = usePrefs.getState();
+        if (prefs.panelMaximized) prefs.set({ panelMaximized: false });
         useMesh.setState((s) => ({
           ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false, cleared),
           sessions: upsertFreshSession(s.sessions, session),
           modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
-          ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
+          ...(s.newChat?.key === key
+            ? {
+                activeId: session.id,
+                newChat: null,
+                fileOpenRequest: null,
+                gitCommitRequest: null,
+                composerInsert: null,
+              }
+            : {}),
         }));
         const afterCreate = useMesh.getState();
         if (afterCreate.hubId === targetHubId && afterCreate.sessions.length > 0) {
           scheduleShellCacheWrite(afterCreate.hubId, afterCreate.sessions, afterCreate.activeId);
         }
-        const prefs = usePrefs.getState();
         const prev = resolveLastChoice(
           targetHubId ? prefs.lastByHub[targetHubId] : undefined,
           prefs.last,
@@ -297,7 +310,7 @@ async function sendMessageWithKey(
       if (isHubEpoch(epoch)) reportError(err);
       return { ok: false, uncertain };
     } finally {
-      if (showOptimistic) {
+      if (showOptimistic && isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) {
         if (keepUntilEvent) schedulePendingSendCleanup(sessionId, idempotencyKey);
         else removePendingSend(sessionId, idempotencyKey);
       }

@@ -25,6 +25,8 @@ interface HubAlertState {
   deferredRequests: Set<string>;
   /** 已处理/提醒过的轮次键 `sessionId\0turnId`（有界 FIFO）。 */
   handledTurns: Set<string>;
+  /** 本轮补齐窗口内新写入 `handledTurns` 的轮次键，未收敛回退时同步回滚防重放跳过清理。 */
+  catchupAddedTurns: Set<string>;
   /** 已提醒过的审批/提问键 `sessionId\0requestId`（有界 FIFO）。 */
   notifiedRequests: Set<string>;
   /** 已解决的审批/提问键 `sessionId\0requestId`（有界 FIFO）。 */
@@ -50,6 +52,7 @@ const emptyHubState = (): HubAlertState => ({
   catchupPending: new Map(),
   deferredRequests: new Set(),
   handledTurns: new Set(),
+  catchupAddedTurns: new Set(),
   notifiedRequests: new Set(),
   resolvedRequests: new Set(),
 });
@@ -135,6 +138,7 @@ function promoteCatchup(
 ) {
   state.catchupUntil = null;
   state.catchupBaseSeq = null;
+  state.catchupAddedTurns.clear();
   for (const [key, item] of state.catchupPending) {
     if (state.resolvedRequests.has(key) || state.notifiedRequests.has(key)) continue;
     setBounded(livePending, key, item, limit);
@@ -245,9 +249,10 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             recordDecision("question", id, deferred);
           } else if (ev.type === "turn_finished") {
             const turnId = cleanId(ev.turn_id);
-            const freshTurn =
-              !turnId || addBounded(state.handledTurns, makeKey(sid, turnId), limit);
+            const turnKey = turnId ? makeKey(sid, turnId) : null;
+            const freshTurn = !turnKey || addBounded(state.handledTurns, turnKey, limit);
             if (freshTurn) {
+              if (turnKey && inCatchup) state.catchupAddedTurns.add(turnKey);
               const keepDeferred = ev.ok && !ev.interrupted;
               dropSessionPending(state.catchupPending, sid, keepDeferred);
               dropSessionPending(livePending, sid, keepDeferred);
@@ -300,9 +305,13 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       if (!state) return;
       if (rollbackSeq && state.catchupUntil !== null && state.catchupBaseSeq !== null) {
         state.lastSeenSeq = state.catchupBaseSeq;
+        for (const turnKey of state.catchupAddedTurns) {
+          state.handledTurns.delete(turnKey);
+        }
       }
       state.catchupUntil = null;
       state.catchupBaseSeq = null;
+      state.catchupAddedTurns.clear();
       state.catchupPending.clear();
     },
 
@@ -310,12 +319,16 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
-      // 离开 Hub 时同步清空 catchupPending 防止切回弹出幽灵通知，并将未收敛补齐水位回退到进入补齐前。
+      // 离开 Hub 时同步清空 catchupPending 防止切回弹出幽灵通知，并同步回退水位与本轮补齐记录的 handledTurns。
       if (state.catchupUntil !== null && state.catchupBaseSeq !== null) {
         state.lastSeenSeq = state.catchupBaseSeq;
+        for (const turnKey of state.catchupAddedTurns) {
+          state.handledTurns.delete(turnKey);
+        }
       }
       state.catchupUntil = null;
       state.catchupBaseSeq = null;
+      state.catchupAddedTurns.clear();
       state.catchupPending.clear();
     },
 

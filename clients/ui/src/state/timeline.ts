@@ -14,7 +14,13 @@ import {
   upsertQuestionPart,
   upsertToolStarted,
 } from "./timelineHelpers";
-import { closeOpen, finalizeEntry, openTurn, prependOlderPage } from "./timelinePrepend";
+import {
+  closeOpen,
+  finalizeEntry,
+  getCompactNoteTurnId,
+  openTurn,
+  prependOlderPage,
+} from "./timelinePrepend";
 import { markPreBlocked, recordStreamTiming } from "./timing";
 import type { Entry, Part, Timeline, TurnEntry, OrphanDecision } from "./types";
 
@@ -40,9 +46,11 @@ export const EMPTY_TIMELINE: Timeline = {
   statsAuthoritative: false,
 };
 
+const isValidSeq = (seq: unknown): seq is number => typeof seq === "number" && Number.isFinite(seq);
+
 /** 用 Hub 下发的全量权威统计初始化时间线基线，保证各端首屏统计与曲线 100% 一致。 */
 export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined): Timeline {
-  if (!stats || stats.as_of_seq < tl.statsSeq) return tl;
+  if (!stats || !isValidSeq(stats.as_of_seq) || stats.as_of_seq < tl.statsSeq) return tl;
   return {
     ...tl,
     turnCount: stats.turn_count,
@@ -75,9 +83,26 @@ interface StreamDraft {
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
   const hit = base === EMPTY_TIMELINE ? collabPages.get(events) : undefined;
   if (hit) return hit;
+  // 先校验有效序号并检测批内乱序；仅乱序时复制排序，避免提前抬高 lastSeq 吞掉同批较小序号事件。
+  let prevSeq = -Infinity;
+  let needsSort = false;
+  let hasInvalid = false;
+  for (let i = 0; i < events.length; i += 1) {
+    const seq = events[i]!.seq;
+    if (!isValidSeq(seq)) {
+      hasInvalid = true;
+      continue;
+    }
+    if (seq < prevSeq) needsSort = true;
+    else prevSeq = seq;
+  }
+  const ordered =
+    needsSort || hasInvalid
+      ? events.filter((e) => isValidSeq(e.seq)).sort((a, b) => a.seq - b.seq)
+      : events;
   const stream: StreamDraft = {};
   let draft = base;
-  for (const env of events) {
+  for (const env of ordered) {
     if (env.seq <= draft.lastSeq) continue;
     // 仅首次写入复制 entries；历史回合与外部快照永远不就地修改。
     if (draft === base) draft = { ...base, firstSeq: base.firstSeq ?? env.seq };
@@ -376,19 +401,32 @@ function finishTurn(
   ev: Extract<Event, { type: "turn_finished" }>,
 ): Timeline {
   const turn = openTurn(t);
-  // 已存在同 turnId 的历史回合（含 open === null 时）幂等返回，避免重复记账或误将时间线标旧。
+  // 已存在同 turnId 的历史回合（含已折叠成 compact note 的回合）幂等返回，避免重复记账或误将时间线标旧。
   if (
     ev.turn_id &&
-    t.entries.some((e) => e !== turn && e.kind === "turn" && e.turnId === ev.turn_id)
+    t.entries.some(
+      (e) =>
+        e !== turn &&
+        ((e.kind === "turn" && e.turnId === ev.turn_id) ||
+          (e.kind === "note" && getCompactNoteTurnId(e) === ev.turn_id)),
+    )
   )
     return t;
-  if (env.seq > t.statsSeq) {
+  const mismatchedOpen = Boolean(turn?.turnId && ev.turn_id && turn.turnId !== ev.turn_id);
+  if (isValidSeq(env.seq) && env.seq > t.statsSeq) {
     t.turnCount++;
     if (ev.usage) {
       t.totalUsage = addUsage(t.totalUsage, ev.usage);
       t.hasUsage = true;
     }
     t.statsSeq = env.seq;
+  }
+  if (mismatchedOpen) {
+    // 迟到或错配 turnId 的 turn_finished 绝不能误杀当前活跃回合。
+    if (ev.error) {
+      return push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error });
+    }
+    return t;
   }
   if (!turn && (t.loaded || t.entries.length)) {
     if (ev.error) {

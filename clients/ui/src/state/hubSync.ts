@@ -21,13 +21,29 @@ const appliedSync = {
   links: 0,
   mcps: 0,
 };
+const appliedReadSync = {
+  settings: 0,
+  modelPrefs: 0,
+  sessions: 0,
+  providers: 0,
+  links: 0,
+  mcps: 0,
+};
 
 type SyncScope = keyof typeof appliedSync;
 export const nextSyncSeq = () => (syncSeq += 1);
 
+/** 写操作或失效屏障序号认领：仅受更高写入/屏障序号限制，避免并发旧读先返回丢弃已提交写回包。 */
 export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
   if (seq < appliedSync[scope]) return false;
   appliedSync[scope] = seq;
+  return true;
+}
+
+/** 读操作序号认领：受最新已应用读/写序号双重限制，且不抬高写操作屏障。 */
+function claimReadSyncSeq(scope: SyncScope, seq: number): boolean {
+  if (seq < appliedReadSync[scope] || seq < appliedSync[scope]) return false;
+  appliedReadSync[scope] = seq;
   return true;
 }
 
@@ -65,10 +81,11 @@ export function applyHubSettingsReply(
   syncRelay = false,
   reqSeq?: number,
 ) {
-  if (reqSeq !== undefined && !claimSyncSeq("settings", reqSeq)) return;
+  const claim = syncRelay ? claimReadSyncSeq : claimSyncSeq;
+  if (reqSeq !== undefined && !claim("settings", reqSeq)) return;
   applyHubName(hubId, reply.name);
   if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
-  const applyPrefs = reqSeq === undefined || claimSyncSeq("modelPrefs", reqSeq);
+  const applyPrefs = reqSeq === undefined || claim("modelPrefs", reqSeq);
   useMesh.setState((s) => ({
     idleMinutes: reply.idle_minutes,
     delegatedModels: reply.delegated_models ?? {},
@@ -190,29 +207,59 @@ function applyPendingNotificationIfReady(epoch: number) {
 
 /** 异步水合本地离线缓存（会话列表壳 + 最近活跃对话快照），绝不用旧缓存覆盖已到达的线上真源。 */
 export async function hydrateHubOffline(hubId: string, epoch: number) {
-  const shell = await readShellCache(hubId);
-  if (!shell || !isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+  const shellHydrationToken = captureHydrationGen(hubId, "__shell__");
+  let shell: Awaited<ReturnType<typeof readShellCache>>;
+  try {
+    shell = await readShellCache(hubId);
+  } catch {
+    return;
+  }
+  if (
+    !shell ||
+    !Array.isArray(shell.sessions) ||
+    !isHubEpoch(epoch) ||
+    !isHydrationCurrent(hubId, "__shell__", shellHydrationToken) ||
+    useMesh.getState().hubId !== hubId
+  ) {
+    return;
+  }
+  const validSessions = shell.sessions.filter(
+    (item) => Boolean(item) && typeof item === "object" && typeof item.id === "string" && item.id,
+  );
+  if (validSessions.length === 0) return;
   let pickedActiveId: string | null = null;
   const validShellLast =
     shell.lastActiveId &&
-    shell.sessions.some((item) => item.id === shell.lastActiveId && !item.archived)
+    validSessions.some((item) => item.id === shell.lastActiveId && !item.archived)
       ? shell.lastActiveId
       : null;
   useMesh.setState((s) => {
     if (s.hubId !== hubId || isSessionsScopeSynced(epoch) || s.sessions.length > 0) {
       return s;
     }
-    const activeId = s.activeId ?? (s.newChat || s.notificationTarget ? null : validShellLast);
+    const skipAutoActive =
+      Boolean(s.newChat) ||
+      Boolean(s.notificationTarget) ||
+      notifyNav.hasPendingNotification(hubId);
+    const activeId = s.activeId ?? (skipAutoActive ? null : validShellLast);
     pickedActiveId = activeId;
-    return { sessions: shell.sessions, ...(activeId ? { activeId } : {}) };
+    return { sessions: validSessions, ...(activeId ? { activeId } : {}) };
   });
   const targetSid = pickedActiveId ?? validShellLast;
   if (!targetSid || isSessionsScopeSynced(epoch)) return;
   const hydrationToken = captureHydrationGen(hubId, targetSid);
-  const tlSnap = await readTimelineCache(hubId, targetSid);
+  let tlSnap: Awaited<ReturnType<typeof readTimelineCache>>;
+  try {
+    tlSnap = await readTimelineCache(hubId, targetSid);
+  } catch {
+    return;
+  }
   if (
     !tlSnap ||
+    !tlSnap.timeline ||
+    !Array.isArray(tlSnap.timeline.entries) ||
     !isHubEpoch(epoch) ||
+    !isHydrationCurrent(hubId, "__shell__", shellHydrationToken) ||
     !isHydrationCurrent(hubId, targetSid, hydrationToken) ||
     useMesh.getState().hubId !== hubId
   ) {
@@ -221,6 +268,8 @@ export async function hydrateHubOffline(hubId: string, epoch: number) {
   useMesh.setState((s) => {
     if (s.hubId !== hubId || isSessionsScopeSynced(epoch) || s.timelines[targetSid]) return s;
     const liveSess = s.sessions.find((item) => item.id === targetSid);
+    // 会话列表已存在但目标会话缺失（已被删除）时禁止回填孤儿时间线。
+    if (s.sessions.length > 0 && !liveSess) return s;
     if (liveSess && (liveSess.archived || liveSess.status === "waiting_approval")) return s;
     return { timelines: { ...s.timelines, [targetSid]: tlSnap.timeline } };
   });
@@ -242,7 +291,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
     notifyNav.markSessionsLoading(epoch);
     try {
       const reply = await invoke({ type: "list_sessions", include_archived: true, query: null });
-      if (!current() || !claimSyncSeq("sessions", seq)) return;
+      if (!current() || !claimReadSyncSeq("sessions", seq)) return;
       if (reply.type !== "sessions") return;
       restoreSessionList(reply.sessions, listToken);
       markScopeSynced("sessions", epoch);
@@ -264,7 +313,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
   }
   if (scope === "providers") {
     const reply = await invoke({ type: "list_providers", force_refresh: false });
-    if (current() && reply.type === "providers" && claimSyncSeq(scope, seq)) {
+    if (current() && reply.type === "providers" && claimReadSyncSeq(scope, seq)) {
       useMesh.setState({ providers: reply.providers });
       markScopeSynced("providers", epoch);
     }
@@ -274,7 +323,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
     const reply = await invoke(
       scope === "links" ? { type: "list_links" } : { type: "list_external_mcps" },
     );
-    if (!current() || !claimSyncSeq(scope, seq)) return;
+    if (!current() || !claimReadSyncSeq(scope, seq)) return;
     if (reply.type === "links") {
       const cur = useMesh.getState().currentLink;
       useMesh.setState({
@@ -287,7 +336,11 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       markScopeSynced("mcps", epoch);
     }
   } catch (err) {
-    if (current() && seq >= appliedSync[scope] && toError(err).code === "unauthorized")
+    if (
+      current() &&
+      seq >= Math.max(appliedSync[scope], appliedReadSync[scope]) &&
+      toError(err).code === "unauthorized"
+    )
       clearLinkIdentity();
     throw err;
   }

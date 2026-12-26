@@ -188,7 +188,7 @@ describe("turn timing", () => {
       env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
       env(2, 1300, { type: "tool_started", call_id: "c2", name: "bash", input_summary: "ls" }),
       env(3, 2500, { type: "text_delta", text: "中途输出" }),
-      env(4, 2600, finish({ duration_ms: 1600 })),
+      env(4, 2600, finish({ turn_id: "t2", duration_ms: 1600 })),
     ]);
     expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
 
@@ -197,7 +197,7 @@ describe("turn timing", () => {
       env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
       env(2, 2000, { type: "text_delta", text: "首段回复" }),
       env(3, 3000, { type: "text_delta", text: "尾段回复" }),
-      env(4, 3000, finish({ duration_ms: 2000, usage: usage(1000, 100) })),
+      env(4, 3000, finish({ turn_id: "t3", duration_ms: 2000, usage: usage(1000, 100) })),
     ]);
     expect(calcTurnTiming(singleStep).ttft).toMatchObject({ value: 1000, estimated: false });
     const { container } = render(<TurnFooter sessionId="s1" turn={singleStep} isLast />);
@@ -214,6 +214,7 @@ describe("turn timing", () => {
         5,
         11_000,
         finish({
+          turn_id: "t4",
           duration_ms: 10_000,
           usage: usage(5000, 150, {
             inferences: [
@@ -259,7 +260,7 @@ describe("turn timing", () => {
         env(3, 1400, { type: "text_delta", text: '"}\n' }),
         env(4, 1750, { type: "text_delta", text: "真正可见正文" }),
         env(5, 2250, { type: "text_delta", text: "继续流式输出" }),
-        env(6, 2300, finish({ duration_ms: 1300 })),
+        env(6, 2300, finish({ turn_id: "t2", duration_ms: 1300 })),
       ]),
     );
     expect(ctrl.ttft).toMatchObject({ value: 750, estimated: false });
@@ -268,7 +269,7 @@ describe("turn timing", () => {
       foldTurn([
         env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
         env(2, 2980, { type: "text_delta", text: "一次性返回正文" }),
-        env(3, 3000, finish({ duration_ms: 2000, usage: usage(100, 30) })),
+        env(3, 3000, finish({ turn_id: "t3", duration_ms: 2000, usage: usage(100, 30) })),
       ]),
     );
     expect(single.ttft.estimated).toBe(true);
@@ -527,7 +528,11 @@ describe("turn timing", () => {
     }));
     const cappedTurn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
-      env(2, 2000, finish({ duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) })),
+      env(
+        2,
+        2000,
+        finish({ turn_id: "t2", duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) }),
+      ),
     ]);
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));

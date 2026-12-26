@@ -63,6 +63,10 @@ export function appendStream(
 ) {
   const last = parts.at(-1);
   const previous = last?.kind === kind ? last : undefined;
+  // 空增量不新建空 Part，避免阻断跨通道 stream_rollback 并破坏 compact 折叠。
+  if (!text && !previous) {
+    return { parts, visibleDelta: "", hasNonWhitespace: false };
+  }
   const raw = previous?.text ?? "";
   const combined = raw + text;
   const part: Part =
@@ -178,7 +182,12 @@ function rollbackParts(
   const next = parts.slice();
   while (remaining > 0 && next.length > 0) {
     const last = next[next.length - 1];
-    if (!last || last.kind !== kind) break;
+    if (!last) break;
+    if ((last.kind === "text" || last.kind === "think") && last.text.length === 0) {
+      next.pop();
+      continue;
+    }
+    if (last.kind !== kind) break;
     const { text, trimmed } = trimTrailingChars(last.text, remaining);
     remaining -= trimmed;
     if (text.length === 0) next.pop();
@@ -407,9 +416,33 @@ export function reconcilePending(
   if (extraParts.length === 0) return base;
   const openEntry = base.open !== null ? base.entries[base.open] : undefined;
   if (openEntry?.kind === "turn" && base.open !== null) {
+    // 异步提问若早于当前活跃回合（来自更早页/旧回合），独立挂为已完结合成条目，绝不误注入新回合污染 TTFT。
+    const deferredOld: Part[] = [];
+    const currentParts: Part[] = [];
+    for (const part of extraParts) {
+      if (part.kind === "question" && part.deferred && part.ts < openEntry.ts) {
+        deferredOld.push(part);
+      } else {
+        currentParts.push(part);
+      }
+    }
     const entries = base.entries.slice();
-    entries[base.open] = { ...openEntry, parts: [...openEntry.parts, ...extraParts] };
-    return { ...base, entries };
+    let nextOpen = base.open;
+    if (currentParts.length > 0) {
+      entries[nextOpen] = { ...openEntry, parts: [...openEntry.parts, ...currentParts] };
+    }
+    if (deferredOld.length > 0) {
+      const defTs = deferredOld[0]!.kind === "question" ? deferredOld[0]!.ts : Date.now();
+      const synthetic: TurnEntry = {
+        ...emptyTurn(`pending-${defTs}`, defTs),
+        state: "done",
+        parts: deferredOld,
+        timing: markPreBlocked(EMPTY_TIMING),
+      };
+      entries.splice(nextOpen, 0, synthetic);
+      nextOpen += 1;
+    }
+    return { ...base, entries, open: nextOpen };
   }
   const ts = approvals[0]?.created_at ?? questions[0]?.created_at ?? Date.now();
   const allDeferredQuestions = extraParts.every((p) => p.kind === "question" && p.deferred);

@@ -25,6 +25,27 @@ const usePendingSendsStore = create<PendingSendsState>()(() => ({
 
 const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const preDispatchChains = new Map<string, Promise<void>>();
+const removalListeners = new Set<(sessionId: string, item: PendingSendItem) => void>();
+
+/** 订阅乐观发送因失败、取消或超时被移除（不含正常 consume），供仓库清理滞留的延迟消费项。 */
+export function onPendingSendRemoved(
+  listener: (sessionId: string, item: PendingSendItem) => void,
+): () => void {
+  removalListeners.add(listener);
+  return () => {
+    removalListeners.delete(listener);
+  };
+}
+
+/** 生成图片列表指纹，便于仅图消息乱序到达时精准匹配对应乐观气泡。 */
+export function computePendingImageDigest(images: readonly ImageAttachment[]): string {
+  return images
+    .map((img) => {
+      const b64 = img.data_base64 ?? "";
+      return `${img.mime_type}:${b64.length}:${b64.slice(0, 16)}:${b64.slice(-16)}`;
+    })
+    .join("|");
+}
 
 function timerKey(sessionId: string, key: string) {
   return `${sessionId}\0${key}`;
@@ -64,17 +85,23 @@ export function addPendingSend(item: PendingSendItem) {
 
 export function removePendingSend(sessionId: string, key: string) {
   clearTimer(sessionId, key);
+  let removed: PendingSendItem | null = null;
   usePendingSendsStore.setState((s) => {
     const prev = s.bySession[sessionId];
     if (!prev?.length) return s;
-    const next = prev.filter((x) => x.key !== key);
-    if (next.length === prev.length) return s;
+    const idx = prev.findIndex((x) => x.key === key);
+    if (idx < 0) return s;
+    removed = prev[idx] ?? null;
+    const next = prev.filter((_, i) => i !== idx);
     if (next.length === 0) {
       const { [sessionId]: _removed, ...rest } = s.bySession;
       return { bySession: rest };
     }
     return { bySession: { ...s.bySession, [sessionId]: next } };
   });
+  if (removed) {
+    for (const listener of removalListeners) listener(sessionId, removed);
+  }
 }
 
 /** 服务端已接收非排队消息后保留乐观气泡直至真实 UserMessage 到达，并加有界兜底防永久残留。 */
@@ -84,6 +111,10 @@ export function schedulePendingSendCleanup(
   ms = CLEANUP_FALLBACK_MS,
 ) {
   clearTimer(sessionId, key);
+  const exists = Boolean(
+    usePendingSendsStore.getState().bySession[sessionId]?.some((x) => x.key === key),
+  );
+  if (!exists) return;
   const tk = timerKey(sessionId, key);
   cleanupTimers.set(
     tk,
@@ -94,13 +125,33 @@ export function schedulePendingSendCleanup(
   );
 }
 
-/** 仅当服务端 UserMessage 的正文与图片数精确命中时移除对应乐观气泡，绝不盲删队首他端/在途消息。 */
-export function consumePendingSend(sessionId: string, text: string, imageCount: number) {
+/** 优先按幂等键或图片指纹精确匹配移除对应乐观气泡；无额外标识时仅在正文与图片数均匹配时移除。 */
+export function consumePendingSend(
+  sessionId: string,
+  text: string,
+  imageCount: number,
+  matchKey?: string,
+  imageDigest?: string,
+) {
   let droppedKey: string | null = null;
   usePendingSendsStore.setState((s) => {
     const prev = s.bySession[sessionId];
     if (!prev?.length) return s;
-    const matchIdx = prev.findIndex((x) => x.text === text && x.images.length === imageCount);
+    let matchIdx = -1;
+    if (matchKey) {
+      matchIdx = prev.findIndex((x) => x.key === matchKey);
+    }
+    if (matchIdx < 0 && imageDigest !== undefined) {
+      matchIdx = prev.findIndex(
+        (x) =>
+          x.text === text &&
+          x.images.length === imageCount &&
+          computePendingImageDigest(x.images) === imageDigest,
+      );
+    }
+    if (matchIdx < 0 && !matchKey && imageDigest === undefined) {
+      matchIdx = prev.findIndex((x) => x.text === text && x.images.length === imageCount);
+    }
     if (matchIdx < 0) return s;
     droppedKey = prev[matchIdx]?.key ?? null;
     const next = prev.filter((_, idx) => idx !== matchIdx);
