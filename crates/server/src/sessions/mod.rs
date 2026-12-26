@@ -18,6 +18,8 @@ mod telemetry;
 mod turn;
 
 #[cfg(test)]
+mod fix2_tests;
+#[cfg(test)]
 mod flow_recovery_tests;
 #[cfg(test)]
 mod flow_tests;
