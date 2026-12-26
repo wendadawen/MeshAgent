@@ -90,6 +90,15 @@ export function useGitTabState(session: Session, active: boolean) {
   const fileDiffCacheRef = useRef(fileDiffCache);
   fileDiffCacheRef.current = fileDiffCache;
   const pendingFocusRef = useRef<{ sha: string; file: string } | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+  const prevLimitRef = useRef<number | null>(null);
+
+  const clearSearchTimer = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  }, []);
 
   const reload = useCallback(
     async (branchVal: string, queryVal: string, limitVal: number) => {
@@ -103,9 +112,27 @@ export function useGitTabState(session: Session, active: boolean) {
           branchVal || null,
           queryVal.trim() || null,
         );
-        if (alive()) setGraph(data);
+        if (!alive()) return;
+        prevLimitRef.current = null;
+        // 若所选分支已被外部删除，自动回退至默认分支避免下拉卡死空列表。
+        if (
+          branchVal &&
+          data.branches.length > 0 &&
+          !data.branches.some((b) => b.name === branchVal)
+        ) {
+          setGraph(data);
+          setSelectedBranch("");
+          return;
+        }
+        setGraph(data);
       } catch (err) {
-        if (alive()) reportError(err);
+        if (alive()) {
+          // 翻页失败回滚 limit，保证「加载更多」按钮保留供重试。
+          const rollback = prevLimitRef.current;
+          prevLimitRef.current = null;
+          if (rollback !== null) setLimit(rollback);
+          reportError(err);
+        }
       } finally {
         if (alive()) setLoading(false);
       }
@@ -118,25 +145,44 @@ export function useGitTabState(session: Session, active: boolean) {
     prevConnectedRef.current = connected;
     if (!connected) {
       if (justDisconnected) {
+        clearSearchTimer();
         guard.invalidate("graph");
+        guard.invalidate("commit");
+        guard.invalidate("dirty");
+        guard.invalidate("fileDiff");
         setLoading(false);
+        setLoadingCommitSha(null);
+        setLoadingDirty(false);
+        setLoadingFileDiff(false);
       }
       return;
     }
     if (!searchText) {
+      clearSearchTimer();
       void reload(selectedBranch, "", limit);
       return () => {
         guard.invalidate("graph");
       };
     }
-    const timer = window.setTimeout(() => {
+    clearSearchTimer();
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
       void reload(selectedBranch, searchText, limit);
     }, 220);
     return () => {
-      window.clearTimeout(timer);
+      clearSearchTimer();
       guard.invalidate("graph");
     };
-  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard]);
+  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard, clearSearchTimer]);
+
+  const loadMore = useCallback(() => {
+    if (!connected || loading) return;
+    setLimit((n) => {
+      const next = Math.min(200, n + 60);
+      if (next !== n) prevLimitRef.current = n;
+      return next;
+    });
+  }, [connected, loading]);
 
   const closeDirtyDiff = useCallback(() => {
     guard.invalidate("dirty");
@@ -202,6 +248,13 @@ export function useGitTabState(session: Session, active: boolean) {
       const cached = commitDetailsRef.current.get(sha);
       if (cached) {
         setCommitDetails((prev) => touchLruMap(prev, sha) ?? prev);
+        // 短 SHA 命中后归一化为完整 SHA，避免图内提交重复渲染顶置 standalone 面板。
+        if (cached.sha !== sha) {
+          setExpandedSha(cached.sha);
+          if (pendingFocusRef.current?.sha === sha) {
+            pendingFocusRef.current = { sha: cached.sha, file: pendingFocusRef.current.file };
+          }
+        }
         // 命中缓存时也作废在途 commit 槽并清掉旧加载态，避免早先慢提交回包反写。
         guard.invalidate("commit");
         setLoadingCommitSha(null);
@@ -227,6 +280,12 @@ export function useGitTabState(session: Session, active: boolean) {
       try {
         const detail = await loadGitCommit(session.id, sha);
         if (!alive()) return;
+        if (detail.sha !== sha) {
+          setExpandedSha((cur) => (cur === sha ? detail.sha : cur));
+          if (pendingFocusRef.current?.sha === sha) {
+            pendingFocusRef.current = { sha: detail.sha, file: pendingFocusRef.current.file };
+          }
+        }
         setCommitDetails((prev) =>
           putLruMap(
             prev,
@@ -347,10 +406,15 @@ export function useGitTabState(session: Session, active: boolean) {
 
   const selectBranch = useCallback(
     (nextBranch: string) => {
+      clearSearchTimer();
       guard.invalidate("commit");
+      guard.invalidate("dirty");
       guard.invalidate("fileDiff");
       pendingFocusRef.current = null;
+      prevLimitRef.current = null;
       setLoadingCommitSha(null);
+      setLoadingDirty(false);
+      setDirtyDiff(null);
       setLoadingFileDiff(false);
       setFileDiffErr(null);
       setExpandedSha(null);
@@ -363,14 +427,18 @@ export function useGitTabState(session: Session, active: boolean) {
       setSelectedBranch(nextBranch);
       setLimit(80);
     },
-    [guard],
+    [clearSearchTimer, guard],
   );
 
   const refreshGraph = useCallback(() => {
+    clearSearchTimer();
     guard.invalidate("commit");
+    guard.invalidate("dirty");
     guard.invalidate("fileDiff");
     pendingFocusRef.current = null;
+    prevLimitRef.current = null;
     setLoadingCommitSha(null);
+    setLoadingDirty(false);
     setLoadingFileDiff(false);
     setFileDiffErr(null);
     setExpandedSha(null);
@@ -380,9 +448,10 @@ export function useGitTabState(session: Session, active: boolean) {
     setCommitDetails(new Map());
     setFileDiffCache(new Map());
     void reload(selectedBranch, searchText, limit);
-  }, [guard, reload, selectedBranch, searchText, limit]);
+  }, [clearSearchTimer, guard, reload, selectedBranch, searchText, limit]);
 
   return {
+    connected,
     graph,
     loading,
     selectedBranch,
@@ -391,6 +460,7 @@ export function useGitTabState(session: Session, active: boolean) {
     setSearchText,
     limit,
     setLimit,
+    loadMore,
     dirtyOpen,
     setDirtyOpen,
     dirtyFilter,

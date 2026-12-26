@@ -30,15 +30,17 @@ const MENU_ITEM_SELECTOR = '[role^="menuitem"]:not(:disabled)';
 
 export const FileContextMenu = memo(function FileContextMenu(props: {
   menu: FileContextMenuState;
+  readOnly?: boolean;
   onClose: () => void;
   onCopyPath: (path: string) => void;
   onInsertRef: (path: string) => void;
   onViewDiff?: (entry: FileEntry) => void;
 }) {
-  const { menu, onClose, onCopyPath, onInsertRef, onViewDiff } = props;
+  const { menu, readOnly = false, onClose, onCopyPath, onInsertRef, onViewDiff } = props;
   const ref = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const skipFocusRestoreRef = useRef(false);
 
   useEffect(() => {
     const prevFocus = document.activeElement;
@@ -66,7 +68,11 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       offEscape();
       offBack();
       document.removeEventListener("pointerdown", onPointerDown);
-      if (prevFocus instanceof HTMLElement && prevFocus.isConnected) {
+      if (
+        !skipFocusRestoreRef.current &&
+        prevFocus instanceof HTMLElement &&
+        prevFocus.isConnected
+      ) {
         prevFocus.focus({ preventScroll: true });
       }
     };
@@ -78,8 +84,10 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
     const { vx, vy, vw, vh } = getViewportRect();
     const w = el.offsetWidth || 192;
     const h = el.offsetHeight || 136;
-    el.style.setProperty("--ctx-x", `${Math.round(clampToViewport(menu.x, w, vx, vw))}px`);
-    el.style.setProperty("--ctx-y", `${Math.round(clampToViewport(menu.y, h, vy, vh))}px`);
+    const safeX = Number.isFinite(menu.x) ? menu.x : vx + 8;
+    const safeY = Number.isFinite(menu.y) ? menu.y : vy + 8;
+    el.style.setProperty("--ctx-x", `${Math.round(clampToViewport(safeX, w, vx, vw))}px`);
+    el.style.setProperty("--ctx-y", `${Math.round(clampToViewport(safeY, h, vy, vh))}px`);
   }, [menu.x, menu.y]);
 
   useViewportReposition(ref, place);
@@ -122,7 +130,10 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       <MenuItem
         icon="inter"
         label={entry.is_dir ? "引用目录到输入框" : "引用文件到输入框"}
+        disabled={readOnly}
         onClick={() => {
+          if (readOnly) return;
+          skipFocusRestoreRef.current = true;
           onInsertRef(entry.path);
           onClose();
         }}
@@ -140,6 +151,7 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
           icon="branch"
           label="查看 Diff"
           onClick={() => {
+            skipFocusRestoreRef.current = true;
             onViewDiff(entry);
             onClose();
           }}

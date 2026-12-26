@@ -28,6 +28,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
   now: number;
   active: boolean;
   connected: boolean;
+  readOnly?: boolean;
   ownerLabel: string | null;
   logOpen: boolean;
   logSyncTick: number;
@@ -41,6 +42,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
     now,
     active,
     connected,
+    readOnly = false,
     ownerLabel,
     logOpen,
     logSyncTick,
@@ -81,7 +83,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
               className={
                 confirmArmed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn
               }
-              disabled={!connected || stopBusy}
+              disabled={!connected || readOnly || stopBusy}
               onClick={() => onStopClick(task)}
             >
               {stopBusy ? "处理中…" : confirmArmed ? `确认${stopLabel}` : stopLabel}

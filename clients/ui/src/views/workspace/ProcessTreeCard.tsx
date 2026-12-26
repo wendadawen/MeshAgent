@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { memorySize } from "../../lib/format";
 import type { SessionProcessEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { cpuText, shortProcessName } from "./taskHelpers";
+import { cpuText, shortProcessName, validListeningPorts } from "./taskHelpers";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -15,6 +15,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
   treeOpen: boolean;
   treeLoading: boolean;
   connected: boolean;
+  readOnly?: boolean;
   totalCount: number;
   visibleProcs: readonly SessionProcessEntry[];
   hiddenInternalCount: number;
@@ -33,6 +34,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
     treeOpen,
     treeLoading,
     connected,
+    readOnly = false,
     totalCount,
     visibleProcs,
     hiddenInternalCount,
@@ -108,44 +110,48 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
                         className={
                           armed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn
                         }
-                        disabled={!connected || busyKeys.includes(procKey)}
+                        disabled={!connected || readOnly || busyKeys.includes(procKey)}
                         onClick={() => onConfirmKill(procKey, p.pid)}
                       >
                         {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
                       </button>
                     ) : null}
                   </div>
-                  {p.listening_ports && p.listening_ports.length > 0 ? (
-                    <div className={styles.portRow}>
-                      {p.listening_ports.map((port) => {
-                        const url = `http://127.0.0.1:${port}`;
-                        const opening = busyKeys.includes(`port:${port}`);
-                        return (
-                          <span key={port} className={styles.portChip}>
-                            <button
-                              type="button"
-                              className={styles.portOpen}
-                              disabled={!connected || opening}
-                              title={`在工作区网页打开 ${url}`}
-                              onClick={() => onOpenPort(port)}
-                            >
-                              <Icon name="globe" size={11} />
-                              <span>{opening ? "打开中…" : `:${port}`}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className={styles.portCopy}
-                              title={`复制 ${url}`}
-                              aria-label={`复制 ${url}`}
-                              onClick={() => void copyText(url, `已复制 ${url}`)}
-                            >
-                              <Icon name="copy" size={10} />
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  ) : null}
+                  {(() => {
+                    const ports = validListeningPorts(p.listening_ports);
+                    if (ports.length === 0) return null;
+                    return (
+                      <div className={styles.portRow}>
+                        {ports.map((port) => {
+                          const url = `http://127.0.0.1:${port}`;
+                          const opening = busyKeys.includes(`port:${port}`);
+                          return (
+                            <span key={port} className={styles.portChip}>
+                              <button
+                                type="button"
+                                className={styles.portOpen}
+                                disabled={!connected || readOnly || opening}
+                                title={`在工作区网页打开 ${url}`}
+                                onClick={() => onOpenPort(port)}
+                              >
+                                <Icon name="globe" size={11} />
+                                <span>{opening ? "打开中…" : `:${port}`}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.portCopy}
+                                title={`复制 ${url}`}
+                                aria-label={`复制 ${url}`}
+                                onClick={() => void copyText(url, `已复制 ${url}`)}
+                              >
+                                <Icon name="copy" size={10} />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                   {expanded ? (
                     <div className={styles.procDetail}>
                       <div className={styles.procMeta}>

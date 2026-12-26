@@ -24,9 +24,10 @@ const REFRESH_CONCURRENCY = 4;
 export function useFilesTree(opts: {
   session: Session;
   connected: boolean;
+  active?: boolean;
   guard: SlotGuard<string>;
 }) {
-  const { session, connected, guard } = opts;
+  const { session, connected, active = true, guard } = opts;
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const treeRef = useRef(tree);
   treeRef.current = tree;
@@ -44,6 +45,7 @@ export function useFilesTree(opts: {
   const focusTimerRef = useRef<number | null>(null);
   const filterRef = useRef({ dirtyOnly, showHidden });
   filterRef.current = { dirtyOnly, showHidden };
+  const dirtyRefreshRef = useRef(true);
 
   const clearFocusDir = useCallback(() => {
     if (focusTimerRef.current !== null) {
@@ -70,6 +72,10 @@ export function useFilesTree(opts: {
             setExpanded((prev) => pruneRecordByPrefix(prev, rel));
             setTree((prev) => pruneRecordByPrefix(prev, rel));
           } else {
+            // 目录加载失败且无旧缓存时回滚展开态，避免假空目录且支持再次点击重试。
+            if (rel !== "" && !treeRef.current[rel]) {
+              setExpanded((prev) => (prev[rel] ? { ...prev, [rel]: false } : prev));
+            }
             reportError(err);
           }
         }
@@ -82,6 +88,7 @@ export function useFilesTree(opts: {
   );
 
   const refreshOpenDirs = useCallback(() => {
+    dirtyRefreshRef.current = false;
     const alive = guard.begin("refresh");
     const openDirs = Object.entries(expandedRef.current)
       .filter(([dir, open]) => dir !== "" && open)
@@ -99,11 +106,17 @@ export function useFilesTree(opts: {
     );
   }, [guard, loadDir]);
 
+  // 隐藏态不扇出目录树 RPC；等切回「文件」标签再补一次刷新。
   useEffect(() => {
-    if (connected) refreshOpenDirs();
-  }, [refreshOpenDirs, connected]);
+    if (!connected) return;
+    if (!active) {
+      dirtyRefreshRef.current = true;
+      return;
+    }
+    if (dirtyRefreshRef.current) refreshOpenDirs();
+  }, [refreshOpenDirs, connected, active]);
 
-  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时静默刷新文件树。
+  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时按可见性刷新或标记脏态。
   const liveStatus = useMesh(
     (s) => s.sessions.find((x) => x.id === session.id)?.status ?? session.status,
   );
@@ -112,8 +125,11 @@ export function useFilesTree(opts: {
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = isSessionBusy;
-    if (wasBusy && !isSessionBusy && connected) refreshOpenDirs();
-  }, [isSessionBusy, connected, refreshOpenDirs]);
+    if (wasBusy && !isSessionBusy && connected) {
+      if (active) refreshOpenDirs();
+      else dirtyRefreshRef.current = true;
+    }
+  }, [isSessionBusy, connected, active, refreshOpenDirs]);
 
   // 开启「仅看改动」时优先直接消费后端 dirty_dirs 一次性展开全部嵌套脏目录；非 Git 目录回落有界 BFS。
   const expandDirtyDirs = useCallback(async () => {
@@ -144,7 +160,11 @@ export function useFilesTree(opts: {
           },
           alive,
         );
-        if (alive()) setExpanded((prev) => markDirsExpanded(prev, ordered));
+        // 仅展开实际存在且已加载成功的脏目录，避免把已剪除的失效目录重新标为展开。
+        if (alive()) {
+          const valid = ordered.filter((dir) => Object.hasOwn(treeRef.current, dir));
+          if (valid.length > 0) setExpanded((prev) => markDirsExpanded(prev, valid));
+        }
         return;
       }
     } catch {
@@ -183,9 +203,9 @@ export function useFilesTree(opts: {
 
   useEffect(() => {
     const q = query.trim();
-    if (!q) {
+    if (!q || !connected) {
       guard.invalidate("search");
-      setMatches(null);
+      if (!q) setMatches(null);
       setSearching(false);
       return;
     }
@@ -208,7 +228,7 @@ export function useFilesTree(opts: {
       window.clearTimeout(timer);
       guard.invalidate("search");
     };
-  }, [query, session.id, guard]);
+  }, [query, connected, session.id, guard]);
 
   const expandSingleChain = useCallback(
     async (startPath: string, alive: () => boolean, ancestors: Set<string>) => {
@@ -238,6 +258,13 @@ export function useFilesTree(opts: {
       clearFocusDir();
       const alive = guard.begin("chain");
       if (expandedRef.current[head.path]) {
+        // 收起时同步作废在途目录加载槽位并清理 loadingDir，避免过期回包污染缓存。
+        for (const item of chain) guard.invalidate(`dir:${item.path}`);
+        setLoadingDir((prev) => {
+          const next = { ...prev };
+          for (const item of chain) next[item.path] = false;
+          return next;
+        });
         setExpanded((prev) => {
           const next = { ...prev };
           for (const item of chain) next[item.path] = false;

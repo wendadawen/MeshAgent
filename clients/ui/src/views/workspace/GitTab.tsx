@@ -95,7 +95,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               {git.graph.dirty_files.length} 项未提交
             </button>
           ) : null}
-          <IconButton title="刷新" onClick={git.refreshGraph}>
+          <IconButton
+            title="刷新"
+            disabled={!git.connected || git.loading}
+            onClick={git.refreshGraph}
+          >
             <Icon name="refresh" size={14} />
           </IconButton>
         </div>
@@ -213,7 +217,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               })}
               {git.rows.length >= git.limit && git.limit < 200 ? (
                 <div className={styles.moreBar}>
-                  <Button size="xs" onClick={() => git.setLimit((n) => Math.min(200, n + 60))}>
+                  <Button size="xs" disabled={!git.connected || git.loading} onClick={git.loadMore}>
                     加载更多
                   </Button>
                 </div>

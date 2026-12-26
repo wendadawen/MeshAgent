@@ -162,13 +162,19 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
   padding-left: 14px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
 }
 
 .owner {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--color-text-2);
   font-weight: 520;
 }

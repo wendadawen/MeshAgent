@@ -14,6 +14,15 @@ interface ParsedPathBreadcrumbs {
   leaf: string;
 }
 
+const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeBidiDisplay(text: string): string {
+  return text.replace(
+    BIDI_DISPLAY_RE,
+    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
+  );
+}
+
 /** 将工作区相对路径拆分为中间目录与末尾文件名；外部绝对路径或根目录单文件不拆分。 */
 export function splitPathBreadcrumbs(path: string): ParsedPathBreadcrumbs {
   if (!path || isAbsoluteFilePath(path)) {
@@ -51,6 +60,8 @@ export function PathBreadcrumbs(props: {
     el.scrollLeft = alignEnd ? el.scrollWidth : 0;
   }, [path, alignEnd]);
 
+  const safePath = sanitizeBidiDisplay(path);
+
   if (!clickable) {
     return (
       <div
@@ -58,9 +69,9 @@ export function PathBreadcrumbs(props: {
         ref={scrollRef}
         className={chrome.monoScroll}
         data-path-breadcrumbs=""
-        title={path}
+        title={safePath}
       >
-        {path}
+        <bdi>{safePath}</bdi>
       </div>
     );
   }
@@ -73,25 +84,31 @@ export function PathBreadcrumbs(props: {
       aria-label="文件路径导航"
       className={`${chrome.monoScroll} ${chrome.pathBar}`}
       data-path-breadcrumbs=""
-      title={path}
+      title={safePath}
     >
-      {parsed.dirs.map((dir) => (
-        <Fragment key={dir.path}>
-          <button
-            type="button"
-            className={chrome.pathSeg}
-            title={`跳转到目录 ${dir.path}`}
-            aria-label={`跳转到目录 ${dir.path}`}
-            onClick={() => onSelectDir?.(dir.path)}
-          >
-            {dir.name}
-          </button>
-          <span className={chrome.pathSep} aria-hidden="true">
-            /
-          </span>
-        </Fragment>
-      ))}
-      <span className={chrome.pathLeaf}>{parsed.leaf}</span>
+      {parsed.dirs.map((dir) => {
+        const safeDirPath = sanitizeBidiDisplay(dir.path);
+        const safeDirName = sanitizeBidiDisplay(dir.name);
+        return (
+          <Fragment key={dir.path}>
+            <button
+              type="button"
+              className={chrome.pathSeg}
+              title={`跳转到目录 ${safeDirPath}`}
+              aria-label={`跳转到目录 ${safeDirPath}`}
+              onClick={() => onSelectDir?.(dir.path)}
+            >
+              <bdi>{safeDirName}</bdi>
+            </button>
+            <span className={chrome.pathSep} aria-hidden="true">
+              /
+            </span>
+          </Fragment>
+        );
+      })}
+      <span className={chrome.pathLeaf}>
+        <bdi>{sanitizeBidiDisplay(parsed.leaf)}</bdi>
+      </span>
     </div>
   );
 }

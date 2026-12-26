@@ -58,6 +58,9 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const { session, hubId, active } = props;
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const connected = useMesh((s) => s.connection.state === "connected");
+  const archived = useMesh((s) =>
+    Boolean(s.sessions.find((item) => item.id === session.id)?.archived),
+  );
   const guard = useHubSlotGuard(hubId);
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
 
@@ -68,25 +71,30 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
+  const pendingReviewIdxRef = useRef<number | null>(null);
 
   const updateHistory = useCallback((next: PreviewHistoryItem[]) => {
     historyRef.current = next;
     setHistory(next);
   }, []);
 
-  const fs = useFilesTree({ session, connected, guard });
+  const fs = useFilesTree({ session, connected, active, guard });
 
   useEffect(() => {
-    if (!active) setCtxMenu(null);
-  }, [active]);
+    if (!active || preview) setCtxMenu(null);
+  }, [active, preview]);
 
   const handleInsertRef = (path: string) => {
+    if (archived) return;
     insertToComposer(session.id, formatFileMention(path));
     toast("已插入路径到输入框", "check");
   };
 
   const openFile = useCallback(
-    async (rel: string, opts?: OpenFileOptions): Promise<"ok" | "failed" | "aborted"> => {
+    async (
+      rel: string,
+      opts?: OpenFileOptions,
+    ): Promise<"ok" | "missing" | "failed" | "aborted"> => {
       const alive = guard.begin("file");
       fs.clearFocusDir();
       setLoadingFile(true);
@@ -124,6 +132,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         return "ok";
       } catch (err) {
         if (!alive()) return "aborted";
+        const code = toError(err).code;
         const canReviewDeleted = Boolean(
           opts?.initialDiff ||
           opts?.fallbackDiff ||
@@ -133,12 +142,12 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           samePrev?.fallbackDiff ||
           samePrev?.review,
         );
-        if (canReviewDeleted && toError(err).code === "path_not_found") {
+        if (canReviewDeleted && code === "path_not_found") {
           applyPreview(makeDeletedPreviewFile(rel), true);
           return "ok";
         }
         reportError(err);
-        return "failed";
+        return code === "path_not_found" ? "missing" : "failed";
       } finally {
         if (alive()) setLoadingFile(false);
       }
@@ -177,13 +186,20 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     });
   }, [fileOpenRequest, session.id, openFile, revealDir]);
 
+  useEffect(() => {
+    pendingReviewIdxRef.current = preview?.review?.index ?? null;
+  }, [preview?.review?.index]);
+
   const handleStepReview = useCallback(
     (delta: -1 | 1) => {
       const review = previewRef.current?.review;
       if (!review) return;
-      const nextIdx = review.index + delta;
+      const baseIdx = pendingReviewIdxRef.current ?? review.index;
+      const nextIdx = baseIdx + delta;
       const nextItem = review.files[nextIdx];
       if (!nextItem) return;
+      // 同步推进暂存下标，避免连点「下一个变更文件」重复读取旧 index。
+      pendingReviewIdxRef.current = nextIdx;
       void openFile(nextItem.path, {
         initialDiff: true,
         fallbackDiff: nextItem.diff,
@@ -191,6 +207,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         gitHeadSha: review.gitHeadSha,
         review: { ...review, index: nextIdx },
         keepHistory: true,
+      }).then((status) => {
+        if (status !== "ok" && pendingReviewIdxRef.current === nextIdx) {
+          pendingReviewIdxRef.current = previewRef.current?.review?.index ?? null;
+        }
       });
     },
     [openFile],
@@ -223,7 +243,12 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         jumpTick: prev.jumpTick,
         keepHistory: true,
       }).then((status) => {
-        if (status === "failed" && historyRef.current === nextStack && previewRef.current) {
+        // 已删除大文件（missing）不回压历史栈，避免困住用户；瞬态失败或被中断则回填历史项。
+        if (
+          (status === "failed" || status === "aborted") &&
+          historyRef.current === nextStack &&
+          previewRef.current
+        ) {
           updateHistory([...nextStack, prev]);
         }
       });
@@ -351,6 +376,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         {ctxMenu ? (
           <FileContextMenu
             menu={ctxMenu}
+            readOnly={archived}
             onClose={() => setCtxMenu(null)}
             onCopyPath={(p) => void copyText(p, "已复制相对路径")}
             onInsertRef={handleInsertRef}

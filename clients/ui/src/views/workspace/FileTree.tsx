@@ -128,6 +128,24 @@ function flattenTree(
   return out;
 }
 
+const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function safeDisplayName(text: string): string {
+  return text.replace(
+    BIDI_DISPLAY_RE,
+    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
+  );
+}
+
+const handleCtxPos = (e: MouseEvent<HTMLElement>): { x: number; y: number } => {
+  // 键盘 ContextMenu / Shift+F10 产生 (0,0)，改为锚定当前行元素右下偏内位置。
+  if (e.clientX === 0 && e.clientY === 0) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return { x: rect.left + 24, y: rect.bottom };
+  }
+  return { x: e.clientX, y: e.clientY };
+};
+
 export function FileTree(props: {
   tree: Record<string, FileEntry[]>;
   expanded: Record<string, boolean>;
@@ -163,7 +181,35 @@ export function FileTree(props: {
   const handleCtx = (e: MouseEvent<HTMLElement>, entry: FileEntry) => {
     if (!onContextMenu) return;
     e.preventDefault();
-    onContextMenu(entry, e.clientX, e.clientY);
+    const pos = handleCtxPos(e);
+    onContextMenu(entry, pos.x, pos.y);
+  };
+  const handleRowKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    dirNode?: { open: boolean; chain: FileEntry[]; ancestors: Set<string> },
+  ) => {
+    if (e.key === "ArrowRight" && dirNode && !dirNode.open) {
+      e.preventDefault();
+      onToggle(dirNode.chain, dirNode.ancestors);
+      return;
+    }
+    if (e.key === "ArrowLeft" && dirNode && dirNode.open) {
+      e.preventDefault();
+      onToggle(dirNode.chain, dirNode.ancestors);
+      return;
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const container = e.currentTarget.closest("[data-file-tree]");
+    if (!container) return;
+    const rows = Array.from(container.querySelectorAll<HTMLButtonElement>("[data-tree-row]"));
+    const idx = rows.indexOf(e.currentTarget);
+    if (idx < 0) return;
+    const nextIdx = e.key === "ArrowDown" ? idx + 1 : idx - 1;
+    const target = rows[nextIdx];
+    if (target) {
+      e.preventDefault();
+      target.focus({ preventScroll: false });
+    }
   };
   const rowHeight = useTreeRowHeight();
   const icons = useSymbolIcons();
@@ -233,7 +279,7 @@ export function FileTree(props: {
   const visible = virtualized ? nodes.slice(start, end + 1) : nodes;
 
   return (
-    <>
+    <div data-file-tree="" role="tree">
       {virtualized && topPx > 0 ? (
         <div ref={topSpacerRef} className={styles.virtualSpacer} />
       ) : null}
@@ -243,6 +289,7 @@ export function FileTree(props: {
           const isFocused = Boolean(
             focusDir && compact.chain.some((item) => item.path === focusDir.path),
           );
+          const safeLabel = safeDisplayName(compact.label);
           return (
             <div
               key={node.key}
@@ -253,12 +300,19 @@ export function FileTree(props: {
               <button
                 type="button"
                 className={styles.row}
+                data-tree-row=""
+                aria-expanded={open}
                 draggable
                 data-depth={depth > 0 ? depth : undefined}
                 data-git={compact.gitStatus || undefined}
                 data-ignored={compact.gitIgnored ? "true" : undefined}
-                title={statusTitle ? `${compact.tail.path} · ${statusTitle}` : compact.tail.path}
+                title={
+                  statusTitle
+                    ? `${safeDisplayName(compact.tail.path)} · ${statusTitle}`
+                    : safeDisplayName(compact.tail.path)
+                }
                 onClick={() => onToggle(compact.chain, ancestors)}
+                onKeyDown={(e) => handleRowKeyDown(e, { open, chain: compact.chain, ancestors })}
                 onDragStart={(e) => handleDragStart(e, compact.tail.path)}
                 onContextMenu={(e) => handleCtx(e, compact.tail)}
               >
@@ -276,7 +330,9 @@ export function FileTree(props: {
                     <Icon name="folder" size={14} />
                   )}
                 </span>
-                <span className={styles.name}>{compact.label}</span>
+                <span className={styles.name}>
+                  <bdi>{safeLabel}</bdi>
+                </span>
                 {busy ? (
                   <span className={styles.size}>…</span>
                 ) : compact.gitStatus ? (
@@ -292,7 +348,7 @@ export function FileTree(props: {
                 type="button"
                 className={styles.refBtn}
                 title="引用目录到输入框"
-                aria-label={`引用目录 ${compact.tail.path}`}
+                aria-label={`引用目录 ${safeDisplayName(compact.tail.path)}`}
                 onClick={() => onInsert(compact.tail.path)}
               >
                 <Icon name="inter" size={11} />
@@ -302,17 +358,24 @@ export function FileTree(props: {
         }
 
         const { entry, statusTitle, depth } = node;
+        const safeName = safeDisplayName(entry.name);
         return (
           <div key={node.key} className={styles.rowWrap}>
             <button
               type="button"
               className={styles.row}
+              data-tree-row=""
               draggable
               data-depth={depth > 0 ? depth : undefined}
               data-git={entry.git_status || undefined}
               data-ignored={entry.git_ignored ? "true" : undefined}
-              title={statusTitle ? `${entry.path} · ${statusTitle}` : entry.path}
+              title={
+                statusTitle
+                  ? `${safeDisplayName(entry.path)} · ${statusTitle}`
+                  : safeDisplayName(entry.path)
+              }
               onClick={() => onOpen(entry)}
+              onKeyDown={(e) => handleRowKeyDown(e)}
               onDragStart={(e) => handleDragStart(e, entry.path)}
               onContextMenu={(e) => handleCtx(e, entry)}
             >
@@ -322,7 +385,9 @@ export function FileTree(props: {
                   <icons.FileIcon fileName={entry.name} autoAssign width={16} height={16} />
                 ) : null}
               </span>
-              <span className={styles.name}>{entry.name}</span>
+              <span className={styles.name}>
+                <bdi>{safeName}</bdi>
+              </span>
               <span className={styles.size}>{formatBytes(entry.size)}</span>
               {entry.git_status ? (
                 <span
@@ -339,7 +404,7 @@ export function FileTree(props: {
               type="button"
               className={styles.refBtn}
               title="插入路径到输入框"
-              aria-label={`插入路径 ${entry.path}`}
+              aria-label={`插入路径 ${safeDisplayName(entry.path)}`}
               onClick={() => onInsert(entry.path)}
             >
               <Icon name="inter" size={11} />
@@ -350,6 +415,6 @@ export function FileTree(props: {
       {virtualized && bottomPx > 0 ? (
         <div ref={bottomSpacerRef} className={styles.virtualSpacer} />
       ) : null}
-    </>
+    </div>
   );
 }

@@ -22,7 +22,7 @@ import { useConfirmAction, useNow } from "../hooks";
 import { openLocalUrlInWebTab } from "./openWebUrl";
 import { ProcessTreeCard, procKeyOf } from "./ProcessTreeCard";
 import { TaskItemRow, type OwnedBgTask } from "./TaskItemRow";
-import { isInternalInfraProcess, processDepths } from "./taskHelpers";
+import { isInternalInfraProcess, processDepths, validListeningPorts } from "./taskHelpers";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -54,6 +54,7 @@ export function TasksTab(props: { session: Session; active?: boolean }) {
 /** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
 function TasksPane(props: { session: Session; connected: boolean; active: boolean }) {
   const { session, connected, active } = props;
+  const archived = Boolean(session.archived);
   const owners = useTaskOwnerIds(session.id);
   const ownerTitles = useMesh(
     useShallow((s) => {
@@ -103,10 +104,11 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   }, [openLogKey, historyTasks]);
 
   const guard = useSlotGuard();
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const openingPortsRef = useRef<Set<number>>(new Set());
   const ownersRef = useRef(owners);
   ownersRef.current = owners;
-  const busyKeysRef = useRef(busyKeys);
-  busyKeysRef.current = busyKeys;
   const treeOpenRef = useRef(treeOpen);
   treeOpenRef.current = treeOpen;
   const snapshotRef = useRef<OwnedBgTask[]>([]);
@@ -292,7 +294,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
       try {
         await action();
-        if (guard.isMounted()) await onDone();
+        // 停止/终止在途期间切离标签页后，不在隐藏态触发后续刷新 RPC。
+        if (guard.isMounted() && activeRef.current) await onDone();
       } catch (err) {
         if (guard.isMounted()) reportError(err);
       } finally {
@@ -325,40 +328,51 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   }, []);
 
   const stopTask = useCallback(
-    (task: OwnedBgTask) =>
+    (task: OwnedBgTask) => {
+      if (archived) return;
       void runAction(
         `bg:${task.key}`,
         () => stopBgTask(task.owner, task.id),
         () => liveRef.current.refreshOwner(task.owner),
-      ),
-    [runAction],
+      );
+    },
+    [archived, runAction],
   );
 
   const killProc = useCallback(
-    (pid: number) =>
+    (pid: number) => {
+      if (archived) return;
       void runAction(
         procKeyOf(pid),
         () => killSessionProcess(session.id, pid),
         () => liveRef.current.refreshTree(),
-      ),
-    [runAction, session.id],
+      );
+    },
+    [archived, runAction, session.id],
   );
 
   const confirmKillProc = useCallback(
-    (procKey: string, pid: number) => triggerConfirm(procKey, () => killProc(pid)),
-    [triggerConfirm, killProc],
+    (procKey: string, pid: number) => {
+      if (archived) return;
+      triggerConfirm(procKey, () => killProc(pid));
+    },
+    [archived, triggerConfirm, killProc],
   );
 
   const openPort = useCallback(
     (port: number) => {
+      if (!connected || archived || !Number.isInteger(port) || port < 1 || port > 65535) return;
+      // 同步写锁防同帧连点重复打开多个网页标签。
+      if (openingPortsRef.current.has(port)) return;
+      openingPortsRef.current.add(port);
       const key = `port:${port}`;
-      if (!connected || busyKeysRef.current.includes(key)) return;
       setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
       void openLocalUrlInWebTab(session.id, `http://127.0.0.1:${port}`).finally(() => {
+        openingPortsRef.current.delete(port);
         if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
       });
     },
-    [connected, session.id, guard],
+    [connected, archived, session.id, guard],
   );
 
   const toggleTaskLog = useCallback((key: string) => {
@@ -367,19 +381,21 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   const confirmStopTask = useCallback(
     (task: OwnedBgTask) => {
+      if (archived) return;
       triggerConfirm(`bg:${task.key}`, () => stopTask(task));
     },
-    [triggerConfirm, stopTask],
+    [archived, triggerConfirm, stopTask],
   );
 
   const userProcs = useMemo(() => list.filter((p) => !isInternalInfraProcess(p.command)), [list]);
   const hiddenInternalCount = list.length - userProcs.length;
   const visibleProcs = showInternal ? list : userProcs;
   const listeningPortCount = useMemo(
-    () => visibleProcs.reduce((sum, p) => sum + (p.listening_ports?.length ?? 0), 0),
+    () => visibleProcs.reduce((sum, p) => sum + validListeningPorts(p.listening_ports).length, 0),
     [visibleProcs],
   );
-  const depths = useMemo(() => processDepths(visibleProcs), [visibleProcs]);
+  // 基于完整进程表计算层级，避免隐藏内置进程切断父链导致子进程塌陷到根级。
+  const depths = useMemo(() => processDepths(list, visibleProcs), [list, visibleProcs]);
 
   const summaryParts: string[] = [];
   if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个运行中`);
@@ -405,6 +421,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         now={task.status === "running" || task.finished_at === null ? now : 0}
         active={active}
         connected={connected}
+        readOnly={archived}
         ownerLabel={ownerLabel}
         logOpen={isOpen}
         logSyncTick={logSyncTick}
@@ -448,6 +465,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           treeOpen={treeOpen}
           treeLoading={treeLoading}
           connected={connected}
+          readOnly={archived}
           totalCount={list.length}
           visibleProcs={visibleProcs}
           hiddenInternalCount={hiddenInternalCount}

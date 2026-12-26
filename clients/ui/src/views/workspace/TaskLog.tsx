@@ -21,6 +21,7 @@ export function TaskLog({
   const { owner, id, status, finished_at: finishedAt, exit_code: exitCode } = task;
   const [log, setLog] = useState({ text: "", truncated: false });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [logFilter, setLogFilter] = useState("");
   const inFlight = useRef<Promise<void> | null>(null);
@@ -28,6 +29,7 @@ export function TaskLog({
 
   useEffect(() => {
     setLog({ text: "", truncated: false });
+    setError(null);
     setLoading(true);
   }, [owner, id]);
 
@@ -38,14 +40,19 @@ export function TaskLog({
     const read = async (silent: boolean) => {
       try {
         const res = await readBgTaskLog(owner, id);
-        if (!disposed)
+        if (!disposed) {
+          setError(null);
           setLog((prev) =>
             prev.text === res.log && prev.truncated === res.truncated
               ? prev
               : { text: res.log, truncated: res.truncated },
           );
+        }
       } catch (err) {
-        if (!disposed && !silent) reportError(err);
+        if (!disposed) {
+          setError("日志读取失败，请点击刷新重试");
+          if (!silent) reportError(err);
+        }
       } finally {
         if (!disposed) {
           setLoading(false);
@@ -96,11 +103,13 @@ export function TaskLog({
         onChange={setLogFilter}
       />
       <pre className={styles.logPre}>
-        {!log.text
-          ? "暂无输出"
-          : filteredLog.active && filteredLog.matched === 0
-            ? "无匹配日志行"
-            : filteredLog.text}
+        {error && !log.text
+          ? error
+          : !log.text
+            ? "暂无输出"
+            : filteredLog.active && filteredLog.matched === 0
+              ? "无匹配日志行"
+              : filteredLog.text}
       </pre>
     </div>
   );

@@ -39,8 +39,9 @@ export function cpuText(tenths: number): string {
   return `${(tenths / 10).toFixed(1)}%`;
 }
 
-function formatDurationMs(ms: number): string {
-  const secs = Math.max(0, Math.floor(ms / 1000));
+function formatDurationMs(ms: number, ceilSeconds = false): string {
+  if (!Number.isFinite(ms)) return "—";
+  const secs = Math.max(0, ceilSeconds ? Math.ceil(ms / 1000) : Math.floor(ms / 1000));
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
@@ -51,11 +52,26 @@ function formatDurationMs(ms: number): string {
 
 export function bgTimingText(task: BgTaskInfo, now: number): string {
   if (task.status === "running" && task.kind === "timer" && task.fire_at !== null) {
+    if (!Number.isFinite(task.fire_at) || !Number.isFinite(now)) return "—";
     const left = task.fire_at - now;
-    return left > 0 ? `剩余 ${formatDurationMs(left)}` : "即将唤醒";
+    return left > 0 ? `剩余 ${formatDurationMs(left, true)}` : "即将唤醒";
   }
   const end = task.finished_at ?? now;
   return formatDurationMs(end - task.started_at);
+}
+
+/** 校验并去重合法监听端口（1..65535 的整数）。 */
+export function validListeningPorts(ports?: readonly number[]): number[] {
+  if (!ports || ports.length === 0) return [];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const port of ports) {
+    if (Number.isInteger(port) && port >= 1 && port <= 65535 && !seen.has(port)) {
+      seen.add(port);
+      out.push(port);
+    }
+  }
+  return out;
 }
 
 /** 从完整命令行提取易读短进程名（兼容 macOS 含空格 `.app` 路径）。 */
@@ -80,23 +96,32 @@ export function shortProcessName(command: string): string {
   return sub ? `${bin} ${sub}` : bin;
 }
 
-/** 按 ppid 计算每个进程在当前列表中的嵌套层级（最多缩进 3 级）。 */
-export function processDepths(list: SessionProcessEntry[]): Map<number, number> {
-  const byPid = new Map(list.map((p) => [p.pid, p]));
+/** 按 ppid 计算每个进程在完整列表中的嵌套层级（最多缩进 3 级，防环且不向 memo 写入环污染值）。 */
+export function processDepths(
+  fullList: SessionProcessEntry[],
+  visibleList: SessionProcessEntry[] = fullList,
+): Map<number, number> {
+  const byPid = new Map(fullList.map((p) => [p.pid, p]));
   const memo = new Map<number, number>();
-  const depthOf = (pid: number, seen = new Set<number>()): number => {
+  const depthOf = (pid: number, seen: Set<number>): { depth: number; cyclic: boolean } => {
     const hit = memo.get(pid);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) return { depth: hit, cyclic: false };
+    if (seen.has(pid)) return { depth: 0, cyclic: true };
     const item = byPid.get(pid);
-    if (!item || item.is_root || seen.has(pid) || !byPid.has(item.ppid)) {
+    if (!item || item.is_root || !byPid.has(item.ppid)) {
       memo.set(pid, 0);
-      return 0;
+      return { depth: 0, cyclic: false };
     }
     seen.add(pid);
-    const d = Math.min(3, depthOf(item.ppid, seen) + 1);
-    memo.set(pid, d);
-    return d;
+    const parent = depthOf(item.ppid, seen);
+    seen.delete(pid);
+    const d = parent.cyclic ? 0 : Math.min(3, parent.depth + 1);
+    if (!parent.cyclic) memo.set(pid, d);
+    return { depth: d, cyclic: parent.cyclic };
   };
-  for (const p of list) depthOf(p.pid);
-  return memo;
+  const out = new Map<number, number>();
+  for (const p of visibleList) {
+    out.set(p.pid, depthOf(p.pid, new Set()).depth);
+  }
+  return out;
 }

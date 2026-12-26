@@ -13,7 +13,7 @@
 
 .branchSelect {
   flex: 0 1 auto;
-  min-width: 96px;
+  min-width: 72px;
   max-width: min(52%, 220px);
 }
 
@@ -25,7 +25,7 @@
 }
 
 .searchInput {
-  flex: 1 1 120px;
+  flex: 1 1 96px;
   min-width: 0;
 }
 
