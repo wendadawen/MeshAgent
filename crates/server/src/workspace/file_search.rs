@@ -159,7 +159,31 @@ impl SimpleIgnore {
         {
             return self.clone();
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        crate::fs_util::apply_no_follow(&mut options);
+        let Ok(file) = options.open(&path) else {
+            return self.clone();
+        };
+        let Ok(after) = file.metadata() else {
+            return self.clone();
+        };
+        if !after.is_file()
+            || after.len() > MAX_GITIGNORE_BYTES
+            || !crate::fs_util::same_file_identity(&meta, &after)
+        {
+            return self.clone();
+        }
+        let mut raw = Vec::new();
+        if file
+            .take(MAX_GITIGNORE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() as u64 > MAX_GITIGNORE_BYTES
+        {
+            return self.clone();
+        }
+        let Ok(text) = String::from_utf8(raw) else {
             return self.clone();
         };
         let base_rel = dir
@@ -362,7 +386,10 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
                 }
                 continue;
             }
-            if !meta.is_file() || ignore.is_ignored(&rel, name, false) || policy.is_sensitive(&path)
+            if !meta.is_file()
+                || ignore.is_ignored(&rel, name, false)
+                || policy.is_sensitive(&path)
+                || policy.is_sensitive_inode(&meta)
             {
                 continue;
             }
@@ -394,32 +421,12 @@ fn rank_and_search(
 
     let mut results: Vec<FileSearchMatch> = Vec::new();
     let mut content_matches: Vec<FileSearchMatch> = Vec::new();
-    let mut safe_files: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut safe_files: Vec<String> = Vec::new();
 
     for (score, rel) in ranked {
-        let abs = root.join(&rel);
-        if policy.is_sensitive(&abs) {
-            continue;
-        }
-        let Ok(sym_meta) = std::fs::symlink_metadata(&abs) else {
+        let Ok(meta) = policy.verify_confined_regular_file(root, &rel) else {
             continue;
         };
-        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-            continue;
-        }
-        // 逐项规范化并复检边界与敏感规则，阻断中间目录软链越出工作区根目录。
-        let Ok(canon) = std::fs::canonicalize(&abs) else {
-            continue;
-        };
-        if !canon.starts_with(root) || policy.is_sensitive(&canon) {
-            continue;
-        }
-        let Ok(canon_meta) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        if !canon_meta.is_file() {
-            continue;
-        }
         if score.is_some() && results.len() < MAX_SEARCH_MATCHES {
             results.push(FileSearchMatch {
                 path: rel.clone(),
@@ -427,24 +434,29 @@ fn rank_and_search(
                 preview: None,
             });
         }
-        safe_files.push((rel, canon, canon_meta.len()));
+        if meta.len() <= MAX_SEARCH_FILE_BYTES {
+            safe_files.push(rel);
+        }
     }
 
     let content_cap = MAX_SEARCH_MATCHES.saturating_sub(results.len());
     if content_cap > 0 {
-        for (rel, abs, len) in safe_files {
-            if content_matches.len() >= content_cap || len > MAX_SEARCH_FILE_BYTES {
-                continue;
+        for rel in safe_files {
+            if content_matches.len() >= content_cap {
+                break;
             }
-            let Ok(file) = std::fs::File::open(&abs) else {
+            // 正文读取阶段现场以 O_NOFOLLOW + 逐级父目录 + (dev, ino) 校验打开，消除两阶段 TOCTOU 软链窗口。
+            let Ok((file, meta)) = policy.open_confined_regular_file(root, &rel) else {
                 continue;
             };
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
             let mut bytes = Vec::new();
-            if !file.metadata().is_ok_and(|m| m.is_file())
-                || file
-                    .take(MAX_SEARCH_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
+            if file
+                .take(MAX_SEARCH_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
                 || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
                 || is_probably_binary(&bytes)
             {

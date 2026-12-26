@@ -102,17 +102,80 @@ pub(crate) fn tighten_open_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// 以只读且禁止跟随末级符号链接的方式打开普通文件，并复核已打开句柄确为普通文件。
+/// 校验两份元数据指向同一底层文件实体（Unix 比对 `(dev, ino)`，非 Unix 回退长度与时间戳）。
+pub(crate) fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len()
+            && a.modified().ok() == b.modified().ok()
+            && a.created().ok() == b.created().ok()
+    }
+}
+
+/// 拒绝 Unix 多硬链接文件（`nlink > 1`），防止经硬链接越权读取、篡改权限或污染宿主受害文件。
+pub(crate) fn verify_single_hardlink(meta: &fs::Metadata, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("拒绝访问多硬链接文件: {}", path.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (meta, path);
+    Ok(())
+}
+
+/// 校验目标路径若存在则必须为非软链且无多硬链接（`nlink <= 1`）的普通文件；存在返回 `Ok(true)`，不存在返回 `Ok(false)`。
+pub(crate) fn verify_single_link_regular_or_missing(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            verify_single_hardlink(&meta, path)?;
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("路径为符号链接或非普通文件: {}", path.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// 以只读且禁止跟随末级符号链接的方式打开单链接普通文件，并复核已打开句柄的普通文件类型、`nlink <= 1` 与 `(dev, ino)` 一致性。
 pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
-    verify_regular_file_or_missing(path)?;
+    let before = fs::symlink_metadata(path)?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("路径为符号链接或非普通文件: {}", path.display()),
+        ));
+    }
+    verify_single_hardlink(&before, path)?;
     let mut options = OpenOptions::new();
     options.read(true);
     apply_no_follow(&mut options);
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let after = file.metadata()?;
+    if !after.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("路径不是普通文件: {}", path.display()),
+        ));
+    }
+    verify_single_hardlink(&after, path)?;
+    if !same_file_identity(&before, &after) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("打开期间文件身份发生变化: {}", path.display()),
         ));
     }
     Ok(file)
@@ -133,7 +196,7 @@ impl Drop for DataDirLock {
 pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
     ensure_private_dir(data_dir).map_err(|err| format!("创建私有数据目录失败: {err}"))?;
     let lock_path = data_dir.join(HUB_LOCK_FILE);
-    verify_regular_file_or_missing(&lock_path)
+    verify_single_link_regular_or_missing(&lock_path)
         .map_err(|err| format!("校验数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -158,6 +221,8 @@ pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, Stri
             lock_path.display()
         ));
     }
+    verify_single_hardlink(&meta, &lock_path)
+        .map_err(|err| format!("校验数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
     match file.try_lock() {
         Ok(()) => {
             let _ = tighten_open_file(&file);
@@ -231,10 +296,11 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     create_dir_atomic(dir, true)
 }
 
-/// 若普通文件存在则将其权限收紧为 `0o600`（拒绝跟随符号链接）。
+/// 若普通文件存在则将其权限收紧为 `0o600`（拒绝跟随符号链接或修改多硬链接文件权限）。
 pub fn tighten_private_file(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            verify_single_hardlink(&meta, path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -462,6 +528,33 @@ mod tests {
         create_dir_atomic(&dir, true).unwrap();
         let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlink_targets_for_readonly_tighten_and_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("mesh-fsutil-hl-{}", Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"keep-untouched").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.join("hardlink.txt");
+        fs::hard_link(&victim, &link).unwrap();
+        assert!(open_regular_readonly(&link).is_err());
+        assert!(tighten_private_file(&link).is_err());
+
+        let lock_dir = dir.join("data");
+        ensure_private_dir(&lock_dir).unwrap();
+        fs::hard_link(&victim, lock_dir.join(HUB_LOCK_FILE)).unwrap();
+        assert!(acquire_data_dir_lock(&lock_dir).is_err());
+
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-untouched");
+        let mode = fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
         let _ = fs::remove_dir_all(&dir);
     }
 }

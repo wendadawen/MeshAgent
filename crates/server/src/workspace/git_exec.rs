@@ -1,6 +1,7 @@
 //! 隔离只读 Git 子进程执行层：清理宿主机覆写环境、禁用驱动与网络懒拉取、注入子模块安全守卫。
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -31,6 +32,16 @@ pub(super) const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_ALLOW_PROTOCOL",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
+    "GIT_TRACE",
+    "GIT_TRACE2",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE_SHALLOW",
+    "GIT_TRACE_CURL",
+    "GIT_TRACE_FSMONITOR",
 ];
 
 pub(super) fn is_git_config_kv_env(name: &str) -> bool {
@@ -40,6 +51,12 @@ pub(super) fn is_git_config_kv_env(name: &str) -> bool {
             name.get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         })
+}
+
+pub(super) fn is_git_trace_env(name: &str) -> bool {
+    const PREFIX: &str = "GIT_TRACE";
+    name.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 /// 只读隔离 Git 命令固定安全前缀：全面禁用外部驱动、子模块递归与任意协议网络/本地懒拉取，
@@ -106,15 +123,22 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+fn strip_host_git_env_keys(cmd: &mut Command, host_keys: impl IntoIterator<Item = OsString>) {
+    for key in host_keys {
+        if key
+            .to_str()
+            .is_some_and(|name| is_git_config_kv_env(name) || is_git_trace_env(name))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
 pub(super) fn configure_isolated_git_env(cmd: &mut Command) {
     for key in STRIPPED_GIT_ENV {
         cmd.env_remove(key);
     }
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(is_git_config_kv_env) {
-            cmd.env_remove(&key);
-        }
-    }
+    strip_host_git_env_keys(cmd, std::env::vars_os().map(|(key, _)| key));
     if let Some(path) = mesh_execution::tool_search_path() {
         cmd.env("PATH", path);
     }
@@ -384,4 +408,71 @@ pub(super) fn inject_submodule_guard<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out.push("--ignore-submodules=dirty");
     out.extend_from_slice(&args[idx + 1..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_all_git_trace_env_vars_statically_and_dynamically() {
+        for key in [
+            "GIT_TRACE",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+            "GIT_TRACE2_PERF",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE_PERFORMANCE",
+            "GIT_TRACE_SETUP",
+            "GIT_TRACE_SHALLOW",
+            "GIT_TRACE_CURL",
+            "GIT_TRACE_FSMONITOR",
+        ] {
+            assert!(
+                STRIPPED_GIT_ENV.contains(&key),
+                "缺少 GIT_TRACE 剥离项: {key}"
+            );
+            assert!(is_git_trace_env(key));
+        }
+        assert!(is_git_trace_env("GIT_TRACE_PACK_ACCESS"));
+        assert!(is_git_trace_env("git_trace2_custom"));
+        assert!(!is_git_trace_env("GIT_TERMINAL_PROMPT"));
+        assert!(!is_git_trace_env("PATH"));
+
+        let mut cmd = Command::new("git");
+        configure_isolated_git_env(&mut cmd);
+        strip_host_git_env_keys(
+            &mut cmd,
+            [
+                OsString::from("GIT_TRACE_CUSTOM_DEST"),
+                OsString::from("GIT_TRACE2_MAX_FILES"),
+                OsString::from("git_trace_lowercase"),
+                OsString::from("GIT_CONFIG_KEY_9"),
+                OsString::from("UNRELATED_VAR"),
+            ],
+        );
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        for removed in [
+            "GIT_TRACE",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+            "GIT_TRACE2_PERF",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE_PERFORMANCE",
+            "GIT_TRACE_SETUP",
+            "GIT_TRACE_SHALLOW",
+            "GIT_TRACE_CURL",
+            "GIT_TRACE_FSMONITOR",
+            "GIT_TRACE_CUSTOM_DEST",
+            "GIT_TRACE2_MAX_FILES",
+            "git_trace_lowercase",
+            "GIT_CONFIG_KEY_9",
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| *k == removed && v.is_none()),
+                "必须剥离环境变量: {removed}"
+            );
+        }
+        assert!(!envs.iter().any(|(k, _)| *k == "UNRELATED_VAR"));
+    }
 }

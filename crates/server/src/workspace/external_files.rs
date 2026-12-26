@@ -1,8 +1,25 @@
 //! 全机只读文件预览路径工具：已配对用户可自由浏览宿主机任意用户文件，仅屏蔽 Hub 自身内部运行态与密钥目录。
 
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::fs_util::{apply_no_follow, same_file_identity};
 use crate::workspace::traits::WorkspaceError;
+
+/// 硬链接敏感 inode 扫描单次遍历上限（超出后按 fail-closed 拦截，避免深层目录放大延迟或漏检）。
+const MAX_SENSITIVE_INODE_SCAN: usize = 20_000;
+
+/// Hub 数据目录下受整体保护的内部子目录清单（路径策略与硬链接 inode 扫描共用单一真源）。
+const SENSITIVE_SUBDIRS: &[&str] = &[
+    "secrets",
+    "runtime",
+    "attachments",
+    "browser-output",
+    "browser-profile",
+];
 
 /// 判断请求路径是否为宿主机绝对路径（含 Windows `\\?\` 前缀）或 `~/` 主目录路径。
 pub fn is_absolute_path_str(s: &str) -> bool {
@@ -144,6 +161,14 @@ pub(in crate::workspace) fn path_starts_with_safe(path: &Path, prefix: &Path) ->
     }
 }
 
+fn is_workspace_segment(name: &std::ffi::OsStr) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        name.eq_ignore_ascii_case("workspace")
+    } else {
+        name == "workspace"
+    }
+}
+
 /// 会话目录内仅展示 `workspace` 工作文件，隐藏 Hub 内部交接与驱动元数据文件。
 fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
     let sessions = data.join("sessions");
@@ -151,13 +176,7 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
         return false;
     }
     let subdir = path.components().nth(sessions.components().count() + 1);
-    !subdir.is_some_and(|part| {
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            part.as_os_str().eq_ignore_ascii_case("workspace")
-        } else {
-            part.as_os_str() == "workspace"
-        }
-    })
+    !subdir.is_some_and(|part| is_workspace_segment(part.as_os_str()))
 }
 
 /// Hub 内部状态路径过滤：完全放开已配对用户宿主机上的全部业务文件（含 `.env`、点目录与外部路径），
@@ -210,16 +229,322 @@ impl PathPolicy {
             .iter()
             .any(|root| is_hub_internal_under(&normalized, root))
     }
+
+    /// 校验已获取元数据的普通文件是否通过 Unix 硬链接（`nlink > 1`）指向 Hub 数据目录内的受保护敏感文件。
+    pub fn is_sensitive_inode(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if self.data_roots.is_empty() || !meta.is_file() || meta.nlink() <= 1 {
+                return false;
+            }
+            let target = (meta.dev(), meta.ino());
+            let mut seen_dirs = HashSet::new();
+            let mut budget = MAX_SENSITIVE_INODE_SCAN;
+            self.data_roots.iter().any(|root| {
+                matches_sensitive_inode_under(root, target, &mut seen_dirs, &mut budget)
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
+    }
+
+    /// 结合路径规则与底层 inode 身份校验目标文件是否属于受保护的 Hub 内部状态（同步拦截硬链接窃密）。
+    pub fn is_sensitive_file(&self, target_path: &Path) -> bool {
+        if self.is_sensitive(target_path) {
+            return true;
+        }
+        if self.data_roots.is_empty() {
+            return false;
+        }
+        let Ok(meta) = fs::symlink_metadata(target_path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink() && meta.is_file() && self.is_sensitive_inode(&meta)
+    }
+
+    /// 校验工作区相对路径 `rel` 逐级父目录与末级文件均无软链越界且不命中敏感路径或敏感硬链接 inode。
+    pub(crate) fn verify_confined_regular_file(
+        &self,
+        canon_root: &Path,
+        rel: &str,
+    ) -> io::Result<Metadata> {
+        let plan = self.inspect_confined_regular_file(canon_root, rel)?;
+        if self.is_sensitive_inode(&plan.before) {
+            return Err(denied("受保护的敏感凭据硬链接路径"));
+        }
+        Ok(plan.before)
+    }
+
+    /// 以 `O_NOFOLLOW` 安全打开严格限定在 `canon_root` 内的普通文件，并校验逐级父目录、`(dev, ino)`、根边界与硬链接策略，消除 TOCTOU 软链绕过。
+    pub fn open_confined_regular_file(
+        &self,
+        canon_root: &Path,
+        rel: &str,
+    ) -> io::Result<(File, Metadata)> {
+        let plan = self.inspect_confined_regular_file(canon_root, rel)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        apply_no_follow(&mut options);
+        let file = options.open(&plan.abs)?;
+        let after = file.metadata()?;
+        if !after.is_file() || !same_file_identity(&plan.before, &after) {
+            return Err(invalid("打开期间目标文件身份发生变化"));
+        }
+        if self.is_sensitive_inode(&after) {
+            return Err(denied("受保护的敏感凭据硬链接路径"));
+        }
+        // 打开后复核每一级祖先目录、末级 lstat 与规范路径均未发生软链替换或越界。
+        for (anc_path, prev_meta) in &plan.ancestors {
+            let cur_meta = fs::symlink_metadata(anc_path)?;
+            if cur_meta.file_type().is_symlink()
+                || !cur_meta.is_dir()
+                || !same_file_identity(prev_meta, &cur_meta)
+            {
+                return Err(invalid("打开期间父目录结构发生变化"));
+            }
+        }
+        let after_lstat = fs::symlink_metadata(&plan.abs)?;
+        if after_lstat.file_type().is_symlink()
+            || !after_lstat.is_file()
+            || !same_file_identity(&after_lstat, &after)
+        {
+            return Err(invalid("打开期间目标文件已被替换"));
+        }
+        let after_canon = fs::canonicalize(&plan.abs)?;
+        if !path_starts_with_safe(&after_canon, canon_root) || self.is_sensitive(&after_canon) {
+            return Err(denied("目标文件越出工作区边界或命中敏感策略"));
+        }
+        if !same_file_identity(&fs::metadata(&after_canon)?, &after) {
+            return Err(invalid("打开后规范路径身份不匹配"));
+        }
+        Ok((file, after))
+    }
+
+    fn inspect_confined_regular_file(
+        &self,
+        canon_root: &Path,
+        rel: &str,
+    ) -> io::Result<ConfinedFilePlan> {
+        let segments = parse_confined_rel_segments(rel)?;
+        let root_meta = fs::symlink_metadata(canon_root)?;
+        if root_meta.file_type().is_symlink()
+            || !root_meta.is_dir()
+            || self.is_sensitive(canon_root)
+        {
+            return Err(denied("工作区根目录无效或受保护"));
+        }
+        let mut ancestors = Vec::with_capacity(segments.len());
+        let mut cur = canon_root.to_path_buf();
+        ancestors.push((cur.clone(), root_meta));
+        for dir_seg in &segments[..segments.len() - 1] {
+            cur.push(dir_seg);
+            if self.is_sensitive(&cur) {
+                return Err(denied("父目录命中敏感策略"));
+            }
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid("拒绝穿越符号链接或非目录父路径"));
+            }
+            ancestors.push((cur.clone(), meta));
+        }
+        let abs = cur.join(&segments[segments.len() - 1]);
+        if self.is_sensitive(&abs) {
+            return Err(denied("目标文件命中敏感策略"));
+        }
+        let before = fs::symlink_metadata(&abs)?;
+        if before.file_type().is_symlink() || !before.is_file() {
+            return Err(invalid("目标为符号链接或非普通文件"));
+        }
+        let canon = fs::canonicalize(&abs)?;
+        if !path_starts_with_safe(&canon, canon_root) || self.is_sensitive(&canon) {
+            return Err(denied("目标文件越出工作区边界或命中敏感策略"));
+        }
+        Ok(ConfinedFilePlan {
+            ancestors,
+            abs,
+            before,
+        })
+    }
+}
+
+struct ConfinedFilePlan {
+    ancestors: Vec<(PathBuf, Metadata)>,
+    abs: PathBuf,
+    before: Metadata,
+}
+
+fn denied(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg)
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn parse_confined_rel_segments(rel: &str) -> io::Result<Vec<OsString>> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效相对路径"));
+    }
+    let mut segments = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "禁止越界路径"));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效相对路径"));
+    }
+    Ok(segments)
+}
+
+#[cfg(unix)]
+fn matches_sensitive_inode_under(
+    data_root: &Path,
+    target: (u64, u64),
+    seen_dirs: &mut HashSet<(u64, u64)>,
+    budget: &mut usize,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root_meta = match fs::metadata(data_root) {
+        Ok(m) if m.is_dir() => m,
+        Ok(_) => return false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !seen_dirs.insert((root_meta.dev(), root_meta.ino())) {
+        return false;
+    }
+    let Ok(root_entries) = fs::read_dir(data_root) else {
+        return true;
+    };
+    for entry in root_entries {
+        let Ok(entry) = entry else { return true };
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && is_hub_internal_under(&path, data_root)
+            && (meta.dev(), meta.ino()) == target
+        {
+            return true;
+        }
+    }
+
+    let mut stack = Vec::new();
+    for sub in SENSITIVE_SUBDIRS {
+        let dir = data_root.join(sub);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => stack.push(dir),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    if collect_sensitive_session_entries(&data_root.join("sessions"), target, &mut stack) {
+        return true;
+    }
+
+    stack.reverse();
+    while let Some(dir) = stack.pop() {
+        let Ok(dm) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dm.file_type().is_symlink() || !dm.is_dir() || !seen_dirs.insert((dm.dev(), dm.ino())) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries {
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            let Ok(entry) = entry else { return true };
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+            {
+                if meta.is_file() && (meta.dev(), meta.ino()) == target {
+                    return true;
+                } else if meta.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn collect_sensitive_session_entries(
+    sessions_dir: &Path,
+    target: (u64, u64),
+    stack: &mut Vec<PathBuf>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match fs::symlink_metadata(sessions_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => return false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    let Ok(sess_entries) = fs::read_dir(sessions_dir) else {
+        return true;
+    };
+    for entry in sess_entries {
+        let Ok(entry) = entry else { return true };
+        let sess_path = entry.path();
+        let Ok(sm) = fs::symlink_metadata(&sess_path) else {
+            continue;
+        };
+        if sm.file_type().is_symlink() {
+            continue;
+        }
+        if sm.is_file() {
+            if (sm.dev(), sm.ino()) == target {
+                return true;
+            }
+            continue;
+        }
+        if !sm.is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&sess_path) else {
+            return true;
+        };
+        for child in children {
+            let Ok(child) = child else { return true };
+            if is_workspace_segment(&child.file_name()) {
+                continue;
+            }
+            let child_path = child.path();
+            if let Ok(cm) = fs::symlink_metadata(&child_path)
+                && !cm.file_type().is_symlink()
+            {
+                if cm.is_file() && (cm.dev(), cm.ino()) == target {
+                    return true;
+                } else if cm.is_dir() {
+                    stack.push(child_path);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_hub_internal_under(target_path: &Path, data_root: &Path) -> bool {
-    for sub in [
-        "secrets",
-        "runtime",
-        "browser-profile",
-        "browser-output",
-        "attachments",
-    ] {
+    for sub in SENSITIVE_SUBDIRS {
         if path_starts_with_safe(target_path, &data_root.join(sub)) {
             return true;
         }

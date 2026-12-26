@@ -10,7 +10,8 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::fs_util::{
     apply_no_follow, ensure_private_dir, open_regular_readonly, remove_verified_file,
-    tighten_open_file, verify_regular_file_or_missing,
+    same_file_identity, tighten_open_file, verify_single_hardlink,
+    verify_single_link_regular_or_missing,
 };
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -82,7 +83,7 @@ impl FileSink {
         self.file = None;
         ensure_private_dir(&self.dir)?;
         remove_verified_file(&self.backup)?;
-        if verify_regular_file_or_missing(&self.path)? {
+        if verify_single_link_regular_or_missing(&self.path)? {
             fs::rename(&self.path, &self.backup)?;
         }
         (self.file, self.written) = open_append(&self.path)?;
@@ -91,7 +92,20 @@ impl FileSink {
 }
 
 fn open_append(path: &Path) -> io::Result<(Option<File>, u64)> {
-    verify_regular_file_or_missing(path)?;
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("路径为符号链接或非普通文件: {}", path.display()),
+                ));
+            }
+            verify_single_hardlink(&meta, path)?;
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -106,6 +120,15 @@ fn open_append(path: &Path) -> io::Result<(Option<File>, u64)> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "日志路径不是普通文件",
+        ));
+    }
+    verify_single_hardlink(&meta, path)?;
+    if let Some(prev) = before.as_ref()
+        && !same_file_identity(prev, &meta)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "打开期间日志文件身份发生变化",
         ));
     }
     tighten_open_file(&file)?;
@@ -353,5 +376,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlinked_server_log_without_reading_chmod_or_appending() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("mesh-log-hl-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"sensitive-victim-data\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let log_path = dir.join("server.log");
+        fs::hard_link(&victim, &log_path).unwrap();
+
+        assert!(read_server_log_tail(&dir, 20).is_err());
+        assert!(open_append(&log_path).is_err());
+
+        let mut sink = FileSink::open(&dir);
+        assert!(sink.file.is_none());
+        assert!(sink.write_bytes(b"polluted log line\n").is_err());
+        assert!(sink.rotate().is_err());
+
+        assert_eq!(fs::read(&victim).unwrap(), b"sensitive-victim-data\n");
+        let mode = fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

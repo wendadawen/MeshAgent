@@ -120,19 +120,52 @@ fn io_error(err: std::io::Error) -> WorkspaceError {
     }
 }
 
-async fn open_regular_file(path: &Path) -> Result<(File, Metadata), WorkspaceError> {
-    let before = tokio::fs::symlink_metadata(path).await.map_err(io_error)?;
-    if !before.is_file() || tokio::fs::canonicalize(path).await.map_err(io_error)? != path {
+fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), WorkspaceError> {
+    let before = std::fs::symlink_metadata(path).map_err(io_error)?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || std::fs::canonicalize(path).map_err(io_error)? != path
+    {
         return Err(WorkspaceError::InvalidPath(
             "目标不是已授权的普通文件".into(),
         ));
     }
-    let file = File::open(path).await.map_err(io_error)?;
-    let after = file.metadata().await.map_err(io_error)?;
-    if !after.is_file() || file_revision(&before) != file_revision(&after) {
+    crate::fs_util::verify_single_hardlink(&before, path)
+        .map_err(|err| WorkspaceError::FileAccessDenied(err.to_string()))?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    crate::fs_util::apply_no_follow(&mut options);
+    let file = options.open(path).map_err(io_error)?;
+    let after = file.metadata().map_err(io_error)?;
+    if !after.is_file() {
+        return Err(WorkspaceError::InvalidPath(
+            "目标不是已授权的普通文件".into(),
+        ));
+    }
+    crate::fs_util::verify_single_hardlink(&after, path)
+        .map_err(|err| WorkspaceError::FileAccessDenied(err.to_string()))?;
+    if file_revision(&before) != file_revision(&after) {
+        return Err(WorkspaceError::Io("打开期间文件已变化，请重试".into()));
+    }
+    // 打开后复核路径仍指向同一单链接普通文件且未被替换，封闭中间目录替换竞态窗口。
+    let after_lstat = std::fs::symlink_metadata(path).map_err(io_error)?;
+    if after_lstat.file_type().is_symlink()
+        || !after_lstat.is_file()
+        || !crate::fs_util::same_file_identity(&after_lstat, &after)
+        || std::fs::canonicalize(path).map_err(io_error)? != path
+    {
         return Err(WorkspaceError::Io("打开期间文件已变化，请重试".into()));
     }
     Ok((file, after))
+}
+
+async fn open_regular_file(path: &Path) -> Result<(File, Metadata), WorkspaceError> {
+    let target = path.to_path_buf();
+    let (std_file, meta) = tokio::task::spawn_blocking(move || open_regular_file_sync(&target))
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))??;
+    Ok((File::from_std(std_file), meta))
 }
 
 pub(super) async fn read_file_chunk(

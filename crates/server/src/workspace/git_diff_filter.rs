@@ -24,29 +24,23 @@ impl RepoPaths {
         self.policy.overlaps_data_dir(&self.root)
     }
 
-    // 先查逻辑名再查真实目标，二者任一命中即拦截。
+    // 先查逻辑名再查真实目标与底层 inode，任一命中即拦截（覆盖软链与硬链接窃密）。
     pub(super) fn sensitive(&self, rel: &str) -> bool {
         if rel.is_empty() || rel == "/dev/null" {
             return false;
         }
         let joined = self.root.join(rel);
-        self.policy.is_sensitive(&joined)
-            || std::fs::canonicalize(&joined).is_ok_and(|path| self.policy.is_sensitive(&path))
+        self.policy.is_sensitive_file(&joined)
+            || std::fs::canonicalize(&joined).is_ok_and(|path| self.policy.is_sensitive_file(&path))
     }
 
-    /// 未跟踪文件只能取仓库内普通文件，且逻辑路径和规范路径都必须允许访问。
+    /// 未跟踪文件只能取仓库内普通文件：复用 `O_NOFOLLOW`、逐级父目录、`(dev, ino)` 与敏感硬链接校验，杜绝 TOCTOU 软链绕过。
     pub(super) fn worktree_file(&self, rel: &str) -> Option<std::fs::File> {
-        let path = self.root.join(rel);
-        if self.policy.is_sensitive(&path) || !path.symlink_metadata().ok()?.is_file() {
-            return None;
-        }
-        let target = path.canonicalize().ok()?;
-        if !target.starts_with(self.root.canonicalize().ok()?) || self.policy.is_sensitive(&target)
-        {
-            return None;
-        }
-        let file = std::fs::File::open(target).ok()?;
-        file.metadata().ok()?.is_file().then_some(file)
+        let canon_root = std::fs::canonicalize(&self.root).ok()?;
+        self.policy
+            .open_confined_regular_file(&canon_root, rel)
+            .ok()
+            .map(|(file, _)| file)
     }
 
     fn header_sensitive(&self, raw: &str, prefixed: bool) -> bool {
