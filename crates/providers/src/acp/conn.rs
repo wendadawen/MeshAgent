@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
@@ -27,7 +27,8 @@ use crate::acp::question_flow::PendingQuestion;
 use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, publish_external_id,
+    ConnSlot, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished,
+    publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
@@ -135,16 +136,7 @@ impl LiveProcess for LiveConn {
 #[cfg(test)]
 impl LiveConn {
     pub(super) fn for_test(rpc: Arc<JsonRpcClient>, session_id: String) -> Self {
-        Self {
-            rpc,
-            session_id,
-            available_models: Vec::new(),
-            default_model: None,
-            model_config_id: None,
-            native_steer: false,
-            applied_model: Mutex::new(AppliedModel::ServerDefault),
-            used_allow_always: AtomicBool::new(false),
-        }
+        Self::from_session_response(rpc, session_id, &Value::Null, Vec::new(), false)
     }
 
     pub(super) fn with_default_model(mut self, model: impl Into<String>) -> Self {
@@ -199,6 +191,10 @@ pub(super) struct AcpState {
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
     pub flags: TurnFlags,
+    /// 会话停机通知通道，确保握手与入站泵在 `stop()` 或 `Drop` 时立即可中止并打破强引用环。
+    pub stopped_tx: watch::Sender<bool>,
+    /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
+    pub session_owners: AtomicUsize,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub active_steer: Mutex<Option<SteerHandle>>,
 }
@@ -260,7 +256,8 @@ impl AcpState {
         let (bin, args) = self.adapter.launch_command()?;
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
-        let (rpc, init, guard) = JsonRpcClient::launch_with_init(
+        let mut stopped_rx = self.stopped_tx.subscribe();
+        let launch_fut = JsonRpcClient::launch_with_init(
             JsonRpcLaunch {
                 bin: &bin,
                 args: &args,
@@ -273,42 +270,35 @@ impl AcpState {
                 timeout: INIT_TIMEOUT,
                 redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
-            |rpc, inbound_rx| {
-                tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
-            },
-        )
-        .await?;
-        let prompt_mode = detect_system_prompt_mode(&init);
-        let can_resume = detect_resume_capability(&init);
+            |rpc, inbound_rx| self.spawn_guarded_pump(rpc, inbound_rx),
+        );
+        let (rpc, init, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;
         let extra_meta = self.adapter.session_meta(&init, &self.mcp_servers);
-        let native_steer = self.adapter.supports_native_steer(&init);
-
         let mcp_json = map_mcp_servers(&self.mcp_servers);
-        let opened = open_or_load_session(
+        let open_fut = open_or_load_session(
             &rpc,
             OpenSessionReq {
                 saved_id,
                 cwd: &cwd_text,
                 mcp_json: &mcp_json,
                 mcp_servers: &self.mcp_servers,
-                prompt_mode,
+                prompt_mode: detect_system_prompt_mode(&init),
                 system_prompt: self.system_prompt.as_deref(),
-                can_resume,
+                can_resume: detect_resume_capability(&init),
                 extra_meta: extra_meta.as_ref(),
             },
-        )
-        .await;
-        let (session_id, session_res, reset_reason) = match opened {
-            Ok(triple) => triple,
-            Err(err) => {
-                rpc.shutdown().await;
-                guard.disarm();
-                return Err(err);
-            }
-        };
+        );
+        let (session_id, session_res, reset_reason) =
+            match or_stopped(&self.flags, &mut stopped_rx, open_fut).await {
+                Ok(triple) => triple,
+                Err(err) => {
+                    rpc.shutdown().await;
+                    guard.disarm();
+                    return Err(err);
+                }
+            };
 
-        let is_parameterized = super::parameters::inspect(&session_res).is_some();
-        let fallback_legacy = if is_parameterized {
+        let fallback_legacy = if super::parameters::inspect(&session_res).is_some() {
             Vec::new()
         } else {
             let legacy_models = parse_legacy_models(&session_res);
@@ -325,9 +315,9 @@ impl AcpState {
             session_id.clone(),
             &session_res,
             fallback_legacy,
-            native_steer,
+            self.adapter.supports_native_steer(&init),
         ));
-        if let Err(err) = self.sync_model(&live).await {
+        if let Err(err) = or_stopped(&self.flags, &mut stopped_rx, self.sync_model(&live)).await {
             rpc.shutdown().await;
             guard.disarm();
             return Err(err);
@@ -480,6 +470,66 @@ impl AcpState {
         Ok(SyncOutcome::Applied)
     }
 
+    fn spawn_guarded_pump(
+        self: &Arc<Self>,
+        rpc: Arc<JsonRpcClient>,
+        inbound_rx: mpsc::Receiver<crate::stdio::jsonrpc::RpcInbound>,
+    ) {
+        let (state, rpc_abort, mut stopped_rx) = (
+            Arc::clone(self),
+            Arc::clone(&rpc),
+            self.stopped_tx.subscribe(),
+        );
+        tokio::spawn(async move {
+            let needs_abort = {
+                let mut pump = std::pin::pin!(pump_inbound(state, rpc, inbound_rx));
+                tokio::select! {
+                    biased;
+                    () = &mut pump => false,
+                    () = async { let _ = stopped_rx.wait_for(|&s| s).await; } => {
+                        tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump).await.is_err()
+                    }
+                }
+            };
+            if needs_abort {
+                rpc_abort.shutdown().await;
+                rpc_abort.mark_inbound_drained();
+            }
+        });
+    }
+
+    /// `AcpSession::drop` 入口：仅最后一个句柄释放时停机并异步清理连接与在途状态，断开强引用链。
+    pub(super) fn on_session_drop(self: &Arc<Self>) {
+        let mut cur = self.session_owners.load(Ordering::SeqCst);
+        while cur > 0 {
+            let res = self.session_owners.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            match res {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        if cur > 1 {
+            return;
+        }
+        self.flags.mark_stopped();
+        let _ = self.stopped_tx.send(true);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(self);
+            handle.spawn(async move {
+                state.conn.shutdown().await;
+                state.active_steer.lock().await.take();
+                state.active_prompt.lock().await.take();
+                let _ = state.approvals.drain().await;
+                let _ = state.questions.drain().await;
+            });
+        }
+    }
+
     pub(super) async fn cancel_pending_approvals(&self, rpc: Option<&Arc<JsonRpcClient>>) {
         for item in self
             .approvals
@@ -491,6 +541,22 @@ impl AcpState {
     }
 }
 
+async fn or_stopped<T>(
+    flags: &TurnFlags,
+    rx: &mut watch::Receiver<bool>,
+    fut: impl std::future::Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    tokio::select! {
+        biased;
+        () = async {
+            if !flags.is_stopped() {
+                let _ = rx.wait_for(|&stopped| stopped).await;
+            }
+        } => Err(ProviderError::Process("会话已停止".into())),
+        res = fut => res,
+    }
+}
+
 #[cfg(test)]
 impl AcpState {
     pub(super) fn for_test(
@@ -499,6 +565,7 @@ impl AcpState {
         external_id: Option<&str>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<DriverEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
+        let (stopped_tx, _) = watch::channel(false);
         let state = Arc::new(Self {
             adapter,
             cached_models: Arc::new(Mutex::new(Vec::new())),
@@ -521,6 +588,8 @@ impl AcpState {
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             flags: TurnFlags::default(),
+            stopped_tx,
+            session_owners: AtomicUsize::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });

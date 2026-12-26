@@ -80,6 +80,10 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
         F: FnOnce(Arc<RegistryState>, u64) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = (T, bool)> + Send + 'static,
     {
+        if state.is_shutdown() {
+            let (_tx, rx) = watch::channel(None);
+            return rx;
+        }
         let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if !force_new && let Some((_, existing)) = inflight.get(&kind) {
             return existing.clone();
@@ -97,12 +101,13 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
             kind,
             id: flight_id,
         };
-        tokio::spawn(async move {
+        let state_track = Arc::clone(&state);
+        state_track.spawn_tracked(async move {
             let _guard = guard;
             let (result, should_persist) = run(Arc::clone(&state), flight_id).await;
             _guard.clear();
             let _ = tx.send(Some(result));
-            if should_persist {
+            if should_persist && !state.is_shutdown() {
                 state.schedule_persist();
             }
         });
@@ -128,6 +133,8 @@ struct RegistryState {
     model_flight: Singleflight<ProviderInfo>,
     quota_flight: Singleflight<ProviderQuotaSnapshot>,
     last_snapshot: Mutex<SnapshotState>,
+    shutdown: watch::Sender<bool>,
+    bg_tasks: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl RegistryState {
@@ -138,6 +145,7 @@ impl RegistryState {
             .map(load_warm_caches)
             .unwrap_or_default();
         let (persisted_seq, _) = watch::channel(0);
+        let (shutdown, _) = watch::channel(false);
         Self {
             cache_path,
             write_lock: Mutex::new(()),
@@ -150,17 +158,56 @@ impl RegistryState {
             model_flight: Singleflight::new(),
             quota_flight: Singleflight::new(),
             last_snapshot: Mutex::new(SnapshotState::default()),
+            shutdown,
+            bg_tasks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// 派生受 `Drop` 停机信号与 `AbortHandle` 双重保护的后台任务。
+    fn spawn_tracked<Fut>(&self, fut: Fut)
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.is_shutdown() {
+            return;
+        }
+        let mut shutdown_rx = self.shutdown.subscribe();
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|&stopped| stopped) => {}
+                () = fut => {}
+            }
+        });
+        let mut tasks = self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_shutdown() {
+            handle.abort();
+            return;
+        }
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle.abort_handle());
+    }
+
+    fn shutdown_all(&self) {
+        self.shutdown.send_replace(true);
+        let handles = std::mem::take(&mut *self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            handle.abort();
         }
     }
 
     /// 异步调度串行化磁盘落盘，不阻塞并发探测等待者；同一时刻的多次变更自动合并为最新快照。
     fn schedule_persist(self: &Arc<Self>) {
-        if self.cache_path.is_none() {
+        if self.cache_path.is_none() || self.is_shutdown() {
             return;
         }
         let target_seq = self.persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let state = Arc::clone(self);
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             state.persist_cache(target_seq).await;
         });
     }
@@ -170,7 +217,7 @@ impl RegistryState {
             return;
         };
         let _guard = self.write_lock.lock().await;
-        if *self.persisted_seq.borrow() >= target_seq {
+        if self.is_shutdown() || *self.persisted_seq.borrow() >= target_seq {
             return;
         }
         let current_seq = self.persist_seq.load(Ordering::SeqCst);
@@ -180,11 +227,20 @@ impl RegistryState {
             build_disk_cache(&models, &quotas)
         };
         let path_for_log = path.clone();
-        match tokio::task::spawn_blocking(move || write_disk_cache_atomic(&path, &disk)).await {
-            Ok(Ok(())) => {
+        let shutdown_check = self.shutdown.subscribe();
+        match tokio::task::spawn_blocking(move || {
+            if *shutdown_check.borrow() {
+                return Ok(false);
+            }
+            write_disk_cache_atomic(&path, &disk).map(|()| true)
+        })
+        .await
+        {
+            Ok(Ok(true)) => {
                 // 仅在写盘真正成功后推进 `persisted_seq`，失败批次交由后续变更或 `flush_persist()` 重试（无自旋）。
                 self.persisted_seq.send_replace(current_seq);
             }
+            Ok(Ok(false)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(path = %path_for_log.display(), "写入厂商缓存失败: {err}");
             }
@@ -202,6 +258,12 @@ pub struct ProviderRegistry {
     state: Arc<RegistryState>,
 }
 
+impl Drop for ProviderRegistry {
+    fn drop(&mut self) {
+        self.state.shutdown_all();
+    }
+}
+
 impl Default for ProviderRegistry {
     fn default() -> Self {
         Self::new()
@@ -209,22 +271,22 @@ impl Default for ProviderRegistry {
 }
 
 impl ProviderRegistry {
-    /// 纯内存模式创建注册表（默认单测与无需落盘场景使用）。
-    pub fn new() -> Self {
+    fn from_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         Self {
             drivers: HashMap::new(),
             order: Vec::new(),
-            state: Arc::new(RegistryState::new(None)),
+            state: Arc::new(RegistryState::new(cache_dir)),
         }
+    }
+
+    /// 纯内存模式创建注册表（默认单测与无需落盘场景使用）。
+    pub fn new() -> Self {
+        Self::from_cache_dir(None)
     }
 
     /// 启用磁盘冷启热加载缓存（存储于 `data_dir/runtime/provider-cache.json`）。
     pub fn with_cache_dir(data_dir: PathBuf) -> Self {
-        Self {
-            drivers: HashMap::new(),
-            order: Vec::new(),
-            state: Arc::new(RegistryState::new(Some(data_dir))),
-        }
+        Self::from_cache_dir(Some(data_dir))
     }
 
     /// 注册一个厂商会话驱动。
@@ -241,17 +303,19 @@ impl ProviderRegistry {
         self.drivers.get(&kind).cloned()
     }
 
-    /// 后台静默刷新全部已注册厂商模型与额度（不阻塞启动路径）。
+    /// 后台静默刷新全部已注册厂商模型与额度（不阻塞启动路径，随注册表 `Drop` 立即中止）。
     pub fn spawn_background_refresh(&self) {
         for kind in &self.order {
             if let Some(driver) = self.drivers.get(kind).cloned() {
                 let state = Arc::clone(&self.state);
                 let d_model = Arc::clone(&driver);
                 let kind = *kind;
-                tokio::spawn(async move {
+                self.state.spawn_tracked(async move {
                     let _ =
                         probe_model_singleflight(Arc::clone(&state), kind, d_model, false).await;
-                    let _ = probe_quota_singleflight(state, kind, driver, false).await;
+                    if !state.is_shutdown() {
+                        let _ = probe_quota_singleflight(state, kind, driver, false).await;
+                    }
                 });
             }
         }
@@ -447,14 +511,7 @@ fn strip_checked_at(providers: &[ProviderInfo]) -> Vec<ProviderInfo> {
 }
 
 async fn wait_flight<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> Option<T> {
-    if let Some(value) = rx.borrow().clone() {
-        return Some(value);
-    }
-    while rx.changed().await.is_ok() {
-        if let Some(value) = rx.borrow().clone() {
-            return Some(value);
-        }
-    }
+    let _ = rx.wait_for(Option::is_some).await;
     rx.borrow().clone()
 }
 

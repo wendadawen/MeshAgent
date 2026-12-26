@@ -1,13 +1,13 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
@@ -54,6 +54,7 @@ impl AcpSession {
         spec: SessionLaunchSpec,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let (events, rx) = mpsc::unbounded_channel();
+        let (stopped_tx, _) = watch::channel(false);
         let state = Arc::new(AcpState {
             adapter,
             cached_models,
@@ -76,12 +77,20 @@ impl AcpSession {
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             flags: TurnFlags::default(),
+            stopped_tx,
+            session_owners: AtomicUsize::new(1),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
 
-        let warm = Arc::clone(&state);
+        let warm = Arc::downgrade(&state);
         tokio::spawn(async move {
+            let Some(warm) = warm.upgrade() else {
+                return;
+            };
+            if warm.flags.is_stopped() {
+                return;
+            }
             if let Err(err) = warm.ensure_ready().await {
                 debug!(
                     "ACP 后台预热未就绪，将在首轮发送时重试: {}",
@@ -101,6 +110,7 @@ impl AcpSession {
 
     #[cfg(test)]
     pub(super) fn from_state_for_test(state: Arc<AcpState>) -> Self {
+        state.session_owners.fetch_add(1, Ordering::SeqCst);
         Self {
             state,
             cancel_grace: Duration::from_secs(5),
@@ -337,6 +347,7 @@ impl DriverSession for AcpSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
+        let _ = self.state.stopped_tx.send(true);
         // 先关闭底层连接立即唤醒 `shutdown_tx` 中止在途阻塞写帧，再清理待决状态。
         self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
@@ -347,6 +358,12 @@ impl DriverSession for AcpSession {
         })
         .await;
         Ok(())
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        self.state.on_session_drop();
     }
 }
 

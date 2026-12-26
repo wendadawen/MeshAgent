@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::debug;
 
 use crate::codex::conn::CodexState;
@@ -42,6 +42,7 @@ impl CodexSession {
         let (events, rx) = mpsc::unbounded_channel();
         let auto_compact_tokens =
             crate::auto_compact::parse_codex_launch_auto_compact(spec.auto_compact.as_deref());
+        let (stopped_tx, _) = watch::channel(false);
         let state = Arc::new(CodexState {
             bin,
             cwd: spec.cwd,
@@ -65,12 +66,19 @@ impl CodexSession {
             turn_stream: Mutex::new(CodexTurnStream::default()),
             quota_cache,
             flags: TurnFlags::default(),
+            stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
 
-        let warm = Arc::clone(&state);
+        let warm = Arc::downgrade(&state);
         tokio::spawn(async move {
+            let Some(warm) = warm.upgrade() else {
+                return;
+            };
+            if warm.flags.is_stopped() {
+                return;
+            }
             if let Err(err) = warm.ensure_ready().await {
                 debug!(
                     "Codex 后台预热未就绪，将在首轮发送时重试: {}",
@@ -301,6 +309,7 @@ impl DriverSession for CodexSession {
 
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
+        let _ = self.state.stopped_tx.send(true);
         let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
             CodexState::reply_cancelled(self.state.take_pending(None).await).await;
         })
@@ -310,6 +319,99 @@ impl DriverSession for CodexSession {
     }
 }
 
+impl Drop for CodexSession {
+    fn drop(&mut self) {
+        self.state.flags.mark_stopped();
+        let _ = self.state.stopped_tx.send(true);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            handle.spawn(async move {
+                state.shutdown_for_drop().await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod drop_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_codex_session_terminates_child_and_breaks_state_cycle() {
+        let dir = std::env::temp_dir().join(format!("mesh-codex-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let bin = dir.join("fake-codex");
+        let script = r#"#!/bin/sh
+if [ "$1" = "--warmup" ]; then exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=${line#*\"id\":}
+      id=${id%%,*}
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=${line#*\"id\":}
+      id=${id%%,*}
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"tid-drop"}}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&bin, script).expect("write script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(
+            std::process::Command::new(&bin)
+                .arg("--warmup")
+                .status()
+                .expect("warmup")
+                .success()
+        );
+
+        let spec = SessionLaunchSpec {
+            cwd: dir.clone(),
+            model: "default".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: PermissionMode::Auto,
+            external_id: None,
+            mcp_servers: Vec::new(),
+            auto_compact: None,
+            system_prompt: None,
+        };
+        let (session, mut rx) = CodexSession::open(bin, spec, Arc::new(CodexQuotaCache::default()))
+            .expect("open codex");
+        session.warm_up().await.expect("warm up");
+        let pid = session.process_status().await.pid.expect("child pid");
+        let weak_state = Arc::downgrade(&session.state);
+
+        // 直接 drop 会话（不调用 stop()），验证子进程与入站泵/State 引用环完全释放。
+        drop(session);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("drop 后 CodexState 与后台泵必须在有界时间内彻底退出");
+
+        assert!(
+            weak_state.upgrade().is_none(),
+            "CodexState 不得残留强引用环"
+        );
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "drop 后 Codex 子进程 PID {pid} 必须已终止");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

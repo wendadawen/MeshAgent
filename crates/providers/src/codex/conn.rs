@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::warn;
 
 use crate::codex::elicitation::{CodexApprovalKind, reply_for_cancel};
@@ -85,6 +85,8 @@ pub(super) struct CodexState {
     pub turn_stream: Mutex<CodexTurnStream>,
     pub quota_cache: Arc<CodexQuotaCache>,
     pub flags: TurnFlags,
+    /// 会话停机通知通道，确保握手与入站泵在 `stop()` 或 `Drop` 时立即可中止并打破强引用环。
+    pub stopped_tx: watch::Sender<bool>,
     /// 是否已发包并处于显式手动压缩（`/compact`），仅在排空旧入站通知后置位。
     pub compacting: AtomicBool,
     /// 原生打断回执成功后的兜底强停宽限期（毫秒）。
@@ -105,21 +107,47 @@ impl CodexState {
             "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": {}
         });
-        let (rpc, _, guard) = JsonRpcClient::launch_with_init(
-            JsonRpcLaunch {
-                bin: &self.bin,
-                args: &launch.args,
-                cwd: &self.cwd,
-                env: &launch.extra_env,
-                init_params,
-                timeout: INIT_TIMEOUT,
-                redactor: Some(build_mcp_redactor(&self.mcp_servers)),
-            },
-            |rpc, inbound_rx| {
-                tokio::spawn(pump_inbound(Arc::clone(self), rpc, inbound_rx));
-            },
-        )
-        .await?;
+        let mut stopped_rx = self.stopped_tx.subscribe();
+        let (rpc, _, guard) = tokio::select! {
+            biased;
+            _ = wait_stopped(&self.flags, &mut stopped_rx) => {
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            res = JsonRpcClient::launch_with_init(
+                JsonRpcLaunch {
+                    bin: &self.bin,
+                    args: &launch.args,
+                    cwd: &self.cwd,
+                    env: &launch.extra_env,
+                    init_params,
+                    timeout: INIT_TIMEOUT,
+                    redactor: Some(build_mcp_redactor(&self.mcp_servers)),
+                },
+                |rpc, inbound_rx| {
+                    let state = Arc::clone(self);
+                    let rpc_abort = Arc::clone(&rpc);
+                    let mut pump_stopped_rx = self.stopped_tx.subscribe();
+                    tokio::spawn(async move {
+                        let needs_abort = {
+                            let mut pump = std::pin::pin!(pump_inbound(state, rpc, inbound_rx));
+                            tokio::select! {
+                                biased;
+                                () = &mut pump => false,
+                                () = async {
+                                    let _ = pump_stopped_rx.wait_for(|&stopped| stopped).await;
+                                } => tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump)
+                                    .await
+                                    .is_err(),
+                            }
+                        };
+                        if needs_abort {
+                            rpc_abort.shutdown().await;
+                            rpc_abort.mark_inbound_drained();
+                        }
+                    });
+                },
+            ) => res?,
+        };
         let _ = rpc.notify("initialized", json!({})).await;
 
         // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
@@ -129,25 +157,31 @@ impl CodexState {
         let fast = *self.fast.lock().await;
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
-        let (thread_id, reset_reason) = match open_or_resume_thread(
-            &rpc,
-            OpenThreadReq {
-                saved_id,
-                cwd: &cwd_text,
-                model: &model,
-                policy,
-                developer_instructions: self.system_prompt.as_deref(),
-                fast,
-                mcp_servers: &self.mcp_servers,
-            },
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
+        let (thread_id, reset_reason) = tokio::select! {
+            biased;
+            _ = wait_stopped(&self.flags, &mut stopped_rx) => {
                 rpc.shutdown().await;
                 guard.disarm();
-                return Err(err);
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            res = open_or_resume_thread(
+                &rpc,
+                OpenThreadReq {
+                    saved_id,
+                    cwd: &cwd_text,
+                    model: &model,
+                    policy,
+                    developer_instructions: self.system_prompt.as_deref(),
+                    fast,
+                    mcp_servers: &self.mcp_servers,
+                },
+            ) => match res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    rpc.shutdown().await;
+                    guard.disarm();
+                    return Err(err);
+                }
             }
         };
 
@@ -166,6 +200,14 @@ impl CodexState {
         }
         publish_external_id(&self.external_id, &self.events, thread_id).await;
         Ok(live)
+    }
+
+    /// `CodexSession::drop` 异步兜底回收：关停底层连接并清空待决请求与早到通知，断开强引用链。
+    pub(super) async fn shutdown_for_drop(&self) {
+        self.conn.shutdown().await;
+        let _ = self.approvals.drain().await;
+        let _ = self.questions.drain().await;
+        self.start_gate.lock().await.take();
     }
 
     pub(super) async fn finish_turn(
@@ -282,6 +324,13 @@ impl CodexState {
         }
         Some((detached, bound_turn))
     }
+}
+
+async fn wait_stopped(flags: &TurnFlags, rx: &mut watch::Receiver<bool>) {
+    if flags.is_stopped() {
+        return;
+    }
+    let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
 struct OpenThreadReq<'a> {

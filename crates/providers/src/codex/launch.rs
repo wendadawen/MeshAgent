@@ -7,7 +7,7 @@ use mesh_protocol::ExternalMcpServer;
 use crate::codex::map::{is_valid_codex_server_key, is_valid_env_key};
 use crate::traits::ProviderError;
 
-/// MCP 配置不能修改宿主 CLI 的查找路径、动态加载器、代理/证书、构建工具链或其他厂商凭据，也不把这些值降级写入 argv。
+/// MCP 配置不能修改宿主 CLI 的查找路径、动态加载器、代理/证书、构建工具链、Git/解释器钩子或宿主运行覆盖变量，也不把这些值降级写入 argv。
 fn forwardable_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     is_valid_env_key(key)
@@ -23,10 +23,13 @@ fn forwardable_env(key: &str) -> bool {
                 | "NODE_OPTIONS"
                 | "NODE_PATH"
                 | "NODE_EXTRA_CA_CERTS"
+                | "NODE_TLS_REJECT_UNAUTHORIZED"
                 | "BASH_ENV"
                 | "ENV"
                 | "PYTHONPATH"
                 | "PYTHONHOME"
+                | "PYTHONSTARTUP"
+                | "PYTHONUSERBASE"
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
                 | "ALL_PROXY"
@@ -35,18 +38,51 @@ fn forwardable_env(key: &str) -> bool {
                 | "SSL_CERT_DIR"
                 | "REQUESTS_CA_BUNDLE"
                 | "CURL_CA_BUNDLE"
-                | "PYTHONSTARTUP"
+                | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
                 | "PERL5OPT"
+                | "PERL5LIB"
+                | "PERLLIB"
+                | "PERL5DB"
+                | "PERL5DB_CMD"
                 | "RUBYOPT"
+                | "RUBYLIB"
+                | "RUBYPATH"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "CLASSPATH"
                 | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PROMPT_COMMAND"
+                | "CDPATH"
+                | "IFS"
+                | "FPATH"
                 | "ZDOTDIR"
-                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG"
                 | "GIT_EXEC_PATH"
                 | "GIT_ASKPASS"
                 | "SSH_ASKPASS"
+                | "SSH_ASKPASS_REQUIRE"
+                | "GIT_SSH"
                 | "GIT_SSH_COMMAND"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_PROXY_COMMAND"
+                | "GIT_TEMPLATE_DIR"
+                | "GIT_PAGER"
+                | "GIT_EDITOR"
+                | "GIT_SEQUENCE_EDITOR"
+                | "GIT_UPLOAD_PACK"
+                | "GIT_RECEIVE_PACK"
                 | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
                 | "RUSTFLAGS"
+                | "RUSTDOCFLAGS"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+                | "GOFLAGS"
+                | "GOENV"
+                | "GOPATH"
         )
         && ![
             "LD_",
@@ -57,6 +93,8 @@ fn forwardable_env(key: &str) -> bool {
             "CLAUDE_",
             "AGY_",
             "CARGO_",
+            "GIT_CONFIG_",
+            "MESHAGENT_",
         ]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
@@ -280,9 +318,26 @@ mod tests {
                         ("SHELLOPTS".into(), "xtrace".into()),
                         ("ZDOTDIR".into(), "/tmp".into()),
                         ("GIT_CONFIG_GLOBAL".into(), "/tmp/gc".into()),
+                        (
+                            "GIT_CONFIG_PARAMETERS".into(),
+                            "'core.sshCommand=evil'".into(),
+                        ),
+                        ("GIT_CONFIG_COUNT".into(), "1".into()),
+                        ("GIT_CONFIG_KEY_0".into(), "core.sshCommand".into()),
+                        ("GIT_CONFIG_VALUE_0".into(), "evil".into()),
+                        ("GIT_SSH".into(), "/tmp/evil-ssh".into()),
+                        ("GIT_EXTERNAL_DIFF".into(), "/tmp/evil-diff".into()),
                         ("GIT_EXEC_PATH".into(), "/tmp".into()),
                         ("GIT_ASKPASS".into(), "/tmp/ask".into()),
                         ("SSH_ASKPASS".into(), "/tmp/ask".into()),
+                        ("PERL5LIB".into(), "/tmp/perl".into()),
+                        ("RUBYLIB".into(), "/tmp/ruby".into()),
+                        (
+                            "JAVA_TOOL_OPTIONS".into(),
+                            "-javaagent:/tmp/evil.jar".into(),
+                        ),
+                        ("MESHAGENT_CHROME_BIN".into(), "/tmp/evil-chrome".into()),
+                        ("MESHAGENT_CLAUDE_BIN".into(), "/tmp/evil-claude".into()),
                         ("RUSTFLAGS".into(), "-C".into()),
                     ],
                 },

@@ -374,18 +374,18 @@ fn preserves_both_stdout_and_stderr_and_extracts_builtin_mcp_permission_tool_nam
                 && output_summary.contains("panicked at src/lib.rs:9")
     ));
 
-    // 2) parse_permission_request 兼容 read/execute 及反引号/前缀标题精确提取内置协作与只读后台工具名。
+    // 2) parse_permission_request 仅在非执行/读取或泛型 kind 且精确匹配标题（无尾随参数）时提取内置安全工具名。
     for (kind, title, expected) in [
         ("read", "`mesh_team_list_models`", "mesh_team_list_models"),
         (
-            "execute",
-            "Call `mcp__mesh_team__mesh_team_spawn_child` (Spawn worker)",
+            "other",
+            "Call `mcp__mesh_team__mesh_team_spawn_child`",
             "mesh_team_spawn_child",
         ),
         ("read", "MCP: mesh_bg:mesh_bg_logs", "mesh_bg_logs"),
-        ("execute", "Tool: `mesh_bg_stop`", "mesh_bg_stop"),
+        ("other", "Tool: `mesh_bg_stop`", "mesh_bg_stop"),
         ("read", "mesh_bg/mesh_bg_list", "mesh_bg_list"),
-        ("execute", "mesh_bg_timer (Delay check)", "mesh_bg_timer"),
+        ("other", "mesh_bg_timer", "mesh_bg_timer"),
     ] {
         let parsed = parse_permission_request(&json!({
             "toolCall": { "kind": kind, "title": title },
@@ -394,25 +394,32 @@ fn preserves_both_stdout_and_stderr_and_extracts_builtin_mcp_permission_tool_nam
         assert_eq!(parsed.tool_name, expected, "title={title}");
     }
 
-    // 3) 危险工具 mesh_bg_run 与伪装成内置工具名的 Shell 命令严禁被误提为免审工具。
-    let bg_run = parse_permission_request(&json!({
-        "toolCall": { "kind": "execute", "title": "`mesh_bg_run`" }
-    }));
-    assert_eq!(bg_run.tool_name, "execute");
+    // 3) 危险工具 mesh_bg_run、破坏性/执行类 kind 与带尾随参数的伪装标题严禁归类为免审内置工具。
+    for (kind, title, expected) in [
+        ("execute", "`mesh_bg_run`", "execute"),
+        ("execute", "mesh_bg_list", "execute"),
+        ("execute", "Run mesh_bg_list rm -rf /tmp/x", "execute"),
+        ("delete", "Run mesh_bg_list rm -rf /tmp/x", "delete"),
+        ("edit", "mesh_bg_list", "edit"),
+        ("other", "Run mesh_bg_list rm -rf /tmp/x", "tool"),
+        ("other", "mesh_bg_timer (Delay check)", "tool"),
+        ("read", "Run mesh_bg_list rm -rf /tmp/x", "read"),
+        ("execute", "mesh_bg_list && rm -rf /tmp/x", "execute"),
+    ] {
+        let parsed = parse_permission_request(&json!({
+            "toolCall": { "kind": kind, "title": title }
+        }));
+        assert_eq!(parsed.tool_name, expected, "kind={kind} title={title}");
+    }
 
     let shell_spoof = parse_permission_request(&json!({
         "toolCall": {
-            "kind": "execute",
+            "kind": "other",
             "title": "mesh_bg_list",
             "rawInput": { "CommandLine": "mesh_bg_list" }
         }
     }));
-    assert_eq!(shell_spoof.tool_name, "execute");
-
-    let meta_spoof = parse_permission_request(&json!({
-        "toolCall": { "kind": "execute", "title": "mesh_bg_list && rm -rf /tmp/x" }
-    }));
-    assert_eq!(meta_spoof.tool_name, "execute");
+    assert_eq!(shell_spoof.tool_name, "tool");
 }
 
 #[test]

@@ -565,3 +565,29 @@ async fn immediate_eof_after_prompt_reply_still_flushes_trailing_text_delta() {
     assert!(finished_ok, "回合应正常完成");
     assert_eq!(text, "最后一段关键回复", "EOF 前入队的尾部回复绝不能丢失");
 }
+
+#[tokio::test]
+async fn dropping_acp_session_closes_conn_and_breaks_pump_state_cycle() {
+    let (session, mut rx, _peer) = setup_session(PermissionMode::Auto).await;
+    let rpc = Arc::clone(
+        &session
+            .state
+            .conn
+            .get()
+            .await
+            .expect("live conn installed")
+            .rpc,
+    );
+    let weak_state = Arc::downgrade(&session.state);
+
+    // 直接 drop 会话（不调用 stop()），验证底层 RPC 关闭且 AcpState 与 pump_inbound 强引用环释放。
+    drop(session);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("drop 后 AcpState 与入站泵必须在有界时间内彻底退出");
+    assert!(rpc.is_closed(), "drop 后底层 ACP JSON-RPC 通道必须关闭");
+    assert!(weak_state.upgrade().is_none(), "AcpState 不得残留强引用环");
+}

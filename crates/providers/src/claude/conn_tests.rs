@@ -113,7 +113,8 @@ fn routes_tool_permissions_to_stdio_without_deprecated_bypass_flag() {
         model: "sonnet",
         system_prompt: Some("mesh rule"),
         ..Default::default()
-    });
+    })
+    .expect("合法启动参数应构造成功");
     assert!(args.iter().any(|arg| arg == "--permission-prompts=host"));
     assert!(
         args.iter()
@@ -129,15 +130,20 @@ fn routes_tool_permissions_to_stdio_without_deprecated_bypass_flag() {
             .any(|arg| arg == "--allow-dangerously-skip-permissions")
     );
     assert!(
-        args.windows(2)
-            .any(|pair| pair == ["--append-system-prompt", "mesh rule"])
+        args.iter()
+            .any(|arg| arg == "--append-system-prompt=mesh rule")
     );
     let plain = build_claude_args_with_options(&ClaudeLaunchArgs {
         model: "sonnet",
         system_prompt: Some("  "),
         ..Default::default()
-    });
-    assert!(!plain.iter().any(|arg| arg == "--append-system-prompt"));
+    })
+    .expect("空白 system_prompt 应构造成功");
+    assert!(
+        !plain
+            .iter()
+            .any(|arg| arg.starts_with("--append-system-prompt"))
+    );
 }
 
 #[tokio::test]

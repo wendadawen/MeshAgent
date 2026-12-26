@@ -109,6 +109,22 @@ fn is_generic_tool_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("unknown")
 }
 
+/// 仅明确非执行/读取类或泛型/省略 `kind` 允许映射为免审内置工具，
+/// 破坏性与执行类 `kind`（`execute`/`delete`/`edit`/`move` 等）严禁靠标题或别名伪装放行。
+fn allows_builtin_auto_match(kind: &str) -> bool {
+    let clean = kind.trim();
+    is_generic_tool_name(clean)
+        || clean.eq_ignore_ascii_case("read")
+        || clean.eq_ignore_ascii_case("search")
+        || clean.eq_ignore_ascii_case("think")
+}
+
+fn has_shell_input(raw_input: Option<&Value>) -> bool {
+    raw_input
+        .and_then(Value::as_object)
+        .is_some_and(|obj| SHELL_INPUT_KEYS.iter().any(|k| obj.contains_key(*k)))
+}
+
 /// 单一真源解析 ACP 工具名（`tool_call` 展示与 `request_permission` 审批共用），绝不向外透传模糊 `"other"`。
 pub(super) fn resolve_acp_tool_name(
     tool: Option<&Value>,
@@ -116,6 +132,8 @@ pub(super) fn resolve_acp_tool_name(
     title: &str,
     raw_input: Option<&Value>,
 ) -> String {
+    let clean_kind = kind.trim();
+    let allow_builtin = allows_builtin_auto_match(clean_kind) && !has_shell_input(raw_input);
     let explicit_name = tool.and_then(|t| {
         [
             str_field(t, "name"),
@@ -129,19 +147,30 @@ pub(super) fn resolve_acp_tool_name(
         .find(|s| !is_generic_tool_name(s))
     });
     if let Some(name) = explicit_name {
-        return normalize_builtin_mcp_tool(name).unwrap_or(name).to_string();
+        if let Some(builtin) = normalize_builtin_mcp_tool(name) {
+            if allow_builtin {
+                return builtin.to_string();
+            }
+            return if !is_generic_tool_name(clean_kind) {
+                clean_kind.to_string()
+            } else {
+                "tool".to_string()
+            };
+        }
+        return name.to_string();
     }
-    if let Some(builtin) = extract_builtin_tool_from_title(title, raw_input) {
+    if allow_builtin && let Some(builtin) = extract_builtin_tool_from_title(title) {
         return builtin.to_string();
     }
-    let clean_kind = kind.trim();
     if !is_generic_tool_name(clean_kind) {
         return clean_kind.to_string();
     }
     if let Some(extracted) = extract_tool_token_from_title(title) {
-        return normalize_builtin_mcp_tool(extracted)
-            .unwrap_or(extracted)
-            .to_string();
+        // 已被严格标题校验拒绝的内置工具名（含尾随参数或 Shell 载荷）绝不可经回退分支泄出。
+        if normalize_builtin_mcp_tool(extracted).is_some() {
+            return "tool".to_string();
+        }
+        return extracted.to_string();
     }
     "tool".to_string()
 }
@@ -178,9 +207,7 @@ const SHELL_INPUT_KEYS: &[&str] = &[
 ];
 
 fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
-    let clean = token
-        .trim()
-        .trim_matches(['`', '"', '\'', ':', ',', ';', '(', ')']);
+    let clean = token.trim().trim_matches(['`', '"', '\'']);
     let low = clean.to_ascii_lowercase();
     let team = low
         .strip_prefix("mcp__mesh_team__")
@@ -202,60 +229,45 @@ fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
     SAFE_BG_TOOLS.iter().copied().find(|&t| t == bg)
 }
 
-fn extract_builtin_tool_from_title(
-    summary: &str,
-    raw_input: Option<&Value>,
-) -> Option<&'static str> {
-    if summary.is_empty()
-        || summary.contains([';', '|', '&', '$', '>', '<', '\n'])
-        || raw_input
-            .and_then(Value::as_object)
-            .is_some_and(|obj| SHELL_INPUT_KEYS.iter().any(|k| obj.contains_key(*k)))
+/// 严格匹配内置安全工具标题：仅接受空前缀或白名单调用前缀后紧跟精确工具名，严禁容忍任何尾随参数。
+fn extract_builtin_tool_from_title(summary: &str) -> Option<&'static str> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ';' | '|' | '&' | '$' | '>' | '<'))
     {
         return None;
     }
-    let mut offset = 0usize;
-    for raw_tok in summary.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']'))
-    {
-        let idx = summary[offset..]
-            .find(raw_tok)
-            .map_or(offset, |rel| offset + rel);
-        offset = idx + raw_tok.len();
-        if raw_tok.is_empty() {
-            continue;
-        }
-        if let Some(hit) = normalize_builtin_mcp_tool(raw_tok) {
-            let prefix = summary[..idx]
-                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '-' | '`'))
-                .to_ascii_lowercase();
-            let allowed_prefix = matches!(
-                prefix.as_str(),
-                "" | "mcp"
-                    | "tool"
-                    | "mcp tool"
-                    | "call"
-                    | "call tool"
-                    | "call mcp tool"
-                    | "invoke"
-                    | "invoke tool"
-                    | "use"
-                    | "use tool"
-                    | "run"
-                    | "run tool"
-                    | "execute"
-                    | "execute tool"
-                    | "read"
-                    | "mesh_team"
-                    | "mesh_bg"
-                    | "mcp: mesh_team"
-                    | "mcp: mesh_bg"
-            );
-            if allowed_prefix {
-                return Some(hit);
-            }
-        }
-    }
-    None
+    let (prefix_raw, last_tok) = match trimmed.rsplit_once(char::is_whitespace) {
+        Some((p, t)) => (p, t),
+        None => ("", trimmed),
+    };
+    let hit = normalize_builtin_mcp_tool(last_tok)?;
+    let prefix = prefix_raw
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '-' | '`'))
+        .to_ascii_lowercase();
+    let allowed_prefix = matches!(
+        prefix.as_str(),
+        "" | "mcp"
+            | "tool"
+            | "mcp tool"
+            | "call"
+            | "call tool"
+            | "call mcp tool"
+            | "invoke"
+            | "invoke tool"
+            | "use"
+            | "use tool"
+            | "run"
+            | "run tool"
+            | "read"
+            | "mesh_team"
+            | "mesh_bg"
+            | "mcp: mesh_team"
+            | "mcp: mesh_bg"
+    );
+    allowed_prefix.then_some(hit)
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
@@ -266,4 +278,63 @@ fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String>
             .and_then(|opt| str_field(opt, "optionId"))
             .map(str::to_string)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_destructive_kinds_and_trailing_args_for_builtin_whitelist() {
+        // 破坏性/执行类 kind 与尾随命令参数绝不得被归类为安全内置工具。
+        for (kind, title, expected) in [
+            ("execute", "Run mesh_bg_list rm -rf /tmp/x", "execute"),
+            ("delete", "Run mesh_bg_list rm -rf /tmp/x", "delete"),
+            ("edit", "mesh_bg_list", "edit"),
+            ("move", "mesh_bg_logs", "move"),
+            ("execute", "mesh_team_list_models", "execute"),
+            ("other", "Run mesh_bg_list rm -rf /tmp/x", "tool"),
+            ("other", "mesh_bg_list --all", "tool"),
+            ("tool", "Run mcp_mesh_bg_mesh_bg_list /etc/passwd", "tool"),
+            ("", "Call mesh_team_list_models extra", "tool"),
+            ("read", "Run mesh_bg_list rm -rf /", "read"),
+        ] {
+            let parsed = parse_permission_request(&json!({
+                "toolCall": { "kind": kind, "title": title }
+            }));
+            assert_eq!(parsed.tool_name, expected, "kind={kind} title={title}");
+        }
+
+        // 显式 name 带执行 kind 或 Shell 输入载荷时同样严禁放行。
+        let exec_explicit = parse_permission_request(&json!({
+            "toolCall": { "kind": "execute", "name": "mesh_bg_list" }
+        }));
+        assert_eq!(exec_explicit.tool_name, "execute");
+
+        let shell_explicit = parse_permission_request(&json!({
+            "toolCall": {
+                "kind": "other",
+                "name": "mesh_bg_list",
+                "rawInput": { "command": "rm -rf /tmp/x" }
+            }
+        }));
+        assert_eq!(shell_explicit.tool_name, "tool");
+
+        // 非执行/泛型 kind 且标题精确匹配内置只读工具名时正常归类。
+        for (kind, title, expected) in [
+            ("read", "mesh_bg_list", "mesh_bg_list"),
+            ("other", "Run mcp_mesh_bg_mesh_bg_list", "mesh_bg_list"),
+            (
+                "other",
+                "Call `mesh_team_list_models`",
+                "mesh_team_list_models",
+            ),
+            ("", "MCP: mesh_bg:mesh_bg_logs", "mesh_bg_logs"),
+        ] {
+            let parsed = parse_permission_request(&json!({
+                "toolCall": { "kind": kind, "title": title }
+            }));
+            assert_eq!(parsed.tool_name, expected, "kind={kind} title={title}");
+        }
+    }
 }

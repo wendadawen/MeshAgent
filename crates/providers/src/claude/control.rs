@@ -235,7 +235,20 @@ pub(crate) struct ClaudeLaunchArgs<'a> {
     pub thinking: bool,
 }
 
-pub(crate) fn build_claude_args_with_options(opts: &ClaudeLaunchArgs<'_>) -> Vec<String> {
+/// 校验传递给 Claude CLI 选项的标识符参数，拒绝 `-` 前缀、空白或控制字符防参数注入混淆。
+fn validate_cli_token(field: &str, raw: &str) -> Result<String, ProviderError> {
+    let value = raw.trim();
+    if value.starts_with('-') || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ProviderError::InvalidInput(format!(
+            "非法 Claude {field} 参数值"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+pub(crate) fn build_claude_args_with_options(
+    opts: &ClaudeLaunchArgs<'_>,
+) -> Result<Vec<String>, ProviderError> {
     let mut args = vec![
         "-p".to_string(),
         "--input-format=stream-json".to_string(),
@@ -256,30 +269,44 @@ pub(crate) fn build_claude_args_with_options(opts: &ClaudeLaunchArgs<'_>) -> Vec
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        args.push("--autocompact".to_string());
-        args.push(limit.to_string());
+        if !limit.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProviderError::InvalidInput(
+                "非法 Claude autocompact 参数值".into(),
+            ));
+        }
+        args.push(format!("--autocompact={limit}"));
     }
-    if let Some(id) = opts.resume_id.filter(|id| !id.is_empty()) {
-        args.push("--resume".to_string());
-        args.push(id.to_string());
+    if let Some(id) = opts.resume_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let id = validate_cli_token("resume", id)?;
+        args.push(format!("--resume={id}"));
     }
-    if !opts.model.trim().is_empty() && opts.model != "default" {
-        args.push("--model".to_string());
-        args.push(opts.model.trim().to_string());
+    let model = opts.model.trim();
+    if !model.is_empty() && model != "default" {
+        let model = validate_cli_token("model", model)?;
+        args.push(format!("--model={model}"));
     }
-    if let Some(eff) = opts.effort.filter(|e| !e.trim().is_empty()) {
-        args.push("--effort".to_string());
-        args.push(eff.trim().to_string());
+    if let Some(eff) = opts.effort.map(str::trim).filter(|e| !e.is_empty()) {
+        let eff = validate_cli_token("effort", eff)?;
+        args.push(format!("--effort={eff}"));
     }
     if let Some(mcp_path) = opts.mcp_config_path.filter(|p| !p.is_empty()) {
-        args.push("--mcp-config".to_string());
-        args.push(mcp_path.to_string());
+        if mcp_path.starts_with('-') || mcp_path.contains('\0') {
+            return Err(ProviderError::InvalidInput(
+                "非法 Claude mcp-config 路径".into(),
+            ));
+        }
+        args.push(format!("--mcp-config={mcp_path}"));
     }
     if let Some(prompt) = opts.system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--append-system-prompt".to_string());
-        args.push(prompt.to_string());
+        if prompt.contains('\0') {
+            return Err(ProviderError::InvalidInput(
+                "非法 Claude system_prompt 参数值".into(),
+            ));
+        }
+        // 使用 `--flag=value` 单 argv 传递，避免以 `-` 开头的合法 Markdown 提示词被 CLI 误解析为选项。
+        args.push(format!("--append-system-prompt={prompt}"));
     }
-    args
+    Ok(args)
 }
 
 pub(crate) fn result_error_with_code(
@@ -380,5 +407,58 @@ mod tests {
         });
         assert!(parse_control_question(&broken_q).is_none());
         assert!(parse_control_approval(&broken_q).is_none());
+    }
+
+    #[test]
+    fn claude_args_use_equals_form_and_reject_dash_prefixed_injection() {
+        let ok = build_claude_args_with_options(&ClaudeLaunchArgs {
+            resume_id: Some("sid-123"),
+            model: "opus[1m]",
+            effort: Some("high"),
+            mcp_config_path: Some("/tmp/mcp.json"),
+            auto_compact_tokens: Some("200000"),
+            system_prompt: Some("- markdown bullet rule"),
+            fast: false,
+            thinking: false,
+        })
+        .expect("合法参数应生成成功");
+        assert!(ok.iter().any(|a| a == "--resume=sid-123"));
+        assert!(ok.iter().any(|a| a == "--model=opus[1m]"));
+        assert!(ok.iter().any(|a| a == "--effort=high"));
+        assert!(ok.iter().any(|a| a == "--autocompact=200000"));
+        assert!(ok.iter().any(|a| a == "--mcp-config=/tmp/mcp.json"));
+        assert!(
+            ok.iter()
+                .any(|a| a == "--append-system-prompt=- markdown bullet rule")
+        );
+
+        for bad in [
+            ClaudeLaunchArgs {
+                model: "--dangerously-skip-permissions",
+                ..Default::default()
+            },
+            ClaudeLaunchArgs {
+                model: "sonnet --extra",
+                ..Default::default()
+            },
+            ClaudeLaunchArgs {
+                model: "sonnet",
+                effort: Some("-x"),
+                ..Default::default()
+            },
+            ClaudeLaunchArgs {
+                model: "sonnet",
+                resume_id: Some("--mcp-config=/evil.json"),
+                ..Default::default()
+            },
+            ClaudeLaunchArgs {
+                model: "sonnet",
+                auto_compact_tokens: Some("-100"),
+                ..Default::default()
+            },
+        ] {
+            let err = build_claude_args_with_options(&bad).expect_err("非法注入参数必须拒绝");
+            assert!(matches!(err, ProviderError::InvalidInput(_)));
+        }
     }
 }

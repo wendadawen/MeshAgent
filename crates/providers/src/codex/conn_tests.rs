@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use mesh_protocol::PermissionMode;
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use super::CodexState;
 use crate::codex::quota::CodexQuotaCache;
@@ -19,6 +19,7 @@ use crate::traits::DriverEvent;
 impl CodexState {
     pub(in crate::codex) fn for_test() -> (Self, mpsc::UnboundedReceiver<DriverEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
+        let (stopped_tx, _) = watch::channel(false);
         let state = Self {
             bin: PathBuf::from("codex"),
             cwd: std::env::temp_dir(),
@@ -42,6 +43,7 @@ impl CodexState {
             turn_stream: Mutex::new(CodexTurnStream::default()),
             quota_cache: Arc::new(CodexQuotaCache::default()),
             flags: TurnFlags::default(),
+            stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(5_000),
         };

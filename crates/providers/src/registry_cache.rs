@@ -127,8 +127,11 @@ pub(crate) fn cache_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_REL_PATH)
 }
 
-/// 容错加载磁盘缓存：缺失、版本不匹配或 JSON 损坏时安静返回空缓存，不阻断服务启动。
+/// 容错加载磁盘缓存：缺失、版本不匹配、软链或 JSON 损坏时安静返回空缓存，不阻断服务启动。
 pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
+    if reject_symlink_dir(path.parent()).is_err() || reject_symlink_target(path).is_err() {
+        return DiskProviderCache::default();
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return DiskProviderCache::default();
     };
@@ -193,7 +196,8 @@ pub(crate) fn write_disk_cache_atomic(
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "缓存路径缺少父目录")
     })?;
-    std::fs::create_dir_all(parent)?;
+    ensure_private_cache_dir(parent)?;
+    reject_symlink_target(path)?;
     let tmp_name = format!(
         ".provider-cache.{}.{}.tmp",
         std::process::id(),
@@ -213,6 +217,7 @@ pub(crate) fn write_disk_cache_atomic(
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
+        reject_symlink_target(path)?;
         replace_file(&tmp_path, path)?;
         Ok(())
     })();
@@ -220,6 +225,105 @@ pub(crate) fn write_disk_cache_atomic(
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+fn reject_symlink_dir(parent: Option<&Path>) -> std::io::Result<()> {
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    for candidate in [parent.parent(), Some(parent)].into_iter().flatten() {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "缓存目录不能为符号链接",
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "缓存目录路径不是目录",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlink_target(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "缓存目标文件不能为符号链接",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// 创建并校验私密缓存目录：拒绝软链越界，Unix 下强制 `0o700` 权限。
+fn ensure_private_cache_dir(parent: &Path) -> std::io::Result<()> {
+    reject_symlink_dir(Some(parent))?;
+    if let Some(grandparent) = parent.parent()
+        && !grandparent.as_os_str().is_empty()
+        && matches!(
+            std::fs::symlink_metadata(grandparent),
+            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        std::fs::create_dir_all(grandparent)?;
+    }
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "缓存目录不能为符号链接",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "缓存目录路径不是目录",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(create_err) = builder.create(parent)
+                && create_err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(create_err);
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    let meta = std::fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "缓存目录不能为符号链接或非目录",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// 跨平台替换目标缓存文件：Unix 直接原子 `rename`；Windows 目标已存在普通文件时备份替换，失败回滚不丢旧缓存。
@@ -264,5 +368,61 @@ fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn write_disk_cache_sets_0700_runtime_dir_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("mesh-cache-sec-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("mesh-cache-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("create base");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        // 1. 正常写入创建 0o700 runtime 目录与 0o600 缓存文件。
+        let path = cache_file_path(&base);
+        write_disk_cache_atomic(&path, &DiskProviderCache::default()).expect("write cache");
+        let dir_mode = std::fs::symlink_metadata(base.join("runtime"))
+            .expect("runtime meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::symlink_metadata(&path)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime 目录权限必须收紧至 0o700");
+        assert_eq!(file_mode, 0o600, "缓存文件权限必须为 0o600");
+
+        // 2. 目标文件为符号链接时必须拒绝写盘，不修改链接指向的外部文件。
+        let victim = outside.join("victim.json");
+        std::fs::write(&victim, "keep").expect("write victim");
+        std::fs::remove_file(&path).expect("remove regular cache");
+        symlink(&victim, &path).expect("symlink target");
+        let err = write_disk_cache_atomic(&path, &DiskProviderCache::default())
+            .expect_err("软链目标必须拒绝写盘");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep");
+
+        // 3. runtime 目录为符号链接时必须拒绝写盘。
+        let sym_base =
+            std::env::temp_dir().join(format!("mesh-cache-symdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&sym_base).expect("create sym_base");
+        symlink(&outside, sym_base.join("runtime")).expect("symlink runtime");
+        let err =
+            write_disk_cache_atomic(&cache_file_path(&sym_base), &DiskProviderCache::default())
+                .expect_err("软链 runtime 目录必须拒绝写盘");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!outside.join("provider-cache.json").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&sym_base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

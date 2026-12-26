@@ -326,7 +326,7 @@ impl ClaudeState {
             system_prompt: self.system_prompt.as_deref(),
             fast,
             thinking,
-        });
+        })?;
         let mut env = self.env.clone();
         apply_resume_mcp_env(
             &mut env,
@@ -339,9 +339,35 @@ impl ClaudeState {
         let handshake_error = new_handshake_error_slot();
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);
+        let ch_abort = Arc::clone(&channel);
         let err_loop = Arc::clone(&handshake_error);
+        let mut pump_stopped_rx = self.stopped_tx.subscribe();
         tokio::spawn(async move {
-            pump_claude(state_loop, ch_loop, rx, activate_rx, err_loop, mcp_file).await;
+            let needs_abort = {
+                let mut pump = std::pin::pin!(pump_claude(
+                    state_loop,
+                    ch_loop,
+                    rx,
+                    activate_rx,
+                    err_loop,
+                    mcp_file,
+                ));
+                tokio::select! {
+                    biased;
+                    () = &mut pump => false,
+                    () = async {
+                        let _ = pump_stopped_rx.wait_for(|&stopped| stopped).await;
+                    } => {
+                        // 优先等待 `stop()` 优雅排空并让入站泵自然退出；若直接 drop 或子进程卡死，超时退出块释放 State 与私有临时文件。
+                        tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump)
+                            .await
+                            .is_err()
+                    }
+                }
+            };
+            if needs_abort {
+                ch_abort.shutdown().await;
+            }
         });
         let mut stopped_rx = self.stopped_tx.subscribe();
         let init_resp = tokio::select! {
@@ -419,6 +445,13 @@ impl ClaudeState {
         )
         .await;
         emit_turn_finished(&self.events, cancelled, ok, interrupted, error, usage);
+    }
+
+    /// `ClaudeSession::drop` 异步兜底回收：关停通道并清空待决请求表，断开强引用链。
+    pub(super) async fn shutdown_for_drop(&self) {
+        self.channel.shutdown().await;
+        let _ = self.approvals.drain().await;
+        let _ = self.questions.drain().await;
     }
 
     pub(super) async fn cancel_pending_requests(
