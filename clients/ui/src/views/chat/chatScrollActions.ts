@@ -13,6 +13,7 @@ import {
   computeChatWindow,
   computePrependDelta,
   distBottom,
+  entryHeight,
   estimateEntryHeight,
   findEntryNode,
   getCachedOffsets,
@@ -22,38 +23,24 @@ import {
   type ChatWindowRange,
 } from "./chatWindow";
 import { canFollowBottom, needsWindowShift } from "./chatScrollObserver";
-import { NEAR_BOTTOM } from "./chatScrollInput";
+import {
+  AUTO_FILL_MARGIN,
+  canAutoFillTimeline,
+  cancelScrollRafs,
+  getPillThresholds,
+  NEAR_BOTTOM,
+  prefersReducedMotion,
+  SHOW_JUMP,
+  TOP_LOAD_COOLDOWN_MS,
+  TOP_LOAD_THRESHOLD,
+} from "./chatScrollInput";
 import {
   computeRestoredScrollTop,
   forgetScrollPosition,
   type SavedScrollPosition,
 } from "./scrollMemory";
 
-export { BOTTOM_EPSILON };
-export const SHOW_JUMP = 280;
-const TOP_LOAD_THRESHOLD = 180;
-const TOP_LOAD_COOLDOWN_MS = 250;
-const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
-
-/** 按视口高度计算回底胶囊迟滞显隐阈值，杜绝在单一像素线上反复闪烁。 */
-export function getPillThresholds(clientHeight: number): { showAt: number; hideAt: number } {
-  const showAt =
-    clientHeight > 0 ? Math.min(280, Math.max(160, Math.round(clientHeight * 0.45))) : 220;
-  return { showAt, hideAt: Math.round(showAt * 0.55) };
-}
-
-/** 判断当前时间线是否满足不足一屏时自动续拉更早历史的前置条件（单一真源）。 */
-export function canAutoFillTimeline(opts: ChatScrollOptions): boolean {
-  return Boolean(
-    opts.loaded &&
-    (opts.visible ?? true) &&
-    (opts.connected ?? true) &&
-    !opts.loadEarlierFailed &&
-    opts.firstSeq !== null &&
-    opts.hasMore &&
-    !opts.loadingMore,
-  );
-}
+export { BOTTOM_EPSILON, canAutoFillTimeline, cancelScrollRafs, getPillThresholds, SHOW_JUMP };
 
 export interface ChatScrollWindowState {
   vh: number;
@@ -73,34 +60,10 @@ interface ChatScrollActionsDeps {
   setWin: Dispatch<SetStateAction<ChatScrollWindowState>>;
 }
 
-/** 取消所有挂起的滚动/抑制 rAF 与跳底/冷却超时句柄，确保组件卸载零泄漏。 */
-export function cancelScrollRafs(s: ChatScrollState) {
-  for (const id of [
-    s.followRaf,
-    s.windowRaf,
-    s.resizeRaf,
-    s.skipRaf,
-    s.collapseRaf,
-    s.suppressFollowRaf,
-  ]) {
-    if (id !== null) window.cancelAnimationFrame(id);
-  }
-  if (s.suppressTopTimer !== null) window.clearTimeout(s.suppressTopTimer);
-  if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
-  Object.assign(s, {
-    followRaf: null,
-    windowRaf: null,
-    resizeRaf: null,
-    skipRaf: null,
-    collapseRaf: null,
-    suppressFollowRaf: null,
-    suppressTopTimer: null,
-    jumpTimer: null,
-  });
-}
-
 export function createChatScrollActions(deps: ChatScrollActionsDeps) {
   const { state: s, optsRef, scrollRef, flowRef, setPill, setWin } = deps;
+  // 记录因上方折叠导致浏览器被动夹底前的 scrollTop，避免 handleScroll 覆盖后失效。
+  let preClampTop: number | null = null;
 
   const getOffsets = () =>
     getCachedOffsets(
@@ -170,7 +133,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
 
   // 只做纯锚点回补，禁止同帧反向调用 syncWindowTop 触发立刻裁剪（根治上滑虚拟化乒乓循环）。
   const alignViewport = (box: HTMLDivElement) => {
-    const prevTop = s.lastScrollTop;
+    const prevTop = preClampTop ?? s.lastScrollTop;
+    preClampTop = null;
     const adjusted = alignToViewportAnchor(box, flowRef.current, s.viewAnchor, prevTop);
     if (adjusted) {
       s.programmaticTop = Math.abs(box.scrollTop - prevTop) >= 0.5 ? box.scrollTop : null;
@@ -290,7 +254,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     if (!area) return;
     const targetNode = findEntryNode(area, matchKey);
     if (!targetNode) return;
-    const hitNode = targetNode.querySelector<HTMLElement>("[data-search-part-hit]") ?? targetNode;
+    const partHit = targetNode.querySelector<HTMLElement>("[data-search-part-hit]");
+    const hitNode = partHit ?? targetNode;
     s.lastMatchKey = focusKey;
     s.jumping = s.stick = false;
     suppressTopBriefly();
@@ -299,18 +264,28 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       const boxRect = box.getBoundingClientRect();
       const targetRect = hitNode.getBoundingClientRect();
       if (boxRect.height > 0 && targetRect.height > 0) {
-        // 超高长回合（> 0.75 屏）改按顶安全距对齐，不再强行几何居中把开头甩出视口。
-        const delta =
+        const anchorRect =
           targetRect.height > boxRect.height * 0.75
-            ? targetRect.top - (boxRect.top + ANCHOR_TOP_GAP)
-            : targetRect.top - boxRect.top - (boxRect.height - targetRect.height) / 2;
+            ? (hitNode.querySelector<HTMLElement>("mark")?.getBoundingClientRect() ?? targetRect)
+            : targetRect;
+        const delta =
+          anchorRect.height > boxRect.height * 0.75
+            ? anchorRect.top - (boxRect.top + ANCHOR_TOP_GAP)
+            : anchorRect.top - boxRect.top - (boxRect.height - anchorRect.height) / 2;
         setProgrammaticScroll(box, box.scrollTop + delta);
-        s.viewAnchor = captureViewportAnchor(box, area);
+        const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
+        s.stick = distance <= BOTTOM_EPSILON;
+        s.viewAnchor = s.stick ? null : captureViewportAnchor(box, area);
+        const { showAt } = getPillThresholds(box.clientHeight);
+        setPill(!s.stick && distance > showAt ? "jump" : "none");
         syncWindowTop(box);
         return;
       }
     }
-    hitNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    hitNode.scrollIntoView?.({
+      block: "center",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
   };
 
   const handleScroll = () => {
@@ -351,7 +326,25 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       });
     }
     const clampedByShrink = prevScrollH > 0 && sh < prevScrollH && dist <= 1;
+    if (clampedByShrink && st < prevTop) {
+      preClampTop = preClampTop !== null ? Math.max(preClampTop, prevTop) : prevTop;
+    } else if (dist > 2 || (st < prevTop && !clampedByShrink)) {
+      preClampTop = null;
+    }
     const movingUp = st < prevTop && !clampedByShrink;
+    if (optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD && s.vh > 0) {
+      const tbl = getOffsets().offsets;
+      const mTop = tbl[s.range.start] ?? 0;
+      const endItem = optsRef.current.entries[s.range.end];
+      const mBot = (tbl[s.range.end] ?? 0) + (endItem ? entryHeight(endItem, s.heights) : 0);
+      if (st + ch < mTop || st > mBot) {
+        if (s.windowRaf !== null) {
+          window.cancelAnimationFrame(s.windowRaf);
+          s.windowRaf = null;
+        }
+        syncWindowTop(el, { captureAnchor: false, force: true });
+      }
+    }
     if (s.jumping) {
       if (dist < NEAR_BOTTOM || st >= s.jumpTarget - BOTTOM_EPSILON) {
         settleJump(el);
@@ -366,8 +359,9 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       if (s.touch !== "idle") s.touch = "scrolled";
       s.stick = false;
     } else if (s.touch !== "idle" && s.stick) return;
-    else if (s.stick) s.stick = dist <= BOTTOM_EPSILON;
-    else if (st > prevTop && dist <= BOTTOM_EPSILON) {
+    else if (s.stick) {
+      // 贴底态下向下滚或流式内容瞬间拉高均不应脱底，只有主动上滚才会释放 stick。
+    } else if (st > prevTop && dist <= BOTTOM_EPSILON) {
       // 非贴底态仅在用户真实向下滚回底部时恢复吸底，绝不因下方回合折叠/输入舱收起被动夹底误锁贴底。
       s.stick = true;
     }
@@ -413,7 +407,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       ch <= 0 ||
       dist > ch * 1.5 ||
       dist < NEAR_BOTTOM ||
-      typeof el.scrollTo !== "function"
+      typeof el.scrollTo !== "function" ||
+      prefersReducedMotion()
     ) {
       Object.assign(s, {
         stick: true,
@@ -479,7 +474,20 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     );
     if ((aligned === null && Math.abs(actualTop - winTop) > 2) || outOfBuffer) {
       if (!s.viewAnchor) s.viewAnchor = captureViewportAnchor(box, area);
-      setWin((w) => (w.top === actualTop ? w : { ...w, top: actualTop }));
+      const nextRange = outOfBuffer
+        ? computeChatWindow(optsRef.current.entries, s.heights, actualTop, winVh, false, null, {
+            narrow,
+            offsets: getOffsets(),
+          })
+        : range;
+      const rangeDiffers = outOfBuffer && !sameWindowIndices(nextRange, range);
+      setWin((w) =>
+        w.top === actualTop
+          ? rangeDiffers
+            ? { ...w, epoch: w.epoch + 1 }
+            : w
+          : { ...w, top: actualTop },
+      );
     }
   };
 
@@ -541,10 +549,15 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     s.pendingAnchor = null;
     let fallback = 0;
     if (aligned === null) {
-      if (virtualized && (s.viewAnchor || pendingAnchor)) {
-        const curEntries = optsRef.current.entries;
-        for (let i = 0; i < Math.min(addedCount, curEntries.length); i += 1) {
-          fallback += estimateEntryHeight(curEntries[i]!);
+      const hasAnchor = Boolean(
+        s.viewAnchor || (pendingAnchor && pendingAnchor.candidates.length > 0),
+      );
+      if (virtualized) {
+        if (hasAnchor) {
+          const curEntries = optsRef.current.entries;
+          for (let i = 0; i < Math.min(addedCount, curEntries.length); i += 1) {
+            fallback += estimateEntryHeight(curEntries[i]!);
+          }
         }
       } else {
         fallback = computePrependDelta(el, flowRef.current, pendingAnchor, s.lastScrollH);

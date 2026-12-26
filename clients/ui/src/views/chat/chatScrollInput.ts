@@ -1,8 +1,72 @@
 // 手势只改变跟随意图；测量、贴底与虚拟窗口坐标均由滚动控制器维护。
 import { isEditableTarget } from "../../components/keys";
-import { BOTTOM_EPSILON, distBottom, type ChatScrollState } from "./chatWindow";
+import {
+  ANCHOR_BOTTOM_GAP,
+  ANCHOR_TOP_GAP,
+  BOTTOM_EPSILON,
+  distBottom,
+  type ChatScrollOptions,
+  type ChatScrollState,
+} from "./chatWindow";
 
 export const NEAR_BOTTOM = 90;
+export const SHOW_JUMP = 280;
+export const TOP_LOAD_THRESHOLD = 180;
+export const TOP_LOAD_COOLDOWN_MS = 250;
+export const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
+
+export const prefersReducedMotion = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** 按视口高度计算回底胶囊迟滞显隐阈值，杜绝在单一像素线上反复闪烁。 */
+export function getPillThresholds(clientHeight: number): { showAt: number; hideAt: number } {
+  const showAt =
+    clientHeight > 0 ? Math.min(280, Math.max(160, Math.round(clientHeight * 0.45))) : 220;
+  return { showAt, hideAt: Math.round(showAt * 0.55) };
+}
+
+/** 判断当前时间线是否满足不足一屏时自动续拉更早历史的前置条件（单一真源）。 */
+export function canAutoFillTimeline(opts: ChatScrollOptions): boolean {
+  return Boolean(
+    opts.loaded &&
+    (opts.visible ?? true) &&
+    (opts.connected ?? true) &&
+    !opts.loadEarlierFailed &&
+    opts.firstSeq !== null &&
+    opts.hasMore &&
+    !opts.loadingMore,
+  );
+}
+
+/** 取消所有挂起的滚动/抑制 rAF 与跳底/冷却超时句柄，确保组件卸载零泄漏。 */
+export function cancelScrollRafs(s: ChatScrollState) {
+  for (const id of [
+    s.followRaf,
+    s.windowRaf,
+    s.resizeRaf,
+    s.skipRaf,
+    s.collapseRaf,
+    s.suppressFollowRaf,
+  ]) {
+    if (id !== null) window.cancelAnimationFrame(id);
+  }
+  if (s.suppressTopTimer !== null) window.clearTimeout(s.suppressTopTimer);
+  if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
+  Object.assign(s, {
+    followRaf: null,
+    windowRaf: null,
+    resizeRaf: null,
+    skipRaf: null,
+    collapseRaf: null,
+    suppressFollowRaf: null,
+    suppressTopTimer: null,
+    jumpTimer: null,
+  });
+}
+
+export { ANCHOR_BOTTOM_GAP, ANCHOR_TOP_GAP };
 /** 折叠块展开时冒泡，暂缓盲目贴底并在 1 帧布局提交后柔和露出展开内容。 */
 const CHAT_RELEASE_STICK_EVENT = "mesh:release-stick";
 /** 折叠长块收起时冒泡，若触发头落到视口上沿之外则轻轻拉回安全顶线。 */
@@ -63,14 +127,19 @@ function readRevealDetail(e: Event): ChatRevealEventDetail {
   return { trigger, container };
 }
 
-/** 沿父链检查至滚动容器边界，若存在可继续向上滚的嵌套子容器，则不抢占外层断底或顶部翻页。 */
+/** 沿父链检查至滚动容器边界，若存在可继续向上滚的嵌套子容器或包含滚链屏障（overscroll-behavior-y: contain/none），则不抢占外层断底或顶部翻页。 */
 function hasScrollableUpAncestor(target: EventTarget | null, boundary: HTMLElement): boolean {
   let node =
     target instanceof HTMLElement ? target : target instanceof Node ? target.parentElement : null;
   while (node && node !== boundary) {
-    if (node.scrollHeight > node.clientHeight && node.scrollTop > 0) {
-      const oy = window.getComputedStyle(node).overflowY;
-      if (oy === "auto" || oy === "scroll") return true;
+    if (node.scrollHeight > node.clientHeight) {
+      const style = window.getComputedStyle(node);
+      const oy = style.overflowY;
+      if (oy === "auto" || oy === "scroll") {
+        if (node.scrollTop > 0) return true;
+        const oby = style.overscrollBehaviorY;
+        if (oby === "contain" || oby === "none") return true;
+      }
     }
     node = node.parentElement;
   }
@@ -96,6 +165,7 @@ export function bindChatScrollInput(
       box: HTMLDivElement,
       trigger: HTMLElement | null,
       container: HTMLElement | null,
+      restoreStick: boolean,
     ) => void;
     onTouchDeferredRelease: (box: HTMLDivElement) => void;
     onPullTopLoadEarlier: () => void;
@@ -110,7 +180,22 @@ export function bindChatScrollInput(
   ) => el.addEventListener(type, fn, { ...winOpts, capture });
   const releaseFocus = handlers.releaseFocus;
   let expandWasStick: boolean | null = null;
+  let expandedFromStick = new WeakSet<HTMLElement>();
 
+  const cancelCollapseRaf = () => {
+    if (s.collapseRaf !== null) {
+      window.cancelAnimationFrame(s.collapseRaf);
+      s.collapseRaf = null;
+    }
+  };
+  const cancelSkipRaf = () => {
+    if (s.skipRaf !== null) {
+      window.cancelAnimationFrame(s.skipRaf);
+      s.skipRaf = null;
+    }
+    s.skipPin = false;
+    expandWasStick = null;
+  };
   const abortJump = () => {
     if (!s.jumping) return;
     s.jumping = false;
@@ -119,6 +204,9 @@ export function bindChatScrollInput(
   const unlockStick = () => {
     const wasStick = s.stick;
     s.jumping = s.stick = false;
+    if (expandWasStick !== null) expandWasStick = false;
+    expandedFromStick = new WeakSet<HTMLElement>();
+    cancelCollapseRaf();
     if (wasStick) handlers.syncWindowTop(el);
   };
   const onWheel = (e: WheelEvent) => {
@@ -217,7 +305,9 @@ export function bindChatScrollInput(
   };
   const onReleaseStick = (e: Event) => {
     const { trigger, container } = readRevealDetail(e);
+    cancelCollapseRaf();
     if (expandWasStick === null) expandWasStick = s.stick;
+    if (expandWasStick && trigger) expandedFromStick.add(trigger);
     s.skipPin = true;
     if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
     s.skipRaf = window.requestAnimationFrame(() => {
@@ -230,10 +320,12 @@ export function bindChatScrollInput(
   };
   const onAnchorCollapse = (e: Event) => {
     const { trigger, container } = readRevealDetail(e);
-    if (s.collapseRaf !== null) window.cancelAnimationFrame(s.collapseRaf);
+    const shouldRestore = trigger ? expandedFromStick.delete(trigger) : false;
+    cancelSkipRaf();
+    cancelCollapseRaf();
     s.collapseRaf = window.requestAnimationFrame(() => {
       s.collapseRaf = null;
-      handlers.onAnchorCollapse(el, trigger, container);
+      handlers.onAnchorCollapse(el, trigger, container, shouldRestore);
     });
   };
   el.addEventListener(CHAT_RELEASE_STICK_EVENT, onReleaseStick, winOpts);
@@ -262,11 +354,8 @@ export function bindChatScrollInput(
   });
   return () => {
     ac.abort();
-    if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
-    if (s.collapseRaf !== null) window.cancelAnimationFrame(s.collapseRaf);
-    s.skipRaf = null;
-    s.collapseRaf = null;
-    s.skipPin = false;
-    expandWasStick = null;
+    cancelSkipRaf();
+    cancelCollapseRaf();
+    expandedFromStick = new WeakSet<HTMLElement>();
   };
 }

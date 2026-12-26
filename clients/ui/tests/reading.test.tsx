@@ -239,6 +239,11 @@ it("微幅上滑或手机手指按住时，流式增高不抢视图；滚回底�
 });
 
 it("跳底近距走平滑滚动并可随时打断，远距（>1.5 屏）直接同步贴底无二段瞬移", () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: !query.includes("prefers-reduced-motion"),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   act(() => useMesh.setState({ timelines: { s1: reply(false) } }));

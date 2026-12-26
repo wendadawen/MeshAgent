@@ -88,18 +88,27 @@ function sameFlowProps(prev: FlowProps, next: FlowProps): boolean {
   return true;
 }
 
-export const Flow = memo(function Flow(props: FlowProps) {
-  const { session, entries, range } = props;
-  // 唤醒卡展开态挂在虚拟窗口外，滚出 overscan 再回来不会把高度打回折叠态。
-  const [openWakes, setOpenWakes] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleWake = useCallback((key: string) => {
-    setOpenWakes((prev) => {
+function useToggleKeySet(): [ReadonlySet<string>, (key: string) => void] {
+  const [keys, setKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const toggle = useCallback((key: string) => {
+    setKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
   }, []);
+  return [keys, toggle];
+}
+
+export const Flow = memo(function Flow(props: FlowProps) {
+  const { session, entries, range } = props;
+  // 展开态统一挂在虚拟窗口外，滚出 overscan 再回来不会丢失展开态并破坏高度缓存。
+  const [openWakes, toggleWake] = useToggleKeySet();
+  const [openUsers, toggleUser] = useToggleKeySet();
+  const [openSteps, toggleSteps] = useToggleKeySet();
+  const [openChanges, toggleChanges] = useToggleKeySet();
+  const [openFooterSteps, toggleFooterSteps] = useToggleKeySet();
   const pendingSends = usePendingSends(session.id);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0 && pendingSends.length === 0) {
@@ -196,6 +205,14 @@ export const Flow = memo(function Flow(props: FlowProps) {
               activeSearchPartId={isActiveMatch ? (props.activeMatchPartId ?? null) : null}
               wakeOpen={openWakes.has(entry.key)}
               onToggleWake={toggleWake}
+              userOpen={openUsers.has(entry.key)}
+              onToggleUser={toggleUser}
+              stepsOpen={openSteps.has(entry.key)}
+              onToggleSteps={toggleSteps}
+              changesOpen={openChanges.has(entry.key)}
+              onToggleChanges={toggleChanges}
+              footerStepsOpen={openFooterSteps.has(entry.key)}
+              onToggleFooterSteps={toggleFooterSteps}
               active={props.active}
             />
           </div>
@@ -238,6 +255,14 @@ const EntryView = memo(function EntryView(props: {
   activeSearchPartId: string | null;
   wakeOpen: boolean;
   onToggleWake: (key: string) => void;
+  userOpen: boolean;
+  onToggleUser: (key: string) => void;
+  stepsOpen: boolean;
+  onToggleSteps: (key: string) => void;
+  changesOpen: boolean;
+  onToggleChanges: (key: string) => void;
+  footerStepsOpen: boolean;
+  onToggleFooterSteps: (key: string) => void;
   active?: boolean;
 }) {
   const { entry } = props;
@@ -250,6 +275,9 @@ const EntryView = memo(function EntryView(props: {
           wakeKey={entry.key}
           wakeOpen={props.wakeOpen}
           onToggleWake={props.onToggleWake}
+          userKey={entry.key}
+          userOpen={props.userOpen}
+          onToggleUser={props.onToggleUser}
         />
       );
     case "turn":
@@ -262,6 +290,12 @@ const EntryView = memo(function EntryView(props: {
           isLast={props.isLast}
           activeSearchPartId={props.activeSearchPartId}
           active={props.active}
+          stepsOpen={props.stepsOpen}
+          onToggleSteps={props.onToggleSteps}
+          changesOpen={props.changesOpen}
+          onToggleChanges={props.onToggleChanges}
+          footerStepsOpen={props.footerStepsOpen}
+          onToggleFooterSteps={props.onToggleFooterSteps}
         />
       );
     case "note":

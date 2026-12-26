@@ -131,6 +131,7 @@ export interface ChatScrollOptions {
   /** 非空时开启 32 条非贴底会话滚动位置记忆（通常为 `${hubId}:${sessionId}`）。 */
   memoryKey?: string;
   activeMatchKey?: string | null;
+  activeMatchPartId?: string | null;
   searchNavTick?: number;
   notificationTarget?: ScrollNotificationTarget | null;
   onLoadEarlier: () => void;

@@ -286,32 +286,46 @@ function directChildContaining(parent: HTMLElement, descendant: HTMLElement): HT
   return cur ?? descendant;
 }
 
+/** 沿祖先滚动/裁切容器计算目标元素在 boundary 内的真实可见底边，避免嵌套内滚容器未裁切 rect.bottom 误滚外层。 */
+function getClippedBottom(el: HTMLElement, boundary: HTMLElement): number {
+  let bottom = el.getBoundingClientRect().bottom;
+  let node = el.parentElement;
+  while (node && node !== boundary) {
+    const oy = window.getComputedStyle(node).overflowY;
+    if (oy === "auto" || oy === "scroll" || oy === "hidden" || oy === "clip") {
+      const rect = node.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom < bottom) bottom = rect.bottom;
+    }
+    node = node.parentElement;
+  }
+  return bottom;
+}
+
 /** 沿触发源向上逐层露出嵌套可滚容器内的刚展开内容，绝不把触发头顶出内滚容器安全顶线。 */
 function revealInInnerScrollers(
   boundary: HTMLElement,
   trigger: HTMLElement,
   container: HTMLElement | null,
-) {
+): boolean {
+  let foundInner = false;
   let node = trigger.parentElement;
   while (node && node !== boundary) {
     if (node.scrollHeight > node.clientHeight + 1) {
       const oy = window.getComputedStyle(node).overflowY;
       if (oy === "auto" || oy === "scroll") {
+        foundInner = true;
         const innerRect = node.getBoundingClientRect();
         if (innerRect.height > 0) {
           const innerTarget =
             container && container.isConnected && node.contains(container) && container !== node
               ? container
               : directChildContaining(node, trigger);
-          const targetRect = innerTarget.getBoundingClientRect();
+          const targetBottom = getClippedBottom(innerTarget, node);
           const trigRect = trigger.getBoundingClientRect();
           const safeTop = innerRect.top + INNER_SAFE_TOP;
           const safeBottom = innerRect.bottom - INNER_SAFE_BOTTOM;
-          if (targetRect.bottom > safeBottom) {
-            const delta = Math.min(
-              targetRect.bottom - safeBottom,
-              Math.max(0, trigRect.top - safeTop),
-            );
+          if (targetBottom > safeBottom) {
+            const delta = Math.min(targetBottom - safeBottom, Math.max(0, trigRect.top - safeTop));
             if (delta > 2) {
               const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
               node.scrollTop = Math.min(maxTop, node.scrollTop + delta);
@@ -322,6 +336,32 @@ function revealInInnerScrollers(
     }
     node = node.parentElement;
   }
+  return foundInner;
+}
+
+/** 收起嵌套滚动容器内元素时，先将内滚容器的触发头拉回安全顶线。 */
+function anchorInInnerScrollers(boundary: HTMLElement, anchorEl: HTMLElement): boolean {
+  let adjusted = false;
+  let node = anchorEl.parentElement;
+  while (node && node !== boundary) {
+    if (node.scrollHeight > node.clientHeight + 1 && node.scrollTop > 0) {
+      const oy = window.getComputedStyle(node).overflowY;
+      if (oy === "auto" || oy === "scroll") {
+        const innerRect = node.getBoundingClientRect();
+        if (innerRect.height > 0) {
+          const safeTop = innerRect.top + INNER_SAFE_TOP;
+          const anchorRect = anchorEl.getBoundingClientRect();
+          if (anchorRect.top < safeTop - 2) {
+            const delta = anchorRect.top - safeTop;
+            node.scrollTop = Math.max(0, node.scrollTop + delta);
+            adjusted = true;
+          }
+        }
+      }
+    }
+    node = node.parentElement;
+  }
+  return adjusted;
 }
 
 /** 挂载容器/条目 ResizeObserver、宿主前台恢复与用户输入手势，返回统一卸载清理函数。 */
@@ -367,6 +407,13 @@ export function bindChatScrollRuntime(deps: {
   });
   deps.entryObserverRef.current = entryObserver;
 
+  const hidePillIfNearBottom = (box: HTMLDivElement) => {
+    if (!s.opened || s.stick || s.jumping || box.clientHeight <= 0) return;
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    const { hideAt } = deps.getPillThresholds(box.clientHeight);
+    if (dist <= hideAt) setPill("none");
+  };
+
   const syncViewH = (box: HTMLDivElement) => {
     const ch = box.clientHeight;
     if (ch <= 0) return;
@@ -374,6 +421,7 @@ export function bindChatScrollRuntime(deps: {
       const freshAnchor = captureViewportAnchor(box, flowRef.current);
       if (freshAnchor) s.viewAnchor = freshAnchor;
     }
+    hidePillIfNearBottom(box);
     // 尚未完成首屏定位前只同步视口高度，绝不用初始 scrollTop=0 覆盖已恢复的记忆坐标。
     const top = Math.round(box.scrollTop);
     setWin((w) => (w.vh === ch ? w : s.opened ? { ...w, vh: ch, top } : { ...w, vh: ch }));
@@ -392,6 +440,7 @@ export function bindChatScrollRuntime(deps: {
       if (!deps.followBottom(box)) {
         s.lastClientH = box.clientHeight;
         s.lastScrollH = box.scrollHeight;
+        hidePillIfNearBottom(box);
       }
       if (s.resizeRaf !== null) return;
       s.resizeRaf = window.requestAnimationFrame(() => {
@@ -444,20 +493,24 @@ export function bindChatScrollRuntime(deps: {
       onRevealExpand: (box, trigger, container, wasStick) => {
         const anchorTrigger =
           trigger && trigger.isConnected && box.contains(trigger) ? trigger : null;
-        if (anchorTrigger) revealInInnerScrollers(box, anchorTrigger, container);
-        const targetEl = resolveInsideTarget(box, anchorTrigger, container);
+        const hasInner = anchorTrigger
+          ? revealInInnerScrollers(box, anchorTrigger, container)
+          : false;
+        const rawTarget = resolveInsideTarget(box, anchorTrigger, container);
+        // 嵌套内滚容器内展开时，确保外层卡片底边也完整露出视口，防止协作面板等外框底边被裁切。
+        const outerCard =
+          hasInner && rawTarget ? rawTarget.closest<HTMLElement>(EXPAND_TARGET_SELECTOR) : null;
+        const targetEl =
+          outerCard && outerCard !== box && box.contains(outerCard) ? outerCard : rawTarget;
         const boxRect = box.getBoundingClientRect();
         let scrolled = false;
         if (targetEl && boxRect.height > 0) {
-          const targetRect = targetEl.getBoundingClientRect();
+          const targetBottom = getClippedBottom(targetEl, box);
           const trigRect = (anchorTrigger ?? targetEl).getBoundingClientRect();
           const safeTop = boxRect.top + ANCHOR_TOP_GAP;
           const safeBottom = boxRect.bottom - ANCHOR_BOTTOM_GAP;
-          if (targetRect.bottom > safeBottom) {
-            const delta = Math.min(
-              targetRect.bottom - safeBottom,
-              Math.max(0, trigRect.top - safeTop),
-            );
+          if (targetBottom > safeBottom) {
+            const delta = Math.min(targetBottom - safeBottom, Math.max(0, trigRect.top - safeTop));
             if (delta > 2) {
               const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
               deps.setProgrammaticScroll(box, Math.min(maxTop, box.scrollTop + delta));
@@ -483,19 +536,27 @@ export function bindChatScrollRuntime(deps: {
           deps.syncWindowTop(box);
         }
       },
-      onAnchorCollapse: (box, trigger, container) => {
+      onAnchorCollapse: (box, trigger, container, restoreStick) => {
         const anchorEl =
           (trigger && trigger.isConnected && box.contains(trigger) ? trigger : null) ??
           (container && container.isConnected && box.contains(container) ? container : null);
-        if (!anchorEl) return;
+        if (anchorEl) anchorInInnerScrollers(box, anchorEl);
         const boxRect = box.getBoundingClientRect();
-        if (boxRect.height <= 0) return;
-        const safeTop = boxRect.top + ANCHOR_TOP_GAP;
-        const anchorRect = anchorEl.getBoundingClientRect();
-        if (anchorRect.top >= safeTop - 2) return;
-        const delta = anchorRect.top - safeTop;
-        deps.setProgrammaticScroll(box, Math.max(0, box.scrollTop + delta));
+        if (anchorEl && boxRect.height > 0) {
+          const safeTop = boxRect.top + ANCHOR_TOP_GAP;
+          const anchorRect = anchorEl.getBoundingClientRect();
+          if (anchorRect.top < safeTop - 2) {
+            const delta = anchorRect.top - safeTop;
+            deps.setProgrammaticScroll(box, Math.max(0, box.scrollTop + delta));
+          }
+        }
         const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+        if (restoreStick && dist <= deps.bottomEpsilon) {
+          s.stick = true;
+          s.viewAnchor = null;
+          setPill("none");
+          return;
+        }
         if (s.stick && dist > deps.bottomEpsilon) s.stick = false;
         if (!s.stick) {
           s.viewAnchor = captureViewportAnchor(box, flowRef.current);

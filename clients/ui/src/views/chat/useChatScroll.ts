@@ -116,8 +116,11 @@ export function useChatScroll(options: ChatScrollOptions) {
     setWin,
   }));
 
+  const activeMatchPartId = options.activeMatchPartId ?? null;
   const searchNavTick = options.searchNavTick ?? 0;
-  const matchFocusKey = activeMatchKey ? `m:${activeMatchKey}:${searchNavTick}` : null;
+  const matchFocusKey = activeMatchKey
+    ? `m:${activeMatchKey}:${activeMatchPartId ?? ""}:${searchNavTick}`
+    : null;
   const focusKey = notificationTarget ? `n:${notificationTarget.id}` : matchFocusKey;
   s.focusKey = focusKey;
   const rawFocusIdx = useMemo(
