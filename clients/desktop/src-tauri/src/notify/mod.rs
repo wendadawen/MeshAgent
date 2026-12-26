@@ -87,8 +87,9 @@ impl DesktopNotifier {
             tauri::async_runtime::spawn(async move {
                 boot.ensure_authorized().await;
                 let delivered = mac_usernotifications::get_delivered_notification_ids().await;
+                let own_prefix = slots::macos_notification_prefix();
                 for id in delivered {
-                    if id.starts_with("mesh-notify-") && !boot.slots().has_active_id(&id) {
+                    if id.starts_with(&own_prefix) && !boot.slots().has_active_id(&id) {
                         mac_usernotifications::close_delivered(&id).await;
                     }
                 }
@@ -104,9 +105,22 @@ impl DesktopNotifier {
             return;
         }
         let clean_target = target.and_then(NotifyTarget::sanitize);
-        let (mut allocation, _) = self.slots().allocate(clean_target.as_ref());
         let notifier = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            // 先校验已配对 Hub 白名单，防止未配对或伪造 hub_id 预占槽位并淘汰合法待决审批。
+            if let Some(target) = &clean_target {
+                let hubs = Arc::clone(&notifier.hubs);
+                let hub_id = target.hub_id.clone();
+                if !tauri::async_runtime::spawn_blocking(move || hubs.has_hub(&hub_id))
+                    .await
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            let Some((mut allocation, _)) = notifier.slots().allocate(clean_target.as_ref()) else {
+                return;
+            };
             let id = allocation.notification_id();
             let authorize = async {
                 if let Some(target) = &clean_target {
@@ -122,8 +136,9 @@ impl DesktopNotifier {
                 notifier.ensure_authorized().await
             };
             let send = async {
+                // 使用 "mesh:hub:" 前缀隔离任意合法 hub_id，杜绝与无目标通知 "mesh:general" 碰撞。
                 let thread_id = match &clean_target {
-                    Some(target) => format!("mesh:{}", target.hub_id),
+                    Some(target) => format!("mesh:hub:{}", target.hub_id),
                     None => "mesh:general".into(),
                 };
                 match mac_usernotifications::Notification::new()
@@ -284,20 +299,12 @@ impl DesktopNotifier {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 同步预占槽位并校验已配对 Hub 白名单、执行 5 槽位封顶与同会话覆盖后再调用系统通知插件展示。
+    /// 先校验已配对 Hub 白名单，再预占槽位并执行 5 槽位封顶与同会话覆盖后再展示系统通知。
     pub fn show(self: &Arc<Self>, title: String, body: String, target: Option<NotifyTarget>) {
         let clean_target = target.and_then(NotifyTarget::sanitize);
-        let (allocation, displaced_id, clear_gen) = {
-            let mut slots = self.slots();
-            let (allocation, displaced_id) = slots.allocate(clean_target.as_ref());
-            let clear_gen = slots.clear_generation();
-            (allocation, displaced_id, clear_gen)
-        };
-        if let Some(old_id) = displaced_id {
-            cancel_ids(&self.app, vec![old_id]);
-        }
         let notifier = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            let clear_gen = notifier.slots().clear_generation();
             if let Some(ref target) = clean_target {
                 let hubs = Arc::clone(&notifier.hubs);
                 let hub_id = target.hub_id.clone();
@@ -305,9 +312,15 @@ impl DesktopNotifier {
                     .await
                     .unwrap_or(false)
                 {
-                    notifier.slots().complete(&allocation);
                     return;
                 }
+            }
+            let Some((allocation, displaced_id)) = notifier.slots().allocate(clean_target.as_ref())
+            else {
+                return;
+            };
+            if let Some(old_id) = displaced_id {
+                cancel_ids(&notifier.app, vec![old_id]);
             }
             let (active, cleared) = {
                 let slots = notifier.slots();

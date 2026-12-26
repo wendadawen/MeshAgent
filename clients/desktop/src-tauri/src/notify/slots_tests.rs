@@ -5,6 +5,25 @@ use mesh_protocol::{PermissionMode, ProviderKind, Session, SessionStatus};
 use std::collections::BTreeMap;
 use tokio::time::timeout;
 
+fn must_allocate(
+    slots: &mut NotificationSlots,
+    target: Option<&NotifyTarget>,
+) -> (Allocation, Option<i32>) {
+    slots
+        .allocate(target)
+        .unwrap_or_else(|| panic!("测试槽位分配失败: {target:?}"))
+}
+
+fn alloc(
+    slots: &mut NotificationSlots,
+    h: &str,
+    s: &str,
+    k: NotifyTargetKind,
+    r: Option<&str>,
+) -> (Allocation, Option<i32>) {
+    must_allocate(slots, Some(&target(h, s, k, r)))
+}
+
 fn target(hub: &str, session: &str, kind: NotifyTargetKind, req: Option<&str>) -> NotifyTarget {
     NotifyTarget {
         hub_id: hub.into(),
@@ -47,22 +66,21 @@ fn sample_session(id: &str, archived: bool, unread: bool) -> Session {
 #[test]
 fn informational_never_overwrites_same_session_decision_and_events_dismiss_unread() {
     let mut slots = NotificationSlots::default();
-    let (mut q, _) = slots.allocate(Some(&target(
+    let (mut q, _) = alloc(
+        &mut slots,
         "h1",
         "s1",
         NotifyTargetKind::Question,
         Some("q-1"),
-    )));
-    let (mut done, displaced_done) =
-        slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Done, None)));
+    );
+    let (mut done, displaced_done) = alloc(&mut slots, "h1", "s1", NotifyTargetKind::Done, None);
     assert_ne!(done.index, q.index);
     assert_eq!(displaced_done, None);
     assert!(matches!(
         q.hard_cancel.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    let (failed, displaced_failed) =
-        slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Failed, None)));
+    let (failed, displaced_failed) = alloc(&mut slots, "h1", "s1", NotifyTargetKind::Failed, None);
     assert_eq!(failed.index, done.index);
     assert_eq!(displaced_failed, Some(done.plugin_id()));
     assert!(matches!(
@@ -110,38 +128,35 @@ fn informational_never_overwrites_same_session_decision_and_events_dismiss_unrea
 #[test]
 fn slots_evict_informational_before_approvals_and_clear_hub_returns_ids() {
     let mut slots = NotificationSlots::default();
-    let (mut ap, _) = slots.allocate(Some(&target(
+    let (mut ap, _) = alloc(
+        &mut slots,
         "hub",
         "s-ap",
         NotifyTargetKind::Approval,
         Some("req-1"),
-    )));
-    let (mut first_done, _) = slots.allocate(Some(&target(
-        "hub",
-        "s-done-0",
-        NotifyTargetKind::Done,
-        None,
-    )));
+    );
+    let (mut first_done, _) = alloc(&mut slots, "hub", "s-done-0", NotifyTargetKind::Done, None);
     for i in 1..(MAX_ACTIVE_NOTIFICATIONS - 1) {
         assert_eq!(
-            slots
-                .allocate(Some(&target(
-                    "hub",
-                    &format!("s-done-{i}"),
-                    NotifyTargetKind::Done,
-                    None
-                )))
-                .0
-                .index,
+            alloc(
+                &mut slots,
+                "hub",
+                &format!("s-done-{i}"),
+                NotifyTargetKind::Done,
+                None
+            )
+            .0
+            .index,
             i + 1
         );
     }
-    let (overflow, displaced) = slots.allocate(Some(&target(
+    let (overflow, displaced) = alloc(
+        &mut slots,
         "hub",
         "s-done-overflow",
         NotifyTargetKind::Done,
         None,
-    )));
+    );
     assert_eq!(overflow.index, first_done.index);
     assert_eq!(displaced, Some(first_done.plugin_id()));
     assert!(matches!(
@@ -160,8 +175,7 @@ async fn dismiss_informational_preserves_ready_and_in_flight_tap_delivery()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut slots = NotificationSlots::default();
     // 1. response 已就绪时与 Focused(true) -> dismiss_informational() 并发，优先消费 response 且 complete 返回 true。
-    let (mut ready_alloc, _) =
-        slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Done, None)));
+    let (mut ready_alloc, _) = alloc(&mut slots, "h1", "s1", NotifyTargetKind::Done, None);
     let (ready_sent_tx, ready_sent_rx) = oneshot::channel();
     let (ready_go_tx, ready_go_rx) = oneshot::channel();
     let ready_task = tokio::spawn(async move {
@@ -189,7 +203,7 @@ async fn dismiss_informational_preserves_ready_and_in_flight_tap_delivery()
     assert!(slots.complete(&ready_alloc));
 
     // 2. dismiss_informational 先于点击回调到达，在宽限期内到达的 response 仍能完成路由。
-    let (mut alloc2, _) = slots.allocate(Some(&target("h1", "s2", NotifyTargetKind::Done, None)));
+    let (mut alloc2, _) = alloc(&mut slots, "h1", "s2", NotifyTargetKind::Done, None);
     let (sent_tx, sent_rx) = oneshot::channel();
     let (resp_tx, resp_rx) = oneshot::channel();
     let (grace_tx, grace_rx) = oneshot::channel();
@@ -222,7 +236,7 @@ async fn dismiss_informational_preserves_ready_and_in_flight_tap_delivery()
     let _ = grace_tx.send(());
 
     // 3. clear_hub 必须清空短时宽限映射，阻断后续点击路由。
-    let (mut alloc3, _) = slots.allocate(Some(&target("h2", "s3", NotifyTargetKind::Done, None)));
+    let (mut alloc3, _) = alloc(&mut slots, "h2", "s3", NotifyTargetKind::Done, None);
     let _ = slots.dismiss_informational();
     let _ = slots.clear_hub("h2");
     assert!(!slots.complete(&alloc3));
@@ -237,7 +251,7 @@ async fn dismiss_informational_preserves_ready_and_in_flight_tap_delivery()
 async fn clearing_during_send_waits_for_receipt_then_closes_before_reuse()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut slots = NotificationSlots::default();
-    let (mut old, _) = slots.allocate(Some(&target("hub", "s", NotifyTargetKind::Done, None)));
+    let (mut old, _) = alloc(&mut slots, "hub", "s", NotifyTargetKind::Done, None);
     let (submitted, started) = oneshot::channel();
     let (accept, accepted) = oneshot::channel();
     let (closed, mut closure) = oneshot::channel();
@@ -259,7 +273,7 @@ async fn clearing_during_send_waits_for_receipt_then_closes_before_reuse()
     timeout(Duration::from_secs(2), async {
         started.await?;
         let _ = slots.clear_hub("hub");
-        let (mut new, _) = slots.allocate(None);
+        let (mut new, _) = must_allocate(&mut slots, None);
         assert!(new.lane.try_lock().is_err());
         let _ = accept.send(());
         let result = new
@@ -289,12 +303,12 @@ async fn dismiss_grace_starts_lazily_after_soft_dismiss_even_after_long_dwell()
     let grace = Duration::from_millis(500);
 
     // 通知停留 5s 后才触发 soft_dismiss，10ms 后到达的点击仍须命中完整宽限并成功路由。
-    let (mut alloc, _) = slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Done, None)));
+    let (mut first_alloc, _) = alloc(&mut slots, "h1", "s1", NotifyTargetKind::Done, None);
     let (sent_tx, sent_rx) = oneshot::channel();
     let (closed_tx, closed_rx) = oneshot::channel();
     let (resp_tx, resp_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let res = alloc
+        let res = first_alloc
             .deliver(
                 std::future::ready(true),
                 async {
@@ -307,7 +321,7 @@ async fn dismiss_grace_starts_lazily_after_soft_dismiss_even_after_long_dwell()
                 move || tokio::time::sleep(grace), // allow-sleep: 虚拟时钟验证惰性宽限起表
             )
             .await;
-        (res, alloc)
+        (res, first_alloc)
     });
     sent_rx.await?;
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -315,12 +329,12 @@ async fn dismiss_grace_starts_lazily_after_soft_dismiss_even_after_long_dwell()
     closed_rx.await?;
     tokio::time::advance(Duration::from_millis(10)).await;
     let _ = resp_tx.send("late-click");
-    let (res, alloc) = task.await?;
+    let (res, done_alloc) = task.await?;
     assert_eq!(res, Some(Some("late-click")));
-    assert!(slots.complete(&alloc));
+    assert!(slots.complete(&done_alloc));
 
     // 超出宽限时长后不再路由迟到点击。
-    let (mut expired, _) = slots.allocate(Some(&target("h1", "s2", NotifyTargetKind::Done, None)));
+    let (mut expired, _) = alloc(&mut slots, "h1", "s2", NotifyTargetKind::Done, None);
     let (sent2_tx, sent2_rx) = oneshot::channel();
     let (closed2_tx, closed2_rx) = oneshot::channel();
     let task2 = tokio::spawn(async move {
@@ -353,12 +367,13 @@ fn plugin_slot_guards_clear_generation_remove_by_id_complete_by_key_and_session_
     assert_eq!(slots.clear_generation(), 0);
 
     // 1. 活跃槽位按 plugin_id 只能消费一次；不存在或重复点击一律拒绝。
-    let (alloc_a, _) = slots.allocate(Some(&target(
+    let (alloc_a, _) = alloc(
+        &mut slots,
         "h1",
         "s1",
         NotifyTargetKind::Approval,
         Some("req-1"),
-    )));
+    );
     assert!(slots.is_allocation_active(&alloc_a));
     assert!(slots.remove_by_plugin_id(alloc_a.plugin_id()));
     assert!(!slots.is_allocation_active(&alloc_a));
@@ -366,9 +381,9 @@ fn plugin_slot_guards_clear_generation_remove_by_id_complete_by_key_and_session_
     assert!(!slots.remove_by_plugin_id(999_999));
 
     // 2. dismiss_informational 后仍在短时宽限表内允许单次点击消费；按会话撤回须同步清宽限表。
-    let (alloc_b, _) = slots.allocate(Some(&target("h1", "s2", NotifyTargetKind::Done, None)));
-    let (mut alloc_c, _) = slots.allocate(Some(&target("h1", "s3", NotifyTargetKind::Done, None)));
-    let (mut alloc_d, _) = slots.allocate(Some(&target("h1", "s4", NotifyTargetKind::Done, None)));
+    let (alloc_b, _) = alloc(&mut slots, "h1", "s2", NotifyTargetKind::Done, None);
+    let (mut alloc_c, _) = alloc(&mut slots, "h1", "s3", NotifyTargetKind::Done, None);
+    let (mut alloc_d, _) = alloc(&mut slots, "h1", "s4", NotifyTargetKind::Done, None);
     let _ = slots.dismiss_informational();
     assert!(!slots.is_allocation_active(&alloc_b));
     assert!(slots.remove_by_plugin_id(alloc_b.plugin_id()));
@@ -389,9 +404,9 @@ fn plugin_slot_guards_clear_generation_remove_by_id_complete_by_key_and_session_
     ));
 
     // 3. complete_by_key 仅回收匹配代次，不误杀同槽位复用的新通知。
-    let (old_key, _) = slots.allocate(Some(&target("h2", "s5", NotifyTargetKind::Done, None)));
+    let (old_key, _) = alloc(&mut slots, "h2", "s5", NotifyTargetKind::Done, None);
     let (old_idx, old_gen) = (old_key.index, old_key.generation);
-    let (new_key, _) = slots.allocate(Some(&target("h2", "s5", NotifyTargetKind::Failed, None)));
+    let (new_key, _) = alloc(&mut slots, "h2", "s5", NotifyTargetKind::Failed, None);
     assert_eq!(new_key.index, old_idx);
     slots.complete_by_key(old_idx, old_gen);
     assert!(slots.is_allocation_active(&new_key));
@@ -407,18 +422,20 @@ fn plugin_slot_guards_clear_generation_remove_by_id_complete_by_key_and_session_
 #[test]
 fn resolved_events_distinguish_kind_and_do_not_cross_dismiss_without_session_id() {
     let mut slots = NotificationSlots::default();
-    let (ap, _) = slots.allocate(Some(&target(
+    let (ap, _) = alloc(
+        &mut slots,
         "h1",
         "s1",
         NotifyTargetKind::Approval,
         Some("same-id"),
-    )));
-    let (q, _) = slots.allocate(Some(&target(
+    );
+    let (q, _) = alloc(
+        &mut slots,
         "h1",
         "s2",
         NotifyTargetKind::Question,
         Some("same-id"),
-    )));
+    );
     // session_id=None 不得跨会话误撤回任何会话级通知。
     let no_sid = EventEnvelope {
         seq: 1,
@@ -496,15 +513,88 @@ fn resolved_events_distinguish_kind_and_do_not_cross_dismiss_without_session_id(
 #[test]
 fn allocate_prefers_free_slots_over_recent_informational_grace_slot() {
     let mut slots = NotificationSlots::default();
-    let (grace_alloc, _) = slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Done, None)));
+    let (grace_alloc, _) = alloc(&mut slots, "h1", "s1", NotifyTargetKind::Done, None);
     assert_eq!(grace_alloc.index, 0);
     let _ = slots.dismiss_informational();
-
-    // 仍有 4 个空闲槽位时，新通知不得抢占处于点击宽限期的槽位 0。
-    let (next_alloc, _) = slots.allocate(Some(&target("h1", "s2", NotifyTargetKind::Done, None)));
+    let (next_alloc, _) = alloc(&mut slots, "h1", "s2", NotifyTargetKind::Done, None);
     assert_ne!(next_alloc.index, grace_alloc.index);
     assert!(
         slots.complete(&grace_alloc),
         "槽位 0 的点击宽限记录必须保留"
     );
+}
+
+#[test]
+fn decision_kind_isolation_full_approval_protection_trim_and_reuse_grace() {
+    let mut slots = NotificationSlots::default();
+    let (mut ap, _) = alloc(
+        &mut slots,
+        "h1",
+        "s0",
+        NotifyTargetKind::Approval,
+        Some("a0"),
+    );
+    let (q, disp) = alloc(
+        &mut slots,
+        "h1",
+        "s0",
+        NotifyTargetKind::Question,
+        Some("q0"),
+    );
+    assert_ne!(q.index, ap.index);
+    assert_eq!(disp, None);
+    assert!(slots.is_allocation_active(&ap));
+    assert!(matches!(
+        ap.hard_cancel.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    for i in 1..4 {
+        let _ = alloc(
+            &mut slots,
+            "h1",
+            &format!("s{i}"),
+            NotifyTargetKind::Approval,
+            Some(&format!("a{i}")),
+        );
+    }
+    let low = target("h1", "s-low", NotifyTargetKind::Done, None);
+    assert!(slots.allocate(Some(&low)).is_none());
+    assert!(slots.is_allocation_active(&ap));
+
+    let mut s2 = NotificationSlots::default();
+    let (info, _) = alloc(&mut s2, "h1", "s1", NotifyTargetKind::Done, None);
+    let read_env = EventEnvelope {
+        seq: 1,
+        ts: 0,
+        session_id: None,
+        event: Event::SessionUpdated {
+            session: Box::new(sample_session(" s1 ", false, false)),
+        },
+    };
+    assert_eq!(s2.handle_events("h1", &[read_env]), vec![info.plugin_id()]);
+
+    let mut s3 = NotificationSlots::default();
+    let (old_info, _) = alloc(&mut s3, "h1", "s0", NotifyTargetKind::Done, None);
+    let _ = s3.dismiss_informational();
+    for i in 0..MAX_ACTIVE_NOTIFICATIONS {
+        let _ = alloc(
+            &mut s3,
+            "h1",
+            &format!("new-{i}"),
+            NotifyTargetKind::Done,
+            None,
+        );
+    }
+    assert!(s3.complete(&old_info));
+
+    #[cfg(target_os = "macos")]
+    {
+        let (a, _) = must_allocate(&mut s3, None);
+        assert!(
+            a.notification_id()
+                .starts_with(&macos_notification_prefix())
+        );
+        assert!(s3.has_active_id(&a.notification_id()));
+        assert!(!s3.has_active_id("mesh-notify-0"));
+    }
 }

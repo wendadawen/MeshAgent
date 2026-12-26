@@ -13,7 +13,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, oneshot};
 
 const MAX_ACTIVE_NOTIFICATIONS: usize = MAX_VISIBLE_NOTIFICATIONS;
+const MAX_RECENT_INFORMATIONAL: usize = 32;
 const RECENT_INFORMATIONAL_TTL: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_notification_prefix() -> String {
+    format!("mesh-notify-{}-", std::process::id())
+}
 
 fn is_informational_target(target: &NotifyTarget) -> bool {
     matches!(
@@ -56,7 +62,7 @@ pub(super) struct Allocation {
 impl Allocation {
     #[cfg(target_os = "macos")]
     pub(super) fn notification_id(&self) -> String {
-        format!("mesh-notify-{}", self.index)
+        format!("{}{}", macos_notification_prefix(), self.index)
     }
 
     #[cfg(any(not(target_os = "macos"), test))]
@@ -182,11 +188,14 @@ impl Default for NotificationSlots {
 }
 
 impl NotificationSlots {
-    /// 分配通知槽位并返回 `(槽位分配句柄, 被原地替换或淘汰的旧插件通知 ID)`。
-    pub(super) fn allocate(&mut self, target: Option<&NotifyTarget>) -> (Allocation, Option<i32>) {
+    /// 分配通知槽位并返回 `(槽位分配句柄, 被原地替换或淘汰的旧插件通知 ID)`；
+    /// 槽位全为待决审批/提问时，低优先级信息类通知返回 `None` 避免淘汰待决决策。
+    pub(super) fn allocate(
+        &mut self,
+        target: Option<&NotifyTarget>,
+    ) -> Option<(Allocation, Option<i32>)> {
         self.prune_recent_informational();
-        let index = self.pick_slot_index(target);
-        self.recent_informational.retain(|item| item.index != index);
+        let index = self.pick_slot_index(target)?;
 
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -224,35 +233,37 @@ impl NotificationSlots {
             #[cfg(any(target_os = "macos", test))]
             soft_dismiss,
         };
-        (allocation, displaced_id)
+        Some((allocation, displaced_id))
     }
 
-    fn pick_slot_index(&mut self, target: Option<&NotifyTarget>) -> usize {
+    fn pick_slot_index(&mut self, target: Option<&NotifyTarget>) -> Option<usize> {
         let incoming_info = target.is_none_or(is_informational_target);
-        // 禁止用普通 Done/Failed 覆写同会话待决 Approval/Question 槽位。
+        // 禁止用 Done/Failed 覆写同会话待决 Approval/Question，也禁止不同决策类型（Question vs Approval）互覆。
         if let Some(t) = target {
             let reusable = if incoming_info {
                 self.find_slot(|e| e.matches(t) && e.is_informational())
             } else {
-                self.find_slot(|e| e.matches(t) && !e.is_informational())
-                    .or_else(|| self.find_slot(|e| e.matches(t)))
+                self.find_slot(|e| {
+                    e.matches(t) && e.target.as_ref().map(|prev| prev.kind) == Some(t.kind)
+                })
+                .or_else(|| self.find_slot(|e| e.matches(t) && e.is_informational()))
             };
             if let Some(idx) = reusable {
-                return idx;
+                return Some(idx);
             }
         }
-        // 优先分配不处于点击宽限期的空闲槽位，避免抢占并抹除 recent_informational 跳转映射。
+        // 优先分配不处于点击宽限期的空闲槽位，避免抢占仍在宽限窗口的槽位。
         if let Some(idx) = self
             .entries
             .iter()
             .enumerate()
             .position(|(idx, slot)| slot.active.is_none() && !self.has_recent_grace(idx))
         {
-            return idx;
+            return Some(idx);
         }
         if self.entries.len() < MAX_ACTIVE_NOTIFICATIONS {
             self.entries.push(Slot::default());
-            return self.entries.len() - 1;
+            return Some(self.entries.len() - 1);
         }
         // 所有槽位都已创建且均有宽限记录时，淘汰宽限期最早到期（最旧）的空闲槽位。
         if let Some(idx) = self
@@ -268,17 +279,17 @@ impl NotificationSlots {
             })
             .map(|(idx, _)| idx)
         {
-            return idx;
+            return Some(idx);
         }
-        // 优先淘汰最旧的普通完成/失败通知；全为决策通知时避免淘汰同会话待决项。
-        self.oldest_slot(Entry::is_informational)
-            .or_else(|| {
-                incoming_info
-                    .then(|| self.oldest_slot(|e| target.is_none_or(|t| !e.matches(t))))
-                    .flatten()
-            })
+        // 优先淘汰最旧的普通完成/失败通知；全为决策通知时拒绝让信息类通知淘汰任意待决审批/提问。
+        if let Some(idx) = self.oldest_slot(Entry::is_informational) {
+            return Some(idx);
+        }
+        if incoming_info {
+            return None;
+        }
+        self.oldest_slot(|e| target.is_none_or(|t| !e.matches(t)))
             .or_else(|| self.oldest_slot(|_| true))
-            .unwrap_or(0)
     }
 
     fn has_recent_grace(&self, index: usize) -> bool {
@@ -481,10 +492,16 @@ impl NotificationSlots {
                     ));
                 }
                 Event::SessionUpdated { session } if session.archived => {
-                    dismissed.extend(self.dismiss_session(hub_id, &session.id));
+                    let clean_sid = session.id.trim();
+                    if !clean_sid.is_empty() {
+                        dismissed.extend(self.dismiss_session(hub_id, clean_sid));
+                    }
                 }
                 Event::SessionUpdated { session } if !session.unread => {
-                    dismissed.extend(self.dismiss_session_informational(hub_id, &session.id));
+                    let clean_sid = session.id.trim();
+                    if !clean_sid.is_empty() {
+                        dismissed.extend(self.dismiss_session_informational(hub_id, clean_sid));
+                    }
                 }
                 Event::TurnFinished {
                     ok, interrupted, ..
@@ -505,8 +522,9 @@ impl NotificationSlots {
 
     #[cfg(target_os = "macos")]
     pub(super) fn has_active_id(&self, id: &str) -> bool {
+        let prefix = macos_notification_prefix();
         let Some(index) = id
-            .strip_prefix("mesh-notify-")
+            .strip_prefix(&prefix)
             .and_then(|s| s.parse::<usize>().ok())
         else {
             return false;
@@ -551,7 +569,10 @@ impl NotificationSlots {
             Some(target) => (Some(target.hub_id), target.session_id),
             None => (None, None),
         };
-        self.recent_informational.retain(|item| item.index != index);
+        if self.recent_informational.len() >= MAX_RECENT_INFORMATIONAL {
+            let overflow = self.recent_informational.len() + 1 - MAX_RECENT_INFORMATIONAL;
+            self.recent_informational.drain(..overflow);
+        }
         self.recent_informational.push(RecentInformational {
             index,
             generation: entry.generation,
