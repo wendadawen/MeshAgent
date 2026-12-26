@@ -25,9 +25,11 @@ export function useFilesTree(opts: {
   session: Session;
   connected: boolean;
   active?: boolean;
+  treeVisible?: boolean;
   guard: SlotGuard<string>;
 }) {
-  const { session, connected, active = true, guard } = opts;
+  const { session, connected, active = true, treeVisible = true, guard } = opts;
+  const visible = active && treeVisible;
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const treeRef = useRef(tree);
   treeRef.current = tree;
@@ -106,17 +108,24 @@ export function useFilesTree(opts: {
     );
   }, [guard, loadDir]);
 
-  // 隐藏态不扇出目录树 RPC；等切回「文件」标签再补一次刷新。
+  // 隐藏态（切走标签或打开文件预览）不扇出目录树 RPC；等切回可见文件树再补刷新。
+  // StrictMode 首轮 cleanup 会清空 slot guard 使在途请求失效，若根目录尚未落盘则回置脏标记确保二轮补发。
   useEffect(() => {
-    if (!connected) return;
-    if (!active) {
+    if (!connected) {
       dirtyRefreshRef.current = true;
       return;
     }
-    if (dirtyRefreshRef.current) refreshOpenDirs();
-  }, [refreshOpenDirs, connected, active]);
+    if (!visible) {
+      dirtyRefreshRef.current = true;
+      return;
+    }
+    if (dirtyRefreshRef.current || !treeRef.current[""]) refreshOpenDirs();
+    return () => {
+      if (!treeRef.current[""]) dirtyRefreshRef.current = true;
+    };
+  }, [refreshOpenDirs, connected, visible]);
 
-  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时按可见性刷新或标记脏态。
+  // 订阅 store 实时状态（绕过 Workspace Panel memo 对 session.status 的隔离），回合结束时按标签可见性刷新或标记脏态。
   const liveStatus = useMesh(
     (s) => s.sessions.find((x) => x.id === session.id)?.status ?? session.status,
   );
@@ -222,7 +231,10 @@ export function useFilesTree(opts: {
           if (alive()) setMatches(res);
         })
         .catch((err) => {
-          if (alive()) reportError(err);
+          if (alive()) {
+            setMatches(null);
+            reportError(err);
+          }
         })
         .finally(() => {
           if (alive()) setSearching(false);

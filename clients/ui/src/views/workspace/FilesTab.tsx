@@ -78,7 +78,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     setHistory(next);
   }, []);
 
-  const fs = useFilesTree({ session, connected, active, guard });
+  const fs = useFilesTree({ session, connected, active, treeVisible: !preview, guard });
 
   useEffect(() => {
     if (!active || preview) setCtxMenu(null);

@@ -1,7 +1,9 @@
 // 文件预览与差异顶栏的可横滑面包屑路径：工作区相对路径的每个中间目录均可点击跳转，外部绝对路径保持完整展示并默认对齐末尾。
 
 import { Fragment, useLayoutEffect, useMemo, useRef } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
+import { sanitizeBidiDisplay } from "./filesTreeHelpers";
 import chrome from "./workspaceChrome.module.css";
 
 interface PathBreadcrumbDir {
@@ -12,15 +14,6 @@ interface PathBreadcrumbDir {
 interface ParsedPathBreadcrumbs {
   dirs: PathBreadcrumbDir[];
   leaf: string;
-}
-
-const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-
-function sanitizeBidiDisplay(text: string): string {
-  return text.replace(
-    BIDI_DISPLAY_RE,
-    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
-  );
 }
 
 /** 将工作区相对路径拆分为中间目录与末尾文件名；外部绝对路径或根目录单文件不拆分。 */
@@ -56,8 +49,12 @@ export function PathBreadcrumbs(props: {
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    // 外部绝对路径默认定位到末尾（一眼看到文件名与就近目录），右划即可拉出完整前置路径；工作区相对路径从头展示。
-    el.scrollLeft = alignEnd ? el.scrollWidth : 0;
+    // 外部绝对路径或容器窄于路径总宽时默认对齐末尾（一眼看到文件名），并在容器 resize 时重新对齐。
+    const align = () => {
+      el.scrollLeft = alignEnd || el.scrollWidth > el.clientWidth ? el.scrollWidth : 0;
+    };
+    align();
+    return observeElementResize(el, align);
   }, [path, alignEnd]);
 
   const safePath = sanitizeBidiDisplay(path);

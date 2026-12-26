@@ -51,6 +51,7 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
     }
     const onPointerDown = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node | null)) {
+        skipFocusRestoreRef.current = true;
         suppressNextClick(e);
         closeRef.current();
       }
@@ -68,10 +69,15 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       offEscape();
       offBack();
       document.removeEventListener("pointerdown", onPointerDown);
+      const activeEl = document.activeElement;
+      const focusStillHere =
+        activeEl === null || activeEl === document.body || Boolean(container?.contains(activeEl));
       if (
         !skipFocusRestoreRef.current &&
+        focusStillHere &&
         prevFocus instanceof HTMLElement &&
-        prevFocus.isConnected
+        prevFocus.isConnected &&
+        !prevFocus.closest("[inert]")
       ) {
         prevFocus.focus({ preventScroll: true });
       }
