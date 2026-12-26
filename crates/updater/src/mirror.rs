@@ -244,6 +244,22 @@ pub(crate) fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
     is_allowed_repo_release_url(repo, url, false)
 }
 
+/// 校验发布资产 URL 必须为干净的 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`。
+#[cfg(feature = "android")]
+pub(crate) fn is_allowed_any_repo_release_asset(url: &Url) -> bool {
+    if !is_clean_github_url(url) || has_unsafe_release_path(url) {
+        return false;
+    }
+    let Some(segs) = url.path_segments() else {
+        return false;
+    };
+    let parts: Vec<&str> = segs.collect();
+    parts.len() == 6
+        && parts[2] == "releases"
+        && parts[3] == "download"
+        && parts.iter().all(|s| !s.is_empty())
+}
+
 /// 从 GitHub Releases 更新端点提取 `owner/repo` 仓库名。
 pub(crate) fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
     if !is_clean_github_url(endpoint) || has_unsafe_release_path(endpoint) {

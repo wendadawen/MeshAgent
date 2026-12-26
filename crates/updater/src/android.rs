@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use reqwest::{Client, Proxy, redirect};
@@ -15,10 +15,14 @@ use url::Url;
 
 use crate::mirror::{
     ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, env_no_proxy, is_github_host, probe_check_attempts, system_proxy_url,
+    build_download_attempts, env_no_proxy, is_allowed_any_repo_release_asset, is_github_host,
+    probe_check_attempts, system_proxy_url,
 };
-use crate::util::{download_progress_pct, parse_semver, sync_parent_dir};
-use crate::verify::{is_valid_sha256_hex, verify_android_manifest, verify_existing_file_sha256};
+use crate::util::{
+    RegularFileError, STALE_TMP_MAX_AGE, download_progress_pct, is_metadata_stale,
+    is_newer_version, open_regular_single_link, parse_semver, strip_v_prefix, sync_parent_dir,
+};
+use crate::verify::{is_valid_sha256_hex, verify_android_manifest, verify_file_sha256};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
@@ -140,12 +144,35 @@ pub async fn download_verified_apk<F>(
     current_version: &str,
     cfg: &UpdaterConfig,
     dest_dir: &Path,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64),
+{
+    if !is_allowed_any_repo_release_asset(&release.url) {
+        return Err("安装包下载地址必须是受信任的 GitHub 官方 HTTPS 发布资产地址".into());
+    }
+    download_verified_apk_inner(release, current_version, cfg, dest_dir, on_progress).await
+}
+
+async fn download_verified_apk_inner<F>(
+    release: &VerifiedAndroidRelease,
+    current_version: &str,
+    cfg: &UpdaterConfig,
+    dest_dir: &Path,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u64),
 {
     static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+    if !is_newer_version(current_version, &release.version)? {
+        return Err(format!(
+            "拒绝下载非升级版本安装包（当前 `{current_version}`，目标 `{}`）",
+            release.version
+        ));
+    }
+    let normalized_version = strip_v_prefix(&release.version);
     let expected_sha256 = release.sha256.trim();
     if !is_valid_sha256_hex(expected_sha256) {
         return Err("更新清单缺少有效的 SHA-256 校验值".into());
@@ -158,27 +185,33 @@ where
         .map_err(|err| format!("创建更新缓存目录失败: {err}"))?;
     cleanup_stale_apks(dest_dir, current_version).await;
 
-    let final_path = dest_dir.join(format!("MeshAgent-{}.apk", release.version));
-    if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
-        let cached_size_ok = if release.size > 0 {
-            tokio::fs::metadata(&final_path)
-                .await
-                .ok()
-                .is_some_and(|m| m.is_file() && m.len() == release.size)
-        } else {
-            true
-        };
-        if cached_size_ok && verify_existing_file_sha256(&final_path, expected_sha256).await {
-            on_progress(100);
-            return Ok(final_path);
+    let final_path = dest_dir.join(format!("MeshAgent-{normalized_version}.apk"));
+    if final_path.parent() != Some(dest_dir) {
+        return Err("安装包目标文件名非法".into());
+    }
+    match open_regular_single_link(&final_path).await {
+        Ok((mut cached_file, meta)) => {
+            let cached_size_ok = release.size == 0 || meta.len() == release.size;
+            if cached_size_ok && verify_file_sha256(&mut cached_file, expected_sha256).await {
+                on_progress(100);
+                return Ok(final_path);
+            }
+            drop(cached_file);
+            let _ = tokio::fs::remove_file(&final_path).await;
         }
-        let _ = tokio::fs::remove_file(&final_path).await;
+        Err(RegularFileError::NotFound) => {}
+        Err(RegularFileError::Unsafe(reason)) => {
+            return Err(format!("更新缓存安装包不安全，已拒绝使用: {reason}"));
+        }
+        Err(RegularFileError::Io(err)) => {
+            tracing::warn!(path = %final_path.display(), error = %err, "读取更新缓存文件元数据失败，尝试清理后重新下载");
+            let _ = tokio::fs::remove_file(&final_path).await;
+        }
     }
 
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let part_path = dest_dir.join(format!(
-        "MeshAgent-{}.{}.{seq}.apk.part",
-        release.version,
+        "MeshAgent-{normalized_version}.{}.{seq}.apk.part",
         std::process::id()
     ));
     let mut part_guard = PartFileGuard::new(part_path.clone());
@@ -244,19 +277,26 @@ where
     Err(last_error.unwrap_or_else(|| "下载安装包失败".into()))
 }
 
-/// 清理其他进程残留/旧版固定名的 `.part` 临时文件以及版本号不高于当前已装版本的旧 APK。
-/// 保留当前进程正在写入的唯一 `.{pid}.{seq}.apk.part` 文件，避免并发下载互删。
+/// 清理超期未完成的 `.part` 临时文件以及版本号不高于当前已装版本的旧 APK。
+/// 保留当前进程正在写入的唯一 `.{pid}.{seq}.apk.part` 以及尚未超过宽限期的他进程在途分片，避免并发下载互删。
 pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
         return;
     };
     let cur = parse_semver(current_version).ok();
     let my_pid = std::process::id().to_string();
+    let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if name.ends_with(".part") {
-            if is_stale_part_file(&name, &my_pid) {
+            let is_stale = is_stale_part_file(&name, &my_pid)
+                && entry
+                    .metadata()
+                    .await
+                    .ok()
+                    .is_some_and(|meta| is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE));
+            if is_stale {
                 let _ = tokio::fs::remove_file(&path).await;
             }
             continue;
@@ -484,9 +524,11 @@ where
     } else {
         MAX_APK_BYTES
     };
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
         .open(part_path)
         .await
         .map_err(|err| format!("创建临时安装包失败: {err}"))?;

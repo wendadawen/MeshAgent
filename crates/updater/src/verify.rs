@@ -1,5 +1,6 @@
 //! 更新清单数据结构、minisign 验签、发布包元数据校验与 SHA-256 文件核验。
 
+#[cfg(test)]
 use std::path::Path;
 
 use base64::Engine as _;
@@ -12,7 +13,9 @@ use url::Url;
 
 use crate::android::VerifiedAndroidRelease;
 use crate::mirror::{has_unsafe_path_str, is_allowed_release_asset};
-use crate::util::is_newer_version;
+#[cfg(test)]
+use crate::util::open_regular_single_link;
+use crate::util::{is_newer_version, strip_v_prefix};
 
 /// Android 发布更新清单（由 CI 生成并经 minisign 签名）。
 #[derive(Debug, Clone, Deserialize)]
@@ -96,7 +99,7 @@ pub(crate) fn verify_android_manifest(
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty());
     Ok(Some(VerifiedAndroidRelease {
-        version: manifest.version.trim().to_owned(),
+        version: strip_v_prefix(&manifest.version).to_owned(),
         url: asset_url,
         sha256: manifest.sha256.trim().to_ascii_lowercase(),
         size: manifest.size,
@@ -105,15 +108,25 @@ pub(crate) fn verify_android_manifest(
     }))
 }
 
-/// 流式校验本地已落盘非空文件的 SHA-256（堆上缓冲区避免增大 Android IPC Future 栈帧）。
+/// 流式校验本地已落盘非空常规单链接文件的 SHA-256（供单测验证软链/硬链/空文件拒绝）。
+#[cfg(test)]
 pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
     let normalized_expected = expected_hex.trim();
     if !is_valid_sha256_hex(normalized_expected) {
         return false;
     }
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
+    let Ok((mut file, _)) = open_regular_single_link(path).await else {
         return false;
     };
+    verify_file_sha256(&mut file, normalized_expected).await
+}
+
+/// 对已通过常规单链接检查打开的文件句柄执行流式 SHA-256 核验。
+pub(crate) async fn verify_file_sha256(file: &mut tokio::fs::File, expected_hex: &str) -> bool {
+    let normalized_expected = expected_hex.trim();
+    if !is_valid_sha256_hex(normalized_expected) {
+        return false;
+    }
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];

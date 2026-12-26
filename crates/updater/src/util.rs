@@ -1,6 +1,7 @@
 //! 更新引擎公共基础工具：SemVer 2.0.0 单一真源解析比较、进度计算与原子持久化 JSON 落盘。
 
 use std::cmp::Ordering;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime};
@@ -8,6 +9,9 @@ use std::time::{Duration, SystemTime};
 use semver::Version;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
+
+/// SemVer 字符串最大字节上限（兼容预发布与构建号，防止超长 `+build` 触发 `ENAMETOOLONG`）。
+const MAX_SEMVER_LEN: usize = 128;
 
 /// 剥离首尾空白及可选单层 `v`/`V` 前缀。
 pub(crate) fn strip_v_prefix(raw: &str) -> &str {
@@ -18,9 +22,12 @@ pub(crate) fn strip_v_prefix(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// 按 SemVer 2.0.0 规范严格解析版本号（自动剥离可选前缀 `v` / `V`，拒绝前导零、正号与空构建号）。
+/// 按 SemVer 2.0.0 规范严格解析版本号（自动剥离可选前缀 `v` / `V`，限制长度并拒绝前导零、正号与空构建号）。
 pub(crate) fn parse_semver(raw: &str) -> Result<Version, String> {
     let clean = strip_v_prefix(raw);
+    if clean.len() > MAX_SEMVER_LEN {
+        return Err(format!("版本号过长（超出 {MAX_SEMVER_LEN} 字节上限）"));
+    }
     Version::parse(clean).map_err(|err| format!("无效版本号 `{raw}`: {err}"))
 }
 
@@ -36,8 +43,77 @@ pub fn is_same_version(a: &str, b: &str) -> bool {
     compare_semver(a, b).is_some_and(Ordering::is_eq)
 }
 
-/// 跨进程 `.tmp` 临时文件最小存活宽限期：仅清理修改时间早于该阈值的陈旧残片，防止误删活跃对端在途写入。
-const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// 跨进程临时文件最小存活宽限期：仅清理修改时间早于该阈值的陈旧残片，防止误删活跃对端在途写入。
+pub(crate) const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// 安全打开常规单链接文件的错误分类（防 symlink / hardlink / FIFO / TOCTOU）。
+#[derive(Debug)]
+pub(crate) enum RegularFileError {
+    NotFound,
+    Unsafe(String),
+    Io(String),
+}
+
+/// 以防软链、防硬链且校验 `lstat`/`fstat` 一致性的方式打开常规文件，返回文件句柄与元数据。
+pub(crate) async fn open_regular_single_link(
+    path: &Path,
+) -> Result<(tokio::fs::File, std::fs::Metadata), RegularFileError> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(RegularFileError::NotFound),
+        Err(err) => return Err(RegularFileError::Io(err.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(RegularFileError::Unsafe(
+            "目标路径不是常规文件（已拒绝软链或特殊文件）".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() > 1 {
+            return Err(RegularFileError::Unsafe(
+                "目标文件存在多个硬链接，已拒绝访问".into(),
+            ));
+        }
+    }
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(RegularFileError::NotFound),
+        Err(err) => return Err(RegularFileError::Io(err.to_string())),
+    };
+    let fd_meta = file
+        .metadata()
+        .await
+        .map_err(|err| RegularFileError::Io(err.to_string()))?;
+    if !fd_meta.is_file() {
+        return Err(RegularFileError::Unsafe(
+            "打开的句柄不是常规文件，已拒绝访问".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.nlink() > 1 || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+            return Err(RegularFileError::Unsafe(
+                "打开期间目标文件发生替换或存在硬链接，已拒绝访问".into(),
+            ));
+        }
+    }
+    Ok((file, fd_meta))
+}
+
+/// 判断给定 `Metadata` 的修改时间是否已超过 `max_age`。
+pub(crate) fn is_metadata_stale(
+    meta: &std::fs::Metadata,
+    now: SystemTime,
+    max_age: Duration,
+) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age >= max_age)
+}
 
 /// 计算下载进度百分比（`0..=100`）；未知总大小（`total == 0`）时返回 `None`，全程使用 `u128` 避免大数值溢出截断。
 pub fn download_progress_pct(downloaded: u64, total: u64) -> Option<u64> {
@@ -214,6 +290,10 @@ mod tests {
         assert!(!is_newer_version("1.2.3+build.1", "1.2.3+build.2").unwrap());
         assert!(!is_newer_version("1.2.3-rc.1+abc", "1.2.3-rc.1+def").unwrap());
         assert!(is_newer_version("1.2.3-rc.1+build.9", "1.2.3+build.1").unwrap());
+        let long_ver = format!("1.0.0+{}", "a".repeat(MAX_SEMVER_LEN));
+        assert!(parse_semver(&long_ver).is_err());
+        assert!(!is_same_version(&long_ver, "1.0.0"));
+        assert!(is_newer_version("0.9.0", &long_ver).is_err());
         assert_eq!(download_progress_pct(50, 0), None);
         assert_eq!(download_progress_pct(50, 200), Some(25));
         assert_eq!(download_progress_pct(300, 200), Some(100));
