@@ -12,6 +12,7 @@ import {
 } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
+import { usePrefs } from "../../state/prefs";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import {
   highlightDocumentLines,
@@ -97,21 +98,18 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     activeSearchLine,
     searchJumpKey,
   } = props;
+  const fontScalePref = usePrefs((s) => s.fontScale);
+  const canSelectLines = Boolean(sessionId && sourceLength > 0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
   useEffect(() => {
     setSelection(null);
-  }, [sessionId, filePath]);
-  useEffect(() => {
-    setSelection((prev) =>
-      !prev || (prev.startLine >= 1 && prev.endLine <= lines.length) ? prev : null,
-    );
-  }, [lines.length]);
+  }, [sessionId, filePath, lines]);
   const handleSelectLine = useCallback(
     (lineNo: number, shiftKey: boolean) => {
-      if (!sessionId || lineNo < 1 || lineNo > lines.length) return;
+      if (!canSelectLines || lineNo < 1 || lineNo > lines.length) return;
       setSelection((prev) => nextLineSelection(prev, filePath, lineNo, shiftKey));
     },
-    [sessionId, filePath, lines.length],
+    [canSelectLines, filePath, lines.length],
   );
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
@@ -155,8 +153,13 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       }
     };
     syncMetrics();
-    return observeElementResize(el, syncMetrics);
-  }, [filePath, lines.length]);
+    const raf = window.requestAnimationFrame(syncMetrics);
+    const stopResize = observeElementResize(el, syncMetrics);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      stopResize();
+    };
+  }, [filePath, lines.length, fontScalePref]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -315,7 +318,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         ref={lineRef}
         className={lineCls}
       >
-        {sessionId ? (
+        {canSelectLines ? (
           <button
             type="button"
             className={styles.lineNo}

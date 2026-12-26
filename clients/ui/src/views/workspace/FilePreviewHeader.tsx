@@ -1,6 +1,13 @@
 // 文件预览顶栏（从 FilePreview.tsx 拆出保持单文件精简）：克制单栏排版，核心切换留在顶栏，低频操作统一收进更多菜单。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -54,6 +61,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const { active = true } = props;
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const restoreMoreFocusRef = useRef(false);
   const closeMore = useCallback((restoreFocus = false) => {
     restoreMoreFocusRef.current = restoreFocus;
@@ -61,6 +69,31 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   }, []);
   const dismissMore = useCallback(() => closeMore(true), [closeMore]);
   useDismiss(moreRef, moreOpen, dismissMore);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const first = menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]:not(:disabled)');
+    first?.focus({ preventScroll: true });
+  }, [moreOpen]);
+
+  const handleMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const container = menuRef.current;
+    if (!container) return;
+    const items = Array.from(
+      container.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    const curIdx = items.findIndex((item) => item === document.activeElement);
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+    else if (e.key === "ArrowUp")
+      nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = items.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    items[nextIdx]?.focus({ preventScroll: true });
+  };
 
   useEffect(() => {
     if (!active && moreOpen) closeMore(false);
@@ -220,13 +253,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               sheetTitle="文件操作"
               onDismiss={dismissMore}
             >
-              <div role="menu" aria-label="文件操作">
+              <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
                 {canOpenEditor ? (
                   <MenuItem
                     icon="compose"
                     label="在 VS Code 中打开"
                     onClick={() => {
-                      closeMore(false);
+                      closeMore(true);
                       void openWorkspaceEditor(props.sessionId, props.filePath);
                     }}
                   />
@@ -235,7 +268,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                   icon="refresh"
                   label="刷新"
                   onClick={() => {
-                    closeMore(false);
+                    closeMore(true);
                     props.onRefresh();
                   }}
                 />
@@ -259,7 +292,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     icon="download"
                     label="下载原文件"
                     onClick={() => {
-                      closeMore(false);
+                      closeMore(true);
                       props.onDownload();
                     }}
                   />
@@ -269,7 +302,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     icon="copy"
                     label="复制全文"
                     onClick={() => {
-                      closeMore(false);
+                      closeMore(true);
                       copyText(props.displayedSource, "已复制文件内容");
                     }}
                   />

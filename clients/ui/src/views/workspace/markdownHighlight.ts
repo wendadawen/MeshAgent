@@ -4,6 +4,14 @@
 
 export const MD_SEARCH_HIGHLIGHT = "mesh-search";
 export const MD_SEARCH_ACTIVE_HIGHLIGHT = "mesh-search-active";
+
+/** 读取系统减弱动态偏好，供 Markdown / PDF 搜索滚动共享。 */
+export function prefersReducedMotion(): boolean {
+  return Boolean(
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+  );
+}
 const MAX_MATCHES = 5000;
 const BLOCK_SELECTOR =
   "p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, td, th, div, section, article";
@@ -316,7 +324,10 @@ export function applyMarkdownSearchHighlight(
     }
   }
   if (activeParent && (options?.scroll ?? true)) {
-    activeParent.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    activeParent.scrollIntoView?.({
+      block: "center",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
   }
 
   return { total, activeIndex: safeIndex, mode };

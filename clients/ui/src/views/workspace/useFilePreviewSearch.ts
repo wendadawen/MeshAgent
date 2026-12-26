@@ -158,9 +158,11 @@ export function useFilePreviewSearch(opts: {
           isNativeImeEvent(e) ||
           binary ||
           deleted ||
-          Array.from(document.querySelectorAll('[role="dialog"]')).some(
-            (el) => el !== rootRef.current,
-          )
+          Array.from(
+            document.querySelectorAll(
+              '[role="dialog"], [role="menu"], [role="listbox"], [data-mesh-popover]',
+            ),
+          ).some((el) => el !== rootRef.current)
         ) {
           return;
         }

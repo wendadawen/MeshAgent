@@ -24,11 +24,15 @@ export function fileName(path: string): string {
   return path.split(/[/\\]/).pop() || "download";
 }
 
-export function parseDelimited(text: string, sep: string): string[][] {
+export function parseDelimitedWithMeta(
+  text: string,
+  sep: string,
+): { rows: string[][]; truncated: boolean } {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
   let inQuotes = false;
+  let truncated = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (inQuotes) {
@@ -54,16 +58,23 @@ export function parseDelimited(text: string, sep: string): string[][] {
       if (row.some((c) => c.length > 0)) rows.push(row);
       row = [];
       cell = "";
-      if (rows.length >= 200) break;
+      if (rows.length >= 200) {
+        if (i + 1 < text.length && text.slice(i + 1).trim().length > 0) truncated = true;
+        break;
+      }
     } else {
       cell += ch;
     }
   }
-  if (cell.length > 0 || row.length > 0) {
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
     row.push(cell);
     rows.push(row);
   }
-  return rows;
+  return { rows, truncated };
+}
+
+export function parseDelimited(text: string, sep: string): string[][] {
+  return parseDelimitedWithMeta(text, sep).rows;
 }
 
 export function renderSyntaxNodes(
@@ -94,7 +105,14 @@ export function highlightDocumentLines(
   lang: string | null,
   sourceLength: number,
 ): SyntaxNode[][] | null {
-  if (!lang || lines.length === 0 || sourceLength > MAX_HIGHLIGHT_CHARS) return null;
+  if (
+    !lang ||
+    lines.length === 0 ||
+    sourceLength > MAX_HIGHLIGHT_CHARS ||
+    lines.some((line) => line.length > MAX_LINE_HIGHLIGHT_LEN)
+  ) {
+    return null;
+  }
   try {
     const tree = syntaxLowlight.highlight(lang, lines.join("\n"));
     const enhanced = enhanceSyntaxNodes(tree.children as SyntaxNode[], lang);

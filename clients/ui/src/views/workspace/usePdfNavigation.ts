@@ -3,7 +3,7 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { collectCrossNodeMatches } from "./markdownHighlight";
+import { collectCrossNodeMatches, prefersReducedMotion } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
 
 const MAX_OUTLINE_ITEMS = 200;
@@ -183,9 +183,10 @@ function applyTextLayerHighlights(
     if (hitCls) span.classList.remove(hitCls);
     if (activeCls) span.classList.remove(activeCls);
   });
-  if (!query.trim()) return;
+  const needle = query.trim().replace(/\s+/g, " ");
+  if (!needle) return;
   // 与跨页文本提取保持一致的 `" "` 节点拼接策略，确保跨 span 短语与同 span 多命中精确映射。
-  const matches = collectCrossNodeMatches(container, query, { separatorBetweenNodes: " " });
+  const matches = collectCrossNodeMatches(container, needle, { separatorBetweenNodes: " " });
   let activeSpan: HTMLElement | null = null;
   for (let i = 0; i < matches.length; i += 1) {
     const match = matches[i]!;
@@ -201,12 +202,9 @@ function applyTextLayerHighlights(
     }
   }
   if (activeSpan) {
-    const reduceMotion =
-      typeof window !== "undefined" &&
-      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     activeSpan.scrollIntoView?.({
       block: "center",
-      behavior: reduceMotion ? "auto" : "smooth",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
   }
 }
@@ -270,6 +268,7 @@ export function usePdfNavigation(opts: {
       return;
     }
     let cancelled = false;
+    const pageAtSearchStart = currentPageRef.current;
     const timer = window.setTimeout(() => {
       void (async () => {
         const hits: PdfSearchHit[] = [];
@@ -317,7 +316,7 @@ export function usePdfNavigation(opts: {
           setSearchHits(hits);
           setActiveHitIdx(0);
           const firstHit = hits[0];
-          if (firstHit) {
+          if (firstHit && currentPageRef.current === pageAtSearchStart) {
             outlineSeqRef.current += 1;
             onJumpPage(firstHit.page);
           }
@@ -349,17 +348,28 @@ export function usePdfNavigation(opts: {
     setSearchQuery("");
   }, []);
 
+  const inFullscreen = Boolean(
+    typeof document !== "undefined" &&
+    textLayerRef.current?.closest('[data-fullscreen-overlay="true"]'),
+  );
+
   useEffect(() => {
     if (!active || (!searchOpen && !outlineOpen)) return;
-    return registerBackHandler(() => {
-      if (searchOpen) {
-        closeSearch();
+    return registerBackHandler(
+      () => {
+        const host = textLayerRef.current?.closest('[data-fullscreen-overlay="true"]');
+        const dialogs = document.querySelectorAll('[role="dialog"]');
+        if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== host) return false;
+        if (searchOpen) {
+          closeSearch();
+          return true;
+        }
+        setOutlineOpen(false);
         return true;
-      }
-      setOutlineOpen(false);
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [active, searchOpen, outlineOpen, closeSearch]);
+      },
+      inFullscreen ? BACK_PRIORITY.modal + 1 : BACK_PRIORITY.overlay,
+    );
+  }, [active, searchOpen, outlineOpen, closeSearch, inFullscreen, textLayerRef]);
 
   const jumpToHit = useCallback(
     (nextIdx: number) => {
