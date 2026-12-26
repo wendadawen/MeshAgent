@@ -580,15 +580,19 @@ async fn bug960_rejects_dash_prefixed_or_control_char_model_and_effort() -> Test
             .await,
         Err(SessionError::InvalidInput(_))
     ));
+    for (effort, tier) in [
+        (Some("--injected-effort".into()), None),
+        (None, Some("200k\n--bad".into())),
+    ] {
+        assert!(matches!(
+            manager
+                .set_model(&ok.id, "custom-model-v2", effort, None, None, tier)
+                .await,
+            Err(SessionError::InvalidInput(_))
+        ));
+    }
     let updated = manager
-        .set_model(
-            &ok.id,
-            "custom-model-v2",
-            Some("--injected-effort".into()),
-            None,
-            None,
-            Some("200k\n--bad".into()),
-        )
+        .set_model(&ok.id, "custom-model-v2", None, None, None, None)
         .await?;
     assert_eq!((updated.effort, updated.context_tier), (None, None));
     manager.shutdown_all().await;
