@@ -69,11 +69,13 @@ pub enum Reply {
     },
     /// 向前翻页只发送事件与游标终止标记，不带实时状态或全量统计。
     SessionHistoryPage {
+        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         has_more: bool,
     },
     SessionDetail {
         session: Box<Session>,
+        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         /// 是否还有更早的历史事件可继续向前翻页。
         #[serde(default)]
@@ -97,6 +99,7 @@ pub enum Reply {
     },
     /// 单轮协作的只读受限事件快照分页结果。
     CollabTurnEvents {
+        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         #[serde(default)]
         has_more: bool,

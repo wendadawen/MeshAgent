@@ -10,6 +10,7 @@ mod collab;
 mod command;
 mod error;
 mod event;
+mod lossy_events;
 mod model;
 mod model_prefs;
 mod redact;
