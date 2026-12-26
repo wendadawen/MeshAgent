@@ -109,21 +109,20 @@ fn match_open_tag_uses_html5_attr_state_machine_for_unquoted_and_name_quotes() {
 
 #[test]
 fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch() {
-    assert!(
-        HTML_PREVIEW_CSP.contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:;")
-    );
-    assert!(HTML_PREVIEW_CSP.contains("style-src 'unsafe-inline' blob: data: https:;"));
-    assert!(HTML_PREVIEW_CSP.contains("font-src data: blob: https:;"));
-    assert!(HTML_PREVIEW_CSP.contains("img-src data: blob: https:;"));
-    assert!(HTML_PREVIEW_CSP.contains("media-src data: blob: https:;"));
+    assert!(HTML_PREVIEW_CSP.contains("script-src 'unsafe-inline';"));
+    assert!(!HTML_PREVIEW_CSP.contains("'unsafe-eval'"));
+    assert!(HTML_PREVIEW_CSP.contains("style-src 'unsafe-inline' blob: data:;"));
+    assert!(HTML_PREVIEW_CSP.contains("font-src data: blob:;"));
+    assert!(HTML_PREVIEW_CSP.contains("img-src data: blob:;"));
+    assert!(HTML_PREVIEW_CSP.contains("media-src data: blob:;"));
     assert!(HTML_PREVIEW_CSP.contains("connect-src data: blob:;"));
     let before_ancestors = HTML_PREVIEW_CSP
         .split("frame-ancestors")
         .next()
         .expect("frame-ancestors");
     assert!(
-        !before_ancestors.contains("http:"),
-        "资源指令禁止放行明文 http: 以防本地 SSRF"
+        !before_ancestors.contains("http:") && !before_ancestors.contains("https:"),
+        "资源指令禁止放行明文 http: 或通配 https: 以防外传与 SSRF"
     );
     assert!(HTML_PREVIEW_CSP.contains("worker-src blob:"));
     assert!(HTML_PREVIEW_CSP.contains("child-src 'none'"));
@@ -148,6 +147,9 @@ fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch(
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-local-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("isSameOriginAnchor"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains(r"\u200b-\u200f"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains(r#"if(e.isTrusted&&EXT.test(raw))"#));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("e.isTrusted"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("composedPath"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
@@ -179,6 +181,12 @@ fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
     assert_eq!(denied.status, 405);
     assert_eq!(denied.csp, Some(HTML_PREVIEW_CSP));
     assert_eq!(denied.body, b"Method Not Allowed");
+
+    // 小写 HTTP 方法必须拒绝（405）。
+    let lower_get = build_http_preview_response(&store, "get", &handle.url);
+    assert_eq!(lower_get.status, 405);
+    let lower_head = build_http_preview_response(&store, "head", &handle.url);
+    assert_eq!(lower_head.status, 405);
 
     let missing = build_http_preview_response(&store, "GET", "/deadbeef");
     assert_eq!(missing.status, 404);
@@ -266,4 +274,15 @@ fn evicts_true_lru_respects_total_bytes_cap_and_rejects_invalid_or_oversize() {
 
     let huge = "a".repeat(MAX_HTML_BYTES + 1);
     assert!(store.register(huge).is_err());
+
+    // 精确 10 MiB 文档在注入桥接脚本后超限也必须拒绝。
+    let exact_limit = "a".repeat(MAX_HTML_BYTES);
+    assert!(store.register(exact_limit).is_err());
+
+    // 前置 <!bogus> 伪注释必须跳过，桥接脚本须插在 <!DOCTYPE html> 之后。
+    let bogus = "<!bogus><!DOCTYPE html><html><head></head><body>ok</body></html>";
+    let injected_bogus = inject_preview_bridge(bogus);
+    let dt_pos = injected_bogus.find("<!DOCTYPE html>").expect("doctype");
+    let bridge_pos = injected_bogus.find(BRIDGE_MARKER).expect("bridge");
+    assert!(bridge_pos > dt_pos, "桥接脚本不得插在 <!DOCTYPE html> 之前");
 }

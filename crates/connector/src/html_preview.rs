@@ -14,15 +14,15 @@ use serde::Serialize;
 /// Tauri 自定义协议名（macOS/Linux 为 `meshpreview://localhost/<id>`，Windows/Android 为 `http://meshpreview.localhost/<id>`）。
 pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 
-/// 预览文档专用隔离安全策略：仅允许内联脚本/样式、HTTPS 外部静态资源与本地 `data:`/`blob:`，
-/// 移除明文 `http:` 封堵本地/内网 SSRF，并收紧 `connect-src` 为 `data: blob:` 阻断任意远端与内网外传
-/// （保留 `data: blob:` 仅用于单文件 HTML 报表内嵌资源解码与本地 Blob Worker 通信，不产生任何网络出站）；
+/// 预览文档专用隔离安全策略：仅允许内联脚本/样式与本地 `data:`/`blob:` 静态资源，
+/// 彻底移除 `'unsafe-eval'`、脚本侧 `blob:`/`data:` 以及全部外域通配 `https:`/`http:`，
+/// 阻断任意远端与内网外传/SSRF；`connect-src` 仅保留 `data: blob:` 供本地内嵌资源解码与 Blob Worker 通信（无网络出站）；
 /// 仍严格禁止子帧、表单、插件、`<base>` 改写与跨宿主嵌入；配合 `sandbox="allow-scripts"` 彻底隔离主窗口与本地文件权限。
 /// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
 #[cfg(not(debug_assertions))]
-const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https:; font-src data: blob: https:; media-src data: blob: https:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
 #[cfg(debug_assertions)]
-const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https:; font-src data: blob: https:; media-src data: blob: https:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
@@ -43,7 +43,8 @@ const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"var p=window.parent,raf=0,lastX=-1,lastY=-1;"##,
     r##"var EXT=/^https?:\/\//i;"##,
     r##"var BAD_LOCAL=/^(?:[a-z][a-z0-9+.-]*:|[/\\~])/i;"##,
-    r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f]/g,"").trim();}"##,
+    r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g,"").trim();}"##,
+    r##"function isSameOriginAnchor(raw){return raw.charAt(0)==="#"&&raw.indexOf("\n")<0&&raw.indexOf("\r")<0;}"##,
     r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;if(!d)return;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
     r##"function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}"##,
     r##"function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}"##,
@@ -55,7 +56,7 @@ const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}"##,
     r##"function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}"##,
     r##"function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}"##,
-    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
+    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(isSameOriginAnchor(raw))return;if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(e.isTrusted&&EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
     r##"window.addEventListener("click",interceptNav,true);"##,
     r##"window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);"##,
     r##"var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,
@@ -80,8 +81,8 @@ pub fn build_http_preview_response(
     method: &str,
     path_or_url: &str,
 ) -> HtmlPreviewResponse {
-    let is_get = method.eq_ignore_ascii_case("GET");
-    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let is_get = method == "GET";
+    let is_head = method == "HEAD";
     if !is_get && !is_head {
         return HtmlPreviewResponse {
             status: 405,
@@ -195,6 +196,14 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
             return bytes.len();
         }
         if !bytes[pos..].starts_with(b"<!--") {
+            // HTML5 将既非 `<!--` 也非 `<!doctype` 的 `<!...>` 视为 bogus comment，跳过以防破坏标准模式。
+            if bytes[pos..].starts_with(b"<!") && match_doctype(bytes, pos).is_none() {
+                if let Some(gt) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
+                    pos += 2 + gt + 1;
+                    continue;
+                }
+                return bytes.len();
+            }
             return pos;
         }
         let body = pos + 4;
@@ -350,7 +359,11 @@ impl HtmlPreviewStore {
         if html.len() > MAX_HTML_BYTES {
             return Err("HTML 预览内容超过安全大小上限".into());
         }
-        let bytes = Arc::new(inject_preview_bridge(&html).into_bytes());
+        let injected = inject_preview_bridge(&html).into_bytes();
+        if injected.len() > MAX_HTML_BYTES {
+            return Err("HTML 预览内容（含沙箱桥接脚本）超过安全大小上限".into());
+        }
+        let bytes = Arc::new(injected);
         let entry_len = bytes.len();
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut hasher = RandomState::new().build_hasher();
