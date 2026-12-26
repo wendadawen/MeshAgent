@@ -109,6 +109,7 @@ export function createMockHub(
   let saved: HubEntry[] = [];
   let links: LinkInfo[] = [];
   let externalMcps: ExternalMcpServer[] = [];
+  const pairingCodes = new Set<string>();
   let selfId: string | null = null;
   let firstCodeUsed = false;
   let settings: HubSettings = {
@@ -210,13 +211,21 @@ export function createMockHub(
         if (!link) throw mockError("unauthorized");
         return { type: "link", ...link };
       }
-      case "create_pairing_code":
+      case "create_pairing_code": {
         if (!self()) throw mockError("unauthorized");
+        const code = `ma1-${Math.random().toString(36).slice(2, 10)}`;
+        pairingCodes.add(code);
         return {
           type: "pairing_code",
-          code: `ma1-${Math.random().toString(36).slice(2, 10)}`,
+          code,
           expires_at: Math.floor(Date.now() / 1000) + 600,
         };
+      }
+      case "redeem_pairing_code": {
+        const code = command.code.trim();
+        if (!code || !pairingCodes.delete(code)) throw mockError("pairing_code_invalid");
+        return { type: "paired", token: `tok-${Math.random().toString(36).slice(2, 14)}` };
+      }
       case "revoke_link": {
         if (!self()) throw mockError("unauthorized");
         if (command.link_id === selfId) throw mockError("forbidden", "不能撤销当前正在使用的 Link");

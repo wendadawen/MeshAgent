@@ -1,5 +1,6 @@
 // 浏览器模拟桥的对话轮次执行器：处理流式回复、审批等待、插队与消息排队。
 
+import { sliceUtf16Safe } from "../lib/format";
 import type { Event, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
 import { PROVIDERS, turnDoneEvent } from "./mockData";
 
@@ -12,7 +13,7 @@ interface MockRun {
   turnId: string;
   stopped: boolean;
   resolve: ((answer: string | null) => void) | null;
-  promoted?: QueuedMessage;
+  promoted: QueuedMessage[];
 }
 
 interface MockRunnerDeps {
@@ -62,6 +63,7 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       resolve: null,
       snapshot: { ...need(sid) },
       waitMs: 0,
+      promoted: [],
     };
     runs.set(sid, run);
     patch(sid, { status: "running", unread: false });
@@ -124,16 +126,23 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
     );
     patch(sid, { status: "idle", context_used: used, unread: !run.stopped && !s?.parent_id });
     if (!s || s.archived) return;
-    const next = run.promoted ?? (run.stopped ? undefined : queues.get(sid)?.shift());
+    const promotedNext = run.promoted.shift();
+    if (run.promoted.length > 0) {
+      setQueue(sid, [...run.promoted, ...(queues.get(sid) ?? [])]);
+    }
+    const next = promotedNext ?? (run.stopped ? undefined : queues.get(sid)?.shift());
     if (!next) return;
-    if (!run.promoted) push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+    if (!promotedNext) push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
     startTurn(sid, next.text, next.images);
   }
 
   function startTurn(sid: string, text: string, images: ImageAttachment[]) {
     const s = find(sid);
-    if (s && !s.title)
-      patch(sid, { title: (text || images[0]?.name || "").replace(/\s+/g, " ").slice(0, 18) });
+    if (s && !s.title) {
+      patch(sid, {
+        title: sliceUtf16Safe((text || images[0]?.name || "").replace(/\s+/g, " "), 18),
+      });
+    }
     push(sid, { type: "user_message", text, images });
     void turn(sid, text);
   }

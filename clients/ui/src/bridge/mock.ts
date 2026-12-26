@@ -1,5 +1,6 @@
 // 浏览器模拟桥：按 Hub 语义模拟三家 Agent（Antigravity、Codex、Claude Code）的对话、排队、审批、提问与工作区交互。
 
+import { parseSafeHttpUrl, sliceUtf16Safe } from "../lib/format";
 import type {
   CollabChild,
   Command,
@@ -10,6 +11,7 @@ import type {
   Session,
 } from "../protocol";
 import {
+  localHostError,
   registerHostResume,
   type BridgeEvent,
   type ClientBridge,
@@ -162,7 +164,7 @@ export function createMockBridge(
             if (!matchEv && !metaText.toLowerCase().includes(q)) return null;
             const snippet =
               matchEv?.event.type === "user_message" || matchEv?.event.type === "text_delta"
-                ? matchEv.event.text.slice(0, 120)
+                ? sliceUtf16Safe(matchEv.event.text, 120)
                 : metaText.trim();
             return {
               session_id: s.id,
@@ -285,7 +287,7 @@ export function createMockBridge(
         setQueue(command.session_id, list);
         const run = runs.get(command.session_id);
         if (run) {
-          run.promoted = item;
+          run.promoted.push(item);
           stop(command.session_id);
           return { type: "message_accepted", queued: false, queue_id: null };
         }
@@ -362,21 +364,23 @@ export function createMockBridge(
         return { type: "session", ...cur };
       }
       case "set_session_permission":
-      case "rename_session":
+      case "rename_session": {
+        const s = need(command.session_id);
         patch(
-          command.session_id,
+          s.id,
           command.type === "rename_session"
             ? { title: command.title }
             : { permission: command.permission },
         );
-        return { type: "ok" };
+        return { type: "session", ...s };
+      }
       case "pin_session": {
-        const s = find(command.session_id);
-        if (s && !s.archived && !s.parent_id) {
+        const s = need(command.session_id);
+        if (!s.archived && !s.parent_id) {
           s.pinned_at = command.pinned ? (s.pinned_at ?? Date.now()) : null;
           push(s.id, { type: "session_updated", session: { ...s } });
         }
-        return { type: "ok" };
+        return { type: "session", ...s };
       }
       case "reorder_pinned_sessions": {
         const current = [...sessions.values()]
@@ -433,7 +437,7 @@ export function createMockBridge(
         if (command.archived !== s.archived) {
           if (command.archived) {
             const run = runs.get(s.id);
-            if (run) delete run.promoted;
+            if (run) run.promoted = [];
             stop(s.id);
           }
           patch(s.id, {
@@ -475,7 +479,7 @@ export function createMockBridge(
       case "wake_session":
       case "sleep_session": {
         const s = need(command.session_id);
-        if (s.archived && command.type === "wake_session") throw mockError("session_archived");
+        if (s.archived) throw mockError("session_archived");
         patch(s.id, { process_alive: command.type === "wake_session" });
         return { type: "session", ...s };
       }
@@ -543,7 +547,17 @@ export function createMockBridge(
     isIgnoringBatteryOptimizations: okTrue,
     requestIgnoreBatteryOptimizations: noop,
     requestCamera: okTrue,
-    openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
+    openExternal: async (url) => {
+      const parsed = parseSafeHttpUrl(url);
+      if (!parsed) {
+        throw localHostError(
+          "仅支持打开安全的 HTTP(S) 外部链接",
+          "无法打开外部链接",
+          "invalid_input",
+        );
+      }
+      window.open(parsed.href, "_blank", "noopener,noreferrer");
+    },
     getUpdateState: async () => ({ status: "idle", current: hub.server().version }),
     checkUpdate: async () => ({ status: "up_to_date", current: hub.server().version }),
     installUpdate: noop,

@@ -80,9 +80,11 @@ function win(): AndroidBridgeWindow {
   return window as AndroidBridgeWindow;
 }
 
-/** 当前宿主是否提供统一的 Android 原生 WebMessage 桥接通道。 */
+/** 当前宿主是否提供统一的 Android 原生 WebMessage 桥接通道；发现旧桥已消失时立即解绑清理在途请求。 */
 export function hasAndroidBridge(): boolean {
-  return typeof win().MeshAndroidBridge?.postMessage === "function";
+  const ok = typeof win().MeshAndroidBridge?.postMessage === "function";
+  if (!ok && attachedBridge) detachCurrentBridge();
+  return ok;
 }
 
 function rejectAllPending(detail: string): void {
@@ -253,9 +255,8 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
     if (!hasAndroidBridge()) return;
     if (connectedHubs.size === 0) {
       if (forceStop || lastNotice !== null) {
-        if (postBridgeNotice("stopKeepAlive")) {
-          lastNotice = null;
-        }
+        postBridgeNotice("stopKeepAlive");
+        lastNotice = null;
       }
       return;
     }
@@ -440,7 +441,7 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
       const detail = done.startsWith("err:") ? done.slice(4) : done || "保存文件失败";
       throw localHostError(detail, "保存文件失败");
     }
-    return done.slice(3) || input.fileName;
+    return done.slice(3).trim() || input.fileName;
   } catch (err) {
     postBridgeNotice("abortSaveFile", { token });
     throw err;

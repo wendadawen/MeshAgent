@@ -64,7 +64,12 @@ function wrapLocalHostError(err: unknown, fallbackMessage: string): LocalHostErr
   }
   if (typeof err === "object" && err !== null) {
     const rec = err as Record<string, unknown>;
-    if (rec.localHost === true && typeof rec.code === "string" && typeof rec.detail === "string") {
+    if (
+      rec.localHost === true &&
+      typeof rec.code === "string" &&
+      VALID_ERROR_CODES.has(rec.code) &&
+      typeof rec.detail === "string"
+    ) {
       return rec as unknown as LocalHostErrorPayload;
     }
     const rawCode =
@@ -106,11 +111,21 @@ async function saveDesktopFile(input: SaveFileInput): Promise<string> {
 }
 
 export function createTauriBridge(): ClientBridge {
-  let listenerReady: Promise<void> = Promise.resolve();
   const listeners = new Set<(event: BridgeEvent) => void>();
   let sharedUnlisten: (() => void) | null = null;
   let sharedListenPromise: Promise<void> | null = null;
+  let lastListenError: LocalHostErrorPayload | null = null;
   let listenGen = 0;
+  const awaitListenerReady = async (): Promise<void> => {
+    while (sharedListenPromise) {
+      const pending = sharedListenPromise;
+      await pending;
+      if (pending === sharedListenPromise) break;
+    }
+    if (lastListenError && listeners.size > 0 && !sharedUnlisten) {
+      throw lastListenError;
+    }
+  };
   const platform = detectHostPlatform();
   const isMobile = platform === "android" || platform === "ios";
   const keepAlive = createAndroidKeepAliveTracker();
@@ -145,6 +160,7 @@ export function createTauriBridge(): ClientBridge {
       return;
     }
     if (seq !== reconcileSeq) return;
+    initialKeepAliveReconciled = true;
     const snapshots = await Promise.all(
       hubs.map(async (entry): Promise<readonly [string, HubConnectionState, number] | null> => {
         const revBefore = hubStateRevs.get(entry.hubId) ?? 0;
@@ -211,11 +227,14 @@ export function createTauriBridge(): ClientBridge {
     removeHub: (hubId: string) =>
       dropHubKeepAlive(hubId, () => invoke("mesh_remove_hub", { hubId }), true),
     updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
-      invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
+      invokeLocal(
+        invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
+        "更新 Hub 网络配置失败",
+      ),
     async connect(hubId: string): Promise<void> {
       const op = bumpHubOp(hubId);
       bumpHubStateRev(hubId);
-      await listenerReady;
+      await awaitListenerReady();
       if (hubOps.get(hubId) !== op) return;
       await invoke("mesh_connect", { hubId });
     },
@@ -234,6 +253,7 @@ export function createTauriBridge(): ClientBridge {
       listeners.add(listener);
       if (!sharedListenPromise && !sharedUnlisten) {
         const gen = ++listenGen;
+        lastListenError = null;
         const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
           if (gen !== listenGen || listeners.size === 0) return;
           if (event.payload.kind === "stream_lagged") {
@@ -254,28 +274,27 @@ export function createTauriBridge(): ClientBridge {
           .then((unlistenFn) => {
             if (gen === listenGen && listeners.size > 0) {
               sharedUnlisten = unlistenFn;
+              sharedListenPromise = null;
+              lastListenError = null;
               if (!initialKeepAliveReconciled) {
-                initialKeepAliveReconciled = true;
                 void reconcileKeepAlive();
               }
             } else {
               if (gen === listenGen) {
                 sharedListenPromise = null;
-                listenerReady = Promise.resolve();
               }
               unlistenFn();
             }
           })
           .catch((err) => {
-            // 监听注册失败后复位 Promise 并上报错误，避免后续 connect() 卡死或产生 unhandled rejection。
+            // 监听注册失败时记录错误，阻断 connect/takePendingNotification/checkUpdate 静默放行并允许下次重试。
             if (gen === listenGen) {
               sharedListenPromise = null;
-              listenerReady = Promise.resolve();
+              lastListenError = wrapLocalHostError(err, "订阅客户端事件失败");
             }
             console.error("[MeshAgent] 桥接事件监听注册失败", err);
           });
         sharedListenPromise = ready;
-        listenerReady = ready;
       }
       let unsubscribed = false;
       return () => {
@@ -285,7 +304,7 @@ export function createTauriBridge(): ClientBridge {
         if (listeners.size === 0) {
           listenGen += 1;
           sharedListenPromise = null;
-          listenerReady = Promise.resolve();
+          lastListenError = null;
           const fn = sharedUnlisten;
           sharedUnlisten = null;
           fn?.();
@@ -301,13 +320,13 @@ export function createTauriBridge(): ClientBridge {
     startLocalHub: () =>
       isMobile
         ? Promise.reject(localHostError("移动端不支持启动本机 Hub", "无法启动本机 Hub"))
-        : invoke("mesh_start_local_hub"),
+        : invokeLocal(invoke("mesh_start_local_hub"), "无法启动本机 Hub"),
     notify: (title, body, target) =>
       isMobile
         ? Promise.resolve()
         : invoke("mesh_notify", target ? { title, body, target } : { title, body }),
     async takePendingNotification(): Promise<NotifyTarget | null> {
-      await listenerReady;
+      await awaitListenerReady();
       return invoke<NotifyTarget | null>("mesh_take_pending_notification");
     },
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
@@ -353,10 +372,8 @@ export function createTauriBridge(): ClientBridge {
             "invalid_input",
           );
         }
-        const opened = window.open(parsed.href, "_blank", "noopener,noreferrer");
-        if (!opened) {
-          throw localHostError("浏览器拦截了外部链接弹窗，请检查弹窗设置", "无法打开外部链接");
-        }
+        // HTML 规范要求带 noopener,noreferrer 的 window.open 成功时同样返回 null，不可据此误报被拦截。
+        window.open(parsed.href, "_blank", "noopener,noreferrer");
         return;
       }
       await invokeLocal(invoke("mesh_open_external", { url }), "无法打开外部链接");
@@ -369,7 +386,10 @@ export function createTauriBridge(): ClientBridge {
           openLocalPath: (path: string) =>
             invokeLocal(invoke("mesh_open_local_path", { path }), "无法打开本地路径"),
           openWorkspaceEditor: (hubId, sessionId, filePath) =>
-            invoke("mesh_open_workspace_editor", { hubId, sessionId, filePath }),
+            invokeLocal(
+              invoke("mesh_open_workspace_editor", { hubId, sessionId, filePath }),
+              "无法打开编辑器",
+            ),
           saveFile: saveDesktopFile,
         }),
     ...(hasAndroidBridge()
@@ -386,7 +406,7 @@ export function createTauriBridge(): ClientBridge {
     revokeHtmlPreview: (id: string) => invoke<void>("mesh_revoke_html_preview", { id }),
     getUpdateState: () => invokeLocal(invoke<UpdateState>("mesh_update_state"), "读取更新状态失败"),
     async checkUpdate(): Promise<UpdateState> {
-      await listenerReady;
+      await awaitListenerReady();
       return invokeLocal(invoke<UpdateState>("mesh_update_check"), "检查更新失败");
     },
     async installUpdate(): Promise<string | void> {

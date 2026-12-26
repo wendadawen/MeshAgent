@@ -112,7 +112,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         };
       case "workspace_read_file": {
         const content = SAMPLE_FILES[command.path];
-        if (content === undefined) throw mockError("not_found", command.path);
+        if (content === undefined) throw mockError("path_not_found", command.path);
         return {
           type: "workspace_file",
           path: command.path,
@@ -126,7 +126,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "workspace_read_file_chunk": {
         const content = SAMPLE_FILES[command.path];
-        if (content === undefined) throw mockError("not_found", command.path);
+        if (content === undefined) throw mockError("path_not_found", command.path);
         const size = utf8Len(content);
         if (command.offset !== 0 && command.offset !== size) throw mockError("invalid_input");
         return {
