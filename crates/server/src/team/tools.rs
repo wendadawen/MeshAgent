@@ -410,15 +410,22 @@ async fn handle_stop_child(
     args: &Value,
 ) -> Result<Value, String> {
     let child_id = required_str(args, "child_id")?;
-    coord
+    match coord
         .sessions
         .interrupt_owned_child(&parent.id, child_id)
         .await
-        .map_err(|err| err.to_string())?;
-    Ok(json!({
-        "status": "interrupt_requested",
-        "child_id": child_id,
-    }))
+    {
+        Ok(()) => Ok(json!({
+            "status": "interrupt_requested",
+            "child_id": child_id,
+        })),
+        // 子会话归属与归档校验已在 `interrupt_owned_child` 中先行完成，仅对已空闲态按幂等返回。
+        Err(SessionError::Idle) => Ok(json!({
+            "status": "idle",
+            "child_id": child_id,
+        })),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 async fn handle_decide_request(

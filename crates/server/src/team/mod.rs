@@ -38,7 +38,7 @@ const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const TITLE_PREVIEW_CHARS: usize = 32;
-const TEAM_MCP_INSTRUCTIONS: &str = "MeshAgent multi-model delegation tools. Prefer mesh_team_* over built-in subagents for parallel, independent, or multi-model subtasks so the user can monitor, approve, and stop child sessions in the UI. Call mesh_team_list_models first, spawn via mesh_team_spawn_child, and collect results with mesh_team_read_child.";
+const TEAM_MCP_INSTRUCTIONS: &str = "MeshAgent multi-model delegation tools. Prefer mesh_team_* over built-in subagents for parallel, independent, or multi-model subtasks so the user can monitor, approve, and stop child sessions in the UI. Call mesh_team_list_models first, spawn via mesh_team_spawn_child, and collect results with mesh_team_read_child. Children run in separate provider conversations, so specify writable paths inside cwd or a shared folder rather than parent-private scratch/brain directories.";
 
 pub(super) type QuestionKey = (String, String, i64);
 

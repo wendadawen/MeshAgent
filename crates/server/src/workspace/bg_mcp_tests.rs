@@ -7,11 +7,13 @@ use uuid::Uuid;
 fn safe_bg_tool_whitelist_never_auto_approves_shell_run() {
     assert!(is_safe_bg_tool("mesh_bg_list"));
     assert!(is_safe_bg_tool("mcp__mesh_bg__mesh_bg_timer"));
+    assert!(is_safe_bg_tool("mcp_mesh_bg_mesh_bg_list"));
     assert!(is_safe_bg_tool("mesh_bg:mesh_bg_logs"));
     assert!(is_safe_bg_tool("mesh_bg.mesh_bg_list"));
     assert!(is_safe_bg_tool("mesh_bg/mesh_bg_stop"));
     assert!(!is_safe_bg_tool("mesh_bg_run"));
     assert!(!is_safe_bg_tool("mcp__mesh_bg__mesh_bg_run"));
+    assert!(!is_safe_bg_tool("mcp_mesh_bg_mesh_bg_run"));
     assert!(!is_safe_bg_tool("mesh_bg.mesh_bg_run"));
 }
 

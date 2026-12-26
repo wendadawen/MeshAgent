@@ -16,8 +16,7 @@ const HEADER_MAIN: &str = "You are running inside MeshAgent (synced across deskt
 const HEADER_CHILD: &str = "You are a MeshAgent child session delegated by a parent session. Focus on the assigned task and return a clear, concise summary.";
 const RULE_TEAM: &str = "- Subtasks: prefer mesh_team (mesh_team_list_models -> mesh_team_spawn_child) for parallel, independent, or multi-model work so the user can monitor, approve, and stop child sessions in the UI; use built-in subagents only for quick local lookups or when no delegated models are available.";
 const RULE_BG: &str = "- Background work: use mesh_bg_run for long builds, tests, or dev servers, and mesh_bg_timer for delayed checks instead of shell sleep.";
-const RULE_BROWSER: &str =
-    "- Web debugging: use the browser MCP so pages stay visible in the user's Web panel.";
+const RULE_BROWSER: &str = "- Web debugging: use browser MCP (shown in Web panel; http(s) only, no file://; omit screenshot path or keep in cwd).";
 const RULE_MOBILE: &str = "- Mobile-friendly updates: keep progress concise; for decisions or approvals, lead with a recommendation and short options.";
 
 fn has_mcp(servers: &[ExternalMcpServer], name: &str) -> bool {
@@ -103,6 +102,8 @@ mod tests {
         assert!(full.contains("mesh_team_spawn_child"));
         assert!(full.contains("mesh_bg_run"));
         assert!(full.contains("browser MCP"));
+        assert!(full.contains("no file://"));
+        assert!(full.contains("screenshot"));
         assert!(full.contains("Mobile-friendly updates"));
 
         let no_team = build_system_prompt(&dummy_session(None), &[mcp(BG_MCP_NAME)]);
@@ -126,7 +127,7 @@ mod tests {
     #[test]
     fn system_prompt_stays_within_byte_budget() {
         // 实测上限护栏：防止后续迭代静默往系统提示词塞入长文本吃光上下文窗口。
-        // 当前主会话全挂载实测 701 字节，子会话全挂载实测 328 字节，仅留极少紧凑余量。
+        // 当前主会话全挂载实测 733 字节，子会话全挂载实测 381 字节，严守既有预算不放宽。
         const MAIN_FULL_PROMPT_BYTE_BUDGET: usize = 768;
         const CHILD_FULL_PROMPT_BYTE_BUDGET: usize = 384;
 

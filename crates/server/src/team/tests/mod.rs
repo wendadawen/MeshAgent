@@ -463,7 +463,7 @@ async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result
         "报错应明确提示子会话忙: {busy_err}"
     );
 
-    // 停止子会话不归档，且打断回执不触发父会话自动继续。
+    // 停止子会话不归档，再次对已空闲子会话调用保持幂等成功，且打断回执不触发父会话自动继续。
     let stopped = h
         .call_json(
             &parent.id,
@@ -473,6 +473,15 @@ async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result
         .await?;
     assert_eq!(stopped["status"], "interrupt_requested");
     wait_turn_done(&mut rx, &child_id, true).await?;
+    let idle_stop = h
+        .call_json(
+            &parent.id,
+            "mesh_team_stop_child",
+            &json!({ "child_id": child_id }),
+        )
+        .await?;
+    assert_eq!(idle_stop["status"], "idle");
+    assert_eq!(idle_stop["child_id"], child_id);
     let after_stop = h.manager.get_session(&child_id).await.map_err(err)?;
     assert!(!after_stop.archived, "mesh_team_stop_child 不得归档子会话");
     let sys_turns =

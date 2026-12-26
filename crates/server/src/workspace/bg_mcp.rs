@@ -32,6 +32,7 @@ pub fn is_safe_bg_tool(tool_name: &str) -> bool {
     let low = tool_name.trim().to_ascii_lowercase();
     let short = low
         .strip_prefix("mcp__mesh_bg__")
+        .or_else(|| low.strip_prefix("mcp_mesh_bg_"))
         .or_else(|| low.strip_prefix("mesh_bg:"))
         .or_else(|| low.strip_prefix("mesh_bg/"))
         .or_else(|| low.strip_prefix("mesh_bg."))

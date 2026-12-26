@@ -28,16 +28,17 @@ pub(super) fn is_builtin_team_tool(
     if session.archived || session.parent_id.is_some() || !delegation_enabled {
         return false;
     }
-    let trimmed = raw_tool_name.trim();
-    if trimmed.is_empty() {
+    let low = raw_tool_name.trim().to_ascii_lowercase();
+    if low.is_empty() {
         return false;
     }
-    let candidate = trimmed
+    let candidate = low
         .strip_prefix(&format!("mcp__{TEAM_MCP_NAME}__"))
-        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}:")))
-        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}/")))
-        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}.")))
-        .unwrap_or(trimmed);
+        .or_else(|| low.strip_prefix(&format!("mcp_{TEAM_MCP_NAME}_")))
+        .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}:")))
+        .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}/")))
+        .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}.")))
+        .unwrap_or(&low);
     TEAM_TOOL_NAMES.contains(&candidate)
 }
 
@@ -74,7 +75,7 @@ pub(super) fn tool_definitions() -> Value {
                 "properties": {
                     "provider": { "type": "string", "description": "Authorized provider id (e.g. codex, claude, agy)." },
                     "model": { "type": "string", "description": "Authorized model id from mesh_team_list_models." },
-                    "task": { "type": "string", "description": "Complete task context and goal for the child session." },
+                    "task": { "type": "string", "description": "Complete task context and goal for the child session. Specify any files the child must write inside cwd or an explicit shared directory—never inside the parent's private conversation/brain directory." },
                     "title": { "type": "string", "description": "Short collaboration title (optional)." },
                     "cwd": { "type": "string", "description": "Working directory override (optional, defaults to parent cwd)." },
                     "effort": { "type": "string", "description": "Reasoning effort (optional, validated against model capabilities)." },
@@ -117,7 +118,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_stop_child",
-            "description": "Interrupt the running turn of a direct child session without archiving it.",
+            "description": "Interrupt the running turn of a direct child session without archiving it (idempotent if already idle).",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],
@@ -152,13 +153,76 @@ mod tests {
     #[test]
     fn spawn_child_tool_description_guides_managed_subtasks() {
         let defs = tool_definitions();
-        let spawn = defs
+        let spawn_def = defs
             .as_array()
-            .and_then(|arr| arr.iter().find(|v| v["name"] == "mesh_team_spawn_child"))
+            .and_then(|arr| arr.iter().find(|v| v["name"] == "mesh_team_spawn_child"));
+        let spawn = spawn_def
             .and_then(|v| v["description"].as_str())
             .unwrap_or("");
         assert!(spawn.contains("mesh_team_list_models"));
         assert!(spawn.contains("built-in subagents"));
+        let task_desc = spawn_def
+            .and_then(|v| v["inputSchema"]["properties"]["task"]["description"].as_str())
+            .unwrap_or("");
+        assert!(task_desc.contains("cwd"));
+        assert!(task_desc.contains("private conversation/brain"));
+        let stop_desc = defs
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| v["name"] == "mesh_team_stop_child"))
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(stop_desc.contains("idempotent"));
+    }
+
+    #[test]
+    fn builtin_team_tool_matches_single_and_double_underscore_prefixes() {
+        let mut session = super::Session {
+            id: "s-parent".into(),
+            title: String::new(),
+            provider: mesh_protocol::ProviderKind::Agy,
+            model: "m".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: None,
+            status: mesh_protocol::SessionStatus::Idle,
+            permission: mesh_protocol::PermissionMode::Ask,
+            external_id: None,
+            agent_models: Default::default(),
+            context_used: None,
+            context_limit: 0,
+            auto_compact_threshold: None,
+            process_alive: false,
+            pending_summary: None,
+            unread: false,
+            pinned_at: None,
+            archived: false,
+            parent_id: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(super::is_builtin_team_tool(
+            &session,
+            "mcp_mesh_team_mesh_team_list_models",
+            true
+        ));
+        assert!(super::is_builtin_team_tool(
+            &session,
+            "MCP__MESH_TEAM__MESH_TEAM_SPAWN_CHILD",
+            true
+        ));
+        assert!(!super::is_builtin_team_tool(
+            &session,
+            "mcp_mesh_team_unknown",
+            true
+        ));
+        session.parent_id = Some("root".into());
+        assert!(!super::is_builtin_team_tool(
+            &session,
+            "mcp_mesh_team_mesh_team_list_models",
+            true
+        ));
     }
 
     #[test]
