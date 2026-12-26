@@ -50,6 +50,8 @@ pub trait Channel: Send + Sync {
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError>;
     /// 主动关闭通道。
     async fn close(&self) -> Result<(), TransportError>;
+    /// 同步标记通道失效并唤醒并发等待者（用于异步取消 `Drop` 路径立即打断阻塞中的 `recv`）。
+    fn close_now(&self) {}
     /// 返回对端可读地址，便于日志排查。
     fn peer_label(&self) -> String;
     /// 鉴权完成后解除握手期小流量读限额，允许传输大文件与实况画面帧；中继链路须待对端放行确认。

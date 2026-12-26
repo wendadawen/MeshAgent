@@ -78,10 +78,29 @@ impl<S: AsyncRead + Unpin> AsyncRead for LimitedStream<S> {
             return Pin::new(&mut self.inner).poll_read(cx, buf);
         }
         if remaining == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "握手或鉴权前读取字节数超出安全上限",
-            )));
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            // 限额耗尽时先探测 1 字节，避免恰好读满后正常 EOF 误报超限。
+            let mut probe_byte = [0u8; 1];
+            let mut probe = ReadBuf::new(&mut probe_byte);
+            return match Pin::new(&mut self.inner).poll_read(cx, &mut probe) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    if probe.filled().is_empty() {
+                        Poll::Ready(Ok(()))
+                    } else if self.budget.load(Ordering::Acquire) == usize::MAX {
+                        buf.put_slice(probe.filled());
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "握手或鉴权前读取字节数超出安全上限",
+                        )))
+                    }
+                }
+            };
         }
         let max_take = buf.remaining().min(remaining);
         let slice = buf.initialize_unfilled_to(max_take);
@@ -126,5 +145,54 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn limited_stream_allows_exact_limit_eof_and_rejects_extra_byte() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (mut limited, _budget) = LimitedStream::new(reader, 8);
+        writer.write_all(b"12345678").await.expect("write exact");
+        drop(writer);
+        let mut out = Vec::new();
+        limited
+            .read_to_end(&mut out)
+            .await
+            .expect("恰好读满限额后的正常 EOF 不应报错");
+        assert_eq!(out, b"12345678");
+
+        let (mut writer2, reader2) = tokio::io::duplex(64);
+        let (mut limited2, _budget2) = LimitedStream::new(reader2, 8);
+        writer2.write_all(b"123456789").await.expect("write over");
+        drop(writer2);
+        let mut out2 = Vec::new();
+        let err = limited2
+            .read_to_end(&mut out2)
+            .await
+            .expect_err("超出限额 1 字节必须报错");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn limited_stream_returns_probed_byte_after_concurrent_unlock() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (mut limited, budget) = LimitedStream::new(reader, 4);
+        writer.write_all(b"abcd").await.expect("write 4");
+        let mut first = [0u8; 4];
+        limited.read_exact(&mut first).await.expect("read exact");
+        assert_eq!(&first, b"abcd");
+
+        // 限额归零后模拟并发解锁再读，确认不丢字节也不误报错。
+        budget.store(usize::MAX, Ordering::Release);
+        writer.write_all(b"ef").await.expect("write more");
+        drop(writer);
+        let mut rest = Vec::new();
+        limited.read_to_end(&mut rest).await.expect("unlock read");
+        assert_eq!(rest, b"ef");
     }
 }

@@ -46,6 +46,44 @@ struct UnlockRequest {
     ack: oneshot::Sender<bool>,
 }
 
+/// 单飞管理在途大帧放行回执：同一 `conn_id` 并发请求合并等待同一回执，避免伪报拒绝。
+#[derive(Default)]
+struct PendingUnlocks {
+    waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
+}
+
+impl PendingUnlocks {
+    /// 返回 `true` 表示需要向中继发送新的 `unlock` 指令；`false` 表示已合并或已拒绝。
+    fn register(&mut self, conn_id: &str, ack: oneshot::Sender<bool>) -> bool {
+        if ack.is_closed() {
+            return false;
+        }
+        // 清除已超时或取消的等待者，避免未返回回执的中继耗尽名额。
+        self.waiters.retain(|_, list| {
+            list.retain(|w| !w.is_closed());
+            !list.is_empty()
+        });
+        if let Some(list) = self.waiters.get_mut(conn_id) {
+            list.push(ack);
+            return false;
+        }
+        if self.waiters.len() >= MAX_PENDING_UNLOCKS {
+            let _ = ack.send(false);
+            return false;
+        }
+        self.waiters.insert(conn_id.to_owned(), vec![ack]);
+        true
+    }
+
+    fn resolve(&mut self, conn_id: &str, ok: bool) {
+        if let Some(list) = self.waiters.remove(conn_id) {
+            for ack in list {
+                let _ = ack.send(ok);
+            }
+        }
+    }
+}
+
 /// Hub 侧 WSS 中继监听器（主动维持 `/hub` 控制通道并按通知建桥完成 Noise XX 握手）。
 pub struct WssListener {
     display_addr: String,
@@ -147,7 +185,7 @@ async fn hub_control_loop(
                 let (unlock_tx, mut unlock_rx) =
                     mpsc::channel::<UnlockRequest>(UNLOCK_QUEUE_CAPACITY);
                 unlock_slot_tx.send_replace(Some(unlock_tx));
-                let mut pending = HashMap::<String, oneshot::Sender<bool>>::new();
+                let mut pending = PendingUnlocks::default();
                 loop {
                     tokio::select! {
                         _ = tx.closed() => return,
@@ -157,16 +195,9 @@ async fn hub_control_loop(
                             break;
                         }
                         Some(UnlockRequest { conn_id, ack }) = unlock_rx.recv() => {
-                            if ack.is_closed() {
+                            if !pending.register(&conn_id, ack) {
                                 continue;
                             }
-                            // 清除已超时或取消的等待者，避免未返回回执的中继耗尽名额。
-                            pending.retain(|_, waiter| !waiter.is_closed());
-                            if pending.len() >= MAX_PENDING_UNLOCKS || pending.contains_key(&conn_id) {
-                                let _ = ack.send(false);
-                                continue;
-                            }
-                            pending.insert(conn_id.clone(), ack);
                             let Ok(text) = serde_json::to_string(&HubCommand::Unlock { conn_id }) else {
                                 break;
                             };
@@ -190,9 +221,7 @@ async fn hub_control_loop(
                             match msg {
                                 Message::Text(text) => match serde_json::from_str::<RelayControlNotice>(&text) {
                                     Ok(RelayControlNotice::UnlockAck { conn_id, ok }) => {
-                                        if let Some(ack) = pending.remove(&conn_id) {
-                                            let _ = ack.send(ok);
-                                        }
+                                        pending.resolve(&conn_id, ok);
                                     }
                                     Ok(RelayControlNotice::Accept { conn_id }) => {
                                         if !is_valid_conn_id(&conn_id) {
@@ -391,5 +420,22 @@ mod tests {
             request_unlock(slot_rx, "通道已断".into()).await,
             Err(TransportError::Io(_))
         ));
+    }
+
+    #[test]
+    fn pending_unlocks_coalesces_concurrent_requests_for_same_conn() {
+        let mut pending = PendingUnlocks::default();
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        assert!(pending.register("cid-same", tx1), "首次请求应触发外发");
+        assert!(
+            !pending.register("cid-same", tx2),
+            "同连接并发请求应单飞合并，不得重复外发或立即失败"
+        );
+        assert!(rx2.try_recv().is_err(), "合并等待者不应被提前伪报拒绝");
+
+        pending.resolve("cid-same", true);
+        assert_eq!(rx1.try_recv(), Ok(true));
+        assert_eq!(rx2.try_recv(), Ok(true));
     }
 }

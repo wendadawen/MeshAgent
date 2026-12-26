@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "full")]
 pub use net::jitter_backoff;
-pub use net::{normalize_ip, percent_decode, unmap_ipv4};
+pub use net::{MAX_RELAY_ID_LEN, is_valid_relay_id, normalize_ip, percent_decode, unmap_ipv4};
 pub use stream::{LimitedStream, accept_tcp, configure_tcp_keepalive};
 pub use ws_frame::{
     MAX_WS_FRAME_BYTES, WS_WRITE_TIMEOUT, control_ws_config, send_fragmented, ws_config,

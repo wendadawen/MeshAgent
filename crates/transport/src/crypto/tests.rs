@@ -236,7 +236,7 @@ async fn seal_failure_poisons_and_closes_inner_channel() {
         .await
         .expect_err("nonce 耗尽必须失败");
     assert!(matches!(err, TransportError::Closed));
-    assert!(server.poisoned.load(Ordering::Acquire));
+    assert!(server.is_poisoned());
     assert!(s_closed.load(Ordering::Acquire));
 }
 
@@ -418,10 +418,7 @@ async fn recv_is_cancel_safe_across_offloaded_zstd_frames_and_poisons_on_corrupt
         matches!(err_res, Err(TransportError::Codec(_))),
         "损坏大 Zstd 帧在取消接续后必须报错，实际: {err_res:?}"
     );
-    assert!(
-        s2.poisoned.load(Ordering::Acquire),
-        "损坏帧解码失败必须置毒"
-    );
+    assert!(s2.is_poisoned(), "损坏帧解码失败必须置毒");
     assert!(
         s2_closed.load(Ordering::Acquire),
         "损坏帧解码失败必须关闭底层通道"

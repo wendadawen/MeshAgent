@@ -4,10 +4,13 @@
 //! - 支持大帧自动分片（单帧上限 32 MiB），每片含结束标记并受 AEAD 完整性保护；预认证期同时收紧密文长度上限。
 //! - 发送与接收使用独立 nonce 与独立门控锁；任一异常或发送取消均永久置毒并关闭底层通道，杜绝 nonce 失步或回绕。
 
+mod dh;
 mod handshake;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_unlock;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +19,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
-use snow::resolvers::{CryptoResolver, DefaultResolver};
-use snow::types::{Cipher, Dh, Hash, Random};
-use snow::{Builder, HandshakeState, StatelessTransportState};
-use tokio::sync::Mutex;
+use snow::{HandshakeState, StatelessTransportState};
+use tokio::sync::{Mutex, watch};
 use zeroize::Zeroizing;
 
 use crate::codec::{
@@ -29,6 +29,7 @@ use crate::codec::{
 };
 use crate::traits::{Channel, TransportError};
 
+use dh::{curve25519_dh, noise_builder};
 pub(crate) use handshake::{
     handshake_pinned_initiator, handshake_responder, require_pinned_pub_key,
 };
@@ -55,79 +56,6 @@ const fn cipher_limits(max_plain_bytes: usize) -> (usize, usize, usize) {
     let max_chunks = if max_chunks == 0 { 1 } else { max_chunks };
     let max_cipher = max_sealed_plain.saturating_add(max_chunks.saturating_mul(CHUNK_OVERHEAD));
     (max_sealed_plain, max_chunks, max_cipher)
-}
-
-/// 严格 DH 包装器：依据 RFC 7748 §6.1 以无分支按位或累计拒绝全零共享密钥（拦截所有 12 个 Curve25519 低阶点）。
-struct StrictDh {
-    inner: Box<dyn Dh>,
-}
-
-impl Dh for StrictDh {
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-    fn pub_len(&self) -> usize {
-        self.inner.pub_len()
-    }
-    fn priv_len(&self) -> usize {
-        self.inner.priv_len()
-    }
-    fn set(&mut self, privkey: &[u8]) {
-        self.inner.set(privkey);
-    }
-    fn generate(&mut self, rng: &mut dyn Random) {
-        self.inner.generate(rng);
-    }
-    fn pubkey(&self) -> &[u8] {
-        self.inner.pubkey()
-    }
-    fn privkey(&self) -> &[u8] {
-        self.inner.privkey()
-    }
-    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
-        self.inner.dh(pubkey, out)?;
-        let len = self.inner.pub_len().min(out.len());
-        let acc = out[..len].iter().fold(0u8, |a, &b| a | b);
-        if acc == 0 {
-            return Err(snow::Error::Dh);
-        }
-        Ok(())
-    }
-}
-
-struct StrictCryptoResolver;
-
-impl CryptoResolver for StrictCryptoResolver {
-    fn resolve_rng(&self) -> Option<Box<dyn Random>> {
-        DefaultResolver.resolve_rng()
-    }
-    fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
-        DefaultResolver
-            .resolve_dh(choice)
-            .map(|inner| Box::new(StrictDh { inner }) as Box<dyn Dh>)
-    }
-    fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
-        DefaultResolver.resolve_hash(choice)
-    }
-    fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
-        DefaultResolver.resolve_cipher(choice)
-    }
-}
-
-fn noise_builder() -> Result<Builder<'static>, TransportError> {
-    let params: NoiseParams = NOISE_PATTERN
-        .parse()
-        .map_err(|e| TransportError::Codec(format!("解析 Noise 参数失败: {e}")))?;
-    Ok(Builder::with_resolver(
-        params,
-        Box::new(StrictCryptoResolver),
-    ))
-}
-
-fn curve25519_dh() -> Result<Box<dyn Dh>, TransportError> {
-    StrictCryptoResolver
-        .resolve_dh(&DHChoice::Curve25519)
-        .ok_or_else(|| TransportError::Codec("缺少 Curve25519 算法实现".into()))
 }
 
 fn decode_key32(encoded: &str, label: &str) -> Result<Vec<u8>, TransportError> {
@@ -429,8 +357,9 @@ pub(crate) struct EncryptedChannel {
     compressor: Arc<Mutex<FrameCompressor>>,
     send_gate: Mutex<u64>,
     recv_gate: Mutex<RecvGateState>,
+    unlock_gate: Mutex<()>,
     large_frames_unlocked: AtomicBool,
-    poisoned: AtomicBool,
+    poisoned_tx: watch::Sender<bool>,
 }
 
 impl EncryptedChannel {
@@ -448,27 +377,40 @@ impl EncryptedChannel {
             compressor: Arc::new(Mutex::new(FrameCompressor::new())),
             send_gate: Mutex::new(0),
             recv_gate: Mutex::new(RecvGateState::new()),
+            unlock_gate: Mutex::new(()),
             large_frames_unlocked: AtomicBool::new(large_frames_unlocked),
-            poisoned: AtomicBool::new(false),
+            poisoned_tx: watch::Sender::new(false),
         })
     }
 
+    fn is_poisoned(&self) -> bool {
+        *self.poisoned_tx.borrow()
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned_tx.send_replace(true);
+        self.inner.close_now();
+    }
+
     async fn poison_and_close<T>(&self, err: TransportError) -> Result<T, TransportError> {
-        self.poisoned.store(true, Ordering::Release);
+        self.poisoned_tx.send_replace(true);
         let _ = self.inner.close().await;
+        self.inner.close_now();
         Err(err)
     }
 }
 
 struct PoisonOnDrop<'a> {
-    flag: &'a AtomicBool,
+    poisoned_tx: &'a watch::Sender<bool>,
+    inner: &'a dyn Channel,
     armed: bool,
 }
 
 impl Drop for PoisonOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.flag.store(true, Ordering::Release);
+            self.poisoned_tx.send_replace(true);
+            self.inner.close_now();
         }
     }
 }
@@ -476,17 +418,18 @@ impl Drop for PoisonOnDrop<'_> {
 #[async_trait]
 impl Channel for EncryptedChannel {
     async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
         // 在拿锁、加密与置毒前先校验上限并完成 Zstd 压缩，避免阻塞发送门控锁或误伤健康会话。
         let encoded = encode_frame_async(&self.compressor, payload, MAX_FRAME_BYTES).await?;
         let mut send_nonce = self.send_gate.lock().await;
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
         let mut poison = PoisonOnDrop {
-            flag: &self.poisoned,
+            poisoned_tx: &self.poisoned_tx,
+            inner: &*self.inner,
             armed: true,
         };
         let (sealed, next_nonce) = match self.cipher.seal_frame(&encoded, *send_nonce) {
@@ -502,11 +445,12 @@ impl Channel for EncryptedChannel {
     }
 
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-        if self.poisoned.load(Ordering::Acquire) {
+        let mut poisoned_rx = self.poisoned_tx.subscribe();
+        if *poisoned_rx.borrow() {
             return Err(TransportError::Closed);
         }
         let mut gate = self.recv_gate.lock().await;
-        if self.poisoned.load(Ordering::Acquire) {
+        if *poisoned_rx.borrow() {
             return Err(TransportError::Closed);
         }
         if let Some(decoded) = gate.finish_pending().await {
@@ -515,10 +459,18 @@ impl Channel for EncryptedChannel {
                 Err(err) => self.poison_and_close(err).await,
             };
         }
-        let (decrypted, limit) = match self.inner.recv().await {
+        let recv_res = tokio::select! {
+            biased;
+            _ = poisoned_rx.changed() => {
+                let _ = self.inner.close().await;
+                return Err(TransportError::Closed);
+            }
+            res = self.inner.recv() => res,
+        };
+        let (decrypted, limit) = match recv_res {
             Ok(None) => return Ok(None),
             Ok(Some(bytes)) => {
-                if self.poisoned.load(Ordering::Acquire) {
+                if self.is_poisoned() {
                     return self.poison_and_close(TransportError::Closed).await;
                 }
                 let limit = if self.large_frames_unlocked.load(Ordering::Acquire) {
@@ -558,8 +510,12 @@ impl Channel for EncryptedChannel {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
-        self.poisoned.store(true, Ordering::Release);
+        self.poisoned_tx.send_replace(true);
         self.inner.close().await
+    }
+
+    fn close_now(&self) {
+        self.mark_poisoned();
     }
 
     fn peer_label(&self) -> String {
@@ -567,7 +523,23 @@ impl Channel for EncryptedChannel {
     }
 
     async fn unlock_large_frames(&self) -> Result<(), TransportError> {
+        if self.is_poisoned() {
+            return Err(TransportError::Closed);
+        }
+        if self.large_frames_unlocked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.unlock_gate.lock().await;
+        if self.is_poisoned() {
+            return Err(TransportError::Closed);
+        }
+        if self.large_frames_unlocked.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.inner.unlock_large_frames().await?;
+        if self.is_poisoned() {
+            return Err(TransportError::Closed);
+        }
         self.large_frames_unlocked.store(true, Ordering::Release);
         Ok(())
     }

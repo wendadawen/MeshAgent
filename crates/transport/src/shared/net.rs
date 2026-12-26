@@ -11,6 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "full")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub const MAX_RELAY_ID_LEN: usize = 128;
+
+/// 校验中继节点/连接编号：长度在 `1..=128` 字节且全部为 ASCII 可见字符。
+pub fn is_valid_relay_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_RELAY_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// 将 IPv4-mapped IPv6 地址还原为纯 IPv4，其余地址保持不变。
 pub fn unmap_ipv4(ip: IpAddr) -> IpAddr {
     match ip {
@@ -118,6 +125,17 @@ mod tests {
         assert_eq!(percent_decode("hub%2D1%20test"), "hub-1 test");
         assert_eq!(percent_decode("%74oken"), "token");
         assert_eq!(percent_decode("bad%ZZ%2"), "bad%ZZ%2");
+    }
+
+    #[test]
+    fn relay_id_validation_enforces_length_and_ascii_graphic() {
+        assert!(is_valid_relay_id("hub-1"));
+        assert!(is_valid_relay_id(&"a".repeat(MAX_RELAY_ID_LEN)));
+        assert!(!is_valid_relay_id(""));
+        assert!(!is_valid_relay_id("hub 1"));
+        assert!(!is_valid_relay_id("hub\n1"));
+        assert!(!is_valid_relay_id("节点"));
+        assert!(!is_valid_relay_id(&"a".repeat(MAX_RELAY_ID_LEN + 1)));
     }
 
     #[cfg(feature = "full")]

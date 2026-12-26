@@ -254,6 +254,7 @@ pub(crate) struct WsChannel<S> {
     peer: String,
     closed_tx: watch::Sender<bool>,
     read_budget: Arc<AtomicUsize>,
+    unlock_gate: Mutex<()>,
     on_unlock: Option<UnlockCallback>,
     created_at: Instant,
     last_write_us: Arc<AtomicU64>,
@@ -273,6 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
             peer,
             closed_tx: watch::Sender::new(false),
             read_budget,
+            unlock_gate: Mutex::new(()),
             on_unlock,
             created_at: Instant::now(),
             last_write_us: Arc::new(AtomicU64::new(0)),
@@ -419,13 +421,33 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         self.finish_close(false).await
     }
 
+    fn close_now(&self) {
+        self.mark_closed();
+    }
+
     fn peer_label(&self) -> String {
         self.peer.clone()
     }
 
     async fn unlock_large_frames(&self) -> Result<(), TransportError> {
+        if *self.closed_tx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        if self.read_budget.load(Ordering::Acquire) == usize::MAX {
+            return Ok(());
+        }
+        let _guard = self.unlock_gate.lock().await;
+        if *self.closed_tx.borrow() {
+            return Err(TransportError::Closed);
+        }
+        if self.read_budget.load(Ordering::Acquire) == usize::MAX {
+            return Ok(());
+        }
         if let Some(cb) = &self.on_unlock {
             cb().await?;
+        }
+        if *self.closed_tx.borrow() {
+            return Err(TransportError::Closed);
         }
         self.read_budget.store(usize::MAX, Ordering::Release);
         Ok(())
