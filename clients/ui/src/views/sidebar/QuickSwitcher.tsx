@@ -12,6 +12,8 @@ import { sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
+import { useModalBack } from "../hooks";
+import { safeBidiText } from "./bidiDisplay";
 import {
   mergeContentSearchHits,
   searchMainSessions,
@@ -161,6 +163,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   }, [open]);
 
   useFocusTrap(panelRef, open, () => !switchedRef.current);
+  useModalBack(finishClose, open);
 
   useEffect(() => {
     if (!open || !listRef.current) return;
@@ -287,8 +290,12 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
                       <StatusDot tone={ATTENTION_TONE[attention]} />
                     ) : null}
                     <span className={styles.body}>
-                      <span className={styles.title}>{titleOf(session)}</span>
-                      <span className={styles.sub}>{sub}</span>
+                      <span className={styles.title}>
+                        <bdi>{safeBidiText(titleOf(session))}</bdi>
+                      </span>
+                      <span className={styles.sub}>
+                        <bdi>{safeBidiText(sub)}</bdi>
+                      </span>
                     </span>
                     <span className={styles.meta}>
                       {tag ? (

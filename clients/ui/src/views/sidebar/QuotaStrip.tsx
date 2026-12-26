@@ -1,6 +1,6 @@
 // 官方额度三厂商总览卡：主页并排展示 Codex / Antigravity / Claude 的周额度剩余百分比与迷你进度条，点击展开含 5 小时窗口的完整明细。
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
@@ -94,6 +94,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
   const { online } = useQuotaLoader({ onlyWhenEmpty: true });
   const visible = online || quotas.length > 0;
   const [open, setOpen] = useState(false);
+  const popId = useId();
   const anchorRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(anchorRef, open && visible, close);
@@ -119,6 +120,8 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           type="button"
           className={open ? `${styles.trigger} ${styles.triggerOn}` : styles.trigger}
           aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-controls={open ? popId : undefined}
           title="查看三家厂商官方剩余额度明细"
           onClick={() => setOpen((v) => !v)}
         >
@@ -170,7 +173,9 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           onDismiss={close}
           className={styles.pop}
         >
-          <QuotaStripPopoverBody />
+          <div id={popId}>
+            <QuotaStripPopoverBody />
+          </div>
         </Popover>
       ) : null}
     </div>

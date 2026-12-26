@@ -6,9 +6,9 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useRef,
   useState,
-  type KeyboardEvent,
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
@@ -17,6 +17,7 @@ import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../lib/format
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
+import { safeBidiText } from "./bidiDisplay";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
@@ -128,10 +129,12 @@ export const SessionRow = memo(function SessionRow(props: {
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLSpanElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const prevMenuOpenRef = useRef(false);
+  const menuId = useId();
   const prefetchTimerRef = useRef<number | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
-  useDismiss(moreRef, menuOpen, closeMenu);
+  useDismiss(moreRef, menuOpen, closeMenu, popRef);
 
   useEffect(() => {
     const wasOpen = prevMenuOpenRef.current;
@@ -144,21 +147,31 @@ export const SessionRow = memo(function SessionRow(props: {
     }
   }, [menuOpen]);
 
-  const onRowMenuKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-    const items = Array.from(
-      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
-    );
-    if (items.length === 0) return;
-    e.preventDefault();
-    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-    let nextIdx = 0;
-    if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
-    else if (e.key === "ArrowUp")
-      nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
-    else if (e.key === "End") nextIdx = items.length - 1;
-    items[nextIdx]?.focus({ preventScroll: true });
-  }, []);
+  // Popover 初始聚焦外层容器，必须在容器本身监听方向键导航（V50-004 / S2-102）。
+  useEffect(() => {
+    if (!menuOpen) return;
+    const pop = popRef.current;
+    if (!pop) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") {
+        return;
+      }
+      const items = Array.from(
+        pop.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      );
+      if (items.length === 0) return;
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIdx = 0;
+      if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
+      else if (e.key === "ArrowUp")
+        nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+      else if (e.key === "End") nextIdx = items.length - 1;
+      items[nextIdx]?.focus({ preventScroll: true });
+    };
+    pop.addEventListener("keydown", onKeyDown);
+    return () => pop.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   const clearPrefetch = useCallback(() => {
     if (prefetchTimerRef.current !== null) {
@@ -193,10 +206,15 @@ export const SessionRow = memo(function SessionRow(props: {
     .filter(Boolean)
     .join(" ");
 
+  const safeTitle = safeBidiText(titleOf(session));
+  const safeProject = props.project ? safeBidiText(props.project) : undefined;
+  const safeNote = props.note ? safeBidiText(props.note) : undefined;
+  const safeCwd = session.cwd ? safeBidiText(session.cwd) : undefined;
+
   return (
     <div
       className={cls}
-      title={session.title}
+      title={safeBidiText(session.title)}
       data-session-id={session.id}
       data-attention={attention}
       data-menu-open={menuOpen ? "true" : undefined}
@@ -217,24 +235,32 @@ export const SessionRow = memo(function SessionRow(props: {
       >
         {tone !== "idle" ? <StatusDot tone={tone} title={toneTitle} /> : null}
         <span className={styles.titleBox}>
-          <span className={styles.title}>{titleOf(session)}</span>
+          <span className={styles.title}>
+            <bdi>{safeTitle}</bdi>
+          </span>
           {hasSub ? (
             <span className={styles.sub}>
-              {props.project ? (
+              {safeProject ? (
                 <span
-                  className={props.note ? `${styles.proj} ${styles.projWithNote}` : styles.proj}
-                  title={session.cwd ?? undefined}
+                  className={safeNote ? `${styles.proj} ${styles.projWithNote}` : styles.proj}
+                  title={safeCwd}
                 >
                   {session.cwd ? <Icon name="folder" size={11} className={styles.projIco} /> : null}
-                  <span className={styles.projName}>{props.project}</span>
+                  <span className={styles.projName}>
+                    <bdi>{safeProject}</bdi>
+                  </span>
                 </span>
               ) : null}
-              {props.project && props.note ? (
+              {safeProject && safeNote ? (
                 <span className={styles.subSep} aria-hidden="true">
                   ·
                 </span>
               ) : null}
-              {props.note ? <span className={styles.note}>{props.note}</span> : null}
+              {safeNote ? (
+                <span className={styles.note}>
+                  <bdi>{safeNote}</bdi>
+                </span>
+              ) : null}
             </span>
           ) : null}
         </span>
@@ -288,6 +314,7 @@ export const SessionRow = memo(function SessionRow(props: {
               title="更多操作"
               aria-expanded={menuOpen}
               aria-haspopup="menu"
+              aria-controls={menuOpen ? menuId : undefined}
               onClick={() => setMenuOpen((v) => !v)}
             >
               <Icon name="more" size={14} />
@@ -296,10 +323,11 @@ export const SessionRow = memo(function SessionRow(props: {
               <Popover
                 placement="below-end"
                 mobileSheet
-                sheetTitle={titleOf(session)}
+                sheetTitle={safeTitle}
+                contentRef={popRef}
                 onDismiss={closeMenu}
               >
-                <div role="menu" aria-label="会话操作" onKeyDown={onRowMenuKeyDown}>
+                <div id={menuId} role="menu" aria-label="会话操作">
                   {canPin ? (
                     <MenuItem
                       icon="pin"

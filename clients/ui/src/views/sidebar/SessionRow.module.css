@@ -108,6 +108,7 @@
   font-size: var(--fs-ui);
   line-height: 1.35;
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 
@@ -142,6 +143,7 @@
 .projName {
   overflow: hidden;
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 
@@ -156,6 +158,7 @@
   overflow: hidden;
   color: var(--color-text-3);
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 

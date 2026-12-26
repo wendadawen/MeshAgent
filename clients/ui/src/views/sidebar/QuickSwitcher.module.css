@@ -133,6 +133,7 @@
   font-weight: 500;
   color: var(--color-text);
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 
@@ -141,6 +142,7 @@
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 

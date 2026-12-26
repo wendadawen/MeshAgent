@@ -1,14 +1,6 @@
 // 侧栏顶部的两个弹层入口：Hub 切换与全局「待处理」。
 
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent,
-} from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
@@ -23,14 +15,17 @@ import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
-import { useDismiss, useNow } from "../hooks";
+import { useDismiss, useHubActionLock, useNow } from "../hooks";
+import { safeBidiText } from "./bidiDisplay";
 import { SidebarActiveCtx } from "./SessionRow";
 import styles from "./SidebarMenus.module.css";
 
-function handleMenuKeyNav(e: KeyboardEvent<HTMLDivElement>) {
+function handleMenuKeyNav(e: globalThis.KeyboardEvent) {
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+  const root = e.currentTarget;
+  if (!(root instanceof HTMLElement)) return;
   const items = Array.from(
-    e.currentTarget.querySelectorAll<HTMLButtonElement>(
+    root.querySelectorAll<HTMLButtonElement>(
       '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)',
     ),
   );
@@ -49,12 +44,24 @@ export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const prevOpenRef = useRef(false);
+  const menuId = useId();
+  const switchLock = useHubActionLock<"switch">(reportError);
   const hubs = useMesh((s) => s.hubs);
   const hubName = useMesh((s) => s.hubName);
   const { current, meta, tone } = useHubStatus();
   const close = useCallback(() => setOpen(false), []);
-  useDismiss(ref, open, close);
+  useDismiss(ref, open, close, popRef);
+
+  // Popover 初始聚焦外层容器，必须在容器本身监听方向键导航（V50-004 / S2-102）。
+  useEffect(() => {
+    if (!open) return;
+    const pop = popRef.current;
+    if (!pop) return;
+    pop.addEventListener("keydown", handleMenuKeyNav);
+    return () => pop.removeEventListener("keydown", handleMenuKeyNav);
+  }, [open]);
 
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
@@ -67,8 +74,9 @@ export function HubMenu() {
     }
   }, [open]);
 
+  const safeHubName = safeBidiText(hubName);
   const statusTitle = current ? `连接状态：${meta}` : "未添加 Hub";
-  const buttonLabel = current ? `切换 Hub：${hubName}，${meta}` : "切换或添加 Hub";
+  const buttonLabel = current ? `切换 Hub：${safeHubName}，${meta}` : "切换或添加 Hub";
 
   return (
     <div className={styles.anchor} ref={ref}>
@@ -78,12 +86,15 @@ export function HubMenu() {
         aria-label={buttonLabel}
         aria-expanded={open}
         aria-haspopup="menu"
-        title={current ? `${hubName} · ${meta}` : "未添加 Hub"}
+        aria-controls={open ? menuId : undefined}
+        title={current ? `${safeHubName} · ${meta}` : "未添加 Hub"}
         className={open ? `${styles.host} ${styles.hostOn}` : styles.host}
         onClick={() => setOpen((v) => !v)}
       >
         <StatusDot tone={tone} title={statusTitle} />
-        <span className={styles.hostName}>{current ? hubName : "未添加 Hub"}</span>
+        <span className={styles.hostName}>
+          <bdi>{current ? safeHubName : "未添加 Hub"}</bdi>
+        </span>
         <Icon name="updown" size={13} className={styles.hostIco} />
       </button>
       {open ? (
@@ -91,10 +102,11 @@ export function HubMenu() {
           placement="below-start"
           mobileSheet
           sheetTitle="切换 Hub"
+          contentRef={popRef}
           onDismiss={close}
           className={styles.hubPop}
         >
-          <div role="menu" aria-label="切换 Hub" onKeyDown={handleMenuKeyNav}>
+          <div id={menuId} role="menu" aria-label="切换 Hub">
             <div className={styles.desktopOnly}>
               <MenuTitle>Hub</MenuTitle>
             </div>
@@ -103,7 +115,7 @@ export function HubMenu() {
                 <MenuItem
                   key={hub.hubId}
                   icon="monitor"
-                  label={hubName}
+                  label={safeHubName}
                   meta={meta}
                   checked
                   onClick={close}
@@ -112,11 +124,15 @@ export function HubMenu() {
                 <MenuItem
                   key={hub.hubId}
                   icon="monitor"
-                  label={hub.name}
+                  disabled={switchLock.busy}
+                  label={safeBidiText(hub.name)}
                   meta={hub.relayUrl ? "支持中继" : "切换"}
                   onClick={() => {
+                    if (switchLock.busyKeyRef.current !== null) return;
                     close();
-                    void switchHub(hub.hubId);
+                    void switchLock.run("switch", () => switchHub(hub.hubId), undefined, {
+                      guardEpoch: false,
+                    });
                   }}
                 />
               ),
@@ -143,6 +159,7 @@ export function InboxMenu() {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<PendingItem[]>([]);
   const ref = useRef<HTMLDivElement>(null);
+  const inboxId = useId();
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
   const interactive = useMesh(isInteractive);
@@ -177,7 +194,10 @@ export function InboxMenu() {
     let stale = false;
     loadPending()
       .then((list) => {
-        if (!stale && isHubEpoch(epoch)) setItems(list);
+        if (!stale && isHubEpoch(epoch)) {
+          setItems(list);
+          if (list.length === 0) setOpen(false);
+        }
       })
       .catch((err) => {
         if (!stale && isHubEpoch(epoch)) reportError(err);
@@ -187,12 +207,18 @@ export function InboxMenu() {
     };
   }, [version, hasWaiting, online]);
 
+  useEffect(() => {
+    if (items.length === 0 && open) setOpen(false);
+  }, [items.length, open]);
+
   if (items.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
       <button
         type="button"
         aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-controls={open ? inboxId : undefined}
         className={styles.inbox}
         onClick={() => setOpen((v) => !v)}
       >
@@ -202,6 +228,8 @@ export function InboxMenu() {
       </button>
       {open ? (
         <InboxPopover
+          key={hubId ?? "none"}
+          id={inboxId}
           items={items}
           online={interactive}
           onDismiss={close}
@@ -215,7 +243,10 @@ export function InboxMenu() {
   );
 }
 
+const pendingKey = (item: PendingItem) => `${item.sessionId}:${item.id}`;
+
 function InboxPopover(props: {
+  id: string;
   items: PendingItem[];
   online: boolean;
   onDismiss: () => void;
@@ -225,10 +256,39 @@ function InboxPopover(props: {
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? 20_000 : null);
   const { busyKeys: busyIds, run } = useKeyedLock(reportError);
+  const [optimisticResolved, setOptimisticResolved] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
-  const submitItem = (id: string, task: () => Promise<unknown>) => {
-    if (!props.online) return;
-    run(id, task);
+  // 刷新回包中已消失的条目从乐观集合移除，避免集合无限增长。
+  useEffect(() => {
+    const present = new Set(props.items.map(pendingKey));
+    setOptimisticResolved((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (present.has(k)) next.add(k);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [props.items]);
+
+  const submitItem = (key: string, task: () => Promise<unknown>) => {
+    if (!props.online || optimisticResolved.has(key)) return;
+    const epoch = currentHubEpoch();
+    run(key, async () => {
+      await task();
+      if (isHubEpoch(epoch)) {
+        setOptimisticResolved((prev) => {
+          if (prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
+      }
+    });
   };
 
   const list = props.items;
@@ -240,83 +300,101 @@ function InboxPopover(props: {
       onDismiss={props.onDismiss}
       className={styles.ibx}
     >
-      <div className={styles.desktopOnly}>
-        <MenuTitle>待处理 · {list.length}</MenuTitle>
-      </div>
-      {list.map((item) => {
-        const s = sessions.find((x) => x.id === item.sessionId);
-        const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
-        const disabled = !props.online || busyIds.has(item.id);
-        return (
-          <div key={item.id} className={styles.ibxItem}>
-            <div className={styles.ibxHead}>
-              <StatusDot tone="waiting" />
-              {s ? <VendorMark kind={s.provider} /> : null}
-              <span className={styles.ibxTitle}>{titleOf(s)}</span>
-              <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
-            </div>
-            {parent ? <div className={styles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
-            {item.kind === "approval" ? (
-              <>
-                <div className={styles.ibxCmd}>{item.command}</div>
-                {item.reason ? <div className={styles.ibxSub}>{item.reason}</div> : null}
-                <div className={styles.ibxActs}>
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    disabled={disabled}
-                    onClick={() =>
-                      submitItem(item.id, () => decide(item.sessionId, item.id, "allow"))
-                    }
-                  >
-                    允许
-                  </Button>
-                  <Button
-                    size="xs"
-                    disabled={disabled}
-                    onClick={() =>
-                      submitItem(item.id, () => decide(item.sessionId, item.id, "deny"))
-                    }
-                  >
-                    拒绝
-                  </Button>
-                  <span className={styles.spacer} />
-                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                    查看
-                  </Button>
+      <div id={props.id}>
+        <div className={styles.desktopOnly}>
+          <MenuTitle>待处理 · {list.length}</MenuTitle>
+        </div>
+        {list.map((item) => {
+          const itemKey = pendingKey(item);
+          const s = sessions.find((x) => x.id === item.sessionId);
+          const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
+          const resolved = optimisticResolved.has(itemKey);
+          const disabled = !props.online || busyIds.has(itemKey) || resolved;
+          return (
+            <div key={itemKey} className={styles.ibxItem}>
+              <div className={styles.ibxHead}>
+                <StatusDot tone="waiting" />
+                {s ? <VendorMark kind={s.provider} /> : null}
+                <span className={styles.ibxTitle}>
+                  <bdi>{safeBidiText(titleOf(s))}</bdi>
+                </span>
+                <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
+              </div>
+              {parent ? (
+                <div className={styles.ibxSub}>
+                  子会话 · <bdi>{safeBidiText(titleOf(parent))}</bdi>
                 </div>
-              </>
-            ) : (
-              <>
-                <div className={styles.ibxQ}>{item.prompt}</div>
-                {item.options.length > 0 ? (
-                  <div className={styles.ibxOpts}>
-                    {item.options.map((o) => (
-                      <button
-                        key={o.id}
-                        type="button"
-                        disabled={disabled}
-                        className={styles.ibxOpt}
-                        onClick={() =>
-                          submitItem(item.id, () => answer(item.sessionId, item.id, o.label))
-                        }
-                      >
-                        {o.label}
-                      </button>
-                    ))}
+              ) : null}
+              {item.kind === "approval" ? (
+                <>
+                  <div className={styles.ibxCmd}>
+                    <bdi>{safeBidiText(item.command)}</bdi>
                   </div>
-                ) : null}
-                <div className={styles.ibxActs}>
-                  <span className={styles.spacer} />
-                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                    查看
-                  </Button>
-                </div>
-              </>
-            )}
-          </div>
-        );
-      })}
+                  {item.reason ? (
+                    <div className={styles.ibxSub}>
+                      <bdi>{safeBidiText(item.reason)}</bdi>
+                    </div>
+                  ) : null}
+                  <div className={styles.ibxActs}>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={disabled}
+                      onClick={() =>
+                        submitItem(itemKey, () => decide(item.sessionId, item.id, "allow"))
+                      }
+                    >
+                      允许
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={disabled}
+                      onClick={() =>
+                        submitItem(itemKey, () => decide(item.sessionId, item.id, "deny"))
+                      }
+                    >
+                      拒绝
+                    </Button>
+                    <span className={styles.spacer} />
+                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
+                      查看
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className={styles.ibxQ}>
+                    <bdi>{safeBidiText(item.prompt)}</bdi>
+                  </div>
+                  {item.options.length > 0 ? (
+                    <div className={styles.ibxOpts}>
+                      {item.options.map((o) => (
+                        <button
+                          key={o.id}
+                          type="button"
+                          disabled={disabled}
+                          className={styles.ibxOpt}
+                          onClick={() =>
+                            submitItem(itemKey, () => answer(item.sessionId, item.id, o.label))
+                          }
+                        >
+                          <bdi>{safeBidiText(o.label)}</bdi>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className={styles.ibxActs}>
+                    <span className={styles.spacer} />
+                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
+                      查看
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </Popover>
   );
 }
