@@ -47,11 +47,27 @@ pub(super) async fn classify_codex_failure(
         };
         return redacted_error(code, &classified.detail, &state.mcp_servers);
     }
+    if matches!(err, ProviderError::InvalidInput(_)) {
+        return redacted_error(
+            ErrorCode::TurnFailed,
+            raw_provider_error_detail(err),
+            &state.mcp_servers,
+        );
+    }
     let conn_exited = live.is_some_and(|conn| conn.rpc.is_closed());
     let stderr = match live {
         Some(conn) if conn_exited => conn.rpc.stderr_snapshot().await,
         _ => String::new(),
     };
+    if !conn_exited
+        && matches!(err, ProviderError::Process(detail) if !crate::session_kit::is_channel_exit_detail(detail))
+    {
+        let classified =
+            classify_codex_error(&Value::String(raw_provider_error_detail(err).to_owned()));
+        if classified.code != ErrorCode::TurnFailed || classified.reset_thread {
+            return redacted_error(classified.code, &classified.detail, &state.mcp_servers);
+        }
+    }
     classify_driver_error(err, conn_exited, &stderr, fallback, &state.mcp_servers)
 }
 

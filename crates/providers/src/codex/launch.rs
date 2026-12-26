@@ -83,6 +83,10 @@ fn forwardable_env(key: &str) -> bool {
                 | "GOFLAGS"
                 | "GOENV"
                 | "GOPATH"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "CLAUDECODE"
         )
         && ![
             "LD_",
@@ -95,6 +99,7 @@ fn forwardable_env(key: &str) -> bool {
             "CARGO_",
             "GIT_CONFIG_",
             "MESHAGENT_",
+            "XDG_",
         ]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
@@ -154,7 +159,7 @@ pub(super) fn build_codex_launch(
     for server in &servers {
         for (k, v) in &server.env {
             let key = k.trim();
-            if !forwardable_env(key) {
+            if !forwardable_env(key) || v.contains('\0') {
                 continue;
             }
             let norm = env_map_key(key);
@@ -186,7 +191,7 @@ pub(super) fn build_codex_launch(
         let mut forwarded_seen: HashSet<String> = HashSet::new();
         for (k, v) in &server.env {
             let env_key = k.trim();
-            if !forwardable_env(env_key) {
+            if !forwardable_env(env_key) || v.contains('\0') {
                 continue;
             }
             let norm = env_map_key(env_key);

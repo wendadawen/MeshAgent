@@ -20,15 +20,23 @@ pub(crate) fn parse_turn_completed_classified(
     params: &Value,
 ) -> (bool, bool, Option<ClassifiedCodexError>) {
     let turn = params.get("turn").unwrap_or(params);
-    let status = str_field(turn, "status").unwrap_or("completed");
-    match status {
-        "completed" => (true, false, None),
-        "interrupted" | "cancelled" => (false, true, None),
-        _ => {
-            let err = turn.get("error").filter(|v| !v.is_null());
-            let classified = err.map(classify_codex_error);
-            (false, false, classified)
+    let err = turn.get("error").filter(|v| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    });
+    match turn.get("status") {
+        None => match err {
+            None => (true, false, None),
+            Some(e) => (false, false, Some(classify_codex_error(e))),
+        },
+        Some(Value::String(s)) if s.trim() == "completed" && err.is_none() => (true, false, None),
+        Some(Value::String(s)) if matches!(s.trim(), "interrupted" | "cancelled") => {
+            (false, true, None)
         }
+        _ => (false, false, err.map(classify_codex_error)),
     }
 }
 
@@ -48,11 +56,15 @@ pub(crate) fn parse_error_notification(params: &Value) -> Option<ClassifiedCodex
 
 /// 将 Codex 错误对象（`turn.error` / `error` 通知 / 远端 RPC 拒绝）归类为标准 `ErrorCode`。
 pub(crate) fn classify_codex_error(error: &Value) -> ClassifiedCodexError {
-    let raw_message = str_field(error, "message")
-        .or_else(|| str_field(error, "additionalDetails"))
-        .or_else(|| error.as_str())
+    let raw_message = ["message", "additionalDetails"]
+        .into_iter()
+        .find_map(|key| {
+            str_field(error, key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| error.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("")
-        .trim()
         .to_string();
 
     let additional = str_field(error, "additionalDetails")
@@ -153,12 +165,12 @@ pub(crate) fn extract_codex_error_code(info: &Value) -> Option<&str> {
 
 fn extract_http_status(info: &Value) -> Option<u64> {
     let obj = info.as_object()?;
-    let inner = obj.values().next()?;
-    inner
-        .get("httpStatusCode")
-        .or_else(|| inner.get("http_status_code"))
-        .or_else(|| inner.get("statusCode"))
-        .and_then(Value::as_u64)
+    let pick_status = |val: &Value| {
+        ["httpStatusCode", "http_status_code", "statusCode"]
+            .into_iter()
+            .find_map(|key| val.get(key).and_then(Value::as_u64))
+    };
+    pick_status(info).or_else(|| obj.values().find_map(pick_status))
 }
 
 fn extract_nested_code(error: &Value) -> Option<String> {
@@ -180,12 +192,14 @@ fn extract_json_code_from_str(text: &str) -> Option<String> {
     {
         return Some(code);
     }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if start < end
-        && let Ok(parsed) = serde_json::from_str::<Value>(&trimmed[start..=end])
-    {
-        return extract_nested_code(&parsed);
+    // 扫描每个 '{' 位置以流式反序列化，避免前置非 JSON '{' 破坏整个错误码提取。
+    for (idx, _) in trimmed.match_indices('{') {
+        let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+        if let Some(Ok(parsed)) = stream.next()
+            && let Some(code) = extract_nested_code(&parsed)
+        {
+            return Some(code);
+        }
     }
     None
 }

@@ -101,8 +101,12 @@ pub(crate) fn build_turn_input(input: &TurnInput) -> Value {
         items.push(json!({ "type": "text", "text": input.text }));
     }
     for img in &input.images {
-        let url = format!("data:{};base64,{}", img.mime_type, img.data_base64);
-        items.push(json!({ "type": "image", "url": url }));
+        if let Some((mime, clean)) =
+            crate::claude::sanitize_image_attachment(&img.mime_type, &img.data_base64)
+        {
+            let url = format!("data:{mime};base64,{clean}");
+            items.push(json!({ "type": "image", "url": url }));
+        }
     }
     if items.is_empty() {
         items.push(json!({ "type": "text", "text": "" }));
@@ -148,9 +152,13 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
                     .collect()
             })
             .unwrap_or_default();
-        let default_effort = trimmed_field(item, "defaultReasoningEffort")
-            .map(str::to_string)
-            .or_else(|| efforts.first().cloned());
+        let default_effort = if efforts.is_empty() {
+            None
+        } else {
+            trimmed_field(item, "defaultReasoningEffort")
+                .map(str::to_string)
+                .or_else(|| efforts.first().cloned())
+        };
         let supports_image = item
             .get("inputModalities")
             .and_then(Value::as_array)
@@ -314,12 +322,24 @@ fn map_token_usage(params: &Value) -> Option<DriverEvent> {
         .filter(|&n| n > 0);
     // total 是整条线程的累计开销，缺少 last 时只更新已知窗口规格。
     let current = usage.get("last").unwrap_or(usage);
+    let raw_in = current
+        .get("inputTokens")
+        .or_else(|| current.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_out = current
+        .get("outputTokens")
+        .or_else(|| current.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let computed = raw_in.saturating_add(raw_out);
     let used = current
         .get("totalTokens")
         .or_else(|| current.get("total_tokens"))
-        .or_else(|| current.get("inputTokens"))
-        .or_else(|| current.get("input_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .map(|t| t.max(computed))
+        .or_else(|| (computed > 0).then_some(computed))
+        .filter(|&n| n > 0);
     match used {
         Some(used) => Some(DriverEvent::ContextUpdated { used, limit }),
         None => limit.map(|limit| DriverEvent::ContextWindow { limit }),

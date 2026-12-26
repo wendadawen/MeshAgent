@@ -10,6 +10,8 @@ pub(crate) struct CodexUsageTracker {
     turn_start_total: Option<TurnUsage>,
     turn_end_total: Option<TurnUsage>,
     turn_last: Option<TurnUsage>,
+    /// 当整轮均缺省 `total` 时累计所有 `last` 步骤，防止多步 `last`-only 丢弃前序消耗。
+    turn_last_sum: Option<TurnUsage>,
 }
 
 impl CodexUsageTracker {
@@ -21,6 +23,7 @@ impl CodexUsageTracker {
         self.turn_start_total = self.thread_total.clone();
         self.turn_end_total = None;
         self.turn_last = None;
+        self.turn_last_sum = None;
     }
 
     /// 进程空闲或 `thread/resume` 阶段提前捕获累计基线，保证下一轮首步即可精确做差。
@@ -45,6 +48,12 @@ impl CodexUsageTracker {
             .or_else(|| total.is_none().then(|| parse_usage_obj(usage)).flatten());
         if let Some(ref l) = last {
             self.turn_last = Some(l.clone());
+            if total.is_none() {
+                self.turn_last_sum = Some(match self.turn_last_sum.take() {
+                    Some(prev) => add_usage(&prev, l),
+                    None => l.clone(),
+                });
+            }
         }
         if let Some(t) = total {
             let regressed = self.turn_start_total.as_ref().is_some_and(|base| {
@@ -65,12 +74,31 @@ impl CodexUsageTracker {
         let start = self.turn_start_total.take();
         let end = self.turn_end_total.take();
         let last = self.turn_last.take();
+        let last_sum = self.turn_last_sum.take();
         if let (Some(base), Some(fin)) = (start, end) {
             let diff = sub_usage(&fin, &base);
             // 已有前后累计 total 基线时，差值为 0 说明本轮真实零消耗，严禁回退重复计入上一轮 last。
             return (diff.total_tokens > 0).then_some(diff);
         }
-        last
+        last_sum.or(last)
+    }
+}
+
+fn add_usage(a: &TurnUsage, b: &TurnUsage) -> TurnUsage {
+    let input_tokens = a.input_tokens.saturating_add(b.input_tokens);
+    let output_tokens = a.output_tokens.saturating_add(b.output_tokens);
+    let cache_read_tokens = a.cache_read_tokens.saturating_add(b.cache_read_tokens);
+    let total_tokens = a
+        .total_tokens
+        .saturating_add(b.total_tokens)
+        .max(input_tokens.saturating_add(output_tokens));
+    TurnUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cache_read_tokens,
+        cache_creation_tokens: 0,
+        inferences: None,
     }
 }
 
@@ -91,11 +119,14 @@ fn parse_usage_obj(obj: &Value) -> Option<TurnUsage> {
         .or_else(|| obj.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let computed = input_tokens.saturating_add(output_tokens);
+    // totalTokens 缺失、为 0 或小于 input+output（如缓存读大于 input）时统一抬升至 input+output。
     let total_tokens = obj
         .get("totalTokens")
         .or_else(|| obj.get("total_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+        .unwrap_or(computed)
+        .max(computed);
     (total_tokens > 0).then_some(TurnUsage {
         input_tokens,
         output_tokens,

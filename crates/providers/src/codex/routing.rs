@@ -38,12 +38,12 @@ pub(super) async fn owns(
             && params.get("turnId").is_none_or(Value::is_null)
             && current.is_some();
     };
-    // 手动压缩的启动回执没有 turn.id，只能从同线程的压缩开始事件（或直达的完成帧）取得。
+    // 手动压缩的启动回执没有 turn.id，只能从同线程的压缩开始/完成事件取得。
     if current.is_none()
         && state.compacting.load(Ordering::SeqCst)
         && (method == "turn/started"
             || method == "turn/completed"
-            || (method == "item/started"
+            || (matches!(method, "item/started" | "item/completed")
                 && params.pointer("/item/type").and_then(Value::as_str)
                     == Some("contextCompaction")))
     {
@@ -88,7 +88,13 @@ async fn deliver(
         }
         return;
     };
-    if state.flags.is_cancelled() && method != "turn/completed" {
+    // 取消态仍须放行 tokenUsage/updated 以记录本轮消耗并推高基线，避免把中断轮消耗转嫁到下一轮。
+    if state.flags.is_cancelled()
+        && !matches!(
+            method.as_str(),
+            "turn/completed" | "thread/tokenUsage/updated"
+        )
+    {
         return;
     }
     if method == "thread/tokenUsage/updated" {
@@ -113,9 +119,10 @@ async fn deliver(
             }
             (Some(c), Some(p)) if !c.reset_thread && p.reset_thread => Some(p),
             (Some(c), _) => Some(c),
-            (None, Some(p)) if !ok => Some(p),
-            (None, _) => None,
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
         };
+        let ok = ok && classified.is_none();
         let reset_reason = (!already_reset && has_reset_err)
             .then(|| classified.as_ref().map(|c| c.detail.clone()))
             .flatten();

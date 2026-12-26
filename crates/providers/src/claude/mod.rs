@@ -2,6 +2,7 @@
 
 mod conn;
 mod control;
+pub(crate) use control::sanitize_image_attachment;
 mod dynamic;
 pub(crate) mod map;
 mod probe;

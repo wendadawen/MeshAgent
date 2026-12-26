@@ -333,17 +333,54 @@ async fn wait_stopped(flags: &TurnFlags, rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
-struct OpenThreadReq<'a> {
-    saved_id: Option<String>,
-    cwd: &'a str,
-    model: &'a str,
-    policy: &'a str,
-    developer_instructions: Option<&'a str>,
-    fast: bool,
-    mcp_servers: &'a [ExternalMcpServer],
+pub(super) struct OpenThreadReq<'a> {
+    pub saved_id: Option<String>,
+    pub cwd: &'a str,
+    pub model: &'a str,
+    pub policy: &'a str,
+    pub developer_instructions: Option<&'a str>,
+    pub fast: bool,
+    pub mcp_servers: &'a [ExternalMcpServer],
 }
 
-async fn open_or_resume_thread(
+fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    // 限流、鉴权、5xx 等瞬态/配置错误绝不能回退新建线程销毁原 external_id。
+    if [
+        "429",
+        "401",
+        "403",
+        "500",
+        "502",
+        "503",
+        "504",
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "too many requests",
+        "unauthorized",
+        "forbidden",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        return false;
+    }
+    [
+        "not found",
+        "no rollout found",
+        "unknown thread",
+        "does not exist",
+        "invalid_encrypted_content",
+        "invalid encrypted content",
+        "corrupted thread",
+        "corrupt thread",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+pub(super) async fn open_or_resume_thread(
     rpc: &JsonRpcClient,
     req: OpenThreadReq<'_>,
 ) -> Result<(String, Option<String>), ProviderError> {
@@ -369,9 +406,11 @@ async fn open_or_resume_thread(
                 }
                 return Ok((existing_id, None));
             }
-            Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
+            Err(RpcFailure::Remote(err))
+                if !rpc.is_closed() && is_missing_or_corrupt_thread_error(&err) =>
+            {
                 let redacted = redact_mcp_secrets(&err.to_string(), req.mcp_servers);
-                warn!("Codex thread/resume 失败，回退新建会话: {redacted}");
+                warn!("Codex thread/resume 线程缺失或已损坏，回退新建会话: {redacted}");
                 reset_reason = Some(format!("Codex 续聊失败已重建会话: {redacted}"));
             }
             Err(err) => return Err(err.into()),

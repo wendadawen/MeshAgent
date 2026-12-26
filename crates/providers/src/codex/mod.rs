@@ -21,6 +21,9 @@ mod protocol_extra_tests;
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
 mod protocol_tests;
+#[cfg(test)]
+#[path = "regression_tests.rs"]
+mod regression_tests;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -79,6 +82,10 @@ impl SessionDriver for CodexDriver {
     }
 
     async fn invalidate_probe_caches(&self) {
+        self.quota_cache.invalidate_ttl();
+    }
+
+    async fn invalidate_quota_caches(&self) {
         self.quota_cache.invalidate_ttl();
     }
 
@@ -166,7 +173,8 @@ pub(super) async fn fetch_all_codex_models(
             None => json!({}),
         };
         let Ok(res) = rpc.call("model/list", params, Some(timeout)).await else {
-            break;
+            // 翻页中途失败须放弃残缺结果，交由上层注册表保旧标 stale 而不覆盖健康全量缓存。
+            return Vec::new();
         };
         for model in map::parse_model_list(&res) {
             if seen_ids.insert(model.id.clone()) {

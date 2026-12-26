@@ -315,6 +315,10 @@ impl DriverSession for CodexSession {
         })
         .await;
         self.state.conn.shutdown().await;
+        // 摘空槽位后收尾活跃轮次，避免等待审批/提问期间 stop() 永久吞掉 TurnFinished。
+        if let Some(turn_gen) = self.state.flags.current() {
+            self.state.finish_turn(turn_gen, false, true, None).await;
+        }
         Ok(())
     }
 }

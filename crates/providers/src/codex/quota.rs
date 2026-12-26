@@ -83,12 +83,13 @@ impl CodexQuotaCache {
             return None;
         }
         let now_ms = now_epoch_ms();
-        let had_buckets = !cached.snapshot.buckets.is_empty();
+        let before_len = cached.snapshot.buckets.len();
         cached
             .snapshot
             .buckets
             .retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
-        if had_buckets && cached.snapshot.buckets.is_empty() {
+        // 任一额度桶（如 5h 窗口）跨过 resets_at 即令缓存失效，防止 30s 内隐藏已重置窗口。
+        if cached.snapshot.buckets.len() < before_len {
             cached.updated_at = None;
             return None;
         }
@@ -218,9 +219,29 @@ pub(super) fn finalize_codex_rpc_quota(
             ..snap
         };
     };
-    if let Some(selected) = select_codex_limit_snapshot(raw_limits) {
-        cache.store_fresh(selected, &snap);
+    let Some(selected) = select_codex_limit_snapshot(raw_limits) else {
+        return ProviderQuotaSnapshot {
+            logged_in: true,
+            transient_failure: true,
+            checked_at: None,
+            ..snap
+        };
+    };
+    let has_limit_shape = selected.get("primary").is_some_and(Value::is_object)
+        || selected.get("secondary").is_some_and(Value::is_object)
+        || raw_limits.get("rateLimits").is_some_and(Value::is_object)
+        || raw_limits
+            .get("rateLimitsByLimitId")
+            .is_some_and(Value::is_object);
+    if !has_limit_shape && snap.buckets.is_empty() {
+        return ProviderQuotaSnapshot {
+            logged_in: true,
+            transient_failure: true,
+            checked_at: None,
+            ..snap
+        };
     }
+    cache.store_fresh(selected, &snap);
     snap
 }
 

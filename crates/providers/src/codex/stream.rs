@@ -58,6 +58,7 @@ pub(crate) struct CodexTurnStream {
     closed_text_ids: HashSet<String>,
     closed_thinking_ids: HashSet<String>,
     started_tools: HashSet<String>,
+    completed_tools: HashSet<String>,
     command_outputs: CommandOutputBuffer,
     reset_emitted: bool,
     last_error: Option<ClassifiedCodexError>,
@@ -241,7 +242,10 @@ impl CodexTurnStream {
         if is_tool_item(kind) {
             self.seal_all_drafts();
             let allow = match id {
-                Some(call_id) => self.started_tools.insert(call_id.to_owned()),
+                Some(call_id) => {
+                    !self.completed_tools.contains(call_id)
+                        && self.started_tools.insert(call_id.to_owned())
+                }
                 None => true,
             };
             return (Vec::new(), allow);
@@ -356,10 +360,13 @@ impl CodexTurnStream {
                 let _ = self.active_thinking.take();
                 self.seal_up_through(StreamChannel::Thinking);
             }
-        } else if is_tool_item(kind)
-            && let Some(call_id) = id
-        {
-            self.started_tools.remove(call_id);
+        } else if is_tool_item(kind) {
+            // 缺失前置 item/started 时完成帧仍必须封口草稿，防跨工具回滚并记录终态防僵尸 ToolStarted。
+            self.seal_all_drafts();
+            if let Some(call_id) = id {
+                self.started_tools.remove(call_id);
+                self.completed_tools.insert(call_id.to_owned());
+            }
         }
         TextCompletion::Skip
     }

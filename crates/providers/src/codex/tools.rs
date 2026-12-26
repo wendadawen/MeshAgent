@@ -51,9 +51,9 @@ pub(crate) fn map_tool_completed_with_output(
     }
     let call_id = str_field(item, "id").unwrap_or("item").to_string();
     let status = str_field(item, "status").unwrap_or("completed");
-    let has_mcp_error = kind == "mcpToolCall"
-        && (item.get("error").is_some_and(is_non_empty_error)
-            || item
+    let has_item_error = item.get("error").is_some_and(is_non_empty_error)
+        || (kind == "mcpToolCall"
+            && item
                 .pointer("/result/isError")
                 .or_else(|| item.pointer("/result/is_error"))
                 .and_then(Value::as_bool)
@@ -62,7 +62,7 @@ pub(crate) fn map_tool_completed_with_output(
         status,
         "failed" | "declined" | "error" | "cancelled" | "interrupted"
     ) && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0
-        && !has_mcp_error;
+        && !has_item_error;
 
     let backfill_input = match kind {
         "webSearch" => web_search_summary(item),
@@ -325,13 +325,17 @@ fn is_non_empty_error(val: &Value) -> bool {
 }
 
 fn generic_tool_output(item: &Value) -> Option<String> {
-    item.get("aggregatedOutput")
-        .or_else(|| item.get("output"))
-        .or_else(|| item.get("error").and_then(|e| e.get("message").or(Some(e))))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let candidates = [
+        item.get("aggregatedOutput"),
+        item.get("output"),
+        item.get("error").and_then(|e| e.get("message").or(Some(e))),
+    ];
+    candidates.into_iter().flatten().find_map(|val| {
+        val.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 #[cfg(test)]

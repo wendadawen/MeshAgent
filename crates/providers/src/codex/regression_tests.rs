@@ -1,0 +1,300 @@
+//! Codex 适配器映射、错误归类、额度缓存、环境变量安全与流式边界回归单测。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mesh_protocol::{ErrorCode, ExternalMcpServer, ImageAttachment, PermissionMode};
+use serde_json::json;
+
+use super::conn::{CodexState, open_or_resume_thread};
+use super::error_map::{classify_codex_error, parse_turn_completed_classified};
+use super::launch::build_codex_launch;
+use super::map::{build_turn_input, parse_model_list};
+use super::quota::{CodexQuotaCache, finalize_codex_rpc_quota};
+use super::session::CodexSession;
+use super::stream::CodexTurnStream;
+use super::tools::map_tool_completed_with_output;
+use super::turn::classify_codex_failure;
+use super::usage::CodexUsageTracker;
+use crate::codex::fetch_all_codex_models;
+use crate::test_support::duplex_rpc;
+use crate::traits::{DriverEvent, DriverSession, ProviderError, TurnInput};
+
+#[test]
+fn error_map_handles_null_status_completed_with_error_blank_msg_multi_key_and_brace_noise() {
+    // BUG-180: status=null 或 status="completed" 伴随 error 均判败。
+    assert!(!parse_turn_completed_classified(&json!({ "turn": { "status": null } })).0);
+    let (ok, _, err) = parse_turn_completed_classified(&json!({
+        "turn": { "status": "completed", "error": { "message": "upstream boom" } }
+    }));
+    assert!(!ok);
+    assert!(err.is_some());
+
+    // BUG-428: 空白 error.message 不得短路 additionalDetails。
+    let c1 = classify_codex_error(&json!({
+        "message": "   ",
+        "additionalDetails": "real cause detail"
+    }));
+    assert_eq!(c1.detail, "real cause detail");
+
+    // BUG-851: 多键 codexErrorInfo 扫描全部值；前置 `{` 不得破坏嵌套 JSON 错误码解析。
+    let c2 = classify_codex_error(&json!({
+        "message": "failed",
+        "codexErrorInfo": {
+            "a_first": {},
+            "z_http": { "httpStatusCode": 429 }
+        }
+    }));
+    assert_eq!(c2.code, ErrorCode::RateLimited);
+
+    let c3 = classify_codex_error(&json!({
+        "message": "ctx {not-json} {\"error\":{\"code\":\"invalid_encrypted_content\"}}"
+    }));
+    assert!(c3.reset_thread);
+}
+
+#[test]
+fn quota_invalidates_when_any_window_expires_and_marks_malformed_json_transient() {
+    let cache = CodexQuotaCache::default();
+    let now_ms = crate::quota::now_epoch_ms();
+    // BUG-067: 5h 已过期但 7d 未过期时仍须使缓存失效，避免隐藏重置桶。
+    let _ = finalize_codex_rpc_quota(
+        &cache,
+        Some(json!({ "account": { "type": "chatgpt", "planType": "pro" } })),
+        Some(json!({
+            "rateLimits": {
+                "primary": { "usedPercent": 80.0, "windowDurationMins": 300, "resetsAt": (now_ms + 1_000) / 1000 },
+                "secondary": { "usedPercent": 20.0, "windowDurationMins": 10080, "resetsAt": (now_ms + 86_400_000) / 1000 }
+            }
+        })),
+        None,
+    );
+    assert!(cache.cached_snapshot(Duration::from_secs(30)).is_some());
+    // BUG-183: 收到畸形 JSON（无 rateLimits/primary/secondary）必须标 transient_failure。
+    let malformed = finalize_codex_rpc_quota(
+        &cache,
+        Some(json!({ "account": { "type": "chatgpt", "planType": "pro" } })),
+        Some(json!({ "unexpected": 123 })),
+        None,
+    );
+    assert!(malformed.transient_failure);
+    assert!(malformed.checked_at.is_none());
+}
+
+#[test]
+fn usage_launch_tools_models_images_and_stream_regressions() {
+    // BUG-310 / BUG-856: 多步 last-only 累加；totalTokens=0 仍保留 input+output。
+    let mut tracker = CodexUsageTracker::default();
+    tracker.begin_turn();
+    tracker.observe_turn(&json!({
+        "tokenUsage": { "last": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 0 } }
+    }));
+    tracker.observe_turn(&json!({
+        "tokenUsage": { "last": { "inputTokens": 50, "cachedInputTokens": 80, "outputTokens": 10, "totalTokens": 10 } }
+    }));
+    let u = tracker.finish_turn().expect("summed usage");
+    assert_eq!(u.input_tokens, 180);
+    assert_eq!(u.output_tokens, 30);
+    assert_eq!(u.total_tokens, 210);
+
+    // BUG-308 / BUG-848: 拦截 XDG_*/TMPDIR/CLAUDECODE 与含 NUL 值。
+    let launch = build_codex_launch(
+        &[ExternalMcpServer {
+            name: "s1".into(),
+            command: "/bin/true".into(),
+            args: vec![],
+            env: vec![
+                ("XDG_CONFIG_HOME".into(), "/tmp/x".into()),
+                ("TMPDIR".into(), "/tmp/t".into()),
+                ("CLAUDECODE".into(), "1".into()),
+                ("BAD_NUL".into(), "a\0b".into()),
+                ("SAFE_VAR".into(), "ok".into()),
+            ],
+        }],
+        None,
+    )
+    .expect("launch");
+    assert_eq!(launch.extra_env, vec![("SAFE_VAR".into(), "ok".into())]);
+
+    // BUG-313 / BUG-427: 非 MCP 工具带 error 判败；aggregatedOutput=null 不短路 error.message。
+    let cmd_ev = map_tool_completed_with_output(
+        &json!({
+            "item": {
+                "type": "commandExecution",
+                "id": "cmd-1",
+                "status": "completed",
+                "aggregatedOutput": null,
+                "error": { "message": "permission denied" }
+            }
+        }),
+        None,
+    );
+    assert!(matches!(
+        cmd_ev.as_slice(),
+        [DriverEvent::ToolFinished { ok: false, output_summary, .. }] if output_summary == "permission denied"
+    ));
+
+    // BUG-543 / BUG-863: supportedReasoningEfforts 为空时 default_effort 必须为 None。
+    let models = parse_model_list(&json!({
+        "data": [{
+            "id": "gpt-mini",
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": []
+        }]
+    }));
+    assert_eq!(models[0].default_effort, None);
+
+    // BUG-425: 过滤空图片、剥 data: 前缀与换行。
+    let input_items = build_turn_input(&TurnInput {
+        text: "hi".into(),
+        images: vec![
+            ImageAttachment {
+                name: String::new(),
+                mime_type: "image/png".into(),
+                data_base64: "   ".into(),
+            },
+            ImageAttachment {
+                name: String::new(),
+                mime_type: String::new(),
+                data_base64: "data:image/webp;base64,xx\nyy".into(),
+            },
+        ],
+    });
+    let arr = input_items.as_array().expect("items");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[1]["url"], "data:image/webp;base64,xxyy");
+
+    // BUG-426: 缺失 item/started 的完成帧仍须封口草稿防跨工具回滚，且阻断迟到僵尸 ToolStarted。
+    let mut stream = CodexTurnStream::default();
+    let _ = stream.handle_stream_notification(
+        "item/agentMessage/delta",
+        &json!({ "itemId": "msg-1", "delta": "draft" }),
+    );
+    let _ = stream
+        .on_item_completed(&json!({ "item": { "type": "commandExecution", "id": "t-late" } }));
+    assert!(stream.on_error(&json!({ "willRetry": true })).is_empty());
+    let (_, allow_zombie) =
+        stream.on_item_started(&json!({ "item": { "type": "commandExecution", "id": "t-late" } }));
+    assert!(!allow_zombie);
+}
+
+#[tokio::test]
+async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes_turn() {
+    // BUG-060 / BUG-429: thread/resume 遇 429 拒绝必须上抛，不得回退 thread/start 销毁原线程。
+    let (rpc, _inbound, mut peer) = duplex_rpc(4096);
+    let server = tokio::spawn(async move {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "thread/resume");
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": { "code": -32000, "message": "HTTP 429 rate limit exceeded" }
+        }))
+        .await;
+    });
+    let err = open_or_resume_thread(
+        &rpc,
+        super::conn::OpenThreadReq {
+            saved_id: Some("thr-keep".into()),
+            cwd: ".",
+            model: "default",
+            policy: "never",
+            developer_instructions: None,
+            fast: false,
+            mcp_servers: &[],
+        },
+    )
+    .await
+    .expect_err("429 不得回退新建线程");
+    assert!(err.to_string().contains("429"));
+    server.await.expect("server join");
+    rpc.shutdown().await;
+
+    // BUG-535: model/list 翻页中途失败返回空集合交由注册表保旧标 stale。
+    let (rpc2, _inbound2, mut peer2) = duplex_rpc(4096);
+    let server2 = tokio::spawn(async move {
+        let r1 = peer2.recv().await;
+        peer2
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": r1["id"],
+                "result": { "data": [{ "id": "m1" }], "nextCursor": "p2" }
+            }))
+            .await;
+        let r2 = peer2.recv().await;
+        peer2
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": r2["id"],
+                "error": { "code": -32000, "message": "page 2 failed" }
+            }))
+            .await;
+    });
+    let list = fetch_all_codex_models(&rpc2, Duration::from_secs(2)).await;
+    assert!(list.is_empty(), "翻页失败不得返回残缺第 1 页");
+    server2.await.expect("server2 join");
+    rpc2.shutdown().await;
+
+    // BUG-182 + BUG-430 + BUG-860: stop() 收尾活跃轮次；429 与 InvalidInput 不误归 ProviderUnavailable。
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stopped_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(CodexState {
+        bin: std::path::PathBuf::from("/bin/true"),
+        cwd: std::env::temp_dir(),
+        mcp_servers: Vec::new(),
+        auto_compact_tokens: None,
+        system_prompt: None,
+        events,
+        external_id: tokio::sync::Mutex::new(None),
+        model: tokio::sync::Mutex::new("default".into()),
+        effort: tokio::sync::Mutex::new(None),
+        fast: tokio::sync::Mutex::new(false),
+        permission: tokio::sync::Mutex::new(PermissionMode::Ask),
+        conn: crate::session_kit::ConnSlot::default(),
+        ready_gate: tokio::sync::Mutex::new(()),
+        settings_gate: tokio::sync::Mutex::new(()),
+        approvals: crate::session_kit::PendingMap::default(),
+        questions: crate::session_kit::PendingMap::default(),
+        active_turn_id: tokio::sync::Mutex::new(None),
+        start_gate: tokio::sync::Mutex::new(None),
+        usage_tracker: tokio::sync::Mutex::new(CodexUsageTracker::default()),
+        turn_stream: tokio::sync::Mutex::new(CodexTurnStream::default()),
+        quota_cache: Arc::new(CodexQuotaCache::default()),
+        flags: crate::session_kit::TurnFlags::default(),
+        stopped_tx,
+        compacting: std::sync::atomic::AtomicBool::new(false),
+        cancel_grace_ms: std::sync::atomic::AtomicU64::new(5000),
+    });
+    let invalid_payload = classify_codex_failure(
+        &state,
+        None,
+        &ProviderError::InvalidInput("MCP 环境变量冲突".into()),
+        false,
+        ErrorCode::ProviderUnavailable,
+    )
+    .await;
+    assert_eq!(invalid_payload.code, ErrorCode::TurnFailed);
+    let rate_payload = classify_codex_failure(
+        &state,
+        None,
+        &ProviderError::Process("rate_limit_exceeded".into()),
+        false,
+        ErrorCode::ProviderUnavailable,
+    )
+    .await;
+    assert_eq!(rate_payload.code, ErrorCode::RateLimited);
+
+    let session = CodexSession {
+        state: Arc::clone(&state),
+    };
+    let _t = state.flags.try_begin_turn().expect("begin");
+    session.stop().await.expect("stop");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            ..
+        })
+    ));
+}
