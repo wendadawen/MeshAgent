@@ -131,3 +131,31 @@ fn find_in_agent_path_resolves_bare_command_name_via_path() {
     assert_eq!(find_in_agent_path("fake-agent-cli", &search), Some(bin));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v50_075_098_103_992_temp_file_escape_version_and_truncate_guards() {
+    // V50-075: 拒绝含路径分隔符或 .. 的 prefix / ext。
+    assert!(PrivateTempFile::create("../evil", "json", "{}").is_err());
+    assert!(PrivateTempFile::create("ok", "json/evil", "{}").is_err());
+    let valid = PrivateTempFile::create("mesh-test", "json", "{}").expect("valid temp");
+    assert!(valid.path().exists());
+    let p = valid.path().to_path_buf();
+    drop(valid);
+    assert!(!p.exists());
+
+    // V50-098: 未闭合 CSI/OSC 遇换行停止，不吞噬后续输出。
+    assert_eq!(strip_noise("\u{1b}]0;title\nnext line"), "\nnext line");
+    assert_eq!(strip_noise("\u{1b}[31\nrecovered"), "\nrecovered");
+
+    // V50-103: 多行 Warning 不吞掉后续真实版本号。
+    assert_eq!(
+        extract_version_line("Warning: deprecated flag\ncli 1.5.30\n", 120).as_deref(),
+        Some("cli 1.5.30")
+    );
+
+    // V50-992: truncate_chars 严守 max_chars 上限不产生 off-by-1。
+    let trunc = truncate_chars("abcdef", 4);
+    assert_eq!(trunc.chars().count(), 4);
+    assert_eq!(trunc, "abc…");
+    assert_eq!(truncate_chars("abcd", 4), "abcd");
+}

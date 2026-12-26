@@ -197,8 +197,11 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
             );
             saw_blank_line = false;
         }
-        // 忽略尾部纯引导语（如「Reply with ...」），保留真正的问题正文。
-        if line.starts_with("Reply with") || line.starts_with("请回复") {
+        // 仅忽略纯引导语（如「Reply with ...」/「请回复编号」），保留带问号或后续紧跟选项的问题正文。
+        let is_reply_hint = (line.starts_with("Reply with") || line.starts_with("请回复"))
+            && !line.ends_with(['?', '？'])
+            && !followed_by_bracket_opt;
+        if is_reply_hint {
             continue;
         }
         current_prompt = Some(if saw_blank_line {
@@ -221,6 +224,15 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
     build_question_set(items, keys)
 }
 
+/// 判断多题回答中是否至少包含一行合法的题号前缀（如 `1. ...` / `2、...`）。
+pub(crate) fn has_numbered_answer_line(expected_count: usize, raw_answer: &str) -> bool {
+    raw_answer
+        .trim()
+        .lines()
+        .filter(|raw| !raw.starts_with(char::is_whitespace))
+        .any(|raw| parse_answer_line(raw.trim(), expected_count).is_some())
+}
+
 /// 将前端提交的回答文本按题号映射回每个问题的 key（支持单题直填与多题 `1. ...` 分行回答）。
 pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(String, String)> {
     let trimmed = raw_answer.trim();
@@ -230,34 +242,34 @@ pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(S
     if keys.len() == 1 {
         return vec![(keys[0].clone(), trimmed.to_owned())];
     }
-    let mut numbered: Vec<(usize, String)> = Vec::new();
+    let mut numbered: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut last_idx: Option<usize> = None;
     for raw_line in trimmed.lines() {
         let is_indented = raw_line.starts_with(char::is_whitespace);
         let s = raw_line.trim();
         if !is_indented
             && let Some((idx, rest)) = parse_answer_line(s, keys.len())
-            && !numbered.iter().any(|(seen, _)| *seen == idx)
+            && let std::collections::hash_map::Entry::Vacant(slot) = numbered.entry(idx)
         {
-            numbered.push((idx, rest.to_owned()));
-        } else if let Some(last) = numbered.last_mut()
+            slot.insert(rest.to_owned());
+            last_idx = Some(idx);
+        } else if let Some(prev_idx) = last_idx
             && !s.is_empty()
+            && let Some(last) = numbered.get_mut(&prev_idx)
         {
-            if !last.1.is_empty() {
-                last.1.push('\n');
+            if !last.is_empty() {
+                last.push('\n');
             }
-            last.1.push_str(s);
+            last.push_str(s);
         }
     }
+    let has_numbered = !numbered.is_empty();
     let mut out = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
-        let ans = if numbered.is_empty() {
+        let ans = if !has_numbered {
             trimmed.to_owned()
         } else {
-            numbered
-                .iter()
-                .find(|(num, _)| *num == i + 1)
-                .map(|(_, text)| text.clone())
-                .unwrap_or_default()
+            numbered.remove(&(i + 1)).unwrap_or_default()
         };
         out.push((key.clone(), ans));
     }
@@ -316,6 +328,12 @@ fn detect_multi_select_hint(prompt: &str) -> bool {
         "单选",
         "不可多选",
         "不支持多选",
+        "不要多选",
+        "别多选",
+        "勿多选",
+        "非多选",
+        "不得多选",
+        "禁止多选",
         "只能选一个",
         "仅选一项",
         "任选其一",

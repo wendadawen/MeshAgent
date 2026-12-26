@@ -169,11 +169,17 @@ impl DriverSession for MockSession {
         _thinking: bool,
         _context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
         *self.shared.model.lock().await = model.to_string();
         Ok(())
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
         *self.shared.permission.lock().await = permission;
         Ok(())
     }
@@ -196,7 +202,10 @@ impl DriverSession for MockSession {
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
         self.shared
             .events
-            .send(DriverEvent::ContextUpdated { used, limit: None })
+            .send(DriverEvent::ContextUpdated {
+                used,
+                limit: Some(CONTEXT_LIMIT),
+            })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
         self.shared
             .events
@@ -241,5 +250,69 @@ async fn clear_turn(shared: &Shared, ctrl: &TurnCtrl) {
     };
     if same {
         *slot = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn v50_378_813_unique_call_ids_bracket_check_compact_limit_and_stopped_errors() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = MockSession::new(
+            tx,
+            "ext-1".into(),
+            "mock-default".into(),
+            PermissionMode::Auto,
+            Vec::new(),
+        );
+        // 缺少右括号 "[need_approval" 不得误触发审批，且跨轮 call_id 不碰撞。
+        session
+            .send_turn(TurnInput::text("hello [need_approval"))
+            .await
+            .expect("turn1");
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    DriverEvent::ApprovalRequested { .. } => panic!("不应误触发审批"),
+                    DriverEvent::ToolStarted { call_id, .. } => ids.push(call_id),
+                    DriverEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            if ids.len() == 1 {
+                session
+                    .send_turn(TurnInput::text("second"))
+                    .await
+                    .expect("turn2");
+            }
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
+        // compact() 返回明确 limit。
+        session.compact().await.expect("compact");
+        let mut saw_limit = false;
+        while let Some(ev) = rx.recv().await {
+            if let DriverEvent::ContextUpdated { limit, .. } = ev {
+                saw_limit = limit == Some(CONTEXT_LIMIT);
+            }
+            if matches!(ev, DriverEvent::TurnFinished { .. }) {
+                break;
+            }
+        }
+        assert!(saw_limit);
+
+        // stop() 后 set_model / set_permission 均返回 Err。
+        session.stop().await.expect("stop");
+        assert!(
+            session
+                .set_model("m2", None, false, false, None)
+                .await
+                .is_err()
+        );
+        assert!(session.set_permission(PermissionMode::Ask).await.is_err());
     }
 }

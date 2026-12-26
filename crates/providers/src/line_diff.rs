@@ -65,12 +65,8 @@ pub(crate) fn format_text_diff(
     old_text: Option<&str>,
     new_text: Option<&str>,
 ) -> Option<String> {
-    let clean_path: String = path
-        .trim()
-        .chars()
-        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
-        .collect();
-    let clean_path = clean_path.trim();
+    let clean_path = crate::diff_util::sanitize_diff_path(path);
+    let clean_path = clean_path.as_str();
     if clean_path.is_empty() {
         return None;
     }
@@ -335,11 +331,23 @@ impl HunkWriter<'_> {
         }
         let (mut del_total, mut ins_total, mut ctx_total) = (0usize, 0usize, 0usize);
         let (mut del_total_b, mut ins_total_b, mut ctx_total_b) = (0usize, 0usize, 0usize);
-        for &op in hunk_ops {
+        for (pos, &op) in hunk_ops.iter().enumerate() {
             match op {
-                EditOp::Equal(i, _) => {
-                    ctx_total += 1;
-                    ctx_total_b += self.old_lines[i].len() + 2;
+                EditOp::Equal(i, j) => {
+                    if nl_changed
+                        && i + 1 == self.old_lines.len()
+                        && j + 1 == self.new_lines.len()
+                        && pos + 1 == hunk_ops.len()
+                    {
+                        del_total += 1;
+                        ins_total += 1;
+                        let extra = usize::from(!self.old_has_nl) + usize::from(!self.new_has_nl);
+                        del_total_b += self.old_lines[i].len() + 2 + extra * NO_NL.len();
+                        ins_total_b += self.new_lines[j].len() + 2;
+                    } else {
+                        ctx_total += 1;
+                        ctx_total_b += self.old_lines[i].len() + 2;
+                    }
                 }
                 EditOp::Delete(i) => {
                     del_total += 1;
@@ -352,7 +360,7 @@ impl HunkWriter<'_> {
             }
         }
         let full_bytes = ctx_total_b + del_total_b + ins_total_b;
-        let fits_lines = hunk_ops.len() <= self.rem_lines;
+        let fits_lines = ctx_total + del_total + ins_total <= self.rem_lines;
         let fits_bytes = full_bytes <= body_cap;
         let (ctx_budget, del_budget, ins_budget, ctx_cap, del_cap, ins_cap) =
             if fits_lines && fits_bytes {
@@ -375,7 +383,9 @@ impl HunkWriter<'_> {
         let (mut ctx_b, mut del_b, mut ins_b) = (0usize, 0usize, 0usize);
         let mut eff_old_pos = old_pos;
         let mut eff_new_pos = new_pos;
-        let mut truncated_change = false;
+        let mut del_stopped = false;
+        let mut ins_stopped = false;
+        let truncated_change = false;
         let mut complete = true;
         for &op in hunk_ops {
             let emitted = ctx_used + del_used + ins_used;
@@ -385,8 +395,11 @@ impl HunkWriter<'_> {
                     let is_new_last = j + 1 == self.new_lines.len();
                     if nl_changed && is_old_last && is_new_last {
                         let line = self.old_lines[i];
-                        let cost = (line.len() + 2) * 2 + NO_NL.len();
-                        if !fits_bytes && body.len() + cost > body_cap {
+                        let marker_bytes = (usize::from(!self.old_has_nl)
+                            + usize::from(!self.new_has_nl))
+                            * NO_NL.len();
+                        let cost = (line.len() + 2) * 2 + marker_bytes;
+                        if emitted + 2 > self.rem_lines || body.len() + cost > body_cap {
                             complete = false;
                             break;
                         }
@@ -432,6 +445,10 @@ impl HunkWriter<'_> {
                     ctx_b += cost;
                 }
                 EditOp::Delete(i) => {
+                    if del_stopped || del_used >= del_budget {
+                        complete = false;
+                        continue;
+                    }
                     let needs_no_nl =
                         nl_changed && i + 1 == self.old_lines.len() && !self.old_has_nl;
                     let marker_len = if needs_no_nl { NO_NL.len() } else { 0 };
@@ -452,11 +469,16 @@ impl HunkWriter<'_> {
                         del_used += 1;
                         del_b += cost;
                     } else {
-                        truncated_change = true;
+                        // 超长中间行截断后立即停止本侧后续短行，保持 hunk 连续性；但仍允许另一侧按公平配额输出。
+                        del_stopped = true;
                         complete = false;
                     }
                 }
                 EditOp::Insert(j) => {
+                    if ins_stopped || ins_used >= ins_budget {
+                        complete = false;
+                        continue;
+                    }
                     let needs_no_nl =
                         nl_changed && j + 1 == self.new_lines.len() && !self.new_has_nl;
                     let marker_len = if needs_no_nl { NO_NL.len() } else { 0 };
@@ -477,7 +499,7 @@ impl HunkWriter<'_> {
                         ins_used += 1;
                         ins_b += cost;
                     } else {
-                        truncated_change = true;
+                        ins_stopped = true;
                         complete = false;
                     }
                 }

@@ -138,13 +138,13 @@ fn find_in_agent_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
     }
 }
 
-/// 按“显式环境变量覆盖（纯命令名走 PATH，含路径成分直查）→ 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
+/// 按“显式环境变量覆盖（设置且非空时绝不静默回退 PATH）→ 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
 pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
     let path_var = agent_search_path().unwrap_or_default();
     if let Some(raw) = env_override.and_then(std::env::var_os)
         && !raw.is_empty()
     {
-        let resolved = match raw.to_str().map(str::trim) {
+        return match raw.to_str().map(str::trim) {
             Some(name) if !name.is_empty() => find_in_agent_path(name, &path_var),
             Some(_) => None,
             None => {
@@ -161,9 +161,6 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
                 }
             }
         };
-        if let Some(path) = resolved {
-            return Some(path);
-        }
     }
     if path_var.is_empty() {
         return None;
@@ -201,11 +198,11 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
     }
 }
 
-/// 探测 CLI 版本号（各 CLI 驱动共用）。
+/// 探测 CLI 版本号（跳过前置 Warning/诊断行，各 CLI 驱动共用）。
 pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Option<String> {
     match run_short(bin, &["--version"], time_limit).await {
-        Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
-            .or_else(|| first_non_empty_line(&out.stderr, 120)),
+        Ok(out) if out.success => extract_version_line(&out.stdout, 120)
+            .or_else(|| extract_version_line(&out.stderr, 120)),
         _ => None,
     }
 }
@@ -372,24 +369,44 @@ pub(crate) fn strip_noise(input: &str) -> String {
 }
 
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = text.chars();
     let mut out = String::new();
-    for (idx, ch) in text.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
         out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
     }
     out
 }
 
-fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
+fn line_looks_like_version(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    if low.starts_with("warning:")
+        || low.starts_with("warn:")
+        || low.starts_with("notice:")
+        || low.starts_with("info:")
+    {
+        return false;
+    }
+    crate::acp::map::parse_semver(line).is_some()
+}
+
+fn extract_version_line(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned = strip_noise(raw);
-    let line = cleaned
+    let picked = cleaned
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let text = truncate_chars(line, max_chars);
+        .find(|line| !line.is_empty() && line_looks_like_version(line))
+        .or_else(|| cleaned.lines().map(str::trim).find(|line| !line.is_empty()))?;
+    let text = truncate_chars(picked, max_chars);
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -401,14 +418,22 @@ fn is_regular_file(path: &Path) -> bool {
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     match chars.next() {
         Some('[') => {
-            for ch in chars.by_ref() {
+            while let Some(&ch) = chars.peek() {
+                if matches!(ch, '\n' | '\r' | '\u{1b}') {
+                    break;
+                }
+                chars.next();
                 if ('\u{40}'..='\u{7e}').contains(&ch) {
                     break;
                 }
             }
         }
         Some(']') => {
-            while let Some(ch) = chars.next() {
+            while let Some(&ch) = chars.peek() {
+                if matches!(ch, '\n' | '\r') {
+                    break;
+                }
+                chars.next();
                 if ch == '\u{7}' {
                     break;
                 }
@@ -427,9 +452,23 @@ pub(crate) struct PrivateTempFile {
     path: PathBuf,
 }
 
+fn is_safe_temp_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.contains(['/', '\\', '\0'])
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl PrivateTempFile {
     pub(crate) fn create(prefix: &str, ext: &str, contents: &str) -> Result<Self, ProviderError> {
         use std::io::Write;
+        if !is_safe_temp_segment(prefix) || !is_safe_temp_segment(ext) {
+            return Err(ProviderError::InvalidInput(
+                "私有临时文件前缀或扩展名包含非法字符".into(),
+            ));
+        }
         let path = std::env::temp_dir().join(format!("{prefix}-{}.{ext}", uuid::Uuid::new_v4()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);

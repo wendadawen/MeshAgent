@@ -106,12 +106,20 @@ pub fn resolve_launch_auto_compact(
                 return Some("off".into());
             }
             if let Some(pct) = parse_percent(trimmed) {
-                return percent_to_tokens(context_limit, pct).map(|n| n.to_string());
+                if pct == 100 {
+                    return None;
+                }
+                let tokens = percent_to_tokens(context_limit, pct, MIN_AUTO_COMPACT_TOKENS)?;
+                return (tokens < context_limit).then(|| tokens.to_string());
             }
             if trimmed.ends_with('%') {
                 return None;
             }
-            parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS).map(|n| n.to_string())
+            let tokens = parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)?;
+            if context_limit > 0 && tokens >= context_limit {
+                return None;
+            }
+            Some(tokens.to_string())
         }
     }
 }
@@ -143,7 +151,7 @@ pub fn auto_compact_threshold(
         if pct == 100 {
             return None;
         }
-        percent_to_tokens(context_limit, pct)?
+        percent_to_tokens(context_limit, pct, min_tokens)?
     } else if trimmed.ends_with('%') {
         return None;
     } else {
@@ -195,14 +203,13 @@ pub(crate) fn parse_codex_launch_auto_compact(raw: Option<&str>) -> Option<u64> 
     parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)
 }
 
-fn percent_to_tokens(context_limit: u64, pct: u32) -> Option<u64> {
-    if context_limit < MIN_AUTO_COMPACT_TOKENS || !(1..=100).contains(&pct) {
+fn percent_to_tokens(context_limit: u64, pct: u32, min_tokens: u64) -> Option<u64> {
+    if context_limit < min_tokens || !(1..=100).contains(&pct) {
         return None;
     }
     let scaled = ((u128::from(context_limit) * u128::from(pct)) + 50) / 100;
-    u64::try_from(scaled)
-        .ok()
-        .map(|n| n.clamp(MIN_AUTO_COMPACT_TOKENS, context_limit))
+    let tokens = u64::try_from(scaled).ok()?;
+    (tokens >= min_tokens && tokens < context_limit).then_some(tokens)
 }
 
 fn parse_percent(raw: &str) -> Option<u32> {
@@ -234,7 +241,7 @@ fn strip_valid_separators(raw: &str, allow_dot: bool) -> Option<String> {
                 prev_sep = false;
             }
             b',' | b'_' => {
-                if prev_sep || idx + 1 == bytes.len() || bytes[idx + 1] == b'.' {
+                if seen_dot || prev_sep || idx + 1 == bytes.len() || bytes[idx + 1] == b'.' {
                     return None;
                 }
                 prev_sep = true;
@@ -358,6 +365,10 @@ mod tests {
         );
         assert_eq!(
             resolve_launch_auto_compact(ProviderKind::Codex, Some("1%"), 50_000),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("1%"), 100_000),
             Some("1000".into())
         );
         // 保留关闭与旧绝对配置。
@@ -493,6 +504,21 @@ mod tests {
         assert_eq!(
             resolve_launch_auto_compact(ProviderKind::Claude, Some("800k"), 1_000_000),
             Some("800000".into())
+        );
+        // V50-098 / V50-376: 小数点后禁止分隔符；Codex 100% / 越界绝对值及 Claude 低于最小阈值均返回 None。
+        assert!(normalize_auto_compact(ProviderKind::Codex, "1.2,3K").is_err());
+        assert!(normalize_auto_compact(ProviderKind::Codex, "1.2_3K").is_err());
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("100%"), 200_000),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("900K"), 200_000),
+            None
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Claude, Some("50%"), 10_000),
+            None
         );
     }
 }

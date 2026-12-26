@@ -64,7 +64,36 @@ fn extract_result_path(result: &Value) -> Option<&str> {
     })
 }
 
+const MAX_DIFF_PATH_BYTES: usize = 1024;
+const MAX_STRUCTURED_PATCH_BYTES: usize = 48 * 1024;
+
+/// 清洗并截断补丁文件路径，防止 `\n`/`\r`/`\0` 注入伪造 diff 文件头或撑破体量护栏。
+pub(crate) fn sanitize_diff_path(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= MAX_DIFF_PATH_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_DIFF_PATH_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
 fn paths_refer_to_same_target(expected: &str, actual: &str) -> bool {
+    let exp_dot_anchored = expected.trim().replace('\\', "/").starts_with("./");
+    let act_dot_anchored = actual.trim().replace('\\', "/").starts_with("./");
     let normalize = |p: &str| {
         let mut s = p.trim().replace('\\', "/");
         while let Some(rest) = s.strip_prefix("./") {
@@ -77,12 +106,13 @@ fn paths_refer_to_same_target(expected: &str, actual: &str) -> bool {
     if exp == act {
         return true;
     }
-    let boundary_suffix = |longer: &str, shorter: &str| {
-        longer
-            .strip_suffix(shorter)
-            .is_some_and(|prefix| prefix.ends_with('/'))
+    let boundary_suffix = |longer: &str, shorter: &str, shorter_dot_anchored: bool| {
+        !shorter_dot_anchored
+            && longer
+                .strip_suffix(shorter)
+                .is_some_and(|prefix| prefix.ends_with('/'))
     };
-    boundary_suffix(&exp, &act) || boundary_suffix(&act, &exp)
+    boundary_suffix(&exp, &act, act_dot_anchored) || boundary_suffix(&act, &exp, exp_dot_anchored)
 }
 
 /// 从 Claude `toolUseResult` 提取与当前 `call_id` / `expected_path` 精确绑定的三态 Diff。
@@ -105,12 +135,17 @@ pub(crate) fn extract_claude_tool_result_diff(
     {
         return ClaudeToolResultDiff::Absent;
     }
-    let Some(path) = extract_result_path(result) else {
+    let Some(raw_path) = extract_result_path(result) else {
         return ClaudeToolResultDiff::Absent;
     };
     if let Some(exp_path) = expected_path.filter(|s| !s.is_empty())
-        && !paths_refer_to_same_target(exp_path, path)
+        && !paths_refer_to_same_target(exp_path, raw_path)
     {
+        return ClaudeToolResultDiff::Absent;
+    }
+    let path_owned = sanitize_diff_path(raw_path);
+    let path = path_owned.as_str();
+    if path.is_empty() {
         return ClaudeToolResultDiff::Absent;
     }
     let mut empty_patch_non_create = false;
@@ -118,7 +153,7 @@ pub(crate) fn extract_claude_tool_result_diff(
         if !hunks.is_empty() {
             let mut out = format!("--- a/{path}\n+++ b/{path}\n");
             let mut has_hunk = false;
-            for hunk in hunks {
+            'outer: for hunk in hunks {
                 let old_start = hunk.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
                 let old_lines = hunk.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
                 let new_start = hunk.get("newStart").and_then(Value::as_u64).unwrap_or(1);
@@ -126,11 +161,33 @@ pub(crate) fn extract_claude_tool_result_diff(
                 let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
                     continue;
                 };
-                out.push_str(&format!(
-                    "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
-                ));
+                let hdr = format!("@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n");
+                if out.len().saturating_add(hdr.len()) > MAX_STRUCTURED_PATCH_BYTES {
+                    break;
+                }
+                out.push_str(&hdr);
                 for line in lines.iter().filter_map(Value::as_str) {
-                    out.push_str(line);
+                    // 严禁行内换行注入伪造 `+++ b/forged.rs` 文件头，且严格守住 48 KiB 体积护栏。
+                    let safe_line: String = line
+                        .chars()
+                        .map(|c| {
+                            if matches!(c, '\n' | '\r' | '\0') {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect();
+                    let rem = MAX_STRUCTURED_PATCH_BYTES.saturating_sub(out.len() + 1);
+                    if rem == 0 {
+                        has_hunk = true;
+                        break 'outer;
+                    }
+                    let mut end = safe_line.len().min(rem);
+                    while end > 0 && !safe_line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&safe_line[..end]);
                     out.push('\n');
                 }
                 has_hunk = true;
@@ -290,12 +347,12 @@ fn has_complete_patch_header(body: &str) -> bool {
     matches!(
         (lines.next(), lines.next(), lines.next()),
         (Some(old_hdr), Some(new_hdr), Some(third))
-            if (old_hdr.starts_with("--- ") && new_hdr.starts_with("+++ ") && third.starts_with("@@ "))
+            if is_unified_file_pair(old_hdr, new_hdr) && third.starts_with("@@ ")
     ) || {
         let mut hdr_lines = body.lines();
         matches!(
-            (hdr_lines.next(), hdr_lines.next(), hdr_lines.next()),
-            (Some(old_hdr), Some(new_hdr), None) if is_unified_file_pair(old_hdr, new_hdr)
+            (hdr_lines.next(), hdr_lines.next()),
+            (Some(old_hdr), Some(new_hdr)) if is_unified_file_pair(old_hdr, new_hdr)
         )
     }
 }
@@ -310,6 +367,8 @@ fn is_binary_patch(body: &str) -> bool {
 
 /// 归一化 Codex `fileChange.changes[].diff` 为标准单文件 unified diff（补全缺失的文件头与 `@@` hunk 头）。
 pub(crate) fn normalize_file_patch(path: &str, raw_diff: &str) -> String {
+    let clean_path = sanitize_diff_path(path);
+    let path = clean_path.as_str();
     let trimmed = raw_diff.trim_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return String::new();
@@ -347,249 +406,5 @@ pub(crate) fn normalize_file_patch(path: &str, raw_diff: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn formats_create_edit_delete_and_acp_diff_blocks() {
-        let created = format_text_diff("src/new.rs", None, Some("fn a() {}\n")).unwrap();
-        assert!(created.contains("--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+fn a() {}"));
-
-        let edited = format_text_diff(
-            "src/lib.rs",
-            Some("a\nb\nc\nd\nold\ne\nf\ng\nh\n"),
-            Some("a\nb\nc\nd\nnew\ne\nf\ng\nh\n"),
-        )
-        .unwrap();
-        assert!(edited.contains("@@ -2,7 +2,7 @@"));
-        assert!(edited.contains("-old\n+new"));
-        assert!(!edited.contains("\n a\n"));
-
-        let acp = extract_acp_diff_content(&json!({
-            "content": [{
-                "type": "diff",
-                "path": "src/config/settings.py",
-                "oldText": "X = 1\n",
-                "newText": "X = 2\n"
-            }]
-        }))
-        .unwrap();
-        assert!(acp.contains("--- a/src/config/settings.py\n+++ b/src/config/settings.py"));
-        assert!(acp.contains("-X = 1\n+X = 2"));
-    }
-
-    #[test]
-    fn extracts_claude_structured_patch_and_normalizes_codex_bare_diff() {
-        let msg = json!({
-            "toolUseResult": {
-                "filePath": "src/app.ts",
-                "structuredPatch": [{
-                    "oldStart": 10,
-                    "oldLines": 2,
-                    "newStart": 10,
-                    "newLines": 2,
-                    "lines": [" const a = 1;", "-const b = 2;", "+const b = 3;"]
-                }]
-            }
-        });
-        let patch = match extract_claude_tool_result_diff(msg.get("toolUseResult"), None, None) {
-            ClaudeToolResultDiff::Patch(p) => p,
-            other => panic!("expected Patch, got {other:?}"),
-        };
-        assert!(patch.contains("@@ -10,2 +10,2 @@"));
-        assert!(patch.contains("-const b = 2;\n+const b = 3;"));
-
-        let codex = normalize_file_patch("src/main.rs", "+println!(\"hi\");");
-        assert!(codex.contains("--- a/src/main.rs\n+++ b/src/main.rs\n@@ -0,0 +1,1 @@"));
-    }
-
-    #[test]
-    fn normalize_file_patch_preserves_context_spaces_and_handles_deleted_dash_comments() {
-        // 1) 首尾上下文空格与空上下文行 `' '` 均须保留，避免 hunk 行数错位。
-        let with_hunk = normalize_file_patch(
-            "src/a.rs",
-            "\r\n@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n \r\n",
-        );
-        assert_eq!(
-            with_hunk,
-            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n "
-        );
-
-        let bare_context = normalize_file_patch("src/b.rs", " fn keep() {}\n-old\n+new\n \n");
-        assert_eq!(
-            bare_context,
-            "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,3 +1,3 @@\n fn keep() {}\n-old\n+new\n "
-        );
-
-        // 2) 删除 `-- ` 注释或同时新增 `++ ` 行的裸补丁不得被误判为已有 unified diff 文件头。
-        let sql_comment = normalize_file_patch("db/init.sql", "--- old comment\n+-- new comment\n");
-        assert_eq!(
-            sql_comment,
-            "--- a/db/init.sql\n+++ b/db/init.sql\n@@ -1,1 +1,1 @@\n--- old comment\n+-- new comment"
-        );
-        let dash_plus_bare = normalize_file_patch("doc.md", "--- old line\n+++ new line\n");
-        assert_eq!(
-            dash_plus_bare,
-            "--- a/doc.md\n+++ b/doc.md\n@@ -1,1 +1,1 @@\n--- old line\n+++ new line"
-        );
-        let single_del = normalize_file_patch("db/drop.sql", "--- removed comment\n");
-        assert_eq!(
-            single_del,
-            "--- a/db/drop.sql\n+++ b/db/drop.sql\n@@ -1,1 +0,0 @@\n--- removed comment"
-        );
-        assert_eq!(normalize_file_patch("empty.rs", "\r\n"), "");
-
-        // 3) 确实带有 `--- ` 与 `+++ ` 文件头的完整补丁保持原样且不丢尾空上下文行。
-        let full = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n \n";
-        assert_eq!(
-            normalize_file_patch("x.rs", full),
-            "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n "
-        );
-    }
-
-    #[test]
-    fn claude_and_acp_mappers_preserve_unified_diff_on_edit_tool_finish() {
-        // 1) Claude Edit 工具在 tool_result 仅返回一句文本时，用预捕获的 old_string/new_string 补齐 unified diff。
-        let mut parser = crate::claude::map::ClaudeTurnParser::new(None);
-        let (started, _) = parser.push(&json!({
-            "type": "assistant",
-            "message": {
-                "id": "m1",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "call-edit-1",
-                    "name": "Edit",
-                    "input": {
-                        "file_path": "src/lib.rs",
-                        "old_string": "let x = 1;",
-                        "new_string": "let x = 2;"
-                    }
-                }]
-            }
-        }));
-        assert!(started.iter().any(|e| matches!(e, crate::traits::DriverEvent::ToolStarted { call_id, .. } if call_id == "call-edit-1")));
-        let (finished, _) = parser.push(&json!({
-            "type": "user",
-            "message": {
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": "call-edit-1",
-                    "content": "The file src/lib.rs has been updated successfully."
-                }]
-            }
-        }));
-        assert!(finished.iter().any(|e| matches!(
-            e,
-            crate::traits::DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }
-            if call_id == "call-edit-1" && output_summary.contains("-let x = 1;\n+let x = 2;")
-        )));
-
-        // 2) ACP tool_call_update 同时带普通摘要 rawOutput 和 type=diff content 时，保留可读 unified diff。
-        let acp_events = crate::acp::map::map_session_update_with_state(
-            &json!({
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "acp-1",
-                    "kind": "edit",
-                    "status": "completed",
-                    "rawOutput": { "message": "Made 1 replacement in src/app.py (+1/-1 lines)" },
-                    "content": [{
-                        "type": "diff",
-                        "path": "src/app.py",
-                        "oldText": "DEBUG = False\n",
-                        "newText": "DEBUG = True\n"
-                    }]
-                }
-            }),
-            true,
-        );
-        assert!(acp_events.iter().any(|e| matches!(
-            e,
-            crate::traits::DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }
-            if call_id == "acp-1" && output_summary.contains("-DEBUG = False\n+DEBUG = True")
-        )));
-    }
-
-    #[test]
-    fn windows_rel_paths_call_id_aliases_binary_crlf_and_trailing_blank_lines() {
-        // Windows .\ 相对路径必须与 ./ 等价，命中 NoChange 防护。
-        let same = json!({
-            "filePath": ".\\src\\a.rs",
-            "structuredPatch": [],
-            "originalFile": "x",
-            "content": "x"
-        });
-        assert_eq!(
-            extract_claude_tool_result_diff(Some(&same), Some("c1"), Some("./src/a.rs")),
-            ClaudeToolResultDiff::NoChange
-        );
-        // toolUseId 为空串时必须继续回退 tool_use_id 阻断跨调用串包。
-        let mismatch = json!({
-            "toolUseId": "",
-            "tool_use_id": "other-call",
-            "filePath": "src/a.rs",
-            "originalFile": "a",
-            "content": "b"
-        });
-        assert_eq!(
-            extract_claude_tool_result_diff(Some(&mismatch), Some("c1"), Some("src/a.rs")),
-            ClaudeToolResultDiff::Absent
-        );
-        // 主键 null 不得短路别名回退，structuredPatch 尾空行必须保留。
-        let alias = json!({
-            "filePath": "src/a.rs",
-            "originalFile": null,
-            "original_file": "a\n",
-            "content": null,
-            "updatedFile": "b\n"
-        });
-        assert!(matches!(
-            extract_claude_tool_result_diff(Some(&alias), None, Some("src/a.rs")),
-            ClaudeToolResultDiff::Patch(p) if p.contains("-a\n+b")
-        ));
-        let trailing_blank = json!({
-            "filePath": "src/a.rs",
-            "structuredPatch": [{
-                "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 2,
-                "lines": [" a", "+"]
-            }]
-        });
-        let trailing_blank_2 = json!({
-            "filePath": "src/a.rs",
-            "structuredPatch": [{
-                "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 2,
-                "lines": [" a", ""]
-            }]
-        });
-        assert!(matches!(
-            extract_claude_tool_result_diff(Some(&trailing_blank), None, None),
-            ClaudeToolResultDiff::Patch(p) if p.ends_with("\n+")
-        ));
-        assert!(matches!(
-            extract_claude_tool_result_diff(Some(&trailing_blank_2), None, None),
-            ClaudeToolResultDiff::Patch(p) if p.ends_with("\n a\n")
-        ));
-        // ACP oldText: null 时回退 old_text，不伪造 /dev/null 新建。
-        let acp = extract_acp_diff_content(&json!({
-            "content": [{
-                "type": "diff", "path": "a.rs",
-                "oldText": null, "old_text": "old\n",
-                "newText": null, "new_text": "new\n"
-            }]
-        }))
-        .expect("acp alias");
-        assert!(acp.contains("--- a/a.rs") && !acp.contains("/dev/null"));
-
-        // 二进制、index 头、空文件头与全 CRLF 补丁归一化。
-        let bin = "GIT binary patch\nliteral 4\n";
-        assert_eq!(normalize_file_patch("img.png", bin), bin.trim_end());
-        let with_idx = "index 111..222 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-a\n+b";
-        assert_eq!(normalize_file_patch("x.rs", with_idx), with_idx);
-        let empty_hdr = "--- a/empty\n+++ b/empty";
-        assert_eq!(normalize_file_patch("empty", empty_hdr), empty_hdr);
-        let crlf = "@@ -1,1 +1,1 @@\r\n-old\r\n+new\r\n";
-        assert!(!normalize_file_patch("w.txt", crlf).contains('\r'));
-    }
-}
+#[path = "diff_util_tests.rs"]
+mod tests;

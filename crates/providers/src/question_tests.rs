@@ -189,3 +189,23 @@ fn structured_question_aliases_fall_back_past_null_and_empty_primary_keys() {
     assert_eq!(parsed.items[0].options[0].label, "选项一");
     assert_eq!(parsed.items[0].options[1].label, "选项二");
 }
+
+#[test]
+fn v50_097_215_806_negated_multi_select_reply_question_and_large_keys() {
+    assert!(!detect_multi_select_hint("以下方案请选择（不要多选）"));
+    assert!(has_numbered_answer_line(2, "1. host\n2. 8080"));
+    assert!(!has_numbered_answer_line(2, "db.internal"));
+
+    let q = parse_numbered_question_text("请回复你要用哪个？\n- [1] A\n- [2] B").expect("question");
+    assert_eq!(q.items[0].prompt, "请回复你要用哪个？");
+
+    let keys: Vec<String> = (1..=2000).map(|i| format!("k{i}")).collect();
+    let raw: String = (1..=2000)
+        .map(|i| format!("{i}. v{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let decoded = decode_answers_by_key(&keys, &raw);
+    assert_eq!(decoded.len(), 2000);
+    assert_eq!(decoded[0], ("k1".to_owned(), "v1".to_owned()));
+    assert_eq!(decoded[1999], ("k2000".to_owned(), "v2000".to_owned()));
+}

@@ -39,7 +39,7 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
         return question_turn(shared, ctrl).await;
     }
     let permission = *shared.permission.lock().await;
-    if text.contains("[need_approval")
+    if text.contains("[need_approval]")
         || (permission == PermissionMode::Ask && text.contains("[tool]"))
     {
         return approval_turn(shared, ctrl, text).await;
@@ -147,7 +147,7 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
         }
         Some(ApprovalDecision::Allow) => {
             let marker = marker(shared).await;
-            let call_id = "mock-shell".to_string();
+            let call_id = format!("mock-shell-{}", uuid::Uuid::new_v4());
             let steps = [
                 DriverEvent::ToolStarted {
                     call_id: call_id.clone(),
@@ -190,14 +190,15 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
         }
     }
     let summary = truncate_chars(text, 80);
+    let call_id = format!("mock-echo-{}", uuid::Uuid::new_v4());
     let tools = [
         DriverEvent::ToolStarted {
-            call_id: "mock-echo".into(),
+            call_id: call_id.clone(),
             name: "echo".into(),
             input_summary: summary,
         },
         DriverEvent::ToolFinished {
-            call_id: "mock-echo".into(),
+            call_id,
             ok: true,
             output_summary: "完成".into(),
             input_summary: None,
