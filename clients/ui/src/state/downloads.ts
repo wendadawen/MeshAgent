@@ -113,12 +113,14 @@ export async function downloadWorkspaceFile(
   const controller = new AbortController();
   const { signal } = controller;
   activeDownloads.set(key, controller);
-  const stopWatchingHub = useMesh.subscribe((state, prev) => {
-    if (state.hubId !== prev.hubId) controller.abort();
-  });
-  const stopWatchingEpoch = subscribeHubEpoch(() => {
+  const abortAndRelease = () => {
+    if (activeDownloads.get(key) === controller) activeDownloads.delete(key);
     controller.abort();
+  };
+  const stopWatchingHub = useMesh.subscribe((state, prev) => {
+    if (state.hubId !== prev.hubId) abortAndRelease();
   });
+  const stopWatchingEpoch = subscribeHubEpoch(abortAndRelease);
   const toastId = toast(`准备下载 ${fileName}`, "monitor", "", "info", {
     label: "取消下载",
     onClick: () => controller.abort(),

@@ -142,19 +142,21 @@ async function drainSlot(sessionId: string, slot: ModelSwitchSlot): Promise<void
         if (slot.seq !== sentSeq) continue;
         const { type: _type, ...updated } = reply;
         const pref = toModelPref(updated);
-        const existing = sessionById(useMesh.getState().sessions, updated.id);
-        const isFresh = !existing || updated.updated_at >= existing.updated_at;
-        if (isFresh && pref) claimSyncSeq("modelPrefs", nextSyncSeq());
-        useMesh.setState((s) => {
-          const nextSessions = upsertFreshSession(s.sessions, updated);
-          if (nextSessions === s.sessions) return s;
-          return {
-            sessions: nextSessions,
-            ...(pref
-              ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) }
-              : {}),
-          };
-        });
+        const curState = useMesh.getState();
+        const nextSessions = upsertFreshSession(curState.sessions, updated);
+        if (nextSessions !== curState.sessions) {
+          if (pref) claimSyncSeq("modelPrefs", nextSyncSeq());
+          useMesh.setState((s) => {
+            const latestSessions = upsertFreshSession(s.sessions, updated);
+            if (latestSessions === s.sessions) return s;
+            return {
+              sessions: latestSessions,
+              ...(pref
+                ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) }
+                : {}),
+            };
+          });
+        }
         if (slot.seq === sentSeq && slots.get(sessionId) === slot) {
           dropPendingEntry(sessionId);
         }

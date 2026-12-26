@@ -34,9 +34,14 @@ function clearsDismissedOnEvent(update: UpdateState): boolean {
     update.status === "checking" ||
     update.status === "downloading" ||
     update.status === "installing" ||
+    update.status === "ready" ||
     update.status === "idle" ||
     update.status === "up_to_date"
   );
+}
+
+function isActiveOrReadyInstallState(status: UpdateState["status"]): boolean {
+  return status === "downloading" || status === "installing" || status === "ready";
 }
 
 function nextActionPhase(
@@ -169,9 +174,18 @@ export async function initUpdater(bridge: ClientBridge) {
     const skipAutoCheck = latestState.status === "ready" || isInstallNotAppliedError(latestState);
     if (supported && configReady && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
       silentCheckRunning = true;
+      const silentSeenEvents = eventSeq;
       try {
         const next: UpdateState = await bridge.checkUpdate();
-        if (activeBridge !== bridge || seq !== checkSeq) return;
+        if (
+          activeBridge !== bridge ||
+          seq !== checkSeq ||
+          eventSeq !== silentSeenEvents ||
+          installBusy
+        ) {
+          return;
+        }
+        if (isActiveOrReadyInstallState(useUpdater.getState().state.status)) return;
         if (next.status === "error" && !isInstallNotAppliedError(next)) {
           useUpdater.setState({
             state: { status: "idle", current: next.current },
@@ -205,11 +219,13 @@ export async function checkForUpdates() {
   if (!b || checkBusy || installBusy) return;
   checkBusy = true;
   const seq = (checkSeq += 1);
+  const seenEvents = eventSeq;
   silentCheckRunning = false;
   useUpdater.setState({ checking: true, dismissedVersion: null });
   try {
     const next = await b.checkUpdate();
-    if (activeBridge !== b || seq !== checkSeq) return;
+    if (activeBridge !== b || seq !== checkSeq || eventSeq !== seenEvents || installBusy) return;
+    if (isActiveOrReadyInstallState(useUpdater.getState().state.status)) return;
     useUpdater.setState((s) => ({
       state: next,
       actionPhase:
@@ -246,7 +262,11 @@ export async function installUpdate() {
   const bridge = activeBridge;
   if (!bridge || installBusy) return;
   installBusy = true;
-  useUpdater.setState({ installing: true, dismissedVersion: null });
+  // 立即作废任何在途 checkForUpdates/静默检查，防止迟到回包将 downloading 态覆写回 up_to_date。
+  checkSeq += 1;
+  silentCheckRunning = false;
+  checkBusy = false;
+  useUpdater.setState({ installing: true, checking: false, dismissedVersion: null });
   try {
     const notice = await bridge.installUpdate();
     if (activeBridge !== bridge) return;

@@ -25,11 +25,21 @@ export function registerBackHandler(
   };
 }
 
+function isPopoverAboveDialog(pop: Element, topDialog: Element): boolean {
+  // 兼容 mobileSheet 等外层挂载 data-mesh-popover 包裹 role="dialog" 的结构（V50-337），以及弹窗内嵌浮层。
+  if (topDialog.contains(pop) || pop.contains(topDialog)) return true;
+  // 同容器兄弟节点按 DOM 顺序判定层叠；跨容器（如 body Portal vs #root 弹窗）避免被 DOCUMENT_POSITION_FOLLOWING 误判。
+  if (topDialog.parentElement && topDialog.parentElement === pop.parentElement) {
+    return Boolean(topDialog.compareDocumentPosition(pop) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  return false;
+}
+
 /** 依次询问栈顶高优先级拦截器；若返回 true 表示已消费本次返回，false 表示已处于最顶层。 */
 export function dispatchBack(): boolean {
   const ordered = [...stack].sort((a, b) => b.priority - a.priority || b.id - a.id);
   const hasModal = ordered.some((item) => item.priority >= BACK_PRIORITY.modal);
-  // 仅当浮层确实位于最顶层（无模态弹窗，或浮层位于模态弹窗内部/其后方 DOM 层）时才优先用 Escape 关闭浮层。
+  // 仅当浮层确实位于最顶层且 Escape 真正被消费或关闭浮层时才拦截返回，杜绝死锁与穿透。
   if (typeof document !== "undefined") {
     const popovers = [...document.querySelectorAll("[data-ss-pop], [data-mesh-popover]")];
     if (popovers.length > 0) {
@@ -37,17 +47,25 @@ export function dispatchBack(): boolean {
       if (hasModal) {
         const dialogs = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')];
         const topDialog = dialogs[dialogs.length - 1];
-        popoverOnTop = topDialog
-          ? popovers.some(
-              (pop) =>
-                topDialog.contains(pop) ||
-                Boolean(topDialog.compareDocumentPosition(pop) & Node.DOCUMENT_POSITION_FOLLOWING),
-            )
-          : popovers.some((pop) => pop.contains(document.activeElement));
+        if (topDialog) {
+          popoverOnTop = popovers.some((pop) => isPopoverAboveDialog(pop, topDialog));
+        } else {
+          // 存在未激活 modal 处理器且触摸端失焦无 dialog DOM 时，不应跳过可见浮层直退视图。
+          popoverOnTop = true;
+        }
       }
       if (popoverOnTop) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        return true;
+        const beforeCount = popovers.length;
+        const ev = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        document.dispatchEvent(ev);
+        const afterPopovers = document.querySelectorAll("[data-ss-pop], [data-mesh-popover]");
+        const closedAny =
+          afterPopovers.length < beforeCount || popovers.some((pop) => !pop.isConnected);
+        if (ev.defaultPrevented || closedAny) return true;
       }
     }
   }

@@ -73,6 +73,32 @@ export function applyQueueHeldUpdates(updates: ReadonlyArray<{ sid: string; held
   });
 }
 
+/** 清理单个会话的搁置态与序号水位（供归档/删除会话时调用）。 */
+export function clearQueueSession(sessionId: string) {
+  queueSeqBySession.delete(sessionId);
+  useQueueMetaStore.setState((s) => {
+    if (!Object.prototype.hasOwnProperty.call(s.held, sessionId)) return s;
+    const { [sessionId]: _removed, ...rest } = s.held;
+    return { held: rest };
+  });
+}
+
+/** 裁剪不在存活集合内的会话队列搁置态与序号水位，避免长期泄漏与同 ID 重建吞低序号。 */
+export function pruneQueueMeta(keepSessionIds: ReadonlySet<string>) {
+  for (const sid of Array.from(queueSeqBySession.keys())) {
+    if (!keepSessionIds.has(sid)) queueSeqBySession.delete(sid);
+  }
+  useQueueMetaStore.setState((s) => {
+    let changed = false;
+    const next: Record<string, boolean> = {};
+    for (const [sid, held] of Object.entries(s.held)) {
+      if (keepSessionIds.has(sid)) next[sid] = held;
+      else changed = true;
+    }
+    return changed ? { held: next } : s;
+  });
+}
+
 export function clearQueueHeld() {
   queueSeqBySession.clear();
   useQueueMetaStore.setState((s) => (Object.keys(s.held).length ? { held: {} } : s));

@@ -18,8 +18,15 @@ import type {
   ReviewFileItem,
 } from "./types";
 
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const ownGet = <T>(record: Record<string, T>, key: string): T | undefined =>
+  isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
+
 export function draftOf(sessionId: string): Draft {
-  return useMesh.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+  return ownGet(useMesh.getState().drafts, sessionId) ?? EMPTY_DRAFT;
 }
 
 /** 只更新同一份新建草稿，切换后迟到的目录回包不应覆盖新页面。 */
@@ -28,6 +35,7 @@ export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "ke
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
+  if (!isSafeKey(sessionId)) return;
   const next: Draft = { text: draft.text, images: draft.images };
   useMesh.setState((s) => {
     persistHubDraft(s.hubId, sessionId, next.text);
@@ -40,8 +48,9 @@ export function updateDraftImages(
   sessionId: string,
   update: (images: ImageAttachment[]) => ImageAttachment[],
 ) {
+  if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
-    const cur = s.drafts[sessionId] ?? EMPTY_DRAFT;
+    const cur = ownGet(s.drafts, sessionId) ?? EMPTY_DRAFT;
     const nextImages = update(cur.images);
     if (nextImages === cur.images) return s;
     return {
@@ -55,8 +64,9 @@ export function updateDraftImages(
 
 /** 仅同步草稿文本（值未变化时返回原引用，避免无意义的全局订阅扇出）。 */
 export function syncDraftText(sessionId: string, text: string) {
+  if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
-    const cur = s.drafts[sessionId];
+    const cur = ownGet(s.drafts, sessionId);
     if ((cur?.text ?? "") === text) return s;
     persistHubDraft(s.hubId, sessionId, text);
     return {
@@ -102,15 +112,17 @@ function formatWebTabTitle(target: Pick<CdpTargetInfo, "title" | "url">): string
 }
 
 function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
+  if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => ({
-    panels: { ...s.panels, [sessionId]: update(s.panels[sessionId] ?? DEFAULT_PANEL) },
+    panels: { ...s.panels, [sessionId]: update(ownGet(s.panels, sessionId) ?? DEFAULT_PANEL) },
   }));
 }
 
 export function togglePanel(sessionId: string, narrow: boolean) {
+  if (!isSafeKey(sessionId)) return;
   if (narrow) {
     useMesh.setState((s) => {
-      const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+      const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
       return {
         panels: { ...s.panels, [sessionId]: { ...prev, open: true } },
         narrowView: "panel",
@@ -120,7 +132,7 @@ export function togglePanel(sessionId: string, narrow: boolean) {
   }
   let nextOpen = false;
   useMesh.setState((s) => {
-    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
     nextOpen = !prev.open;
     const panels = { ...s.panels, [sessionId]: { ...prev, open: nextOpen } };
     // 宽屏手动收起工作区时同步清理残留的窄屏 panel 视图，避免平板旋回竖屏时工作区死灰复燃。
@@ -136,7 +148,7 @@ export function togglePanel(sessionId: string, narrow: boolean) {
 
 /** 切换桌面端右侧工作区最大化；若尚未展开则自动展开并最大化。 */
 export function togglePanelMaximized(sessionId: string) {
-  const prevOpen = useMesh.getState().panels[sessionId]?.open ?? DEFAULT_PANEL.open;
+  const prevOpen = ownGet(useMesh.getState().panels, sessionId)?.open ?? DEFAULT_PANEL.open;
   const prefs = usePrefs.getState();
   if (!prevOpen) {
     updatePanel(sessionId, (p) => ({ ...p, open: true }));
@@ -156,9 +168,10 @@ export function selectTab(sessionId: string, tab: PanelTab) {
 
 /** 打开右侧工作区并切至指定标签页（桌面端展开工作区，窄屏切换至面板视图）。 */
 export function openWorkspaceTab(sessionId: string, tab: PanelTab) {
+  if (!isSafeKey(sessionId)) return;
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
-    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
     return {
       panels: {
         ...s.panels,
@@ -316,12 +329,13 @@ export function openLightbox(src: string | null) {
 
 /** 填入草稿并让输入框获得焦点（空会话的建议用）。 */
 export function fillComposer(sessionId: string, text: string) {
+  if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
     persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,
-        [sessionId]: { text, images: s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images },
+        [sessionId]: { text, images: ownGet(s.drafts, sessionId)?.images ?? EMPTY_DRAFT.images },
       },
       focusTick: s.focusTick + 1,
     };
@@ -365,8 +379,9 @@ export async function copyAsyncText(load: Promise<string>, message = "已复制"
 export const FILE_MENTION_DRAG_MIME = "application/x-mesh-file-mention";
 
 let insertTick = 0;
+const pendingComposerInserts: Array<{ sessionId: string; text: string; tick: number }> = [];
 
-/** 将文件行号等引用片段插入指定会话输入框，并唤醒聚焦。 */
+/** 将文件行号等引用片段插入指定会话输入框（若当前槽位未消费则入队保序，避免二次插入覆盖丢失）。 */
 export function insertToComposer(sessionId: string, text: string) {
   const clean = text.trim();
   if (!clean) return;
@@ -374,15 +389,29 @@ export function insertToComposer(sessionId: string, text: string) {
     setPanelMaximized(false);
   }
   insertTick += 1;
+  const item = { sessionId, text: clean, tick: insertTick };
+  if (useMesh.getState().composerInsert !== null) {
+    pendingComposerInserts.push(item);
+    return;
+  }
   useMesh.setState((s) => ({
-    composerInsert: { sessionId, text: clean, tick: insertTick },
+    composerInsert: item,
     focusTick: s.focusTick + 1,
     narrowView: s.narrowView === "panel" ? "chat" : s.narrowView,
   }));
 }
 
 export function clearComposerInsert(tick: number) {
-  useMesh.setState((s) => (s.composerInsert?.tick === tick ? { composerInsert: null } : s));
+  useMesh.setState((s) => {
+    if (s.composerInsert?.tick !== tick) return s;
+    const next = pendingComposerInserts.shift() ?? null;
+    if (!next) return { composerInsert: null };
+    return {
+      composerInsert: next,
+      focusTick: s.focusTick + 1,
+      narrowView: s.narrowView === "panel" ? "chat" : s.narrowView,
+    };
+  });
 }
 
 let workspaceReqTick = 0;
@@ -402,12 +431,13 @@ export function openWorkspaceFile(
     reviewIndex?: number;
   },
 ) {
+  if (!isSafeKey(sessionId)) return;
   const clean = path.trim();
   if (!clean) return;
   const tick = (workspaceReqTick += 1);
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
-    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
     return {
       panels: {
         ...s.panels,
@@ -434,12 +464,13 @@ export function openWorkspaceFile(
 
 /** 在工作区「Git」标签页直接打开指定提交详情并可选聚焦单个文件。 */
 export function openWorkspaceCommit(sessionId: string, sha: string, filePath?: string) {
+  if (!isSafeKey(sessionId)) return;
   const cleanSha = sha.trim();
   if (!cleanSha) return;
   const tick = (workspaceReqTick += 1);
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
-    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
     return {
       panels: {
         ...s.panels,
@@ -463,12 +494,13 @@ export function clearGitCommitRequest(tick: number) {
 
 /** 在 MeshAgent 内部「文件」标签页展开并定位到指定工作区目录。 */
 export function openWorkspaceDir(sessionId: string, dirPath: string) {
+  if (!isSafeKey(sessionId)) return;
   const clean = dirPath.trim().replace(/^\/+|\/+$/g, "");
   if (!clean) return;
   const tick = (workspaceReqTick += 1);
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
-    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
     return {
       panels: {
         ...s.panels,

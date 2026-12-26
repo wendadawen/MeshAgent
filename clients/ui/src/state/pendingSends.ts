@@ -19,8 +19,20 @@ interface PendingSendsState {
   bySession: Record<string, PendingSendItem[]>;
 }
 
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const nullRecord = (): Record<string, PendingSendItem[]> =>
+  Object.create(null) as Record<string, PendingSendItem[]>;
+const ownGet = (
+  map: Record<string, PendingSendItem[]>,
+  sessionId: string,
+): PendingSendItem[] | undefined =>
+  isSafeKey(sessionId) && hasOwn(map, sessionId) ? map[sessionId] : undefined;
+
 const usePendingSendsStore = create<PendingSendsState>()(() => ({
-  bySession: {},
+  bySession: nullRecord(),
 }));
 
 const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -61,24 +73,24 @@ function clearTimer(sessionId: string, key: string) {
 }
 
 export function usePendingSends(sessionId: string): readonly PendingSendItem[] {
-  return usePendingSendsStore((s) => s.bySession[sessionId] ?? EMPTY_PENDING);
+  return usePendingSendsStore((s) => ownGet(s.bySession, sessionId) ?? EMPTY_PENDING);
 }
 
 /** 判断指定会话当前是否存在尚未消除的乐观发送气泡。 */
 export function hasPendingSends(sessionId: string): boolean {
-  return Boolean(usePendingSendsStore.getState().bySession[sessionId]?.length);
+  return Boolean(ownGet(usePendingSendsStore.getState().bySession, sessionId)?.length);
 }
 
 export function addPendingSend(item: PendingSendItem) {
+  if (!isSafeKey(item.sessionId)) return;
   clearTimer(item.sessionId, item.key);
   usePendingSendsStore.setState((s) => {
-    const prev = s.bySession[item.sessionId] ?? [];
+    const prev = ownGet(s.bySession, item.sessionId) ?? [];
     if (prev.some((x) => x.key === item.key)) return s;
     return {
-      bySession: {
-        ...s.bySession,
+      bySession: Object.assign(nullRecord(), s.bySession, {
         [item.sessionId]: [...prev, item],
-      },
+      }),
     };
   });
 }
@@ -87,17 +99,18 @@ export function removePendingSend(sessionId: string, key: string) {
   clearTimer(sessionId, key);
   let removed: PendingSendItem | null = null;
   usePendingSendsStore.setState((s) => {
-    const prev = s.bySession[sessionId];
+    const prev = ownGet(s.bySession, sessionId);
     if (!prev?.length) return s;
     const idx = prev.findIndex((x) => x.key === key);
     if (idx < 0) return s;
     removed = prev[idx] ?? null;
     const next = prev.filter((_, i) => i !== idx);
     if (next.length === 0) {
-      const { [sessionId]: _removed, ...rest } = s.bySession;
+      const rest = Object.assign(nullRecord(), s.bySession);
+      delete rest[sessionId];
       return { bySession: rest };
     }
-    return { bySession: { ...s.bySession, [sessionId]: next } };
+    return { bySession: Object.assign(nullRecord(), s.bySession, { [sessionId]: next }) };
   });
   if (removed) {
     for (const listener of removalListeners) listener(sessionId, removed);
@@ -112,7 +125,7 @@ export function schedulePendingSendCleanup(
 ) {
   clearTimer(sessionId, key);
   const exists = Boolean(
-    usePendingSendsStore.getState().bySession[sessionId]?.some((x) => x.key === key),
+    ownGet(usePendingSendsStore.getState().bySession, sessionId)?.some((x) => x.key === key),
   );
   if (!exists) return;
   const tk = timerKey(sessionId, key);
@@ -135,7 +148,7 @@ export function consumePendingSend(
 ) {
   let droppedKey: string | null = null;
   usePendingSendsStore.setState((s) => {
-    const prev = s.bySession[sessionId];
+    const prev = ownGet(s.bySession, sessionId);
     if (!prev?.length) return s;
     let matchIdx = -1;
     if (matchKey) {
@@ -156,10 +169,11 @@ export function consumePendingSend(
     droppedKey = prev[matchIdx]?.key ?? null;
     const next = prev.filter((_, idx) => idx !== matchIdx);
     if (next.length === 0) {
-      const { [sessionId]: _removed, ...rest } = s.bySession;
+      const rest = Object.assign(nullRecord(), s.bySession);
+      delete rest[sessionId];
       return { bySession: rest };
     }
-    return { bySession: { ...s.bySession, [sessionId]: next } };
+    return { bySession: Object.assign(nullRecord(), s.bySession, { [sessionId]: next }) };
   });
   if (droppedKey) clearTimer(sessionId, droppedKey);
 }
@@ -169,7 +183,7 @@ export function clearAllPendingSends() {
   cleanupTimers.clear();
   preDispatchChains.clear();
   usePendingSendsStore.setState((s) =>
-    Object.keys(s.bySession).length > 0 ? { bySession: {} } : s,
+    Object.keys(s.bySession).length > 0 ? { bySession: nullRecord() } : s,
   );
 }
 
@@ -209,15 +223,23 @@ export function afterNextPaint(): Promise<void> {
   }
   return new Promise((resolve) => {
     let settled = false;
+    let rafId: number | null = null;
+    let innerTimer: number | null = null;
     const done = () => {
       if (settled) return;
       settled = true;
       window.clearTimeout(fallback);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (innerTimer !== null) window.clearTimeout(innerTimer);
       resolve();
     };
     const fallback = window.setTimeout(done, 64);
-    window.requestAnimationFrame(() => {
-      window.setTimeout(done, 0);
+    rafId = window.requestAnimationFrame(() => {
+      rafId = null;
+      innerTimer = window.setTimeout(() => {
+        innerTimer = null;
+        done();
+      }, 0);
     });
   });
 }

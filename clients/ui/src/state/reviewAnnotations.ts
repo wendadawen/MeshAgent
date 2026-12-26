@@ -17,9 +17,13 @@ export interface LineSelection {
   path: string;
   startLine: number;
   endLine: number;
+  anchorLine?: number;
 }
 
 const EMPTY_LIST: readonly ReviewAnnotation[] = [];
+const MAX_BUCKETS = 32;
+const MAX_ANNOTATIONS_PER_BUCKET = 50;
+const BIDI_AND_NEWLINE_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 let seq = 0;
 const nullBucketMap = (): Record<string, ReviewAnnotation[]> =>
@@ -33,7 +37,28 @@ function resolveHubId(hubId?: string | null): string {
 }
 
 function bucketKey(sessionId: string, hubId?: string | null): string {
-  return `${resolveHubId(hubId)}\0${sessionId}`;
+  return JSON.stringify([resolveHubId(hubId), sessionId]);
+}
+
+function parseBucketKey(key: string): [string, string] | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeInlinePath(path: string): string {
+  return path.replace(BIDI_AND_NEWLINE_RE, "").replace(/[\r\n]+/g, " ");
 }
 
 function emit() {
@@ -57,19 +82,31 @@ function normalizeLineRange(startLine: number, endLine: number): [number, number
 }
 
 export function formatLineRangeLabel(path: string, startLine: number, endLine: number): string {
+  const safePath = sanitizeInlinePath(path);
   const [s, e] = normalizeLineRange(startLine, endLine);
-  return e > s ? `${path}:L${s}-L${e}` : `${path}:L${s}`;
+  return e > s ? `${safePath}:L${s}-L${e}` : `${safePath}:L${s}`;
 }
 
 export function formatQuoteMention(path: string, startLine: number, endLine: number): string {
   return `@${formatLineRangeLabel(path, startLine, endLine)}`;
 }
 
+function formatAnnotationNote(note: string): string {
+  const cleaned = note.replace(BIDI_AND_NEWLINE_RE, "").replace(/\r\n?/g, "\n").trim();
+  if (!cleaned.includes("\n") && !cleaned.includes("```")) return cleaned;
+  // 多行或含代码围栏的批注逐行缩进并转义围栏行，杜绝伪造顶级批注行或吞噬后续批注。
+  const escapedLines = cleaned.split("\n").map((line) => {
+    const safe = line.replace(/^(\s*)(`{3,})/, "$1\\$2");
+    return `  ${safe}`;
+  });
+  return `\n${escapedLines.join("\n")}`;
+}
+
 function formatReviewAnnotationsBatch(items: readonly ReviewAnnotation[]): string {
   if (items.length === 0) return "";
   const lines = items.map(
     (item) =>
-      `- ${formatQuoteMention(item.path, item.startLine, item.endLine)}：${item.note.trim()}`,
+      `- ${formatQuoteMention(item.path, item.startLine, item.endLine)}：${formatAnnotationNote(item.note)}`,
   );
   return `代码审查批注：\n${lines.join("\n")}`;
 }
@@ -105,7 +142,18 @@ export function addReviewAnnotation(input: {
   };
   const key = bucketKey(input.sessionId, input.hubId);
   const prev = byBucket[key] ?? [];
-  byBucket = Object.assign(nullBucketMap(), byBucket, { [key]: [...prev, item] });
+  const nextList = [...prev, item].slice(-MAX_ANNOTATIONS_PER_BUCKET);
+  const nextBuckets = nullBucketMap();
+  for (const [k, v] of Object.entries(byBucket)) {
+    if (k !== key) nextBuckets[k] = v;
+  }
+  while (Object.keys(nextBuckets).length >= MAX_BUCKETS) {
+    const oldest = Object.keys(nextBuckets)[0];
+    if (!oldest) break;
+    delete nextBuckets[oldest];
+  }
+  nextBuckets[key] = nextList;
+  byBucket = nextBuckets;
   emit();
   return item;
 }
@@ -137,11 +185,12 @@ export function clearReviewAnnotations(sessionId: string, hubId?: string | null)
 
 /** 切换或移除 Hub 时清理归属该 Hub 的全部暂存审查批注，避免跨 Hub 同 sessionId 污染。 */
 export function clearReviewAnnotationsForHub(hubId: string | null) {
-  const prefix = `${hubId ?? ""}\0`;
+  const target = hubId ?? "";
   let changed = false;
   const rest = nullBucketMap();
   for (const [key, items] of Object.entries(byBucket)) {
-    if (key.startsWith(prefix)) {
+    const parsed = parseBucketKey(key);
+    if (parsed && parsed[0] === target) {
       changed = true;
     } else {
       rest[key] = items;
@@ -152,17 +201,39 @@ export function clearReviewAnnotationsForHub(hubId: string | null) {
   emit();
 }
 
-/** 将暂存的全部批注格式化插入当前会话输入框并清空暂存池（严禁跨 Hub 注入）。 */
+/** 裁剪已删除或已归档会话的审查批注分桶（供会话列表同步与连接重置时调用）。 */
+export function pruneReviewAnnotations(keepSessionIds: ReadonlySet<string>, hubId?: string | null) {
+  const target = resolveHubId(hubId);
+  let changed = false;
+  const rest = nullBucketMap();
+  for (const [key, items] of Object.entries(byBucket)) {
+    const parsed = parseBucketKey(key);
+    if (parsed && parsed[0] === target && !keepSessionIds.has(parsed[1])) {
+      changed = true;
+    } else {
+      rest[key] = items;
+    }
+  }
+  if (!changed) return;
+  byBucket = rest;
+  emit();
+}
+
+/** 将暂存的全部批注格式化插入当前会话输入框并清空暂存池（严禁跨 Hub 注入或丢失归档会话批注）。 */
 export function flushReviewAnnotationsToComposer(sessionId: string, hubId?: string | null): number {
   const targetHubId = resolveHubId(hubId);
-  const activeHubId = useMesh.getState().hubId ?? "";
+  const state = useMesh.getState();
+  const activeHubId = state.hubId ?? "";
   if (targetHubId !== activeHubId) return 0;
-  const key = `${targetHubId}\0${sessionId}`;
+  // 已归档会话的输入框会丢弃插入，保留暂存批注以免永久丢失。
+  if (state.sessions.some((s) => s.id === sessionId && s.archived)) return 0;
+  const key = JSON.stringify([targetHubId, sessionId]);
   const items = byBucket[key] ?? [];
   if (items.length === 0) return 0;
   const text = formatReviewAnnotationsBatch(items);
   insertToComposer(sessionId, text);
-  clearReviewAnnotations(sessionId, hubId);
+  // 显式传入捕获到的 targetHubId，防止 insertToComposer 同步订阅切 Hub 后误清另一 Hub 批注。
+  clearReviewAnnotations(sessionId, targetHubId);
   return items.length;
 }
 
@@ -184,8 +255,9 @@ export function nextLineSelection(
 ): LineSelection {
   const safeLine = Number.isFinite(line) ? Math.max(1, Math.floor(line)) : 1;
   if (shiftKey && prev && prev.path === path) {
-    const [s, e] = normalizeLineRange(prev.startLine, safeLine);
-    return { path, startLine: s, endLine: e };
+    const anchor = prev.anchorLine ?? prev.startLine;
+    const [s, e] = normalizeLineRange(anchor, safeLine);
+    return { path, startLine: s, endLine: e, anchorLine: anchor };
   }
-  return { path, startLine: safeLine, endLine: safeLine };
+  return { path, startLine: safeLine, endLine: safeLine, anchorLine: safeLine };
 }

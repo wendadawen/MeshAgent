@@ -80,13 +80,13 @@ function cleanModelPref(raw: Partial<ModelPref> | null | undefined): ModelPref |
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!model) return null;
   const effort = typeof raw.effort === "string" ? raw.effort.trim() : "";
-  const contextTier =
-    typeof raw.context_tier === "string" ? raw.context_tier.trim().toLowerCase() : "";
+  // 保留 context_tier 原始大小写（避免 "1M" -> "1m" 后在 selectModel 大小写敏感匹配中丢失档位）。
+  const contextTier = typeof raw.context_tier === "string" ? raw.context_tier.trim() : "";
   return {
     model,
     ...(effort ? { effort } : {}),
-    fast: Boolean(raw.fast),
-    thinking: Boolean(raw.thinking),
+    fast: raw.fast === true,
+    thinking: raw.thinking === true,
     ...(contextTier ? { context_tier: contextTier } : {}),
   };
 }
