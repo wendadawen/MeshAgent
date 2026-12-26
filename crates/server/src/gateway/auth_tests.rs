@@ -381,3 +381,139 @@ async fn open_prewarms_valid_token_hashes_for_cold_start_under_relay_rate_limit(
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn authenticate_refreshes_cached_last_seen_at() -> TestResult {
+    let (auth, store, dir) = setup().await?;
+    let (info, _, token) = pair(&auth, "Mac").await?;
+    let old_ts = info.last_seen_at - 60_000;
+    {
+        let mut guard = auth.links_cache.write().await;
+        if let Some(cached) = guard.1.get_mut(&info.id) {
+            cached.last_seen_at = old_ts;
+        }
+    }
+    auth.authenticate("127.0.0.1:9000", &token).await?;
+    let refreshed = auth.link(&info.id).await?;
+    let stored = store.get_link(&info.id).await?.ok_or("link missing")?;
+    assert!(refreshed.last_seen_at > old_ts);
+    assert_eq!(refreshed.last_seen_at, stored.last_seen_at);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn load_keypair_rejects_symlink_dir_and_fifo_and_tightens_loose_dir() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("mesh-auth-key-{}", Uuid::new_v4()));
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside)?;
+    let victim = outside.join("noise.key");
+    std::fs::write(&victim, "secret")?;
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))?;
+
+    // 软链 secrets/ 必须被拒绝且不能跨链修改外部文件权限。
+    let d1 = base.join("d1");
+    std::fs::create_dir_all(&d1)?;
+    std::os::unix::fs::symlink(&outside, d1.join("secrets"))?;
+    let store = Arc::new(SqliteStore::open_in_memory().await?);
+    assert!(AuthService::open(Arc::clone(&store), &d1).await.is_err());
+    assert_eq!(
+        std::fs::metadata(&victim)?.permissions().mode() & 0o777,
+        0o644
+    );
+
+    // 宽松 0o755 secrets/ 目录必须被收紧至 0o700。
+    let d2 = base.join("d2");
+    std::fs::create_dir_all(d2.join("secrets"))?;
+    std::fs::set_permissions(d2.join("secrets"), std::fs::Permissions::from_mode(0o755))?;
+    let _ = AuthService::open(Arc::clone(&store), &d2).await?;
+    assert_eq!(
+        std::fs::metadata(d2.join("secrets"))?.permissions().mode() & 0o777,
+        0o700
+    );
+
+    // FIFO noise.key 必须立即报错，不得挂死启动。
+    let d3 = base.join("d3");
+    let secrets3 = d3.join("secrets");
+    std::fs::create_dir_all(&secrets3)?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(secrets3.join("noise.key"))
+        .status()?;
+    assert!(status.success());
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        AuthService::open(store, &d3),
+    )
+    .await?;
+    assert!(res.is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[test]
+fn failure_limiter_keeps_active_attacker_and_unwraps_ipv4_mapped_v6() {
+    assert_eq!(rate_limit_bucket("[::ffff:127.0.0.1]:12345"), "127.0.0.1");
+    assert_eq!(rate_limit_bucket("::ffff:127.0.0.1"), "127.0.0.1");
+    assert_eq!(rate_limit_bucket("127.0.0.1:8080"), "127.0.0.1");
+
+    let mut limiter = FailureLimiter::default();
+    for _ in 0..AUTH_FAIL_LIMIT {
+        limiter.record("pair:attacker");
+    }
+    assert!(limiter.is_limited("pair:attacker"));
+    // 先填满其余 255 个已限流桶，再刷新活跃攻击者时间戳，再插入第 257 个桶。
+    for i in 0..255 {
+        let key = format!("pair:old-{i}");
+        for _ in 0..AUTH_FAIL_LIMIT {
+            limiter.record(&key);
+        }
+    }
+    limiter.record("pair:attacker");
+    for _ in 0..AUTH_FAIL_LIMIT {
+        limiter.record("pair:new");
+    }
+    assert!(
+        limiter.is_limited("pair:attacker"),
+        "活跃攻击桶不得被反向驱逐"
+    );
+}
+
+#[tokio::test]
+async fn pairing_rejects_control_bidi_names_tampered_pub_key_and_short_circuits_lan() -> TestResult
+{
+    let (auth, _, dir) = setup().await?;
+    for bad_name in ["a\0b", "a\r\nb", "a\x1b[31mb", "a\u{202e}b"] {
+        assert!(auth.create_pairing_code(bad_name, &[], None).await.is_err());
+        assert!(matches!(valid_name(bad_name), Err(AuthError::Invalid(_))));
+    }
+
+    // 篡改 hub_pub_key 的配对码必须被拒绝。
+    let (code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    let mut tampered = PairingPayload::decode(&code)?;
+    tampered.hub_pub_key = NoiseKeypair::generate()?.public_base64();
+    let bad_code = tampered.encode()?;
+    assert!(matches!(
+        auth.redeem_pairing_code("10.0.0.9:1234", &bad_code, "Phone")
+            .await,
+        Err(AuthError::PairingInvalid)
+    ));
+
+    // 非法 link_name 必须计数并触发限流；LAN 桶满后即使携带合法配对码也短路返回 RateLimited。
+    let (valid_code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    for _ in 0..AUTH_FAIL_LIMIT {
+        let _ = auth
+            .redeem_pairing_code("10.0.0.5:1111", &valid_code, "bad\nname")
+            .await;
+    }
+    assert!(matches!(
+        auth.redeem_pairing_code("[::ffff:10.0.0.5]:2222", &valid_code, "Valid")
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

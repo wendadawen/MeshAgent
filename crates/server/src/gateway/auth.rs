@@ -1,6 +1,7 @@
 //! 一次性配对码（含首次配对码）、Link 凭证签发与配对校验。所有 Link 一律平等，没有本机特权身份。
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +19,9 @@ use cache::AUTH_FAIL_LIMIT;
 use cache::{FailureLimiter, TokenHashIndex, rate_limit_bucket};
 
 use crate::ServerError;
-use crate::fs_util::{ensure_private_dir, tighten_private_file, write_private_atomic_mkdir};
+use crate::fs_util::{
+    ensure_private_dir, open_regular_readonly, tighten_open_file, write_private_atomic_mkdir,
+};
 use crate::storage::{SqliteStore, StoreError, StoredLink};
 use crate::util::{now_ms, random_token, sha256_hex};
 
@@ -28,6 +31,7 @@ const LINK_NAME_MAX_CHARS: usize = 32;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
+const MAX_NOISE_KEY_BYTES: u64 = 4096;
 
 /// 当前连接的已认证身份。
 #[derive(Debug, Clone)]
@@ -179,6 +183,11 @@ impl AuthService {
         relay_url: Option<&str>,
         expires_at: i64,
     ) -> Result<String, AuthError> {
+        if has_forbidden_name_char(hub_name) {
+            return Err(AuthError::Invalid(
+                "Hub 名称不能包含控制字符或双向文本控制符".into(),
+            ));
+        }
         let now = now_secs();
         let mut pending = self.pending.lock().await;
         pending.retain(|item| item.expires_at > now);
@@ -217,9 +226,20 @@ impl AuthService {
     ) -> Result<(LinkInfo, String), AuthError> {
         let bucket = format!("pair:{}", rate_limit_bucket(peer));
         let limited = self.check_rate_limit(&bucket).await.is_err();
-        let link_name = valid_name(link_name)?;
+        // 单 IP / 本机来源超限时直接短路，仅共享中继桶保留核销合法 244-bit 一次性码的能力。
+        if limited && bucket != "pair:relay" {
+            return Err(AuthError::RateLimited);
+        }
+        let link_name = match valid_name(link_name) {
+            Ok(name) => name,
+            Err(err) => {
+                self.record_auth_failure(&bucket).await;
+                return Err(if limited { AuthError::RateLimited } else { err });
+            }
+        };
+        let expected_pub = self.pub_key_base64();
         let payload = match PairingPayload::decode(code) {
-            Ok(p) if p.node_id == self.node_id => p,
+            Ok(p) if p.node_id == self.node_id && ct_eq(&p.hub_pub_key, &expected_pub) => p,
             _ => {
                 self.record_auth_failure(&bucket).await;
                 return Err(if limited {
@@ -325,11 +345,18 @@ impl AuthService {
                 }
             }
             // 最近在线时间属于审计元信息，写盘瞬时失败仅告警，不得拒绝合法认证。
-            if let Err(err) = self.store.touch_link(&link.info.id, now_ms()).await {
+            let seen_at = now_ms();
+            if let Err(err) = self.store.touch_link(&link.info.id, seen_at).await {
                 tracing::warn!(
                     link_id = %link.info.id,
                     "更新 Link 最近在线时间失败，已放行合法认证: {err}"
                 );
+            } else {
+                // 仅原地刷新已存在的缓存项，避免并发撤销后回填幽灵项。
+                let mut guard = self.links_cache.write().await;
+                if let Some(cached) = guard.1.get_mut(&link.info.id) {
+                    cached.last_seen_at = cached.last_seen_at.max(seen_at);
+                }
             }
             return Ok(Principal {
                 link_id: link.info.id,
@@ -431,12 +458,34 @@ impl AuthService {
     }
 }
 
+fn has_forbidden_name_char(name: &str) -> bool {
+    name.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
 fn valid_name(name: &str) -> Result<String, AuthError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > LINK_NAME_MAX_CHARS {
         return Err(AuthError::Invalid(format!(
             "Link 名称需为 1–{LINK_NAME_MAX_CHARS} 个字符"
         )));
+    }
+    if has_forbidden_name_char(name) {
+        return Err(AuthError::Invalid(
+            "Link 名称不能包含控制字符或双向文本控制符".into(),
+        ));
     }
     Ok(name.to_owned())
 }
@@ -463,19 +512,43 @@ fn ct_eq(left: &str, right: &str) -> bool {
 
 /// 从 `secrets/noise.key` (`0o600`) 读取或首次生成静态 Noise 私钥。
 fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> {
-    match std::fs::read_to_string(key_path) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            tighten_private_file(key_path).map_err(fs_err)?;
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent).map_err(fs_err)?;
+    }
+    match open_regular_readonly(key_path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(fs_err)?;
+            if meta.len() > MAX_NOISE_KEY_BYTES {
+                return Err(ServerError::Runtime(
+                    "Hub Noise 私钥文件超出大小上限".into(),
+                ));
+            }
+            tighten_open_file(&file).map_err(fs_err)?;
+            let mut raw = String::new();
+            file.take(MAX_NOISE_KEY_BYTES + 1)
+                .read_to_string(&mut raw)
+                .map_err(fs_err)?;
+            if raw.len() as u64 > MAX_NOISE_KEY_BYTES {
+                return Err(ServerError::Runtime(
+                    "Hub Noise 私钥文件超出大小上限".into(),
+                ));
+            }
+            if raw.trim().is_empty() {
+                return Err(ServerError::Runtime("Hub Noise 私钥文件为空".into()));
+            }
             NoiseKeypair::from_private_base64(&raw)
                 .map_err(|err| ServerError::Runtime(err.to_string()))
         }
-        Ok(_) => Err(ServerError::Runtime("Hub Noise 私钥文件为空".into())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let kp = NoiseKeypair::generate().map_err(|e| ServerError::Runtime(e.to_string()))?;
             write_private_atomic_mkdir(key_path, kp.private_base64().as_bytes()).map_err(fs_err)?;
             Ok(kp)
         }
-        Err(err) => Err(ServerError::Runtime(err.to_string())),
+        Err(err) => Err(ServerError::Runtime(format!(
+            "读取 Hub Noise 私钥失败: {err}"
+        ))),
     }
 }
 
