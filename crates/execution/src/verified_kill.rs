@@ -144,8 +144,10 @@ mod imp {
             .first()
             .cloned()
             .ok_or_else(|| not_found_error(target_pid))?;
-        let ctx = TreeContext::from_snapshot(owner, root_pid, target, &initial_snapshot)
-            .ok_or_else(|| not_found_error(target_pid))?;
+        let initial_pids: HashSet<u32> = initial_subtree.iter().map(|rec| rec.pid).collect();
+        let ctx =
+            TreeContext::from_snapshot(owner, root_pid, target, &initial_snapshot, &initial_pids)
+                .ok_or_else(|| not_found_error(target_pid))?;
 
         // 发首个信号前再次复核目标身份，防止快照到发信号之间发生 PID 复用。
         if ops
@@ -160,7 +162,6 @@ mod imp {
             .iter()
             .map(|rec| (rec.pid, rec.clone()))
             .collect();
-        let initial_pids: HashSet<u32> = tracked.keys().copied().collect();
         let initial_index = SnapshotIndex::build(owner, &initial_snapshot);
 
         // 阶段 1：自顶向下发送 SIGTERM，先掐停父进程防止其在子进程退出瞬间拉起新子进程；

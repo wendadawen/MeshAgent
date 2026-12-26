@@ -12,6 +12,10 @@ pub(super) struct TreeContext {
     pub(super) target: ProcessRecord,
     /// `target` 在初始快照中自 `target.ppid` 沿父链至 `root_pid`（含）的合法祖先集合。
     pub(super) target_ancestors: HashSet<u32>,
+    /// 初始快照中 `target.pgid` 对应组长的启动标识（用于识别快退后组长 PID 是否被复用）。
+    pub(super) target_pgid_started: Option<String>,
+    /// 初始快照中同属 `target.pgid` 但不属于目标初始子树的基线成员（防止快退补扫误伤兄弟/旧孤儿）。
+    pub(super) baseline_same_group: HashSet<(u32, String)>,
 }
 
 impl TreeContext {
@@ -20,9 +24,18 @@ impl TreeContext {
         root_pid: u32,
         target: ProcessRecord,
         records: &[ProcessRecord],
+        subtree_pids: &HashSet<u32>,
     ) -> Option<Self> {
         let by_pid: HashMap<u32, &ProcessRecord> = records.iter().map(|r| (r.pid, r)).collect();
         let root_started = by_pid.get(&root_pid)?.started.clone();
+        let target_pgid_started = by_pid.get(&target.pgid).map(|r| r.started.clone());
+        let baseline_same_group = records
+            .iter()
+            .filter(|r| {
+                r.pgid == target.pgid && r.pid != target.pid && !subtree_pids.contains(&r.pid)
+            })
+            .map(|r| (r.pid, r.started.clone()))
+            .collect();
         let mut target_ancestors = HashSet::new();
         let mut cur = target.ppid;
         while cur > 1 && target_ancestors.insert(cur) {
@@ -40,7 +53,20 @@ impl TreeContext {
             root_started,
             target,
             target_ancestors,
+            target_pgid_started,
+            baseline_same_group,
         })
+    }
+
+    fn is_target_pgid_unreused(&self, idx: &SnapshotIndex<'_>) -> bool {
+        match (
+            self.target_pgid_started.as_deref(),
+            idx.by_pid.get(&self.target.pgid),
+        ) {
+            (Some(expected), Some(live)) => live.started == expected,
+            (None, Some(_)) => false,
+            _ => true,
+        }
     }
 }
 
@@ -262,7 +288,9 @@ pub(super) fn collect_verified_subtree_top_down(
         return None;
     }
     let &target_rec = idx.by_pid.get(&target_pid)?;
-    let ctx = TreeContext::from_snapshot(owner, root_pid, target_rec.clone(), records)?;
+    let initial_seed = HashSet::from([target_pid]);
+    let ctx =
+        TreeContext::from_snapshot(owner, root_pid, target_rec.clone(), records, &initial_seed)?;
     let mut collected = HashSet::from([target_pid]);
     let mut visited_leaders = HashSet::new();
     loop {
@@ -325,6 +353,33 @@ pub(super) fn expand_live_tracked(
         {
             seeds.insert(live.pid);
         }
+    }
+    // 非组长目标或已跟踪同组节点在 SIGTERM 宽限期内快退时，其在 trap 中派生的同组孙进程
+    // 会过继为 `ppid <= 1` 且保留原 `pgid`；排除基线同组成员与已复用组长后补扫。
+    let has_exited_same_group = ctx.target.pgid != ctx.target.pid
+        && is_valid_user_pid(ctx.target.pgid)
+        && !idx.protected.contains(&ctx.target.pgid)
+        && ctx.is_target_pgid_unreused(&idx)
+        && tracked
+            .values()
+            .any(|r| r.pgid == ctx.target.pgid && !idx.by_pid.contains_key(&r.pid));
+    if has_exited_same_group {
+        for rec in now {
+            if !rec.zombie
+                && rec.ppid <= 1
+                && rec.pgid == ctx.target.pgid
+                && rec.pid != ctx.root_pid
+                && is_valid_user_pid(rec.pid)
+                && !idx.protected.contains(&rec.pid)
+                && !ctx
+                    .baseline_same_group
+                    .contains(&(rec.pid, rec.started.clone()))
+                && !idx.is_under_peer(rec.pid, ctx, &seeds)
+            {
+                seeds.insert(rec.pid);
+            }
+        }
+        idx.expand_ppid_descendants(ctx, &mut seeds);
     }
     let mut unreused_leaders: Vec<u32> = tracked
         .values()

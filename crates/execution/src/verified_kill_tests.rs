@@ -164,7 +164,9 @@ fn expand_live_tracked_blocks_same_second_peer_pid_reuse_and_skips_zombies() {
          104 100 100 S Mon Dec 5 10:00:02 2026\n",
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial).expect("ctx");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+        .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
 
@@ -331,7 +333,9 @@ async fn same_second_target_pid_reuse_by_peer_session_or_hub_never_killpgs_peer(
 
     // 同步验证：被 Hub(50) 直接同秒复用 PID 101 时同样不入 seeds、不入 unreused_leaders。
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0).expect("ctx");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+        .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
     let hub_reused = parse_process_records_with_stat(
@@ -360,7 +364,9 @@ async fn replaced_root_same_root_sibling_reuse_and_pgid_mismatch_are_blocked() {
          104 100 100 S Mon Dec 5 10:00:02 2026\n",
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial).expect("ctx");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+        .expect("ctx");
 
     // 1. root_pid(100) 被新会话替换（root_started 变化），其下复用 101 必须判为兄弟会话并驱逐。
     let mut tracked_a: HashMap<u32, ProcessRecord> =

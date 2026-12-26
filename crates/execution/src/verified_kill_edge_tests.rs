@@ -27,7 +27,9 @@ fn expand_live_tracked_keeps_descendant_calling_setsid_after_target_exits() {
          104 100 100 S Mon Dec 5 10:00:02 2026\n",
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial).expect("ctx");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+        .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
 
@@ -191,6 +193,167 @@ async fn cancelling_kill_process_tree_verified_during_sigterm_grace_still_escala
     })
     .await
     .map_err(|_| format!("外层 Future 取消后屏蔽 SIGTERM 的目标进程 {target_pid} 逃逸存活"))?;
+
+    crate::terminate(&mut agent).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_leader_target_spawning_grandchild_in_term_trap_and_exiting_fast_is_reaped() {
+    struct FastExitOps {
+        snaps: std::sync::Mutex<std::collections::VecDeque<Vec<ProcessRecord>>>,
+        last: std::sync::Mutex<Vec<ProcessRecord>>,
+        calls: std::sync::Mutex<Vec<(u32, ProcessSignal)>>,
+    }
+
+    impl TreeKillOps for FastExitOps {
+        async fn snapshot(&self) -> Option<Vec<ProcessRecord>> {
+            let next = self.snaps.lock().expect("snaps").pop_front();
+            match next {
+                Some(rows) => {
+                    *self.last.lock().expect("last") = rows.clone();
+                    Some(rows)
+                }
+                None => Some(self.last.lock().expect("last").clone()),
+            }
+        }
+
+        async fn identity(&self, pid: u32) -> Option<(u32, String)> {
+            self.last
+                .lock()
+                .expect("last")
+                .iter()
+                .find(|r| r.pid == pid && !r.zombie)
+                .map(|r| (r.pgid, r.started.clone()))
+        }
+
+        fn send_pid(&self, pid: u32, signal: ProcessSignal) -> io::Result<()> {
+            self.calls.lock().expect("calls").push((pid, signal));
+            if signal == ProcessSignal::Kill {
+                self.last.lock().expect("last").retain(|r| r.pid != pid);
+            }
+            Ok(())
+        }
+
+        fn send_group(&self, _pgid: u32, _signal: ProcessSignal) -> io::Result<()> {
+            panic!("不得向包含 root 的共享进程组发送 group 信号");
+        }
+    }
+
+    // 初始：101 是非组长（pgid=100），104 是基线兄弟，108 是基线旧孤儿（ppid=1, pgid=100）。
+    let snap0 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 100 S Mon Dec 5 10:00:02 2026\n\
+         104 100 100 S Mon Dec 5 10:00:02 2026\n\
+         108 1 100 S Mon Dec 5 10:00:01 2026\n",
+    );
+    // 阶段 2 快照：101 收到 SIGTERM 后在 trap 内派生同组孙进程 102 并快退被回收，102 过继为 ppid=1, pgid=100。
+    let snap1 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         102 1 100 S Mon Dec 5 10:00:03 2026\n\
+         104 100 100 S Mon Dec 5 10:00:02 2026\n\
+         108 1 100 S Mon Dec 5 10:00:01 2026\n",
+    );
+    let snap2 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         104 100 100 S Mon Dec 5 10:00:02 2026\n\
+         108 1 100 S Mon Dec 5 10:00:01 2026\n",
+    );
+    let ops = FastExitOps {
+        last: std::sync::Mutex::new(snap0.clone()),
+        snaps: std::sync::Mutex::new(std::collections::VecDeque::from([snap0, snap1, snap2])),
+        calls: std::sync::Mutex::new(Vec::new()),
+    };
+    kill_process_tree_with(&ops, 50, 100, 101, ZERO_POLICY)
+        .await
+        .expect("快退派生的同组孙进程必须被补扫并终止");
+    let calls = ops.calls.lock().expect("calls").clone();
+    assert_eq!(
+        calls,
+        vec![(101, ProcessSignal::Term), (102, ProcessSignal::Kill)]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_non_leader_fast_exit_trap_grandchild_is_reaped() -> Result<(), String> {
+    use std::path::Path;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let script = r#"
+        exec 3<&0
+        /bin/cat <&3 >/dev/null &
+        sibling=$!
+        /bin/sh -c '
+            trap "/bin/cat <&3 >/dev/null & echo \"GRAND \$!\"; exit 0" TERM
+            echo "TARGET $$"
+            /bin/cat <&3 >/dev/null
+        ' &
+        mid=$!
+        echo "SIBLING $sibling"
+        wait $mid 2>/dev/null
+        wait $sibling 2>/dev/null
+    "#;
+    let mut agent = crate::agent_command(Path::new("/bin/sh"), Path::new("."))
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动模拟 Agent 失败: {e}"))?;
+    let _stdin_keepalive = agent.stdin.take();
+    let agent_pid = agent.id().ok_or("缺少 Agent PID")?;
+    let stdout = agent.stdout.take().ok_or("缺少 stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut target_pid = 0u32;
+    let mut sibling_pid = 0u32;
+    for _ in 0..2 {
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .map_err(|_| "等待初始 PID 超时".to_owned())?
+            .map_err(|e| e.to_string())?
+            .ok_or("stdout 提前结束")?;
+        if let Some(rest) = line.strip_prefix("TARGET ") {
+            target_pid = rest.trim().parse().map_err(|_| "解析 TARGET 失败")?;
+        } else if let Some(rest) = line.strip_prefix("SIBLING ") {
+            sibling_pid = rest.trim().parse().map_err(|_| "解析 SIBLING 失败")?;
+        }
+    }
+    assert!(target_pid > 1 && sibling_pid > 1);
+
+    kill_process_tree_verified(agent_pid, target_pid)
+        .await
+        .map_err(|e| format!("kill_process_tree_verified 失败: {e}"))?;
+
+    let grand_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "等待 GRAND PID 超时".to_owned())?
+        .map_err(|e| e.to_string())?
+        .ok_or("未收到 GRAND PID")?;
+    let grand_pid: u32 = grand_line
+        .strip_prefix("GRAND ")
+        .ok_or_else(|| format!("非预期输出: {grand_line}"))?
+        .trim()
+        .parse()
+        .map_err(|_| format!("解析 GRAND PID 失败: {grand_line}"))?;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if crate::process_identity(grand_pid).await.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("非组长快退 trap 派生的孙进程 {grand_pid} 未被回收"))?;
+    assert!(crate::process_identity(agent_pid).await.is_some());
+    assert!(crate::process_identity(sibling_pid).await.is_some());
 
     crate::terminate(&mut agent).await;
     Ok(())
