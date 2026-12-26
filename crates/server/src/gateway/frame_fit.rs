@@ -1,6 +1,6 @@
 //! 服务端出站帧序列化预算控制与超限结构化降级（绝不静默丢弃事件并推进游标）。
 
-use mesh_protocol::{ErrorCode, ErrorPayload, Event, RpcResult, ServerFrame};
+use mesh_protocol::{ErrorCode, ErrorPayload, Event, Reply, RpcResult, ServerFrame};
 use mesh_transport::Channel;
 
 // 与传输层 32 MiB 明文上限之间留出余量，序列化过程中即限制缓冲区增长。
@@ -80,6 +80,30 @@ fn degrade_oversized_event(event: &mut Event) -> bool {
     changed
 }
 
+fn degrade_oversized_reply(reply: &mut Reply) -> bool {
+    let mut changed = false;
+    match reply {
+        Reply::SessionHistoryPage { events, .. } => {
+            for env in events {
+                changed |= degrade_oversized_event(&mut env.event);
+            }
+        }
+        Reply::SessionDetail { events, queue, .. } => {
+            for env in events {
+                changed |= degrade_oversized_event(&mut env.event);
+            }
+            for image in queue.iter_mut().flat_map(|msg| &mut msg.images) {
+                if !image.data_base64.is_empty() {
+                    image.data_base64.clear();
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
 pub(super) fn fit_frame(
     mut frame: ServerFrame,
     budget: usize,
@@ -113,11 +137,24 @@ pub(super) fn fit_frame(
                     }
                     ServerFrame::StreamResync { .. } => return Ok(None),
                     ServerFrame::Response { result, .. } if stage == 0 => {
+                        if let RpcResult::Ok(reply) = result
+                            && degrade_oversized_reply(reply)
+                        {
+                            stage = 1;
+                        } else {
+                            *result = RpcResult::Err(ErrorPayload::new(
+                                ErrorCode::Workspace,
+                                "响应内容超过单帧传输上限",
+                            ));
+                            stage = 2;
+                        }
+                    }
+                    ServerFrame::Response { result, .. } if stage == 1 => {
                         *result = RpcResult::Err(ErrorPayload::new(
                             ErrorCode::Workspace,
                             "响应内容超过单帧传输上限",
                         ));
-                        stage = 1;
+                        stage = 2;
                     }
                     _ => return Err(err),
                 }
@@ -140,5 +177,114 @@ pub(super) async fn send_frame(channel: &dyn Channel, frame: ServerFrame) -> boo
             tracing::warn!("编码服务端帧失败: {err}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::{EventEnvelope, ImageAttachment};
+
+    #[test]
+    fn degrades_oversized_history_page_instead_of_locking_out() {
+        let huge = EventEnvelope {
+            seq: 1,
+            ts: 1,
+            session_id: Some("s1".into()),
+            event: Event::UserMessage {
+                text: "hi".into(),
+                images: vec![ImageAttachment {
+                    name: "big.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: "A".repeat(4096),
+                }],
+            },
+        };
+        let frame = ServerFrame::Response {
+            id: 7,
+            result: RpcResult::Ok(Box::new(Reply::SessionHistoryPage {
+                events: vec![huge],
+                has_more: false,
+            })),
+        };
+        let bytes = fit_frame(frame, 1024, true).ok().flatten().unwrap();
+        let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
+        let ServerFrame::Response {
+            result: RpcResult::Ok(reply),
+            ..
+        } = decoded
+        else {
+            panic!("oversized history page should degrade instead of failing");
+        };
+        let Reply::SessionHistoryPage { events, .. } = *reply else {
+            panic!("expected SessionHistoryPage");
+        };
+        let Event::UserMessage { images, .. } = &events[0].event else {
+            panic!("expected UserMessage");
+        };
+        assert!(images[0].data_base64.is_empty());
+    }
+
+    #[test]
+    fn degrades_oversized_session_detail_queue_images() {
+        use mesh_protocol::{PermissionMode, ProviderKind, QueuedMessage, Session, SessionStatus};
+        let img = ImageAttachment {
+            name: "q.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "B".repeat(4096),
+        };
+        let frame = ServerFrame::Response {
+            id: 8,
+            result: RpcResult::Ok(Box::new(Reply::SessionDetail {
+                session: Box::new(Session {
+                    id: "s1".into(),
+                    title: "t".into(),
+                    provider: ProviderKind::Mock,
+                    model: "m".into(),
+                    effort: None,
+                    fast: false,
+                    thinking: false,
+                    context_tier: None,
+                    agent_models: std::collections::BTreeMap::new(),
+                    cwd: None,
+                    permission: PermissionMode::Ask,
+                    status: SessionStatus::Idle,
+                    external_id: None,
+                    parent_id: None,
+                    archived: false,
+                    unread: false,
+                    pinned_at: None,
+                    context_used: None,
+                    context_limit: 0,
+                    auto_compact_threshold: None,
+                    process_alive: false,
+                    pending_summary: None,
+                    created_at: 1,
+                    updated_at: 1,
+                }),
+                events: Vec::new(),
+                has_more: false,
+                queue: vec![QueuedMessage {
+                    id: "q1".into(),
+                    text: "hi".into(),
+                    images: vec![img],
+                    queued_at: 1,
+                }],
+                queue_held: false,
+                pending_approvals: Vec::new(),
+                pending_questions: Vec::new(),
+                stats: None,
+                collab: Vec::new(),
+            })),
+        };
+        let bytes = fit_frame(frame, 1024, true).ok().flatten().unwrap();
+        let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            decoded,
+            ServerFrame::Response {
+                result: RpcResult::Ok(reply),
+                ..
+            } if matches!(reply.as_ref(), Reply::SessionDetail { queue, .. } if queue[0].images[0].data_base64.is_empty())
+        ));
     }
 }
