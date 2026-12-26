@@ -70,6 +70,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   return (
     <div className={styles.previewHead}>
       <IconButton
+        size="row"
         title={props.isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
         onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
       >
@@ -93,120 +94,154 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </span>
       ) : null}
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
-      {showReviewNav && review && props.onStepReview ? (
-        <span className={diffStyles.reviewNav} data-review-bar>
-          <IconButton
-            size="sm"
-            disabled={review.index <= 0}
-            title="上一个变更文件"
-            aria-label="上一个变更文件"
-            onClick={() => props.onStepReview?.(-1)}
-          >
-            <Icon name="chevR" size={12} className={diffStyles.reviewPrev} />
-          </IconButton>
-          <span className={diffStyles.reviewStepCount}>
-            {review.index + 1} / {review.files.length}
+      <div className={styles.previewActions}>
+        {showReviewNav && review && props.onStepReview ? (
+          <span className={diffStyles.reviewNav} data-review-bar>
+            <IconButton
+              size="sm"
+              disabled={review.index <= 0}
+              title="上一个变更文件"
+              aria-label="上一个变更文件"
+              onClick={() => props.onStepReview?.(-1)}
+            >
+              <Icon name="chevR" size={12} className={diffStyles.reviewPrev} />
+            </IconButton>
+            <span className={diffStyles.reviewStepCount}>
+              {review.index + 1} / {review.files.length}
+            </span>
+            <IconButton
+              size="sm"
+              disabled={review.index >= review.files.length - 1}
+              title="下一个变更文件"
+              aria-label="下一个变更文件"
+              onClick={() => props.onStepReview?.(1)}
+            >
+              <Icon name="chevR" size={12} />
+            </IconButton>
           </span>
-          <IconButton
-            size="sm"
-            disabled={review.index >= review.files.length - 1}
-            title="下一个变更文件"
-            aria-label="下一个变更文件"
-            onClick={() => props.onStepReview?.(1)}
-          >
-            <Icon name="chevR" size={12} />
-          </IconButton>
-        </span>
-      ) : null}
-      {props.canDiff && props.viewMode !== "diff" ? (
-        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("diff")}>
-          Diff
-        </Button>
-      ) : null}
-      {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
-        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("preview")}>
-          预览
-        </Button>
-      ) : null}
-      {!props.deleted && (props.canDiff || props.hasRichPreview) && props.viewMode !== "source" ? (
-        <Button size="xs" variant="ghost" onClick={() => props.onSetViewMode("source")}>
-          源码
-        </Button>
-      ) : null}
-      {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
-        <Button size="xs" variant="ghost" onClick={props.onTogglePrettyJson}>
-          {props.prettyJson ? "原文" : "格式化"}
-        </Button>
-      ) : null}
-      {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
-        <IconButton title="文件内搜索" active={props.searchOpen} onClick={props.onToggleSearch}>
-          <Icon name="search" size={13} />
-        </IconButton>
-      ) : null}
-      {props.isFullscreen ? null : (
-        <IconButton title="全屏阅读" onClick={props.onEnterFullscreen}>
-          <Icon name="maximize" size={13} />
-        </IconButton>
-      )}
-      <div className={styles.moreAnchor} ref={moreRef}>
-        <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
-          <Icon name="more" size={14} />
-        </IconButton>
-        {moreOpen ? (
-          <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
-            {canOpenEditor ? (
-              <MenuItem
-                icon="compose"
-                label="在 VS Code 中打开"
-                onClick={() => {
-                  closeMore();
-                  void openWorkspaceEditor(props.sessionId, props.filePath);
-                }}
-              />
-            ) : null}
-            <MenuItem
-              icon="refresh"
-              label="刷新"
-              onClick={() => {
-                closeMore();
-                props.onRefresh();
-              }}
-            />
-            <MenuItem
-              icon="inter"
-              label="插入路径到输入框"
-              onClick={() => {
-                closeMore();
-                (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
-                insertToComposer(
-                  props.sessionId,
-                  formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
-                );
-                toast("已插入路径到输入框", "check");
-              }}
-            />
-            {!props.deleted ? (
-              <MenuItem
-                icon="download"
-                label="下载原文件"
-                onClick={() => {
-                  closeMore();
-                  props.onDownload();
-                }}
-              />
-            ) : null}
-            {!props.deleted && !props.binary ? (
-              <MenuItem
-                icon="copy"
-                label="复制全文"
-                onClick={() => {
-                  closeMore();
-                  copyText(props.displayedSource, "已复制文件内容");
-                }}
-              />
-            ) : null}
-          </Popover>
         ) : null}
+        {props.canDiff && props.viewMode !== "diff" ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className={styles.previewModeBtn}
+            onClick={() => props.onSetViewMode("diff")}
+          >
+            Diff
+          </Button>
+        ) : null}
+        {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className={styles.previewModeBtn}
+            onClick={() => props.onSetViewMode("preview")}
+          >
+            预览
+          </Button>
+        ) : null}
+        {!props.deleted &&
+        (props.canDiff || props.hasRichPreview) &&
+        props.viewMode !== "source" ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className={styles.previewModeBtn}
+            onClick={() => props.onSetViewMode("source")}
+          >
+            源码
+          </Button>
+        ) : null}
+        {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            className={styles.previewModeBtn}
+            onClick={props.onTogglePrettyJson}
+          >
+            {props.prettyJson ? "原文" : "格式化"}
+          </Button>
+        ) : null}
+        {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
+          <IconButton
+            size="row"
+            title="文件内搜索"
+            active={props.searchOpen}
+            onClick={props.onToggleSearch}
+          >
+            <Icon name="search" size={14} />
+          </IconButton>
+        ) : null}
+        {props.isFullscreen ? null : (
+          <IconButton size="row" title="全屏阅读" onClick={props.onEnterFullscreen}>
+            <Icon name="maximize" size={14} />
+          </IconButton>
+        )}
+        <div className={styles.moreAnchor} ref={moreRef}>
+          <IconButton
+            size="row"
+            title="更多操作"
+            active={moreOpen}
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            <Icon name="more" size={14} />
+          </IconButton>
+          {moreOpen ? (
+            <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
+              {canOpenEditor ? (
+                <MenuItem
+                  icon="compose"
+                  label="在 VS Code 中打开"
+                  onClick={() => {
+                    closeMore();
+                    void openWorkspaceEditor(props.sessionId, props.filePath);
+                  }}
+                />
+              ) : null}
+              <MenuItem
+                icon="refresh"
+                label="刷新"
+                onClick={() => {
+                  closeMore();
+                  props.onRefresh();
+                }}
+              />
+              <MenuItem
+                icon="inter"
+                label="插入路径到输入框"
+                onClick={() => {
+                  closeMore();
+                  (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
+                  insertToComposer(
+                    props.sessionId,
+                    formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
+                  );
+                  toast("已插入路径到输入框", "check");
+                }}
+              />
+              {!props.deleted ? (
+                <MenuItem
+                  icon="download"
+                  label="下载原文件"
+                  onClick={() => {
+                    closeMore();
+                    props.onDownload();
+                  }}
+                />
+              ) : null}
+              {!props.deleted && !props.binary ? (
+                <MenuItem
+                  icon="copy"
+                  label="复制全文"
+                  onClick={() => {
+                    closeMore();
+                    copyText(props.displayedSource, "已复制文件内容");
+                  }}
+                />
+              ) : null}
+            </Popover>
+          ) : null}
+        </div>
       </div>
     </div>
   );

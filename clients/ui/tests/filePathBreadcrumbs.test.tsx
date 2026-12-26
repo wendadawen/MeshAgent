@@ -220,4 +220,17 @@ describe("路径面包屑拆分与点击跳转目录", () => {
     });
     expect(useMesh.getState().fileOpenRequest).toBeNull();
   });
+
+  it("文件预览顶栏强制单行不换行且路径面包屑可收缩到 0，防止窄屏更多按钮掉到第二行", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/views/workspace/FilesTab.module.css"),
+      "utf8",
+    );
+    expect(css).toMatch(/\.previewHead\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    expect(css).toMatch(
+      /\.previewHead\s+\[data-path-breadcrumbs\]\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*0;/s,
+    );
+  });
 });

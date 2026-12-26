@@ -235,18 +235,34 @@
 .previewHead {
   display: flex;
   flex: none;
-  flex-wrap: wrap;
-  gap: 4px 6px;
+  flex-wrap: nowrap;
+  gap: 4px;
   align-items: center;
   min-height: 44px;
-  padding: 6px 10px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
 }
 
 .previewHead [data-path-breadcrumbs] {
-  flex: 1 1 120px;
-  min-width: 80px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.previewActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.previewHead .previewModeBtn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  box-shadow: none;
+  color: var(--color-text-2);
 }
 
 .moreAnchor {
@@ -460,10 +476,27 @@
   pointer-events: none;
 }
 
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .previewHead {
+    gap: 2px;
+    padding: 4px 6px;
+  }
+
+  .previewHead .previewModeBtn {
+    height: 28px;
+    padding: 0 8px;
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .rowWrap:hover,
   .matchRow:hover {
     background: var(--color-hover);
+  }
+
+  .previewHead .previewModeBtn:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
   }
 
   .rowWrap:hover .refBtn {
