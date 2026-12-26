@@ -33,7 +33,15 @@ describe("workspace 文件树与上下文菜单修复回归 (fix2)", () => {
 
     render(
       <StrictMode>
-        <FilesTab session={makeSession({ id: "s1", cwd: "/repo" })} />
+        <FilesTab
+          session={makeSession({
+            id: "s1",
+            title: "S1",
+            provider: "mock",
+            model: "mock-1",
+            cwd: "/repo",
+          })}
+        />
       </StrictMode>,
     );
 
@@ -50,7 +58,13 @@ describe("workspace 文件树与上下文菜单修复回归 (fix2)", () => {
       testFile("a.ts", "export const a = 1;"),
     );
 
-    const session = makeSession({ id: "s1", cwd: "/repo" });
+    const session = makeSession({
+      id: "s1",
+      title: "S1",
+      provider: "mock",
+      model: "mock-1",
+      cwd: "/repo",
+    });
     const { rerender } = render(<FilesTab session={session} active />);
     await screen.findByText("a.ts");
     const callsAfterMount = listSpy.mock.calls.length;
@@ -75,7 +89,17 @@ describe("workspace 文件树与上下文菜单修复回归 (fix2)", () => {
       .mockResolvedValueOnce([{ path: "a.ts", line: 1, preview: "ALPHA_MATCH" }])
       .mockRejectedValueOnce({ code: "unknown", detail: "search boom" });
 
-    render(<FilesTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(
+      <FilesTab
+        session={makeSession({
+          id: "s1",
+          title: "S1",
+          provider: "mock",
+          model: "mock-1",
+          cwd: "/repo",
+        })}
+      />,
+    );
     await screen.findByText("a.ts");
 
     const input = screen.getByPlaceholderText("搜索文件或内容…");

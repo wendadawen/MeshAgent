@@ -46,7 +46,7 @@ describe("Batch 3: Git / Files / Tasks", () => {
         onContextMenu={onCtx}
       />,
     );
-    const dirBtn = getByRole("button", { name: "src" });
+    const dirBtn = getByRole("treeitem", { name: "src" });
     expect(dirBtn.getAttribute("aria-expanded")).toBe("false");
     expect(container.textContent).toContain("[U+202E]");
     expect(container.textContent).not.toContain("\u202E");

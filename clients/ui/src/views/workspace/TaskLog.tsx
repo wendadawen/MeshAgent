@@ -50,7 +50,8 @@ export function TaskLog({
         }
       } catch (err) {
         if (!disposed) {
-          setError(errorLine(err) || "日志读取失败，请点击刷新重试");
+          const detail = errorLine(err);
+          setError(detail ? `日志读取失败：${detail}` : "日志读取失败，请点击刷新重试");
         }
       } finally {
         if (!disposed) {

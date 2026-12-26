@@ -27,6 +27,7 @@ function deferred<T>() {
 
 function makeGraph(overrides?: Partial<workspace.GitGraphResult>): workspace.GitGraphResult {
   return {
+    branch: "main",
     repo_prefix: "",
     branches: [{ name: "main", current: true, remote: false, ahead: 0, behind: 0 }],
     commits: [
@@ -61,9 +62,19 @@ function makeDetail(sha: string, files: GitCommitDetail["files"]): GitCommitDeta
     timestamp: 1_700_000_000,
     message: "feat: first",
     files,
-    diff: null,
+    diff: "",
     truncated: false,
   };
+}
+
+function testSession() {
+  return makeSession({
+    id: "s1",
+    title: "S1",
+    provider: "mock",
+    model: "mock-1",
+    cwd: "/repo",
+  });
 }
 
 beforeEach(() => {
@@ -148,7 +159,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
       ]),
     );
 
-    const { container } = render(<GitTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    const { container } = render(<GitTab session={testSession()} />);
     const rowBtn = await screen.findByRole("button", { name: /feat: first/ });
     fireEvent.click(rowBtn);
     await screen.findByText("修改了 1 个文件");
@@ -160,7 +171,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
   it("V50-905: 慢速 openDirtyDiff 在 fetchSingleFileDiff 之后返回不得劫持提交单文件 Diff", async () => {
     const dirtyFile: GitStatusFile = { path: "dirty.ts", status: "M", staged: false };
     const graph = makeGraph({ dirty_files: [dirtyFile] });
-    const slowDirty = deferred<workspace.GitDiffResult>();
+    const slowDirty = deferred<Awaited<ReturnType<typeof workspace.loadGitDiff>>>();
 
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue(graph);
     vi.spyOn(workspace, "loadGitDiff").mockReturnValue(slowDirty.promise);
@@ -174,7 +185,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
       };
     });
 
-    render(<GitTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(<GitTab session={testSession()} />);
     const dirtyChip = await screen.findByRole("button", { name: "1 项未提交" });
     fireEvent.click(dirtyChip);
     fireEvent.click(screen.getByTitle("dirty.ts"));
@@ -202,7 +213,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
 
   it("V50-906/V50-707: 单文件 Diff 加载中遇断线给出错误与重试；RPC 失败仅内联展示详情不重复弹 Toast", async () => {
     const graph = makeGraph();
-    const pendingDiff = deferred<workspace.GitCommitDetail>();
+    const pendingDiff = deferred<GitCommitDetail>();
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue(graph);
     vi.spyOn(workspace, "loadGitCommit").mockImplementation(async (_sid, sha, filePath) => {
       if (!filePath) {
@@ -211,13 +222,13 @@ describe("workspace Git 修复回归 (fix2)", () => {
       return pendingDiff.promise;
     });
 
-    render(<GitTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(<GitTab session={testSession()} />);
     fireEvent.click(await screen.findByRole("button", { name: /feat: first/ }));
     fireEvent.click(await screen.findByTitle("src/a.ts"));
     await screen.findByText("正在加载文件 Diff…");
 
     act(() => {
-      useMesh.setState((s) => ({ connection: { ...s.connection, state: "offline" } }));
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
     });
     expect(await screen.findByText(/连接已断开/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
@@ -249,7 +260,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
       )
       .mockRejectedValueOnce({ code: "unknown", detail: "boom" });
 
-    render(<GitTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(<GitTab session={testSession()} />);
     await screen.findByText("feat: first");
 
     // 切分支触发失败后，旧分支提交不得残留
@@ -287,7 +298,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
       .mockReturnValueOnce(pendingMore.promise)
       .mockRejectedValueOnce({ code: "unknown", detail: "search failed" });
 
-    render(<GitTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(<GitTab session={testSession()} />);
     await screen.findByText("commit 0");
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, null, null));

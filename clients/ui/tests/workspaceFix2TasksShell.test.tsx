@@ -21,6 +21,18 @@ import { useStageIme } from "../src/views/workspace/useStageIme";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
 
+function testSession(overrides?: { id?: string; parent_id?: string }) {
+  const id = overrides?.id ?? "s1";
+  return makeSession({
+    id,
+    title: id,
+    provider: "mock",
+    model: "mock-1",
+    cwd: "/repo",
+    ...(overrides?.parent_id ? { parent_id: overrides.parent_id } : {}),
+  });
+}
+
 function makeTask(id: string, status: BgTaskInfo["status"]): BgTaskInfo {
   return {
     id,
@@ -31,6 +43,8 @@ function makeTask(id: string, status: BgTaskInfo["status"]): BgTaskInfo {
     started_at: 1_700_000_000,
     finished_at: status === "running" ? null : 1_700_000_010,
     exit_code: status === "running" ? null : 0,
+    pid: status === "running" ? 1234 : null,
+    fire_at: null,
   };
 }
 
@@ -56,9 +70,9 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
   });
 
   it("V50-704: 多子会话同时刷新失败（不同 detail）仅聚合弹 1 条 Error Toast", async () => {
-    const parent = makeSession({ id: "parent", cwd: "/repo" });
-    const child1 = makeSession({ id: "child-1", parent_id: "parent", cwd: "/repo" });
-    const child2 = makeSession({ id: "child-2", parent_id: "parent", cwd: "/repo" });
+    const parent = testSession({ id: "parent" });
+    const child1 = testSession({ id: "child-1", parent_id: "parent" });
+    const child2 = testSession({ id: "child-2", parent_id: "parent" });
     useMesh.setState({ sessions: [parent, child1, child2] });
 
     vi.spyOn(workspace, "listBgTasks").mockImplementation(async (sid) => {
@@ -73,12 +87,16 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
   });
 
   it("V50-917: 手动折叠历史任务后，新任务归入历史不强制重新展开", async () => {
-    const s1 = makeSession({ id: "s1", cwd: "/repo" });
+    const s1 = testSession({ id: "s1" });
     useMesh.setState({ sessions: [s1] });
     const listSpy = vi
       .spyOn(workspace, "listBgTasks")
       .mockResolvedValueOnce([makeTask("t1", "completed"), makeTask("t2", "running")]);
-    vi.spyOn(workspace, "readBgTaskLog").mockResolvedValue({ log: "ok", truncated: false });
+    vi.spyOn(workspace, "readBgTaskLog").mockResolvedValue({
+      task_id: "t1",
+      log: "ok",
+      truncated: false,
+    });
 
     render(<TasksTab session={s1} />);
     const histToggle = await screen.findByRole("button", { name: /历史任务/ });
@@ -103,7 +121,7 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
   it("V50-912/V50-707: TaskLog 已有日志后后续刷新失败仍内联报错，且不重复弹 Toast", async () => {
     const readSpy = vi
       .spyOn(workspace, "readBgTaskLog")
-      .mockResolvedValueOnce({ log: "line 1", truncated: false })
+      .mockResolvedValueOnce({ task_id: "t1", log: "line 1", truncated: false })
       .mockRejectedValueOnce({ code: "io_error", detail: "disk offline" });
 
     render(<TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} />);
@@ -118,7 +136,7 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
   });
 
   it("V50-452/V50-722/V50-706/V50-460: 固定标签具 tablist/tab 语义、addTabWrap 在滚动区外、forbidden 不重试、WebTab 切换保活", async () => {
-    const s1 = makeSession({ id: "s1", cwd: "/repo" });
+    const s1 = testSession({ id: "s1" });
     useMesh.setState({
       mode: "chat",
       sessions: [s1],
@@ -130,10 +148,14 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
           tabs: [
             {
               id: "web-1",
-              kind: "web",
               title: "Tab 1",
               cdpPort: 9222,
-              cdpTarget: { id: "t1", title: "Tab 1", url: "http://example.com" },
+              cdpTarget: {
+                id: "t1",
+                title: "Tab 1",
+                url: "http://example.com",
+                ws_url: "ws://127.0.0.1:9222/t1",
+              },
             },
           ],
         },
@@ -141,12 +163,23 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
     });
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
     vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
-      running: true,
       port: 9222,
-      chrome_path: "/chrome",
+      targets: [
+        {
+          id: "t1",
+          title: "Tab 1",
+          url: "http://example.com",
+          ws_url: "ws://127.0.0.1:9222/t1",
+        },
+      ],
     });
     vi.spyOn(workspace, "listCdpTargets").mockResolvedValue([
-      { id: "t1", title: "Tab 1", url: "http://example.com" },
+      {
+        id: "t1",
+        title: "Tab 1",
+        url: "http://example.com",
+        ws_url: "ws://127.0.0.1:9222/t1",
+      },
     ]);
     const ensureSpy = vi.spyOn(workspace, "ensureWebBrowser");
     const createSpy = vi

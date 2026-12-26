@@ -254,20 +254,21 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   const handleLineClick = useCallback(
     (info: DiffLineClickInfo) => {
-      const targetPath = info.filePath || workspacePath;
+      const targetPath =
+        info.filePath && info.filePath !== gitQueryPath ? info.filePath : workspacePath;
       setSelection((prev) => {
         // 跨文件 Shift+点击不合并选区，直接以新文件当前行作为新起点。
-        const sameFile = Boolean(prev && prev.rawPath === targetPath);
+        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
         const next = nextLineSelection(
           sameFile ? (prev?.range ?? null) : null,
           targetPath,
           info.line,
           sameFile && info.shiftKey,
         );
-        return next ? { range: next, rawPath: targetPath } : null;
+        return next ? { range: next, rawPath: info.filePath || targetPath } : null;
       });
     },
-    [workspacePath],
+    [gitQueryPath, workspacePath],
   );
 
   if (state.loading && (!state.loaded || !state.diff.trim())) {

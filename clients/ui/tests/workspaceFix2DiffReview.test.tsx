@@ -74,7 +74,7 @@ describe("workspace Diff 与批注修复回归 (fix2)", () => {
   });
 
   it("V50-907/V50-437/V50-916: 切换 gitHeadSha 立即清空旧 Diff 与选区，且 staged 模式不发陈旧 scope 请求", async () => {
-    const pendingSecond = deferred<workspace.GitDiffResult>();
+    const pendingSecond = deferred<Awaited<ReturnType<typeof workspace.loadGitDiff>>>();
     const diffSpy = vi
       .spyOn(workspace, "loadGitDiff")
       .mockResolvedValueOnce({
@@ -176,7 +176,17 @@ describe("workspace Diff 与批注修复回归 (fix2)", () => {
       });
     });
 
-    render(<FilesTab session={makeSession({ id: "s1", cwd: "/repo" })} />);
+    render(
+      <FilesTab
+        session={makeSession({
+          id: "s1",
+          title: "S1",
+          provider: "mock",
+          model: "mock-1",
+          cwd: "/repo",
+        })}
+      />,
+    );
     expect(await screen.findByText("a.ts")).toBeTruthy();
 
     // 文件树模式下仍可见暂存批注 Dock
