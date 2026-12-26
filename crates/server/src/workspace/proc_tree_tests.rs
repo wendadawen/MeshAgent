@@ -261,3 +261,38 @@ async fn kill_non_leader_node_reaps_grandchildren_and_escalates_sigkill_without_
     mesh_execution::terminate(&mut agent).await;
     Ok(())
 }
+
+#[test]
+fn redacts_paths_with_spaced_dash_and_escaped_quotes_and_spaced_install_dir() {
+    // BUG-419: unquoted path containing " - " must not stop redaction at standalone "-".
+    let cmd = "mesh-server --token-file /Users/a/My - Dir/secret.token --port 8080";
+    let redacted = redact_process_command(cmd);
+    assert!(
+        !redacted.contains("secret.token"),
+        "应脱敏含空格连字符路径: {redacted}"
+    );
+    assert!(
+        redacted.contains("--port 8080"),
+        "后续真实参数应保留: {redacted}"
+    );
+
+    // BUG-419: escaped quote inside double-quoted secret value must not end redaction early.
+    let quoted = r#"tool --token "part1\" leak2" --ok"#;
+    let redacted_q = redact_process_command(quoted);
+    assert!(
+        !redacted_q.contains("leak2"),
+        "应脱敏转义引号后的秘密片段: {redacted_q}"
+    );
+    assert!(
+        redacted_q.contains("--ok"),
+        "闭合引号后的参数应保留: {redacted_q}"
+    );
+
+    // BUG-419: app install directory containing spaces must still match internal infra command.
+    assert!(is_internal_infra_command(
+        "/Applications/My App/Contents/MacOS/mesh-server bg-mcp --addr 127.0.0.1:1"
+    ));
+    assert!(is_internal_infra_command(
+        "/Applications/My App/Contents/MacOS/mesh-server mcp-bridge --addr 127.0.0.1:1"
+    ));
+}

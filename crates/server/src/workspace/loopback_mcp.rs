@@ -3,26 +3,28 @@
 //! 统一提供并发限流 NDJSON 环回短连接服务、标准 JSON-RPC 2.0 stdio MCP 桥接循环、
 //! 以及常量时间令牌校验原语，供 `workspace::bg_mcp` 与上层 `team` 直接复用。
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 
-use crate::fs_util::{remove_verified_file, write_private_atomic};
+#[path = "loopback_mcp_tokens.rs"]
+mod tokens;
+pub use self::tokens::TokenBook;
+use self::tokens::remove_token_file;
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
+const READ_REQ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_RESP_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 
@@ -60,159 +62,11 @@ pub struct StdioBridgeConfig {
     pub service_label: &'static str,
 }
 
-/// 常量时间令牌比对，拒绝空令牌并消除按字节短路的时序侧信道。
-fn constant_time_token_eq(expected: &str, actual: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), actual.as_bytes());
-    !a.is_empty() && bool::from(a.ct_eq(b))
-}
-
 /// 在派生服务协程**之前**预注册停机通知：之后任意时刻的 `notify_waiters` 都不会丢失。
 pub fn arm_shutdown(notify: &Arc<Notify>) -> impl Future<Output = ()> + Send + Unpin + 'static {
     let mut fut = Box::pin(Arc::clone(notify).notified_owned());
     fut.as_mut().enable();
     fut
-}
-
-/// 令牌簿条目。
-struct TokenEntry<Meta> {
-    value: String,
-    file: Option<PathBuf>,
-    meta: Meta,
-}
-
-/// 按键（父会话/会话编号）隔离的环回鉴权令牌簿：支持落盘 `0600` 私有文件或纯内存签发，
-/// 统一采用常量时间比对，吊销与停机时自动回收凭据文件。
-pub struct TokenBook<Meta> {
-    entries: HashMap<String, TokenEntry<Meta>>,
-}
-
-impl<Meta> Default for TokenBook<Meta> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-}
-
-impl<Meta> TokenBook<Meta> {
-    fn upsert_entry(
-        &mut self,
-        key: &str,
-        file: Option<PathBuf>,
-        replace_meta: bool,
-        make_meta: impl FnOnce() -> Meta,
-    ) -> Option<&TokenEntry<Meta>> {
-        if let Some(entry) = self.entries.get_mut(key) {
-            if let Some(path) = file {
-                write_private_atomic(&path, entry.value.as_bytes()).ok()?;
-                entry.file = Some(path);
-            }
-            if replace_meta {
-                entry.meta = make_meta();
-            }
-            return self.entries.get(key);
-        }
-        let value = crate::util::random_token();
-        if let Some(path) = &file {
-            write_private_atomic(path, value.as_bytes()).ok()?;
-        }
-        self.entries.insert(
-            key.to_owned(),
-            TokenEntry {
-                value,
-                file,
-                meta: make_meta(),
-            },
-        );
-        self.entries.get(key)
-    }
-
-    /// 为 `key` 签发或复用令牌，落盘到 `dir/<prefix><sha256>.token` 并刷新绑定元数据；写盘失败返回 `None`。
-    pub fn ensure(&mut self, key: &str, dir: &Path, prefix: &str, meta: Meta) -> Option<PathBuf> {
-        let file = dir.join(token_file_name(prefix, key));
-        self.upsert_entry(key, Some(file), true, || meta)?
-            .file
-            .clone()
-    }
-
-    /// 为 `key` 签发或复用落盘令牌（仅首次创建时调用 `make_meta` 构造元数据，兼容已有纯内存条目升级落盘）。
-    pub fn ensure_file_with(
-        &mut self,
-        key: &str,
-        dir: &Path,
-        prefix: &str,
-        make_meta: impl FnOnce() -> Meta,
-    ) -> Option<PathBuf> {
-        let file = dir.join(token_file_name(prefix, key));
-        self.upsert_entry(key, Some(file), false, make_meta)?
-            .file
-            .clone()
-    }
-
-    /// 为 `key` 签发或复用纯内存令牌（不落盘）；仅首次创建时调用 `make_meta` 生成绑定元数据。
-    pub fn ensure_in_memory_with(&mut self, key: &str, make_meta: impl FnOnce() -> Meta) -> String {
-        self.upsert_entry(key, None, false, make_meta)
-            .map(|e| e.value.clone())
-            .unwrap_or_default()
-    }
-
-    /// 常量时间比对并反查令牌绑定的键与元数据（遍历全部条目，不按命中位置短路）。
-    pub fn resolve(&self, candidate: &str) -> Option<(&str, &Meta)> {
-        let mut matched = None;
-        for (key, entry) in &self.entries {
-            if constant_time_token_eq(&entry.value, candidate) {
-                matched = Some((key.as_str(), &entry.meta));
-            }
-        }
-        matched
-    }
-
-    /// 吊销单个键的令牌，回收凭据文件并返回绑定的元数据（便于通知取消通道）。
-    pub fn revoke_returning_meta(&mut self, key: &str) -> Option<Meta> {
-        let entry = self.entries.remove(key)?;
-        if let Some(file) = &entry.file {
-            remove_token_file(file);
-        }
-        Some(entry.meta)
-    }
-
-    /// 吊销单个键的令牌并删除凭据文件。
-    pub fn revoke(&mut self, key: &str) {
-        let _ = self.revoke_returning_meta(key);
-    }
-
-    /// 吊销全部令牌并回收凭据文件，同时返回所有绑定元数据（供活跃连接广播关闭通知）。
-    pub fn revoke_all_returning_meta(&mut self) -> Vec<Meta> {
-        let mut metas = Vec::with_capacity(self.entries.len());
-        for (_, entry) in self.entries.drain() {
-            if let Some(file) = &entry.file {
-                remove_token_file(file);
-            }
-            metas.push(entry.meta);
-        }
-        metas
-    }
-
-    /// 吊销全部令牌并回收凭据文件。
-    pub fn revoke_all(&mut self) {
-        let _ = self.revoke_all_returning_meta();
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-fn token_file_name(prefix: &str, key: &str) -> String {
-    let digest = crate::util::sha256_hex(key.as_bytes());
-    format!("{prefix}{}.token", &digest[..32])
-}
-
-fn remove_token_file(file: &Path) {
-    if let Err(err) = remove_verified_file(file) {
-        warn!(path = %file.display(), "回收环回令牌文件失败: {err}");
-    }
 }
 
 /// 启动时清扫上次崩溃遗留的运行时普通文件（按前缀与后缀筛选，跳过软链）。
@@ -333,9 +187,11 @@ async fn handle_conn<F, Fut>(
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + conn_timeout;
+    // 未鉴权连接读取首行使用短超时，防止半开连接占满全部 64 并发许可构成 DoS（BUG-462）。
+    let read_deadline = tokio::time::Instant::now() + conn_timeout.min(READ_REQ_TIMEOUT);
     let (reader, mut writer) = stream.into_split();
     let Ok(read_res) =
-        tokio::time::timeout_at(deadline, read_bounded_utf8_line(reader, MAX_REQ_BYTES)).await
+        tokio::time::timeout_at(read_deadline, read_bounded_utf8_line(reader, MAX_REQ_BYTES)).await
     else {
         return;
     };
@@ -421,11 +277,10 @@ pub async fn run_stdio_mcp_bridge(
         return Err(format!("安全策略拒绝连接非本机环回地址: {addr}"));
     }
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut line_buf = Vec::new();
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
-
-    // 独立写协程串行刷新 stdout，允许多个 `tools/call` 并发转发不发生队头阻塞。
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(reply) = out_rx.recv().await {
             let Ok(mut encoded) = serde_json::to_string(&reply) else {
@@ -441,75 +296,139 @@ pub async fn run_stdio_mcp_bridge(
 
     let token = Arc::new(token.to_owned());
     let init_payload = initialize_result(config.server_name, config.instructions);
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|err| format!("读取 MCP stdin 失败: {err}"))?
-    {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut stdout_closed = false;
+    loop {
+        line_buf.clear();
+        let read_n = tokio::select! {
+            biased;
+            _ = out_tx.closed() => { stdout_closed = true; break; }
+            res = reader.read_until(b'\n', &mut line_buf) => res.map_err(|err| format!("读取 MCP stdin 失败: {err}"))?,
+        };
+        if read_n == 0 {
+            break;
         }
-        let msg = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = out_tx
-                    .send(jsonrpc_err(
-                        Value::Null,
-                        -32700,
-                        format!("Parse error: {err}"),
-                    ))
-                    .await;
-                continue;
+        if out_tx.is_closed() {
+            stdout_closed = true;
+            break;
+        }
+        let reply = match parse_stdio_message(&line_buf) {
+            StdioAction::Skip => continue,
+            StdioAction::Reply(err_reply) => Some(err_reply),
+            StdioAction::Call { id, method, msg } if method == "tools/call" => {
+                let tool = msg
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let args = msg
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (tx, tok, timeout, label) = (
+                    out_tx.clone(),
+                    Arc::clone(&token),
+                    client_rpc_timeout(config.timeout),
+                    config.service_label,
+                );
+                in_flight.spawn(async move {
+                    let resp = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        r = forward_tool_call(loopback, &tok, tool, args, timeout, label) => r,
+                    };
+                    let body = json!({ "content": [{ "type": "text", "text": resp.text }], "isError": !resp.ok });
+                    let _ = tx.send(jsonrpc_ok(id, body)).await;
+                });
+                None
             }
+            StdioAction::Call { id, method, .. } => Some(match method.as_str() {
+                "initialize" => jsonrpc_ok(id, init_payload.clone()),
+                "ping" => jsonrpc_ok(id, json!({})),
+                "tools/list" => jsonrpc_ok(id, json!({ "tools": config.tools })),
+                "resources/list" => jsonrpc_ok(id, json!({ "resources": [] })),
+                "resources/templates/list" => jsonrpc_ok(id, json!({ "resourceTemplates": [] })),
+                "prompts/list" => jsonrpc_ok(id, json!({ "prompts": [] })),
+                _ => jsonrpc_err(id, -32601, format!("Method not found: {method}")),
+            }),
         };
-        let Some(id) = msg.get("id").filter(|v| !v.is_null()).cloned() else {
-            // 通知类消息（如 notifications/initialized）无需回包。
-            continue;
-        };
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        if method == "tools/call" {
-            let tool = msg
-                .pointer("/params/name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let arguments = msg
-                .pointer("/params/arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let tx = out_tx.clone();
-            let tok = Arc::clone(&token);
-            let timeout = client_rpc_timeout(config.timeout);
-            let label = config.service_label;
-            tokio::spawn(async move {
-                let resp = forward_tool_call(loopback, &tok, tool, arguments, timeout, label).await;
-                let _ = tx
-                    .send(jsonrpc_ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": resp.text }],
-                            "isError": !resp.ok
-                        }),
-                    ))
-                    .await;
-            });
-            continue;
+        if let Some(r) = reply
+            && out_tx.send(r).await.is_err()
+        {
+            stdout_closed = true;
+            break;
         }
-        let reply = match method {
-            "initialize" => jsonrpc_ok(id, init_payload.clone()),
-            "ping" => jsonrpc_ok(id, json!({})),
-            "tools/list" => jsonrpc_ok(id, json!({ "tools": config.tools })),
-            "resources/list" => jsonrpc_ok(id, json!({ "resources": [] })),
-            "resources/templates/list" => jsonrpc_ok(id, json!({ "resourceTemplates": [] })),
-            "prompts/list" => jsonrpc_ok(id, json!({ "prompts": [] })),
-            _ => jsonrpc_err(id, -32601, format!("Method not found: {method}")),
-        };
-        let _ = out_tx.send(reply).await;
     }
     drop(out_tx);
+    if stdout_closed {
+        in_flight.abort_all();
+        let _ = writer_task.await;
+        return Ok(());
+    }
+    while !in_flight.is_empty() {
+        tokio::select! {
+            biased;
+            _ = &mut writer_task => { in_flight.abort_all(); return Ok(()); }
+            Some(_) = in_flight.join_next() => {}
+        }
+    }
     let _ = writer_task.await;
     Ok(())
+}
+
+enum StdioAction {
+    Skip,
+    Reply(Value),
+    Call {
+        id: Value,
+        method: String,
+        msg: Value,
+    },
+}
+
+/// 容错解析单行 stdio JSON-RPC：非 UTF-8 返回 `-32700`，非对象/批量数组与显式 `id: null` 返回 `-32600`（BUG-467）。
+fn parse_stdio_message(buf: &[u8]) -> StdioAction {
+    let Ok(line) = std::str::from_utf8(buf) else {
+        return StdioAction::Reply(jsonrpc_err(
+            Value::Null,
+            -32700,
+            "Parse error: invalid UTF-8".into(),
+        ));
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return StdioAction::Skip;
+    }
+    let msg = match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            return StdioAction::Reply(jsonrpc_err(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            ));
+        }
+    };
+    if !msg.is_object() {
+        return StdioAction::Reply(jsonrpc_err(Value::Null, -32600, "Invalid Request".into()));
+    }
+    let id = match msg.get("id") {
+        None => return StdioAction::Skip,
+        Some(v) if v.is_null() => {
+            return StdioAction::Reply(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must not be null".into(),
+            ));
+        }
+        Some(v) => v.clone(),
+    };
+    let method = msg
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    StdioAction::Call { id, method, msg }
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -540,22 +459,37 @@ pub async fn forward_tool_call(
         })
         .map_err(|err| err.to_string())?;
         encoded.push('\n');
-        stream
-            .write_all(encoded.as_bytes())
-            .await
-            .map_err(|err| format!("发送{label}请求失败: {err}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|err| format!("刷新{label}请求失败: {err}"))?;
+        let write_err = match stream.write_all(encoded.as_bytes()).await {
+            Ok(()) => stream.flush().await.err(),
+            Err(err) => Some(err),
+        };
+        // 超大请求会被服务端提前回包「请求载荷超出上限」并断开，写侧 EPIPE/重置时先尝试读取明确错误（BUG-082）。
+        if let Some(ref err) = write_err
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(format!("发送{label}请求失败: {err}"));
+        }
         let resp_line = match read_bounded_utf8_line(stream, MAX_RESP_BYTES).await {
             Ok(line) => line,
             Err(BoundedLineError::TooLarge) => return Err(format!("{label}响应体积超出上限")),
-            Err(BoundedLineError::Eof) => return Err(format!("读取{label}响应失败: 连接提前关闭")),
+            Err(BoundedLineError::Eof) => {
+                if let Some(err) = write_err {
+                    return Err(format!("发送{label}请求失败: {err}"));
+                }
+                return Err(format!("读取{label}响应失败: 连接提前关闭"));
+            }
             Err(BoundedLineError::InvalidUtf8) => {
                 return Err(format!("读取{label}响应失败: 非法 UTF-8 编码"));
             }
-            Err(BoundedLineError::Io(err)) => return Err(format!("读取{label}响应失败: {err}")),
+            Err(BoundedLineError::Io(err)) => {
+                if let Some(werr) = write_err {
+                    return Err(format!("发送{label}请求失败: {werr}"));
+                }
+                return Err(format!("读取{label}响应失败: {err}"));
+            }
         };
         serde_json::from_str::<BridgeResponse>(&resp_line)
             .map_err(|err| format!("解析{label}响应失败: {err}"))

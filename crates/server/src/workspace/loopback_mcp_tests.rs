@@ -5,6 +5,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::*;
+use std::path::PathBuf;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -277,4 +278,62 @@ async fn bounded_utf8_line_reports_too_large_before_utf8_check_on_multibyte_spli
     );
     shutdown.notify_waiters();
     Ok(())
+}
+
+#[tokio::test]
+async fn forward_tool_call_surfaces_payload_too_large_error_on_broken_pipe() -> std::io::Result<()>
+{
+    // BUG-082: server replies with payload-too-large and closes before client finishes >2MiB write.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown = Arc::new(Notify::new());
+    let handler = Arc::new(|_req: BridgeRequest| async {
+        BridgeResponse {
+            ok: true,
+            text: "ok".into(),
+        }
+    });
+    tokio::spawn(serve_loopback_rpc(
+        listener,
+        arm_shutdown(&shutdown),
+        WAIT,
+        handler,
+    ));
+
+    let resp = forward_tool_call(
+        addr,
+        "tok",
+        "tool".into(),
+        serde_json::json!({ "blob": "a".repeat(MAX_REQ_BYTES + 128) }),
+        WAIT,
+        "测试",
+    )
+    .await;
+    assert!(
+        !resp.ok && resp.text.contains("请求载荷超出上限"),
+        "应保留服务端超限错误而非 Broken pipe: {resp:?}"
+    );
+    shutdown.notify_waiters();
+    Ok(())
+}
+
+#[test]
+fn parse_stdio_message_rejects_invalid_utf8_arrays_and_null_id() {
+    // BUG-467: invalid UTF-8 -> -32700, batch array / non-object / explicit id:null -> -32600.
+    match parse_stdio_message(&[0xff, 0xfe, b'\n']) {
+        StdioAction::Reply(v) => assert_eq!(v["error"]["code"], -32700),
+        _ => panic!("非法 UTF-8 应返回 -32700"),
+    }
+    match parse_stdio_message(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#) {
+        StdioAction::Reply(v) => assert_eq!(v["error"]["code"], -32600),
+        _ => panic!("批量数组应返回 -32600"),
+    }
+    match parse_stdio_message(br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#) {
+        StdioAction::Reply(v) => assert_eq!(v["error"]["code"], -32600),
+        _ => panic!("id:null 请求应返回 -32600"),
+    }
+    assert!(matches!(
+        parse_stdio_message(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        StdioAction::Skip
+    ));
 }

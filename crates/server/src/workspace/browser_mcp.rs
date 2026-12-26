@@ -68,6 +68,14 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     cmd.env("PATH", &enriched_path)
         .env_remove(BROWSER_TOKEN_FILE_ENV)
         .env_remove(BROWSER_OWNER_ID_ENV)
+        .env_remove("PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("NODE_OPTIONS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -100,16 +108,63 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         }
     };
     tokio::pin!(output);
-    let (result, drained) = tokio::select! {
-        r = forward_stdin(child_stdin) => (r, false),
-        r = &mut output => (r, true),
-        r = child.wait() => (r.map(|_| ()), false),
+    let term_sig = wait_termination_signal();
+    let (result, drained, exit_status) = tokio::select! {
+        _ = term_sig => (Ok(()), false, None),
+        r = forward_stdin(child_stdin) => (r, false, None),
+        r = &mut output => (r, true, None),
+        r = child.wait() => match r {
+            Ok(status) => (Ok(()), false, Some(status)),
+            Err(err) => (Err(err), false, None),
+        },
     };
     if !drained {
         let _ = tokio::time::timeout(Duration::from_secs(1), output).await;
     }
+    let final_status = match exit_status {
+        Some(status) => Some(status),
+        None if drained => tokio::time::timeout(Duration::from_secs(1), child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => None,
+    };
     mesh_execution::terminate(&mut child).await;
-    result.map_err(|err| format!("浏览器 MCP 转发失败: {err}"))
+    result.map_err(|err| format!("浏览器 MCP 转发失败: {err}"))?;
+    if let Some(status) = final_status
+        && !status.success()
+    {
+        return Err(format!("@playwright/mcp 异常退出: {status}"));
+    }
+    Ok(())
+}
+
+/// 等待外部终止信号（Unix: `SIGTERM` / `SIGINT`），确保 `_cfg_guard` 析构删除 `pw-*.json` 并终止子进程组（BUG-080 / BUG-461）。
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sigint.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn build_playwright_command(

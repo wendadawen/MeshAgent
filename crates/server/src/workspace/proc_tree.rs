@@ -46,38 +46,62 @@ fn should_probe_listening_ports(root: u32, info: &ProcessSnapshot) -> bool {
     !is_internal_infra_command(&info.command)
 }
 
+fn matches_infra_pattern(tok: &str) -> bool {
+    let lower = tok.trim_matches(['"', '\'']).to_ascii_lowercase();
+    [
+        "mcp-bridge",
+        "browser-mcp",
+        "bg-mcp",
+        "@playwright/mcp",
+        "playwright-mcp",
+    ]
+    .iter()
+    .any(|pat| {
+        lower == *pat
+            || lower.starts_with(&format!("{pat}@"))
+            || lower
+                .split(['/', '\\'])
+                .any(|seg| seg == *pat || seg.starts_with(&format!("{pat}@")))
+    })
+}
+
 fn is_internal_infra_command(command: &str) -> bool {
-    let mut tokens = command.split_whitespace();
-    let Some(argv0) = tokens.next() else {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
         return false;
     };
-    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
-    let mut candidates = vec![argv0];
-    if matches!(
-        base.to_ascii_lowercase().as_str(),
-        "node" | "nodejs" | "npx" | "pnpm" | "yarn" | "bun" | "meshagent" | "mesh-server"
-    ) && let Some(sub) = tokens.find(|t| !t.starts_with('-'))
-    {
-        candidates.push(sub);
+    if matches_infra_pattern(first) {
+        return true;
     }
-    candidates.into_iter().any(|tok| {
-        let lower = tok.to_ascii_lowercase();
-        [
-            "mcp-bridge",
-            "browser-mcp",
-            "bg-mcp",
-            "@playwright/mcp",
-            "playwright-mcp",
-        ]
-        .iter()
-        .any(|pat| {
-            lower == *pat
-                || lower.starts_with(&format!("{pat}@"))
-                || lower
-                    .split(['/', '\\'])
-                    .any(|seg| seg == *pat || seg.starts_with(&format!("{pat}@")))
-        })
-    })
+    // 兼容安装目录含空格（如 `/Applications/My App/mesh-server bg-mcp`）：
+    // 在前段路径中找到已知宿主/运行时可执行名后，取其后第一个非参数子命令进行精确匹配。
+    let is_host_bin = |tok: &str| {
+        let cleaned = tok.trim_matches(['"', '\'']);
+        let base = cleaned
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(cleaned)
+            .to_ascii_lowercase();
+        matches!(
+            base.as_str(),
+            "node"
+                | "nodejs"
+                | "npx"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "meshagent"
+                | "mesh-server"
+                | "meshagent.exe"
+                | "mesh-server.exe"
+        )
+    };
+    if let Some(pos) = tokens.iter().position(|t| is_host_bin(t))
+        && let Some(sub) = tokens[pos + 1..].iter().find(|t| !t.starts_with('-'))
+    {
+        return matches_infra_pattern(sub);
+    }
+    false
 }
 
 /// 需要脱敏的参数开关：`(参数名, 是否为可能含空格的文件路径)`。
@@ -153,6 +177,28 @@ fn match_redacted_flag_eq(tok: &str) -> Option<(&str, &str, bool)> {
     Some((head, val, is_path))
 }
 
+fn ends_with_unescaped_quote(tok: &str, quote: char) -> bool {
+    let Some(prefix) = tok.strip_suffix(quote) else {
+        return false;
+    };
+    if quote == '\'' {
+        return true;
+    }
+    let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    backslashes % 2 == 0
+}
+
+fn is_cli_flag_token(tok: &str) -> bool {
+    if tok == "--" {
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix("--") {
+        return !rest.is_empty();
+    }
+    let bytes = tok.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic()
+}
+
 fn consume_quoted_value<'a>(
     first: &str,
     iter: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
@@ -160,11 +206,11 @@ fn consume_quoted_value<'a>(
     let Some(quote) = first.chars().next().filter(|&c| c == '"' || c == '\'') else {
         return false;
     };
-    if first.len() > 1 && first.ends_with(quote) {
+    if first.len() > 1 && ends_with_unescaped_quote(first, quote) {
         return true;
     }
     for next in iter.by_ref() {
-        if next.ends_with(quote) {
+        if ends_with_unescaped_quote(next, quote) {
             break;
         }
     }
@@ -179,8 +225,8 @@ fn consume_redacted_continuation<'a>(
     if consume_quoted_value(first, iter) || !is_path {
         return;
     }
-    // `ps` 展开的含空格路径（如 `Application Support/...`）无引号包裹，向后吞并直至下一个 `-` 参数。
-    while iter.peek().is_some_and(|next| !next.starts_with('-')) {
+    // `ps` 展开的含空格路径（如 `My - Dir/...`）无引号包裹，仅在遇到真正的选项开关（`--...` / `-x`）时停止。
+    while iter.peek().is_some_and(|next| !is_cli_flag_token(next)) {
         let _ = iter.next();
     }
 }
