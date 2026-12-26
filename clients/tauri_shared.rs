@@ -32,6 +32,64 @@ pub fn update_cache_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
         .map(|dir| dir.join(mesh_updater::UPDATES_CACHE_DIR))
 }
 
+fn is_valid_preview_host_for_scheme(scheme: &str, host: &str) -> bool {
+    if scheme.eq_ignore_ascii_case(mesh_connector::HTML_PREVIEW_SCHEME) {
+        host.eq_ignore_ascii_case("localhost")
+    } else if scheme.eq_ignore_ascii_case("http") {
+        let prefix_len = mesh_connector::HTML_PREVIEW_SCHEME.len();
+        host.len() == prefix_len + ".localhost".len()
+            && host
+                .get(..prefix_len)
+                .is_some_and(|p| p.eq_ignore_ascii_case(mesh_connector::HTML_PREVIEW_SCHEME))
+            && host
+                .get(prefix_len..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".localhost"))
+    } else {
+        false
+    }
+}
+
+/// 校验 `meshpreview://` 协议请求的源（scheme/host/port/userinfo）、`Host` 头与单段根路径 `/<id>`。
+fn is_valid_preview_request_uri(
+    uri: &tauri::http::Uri,
+    host_header: Option<&tauri::http::HeaderValue>,
+) -> bool {
+    let Some(id_seg) = uri.path().strip_prefix('/') else {
+        return false;
+    };
+    if id_seg.is_empty() || id_seg.contains('/') {
+        return false;
+    }
+    let valid_host_header = match host_header {
+        None => true,
+        Some(value) => value.to_str().is_ok_and(|raw| {
+            !raw.contains('@')
+                && !raw.contains(':')
+                && match uri.scheme_str() {
+                    Some(scheme) => is_valid_preview_host_for_scheme(scheme, raw),
+                    None => {
+                        is_valid_preview_host_for_scheme(mesh_connector::HTML_PREVIEW_SCHEME, raw)
+                            || is_valid_preview_host_for_scheme("http", raw)
+                    }
+                }
+        }),
+    };
+    if !valid_host_header {
+        return false;
+    }
+    match (uri.scheme_str(), uri.authority()) {
+        (Some(scheme), Some(auth)) => {
+            let auth_str = auth.as_str();
+            !auth_str.contains('@')
+                && !auth_str.contains(':')
+                && auth.port_u16().is_none()
+                && is_valid_preview_host_for_scheme(scheme, auth.host())
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// 将共享 `mesh_connector::build_http_preview_response` 结果映射为 Tauri HTTP 响应。
 pub fn build_html_preview_response(
     store: &HtmlPreviewStore,
@@ -39,7 +97,13 @@ pub fn build_html_preview_response(
 ) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::{Response, StatusCode, header};
 
-    let res = build_http_preview_response(store, request.method().as_str(), request.uri().path());
+    let target = if is_valid_preview_request_uri(request.uri(), request.headers().get(header::HOST))
+    {
+        request.uri().path()
+    } else {
+        ""
+    };
+    let res = build_http_preview_response(store, request.method().as_str(), target);
     let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder()
         .status(status)
@@ -119,7 +183,7 @@ fn is_allowed_origin(url: &tauri::Url, allow_dev_localhost: bool) -> bool {
             || (matches!(scheme, "http" | "https") && host == Some("tauri.localhost")));
     let is_preview_origin = url.port().is_none()
         && ((scheme == mesh_connector::HTML_PREVIEW_SCHEME && host == Some("localhost"))
-            || (matches!(scheme, "http" | "https")
+            || (scheme == "http"
                 && host.and_then(|h| h.strip_suffix(".localhost"))
                     == Some(mesh_connector::HTML_PREVIEW_SCHEME)));
     let is_dev_origin =
@@ -382,7 +446,80 @@ pub(crate) use define_shared_updater_commands;
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_webview_navigation;
+    use super::{build_html_preview_response, is_allowed_webview_navigation};
+
+    #[test]
+    fn html_preview_response_rejects_foreign_authority_and_multislash_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = mesh_connector::HtmlPreviewStore::new();
+        let handle = store.register("<h1>ok</h1>".to_owned())?;
+        let id = &handle.id;
+
+        for allowed in [
+            format!("meshpreview://localhost/{id}"),
+            format!("http://meshpreview.localhost/{id}"),
+            format!("MESHPREVIEW://LOCALHOST/{id}"),
+            format!("/{id}"),
+        ] {
+            let req = tauri::http::Request::builder()
+                .method("GET")
+                .uri(&allowed)
+                .body(Vec::new())?;
+            let resp = build_html_preview_response(&store, &req);
+            assert_eq!(resp.status(), 200, "{allowed}");
+        }
+
+        for blocked in [
+            format!("meshpreview://evil.example/{id}"),
+            format!("meshpreview://localhost:9000/{id}"),
+            format!("meshpreview://user@localhost/{id}"),
+            format!("meshpreview://localhost./{id}"),
+            format!("https://meshpreview.localhost/{id}"),
+            format!("http://meshpreview.localhost:8080/{id}"),
+            format!("http://user@meshpreview.localhost/{id}"),
+            format!("http://evil.example/{id}"),
+            format!("meshpreview://localhost//{id}"),
+            format!("meshpreview://localhost////{id}"),
+            format!("meshpreview://localhost/sub/{id}"),
+            format!("//{id}"),
+            format!("////{id}"),
+            format!("//evil.example/{id}"),
+        ] {
+            let Ok(req) = tauri::http::Request::builder()
+                .method("GET")
+                .uri(&blocked)
+                .body(Vec::new())
+            else {
+                continue;
+            };
+            let resp = build_html_preview_response(&store, &req);
+            assert_eq!(resp.status(), 404, "{blocked}");
+        }
+
+        let bad_host = tauri::http::Request::builder()
+            .method("GET")
+            .uri(format!("/{id}"))
+            .header(tauri::http::header::HOST, "evil.example")
+            .body(Vec::new())?;
+        assert_eq!(build_html_preview_response(&store, &bad_host).status(), 404);
+
+        let mismatched_host = tauri::http::Request::builder()
+            .method("GET")
+            .uri(format!("meshpreview://localhost/{id}"))
+            .header(tauri::http::header::HOST, "meshpreview.localhost")
+            .body(Vec::new())?;
+        assert_eq!(
+            build_html_preview_response(&store, &mismatched_host).status(),
+            404
+        );
+
+        let post = tauri::http::Request::builder()
+            .method("POST")
+            .uri(format!("meshpreview://evil.example/{id}"))
+            .body(Vec::new())?;
+        assert_eq!(build_html_preview_response(&store, &post).status(), 405);
+        Ok(())
+    }
 
     #[test]
     fn navigation_guard_locks_main_window_to_app_and_preview_origins()
@@ -424,6 +561,8 @@ mod tests {
             "tauri://localhost:1420/",
             "http://meshpreview.localhost:9000/doc-1",
             "meshpreview://localhost:9000/doc-1",
+            "https://meshpreview.localhost/doc-1",
+            "blob:https://meshpreview.localhost/550e8400",
             "http://tauri.localhost@evil.example/",
             "http://user@tauri.localhost/",
             "https://tauri.localhost.evil.example/",

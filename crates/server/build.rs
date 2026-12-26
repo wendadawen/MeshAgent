@@ -238,8 +238,9 @@ fn advance_toml_state(
         match *multiline {
             Some(MultiLineQuote::Basic) => {
                 if rest.starts_with("\"\"\"") {
+                    let quote_len = rest.bytes().take_while(|&b| b == b'"').count();
                     *multiline = None;
-                    i += 3;
+                    i += quote_len;
                 } else if rest.starts_with('\\') {
                     i += 1;
                     if let Some(ch) = text[i..].chars().next() {
@@ -253,8 +254,9 @@ fn advance_toml_state(
             }
             Some(MultiLineQuote::Literal) => {
                 if rest.starts_with("'''") {
+                    let quote_len = rest.bytes().take_while(|&b| b == b'\'').count();
                     *multiline = None;
-                    i += 3;
+                    i += quote_len;
                 } else if let Some(ch) = rest.chars().next() {
                     i += ch.len_utf8();
                 } else {
