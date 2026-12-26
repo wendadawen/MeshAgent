@@ -14,7 +14,7 @@ let bridgePromise: Promise<ClientBridge> | null = null;
 export function loadBridge(): Promise<ClientBridge> {
   if (!bridgePromise) {
     bridgePromise = (async () => {
-      if (import.meta.env.VITE_MESH_BRIDGE !== "mock" && window.__TAURI_INTERNALS__ !== undefined) {
+      if (import.meta.env.VITE_MESH_BRIDGE !== "mock" && window.__TAURI_INTERNALS__ != null) {
         return createTauriBridge();
       }
       const { createMockBridge } = await import("./mock");

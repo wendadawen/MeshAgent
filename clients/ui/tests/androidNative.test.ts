@@ -133,7 +133,7 @@ describe("androidNative WebMessage 单通道桥接与保活防僵尸停服", () 
 
     const pendingCopy = copyAndroidText("hello");
     await vi.advanceTimersByTimeAsync(15_001);
-    await expect(pendingCopy).resolves.toBe(false);
+    await expect(pendingCopy).resolves.toBeNull();
   });
 
   it("registerHostResume 在后台 hidden 状态下仍响应原生 mesh-host-resume 切网事件并保持 300ms 去重", () => {

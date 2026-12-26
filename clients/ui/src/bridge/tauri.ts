@@ -2,6 +2,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { parseSafeHttpUrl } from "../lib/format";
 import { ERROR_MESSAGES, type Command, type ErrorCode, type Reply } from "../protocol";
 import {
   copyAndroidText,
@@ -39,10 +40,16 @@ import {
 } from "./interface";
 
 function detectHostPlatform(): HostPlatform {
+  if (hasAndroidBridge()) return "android";
   const ua = navigator.userAgent;
   if (/android/i.test(ua)) return "android";
   if (/iphone|ipad|ipod/i.test(ua)) return "ios";
-  if (/macintosh|mac os x/i.test(ua)) return "macos";
+  if (/macintosh|mac os x/i.test(ua)) {
+    if (typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 1) {
+      return "ios";
+    }
+    return "macos";
+  }
   if (/windows/i.test(ua)) return "windows";
   if (/linux/i.test(ua)) return "linux";
   return "web";
@@ -52,6 +59,9 @@ const VALID_ERROR_CODES = new Set<string>(Object.keys(ERROR_MESSAGES));
 
 /** 将纯本地宿主 Tauri 命令抛出的错误统一包装为 localHostError，防止被 Hub SILENT 吞错或误报 Hub 故障。 */
 function wrapLocalHostError(err: unknown, fallbackMessage: string): LocalHostErrorPayload {
+  if (err instanceof Error) {
+    return localHostError(err.message, fallbackMessage, "unknown");
+  }
   if (typeof err === "object" && err !== null) {
     const rec = err as Record<string, unknown>;
     if (rec.localHost === true && typeof rec.code === "string" && typeof rec.detail === "string") {
@@ -61,10 +71,15 @@ function wrapLocalHostError(err: unknown, fallbackMessage: string): LocalHostErr
       typeof rec.code === "string" && VALID_ERROR_CODES.has(rec.code)
         ? (rec.code as ErrorCode)
         : "unknown";
-    const detail = typeof rec.detail === "string" ? rec.detail : "";
+    const detail =
+      typeof rec.detail === "string" && rec.detail.trim()
+        ? rec.detail
+        : typeof rec.message === "string" && rec.message.trim()
+          ? rec.message
+          : "";
     return localHostError(detail, fallbackMessage, rawCode);
   }
-  const detail = err instanceof Error ? err.message : String(err ?? "");
+  const detail = typeof err === "string" ? err : String(err ?? "");
   return localHostError(detail, fallbackMessage, "unknown");
 }
 
@@ -92,6 +107,10 @@ async function saveDesktopFile(input: SaveFileInput): Promise<string> {
 
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
+  const listeners = new Set<(event: BridgeEvent) => void>();
+  let sharedUnlisten: (() => void) | null = null;
+  let sharedListenPromise: Promise<void> | null = null;
+  let listenGen = 0;
   const platform = detectHostPlatform();
   const isMobile = platform === "android" || platform === "ios";
   const keepAlive = createAndroidKeepAliveTracker();
@@ -140,19 +159,18 @@ export function createTauriBridge(): ClientBridge {
       }),
     );
     if (seq !== reconcileSeq) return;
-    const mutatedDuringReconcile =
-      hubStateRevs.size !== startRevs.size ||
-      [...hubStateRevs.entries()].some(([id, rev]) => startRevs.get(id) !== rev);
-    if (!mutatedDuringReconcile) {
-      const valid = snapshots.flatMap((item) => (item ? [[item[0], item[1]] as const] : []));
-      if (valid.length === hubs.length) {
-        keepAlive.syncSnapshot(valid);
-        return;
-      }
+    const knownHubIds = new Set(hubs.map((entry) => entry.hubId));
+    const skipEvictIds = new Set<string>();
+    for (const [id, rev] of hubStateRevs) {
+      if (startRevs.get(id) !== rev) skipEvictIds.add(id);
     }
-    for (const item of snapshots) {
-      if (item && (hubStateRevs.get(item[0]) ?? 0) === item[2]) keepAlive.onState(item[0], item[1]);
+    for (const [id, rev] of startRevs) {
+      if ((hubStateRevs.get(id) ?? 0) !== rev) skipEvictIds.add(id);
     }
+    const updates = snapshots.flatMap((item) =>
+      item && (hubStateRevs.get(item[0]) ?? 0) === item[2] ? [[item[0], item[1]] as const] : [],
+    );
+    keepAlive.reconcile(updates, knownHubIds, skipEvictIds);
   };
 
   const dropHubKeepAlive = async (
@@ -161,14 +179,15 @@ export function createTauriBridge(): ClientBridge {
     clearOp: boolean,
   ): Promise<void> => {
     const op = bumpHubOp(hubId);
-    bumpHubStateRev(hubId);
-    keepAlive.removeHub(hubId);
     try {
       await rpc();
-    } finally {
       if (hubOps.get(hubId) === op) {
-        if (keepAlive.hasHub(hubId)) keepAlive.removeHub(hubId);
-        if (clearOp) hubOps.delete(hubId);
+        bumpHubStateRev(hubId);
+        keepAlive.removeHub(hubId);
+      }
+    } finally {
+      if (hubOps.get(hubId) === op && clearOp) {
+        hubOps.delete(hubId);
       }
     }
   };
@@ -212,39 +231,64 @@ export function createTauriBridge(): ClientBridge {
     },
     invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
-      let active = true;
-      let unlisten: (() => void) | null = null;
-      const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
-        if (!active) return;
-        if (event.payload.kind === "stream_lagged") {
-          void reconcileKeepAlive();
-        } else if (event.payload.kind === "state_changed") {
-          bumpHubStateRev(event.payload.hubId);
-          keepAlive.onState(event.payload.hubId, event.payload.connection);
-        }
-        listener(event.payload);
-      })
-        .then((fn) => {
-          if (active) {
-            unlisten = fn;
-            if (!initialKeepAliveReconciled) {
-              initialKeepAliveReconciled = true;
-              void reconcileKeepAlive();
+      listeners.add(listener);
+      if (!sharedListenPromise && !sharedUnlisten) {
+        const gen = ++listenGen;
+        const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
+          if (gen !== listenGen || listeners.size === 0) return;
+          if (event.payload.kind === "stream_lagged") {
+            void reconcileKeepAlive();
+          } else if (event.payload.kind === "state_changed") {
+            bumpHubStateRev(event.payload.hubId);
+            keepAlive.onState(event.payload.hubId, event.payload.connection);
+          }
+          for (const fn of [...listeners]) {
+            if (!listeners.has(fn)) continue;
+            try {
+              fn(event.payload);
+            } catch (err) {
+              console.error("[MeshAgent] 桥接事件监听器异常", err);
             }
-          } else {
-            fn();
           }
         })
-        .catch((err) => {
-          // 监听注册失败后复位 Promise 并上报错误，避免后续 connect() 卡死或产生 unhandled rejection。
-          if (listenerReady === ready) listenerReady = Promise.resolve();
-          console.error("[MeshAgent] 桥接事件监听注册失败", err);
-        });
-      listenerReady = ready;
+          .then((unlistenFn) => {
+            if (gen === listenGen && listeners.size > 0) {
+              sharedUnlisten = unlistenFn;
+              if (!initialKeepAliveReconciled) {
+                initialKeepAliveReconciled = true;
+                void reconcileKeepAlive();
+              }
+            } else {
+              if (gen === listenGen) {
+                sharedListenPromise = null;
+                listenerReady = Promise.resolve();
+              }
+              unlistenFn();
+            }
+          })
+          .catch((err) => {
+            // 监听注册失败后复位 Promise 并上报错误，避免后续 connect() 卡死或产生 unhandled rejection。
+            if (gen === listenGen) {
+              sharedListenPromise = null;
+              listenerReady = Promise.resolve();
+            }
+            console.error("[MeshAgent] 桥接事件监听注册失败", err);
+          });
+        sharedListenPromise = ready;
+        listenerReady = ready;
+      }
+      let unsubscribed = false;
       return () => {
-        active = false;
-        if (unlisten) {
-          unlisten();
+        if (unsubscribed) return;
+        unsubscribed = true;
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          listenGen += 1;
+          sharedListenPromise = null;
+          listenerReady = Promise.resolve();
+          const fn = sharedUnlisten;
+          sharedUnlisten = null;
+          fn?.();
         }
       };
     },
@@ -301,7 +345,18 @@ export function createTauriBridge(): ClientBridge {
         return;
       }
       if (isMobile) {
-        window.open(url, "_blank", "noopener,noreferrer");
+        const parsed = parseSafeHttpUrl(url);
+        if (!parsed) {
+          throw localHostError(
+            "仅支持打开安全的 HTTP(S) 外部链接",
+            "无法打开外部链接",
+            "invalid_input",
+          );
+        }
+        const opened = window.open(parsed.href, "_blank", "noopener,noreferrer");
+        if (!opened) {
+          throw localHostError("浏览器拦截了外部链接弹窗，请检查弹窗设置", "无法打开外部链接");
+        }
         return;
       }
       await invokeLocal(invoke("mesh_open_external", { url }), "无法打开外部链接");

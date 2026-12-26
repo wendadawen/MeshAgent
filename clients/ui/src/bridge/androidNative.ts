@@ -33,13 +33,48 @@ interface PendingBridgeRequest {
 const DEFAULT_BRIDGE_TIMEOUT_MS = 15_000;
 const DEVICE_MODEL_TIMEOUT_MS = 1_500;
 const HEAVY_BRIDGE_TIMEOUT_MS = 30_000;
+const LATE_OK_TTL_MS = 60_000;
+const MAX_LATE_OK_HANDLERS = 64;
+
+interface LateOkEntry {
+  handler: (value: unknown) => void;
+  timer: number;
+}
 
 let nextRequestId = 0;
 let attachedBridge: AndroidWebMessageBridge | null = null;
 let cachedDeviceModel: string | null = null;
+let cachedDeviceModelBridge: AndroidWebMessageBridge | null = null;
 let pendingCameraRequest: Promise<boolean> | null = null;
 const pendingRequests = new Map<number, PendingBridgeRequest>();
-const lateOkHandlers = new Map<number, (value: unknown) => void>();
+const lateOkHandlers = new Map<number, LateOkEntry>();
+const backHandlers: Array<{ handler: () => boolean }> = [];
+
+function clearLateOkHandlers(): void {
+  for (const entry of lateOkHandlers.values()) {
+    window.clearTimeout(entry.timer);
+  }
+  lateOkHandlers.clear();
+}
+
+function registerLateOkHandler(id: number, handler: (value: unknown) => void): void {
+  while (lateOkHandlers.size >= MAX_LATE_OK_HANDLERS) {
+    const oldestKey = lateOkHandlers.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = lateOkHandlers.get(oldestKey);
+    if (oldest) window.clearTimeout(oldest.timer);
+    lateOkHandlers.delete(oldestKey);
+  }
+  const timer = window.setTimeout(() => {
+    lateOkHandlers.delete(id);
+  }, LATE_OK_TTL_MS);
+  lateOkHandlers.set(id, { handler, timer });
+}
+
+function dispatchAndroidBack(): boolean {
+  const top = backHandlers[backHandlers.length - 1];
+  return top ? top.handler() : false;
+}
 
 function win(): AndroidBridgeWindow {
   return window as AndroidBridgeWindow;
@@ -73,8 +108,9 @@ function handleBridgeMessage(event: AndroidWebMessageEvent): void {
   if (typeof id !== "number" || !Number.isFinite(id) || id <= 0) return;
   const lateOk = lateOkHandlers.get(id);
   if (lateOk) {
+    window.clearTimeout(lateOk.timer);
     lateOkHandlers.delete(id);
-    if (record.ok === true) lateOk(record.value);
+    if (record.ok === true) lateOk.handler(record.value);
     return;
   }
   const entry = pendingRequests.get(id);
@@ -94,16 +130,21 @@ function handleBridgeMessage(event: AndroidWebMessageEvent): void {
 
 function detachCurrentBridge(): void {
   if (!attachedBridge) return;
-  if (typeof attachedBridge.removeEventListener === "function") {
-    attachedBridge.removeEventListener("message", handleBridgeMessage);
-  } else if (attachedBridge.onmessage === handleBridgeMessage) {
-    attachedBridge.onmessage = null;
+  try {
+    if (typeof attachedBridge.removeEventListener === "function") {
+      attachedBridge.removeEventListener("message", handleBridgeMessage);
+    } else if (attachedBridge.onmessage === handleBridgeMessage) {
+      attachedBridge.onmessage = null;
+    }
+  } catch {
+    // 忽略旧桥接解绑异常，确保清理链路完整执行避免桥接永久卡死。
   }
   attachedBridge = null;
   cachedDeviceModel = null;
+  cachedDeviceModelBridge = null;
   win().__meshCameraPermissionResult?.(false);
   pendingCameraRequest = null;
-  lateOkHandlers.clear();
+  clearLateOkHandlers();
   rejectAllPending("Android 原生桥接已断开");
 }
 
@@ -152,7 +193,7 @@ function callBridge<T>(
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(() => {
       if (!pendingRequests.delete(id)) return;
-      if (onLateOk) lateOkHandlers.set(id, onLateOk);
+      if (onLateOk) registerLateOkHandler(id, onLateOk);
       reject(
         localHostError(`Android 原生桥接调用超时（${method}）`, "本地设备响应超时", "timeout"),
       );
@@ -197,6 +238,11 @@ interface AndroidKeepAliveTracker {
   removeHub(hubId: string): void;
   hasHub(hubId: string): boolean;
   syncSnapshot(entries: ReadonlyArray<readonly [string, HubConnectionState]>): void;
+  reconcile(
+    updates: ReadonlyArray<readonly [string, HubConnectionState]>,
+    knownHubIds: ReadonlySet<string>,
+    skipEvictIds: ReadonlySet<string>,
+  ): void;
 }
 
 /** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；取消对空表和 lastNotice 的停服短路抑制，避免 Activity 重建后留下僵尸前台服务。 */
@@ -207,8 +253,9 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
     if (!hasAndroidBridge()) return;
     if (connectedHubs.size === 0) {
       if (forceStop || lastNotice !== null) {
-        lastNotice = null;
-        postBridgeNotice("stopKeepAlive");
+        if (postBridgeNotice("stopKeepAlive")) {
+          lastNotice = null;
+        }
       }
       return;
     }
@@ -216,8 +263,9 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
     const text =
       names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
     if (text === lastNotice) return;
-    lastNotice = text;
-    postBridgeNotice("startKeepAlive", { title: "MeshAgent", text });
+    if (postBridgeNotice("startKeepAlive", { title: "MeshAgent", text })) {
+      lastNotice = text;
+    }
   };
   const onState = (hubId: string, connection: HubConnectionState) => {
     if (connection.state === "connected") {
@@ -246,32 +294,66 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
       }
       sync(true);
     },
+    reconcile(
+      updates: ReadonlyArray<readonly [string, HubConnectionState]>,
+      knownHubIds: ReadonlySet<string>,
+      skipEvictIds: ReadonlySet<string>,
+    ) {
+      for (const id of [...connectedHubs.keys()]) {
+        if (!knownHubIds.has(id) && !skipEvictIds.has(id)) {
+          connectedHubs.delete(id);
+        }
+      }
+      for (const [hubId, connection] of updates) {
+        if (connection.state === "connected") {
+          connectedHubs.set(hubId, connection.server.name);
+        } else if (connection.state === "disconnected") {
+          connectedHubs.delete(hubId);
+        }
+      }
+      sync(true);
+    },
   };
 }
 
-/** 异步读取 Android 设备型号作为配对默认 Link 名称，带短超时并缓存非空结果；非 Android 宿主或查询失败返回 null。 */
+/** 异步读取 Android 设备型号作为配对默认 Link 名称，带短超时并按桥接实例缓存非空结果；非 Android 宿主或查询失败返回 null。 */
 export async function getAndroidDeviceModel(): Promise<string | null> {
-  if (!hasAndroidBridge()) return null;
-  if (cachedDeviceModel) return cachedDeviceModel;
+  const bridge = ensureAttachedBridge();
+  if (!bridge) return null;
+  if (cachedDeviceModel && cachedDeviceModelBridge === bridge) return cachedDeviceModel;
   try {
     const raw = await callBridge<unknown>("deviceModel", {}, DEVICE_MODEL_TIMEOUT_MS);
     const trimmed = typeof raw === "string" ? raw.trim() : "";
-    if (trimmed) {
+    if (trimmed && attachedBridge === bridge) {
       cachedDeviceModel = trimmed;
+      cachedDeviceModelBridge = bridge;
       return trimmed;
     }
-    return null;
+    return trimmed || null;
   } catch {
     return null;
   }
 }
 
-/** 对接 Android 原生返回手势/按键回调，将全局窗口桥接严格收口在 bridge 层内。 */
+/** 对接 Android 原生返回手势/按键回调，采用栈式注册避免重入或旧连接退订误删当前处理器。 */
 export function registerAndroidBackHandler(handler: () => boolean): () => void {
   const target = win();
-  target.__meshHandleBack = handler;
+  const entry = { handler };
+  backHandlers.push(entry);
+  target.__meshHandleBack = dispatchAndroidBack;
+  let removed = false;
   return () => {
-    if (target.__meshHandleBack === handler) delete target.__meshHandleBack;
+    if (removed) return;
+    removed = true;
+    const idx = backHandlers.indexOf(entry);
+    if (idx >= 0) backHandlers.splice(idx, 1);
+    if (backHandlers.length === 0) {
+      if (target.__meshHandleBack === dispatchAndroidBack) {
+        delete target.__meshHandleBack;
+      }
+    } else {
+      target.__meshHandleBack = dispatchAndroidBack;
+    }
   };
 }
 
@@ -301,13 +383,13 @@ export async function requestAndroidIgnoreBatteryOptimizations(): Promise<boolea
   return Boolean(await callBridge<boolean>("requestIgnoreBatteryOptimizations"));
 }
 
-/** 通过 Android 原生 ClipboardManager 写入文本（不受 WebView 手势超时或非 HTTPS 限制）。 */
-export async function copyAndroidText(text: string): Promise<boolean> {
-  if (!hasAndroidBridge()) return false;
+/** 通过 Android 原生 ClipboardManager 写入文本（不受 WebView 手势超时或非 HTTPS 限制）；无原生桥或调用异常时返回 null 以便上层回退 Web 剪贴板。 */
+export async function copyAndroidText(text: string): Promise<boolean | null> {
+  if (!hasAndroidBridge()) return null;
   try {
     return Boolean(await callBridge<unknown>("copyText", { text }));
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -323,7 +405,7 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
     (lateValue) => {
       const text = typeof lateValue === "string" ? lateValue : "";
       if (text.startsWith("ok:")) {
-        const lateToken = text.slice(3);
+        const lateToken = text.slice(3).trim();
         if (lateToken) postBridgeNotice("abortSaveFile", { token: lateToken });
       }
     },
@@ -333,7 +415,10 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
     const detail = started.startsWith("err:") ? started.slice(4) : started || "创建下载文件失败";
     throw localHostError(detail, "保存文件失败");
   }
-  const token = started.slice(3);
+  const token = started.slice(3).trim();
+  if (!token) {
+    throw localHostError("创建下载文件返回空令牌", "保存文件失败");
+  }
   try {
     for await (const chunk of input.chunks) {
       const writeRaw = await callBridge<unknown>(
@@ -341,7 +426,10 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
         { token, base64Chunk: chunk },
         HEAVY_BRIDGE_TIMEOUT_MS,
       );
-      const err = typeof writeRaw === "string" ? writeRaw.trim() : "";
+      if (typeof writeRaw !== "string") {
+        throw localHostError("写入文件分片返回异常", "保存文件失败");
+      }
+      const err = writeRaw.trim();
       if (err) {
         throw localHostError(err, "保存文件失败");
       }

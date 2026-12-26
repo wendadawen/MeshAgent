@@ -123,6 +123,7 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       }),
     );
     patch(sid, { status: "idle", context_used: used, unread: !run.stopped && !s?.parent_id });
+    if (!s || s.archived) return;
     const next = run.promoted ?? (run.stopped ? undefined : queues.get(sid)?.shift());
     if (!next) return;
     if (!run.promoted) push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });

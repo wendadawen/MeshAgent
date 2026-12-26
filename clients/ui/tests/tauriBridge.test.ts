@@ -123,16 +123,18 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
     emitEvent!({ payload: makeConnected("hub-b", "主机 B") });
     expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 A 等 2 台 Hub");
 
-    // 主动断开 hub-a：未等底层 IPC 回包也立即更新保活通知为仅剩主机 B。
+    // 主动断开 hub-a：RPC 成功前保持原保活服务不误杀；回包成功后立即更新为仅剩主机 B。
     const pDisc = bridge.disconnect("hub-a");
-    expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 B");
+    expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 A 等 2 台 Hub");
     expect(stopKeepAlive).not.toHaveBeenCalled();
     disconnectGate.resolve();
     await pDisc;
+    expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 B");
+    expect(stopKeepAlive).not.toHaveBeenCalled();
 
-    // 主动移除最后一台 hub-b：即使未收到 state_changed(disconnected)，也立即停止保活服务。
+    // 主动移除最后一台 hub-b：RPC 成功后再停止保活服务。
     const pRem = bridge.removeHub("hub-b");
-    expect(stopKeepAlive).toHaveBeenCalledTimes(1);
+    expect(stopKeepAlive).not.toHaveBeenCalled();
     removeGate.resolve();
     await pRem;
     expect(stopKeepAlive).toHaveBeenCalledTimes(1);

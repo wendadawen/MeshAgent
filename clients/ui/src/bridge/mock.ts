@@ -68,7 +68,15 @@ export function createMockBridge(
     autoCheck: true,
   };
 
-  const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
+  const emit = (event: BridgeEvent) => {
+    for (const fn of [...listeners]) {
+      try {
+        fn(event);
+      } catch {
+        // 隔离单个监听器异常，避免阻塞其余订阅者。
+      }
+    }
+  };
   const push = (sid: string | null, event: Event): number => {
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
@@ -139,6 +147,8 @@ export function createMockBridge(
       case "search_sessions": {
         const q = command.query.trim().toLowerCase();
         if (!q) return { type: "search_sessions", hits: [] };
+        const limit = command.limit ?? 20;
+        const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
         const hits = sessions
           .filter((s) => !s.parent_id && (command.include_archived || !s.archived))
           .map((s) => {
@@ -164,7 +174,7 @@ export function createMockBridge(
             };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null)
-          .slice(0, command.limit ?? 20);
+          .slice(0, safeLimit);
         return { type: "search_sessions", hits };
       }
       case "list_sessions": {
@@ -421,7 +431,11 @@ export function createMockBridge(
         const s = need(command.session_id);
         if (s.parent_id !== null) throw mockError("invalid_input", "子会话随主会话一起归档或恢复");
         if (command.archived !== s.archived) {
-          if (command.archived) stop(s.id);
+          if (command.archived) {
+            const run = runs.get(s.id);
+            if (run) delete run.promoted;
+            stop(s.id);
+          }
           patch(s.id, {
             archived: command.archived,
             status: "idle",
@@ -503,7 +517,13 @@ export function createMockBridge(
     },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),
-    removeHub: async (hubId) => ((connected = false), hub.removeHub(hubId)),
+    removeHub: async (hubId) => {
+      hub.removeHub(hubId);
+      if (hubId === HUB && connected) {
+        connected = false;
+        emit({ kind: "state_changed", hubId: HUB, connection: state() });
+      }
+    },
     updateHubNetwork: async (hubId, patchNet) => hub.updateHubNetwork(hubId, patchNet),
     connect: () => setConn(true),
     disconnect: () => setConn(false),

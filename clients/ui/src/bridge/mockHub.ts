@@ -265,13 +265,25 @@ export function createMockHub(
     updateHubNetwork: (hubId, patch) => {
       const target = saved.find((h) => h.hubId === hubId);
       if (!target) throw mockError("hub_not_found");
+      if (
+        patch.networkMode !== undefined &&
+        patch.networkMode !== "auto" &&
+        patch.networkMode !== "lan_only" &&
+        patch.networkMode !== "relay_only"
+      ) {
+        throw mockError("invalid_input", "网络模式无效");
+      }
+      const nextRelay =
+        patch.relayUrl !== undefined ? cleanRelay(patch.relayUrl ?? "") : target.relayUrl;
       const next: HubEntry = {
         ...target,
         networkMode: patch.networkMode ?? target.networkMode,
-        relayUrl:
-          patch.relayUrl !== undefined ? stripRelayUrl(patch.relayUrl ?? "") : target.relayUrl,
+        relayUrl: nextRelay,
       };
       saved = saved.map((h) => (h.hubId === hubId ? next : h));
+      if (next.networkMode !== target.networkMode || next.relayUrl !== target.relayUrl) {
+        onRunningChange();
+      }
       return next;
     },
     localHubStatus: () => ({
@@ -308,11 +320,15 @@ export function mockHistoryPage(
   before: number | null,
   limit: number,
 ) {
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return { events: [], has_more: false };
+  }
+  const safeLimit = Math.floor(limit);
   const matched = history.filter(
     (e) => e.session_id === sessionId && (before === null || e.seq < before),
   );
   return {
-    events: matched.length > limit ? matched.slice(-limit) : matched,
-    has_more: matched.length > limit,
+    events: matched.length > safeLimit ? matched.slice(-safeLimit) : matched,
+    has_more: matched.length > safeLimit,
   };
 }
