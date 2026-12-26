@@ -45,6 +45,7 @@ export function bindStageGestures(deps: StageGestureDeps): () => void {
   let pendingX = 0;
   let pendingY = 0;
   let gesture: TouchGesture | null = null;
+  let lastTapPos: { x: number; y: number } | null = null;
 
   const scheduleInteractiveDraw = () => {
     if (drawRafId) return;
@@ -176,14 +177,19 @@ export function bindStageGestures(deps: StageGestureDeps): () => void {
     if (!g || g.moved || g.mode === "pinch" || g.mode === "pinch-settled") return;
     if (e.cancelable) e.preventDefault();
     const now = Date.now();
-    if (zoomRef.current.scale > 1.02 && now - lastTapAtRef.current < 300) {
+    // 缩放态双击复原同时要求时间 < 300ms 且位移 <= 36px，避免快速点按远处两按钮误重置缩放。
+    const isCloseTap =
+      lastTapPos !== null && Math.hypot(g.startX - lastTapPos.x, g.startY - lastTapPos.y) <= 36;
+    if (zoomRef.current.scale > 1.02 && now - lastTapAtRef.current < 300 && isCloseTap) {
       lastTapAtRef.current = 0;
+      lastTapPos = null;
       zoomRef.current = IDENTITY_ZOOM;
       setZoomPercent(100);
       drawFrame();
       return;
     }
     lastTapAtRef.current = now;
+    lastTapPos = { x: g.startX, y: g.startY };
     if (!g.tabId || attachedTabRef.current !== g.tabId) return;
     const pt = mapStagePoint(canvas, g.startX, g.startY, frameSizeRef.current, zoomRef.current);
     if (pt) sendInput(g.tabId, { kind: "click", x: pt.x, y: pt.y, button: "left" });

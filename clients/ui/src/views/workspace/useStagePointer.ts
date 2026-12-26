@@ -13,6 +13,7 @@ import { mapStagePoint, pointerButtonSpec, type StageZoomState } from "./webView
 interface ActiveDrag {
   tabId: string;
   pointerId: number;
+  buttonCode: number;
   button: "left" | "middle" | "right";
   mask: number;
   clickCount: number;
@@ -79,6 +80,8 @@ export function useStagePointer(opts: {
     if (e.pointerType === "touch" || !hasFrame) return;
     const id = attachedTabRef.current;
     if (!id) return;
+    // 已有按键拖拽在途时忽略第二按键按下，避免覆盖单槽丢失原按键 mouse_up。
+    if (activeDragRef.current) return;
     const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
     e.preventDefault();
@@ -102,6 +105,7 @@ export function useStagePointer(opts: {
     activeDragRef.current = {
       tabId: id,
       pointerId: e.pointerId,
+      buttonCode: e.button,
       button,
       mask,
       clickCount,
@@ -126,14 +130,34 @@ export function useStagePointer(opts: {
       activeDragRef.current = null;
       return;
     }
+    const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
+    // 捕获失败或在画布外松开导致 pointermove 时 buttons=0，立即补发 mouse_up 收口拖拽态。
+    if (drag && e.buttons === 0) {
+      activeDragRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(drag.pointerId)) {
+          e.currentTarget.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // 忽略已自动释放的捕获
+      }
+      const releasePt = pt ?? drag.lastPoint;
+      enqueueBoundary(id, {
+        kind: "mouse_up",
+        x: releasePt.x,
+        y: releasePt.y,
+        button: drag.button,
+        click_count: drag.clickCount,
+      });
+      return;
+    }
     const now = Date.now();
     const minInterval = drag ? 24 : 50;
     if (now - lastMoveAtRef.current < minInterval) return;
-    const pt = pointAt(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
     lastMoveAtRef.current = now;
     if (drag) drag.lastPoint = pt;
-    const buttons = drag ? e.buttons || drag.mask : 0;
+    const buttons = drag ? e.buttons : 0;
     pushMove(id, pt.x, pt.y, buttons);
   };
 
@@ -141,6 +165,7 @@ export function useStagePointer(opts: {
     if (e.pointerType === "touch" || !hasFrame) return;
     const drag = activeDragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    if (e.type === "pointerup" && e.button !== drag.buttonCode) return;
     activeDragRef.current = null;
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {

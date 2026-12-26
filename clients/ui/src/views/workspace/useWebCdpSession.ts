@@ -96,6 +96,8 @@ export function useWebCdpSession(opts: {
   const attachedTabRef = useRef<string | null>(null);
   const pendingTabIdRef = useRef<string | null>(null);
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
+  const navTargetUrlRef = useRef<{ url: string; until: number } | null>(null);
+  const prevScopeIdentityRef = useRef(`${hubId ?? ""}\0${session.id}\0${target?.id ?? ""}`);
   const frameWatchdogRef = useRef<number | null>(null);
   const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
   const onResetLocalUiRef = useRef(onResetLocalUi);
@@ -216,17 +218,23 @@ export function useWebCdpSession(opts: {
     }
   }, [hasDialog, armFrameWatchdog, captureScope, clearFrameWatchdog]);
 
-  const resetScope = useCallback(() => {
-    lifeRef.current.scopeSeq += 1;
-    pendingNavRef.current = null;
-    urlEditingRef.current = false;
-    void detachCurrent();
-    if (!lifeRef.current.mounted) return;
-    setError(null);
-    frameSizeRef.current = { width: 1280, height: 800 };
-    setUrlInput("");
-    onResetLocalUiRef.current();
-  }, [detachCurrent]);
+  const resetScope = useCallback(
+    (preserveUrlEditing = false) => {
+      lifeRef.current.scopeSeq += 1;
+      pendingNavRef.current = null;
+      if (!preserveUrlEditing) {
+        urlEditingRef.current = false;
+        navTargetUrlRef.current = null;
+      }
+      void detachCurrent();
+      if (!lifeRef.current.mounted) return;
+      setError(null);
+      frameSizeRef.current = { width: 1280, height: 800 };
+      if (!preserveUrlEditing) setUrlInput("");
+      onResetLocalUiRef.current();
+    },
+    [detachCurrent],
+  );
 
   const refreshTargets = useCallback(async () => {
     const scope = captureScope();
@@ -413,7 +421,15 @@ export function useWebCdpSession(opts: {
         ...(event.frame_id !== undefined ? { frameId: event.frame_id } : {}),
       });
       if (event.target_url && event.target_url !== "about:blank") {
-        if (!urlEditingRef.current) setUrlInput(event.target_url);
+        // 新 URL 导航在途期间拒绝旧帧将地址栏回滚覆盖。
+        const navGoal = navTargetUrlRef.current;
+        const holdingNavUrl =
+          navGoal !== null &&
+          Date.now() < navGoal.until &&
+          event.target_url !== navGoal.url &&
+          !event.target_url.startsWith(navGoal.url);
+        if (navGoal && !holdingNavUrl) navTargetUrlRef.current = null;
+        if (!urlEditingRef.current && !holdingNavUrl) setUrlInput(event.target_url);
         if (event.target_url !== metaRef.current.lastSyncedUrl) {
           metaRef.current.lastSyncedUrl = event.target_url;
           scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
@@ -436,8 +452,11 @@ export function useWebCdpSession(opts: {
 
   // 会话、Hub、连接态（含无感切链 connGen 递增）、可见态或选定页面变化时清理旧画面与连接。
   useEffect(() => {
+    const scopeIdentity = `${hubId ?? ""}\0${session.id}\0${target?.id ?? ""}`;
+    const sameIdentity = prevScopeIdentityRef.current === scopeIdentity;
+    prevScopeIdentityRef.current = scopeIdentity;
     if (!hubId || !connected) {
-      resetScope();
+      resetScope(sameIdentity && urlEditingRef.current);
       return;
     }
     if (!active) {
@@ -449,7 +468,8 @@ export function useWebCdpSession(opts: {
       if (!liveRef.current.active && lifeRef.current.mounted) {
         void detachCurrent();
       } else {
-        resetScope();
+        const nextIdentity = `${liveRef.current.hubId ?? ""}\0${liveRef.current.sessionId}\0${liveRef.current.target?.id ?? ""}`;
+        resetScope(nextIdentity === scopeIdentity && urlEditingRef.current);
       }
     };
   }, [
@@ -488,6 +508,7 @@ export function useWebCdpSession(opts: {
     const url = normalizeWebUrl(urlInput);
     if (!url) return;
     setUrlInput(url);
+    navTargetUrlRef.current = { url, until: Date.now() + 5000 };
     const curTarget = liveRef.current.target;
     if (!curTarget) {
       if (openingUrlRef.current) return;

@@ -2,7 +2,7 @@
 
 import { useCallback, useState } from "react";
 import { Button } from "../../components/controls";
-import { capabilities } from "../../state/connection";
+import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
 import type { PanelTabItem, Session } from "../../state/types";
 import { bumpWebSyncGen, syncWebTabs } from "../../state/ui";
@@ -15,14 +15,15 @@ import { WebStage } from "./WebStage";
 import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-/** 统一关闭会话浏览器：先递增同步代际并立即清空顶栏网页标签，防止慢列表回包复活。 */
+/** 统一关闭会话浏览器：先递增同步代际并立即清空顶栏网页标签，防止慢列表回包复活，切 Hub 后不泄露旧错误提示。 */
 export async function closeSessionWebBrowser(sessionId: string): Promise<void> {
+  const epoch = currentHubEpoch();
   bumpWebSyncGen(sessionId);
   syncWebTabs(sessionId, 0, []);
   try {
     await closeWebBrowser(sessionId);
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -50,6 +51,9 @@ export function WebTab(props: { session: Session; tab: PanelTabItem; active?: bo
       ? "等待画面…"
       : "输入网址后按回车打开页面";
   const stageScopeKey = `${cdp.hubId ?? ""}:${session.id}:${cdp.target?.id ?? ""}:${cdp.connected ? "1" : "0"}`;
+  const overlayOpen = Boolean(
+    cdp.overlays.dialog || cdp.overlays.selectMenu || cdp.overlays.fileChooser,
+  );
 
   return (
     <div className={chrome.root}>
@@ -76,6 +80,7 @@ export function WebTab(props: { session: Session; tab: PanelTabItem; active?: bo
           onFrameDecoded={cdp.markFrameReceived}
           frameSinkRef={cdp.frameSinkRef}
           scopeKey={stageScopeKey}
+          overlayOpen={overlayOpen}
           emptyText={emptyText}
         />
         <WebOverlayDialogs

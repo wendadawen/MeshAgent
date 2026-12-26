@@ -18,32 +18,37 @@ import { keyModifierMask, SPECIAL_CDP_KEYS } from "./webViewport";
 
 export function useStageIme(opts: {
   attachedTabRef: RefObject<string | null>;
+  overlayOpen?: boolean;
   sendInput: (tabId: string, input: WebCdpInputEvent, report?: boolean) => Promise<void>;
 }) {
-  const { attachedTabRef, sendInput } = opts;
+  const { attachedTabRef, overlayOpen = false, sendInput } = opts;
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
   const lastImePosRef = useRef<{ x: number; y: number } | null>(null);
   const imeGuard = useCompositionGuard();
 
-  const focusImeAt = useCallback((clientX: number, clientY: number) => {
-    const ime = imeInputRef.current;
-    if (!ime) return;
-    const maxX = Math.max(8, window.innerWidth - 24);
-    const maxY = Math.max(8, window.innerHeight - 24);
-    const nextX = Math.max(8, Math.min(maxX, Math.round(clientX)));
-    const nextY = Math.max(8, Math.min(maxY, Math.round(clientY)));
-    const prev = lastImePosRef.current;
-    if (!prev || Math.hypot(nextX - prev.x, nextY - prev.y) > 8) {
-      lastImePosRef.current = { x: nextX, y: nextY };
-      ime.style.setProperty("--ime-x", `${nextX}px`);
-      ime.style.setProperty("--ime-y", `${nextY}px`);
-    }
-    // 已聚焦时不再反复 focus，避免 macOS 每次点击画布触发输入法 ViewBridge 重连风暴。
-    if (document.activeElement !== ime) {
-      ime.focus({ preventScroll: true });
-    }
-  }, []);
+  const focusImeAt = useCallback(
+    (clientX: number, clientY: number) => {
+      if (overlayOpen) return;
+      const ime = imeInputRef.current;
+      if (!ime) return;
+      const maxX = Math.max(8, window.innerWidth - 24);
+      const maxY = Math.max(8, window.innerHeight - 24);
+      const nextX = Math.max(8, Math.min(maxX, Math.round(clientX)));
+      const nextY = Math.max(8, Math.min(maxY, Math.round(clientY)));
+      const prev = lastImePosRef.current;
+      if (!prev || Math.hypot(nextX - prev.x, nextY - prev.y) > 8) {
+        lastImePosRef.current = { x: nextX, y: nextY };
+        ime.style.setProperty("--ime-x", `${nextX}px`);
+        ime.style.setProperty("--ime-y", `${nextY}px`);
+      }
+      // 已聚焦时不再反复 focus，避免 macOS 每次点击画布触发输入法 ViewBridge 重连风暴。
+      if (document.activeElement !== ime) {
+        ime.focus({ preventScroll: true });
+      }
+    },
+    [overlayOpen],
+  );
 
   const resetIme = useCallback(() => {
     imeComposingRef.current = false;
@@ -59,7 +64,9 @@ export function useStageIme(opts: {
   const onKeyDown = useCallback(
     (e: KeyboardEvent<HTMLInputElement>) => {
       const id = attachedTabRef.current;
-      if (!id || imeComposingRef.current || imeGuard.shouldIgnoreKeyDown(e)) return;
+      if (!id || overlayOpen) return;
+      // 先调用 imeGuard 避免 imeComposingRef 短路吞掉 compositionend 窗口后的状态判定。
+      if (imeGuard.shouldIgnoreKeyDown(e) || imeComposingRef.current) return;
       if (e.metaKey || e.ctrlKey) {
         const lower = e.key.toLowerCase();
         const modifiers = keyModifierMask(e);
@@ -93,12 +100,15 @@ export function useStageIme(opts: {
         void sendInput(id, { kind: "key", key: e.key });
       }
     },
-    [attachedTabRef, imeGuard, sendInput],
+    [attachedTabRef, overlayOpen, imeGuard, sendInput],
   );
 
   const onChange = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
-      if (imeComposingRef.current) return;
+      if (imeComposingRef.current || overlayOpen) {
+        if (overlayOpen) e.target.value = "";
+        return;
+      }
       const text = e.target.value;
       e.target.value = "";
       const id = attachedTabRef.current;
@@ -110,7 +120,7 @@ export function useStageIme(opts: {
       }
       void sendInput(id, { kind: "text", text });
     },
-    [attachedTabRef, sendInput],
+    [attachedTabRef, overlayOpen, sendInput],
   );
 
   const onCompositionStart = useCallback(() => {
@@ -126,26 +136,33 @@ export function useStageIme(opts: {
       const text = e.currentTarget.value;
       e.currentTarget.value = "";
       const id = attachedTabRef.current;
-      if (id && text) void sendInput(id, { kind: "text", text });
+      if (id && !overlayOpen && text) void sendInput(id, { kind: "text", text });
     },
-    [attachedTabRef, imeGuard, sendInput],
+    [attachedTabRef, overlayOpen, imeGuard, sendInput],
   );
+
+  // 组合输入期间失焦可能不派发 compositionend，必须在 blur 时复位标志位防止键盘永久瘫痪。
+  const onBlur = useCallback(() => {
+    imeComposingRef.current = false;
+    imeGuard.reset();
+    if (imeInputRef.current) imeInputRef.current.value = "";
+  }, [imeGuard]);
 
   const onPaste = useCallback(
     (e: ClipboardEvent<HTMLInputElement>) => {
       const id = attachedTabRef.current;
       const text = e.clipboardData.getData("text");
-      if (!id || !text) return;
+      if (!id || overlayOpen || !text) return;
       e.preventDefault();
       void sendInput(id, { kind: "text", text });
     },
-    [attachedTabRef, sendInput],
+    [attachedTabRef, overlayOpen, sendInput],
   );
 
   return {
     imeInputRef,
     focusImeAt,
     resetIme,
-    imeHandlers: { onKeyDown, onChange, onCompositionStart, onCompositionEnd, onPaste },
+    imeHandlers: { onKeyDown, onChange, onCompositionStart, onCompositionEnd, onBlur, onPaste },
   };
 }

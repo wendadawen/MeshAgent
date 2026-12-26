@@ -3,7 +3,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { capabilities } from "../../state/connection";
+import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
@@ -42,8 +42,10 @@ export function Workspace(props: { narrow: boolean }) {
   const session = useActiveSession();
   const panel = useMesh((s) => (session ? s.panels[session.id] : undefined)) ?? DEFAULT_PANEL;
   const narrowView = useMesh((s) => s.narrowView);
-  const desktopOpen = useMesh((s) => s.mode === "chat" && panel.open);
-  const mounted = props.narrow ? panel.open || narrowView === "panel" : desktopOpen;
+  const mode = useMesh((s) => s.mode);
+  // 宽屏设置页缩窄时也必须判 mode === "chat"，避免后台幽灵挂载并扇出目录树 RPC。
+  const mounted =
+    mode === "chat" && (props.narrow ? panel.open || narrowView === "panel" : panel.open);
   // 兜底防线：独立渲染或瞬态切换中若活跃会话消失，立即退回列表视图避免滞留空面板。
   useEffect(() => {
     if (props.narrow && narrowView === "panel" && !session) {
@@ -84,7 +86,17 @@ const Panel = memo(
     const knownPortRef = useRef<number | null>(null);
     const scopeRef = useRef({ hubId, sessionId: session.id });
     scopeRef.current = { hubId, sessionId: session.id };
+    const mountedRef = useRef(true);
+    const createSeqRef = useRef(0);
+    const archived = Boolean(session.archived);
     const [creatingWeb, setCreatingWeb] = useState(false);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
 
     const livePort = panel.tabs.find((t) => t.cdpPort)?.cdpPort;
     if (livePort) knownPortRef.current = livePort;
@@ -180,28 +192,58 @@ const Panel = memo(
     };
 
     const handleCloseTab = (item: PanelTabItem) => {
+      if (!connected) return;
       if (item.cdpPort) knownPortRef.current = item.cdpPort;
       const targetId = item.cdpPort && item.cdpTarget ? item.cdpTarget.id : null;
-      if (targetId) markWebTargetClosing(session.id, targetId);
-      bumpWebSyncGen(session.id);
-      closeTab(session.id, item.id);
+      const epoch = currentHubEpoch();
+      const expectedSession = session.id;
+      if (targetId) markWebTargetClosing(expectedSession, targetId);
+      bumpWebSyncGen(expectedSession);
+      closeTab(expectedSession, item.id);
       if (item.cdpPort && targetId) {
-        void closeCdpTab(item.cdpPort, targetId, session.id)
-          .catch(reportError)
+        void closeCdpTab(item.cdpPort, targetId, expectedSession)
+          .catch((err) => {
+            if (isHubEpoch(epoch)) reportError(err);
+          })
           .finally(() => {
-            finishWebTargetClosing(session.id, targetId);
+            if (isHubEpoch(epoch)) finishWebTargetClosing(expectedSession, targetId);
           });
       }
     };
 
     const handleNewWebTab = async () => {
-      if (!connected || creatingWeb) return;
+      if (!connected || archived || creatingWeb) return;
       const expectedHub = hubId;
       const expectedSession = session.id;
+      const epoch = currentHubEpoch();
+      const mySeq = (createSeqRef.current += 1);
       const startGen = getWebSyncGen(expectedSession);
       const stillSame = () =>
-        scopeRef.current.hubId === expectedHub && scopeRef.current.sessionId === expectedSession;
+        mountedRef.current &&
+        isHubEpoch(epoch) &&
+        scopeRef.current.hubId === expectedHub &&
+        scopeRef.current.sessionId === expectedSession;
       const genOk = () => stillSame() && startGen === getWebSyncGen(expectedSession);
+      // 若创建期间发生关闭/切会话/切 Hub/代际递增，立即回收新创建的远端标签避免僵尸标签，绝不复活已关闭顶栏。
+      const commitOrReclaim = (port: number, created: CdpTargetInfo, base: CdpTargetInfo[]) => {
+        if (!genOk()) {
+          if (isHubEpoch(epoch)) {
+            void closeCdpTab(port, created.id, expectedSession).catch(() => undefined);
+          }
+          return;
+        }
+        const merged = new Map<string, CdpTargetInfo>();
+        for (const t of base) {
+          if (!isWebTargetClosing(expectedSession, t.id)) merged.set(t.id, t);
+        }
+        for (const tabItem of panelRef.current.tabs) {
+          const t = tabItem.cdpTarget;
+          if (t && !isWebTargetClosing(expectedSession, t.id)) merged.set(t.id, t);
+        }
+        if (!isWebTargetClosing(expectedSession, created.id)) merged.set(created.id, created);
+        const commitGen = bumpWebSyncGen(expectedSession);
+        syncWebTabs(expectedSession, port, [...merged.values()], created.id, commitGen);
+      };
       setCreatingWeb(true);
       try {
         const existingTabs = panelRef.current.tabs;
@@ -221,16 +263,7 @@ const Panel = memo(
             syncWebTabs(expectedSession, info.port, visibleTargets, active.id, commitGen);
           } else {
             const created = await createWebTab(info.port, expectedSession, null);
-            if (!genOk()) return;
-            const merged = new Map<string, CdpTargetInfo>();
-            for (const t of visibleTargets) merged.set(t.id, t);
-            for (const tabItem of panelRef.current.tabs) {
-              const t = tabItem.cdpTarget;
-              if (t && !isWebTargetClosing(expectedSession, t.id)) merged.set(t.id, t);
-            }
-            if (!isWebTargetClosing(expectedSession, created.id)) merged.set(created.id, created);
-            const commitGen = bumpWebSyncGen(expectedSession);
-            syncWebTabs(expectedSession, info.port, [...merged.values()], created.id, commitGen);
+            commitOrReclaim(info.port, created, visibleTargets);
           }
           return;
         }
@@ -245,27 +278,24 @@ const Panel = memo(
           port = info.port;
           created = await createWebTab(port, expectedSession, null);
         }
-        if (!genOk()) return;
+        if (!genOk()) {
+          if (isHubEpoch(epoch)) {
+            void closeCdpTab(port, created.id, expectedSession).catch(() => undefined);
+          }
+          return;
+        }
         knownPortRef.current = port;
         const liveTargets = await listCdpTargets(port, expectedSession).catch(() => null);
-        if (!genOk()) return;
         const baseTargets =
           liveTargets ??
           panelRef.current.tabs
             .map((t) => t.cdpTarget)
             .filter((t): t is CdpTargetInfo => Boolean(t));
-        const visibleTargets = baseTargets.filter(
-          (t) => !isWebTargetClosing(expectedSession, t.id),
-        );
-        const merged = visibleTargets.some((t) => t.id === created.id)
-          ? visibleTargets
-          : [...visibleTargets, created];
-        const commitGen = bumpWebSyncGen(expectedSession);
-        syncWebTabs(expectedSession, port, merged, created.id, commitGen);
+        commitOrReclaim(port, created, baseTargets);
       } catch (err) {
         if (genOk()) reportError(err);
       } finally {
-        if (stillSame()) setCreatingWeb(false);
+        if (stillSame() && createSeqRef.current === mySeq) setCreatingWeb(false);
       }
     };
 
@@ -317,6 +347,7 @@ const Panel = memo(
                         type="button"
                         className={styles.tabClose}
                         aria-label={`关闭 ${t.title}`}
+                        disabled={!connected}
                         onClick={() => handleCloseTab(t)}
                       >
                         <Icon name="x" size={11} />
@@ -330,9 +361,9 @@ const Panel = memo(
               <button
                 type="button"
                 className={styles.addWebBtn}
-                title="新建网页标签"
+                title={archived ? "会话已归档" : "新建网页标签"}
                 aria-label="新建网页标签"
-                disabled={!connected || creatingWeb}
+                disabled={!connected || archived || creatingWeb}
                 onClick={() => void handleNewWebTab()}
               >
                 <Icon name="globe" size={13} />

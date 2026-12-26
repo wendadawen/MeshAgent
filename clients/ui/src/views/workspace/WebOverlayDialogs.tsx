@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { registerEscapeHandler } from "../../components/overlays";
+import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import type { WebDialogKind, WebFileChooserMode, WebSelectOption } from "../../protocol";
 import styles from "./WebOverlayDialogs.module.css";
@@ -95,11 +95,16 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
 
   const busyRef = useRef(busy);
   busyRef.current = busy;
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const handlersRef = useRef({ onRespondDialog, onCancelFiles, onCloseSelect });
   handlersRef.current = { onRespondDialog, onCancelFiles, onCloseSelect };
 
   const activeKind = dialog ? "dialog" : fileChooser ? "fileChooser" : selectMenu ? "select" : null;
   const dialogType = dialog?.dialogType ?? null;
+  useFocusTrap(
+    overlayRef,
+    Boolean(active && (activeKind === "dialog" || activeKind === "fileChooser")),
+  );
 
   useEffect(() => {
     if (!active || !activeKind) return;
@@ -128,8 +133,11 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   if (dialog) {
     return (
       <div
+        ref={overlayRef}
+        tabIndex={-1}
         className={styles.overlayBar}
-        role="region"
+        role="dialog"
+        aria-modal="true"
         aria-label={DIALOG_LABELS[dialog.dialogType]}
       >
         <div className={styles.headerRow}>
@@ -178,8 +186,16 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   }
 
   if (fileChooser) {
+    const validFilePaths = parseFilePaths(filePathInput, fileChooser.mode === "multiple");
     return (
-      <div className={styles.overlayBar} role="region" aria-label="文件选择">
+      <div
+        ref={overlayRef}
+        tabIndex={-1}
+        className={styles.overlayBar}
+        role="dialog"
+        aria-modal="true"
+        aria-label="文件选择"
+      >
         <div className={styles.headerRow}>
           <span className={styles.badge}>
             {fileChooser.mode === "multiple" ? "多文件上传" : "文件上传"}
@@ -201,10 +217,7 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
           onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
             if (busy || ime.shouldIgnoreKeyDown(e)) return;
-            if (e.key === "Enter") {
-              const paths = parseFilePaths(filePathInput, fileChooser.mode === "multiple");
-              if (paths.length > 0) onSubmitFiles(paths);
-            }
+            if (e.key === "Enter" && validFilePaths.length > 0) onSubmitFiles(validFilePaths);
           }}
         />
         <div className={chrome.actionsEnd}>
@@ -214,10 +227,9 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
           <Button
             size="sm"
             variant="primary"
-            disabled={busy || !filePathInput.trim()}
+            disabled={busy || validFilePaths.length === 0}
             onClick={() => {
-              const paths = parseFilePaths(filePathInput, fileChooser.mode === "multiple");
-              if (paths.length > 0) onSubmitFiles(paths);
+              if (validFilePaths.length > 0) onSubmitFiles(validFilePaths);
             }}
           >
             提交文件

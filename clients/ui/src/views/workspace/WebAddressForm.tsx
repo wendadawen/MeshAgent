@@ -42,7 +42,11 @@ function WebAddressForm(props: {
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(event) => {
-          if (ime.shouldIgnoreKeyDown(event)) return;
+          if (ime.shouldIgnoreKeyDown(event)) {
+            // IME 组合确认 Enter 必须阻止默认表单提交，避免误触发地址栏跳转。
+            if (event.key === "Enter") event.preventDefault();
+            return;
+          }
           if (event.key === "Enter") {
             event.preventDefault();
             if (props.disabled) return;

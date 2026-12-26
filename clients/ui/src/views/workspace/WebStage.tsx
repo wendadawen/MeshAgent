@@ -46,6 +46,7 @@ interface WebStageProps {
   onFirstPaint?: () => void;
   onFrameDecoded?: () => void;
   scopeKey?: string;
+  overlayOpen?: boolean;
   emptyText?: string;
 }
 
@@ -61,6 +62,7 @@ export function WebStage(props: WebStageProps) {
     onFirstPaint,
     onFrameDecoded,
     scopeKey = "",
+    overlayOpen = false,
     emptyText,
   } = props;
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
@@ -110,7 +112,9 @@ export function WebStage(props: WebStageProps) {
         cachedSize: canvasSizeRef.current,
       });
       if (!zoom) return;
-      frameSizeRef.current = { width: frame.width, height: frame.height };
+      if (frame.width > 0 && frame.height > 0) {
+        frameSizeRef.current = { width: frame.width, height: frame.height };
+      }
       zoomRef.current = zoom;
       if (cursorPulseRef.current) {
         const rect = canvasSizeRef.current ?? canvas.getBoundingClientRect();
@@ -173,10 +177,11 @@ export function WebStage(props: WebStageProps) {
   const inputQueue = useMemo(() => createContinuousInputQueue(sendInput), [sendInput]);
   const { imeInputRef, focusImeAt, resetIme, imeHandlers } = useStageIme({
     attachedTabRef,
+    overlayOpen,
     sendInput,
   });
   const { clearDragState, resetPointerState, pointerHandlers } = useStagePointer({
-    hasFrame,
+    hasFrame: hasFrame && !overlayOpen,
     attachedTabRef,
     frameSizeRef,
     zoomRef,
@@ -184,6 +189,13 @@ export function WebStage(props: WebStageProps) {
     pushMove: inputQueue.pushMove,
     enqueueBoundary: inputQueue.enqueueBoundary,
   });
+
+  // 远端页面弹出 JS 弹窗/选择器/文件选择浮层时立即失焦隐藏 IME 代理，避免按键穿透阻塞页。
+  useEffect(() => {
+    if (!overlayOpen) return;
+    resetIme();
+    clearDragState();
+  }, [overlayOpen, resetIme, clearDragState]);
 
   const clearMediaAndDrag = useCallback(() => {
     scopeSeqRef.current += 1;
@@ -218,7 +230,7 @@ export function WebStage(props: WebStageProps) {
     return clearMediaAndDrag;
   }, [scopeKey, resetInteractionState, clearMediaAndDrag]);
 
-  // 单槽背压离屏解码（createImageBitmap 优先 + 及时 close 释放位图内存；不支持时平滑回落 Image）。
+  // 单槽背压离屏解码（异常恢复 + 损坏帧仍回传 ACK，防止流控窗口泄漏与解码器卡死）。
   const pumpDecode = useCallback(() => {
     if (decodingRef.current) return;
     const next = pendingFrameRef.current;
@@ -226,25 +238,36 @@ export function WebStage(props: WebStageProps) {
     pendingFrameRef.current = null;
     decodingRef.current = true;
     const myScope = scopeSeqRef.current;
-    void decodeStageFrame(next).then((decoded) => {
-      if (scopeSeqRef.current !== myScope) {
-        disposeStageImage(decoded);
-        return;
+    const ackFrame = () => {
+      const tabId = next.tabId ?? attachedTabRef.current;
+      if (tabId && next.frameId !== undefined) {
+        void ackCdpFrame(tabId, next.frameId).catch(() => undefined);
       }
-      decodingRef.current = false;
-      if (decoded) {
-        disposeStageImage(latestImgRef.current);
-        latestImgRef.current = decoded;
-        onFrameDecoded?.();
-        const tabId = next.tabId ?? attachedTabRef.current;
-        if (tabId && next.frameId !== undefined) {
-          void ackCdpFrame(tabId, next.frameId).catch(() => undefined);
+    };
+    let decodePromise: Promise<DecodedStageImage | null>;
+    try {
+      decodePromise = decodeStageFrame(next);
+    } catch {
+      decodePromise = Promise.resolve(null);
+    }
+    void decodePromise
+      .catch(() => null)
+      .then((decoded) => {
+        if (scopeSeqRef.current !== myScope) {
+          disposeStageImage(decoded);
+          return;
         }
-        if (canvasRef.current) drawFrame();
-        else setPhase("decoded");
-      }
-      if (pendingFrameRef.current) pumpDecode();
-    });
+        decodingRef.current = false;
+        ackFrame();
+        if (decoded) {
+          disposeStageImage(latestImgRef.current);
+          latestImgRef.current = decoded;
+          onFrameDecoded?.();
+          if (canvasRef.current) drawFrame();
+          else setPhase("decoded");
+        }
+        if (pendingFrameRef.current) pumpDecode();
+      });
   }, [attachedTabRef, drawFrame, onFrameDecoded]);
 
   useEffect(() => {
@@ -365,7 +388,11 @@ export function WebStage(props: WebStageProps) {
             onFocus={
               hasHardwareKeyboard
                 ? (e) => {
-                    if (attachedTabRef.current && e.relatedTarget !== imeInputRef.current) {
+                    if (
+                      !overlayOpen &&
+                      attachedTabRef.current &&
+                      e.relatedTarget !== imeInputRef.current
+                    ) {
                       imeInputRef.current?.focus({ preventScroll: true });
                     }
                   }

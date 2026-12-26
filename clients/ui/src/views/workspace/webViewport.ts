@@ -370,16 +370,28 @@ export function isBlankBrowserUrl(url: string): boolean {
 const HOST_PORT_RE = /^[^/\s:@]+:\d+(?:[/?#]|$)/;
 const LOOPBACK_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
 
-/** 补全用户输入地址：仅放行 http(s)，拒绝其它显式协议，本机回环补 http://。 */
+/** 补全并严格校验用户输入地址：仅放行合法 http(s) URL，拒绝 `http:`/`https://`/`http:javascript:` 等畸形输入，本机回环补 http://。 */
 export function normalizeWebUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
-  if (/^https?:/i.test(trimmed)) return trimmed;
-  const scheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed);
-  // `localhost:5173` 的冒号是端口，不能当成协议，否则后面的回环分支永远走不到。
-  if (scheme && !HOST_PORT_RE.test(trimmed)) return null;
-  if (LOOPBACK_RE.test(trimmed)) return `http://${trimmed}`;
-  return `https://${trimmed}`;
+  let candidate: string;
+  if (/^https?:/i.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed)) return null;
+    candidate = trimmed;
+  } else {
+    const scheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed);
+    // `localhost:5173` 的冒号是端口，不能当成协议，否则后面的回环分支永远走不到。
+    if (scheme && !HOST_PORT_RE.test(trimmed)) return null;
+    candidate = LOOPBACK_RE.test(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname.trim()) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
 }
 
 export function matchesWebTabEvent(
@@ -410,16 +422,20 @@ export function clampStageZoom(
   tx: number,
   ty: number,
 ): StageZoomState {
-  const s = Math.max(1, Math.min(3.5, scale));
-  if (s <= 1.01) {
+  if (!Number.isFinite(scale) || scale <= 1.01) {
     return { scale: 1, tx: 0, ty: 0 };
   }
-  const minTx = rect.width * (1 - s);
-  const minTy = rect.height * (1 - s);
+  const s = Math.max(1, Math.min(3.5, scale));
+  const rw = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
+  const rh = Number.isFinite(rect.height) ? Math.max(0, rect.height) : 0;
+  const minTx = rw * (1 - s);
+  const minTy = rh * (1 - s);
+  const safeTx = Number.isFinite(tx) ? tx : 0;
+  const safeTy = Number.isFinite(ty) ? ty : 0;
   return {
     scale: s,
-    tx: Math.max(minTx, Math.min(0, tx)),
-    ty: Math.max(minTy, Math.min(0, ty)),
+    tx: Math.max(minTx, Math.min(0, safeTx)),
+    ty: Math.max(minTy, Math.min(0, safeTy)),
   };
 }
 
@@ -432,12 +448,19 @@ export function mapStagePoint(
 ): { x: number; y: number } | null {
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const localX = (clientX - rect.left - zoom.tx) / zoom.scale;
-  const localY = (clientY - rect.top - zoom.ty) / zoom.scale;
+  const scale = Number.isFinite(zoom.scale) && zoom.scale > 0 ? zoom.scale : 1;
+  const tx = Number.isFinite(zoom.tx) ? zoom.tx : 0;
+  const ty = Number.isFinite(zoom.ty) ? zoom.ty : 0;
+  const fw = Number.isFinite(frameSize.width) && frameSize.width > 0 ? frameSize.width : 0;
+  const fh = Number.isFinite(frameSize.height) && frameSize.height > 0 ? frameSize.height : 0;
+  if (fw <= 0 || fh <= 0) return null;
+  const localX = (clientX - rect.left - tx) / scale;
+  const localY = (clientY - rect.top - ty) / scale;
+  if (!Number.isFinite(localX) || !Number.isFinite(localY)) return null;
   const clampedX = Math.max(0, Math.min(rect.width, localX));
   const clampedY = Math.max(0, Math.min(rect.height, localY));
   return {
-    x: Math.round((clampedX / rect.width) * frameSize.width),
-    y: Math.round((clampedY / rect.height) * frameSize.height),
+    x: Math.round((clampedX / rect.width) * fw),
+    y: Math.round((clampedY / rect.height) * fh),
   };
 }

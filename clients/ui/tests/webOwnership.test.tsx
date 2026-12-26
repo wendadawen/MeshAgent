@@ -466,6 +466,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
       .mockResolvedValue([tCreated]);
+    const closeTabSpy = vi.spyOn(workspace, "closeCdpTab").mockResolvedValue();
     vi.spyOn(workspace, "createWebTab").mockReturnValue(createD.promise);
 
     useMesh.setState({
@@ -513,6 +514,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       staleCreate.resolve(makeTarget("t-zombie", "僵尸页", "https://zombie.example.com/"));
       await staleCreate.promise;
     });
+    await waitFor(() => expect(closeTabSpy).toHaveBeenCalledWith(9222, "t-zombie", session.id));
     expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
 
     // 3. closeSessionWebBrowser 统一递增代际、立即清空顶栏并通知后端关闭。

@@ -93,6 +93,10 @@
   outline: none;
 }
 
+.cdpCanvas:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
+}
+
 .zoomBadge {
   position: absolute;
   right: 10px;
@@ -127,6 +131,10 @@
   background: var(--color-surface-sub);
   font-size: var(--fs-sm);
   color: var(--color-text);
+}
+
+.textInput:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
 .keyPill {
