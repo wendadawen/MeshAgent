@@ -1,5 +1,5 @@
 import react from "@vitejs/plugin-react";
-import { cpSync, createReadStream, mkdirSync, statSync } from "node:fs";
+import { cpSync, createReadStream, mkdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { defineConfig } from "vite";
@@ -43,10 +43,11 @@ export default defineConfig(() => {
         transform(code, id) {
           if (!id.endsWith(".css")) return null;
           if (!id.includes("katex") && !id.includes("@fontsource")) return null;
-          const cleaned = code.replace(
-            /,\s*url\([^)]+\.(?:woff|ttf)\)\s*format\(["'](?:woff|truetype)["']\)/g,
-            "",
-          );
+          const fallbackFontItem =
+            String.raw`url\(\s*(?:"[^"]*\.(?:woff|ttf)(?:[?#][^"]*)?"|'[^']*\.(?:woff|ttf)(?:[?#][^']*)?'|[^)"'\s]+\.(?:woff|ttf)(?:[?#][^)"'\s]*)?)\s*\)\s*format\(\s*["'](?:woff|truetype)["']\s*\)`;
+          const leadingRe = new RegExp(`${fallbackFontItem}\\s*,\\s*`, "gi");
+          const trailingRe = new RegExp(`,\\s*${fallbackFontItem}`, "gi");
+          const cleaned = code.replace(leadingRe, "").replace(trailingRe, "");
           return cleaned === code ? null : { code: cleaned, map: null };
         },
       },
@@ -72,6 +73,11 @@ export default defineConfig(() => {
             } catch {
               return next();
             }
+            if (relPath.includes("\0")) {
+              res.statusCode = 403;
+              res.end();
+              return;
+            }
             const slash = relPath.indexOf("/");
             if (slash <= 0) return next();
             const dir = relPath.slice(0, slash);
@@ -83,9 +89,24 @@ export default defineConfig(() => {
               res.end();
               return;
             }
+            let realDirRoot: string;
+            let realTarget: string;
+            try {
+              realDirRoot = realpathSync(dirRoot);
+              realTarget = realpathSync(target);
+            } catch {
+              res.statusCode = 404;
+              res.end();
+              return;
+            }
+            if (!realTarget.startsWith(`${realDirRoot}${sep}`)) {
+              res.statusCode = 403;
+              res.end();
+              return;
+            }
             let stat;
             try {
-              stat = statSync(target);
+              stat = statSync(realTarget);
             } catch {
               res.statusCode = 404;
               res.end();
@@ -99,14 +120,14 @@ export default defineConfig(() => {
             res.statusCode = 200;
             res.setHeader(
               "Content-Type",
-              pdfAssetMime[extname(target).toLowerCase()] ?? "application/octet-stream",
+              pdfAssetMime[extname(realTarget).toLowerCase()] ?? "application/octet-stream",
             );
             res.setHeader("Content-Length", String(stat.size));
             if (req.method === "HEAD") {
               res.end();
               return;
             }
-            createReadStream(target)
+            createReadStream(realTarget)
               .on("error", () => {
                 if (!res.headersSent) res.statusCode = 500;
                 res.end();
