@@ -23,7 +23,10 @@ pub enum ClientFrame {
         #[serde(default)]
         token: Option<String>,
         /// 若携带，服务端握手成功后自动推送 `(since_seq, latest_seq]` 补齐断线遗漏事件。
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+        )]
         since_seq: Option<u64>,
     },
     /// 发起一条 RPC 指令。
@@ -63,6 +66,7 @@ pub enum ServerFrame {
     Welcome {
         protocol_version: u16,
         server: ServerInfo,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         latest_seq: u64,
         #[serde(default)]
         link: Option<LinkInfo>,
@@ -74,7 +78,10 @@ pub enum ServerFrame {
     /// 实时推送的带序号事件（含重连补齐事件）。
     Event { envelope: EventEnvelope },
     /// 补齐超预算或客户端游标失配时下发的显式重同步信号，通知客户端推进水位并重拉权威快照。
-    StreamResync { latest_seq: u64 },
+    StreamResync {
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+        latest_seq: u64,
+    },
     /// 心跳回应。
     HeartbeatAck { ts: i64 },
 }

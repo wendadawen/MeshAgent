@@ -15,6 +15,7 @@ mod model;
 mod model_prefs;
 mod redact;
 mod reply;
+mod serde_util;
 mod usage;
 mod wire;
 mod workspace;
@@ -32,6 +33,7 @@ pub use model::{
     SessionStats, SessionStatus, TurnInference, TurnUsage,
 };
 pub use reply::Reply;
+pub use serde_util::MAX_SAFE_JS_INT;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,

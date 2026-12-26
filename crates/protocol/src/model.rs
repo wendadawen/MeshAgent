@@ -369,6 +369,7 @@ pub enum ContextResetKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct ContextSample {
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub seq: u64,
     #[cfg_attr(test, ts(type = "number"))]
@@ -391,6 +392,7 @@ pub struct ContextSample {
 #[cfg_attr(test, derive(TS))]
 pub struct SessionStats {
     /// 已纳入本次统计的最新事件序号（前端增量叠加实时事件时的精确去重基线）。
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub as_of_seq: u64,
     pub turn_count: u32,
@@ -482,6 +484,7 @@ pub struct QuotaBucket {
     #[cfg_attr(test, ts(type = "number", optional))]
     pub window_duration_mins: Option<u64>,
     pub label: String,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_optional_percent")]
     pub remaining_percent: Option<u8>,
     #[cfg_attr(test, ts(type = "number | null"))]
     pub resets_at: Option<i64>,

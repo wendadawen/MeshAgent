@@ -346,6 +346,7 @@ impl<'de> de::VariantAccess<'de> for RawMapAccess<'_> {
 
 #[derive(Deserialize)]
 struct EnvelopeHeader {
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     seq: u64,
     ts: i64,
     session_id: Option<String>,

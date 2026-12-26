@@ -26,10 +26,16 @@ pub struct CollabTurn {
     pub child_id: String,
     pub round: u32,
     pub status: CollabTurnStatus,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub start_seq: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub end_seq: Option<u64>,
     /// 有界短摘要，不落全量正文。

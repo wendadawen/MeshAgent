@@ -172,6 +172,7 @@ pub enum Command {
     /// 向前翻页读取轻量历史事件片段，仅返回事件与 `has_more`。
     GetSessionHistory {
         session_id: String,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         before_seq: u64,
         #[serde(default)]
@@ -215,7 +216,11 @@ pub enum Command {
         parent_id: String,
         child_id: String,
         turn_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+        )]
         #[cfg_attr(test, ts(optional, type = "number | null"))]
         after_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +416,7 @@ pub enum Command {
     /// 确认已解码一帧实况画面，用于服务端按 RTT 动态调节在途帧窗。
     WebCdpFrameAck {
         tab_id: String,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         frame_id: u64,
     },
@@ -432,6 +438,7 @@ pub enum Command {
     WebCdpSetFileInput {
         tab_id: String,
         session_id: String,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         backend_node_id: u64,
         paths: Vec<String>,

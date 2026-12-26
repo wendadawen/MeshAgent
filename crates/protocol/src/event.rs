@@ -17,6 +17,7 @@ use crate::workspace::{WebDialogKind, WebFileChooserMode, WebPointerAction, WebS
 #[cfg_attr(test, derive(TS))]
 pub struct EventEnvelope {
     /// 服务端全局严格递增序号（从 1 开始）。
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub seq: u64,
     /// 事件产生的 Unix 毫秒时间戳。
@@ -205,7 +206,11 @@ pub enum Event {
         image_base64: String,
         width: u32,
         height: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+        )]
         #[cfg_attr(test, ts(type = "number", optional))]
         frame_id: Option<u64>,
     },
@@ -239,6 +244,7 @@ pub enum Event {
     /// 无头 Chrome 文件选择器拦截事件。
     WebFileChooser {
         tab_id: String,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         backend_node_id: u64,
         mode: WebFileChooserMode,
