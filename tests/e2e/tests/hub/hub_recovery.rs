@@ -235,10 +235,16 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
     let mut running = Running::boot(data.path()).await?;
     let (pool, mut events) = running.connect("e2e-lock").await?;
     let id = create_session(&pool, "e2e-lock", work.path()).await?;
-    // 通过真实 [slow] 回合让该会话处于活跃 Running 态（不破坏 SqliteStore 单写者目录锁）。
+    // 通过真实 [slow] 回合让该会话处于活跃 Running 态（不破坏 SqliteStore 单写者目录锁），
+    // 等待首段 TextDelta 落盘进入阻塞等待后再记录基线序号。
     let (queued, _) = send_text(&pool, "e2e-lock", &id, "[slow]", false).await?;
     assert!(!queued, "空闲时 [slow] 不应排队");
     wait_turn_started(&mut events, &id, "[slow]", EVENT_TIMEOUT).await?;
+    wait_for_event(&mut events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(id.as_str())
+            && matches!(env.event, mesh_protocol::Event::TextDelta { .. })
+    })
+    .await?;
     let before = mesh_server::storage::SqliteStore::open_readonly(data.path())
         .await
         .map_err(|err| err.to_string())?

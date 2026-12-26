@@ -243,10 +243,10 @@ impl LiveSession {
     }
 
     /// 优雅停机专用：先摘除并有界停止驱动；若停机时仍在跑轮次，落盘 `TurnFinished(interrupted=true)` 与离线 `Idle` 快照，
-    /// 避免下次启动误判为异常崩溃；若空闲但标记在线，补发离线快照。
+    /// 避免下次启动误判为异常崩溃；空闲会话停机不再向持久事件流写入冗余的 `driver_online=false` 快照。
     pub(in crate::sessions) async fn graceful_stop_for_shutdown(&self, engine: &Engine) {
         let taken = self.inner.lock().await.take_driver();
-        let offline_snap = retire_driver(taken, true).await;
+        let _ = retire_driver(taken, true).await;
         let finish_state = {
             let mut state = self.inner.lock().await;
             let collab_parent = state
@@ -273,12 +273,6 @@ impl LiveSession {
             {
                 tracing::warn!(session_id = %self.id, "优雅停机收尾运行中回合失败: {err}");
             }
-            return;
-        }
-        if let Some((rev, session)) = offline_snap
-            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
-        {
-            tracing::warn!(session_id = %self.id, "优雅停机持久化驱动离线快照失败: {err}");
         }
     }
 
