@@ -152,17 +152,21 @@ export function useFilesTree(opts: {
         const ordered = [...dirtyDirs].sort(
           (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
         );
+        const validDirs = new Set<string>(Object.keys(treeRef.current));
         await runWithConcurrency(
           ordered,
           REFRESH_CONCURRENCY,
           async (dir) => {
-            if (!treeRef.current[dir]) await loadDir(dir, { silentMissing: true });
+            if (!treeRef.current[dir]) {
+              const entries = await loadDir(dir, { silentMissing: true });
+              if (entries !== null) validDirs.add(dir);
+            }
           },
           alive,
         );
         // 仅展开实际存在且已加载成功的脏目录，避免把已剪除的失效目录重新标为展开。
         if (alive()) {
-          const valid = ordered.filter((dir) => Object.hasOwn(treeRef.current, dir));
+          const valid = ordered.filter((dir) => validDirs.has(dir));
           if (valid.length > 0) setExpanded((prev) => markDirsExpanded(prev, valid));
         }
         return;

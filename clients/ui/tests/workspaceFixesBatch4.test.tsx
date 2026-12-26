@@ -16,7 +16,7 @@ describe("Batch 4: WebTab / WebStage / WebOverlayDialogs", () => {
     expect(normalizeWebUrl("https://")).toBeNull();
     expect(normalizeWebUrl("http:javascript:alert(1)")).toBeNull();
     expect(normalizeWebUrl("javascript:alert(1)")).toBeNull();
-    expect(normalizeWebUrl("localhost:5173")).toBe("http://localhost:5173/");
+    expect(normalizeWebUrl("localhost:5173")).toBe("http://localhost:5173");
     expect(normalizeWebUrl("example.com/a")).toBe("https://example.com/a");
   });
 

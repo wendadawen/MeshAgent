@@ -35,8 +35,12 @@ export function clampImagePan(
     Number.isFinite(image.height) &&
     image.height > 0,
   );
-  const maxX = hasImage ? Math.max(0, (image!.width * safeScale - vw) / 2) : 0;
-  const maxY = hasImage ? Math.max(0, (image!.height * safeScale - vh) / 2) : 0;
+  const maxX = hasImage
+    ? Math.max(0, (image!.width * safeScale - vw) / 2)
+    : Math.max(vw * 0.5, vw * safeScale * 0.75);
+  const maxY = hasImage
+    ? Math.max(0, (image!.height * safeScale - vh) / 2)
+    : Math.max(vh * 0.5, vh * safeScale * 0.75);
   const px = Number.isFinite(pan.x) ? pan.x : pan.x === Number.POSITIVE_INFINITY ? maxX : -maxX;
   const py = Number.isFinite(pan.y) ? pan.y : pan.y === Number.POSITIVE_INFINITY ? maxY : -maxY;
   return {

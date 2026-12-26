@@ -388,7 +388,7 @@ export function normalizeWebUrl(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (!parsed.hostname.trim()) return null;
-    return parsed.href;
+    return candidate;
   } catch {
     return null;
   }

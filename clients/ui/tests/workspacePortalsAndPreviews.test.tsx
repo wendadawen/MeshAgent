@@ -447,7 +447,7 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
         onCancelFiles={noop}
       />,
     );
-    expect(qView.queryByRole("dialog")).toBeNull();
+    expect(qView.getByRole("dialog").getAttribute("aria-modal")).toBe("true");
     expect(qView.queryByRole("listbox")).toBeNull();
     fireEvent.keyDown(qView.getByLabelText("弹窗输入内容"), { key: "Enter", keyCode: 229 });
     expect(onRespond).not.toHaveBeenCalled();
