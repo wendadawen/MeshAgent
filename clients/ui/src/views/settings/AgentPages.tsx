@@ -37,7 +37,8 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
         {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
         {providers.map((p) => {
           const hidden = modelPrefs.hidden_models?.[p.kind];
-          const pinned = modelPrefs.pinned_models?.[p.kind];
+          const pinnedIds = modelPrefs.pinned_models?.[p.kind];
+          const pinned = pinnedIds?.filter((id) => p.models.some((m) => m.id === id));
           const enabledCount = filterVisibleModels(p.models, undefined, {
             hiddenIds: hidden,
             pinnedIds: pinned,
@@ -115,7 +116,12 @@ function useAgentAction(enabled: boolean) {
   return [lock.busy, run] as const;
 }
 
-export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
+export function AgentDetail(props: {
+  kind: string;
+  narrow?: boolean;
+  onBack: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const idleMinutes = useMesh((s) => s.idleMinutes);
@@ -126,7 +132,29 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const [modelBusy, runModelEdit] = useAgentAction(canEdit);
 
   const allIds = useMemo(() => provider?.models.map((m) => m.id) ?? [], [provider]);
-  if (!provider) return null;
+  if (!provider) {
+    return (
+      <>
+        {props.narrow ? null : (
+          <div className={agentStyles.detailHead}>
+            <IconButton title="返回" onClick={props.onBack}>
+              <Icon name="back" />
+            </IconButton>
+            <span>{VENDOR_NAME[props.kind as ProviderKind] ?? props.kind}</span>
+          </div>
+        )}
+        <Card>
+          <EmptyRow>未找到该 Agent 配置或已下线</EmptyRow>
+          <div className={styles.row}>
+            <span className={styles.spacer} />
+            <Button size="sm" onClick={props.onBack}>
+              返回列表
+            </Button>
+          </div>
+        </Card>
+      </>
+    );
+  }
 
   const hidden = modelPrefs.hidden_models?.[provider.kind] ?? [];
   const pinned = modelPrefs.pinned_models?.[provider.kind] ?? [];
@@ -149,6 +177,11 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
         (m) => m.label.toLowerCase().includes(keyword) || m.id.toLowerCase().includes(keyword),
       )
     : ordered;
+  const filteredIds = filtered.map((m) => m.id);
+  const filteredEnabledCount = filteredIds.filter(isEnabled).length;
+  const clearNextIds = keyword
+    ? allIds.filter((id) => isEnabled(id) && !filteredIds.includes(id))
+    : [];
 
   return (
     <>
@@ -187,9 +220,16 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                 </Button>
                 <Button
                   size="xs"
-                  disabled={!canEdit || modelBusy || enabledCount === 0}
+                  title={keyword ? "清空当前筛选模型" : "清空全部模型"}
+                  disabled={
+                    !canEdit ||
+                    modelBusy ||
+                    (keyword ? filteredEnabledCount === 0 : enabledCount === 0)
+                  }
                   onClick={() =>
-                    void runModelEdit(() => setProviderEnabledModels(provider.kind, [], allIds))
+                    void runModelEdit(() =>
+                      setProviderEnabledModels(provider.kind, clearNextIds, allIds),
+                    )
                   }
                 >
                   清空
@@ -260,7 +300,12 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
           </>
         )}
       </Card>
-      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={canEdit} />
+      <AutoCompactSection
+        kind={provider.kind}
+        spec={provider.auto_compact}
+        canEdit={canEdit}
+        onDirtyChange={props.onDirtyChange}
+      />
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -282,7 +327,9 @@ function AutoCompactSection(props: {
   kind: ProviderKind;
   spec: AutoCompactSpec;
   canEdit: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
+  const { onDirtyChange } = props;
   const hubId = useMesh((s) => s.hubId);
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [edit, setDraft] = useState<string | null>(null);
@@ -296,6 +343,19 @@ function AutoCompactSection(props: {
     ime.reset();
     setDraft(null);
   }, [hubId, props.kind, saveLock.reset, ime.reset]);
+
+  const dirty = props.spec.mode !== "fixed_default" && draft.trim() !== saved;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(
+    () => () => {
+      onDirtyChange?.(false);
+    },
+    [onDirtyChange],
+  );
 
   if (props.spec.mode === "fixed_default") {
     return (
@@ -333,7 +393,6 @@ function AutoCompactSection(props: {
     );
   };
 
-  const dirty = draft.trim() !== saved;
   const codexHint =
     props.kind === "codex" && supports_percent
       ? "按当前模型上下文窗口换算为 token 阈值；也支持 off 或绝对值。"
@@ -360,7 +419,10 @@ function AutoCompactSection(props: {
                       ? `${agentStyles.compactChip} ${agentStyles.compactChipOn}`
                       : agentStyles.compactChip
                   }
-                  onClick={() => void commit(preset.value)}
+                  onClick={() => {
+                    if (active) return;
+                    void commit(preset.value);
+                  }}
                 >
                   {preset.label}
                 </button>

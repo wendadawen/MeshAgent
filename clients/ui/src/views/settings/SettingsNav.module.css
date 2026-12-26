@@ -141,6 +141,10 @@
   animation: settings-page-in 0.22s var(--ease-spring);
 }
 
+.contentIn:focus {
+  outline: none;
+}
+
 @keyframes settings-page-in {
   from {
     opacity: 0;
@@ -221,8 +225,16 @@
     background: var(--color-hover);
   }
 
+  .navLabel {
+    flex: 0 0 auto;
+  }
+
   .navMeta {
     display: block;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    text-align: right;
   }
 
   .navChev {

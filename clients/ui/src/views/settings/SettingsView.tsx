@@ -1,8 +1,9 @@
 // 设置页：左侧导航（Link / Hub / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
+import { Dialog } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../lib/format";
 import { useHubStatus } from "../../state/selectors";
@@ -44,26 +45,50 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     (requested as Page | null) ?? (props.narrow ? null : "general"),
   );
   const [agent, setAgent] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
+  const dirtyRef = useRef(false);
+  const lastSyncedPageRef = useRef<Page | null>((requested as Page | null) ?? null);
+  const contentInRef = useRef<HTMLDivElement>(null);
+  const navBtnRefs = useRef<Partial<Record<Page, HTMLButtonElement | null>>>({});
   const hubId = useMesh((s) => s.hubId);
   const currentLink = useMesh((s) => s.currentLink);
   const hubName = useMesh((s) => s.hubName);
   const hubsCount = useMesh((s) => s.hubs.length);
   const providers = useMesh((s) => s.providers);
   const connection = useMesh((s) => s.connection);
+  const revoked = connection.state === "disconnected" && connection.reason?.code === "unauthorized";
   const theme = usePrefs((s) => s.theme);
   const notify = usePrefs((s) => s.notify);
   const updateCurrent = useUpdater((s) => s.state.current);
   const { current: currentHub, online, localStopped } = useHubStatus();
 
+  const onDirtyChange = useCallback((next: boolean) => {
+    dirtyRef.current = next;
+    setDirty(next);
+  }, []);
+
+  const requestNav = useCallback((action: () => void) => {
+    if (dirtyRef.current) {
+      setPendingNav(() => action);
+      return;
+    }
+    action();
+  }, []);
+
   useEffect(() => {
     setAgent(null);
+    setPendingNav(null);
+    dirtyRef.current = false;
+    setDirty(false);
   }, [hubId]);
 
   useEffect(() => {
-    if (!requested) return;
+    if (!requested || requested === lastSyncedPageRef.current) return;
+    lastSyncedPageRef.current = requested as Page;
     setPage(requested as Page);
     setAgent(null);
-    useMesh.setState({ settingsPage: null });
+    setPendingNav(null);
   }, [requested]);
 
   const navStateRef = useRef({ agent, page });
@@ -72,48 +97,78 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   useEffect(() => {
     return registerBackHandler(() => {
       if (navStateRef.current.agent) {
-        setAgent(null);
+        requestNav(() => setAgent(null));
         return true;
       }
       if (props.narrow && navStateRef.current.page) {
-        setPage(null);
+        requestNav(() => setPage(null));
         return true;
       }
       return false;
     }, BACK_PRIORITY.view);
-  }, [props.narrow]);
+  }, [props.narrow, requestNav]);
 
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
-  // 切 Hub 握手/重连期间暂不踢出已打开的 host/links/mcp，待连接落定离线或无 Hub 时再回退。
+  // 切 Hub 握手/重连期间或有未保存草稿（非撤销断线）时暂不踢出已打开的子页。
   const canOpenPage = (p: Page) =>
     !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
   const handshaking =
     hubId !== null && (connection.state === "connecting" || connection.state === "reconnecting");
   const pageAllowed = page === null || canOpenPage(page);
-  const activePage = page !== null && (pageAllowed || handshaking) ? page : null;
+  const holdDirtyPage = dirty && !revoked && page !== null;
+  const activePage = page !== null && (pageAllowed || handshaking || holdDirtyPage) ? page : null;
   useEffect(() => {
-    if (page !== null && !pageAllowed && !handshaking) {
+    if (page !== null && !pageAllowed && !handshaking && !holdDirtyPage) {
       setPage(null);
     }
-  }, [page, pageAllowed, handshaking]);
+  }, [page, pageAllowed, handshaking, holdDirtyPage]);
   const lastHubPagesRef = useRef<Set<Page>>(new Set());
   if (!handshaking) {
     lastHubPagesRef.current = new Set(HUB_PAGES.filter(([k]) => canOpenPage(k)).map(([k]) => k));
   }
   const visibleHubPages = HUB_PAGES.filter(
-    ([k]) => canOpenPage(k) || (handshaking && (k === page || lastHubPagesRef.current.has(k))),
+    ([k]) =>
+      canOpenPage(k) ||
+      ((handshaking || holdDirtyPage) && (k === page || lastHubPagesRef.current.has(k))),
   );
   const current: Page = activePage ?? "general";
   const showContent = !props.narrow || activePage !== null;
+  const narrowSub = props.narrow && activePage !== null;
 
-  const go = (next: Page) => {
+  // 窄屏进入子页时隐藏了 .nav，需主动迁焦至内容区；返回一级列表时归还焦点至对应导航项。
+  const prevNarrowSubRef = useRef<{ sub: boolean; page: Page | null }>({
+    sub: narrowSub,
+    page: activePage,
+  });
+  useEffect(() => {
+    const prev = prevNarrowSubRef.current;
+    prevNarrowSubRef.current = { sub: narrowSub, page: activePage };
+    if (!props.narrow) return;
+    if (narrowSub && !prev.sub) {
+      contentInRef.current?.focus({ preventScroll: true });
+    } else if (!narrowSub && prev.sub && prev.page) {
+      navBtnRefs.current[prev.page]?.focus({ preventScroll: true });
+    }
+  }, [props.narrow, narrowSub, activePage]);
+
+  const applyGo = (next: Page) => {
+    lastSyncedPageRef.current = next;
+    useMesh.setState({ settingsPage: next });
     setPage(next);
     setAgent(null);
   };
+  const go = (next: Page) => {
+    if (next === page && agent === null) return;
+    requestNav(() => applyGo(next));
+  };
   const back = () => {
-    if (agent) setAgent(null);
-    else if (props.narrow && activePage) setPage(null);
-    else useMesh.setState({ mode: "chat", narrowView: "list" });
+    if (agent) requestNav(() => setAgent(null));
+    else if (props.narrow && activePage) requestNav(() => setPage(null));
+    else
+      requestNav(() => {
+        lastSyncedPageRef.current = null;
+        useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" });
+      });
   };
   const notifyEnabledCount = NOTIFY_ROWS.reduce(
     (acc, r) => acc + Number(notify[r.key] === true),
@@ -142,6 +197,9 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     return (
       <button
         key={key}
+        ref={(el) => {
+          navBtnRefs.current[key] = el;
+        }}
         type="button"
         aria-current={!props.narrow && current === key ? "page" : undefined}
         className={
@@ -168,7 +226,8 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
           key={hubKey}
           kind={agent}
           narrow={props.narrow}
-          onBack={() => setAgent(null)}
+          onBack={() => requestNav(() => setAgent(null))}
+          onDirtyChange={onDirtyChange}
         />
       );
     switch (current) {
@@ -183,11 +242,11 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       case "links":
         return <LinksPage key={hubKey} />;
       case "network":
-        return <NetworkPage key={hubKey} />;
+        return <NetworkPage key={hubKey} onDirtyChange={onDirtyChange} />;
       case "agents":
         return <AgentsPage key={hubKey} onOpen={setAgent} />;
       case "mcp":
-        return <McpPage key={hubKey} />;
+        return <McpPage key={hubKey} onDirtyChange={onDirtyChange} />;
       case "about":
         return <AboutPage />;
     }
@@ -206,18 +265,14 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
           </IconButton>
         ) : null}
         <span className={navStyles.topTitle}>
-          {props.narrow && activePage
+          {narrowSub
             ? current === "agents" && agent
               ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
               : TITLES[current]
             : "设置"}
         </span>
       </header>
-      <div
-        className={
-          props.narrow && activePage ? `${navStyles.body} ${navStyles.sub}` : navStyles.body
-        }
-      >
+      <div className={narrowSub ? `${navStyles.body} ${navStyles.sub}` : navStyles.body}>
         <nav className={navStyles.nav} aria-label="设置导航">
           <div className={navStyles.navHead}>Link</div>
           <div className={navStyles.navGroup}>{LINK_PAGES.map(navButton)}</div>
@@ -228,7 +283,12 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         </nav>
         <div className={navStyles.content}>
           {showContent ? (
-            <div key={`${current}:${agent ?? ""}`} className={navStyles.contentIn}>
+            <div
+              key={`${current}:${agent ?? ""}`}
+              ref={contentInRef}
+              tabIndex={-1}
+              className={navStyles.contentIn}
+            >
               {props.narrow || (current === "agents" && agent) ? null : (
                 <h1 className={navStyles.heading}>{TITLES[current]}</h1>
               )}
@@ -237,6 +297,32 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
           ) : null}
         </div>
       </div>
+      {pendingNav ? (
+        <Dialog
+          title="放弃未保存的更改？"
+          narrow
+          onClose={() => setPendingNav(null)}
+          footer={
+            <>
+              <Button onClick={() => setPendingNav(null)}>继续编辑</Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const next = pendingNav;
+                  setPendingNav(null);
+                  dirtyRef.current = false;
+                  setDirty(false);
+                  next();
+                }}
+              >
+                放弃并切换
+              </Button>
+            </>
+          }
+        >
+          当前子页有未保存的编辑内容，切换后会丢失这些更改。
+        </Dialog>
+      ) : null}
     </section>
   );
 }
