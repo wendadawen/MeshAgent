@@ -3,12 +3,14 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import { sliceUtf16Safe } from "../lib/format";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
 import { parseUnifiedDiff, type DiffFileBlock, type ParsedDiffLine } from "./diffParser";
@@ -104,12 +106,13 @@ const HEAD_SUMMARY_CHARS = 240;
 
 function clipHeadSummary(text: string): string {
   // 先裁剪前段再执行空白折叠正则，避免数百 KB 单行命令在渲染摘要时全量扫描。
-  const head = text.trimStart().slice(0, HEAD_SUMMARY_CHARS * 4);
+  const trimmed = text.trimStart();
+  const head = sliceUtf16Safe(trimmed, HEAD_SUMMARY_CHARS * 4);
   const flat = head.replace(/\s+/g, " ").trim();
-  if (flat.length <= HEAD_SUMMARY_CHARS && text.trimStart().length <= HEAD_SUMMARY_CHARS * 4) {
+  if (flat.length <= HEAD_SUMMARY_CHARS && trimmed.length <= HEAD_SUMMARY_CHARS * 4) {
     return flat;
   }
-  return `${flat.slice(0, HEAD_SUMMARY_CHARS)}…`;
+  return `${sliceUtf16Safe(flat, HEAD_SUMMARY_CHARS)}…`;
 }
 
 function firstNonEmptyLine(text: string): string {
@@ -149,12 +152,32 @@ export const ToolCard = memo(function ToolCard(props: {
   onToggle?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [forceCollapsed, setForceCollapsed] = useState(false);
   const [previewDismissed, setPreviewDismissed] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
+  const [searchOutCollapsed, setSearchOutCollapsed] = useState(false);
   const [fullCmd, setFullCmd] = useState(false);
+  const [searchCmdCollapsed, setSearchCmdCollapsed] = useState(false);
+  const prevForceOpenRef = useRef(Boolean(props.forceOpen));
+  const prevSearchHitRef = useRef(Boolean(props.searchHit));
+  if (Boolean(props.forceOpen) !== prevForceOpenRef.current) {
+    prevForceOpenRef.current = Boolean(props.forceOpen);
+    if (forceCollapsed) setForceCollapsed(false);
+  }
+  if (Boolean(props.searchHit) !== prevSearchHitRef.current) {
+    prevSearchHitRef.current = Boolean(props.searchHit);
+    if (searchOutCollapsed) setSearchOutCollapsed(false);
+    if (searchCmdCollapsed) setSearchCmdCollapsed(false);
+  }
   const rootRef = useRef<HTMLDivElement>(null);
   const { copied, copy } = useCopyFeedback(props.onCopy);
-  const isOpen = open || Boolean(props.forceOpen);
+  const isOpen = props.forceOpen ? !forceCollapsed : open;
+  const openCard = (target: EventTarget | null) => {
+    releaseStick(target, rootRef.current);
+    if (props.forceOpen) setForceCollapsed(false);
+    else setOpen(true);
+    props.onToggle?.();
+  };
   const kind = useMemo(() => kindOf(props.name, props.input), [props.name, props.input]);
   const command = useMemo(() => commandOf(props.input, kind.label), [props.input, kind.label]);
   const output = props.output ?? "";
@@ -165,13 +188,17 @@ export const ToolCard = memo(function ToolCard(props: {
     return clipHeadSummary(raw);
   }, [command, output, props.ok]);
   const longCmd = command.length > PREVIEW_CMD_CHARS;
-  const shownCmd = longCmd && !fullCmd ? `${command.slice(0, PREVIEW_CMD_CHARS)}…` : command;
-  const capLimit = Math.min(shownLimit, MAX_RENDER_CHARS);
+  const effectiveFullCmd = props.searchHit ? !searchCmdCollapsed : fullCmd;
+  const shownCmd =
+    longCmd && !effectiveFullCmd ? `${sliceUtf16Safe(command, PREVIEW_CMD_CHARS)}…` : command;
+  const effectiveShownLimit =
+    props.searchHit && !searchOutCollapsed ? MAX_RENDER_CHARS : shownLimit;
+  const capLimit = Math.min(effectiveShownLimit, MAX_RENDER_CHARS);
   const long = output.length > PREVIEW_CHARS;
   const truncated = output.length > capLimit;
   const canExpandMore = truncated && capLimit < MAX_RENDER_CHARS;
   const hitHardCap = output.length > MAX_RENDER_CHARS && capLimit >= MAX_RENDER_CHARS;
-  const shown = truncated ? `${output.slice(0, capLimit)}…` : output;
+  const shown = truncated ? `${sliceUtf16Safe(output, capLimit)}…` : output;
   const editDiff = useMemo(
     () =>
       props.ok === true && kind.label === "编辑" ? extractInlineDiff(kind.label, output) : null,
@@ -235,7 +262,8 @@ export const ToolCard = memo(function ToolCard(props: {
           } else {
             releaseStick(e.currentTarget, rootRef.current);
           }
-          setOpen((v) => !v);
+          if (props.forceOpen) setForceCollapsed((v) => !v);
+          else setOpen((v) => !v);
           props.onToggle?.();
         }}
       >
@@ -264,17 +292,11 @@ export const ToolCard = memo(function ToolCard(props: {
           role="button"
           tabIndex={0}
           aria-label="展开完整 Diff"
-          onClick={(e) => {
-            releaseStick(e.currentTarget, rootRef.current);
-            setOpen(true);
-            props.onToggle?.();
-          }}
+          onClick={(e) => openCard(e.currentTarget)}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              releaseStick(e.currentTarget, rootRef.current);
-              setOpen(true);
-              props.onToggle?.();
+              openCard(e.currentTarget);
             }
           }}
         >
@@ -331,12 +353,13 @@ export const ToolCard = memo(function ToolCard(props: {
               type="button"
               className={styles.more}
               onClick={(e) => {
-                if (fullCmd) anchorCollapse(e.currentTarget, rootRef.current);
+                if (effectiveFullCmd) anchorCollapse(e.currentTarget, rootRef.current);
                 else releaseStick(e.currentTarget, rootRef.current);
-                setFullCmd((v) => !v);
+                if (props.searchHit) setSearchCmdCollapsed((v) => !v);
+                else setFullCmd((v) => !v);
               }}
             >
-              {fullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
+              {effectiveFullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
             </button>
           ) : null}
           {inlineDiff !== null ? (
@@ -359,6 +382,10 @@ export const ToolCard = memo(function ToolCard(props: {
                   onClick={(e) => {
                     if (canExpandMore) releaseStick(e.currentTarget, rootRef.current);
                     else anchorCollapse(e.currentTarget, rootRef.current);
+                    if (props.searchHit) {
+                      setSearchOutCollapsed((v) => !v);
+                      return;
+                    }
                     setShownLimit((cur) => {
                       if (cur >= Math.min(output.length, MAX_RENDER_CHARS)) return PREVIEW_CHARS;
                       if (output.length <= COLORIZE_MAX_CHARS) return output.length;
@@ -402,14 +429,21 @@ export const ToolGroup = memo(function ToolGroup(props: {
 }) {
   const { items, live, activeSearchPartId, onCopy } = props;
   const [expanded, setExpanded] = useState(false);
+  const [searchCollapsedFor, setSearchCollapsedFor] = useState<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fadeRafRef = useRef<number | null>(null);
   const [fade, setFade] = useState<FadeState>("none");
 
   const hasSearchHit = Boolean(
     activeSearchPartId && items.some((item) => item.id === activeSearchPartId),
   );
-  const isExpanded = expanded || hasSearchHit;
+  const activeHitKey = hasSearchHit ? (activeSearchPartId ?? null) : null;
+  const isExpanded = activeHitKey ? searchCollapsedFor !== activeHitKey : expanded;
+
+  useEffect(() => {
+    if (!activeHitKey) setSearchCollapsedFor(null);
+  }, [activeHitKey]);
 
   const { runningCount, failedCount, title, breakdown } = useMemo(
     () => toolSummary(items),
@@ -429,8 +463,21 @@ export const ToolGroup = memo(function ToolGroup(props: {
     return observeElementResize(scrollRef.current, updateFade);
   }, [isExpanded, visible.length, updateFade]);
 
+  useEffect(() => {
+    return () => {
+      if (fadeRafRef.current !== null) {
+        window.cancelAnimationFrame(fadeRafRef.current);
+        fadeRafRef.current = null;
+      }
+    };
+  }, []);
+
   const onChildToggle = useCallback(() => {
-    window.requestAnimationFrame(updateFade);
+    if (fadeRafRef.current !== null) window.cancelAnimationFrame(fadeRafRef.current);
+    fadeRafRef.current = window.requestAnimationFrame(() => {
+      fadeRafRef.current = null;
+      updateFade();
+    });
   }, [updateFade]);
 
   const onScroll = updateFade;
@@ -453,7 +500,11 @@ export const ToolGroup = memo(function ToolGroup(props: {
         onClick={(e) => {
           if (isExpanded) anchorCollapse(e.currentTarget, groupRef.current);
           else releaseStick(e.currentTarget, groupRef.current);
-          setExpanded((v) => !v);
+          if (activeHitKey) {
+            setSearchCollapsedFor((cur) => (cur === activeHitKey ? null : activeHitKey));
+          } else {
+            setExpanded((v) => !v);
+          }
         }}
       >
         <span className={styles.icoSlot}>{status}</span>
@@ -479,7 +530,8 @@ export const ToolGroup = memo(function ToolGroup(props: {
               className={styles.groupHint}
               onClick={(e) => {
                 releaseStick(e.currentTarget, groupRef.current);
-                setExpanded(true);
+                if (activeHitKey) setSearchCollapsedFor(null);
+                else setExpanded(true);
               }}
             >
               已折叠前 {items.length - visible.length} 项，点击展开全部

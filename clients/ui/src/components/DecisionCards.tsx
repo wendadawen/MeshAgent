@@ -45,16 +45,29 @@ export function ApprovalCard(props: {
   sourceTitle?: string | null;
   onOpenSource?: () => void;
   docked?: boolean;
+  disabled?: boolean;
   onCollapse?: () => void;
   onDecide?: (decision: ApprovalDecision, reason?: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
+  const locked = submitting || Boolean(props.disabled);
   const [denyOpen, setDenyOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
   const denyInputRef = useRef<HTMLInputElement>(null);
+  const denyToggleRef = useRef<HTMLButtonElement>(null);
   const ime = useCompositionGuard();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
+  const reqKey = `${props.tool}\0${props.command}\0${props.reason ?? ""}\0${props.sourceTitle ?? ""}`;
+  const prevReqKeyRef = useRef(reqKey);
+
+  useEffect(() => {
+    if (prevReqKeyRef.current !== reqKey || !pending) {
+      prevReqKeyRef.current = reqKey;
+      setDenyOpen(false);
+      setDenyReason("");
+    }
+  }, [reqKey, pending]);
 
   useEffect(() => {
     if (!denyOpen) return;
@@ -62,6 +75,7 @@ export function ApprovalCard(props: {
   }, [denyOpen]);
 
   const submitDeny = () => {
+    if (locked) return;
     const trimmed = denyReason.trim();
     void run(() => props.onDecide?.("deny", trimmed || undefined));
   };
@@ -117,20 +131,28 @@ export function ApprovalCard(props: {
             type="text"
             className={styles.denyInput}
             value={denyReason}
-            disabled={submitting}
+            disabled={locked}
             aria-label="拒绝原因"
             placeholder="说明拒绝原因或替代方案（回车拒绝并告知模型）…"
             onChange={(e) => setDenyReason(e.target.value)}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (ime.shouldIgnoreKeyDown(e)) {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+                return;
+              }
               if (e.key === "Enter") {
                 e.preventDefault();
                 submitDeny();
               } else if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setDenyOpen(false);
+                denyToggleRef.current?.focus({ preventScroll: true });
               }
             }}
           />
@@ -143,19 +165,20 @@ export function ApprovalCard(props: {
           <Button
             variant="primary"
             size="sm"
-            disabled={submitting}
+            disabled={locked}
             onClick={() => run(() => props.onDecide?.("allow"))}
           >
             <Icon name="check" size={14} />
             允许执行
           </Button>
-          <Button size="sm" disabled={submitting} onClick={submitDeny}>
+          <Button size="sm" disabled={locked} onClick={submitDeny}>
             {denyOpen && denyReason.trim() ? "拒绝并发送" : "拒绝"}
           </Button>
           <button
+            ref={denyToggleRef}
             type="button"
             className={styles.denyToggle}
-            disabled={submitting}
+            disabled={locked}
             aria-expanded={denyOpen}
             onClick={() => setDenyOpen((v) => !v)}
           >
@@ -179,6 +202,7 @@ export function QuestionCard(props: {
   sourceTitle?: string | null;
   onOpenSource?: () => void;
   docked?: boolean;
+  disabled?: boolean;
   onCollapse?: () => void;
   draft?: QuestionDraftState;
   onDraftChange?: (patch: Partial<QuestionDraftState>) => void;
@@ -189,6 +213,7 @@ export function QuestionCard(props: {
   onAnswer?: (answer: string) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
+  const locked = submitting || Boolean(props.disabled);
   const [localDraft, setLocalDraft] = useState<QuestionDraftState>(EMPTY_DRAFT);
   const draft = props.draft ?? localDraft;
   const updateDraft = useCallback(
@@ -211,6 +236,16 @@ export function QuestionCard(props: {
             multi_select: false,
           },
         ];
+  const itemsKey = `${props.sourceTitle ?? ""}\0${items
+    .map((it) => `${it.id}\x01${it.prompt}\x01${it.options.map((o) => o.id).join(",")}`)
+    .join("\x02")}`;
+  const prevItemsKeyRef = useRef(itemsKey);
+  useEffect(() => {
+    if (prevItemsKeyRef.current !== itemsKey || !pending) {
+      prevItemsKeyRef.current = itemsKey;
+      setLocalDraft(EMPTY_DRAFT);
+    }
+  }, [itemsKey, pending]);
   const summaryPrompt =
     items
       .map((it) => it.prompt.trim())
@@ -271,7 +306,7 @@ export function QuestionCard(props: {
         items={items}
         draft={draft}
         onDraftChange={updateDraft}
-        submitting={submitting}
+        submitting={locked}
         instantSingle={!multiMode}
         autoAdvanceMs={props.autoAdvanceMs}
         enableHotkeys={props.enableHotkeys}

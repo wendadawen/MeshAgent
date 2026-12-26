@@ -24,12 +24,26 @@ export interface QuestionDraftState {
 
 const DEFAULT_AUTO_ADVANCE_MS = 200;
 
+function readPickedIds(picked: Record<string, string[]>, id: string): string[] {
+  if (!picked || typeof picked !== "object") return [];
+  if (!Object.prototype.hasOwnProperty.call(picked, id)) return [];
+  const raw = picked[id];
+  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+}
+
+function readCustomText(customs: Record<string, string>, id: string): string {
+  if (!customs || typeof customs !== "object") return "";
+  if (!Object.prototype.hasOwnProperty.call(customs, id)) return "";
+  const raw = customs[id];
+  return typeof raw === "string" ? raw : "";
+}
+
 function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState): string {
-  const selIds = draft.picked[item.id] ?? [];
+  const selIds = readPickedIds(draft.picked, item.id);
   const sel = selIds
     .map((id) => item.options.find((o) => o.id === id)?.label)
     .filter((label): label is string => Boolean(label));
-  const extra = (draft.customs[item.id] ?? "").trim();
+  const extra = readCustomText(draft.customs, item.id).trim();
   const parts = extra ? [...sel, extra] : sel;
   return parts.join("、");
 }
@@ -60,8 +74,10 @@ export function QuestionStepper(props: {
   const altKeyLabel = props.altKeyLabel ?? "Alt+";
   const autoAdvanceMs = props.autoAdvanceMs ?? DEFAULT_AUTO_ADVANCE_MS;
   const total = items.length;
-  const safeStep = Math.min(Math.max(0, draft.step), Math.max(0, total - 1));
+  const rawStep = Number.isFinite(draft.step) ? Math.trunc(draft.step) : 0;
+  const safeStep = Math.min(Math.max(0, rawStep), Math.max(0, total - 1));
   const item = items[safeStep];
+  const itemsKey = items.map((it) => it.id).join("\0");
   const baseId = useId();
   const panelId = `${baseId}-panel`;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -70,6 +86,15 @@ export function QuestionStepper(props: {
   const rootRef = useRef<HTMLDivElement>(null);
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
+  // 同步追踪最新 picked 引用，避免同一渲染帧连按多个数字键时读取闭包旧草稿相互覆盖。
+  const safePicked = draft.picked && typeof draft.picked === "object" ? draft.picked : {};
+  const latestPickedRef = useRef<Record<string, string[]>>(safePicked);
+  const prevDraftPickedRef = useRef<Record<string, string[]>>(safePicked);
+  const prevItemsKeyRef = useRef(itemsKey);
+  if (safePicked !== prevDraftPickedRef.current || prevItemsKeyRef.current !== itemsKey) {
+    prevDraftPickedRef.current = safePicked;
+    latestPickedRef.current = safePicked;
+  }
   const [customFocused, setCustomFocused] = useState(false);
   const ime = useCompositionGuard();
 
@@ -86,13 +111,26 @@ export function QuestionStepper(props: {
     if (submitting) clearAdvanceTimer();
   }, [submitting, clearAdvanceTimer]);
 
+  useEffect(() => {
+    if (prevItemsKeyRef.current !== itemsKey) {
+      prevItemsKeyRef.current = itemsKey;
+      clearAdvanceTimer();
+    }
+  }, [itemsKey, clearAdvanceTimer]);
+
+  useEffect(() => {
+    clearAdvanceTimer();
+  }, [safeStep, clearAdvanceTimer]);
+
   const goStep = useCallback(
     (nextStep: number) => {
+      if (submitting) return;
       clearAdvanceTimer();
-      const clamped = Math.min(Math.max(0, nextStep), Math.max(0, total - 1));
+      const finiteNext = Number.isFinite(nextStep) ? Math.trunc(nextStep) : 0;
+      const clamped = Math.min(Math.max(0, finiteNext), Math.max(0, total - 1));
       if (clamped !== safeStep) onDraftChange({ step: clamped });
     },
-    [clearAdvanceTimer, total, safeStep, onDraftChange],
+    [submitting, clearAdvanceTimer, total, safeStep, onDraftChange],
   );
 
   const selectOption = useCallback(
@@ -104,22 +142,28 @@ export function QuestionStepper(props: {
         return;
       }
       clearAdvanceTimer();
-      const cur = draft.picked[targetItem.id] ?? [];
+      const basePicked = latestPickedRef.current;
+      const cur = readPickedIds(basePicked, targetItem.id);
       if (targetItem.multi_select) {
         const nextIds = cur.includes(optionId)
           ? cur.filter((x) => x !== optionId)
           : [...cur, optionId];
-        onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });
+        const nextPicked = { ...basePicked, [targetItem.id]: nextIds };
+        latestPickedRef.current = nextPicked;
+        onDraftChange({ picked: nextPicked });
         return;
       }
       // 多题单选模式下再次点击已选选项可取消选中，且不触发自动翻页。
       if (cur.includes(optionId)) {
-        onDraftChange({ picked: { ...draft.picked, [targetItem.id]: [] } });
+        const nextPicked = { ...basePicked, [targetItem.id]: [] };
+        latestPickedRef.current = nextPicked;
+        onDraftChange({ picked: nextPicked });
         return;
       }
       // 单选选中后保留已有补充文字（不默默清空手打内容）。
-      const nextIds = [optionId];
-      onDraftChange({ picked: { ...draft.picked, [targetItem.id]: nextIds } });
+      const nextPicked = { ...basePicked, [targetItem.id]: [optionId] };
+      latestPickedRef.current = nextPicked;
+      onDraftChange({ picked: nextPicked });
       // 非末题时 200ms 自动翻下一页；末题绝不自动提交，留给用户确认。
       if (safeStep < total - 1) {
         advanceTimerRef.current = window.setTimeout(() => {
@@ -133,7 +177,6 @@ export function QuestionStepper(props: {
       instantSingle,
       onSubmit,
       clearAdvanceTimer,
-      draft.picked,
       onDraftChange,
       safeStep,
       total,
@@ -144,11 +187,12 @@ export function QuestionStepper(props: {
   const hasAnyAnswer = items.some((it) => buildItemAnswer(it, draft).length > 0);
   const currentAnswered = item ? buildItemAnswer(item, draft).length > 0 : false;
   const isLast = safeStep >= total - 1;
+  const singleDraftText = typeof draft.singleDraft === "string" ? draft.singleDraft : "";
 
   const submitSingle = useCallback(() => {
-    const text = draft.singleDraft.trim();
+    const text = singleDraftText.trim();
     if (text && !submitting) onSubmit(text);
-  }, [draft.singleDraft, submitting, onSubmit]);
+  }, [singleDraftText, submitting, onSubmit]);
 
   const submitAll = useCallback(() => {
     if (!hasAnyAnswer || submitting) return;
@@ -204,10 +248,11 @@ export function QuestionStepper(props: {
   }, [enableHotkeys, item, submitting, selectOption]);
 
   if (!item) return null;
-  const sel = draft.picked[item.id] ?? [];
+  const sel = readPickedIds(draft.picked, item.id);
   const hintPrefix = customFocused ? altKeyLabel : "";
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (submitting) return;
     let next: number | null = null;
     if (e.key === "ArrowRight") next = (idx + 1) % total;
     else if (e.key === "ArrowLeft") next = (idx - 1 + total) % total;
@@ -245,6 +290,7 @@ export function QuestionStepper(props: {
                   id={`${baseId}-tab-${idx}`}
                   type="button"
                   role="tab"
+                  disabled={submitting}
                   tabIndex={idx === safeStep ? 0 : -1}
                   aria-selected={idx === safeStep}
                   aria-controls={panelId}
@@ -308,10 +354,13 @@ export function QuestionStepper(props: {
           <div className={styles.customRow}>
             <input
               className={styles.input}
-              value={draft.singleDraft}
+              value={singleDraftText}
               disabled={submitting}
               placeholder="其他回答"
-              onFocus={() => setCustomFocused(true)}
+              onFocus={() => {
+                clearAdvanceTimer();
+                setCustomFocused(true);
+              }}
               onBlur={() => setCustomFocused(false)}
               onChange={(e) => onDraftChange({ singleDraft: e.target.value })}
               onCompositionStart={ime.onCompositionStart}
@@ -326,7 +375,7 @@ export function QuestionStepper(props: {
             />
             <Button
               size="sm"
-              disabled={submitting || !draft.singleDraft.trim()}
+              disabled={submitting || !singleDraftText.trim()}
               onClick={submitSingle}
             >
               回答
@@ -335,14 +384,19 @@ export function QuestionStepper(props: {
         ) : (
           <input
             className={styles.input}
-            value={draft.customs[item.id] ?? ""}
+            value={readCustomText(draft.customs, item.id)}
             disabled={submitting}
             placeholder="补充说明"
-            onFocus={() => setCustomFocused(true)}
+            onFocus={() => {
+              clearAdvanceTimer();
+              setCustomFocused(true);
+            }}
             onBlur={() => setCustomFocused(false)}
             onChange={(e) => {
               clearAdvanceTimer();
-              onDraftChange({ customs: { ...draft.customs, [item.id]: e.target.value } });
+              const baseCustoms =
+                draft.customs && typeof draft.customs === "object" ? draft.customs : {};
+              onDraftChange({ customs: { ...baseCustoms, [item.id]: e.target.value } });
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
