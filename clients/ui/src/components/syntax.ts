@@ -340,12 +340,14 @@ export function detectCodeLanguage(path: string, content?: string): string | nul
   const rawBase = path.split(/[\\/]/).pop() ?? "";
   if (!rawBase) return content ? detectFromContent(content) : null;
 
-  const exactCase = CASE_SENSITIVE_BASENAME_LANG[rawBase];
-  if (exactCase) return exactCase;
+  if (Object.hasOwn(CASE_SENSITIVE_BASENAME_LANG, rawBase)) {
+    return CASE_SENSITIVE_BASENAME_LANG[rawBase] ?? null;
+  }
 
   const base = rawBase.toLowerCase();
-  const exact = EXACT_BASENAME_LANG[base];
-  if (exact) return exact;
+  if (Object.hasOwn(EXACT_BASENAME_LANG, base)) {
+    return EXACT_BASENAME_LANG[base] ?? null;
+  }
   if (
     base.startsWith("dockerfile.") ||
     base.startsWith("containerfile.") ||
@@ -358,8 +360,7 @@ export function detectCodeLanguage(path: string, content?: string): string | nul
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot + 1) : "";
   if (ext) {
-    const byExt = EXT_TO_LANG[ext];
-    if (byExt) return byExt;
+    if (Object.hasOwn(EXT_TO_LANG, ext)) return EXT_TO_LANG[ext] ?? null;
     if (PLAIN_TEXT_EXTS.has(ext)) return null;
   }
 

@@ -75,7 +75,7 @@ function serializeFragmentWithBreaks(root: HTMLElement): string {
   for (let child = root.firstChild; child; child = child.nextSibling) {
     walk(child);
   }
-  return out.replace(/\n{3,}/g, "\n\n");
+  return out;
 }
 
 function findEnclosingKatex(node: Node): Element | null {

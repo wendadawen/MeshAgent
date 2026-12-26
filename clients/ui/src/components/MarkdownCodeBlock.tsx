@@ -131,9 +131,42 @@ export function rehypeLimitCodeHighlight() {
 export const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
 export const InPreCtx = createContext(false);
 
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+
+function normalizeCodeText(raw: string): string {
+  return raw.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE_RE, "");
+}
+
+/** 归一化代码块文本（CRLF -> LF 并剥离裸 ANSI ESC 控制序列），避免渲染与复制混入终端转义码。 */
+export function rehypeCleanCodeText() {
+  const clean = (node: HastNode) => {
+    if (node.type === "text" && typeof node.value === "string") {
+      if (node.value.includes("\r") || node.value.includes("\u001b")) {
+        node.value = normalizeCodeText(node.value);
+      }
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) clean(child);
+    }
+  };
+  return (tree: HastNode) => {
+    const visit = (node: HastNode) => {
+      if (node.type === "element" && node.tagName === "pre") {
+        clean(node);
+        return;
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function textOf(node: HastNode | undefined): string {
   if (!node) return "";
-  if (node.type === "text") return node.value ?? "";
+  if (node.type === "text") return normalizeCodeText(node.value ?? "");
   return (node.children ?? []).map(textOf).join("");
 }
 

@@ -222,12 +222,20 @@
 }
 
 .md th[align="right"],
-.md td[align="right"] {
+.md td[align="right"],
+.md th[style*="text-align: right"],
+.md td[style*="text-align: right"],
+.md th[style*="text-align:right"],
+.md td[style*="text-align:right"] {
   text-align: right;
 }
 
 .md th[align="center"],
-.md td[align="center"] {
+.md td[align="center"],
+.md th[style*="text-align: center"],
+.md td[style*="text-align: center"],
+.md th[style*="text-align:center"],
+.md td[style*="text-align:center"] {
   text-align: center;
 }
 
@@ -329,6 +337,17 @@
   border: 0;
   background: transparent;
   cursor: zoom-in;
+}
+
+.imgFallback {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-2);
+  border: 1px dashed var(--color-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
 }
 
 /* 流式新块柔和浮现与极细 2px 呼吸竖线光标，移除刺眼 7px 蓝方块。 */

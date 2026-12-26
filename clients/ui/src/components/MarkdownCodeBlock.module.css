@@ -181,3 +181,17 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+@media (pointer: coarse) {
+  .cbAct {
+    position: relative;
+    height: 26px;
+    padding: 0 var(--space-2);
+  }
+
+  .cbAct::before {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+}

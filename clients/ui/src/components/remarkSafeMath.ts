@@ -1,17 +1,31 @@
 // Markdown/数学公式边界治理：L0 围栏与控制令牌净化、L1 定界符规范化（O(N)）、L2 AST 安全校验。
 
+import {
+  advanceBlockFence,
+  countRun,
+  findParagraphEnd,
+  inspectContainerLine,
+  openBlockFence,
+  scanInlineCodeSpan,
+  stripBlockquotePrefix,
+  TRAILING_HSPACE_RE,
+  type BlockFence,
+} from "./markdownFences";
+
+export {
+  advanceBlockFence,
+  inspectContainerLine,
+  openBlockFence,
+  scanInlineCodeSpan,
+  stripBlockquotePrefix,
+  type BlockFence,
+};
+
 interface MdastNode {
   type: string;
   value?: string;
   position?: { start?: { offset?: number }; end?: { offset?: number } };
   children?: MdastNode[];
-}
-
-export interface BlockFence {
-  code: number; // 96=` 126=~ 36=$
-  len: number;
-  quoteDepth: number;
-  maxCloseIndent: number;
 }
 
 const CJK_RE = /[\u4e00-\u9fff]/;
@@ -20,125 +34,13 @@ const TEMPLATE_VAR_RE = /^\{[A-Za-z_][A-Za-z0-9_.]*\}/;
 const CURRENCY_RANGE_RE =
   /^\d[\d,.]*(?:\s*(?:USD|RMB|CNY|EUR|GBP|JPY|HKD)|\s*(?:[kmbt]|万|亿)?\s*(?:[-+/,–—~～〜→⇒:(（[【;|]|->|=>|\b(?:to|and|or|vs\.?)\b))$/i;
 const INLINE_BRACKET_CITATION_RE = /^\d+(?:[.,\s\-–—]+\d+)*$/;
-const THEMATIC_BREAK_RE = /^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
-const LIST_MARKER_RE = /^(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 const STANDALONE_PREFIX_RE = /^[ \t]*(?:>[ \t]*)*$/;
 const LIST_PREFIX_RE = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d{1,9}[.)])[ \t]+)/;
 const REF_DEF_LINE_RE = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?\[[^\]]+\]:/;
-const TRAILING_HSPACE_RE = /^[ \t]*\r?$/;
 const ENTITY_PUA_RE = /\uE200entity\uE202([^\uE201]*)\uE201/g;
 const COMPLETE_PUA_RE = /\uE200[^\uE201]*\uE201/g;
 const TRAILING_PUA_RE = /\uE200(?:[a-z_]+(?:\uE202[^\uE201\r\n]*)?)?$/;
 const STRAY_PUA_RE = /[\uE200-\uE202]/g;
-
-/** 剥离行首 blockquote `>` 前缀，返回引用深度与剩余文本。 */
-export function stripBlockquotePrefix(line: string): { depth: number; rest: string } {
-  let pos = 0;
-  let depth = 0;
-  while (pos < line.length) {
-    let sp = 0;
-    while (sp < 4 && line.charCodeAt(pos + sp) === 32) sp += 1;
-    if (sp >= 4 || line.charCodeAt(pos + sp) !== 62) break;
-    depth += 1;
-    pos += sp + 1;
-    const next = line.charCodeAt(pos);
-    if (next === 32 || next === 9) pos += 1;
-  }
-  return { depth, rest: line.slice(pos) };
-}
-
-function measureIndent(text: string): { cols: number; pos: number } {
-  let cols = 0;
-  let pos = 0;
-  for (; pos < text.length; pos += 1) {
-    const ch = text.charCodeAt(pos);
-    if (ch === 32) cols += 1;
-    else if (ch === 9) cols += 4 - (cols % 4);
-    else break;
-  }
-  return { cols, pos };
-}
-
-/** 计算相对列表内容列的缩进信息，识别 4 空格缩进码与列表项前缀。 */
-export function inspectContainerLine(clean: string, listIndent = 0) {
-  const { depth: q, rest } = stripBlockquotePrefix(clean);
-  const { cols: indent, pos } = measureIndent(rest);
-  const afterLead = rest.slice(pos);
-  const isCode = indent >= listIndent + 4;
-  const m = !isCode && !THEMATIC_BREAK_RE.test(rest) ? LIST_MARKER_RE.exec(afterLead) : null;
-  if (!m) return { q, content: afterLead, indent, markerW: 0, isCode, isList: false };
-  const markerW = indent + m[0].length;
-  const after = afterLead.slice(m[0].length);
-  const inner = measureIndent(after);
-  return {
-    q,
-    content: after.slice(inner.pos),
-    indent: markerW + inner.cols,
-    markerW,
-    isCode: inner.cols >= 4,
-    isList: true,
-  };
-}
-
-const BLANK_LINE_RE = /\n[ \t]*\r?\n/g;
-const findParagraphEnd = (text: string, from: number): number => {
-  BLANK_LINE_RE.lastIndex = from;
-  return BLANK_LINE_RE.exec(text)?.index ?? text.length;
-};
-
-/** CommonMark 行内代码反引号扫描器（遇空行中止，保证流式分块与整段一致）。 */
-export function scanInlineCodeSpan(text: string, start: number) {
-  let ticks = 1;
-  while (text.charCodeAt(start + ticks) === 96) ticks += 1;
-  const limit = findParagraphEnd(text, start + ticks);
-  const opener = "`".repeat(ticks);
-  let close = text.indexOf(opener, start + ticks);
-  while (close !== -1 && close + ticks <= limit) {
-    if (text.charCodeAt(close - 1) !== 96 && text.charCodeAt(close + ticks) !== 96) {
-      return { ticks, closeEnd: close + ticks };
-    }
-    close = text.indexOf(opener, close + 1);
-  }
-  return { ticks, closeEnd: -1 };
-}
-
-const countRun = (text: string, code: number, from = 0): number => {
-  let n = 0;
-  while (text.charCodeAt(from + n) === code) n += 1;
-  return n;
-};
-
-const isFenceCode = (ch: number) => ch === 96 || ch === 126;
-/** 识别围栏代码块（`` ` ``/`~`）或块级公式（`$$`/`$$$`）起始行；隔离 4 空格缩进码。 */
-export function openBlockFence(line: string, listIndent = 0): BlockFence | null {
-  const info = inspectContainerLine(line.replace(/\r$/, ""), listIndent);
-  if (info.isCode || !info.content) return null;
-  const ch = info.content.charCodeAt(0);
-  const run = isFenceCode(ch) || ch === 36 ? countRun(info.content, ch) : 0;
-  if (isFenceCode(ch) && run >= 3 && !(ch === 96 && info.content.slice(run).includes("`"))) {
-    return {
-      code: ch,
-      len: run,
-      quoteDepth: info.q,
-      maxCloseIndent: (info.isList ? info.markerW : listIndent) + 3,
-    };
-  }
-  if (ch === 36 && run >= 2 && TRAILING_HSPACE_RE.test(info.content.slice(run))) {
-    return { code: 36, len: run, quoteDepth: info.q, maxCloseIndent: Infinity };
-  }
-  return null;
-}
-
-/** 推进围栏/块公式状态：引用深度下降时返回 `exited`（交由调用方按普通行重处理）。 */
-export function advanceBlockFence(line: string, fence: BlockFence): "inside" | "closed" | "exited" {
-  const { depth, rest } = stripBlockquotePrefix(line.replace(/\r$/, ""));
-  if (depth < fence.quoteDepth) return "exited";
-  if (depth > fence.quoteDepth) return "inside";
-  const { cols, pos } = measureIndent(rest);
-  if (cols > fence.maxCloseIndent) return "inside";
-  const run = countRun(rest, fence.code, pos);
-  return run >= fence.len && TRAILING_HSPACE_RE.test(rest.slice(pos + run)) ? "closed" : "inside";
-}
 
 function stripModelControlTokens(text: string): string {
   return text
@@ -192,13 +94,27 @@ function findInlineDoubleDollarClose(text: string, from: number, lineEnd: number
   return -1;
 }
 
-/** 扫描 Markdown `[text](url)` / `[text][ref]` 结束索引（不跨空行）。 */
-function scanMarkdownLinkEnd(text: string, start: number): number {
-  const limit = findParagraphEnd(text, start + 1);
+/** 扫描 Markdown `[text](url)` / `[text][ref]` 结束索引（不跨空行，无候选 `](`/`][` 时 O(1) 短路）。 */
+function scanMarkdownLinkEnd(
+  text: string,
+  start: number,
+  cache: { limit: number; lastLinkClose: number },
+): number {
+  if (start >= cache.limit) {
+    cache.limit = findParagraphEnd(text, start + 1);
+    const last = Math.max(
+      text.lastIndexOf("](", cache.limit - 1),
+      text.lastIndexOf("][", cache.limit - 1),
+    );
+    cache.lastLinkClose = last >= start ? last : -1;
+  }
+  const lastClose = cache.lastLinkClose;
+  if (lastClose === -1 || start > lastClose) return -1;
+  const limit = cache.limit;
   let depth = 1;
   let esc = false;
   let i = start + 1;
-  for (; i < limit; i += 1) {
+  for (; i <= lastClose && i < limit; i += 1) {
     const ch = text.charCodeAt(i);
     if (ch === 92) {
       esc = !esc;
@@ -270,13 +186,12 @@ function trySkipDollarSpan(
     if (STANDALONE_PREFIX_RE.test(before))
       return { start: lineStart, end: lineEnd, repl: formatDisplayBlock(before, expr) };
     const listM = LIST_PREFIX_RE.exec(before);
-    if (listM && before.length === listM[0].length) {
+    if (listM && before.length === listM[0].length)
       return {
         start: lineStart,
         end: lineEnd,
         repl: `${before}\n${formatDisplayBlock(listIndentOf(listM), expr)}`,
       };
-    }
   }
   return { start: i, end: close + 2 };
 }
@@ -287,6 +202,7 @@ function transformOutsideInlineCode(text: string, fn: (plain: string) => string)
   let plainStart = 0;
   let i = 0;
   let esc = false;
+  const linkCache = { limit: -1, lastLinkClose: -1 };
   const skip = (segStart: number, segEnd: number, raw?: string) => {
     if (segStart > plainStart) out += fn(text.slice(plainStart, segStart));
     out += raw ?? text.slice(segStart, segEnd);
@@ -319,7 +235,7 @@ function transformOutsideInlineCode(text: string, fn: (plain: string) => string)
       continue;
     }
     if (!esc && ch === 91) {
-      const linkEnd = scanMarkdownLinkEnd(text, i);
+      const linkEnd = scanMarkdownLinkEnd(text, i, linkCache);
       if (linkEnd !== -1) {
         skip(i, linkEnd);
         continue;
@@ -547,8 +463,12 @@ function isValidInlineLatex(expr: string): boolean {
       i += 1;
     } else if (ch === 123) brace += 1;
     else if (ch === 125) ok = --brace >= 0;
-    else if (ch === 37 || (ch === 38 && env === 0)) ok = false;
-    else if ((ch === 95 || ch === 94) && expr.charCodeAt(i + 1) === ch) ok = false;
+    else if (
+      ch === 37 ||
+      (ch === 38 && env === 0) ||
+      ((ch === 95 || ch === 94) && expr.charCodeAt(i + 1) === ch)
+    )
+      ok = false;
   }
   ok = ok && brace === 0 && env === 0;
   if (LATEX_VALID_CACHE.size >= 512)
