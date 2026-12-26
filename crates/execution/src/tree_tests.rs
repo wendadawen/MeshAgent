@@ -384,3 +384,92 @@ async fn terminate_reaps_same_group_grandchild_spawned_before_fast_root_exit() -
     .map_err(|_| format!("根进程快退窗口派生的同组孙进程 {grand_pid} 发生逃逸未回收"))?;
     Ok(())
 }
+
+#[test]
+fn sub_leader_same_group_double_fork_orphan_is_captured_and_reaped() {
+    // 100(root) -> 101(同组) -> 102(setsid 独立子组长 pgid=102) -> (mid 已退出) -> 104(ppid=1, pgid=102 孤儿 leaf)。
+    // 105 为 104 另建进程组并 double-fork 的 106(ppid=1, pgid=105)。
+    let start = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         101 100 100 mid\n\
+         102 101 102 sub_leader\n\
+         104 1 102 leaf\n\
+         105 104 105 sub_leader2\n\
+         106 1 105 leaf2\n\
+         200 10 200 peer\n",
+    );
+    let captured = Children::shutdown_snapshot(100, 10, &start, None).expect("停机前快照");
+    assert_eq!(
+        captured
+            .members
+            .iter()
+            .map(|p| p.pid)
+            .collect::<HashSet<_>>(),
+        HashSet::from([101, 102, 104, 105, 106])
+    );
+
+    // 即使 100 与 102 均已退出，reap_plan 仍应通过已记录独立子组长 102/105 补扫出同组孤儿 104/106，且不碰 200。
+    let after_leader_exit =
+        parse("10 1 10 hub\n104 1 102 leaf\n106 1 105 leaf2\n200 10 200 peer\n");
+    assert_eq!(captured.reap_plan(10, &after_leader_exit), vec![104, 106]);
+
+    // 若同组中混入兄弟会话 200，安全守卫必须跳过该组避免误杀。
+    let unsafe_group = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         102 100 102 sub_leader\n\
+         104 1 102 leaf\n\
+         200 10 102 peer_same_pgid\n",
+    );
+    let safe_captured =
+        Children::shutdown_snapshot(100, 10, &unsafe_group, None).expect("停机前快照");
+    assert!(!safe_captured.members.iter().any(|p| p.pid == 200));
+    assert!(!safe_captured.members.iter().any(|p| p.pid == 104));
+}
+
+#[test]
+fn non_leader_child_calling_setsid_during_fast_root_exit_is_still_reaped() {
+    // 停机前 101 为 100 的非组长子进程（pgid=100），102 为 101 的子进程（pgid=100）。
+    let start = parse(
+        "10 1 10 hub\n\
+         100 10 100 cli\n\
+         101 100 100 worker\n\
+         102 101 100 helper\n\
+         200 10 200 peer\n",
+    );
+    let captured = Children::shutdown_snapshot(100, 10, &start, None).expect("停机前快照");
+
+    // SIGTERM 宽限期内根进程 100 快退，101 调 setsid()（pgid=101, ppid=1），
+    // 其派生的 103(ppid=1, pgid=101) double-fork 孤儿也应一并命中；104 为被外部复用的无关进程（ppid=999）。
+    let after_fast_exit = parse(
+        "10 1 10 hub\n\
+         101 1 101 worker\n\
+         103 1 101 orphan_from_worker\n\
+         200 10 200 peer\n",
+    );
+    let mut promoted = HashSet::new();
+    let plan1 = captured.reap_plan_with(10, &after_fast_exit, &mut promoted);
+    assert_eq!(plan1, vec![101, 103]);
+    assert!(promoted.contains(&101));
+
+    // 第二轮中 101 已退出，依赖 promoted_leaders 仍可继续清理残留的 103。
+    let round2 = parse("10 1 10 hub\n103 1 101 orphan_from_worker\n200 10 200 peer\n");
+    assert_eq!(
+        captured.reap_plan_with(10, &round2, &mut promoted),
+        vec![103]
+    );
+
+    // 若原非组长 101 的 PID 在非 ppid<=1 且非已跟踪父进程下被外部复用（如 ppid=999），必须拒绝误杀。
+    let external_reused = parse("10 1 10 hub\n101 999 101 worker\n200 10 200 peer\n");
+    assert!(captured.reap_plan(10, &external_reused).is_empty());
+
+    // 根进程未快退（走 refresh_snapshot）时，已脱离自举的非组长 101 与已退出子组长的同组孤儿也必须保留。
+    let with_sub_leader = parse(
+        "10 1 10 hub\n100 10 100 cli\n101 100 100 worker\n105 100 105 sub\n106 1 105 orphan\n",
+    );
+    let mut refreshed = Children::shutdown_snapshot(100, 10, &with_sub_leader, None).expect("初采");
+    let grace = parse("10 1 10 hub\n100 10 100 cli\n101 1 101 worker\n106 1 105 orphan\n");
+    refreshed.refresh_snapshot(10, &grace);
+    assert_eq!(refreshed.reap_plan(10, &grace), vec![101, 106]);
+}

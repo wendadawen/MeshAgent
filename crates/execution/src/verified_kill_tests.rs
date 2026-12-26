@@ -88,7 +88,7 @@ impl TreeKillOps for MockOps {
             .lock()
             .expect("last lock")
             .iter()
-            .find(|r| r.pid == pid)
+            .find(|r| r.pid == pid && !r.zombie)
             .map(|r| (r.pgid, r.started.clone()))
     }
 

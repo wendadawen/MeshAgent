@@ -113,7 +113,17 @@ mod imp {
 
     #[cfg(unix)]
     pub(super) async fn kill_real(owner: u32, root_pid: u32, target_pid: u32) -> io::Result<()> {
-        kill_process_tree_with(&RealOps, owner, root_pid, target_pid, DEFAULT_POLICY).await
+        // 脱钩到独立后台任务执行可验证进程树强杀：即使调用方在 SIGTERM 宽限期内因断连取消 Future，
+        // 后台任务仍会完成重扫与 SIGKILL 升级，防止屏蔽 SIGTERM 的目标进程逃逸存活。
+        let handle = tokio::spawn(async move {
+            kill_process_tree_with(&RealOps, owner, root_pid, target_pid, DEFAULT_POLICY).await
+        });
+        match handle.await {
+            Ok(result) => result,
+            Err(join_err) => Err(io::Error::other(format!(
+                "终止进程树任务异常中断: {join_err}"
+            ))),
+        }
     }
 
     pub(super) async fn kill_process_tree_with<O: TreeKillOps>(
@@ -370,3 +380,7 @@ mod imp {
 #[cfg(test)]
 #[path = "verified_kill_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "verified_kill_edge_tests.rs"]
+mod edge_tests;

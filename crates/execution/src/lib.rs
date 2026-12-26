@@ -78,13 +78,45 @@ pub fn raise_nofile_limit() {
     }
 }
 
-/// 构造独立进程组的 Agent / 子进程命令（drop 时自动终止，Unix 独立进程组便于整树回收）。
+/// 构造独立进程组的 Agent / 子进程命令（drop 时自动终止 direct child，Unix 独立进程组便于整树回收）。
+///
+/// 注意：Tokio 的 `kill_on_drop(true)` 仅向直接子进程 PID 发 `SIGKILL`，不会向 `-pgid` 进程组发信号。
+/// 若在 `spawn()` 后至交由任务回收/入表前存在 `.await` 取消点，请同时绑定 [`ProcessGroupGuard`] 并在交接后 `disarm()`。
 pub fn agent_command(bin: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd).kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd
+}
+
+/// 独立进程组同步回收守卫：在 `Drop` 时向 `-pgid` 发送 `SIGKILL`，防止启动入表前 Future 被取消导致孤儿孙进程泄漏。
+///
+/// 当子进程所有权成功交接给长期回收任务或确认已退出时，调用 [`Self::disarm`] 解除守卫。
+pub struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    /// 绑定独立进程组组长 PID（自动过滤非法/系统关键 PID）。
+    pub fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: pid.filter(|&p| proc_ops::is_valid_user_pid(p)),
+        }
+    }
+
+    /// 解除守卫并返回原绑定的 PGID，不再在 `Drop` 时发送组信号。
+    pub fn disarm(&mut self) -> Option<u32> {
+        self.pgid.take()
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group_now(pgid);
+        }
+    }
 }
 
 /// 构造后台托管命令（独立进程组并补齐工具 PATH）。
@@ -107,6 +139,66 @@ mod tests {
         raise_nofile_limit();
         let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
         assert!(soft >= hard.min(1024));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn process_group_guard_kills_grandchild_on_drop_and_respects_disarm() -> Result<(), String>
+    {
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let script = r#"
+            exec 3<&0
+            /bin/cat <&3 >/dev/null &
+            echo "GRAND $!"
+            wait
+        "#;
+        let mut child = agent_command(Path::new("/bin/sh"), Path::new("."))
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动测试进程组失败: {e}"))?;
+        let _stdin_keepalive = child.stdin.take();
+        let guard = ProcessGroupGuard::new(child.id());
+        let stdout = child.stdout.take().ok_or("缺少 stdout")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .map_err(|_| "等待 GRAND PID 超时".to_owned())?
+            .map_err(|e| e.to_string())?
+            .ok_or("stdout 提前结束")?;
+        let grand_pid: u32 = line
+            .strip_prefix("GRAND ")
+            .ok_or_else(|| format!("非预期输出: {line}"))?
+            .trim()
+            .parse()
+            .map_err(|_| format!("解析 GRAND PID 失败: {line}"))?;
+        assert!(process_identity(grand_pid).await.is_some());
+
+        // 模拟启动入表前 Future 被取消：Drop 守卫与 child 后，同组孙进程必须被同步清理。
+        drop(guard);
+        drop(child);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if process_identity(grand_pid).await.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| format!("ProcessGroupGuard drop 后孙进程 {grand_pid} 泄漏存活"))?;
+
+        // 验证 disarm 后不会再误杀进程组。
+        let mut guard2 = ProcessGroupGuard::new(Some(1));
+        assert_eq!(guard2.disarm(), None);
+        let mut guard3 = ProcessGroupGuard::new(Some(424242));
+        assert_eq!(guard3.disarm(), Some(424242));
         Ok(())
     }
 }

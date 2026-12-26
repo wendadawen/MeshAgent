@@ -135,17 +135,23 @@ impl<'a> SnapshotIndex<'a> {
     }
 
     /// 对原独立组长（`orig.pgid == orig.pid`）严格要求 `live.pgid == orig.pgid`；
-    /// 非独立组长允许 `pgid` 一致或仍位于原始存活 `root_pid` 下。
-    fn matches_pgid_or_live_root(
+    /// 非独立组长允许保持原组、调 `setsid()`/`setpgid(0,0)` 自举成为独立组长（且父进程已过继或仍在树内），
+    /// 或仍位于原始存活 `root_pid` 下。
+    fn matches_pgid_or_self_promoted(
         &self,
         orig: &ProcessRecord,
         live: &ProcessRecord,
         ctx: &TreeContext,
+        tracked_pids: Option<&HashSet<u32>>,
     ) -> bool {
         if orig.pgid == orig.pid {
             live.pgid == orig.pgid
         } else {
-            live.pgid == orig.pgid || self.is_under_live_root(live.pid, ctx)
+            live.pgid == orig.pgid
+                || self.is_under_live_root(live.pid, ctx)
+                || (live.pgid == live.pid
+                    && (live.ppid <= 1
+                        || tracked_pids.is_some_and(|pids| pids.contains(&live.ppid))))
         }
     }
 
@@ -258,15 +264,24 @@ pub(super) fn collect_verified_subtree_top_down(
     let &target_rec = idx.by_pid.get(&target_pid)?;
     let ctx = TreeContext::from_snapshot(owner, root_pid, target_rec.clone(), records)?;
     let mut collected = HashSet::from([target_pid]);
-    idx.expand_ppid_descendants(&ctx, &mut collected);
-    let leaders: Vec<u32> = collected
-        .iter()
-        .filter_map(|pid| idx.by_pid.get(pid))
-        .filter(|rec| rec.pgid == rec.pid && rec.pid != root_pid)
-        .map(|rec| rec.pid)
-        .collect();
-    idx.collect_safe_group_members(&ctx, &leaders, &mut collected);
-    idx.expand_ppid_descendants(&ctx, &mut collected);
+    let mut visited_leaders = HashSet::new();
+    loop {
+        let before = collected.len();
+        idx.expand_ppid_descendants(&ctx, &mut collected);
+        let leaders: Vec<u32> = collected
+            .iter()
+            .filter_map(|pid| idx.by_pid.get(pid))
+            .filter(|rec| rec.pgid == rec.pid && rec.pid != root_pid)
+            .map(|rec| rec.pid)
+            .filter(|pid| visited_leaders.insert(*pid))
+            .collect();
+        if !leaders.is_empty() {
+            idx.collect_safe_group_members(&ctx, &leaders, &mut collected);
+        }
+        if collected.len() == before {
+            break;
+        }
+    }
 
     let mut out: Vec<ProcessRecord> = collected
         .into_iter()
@@ -284,6 +299,7 @@ pub(super) fn expand_live_tracked(
     now: &[ProcessRecord],
 ) -> Vec<ProcessRecord> {
     let idx = SnapshotIndex::build(ctx.owner, now);
+    let tracked_pids: HashSet<u32> = tracked.keys().copied().collect();
     let mut seeds = HashSet::new();
     if idx.by_pid.get(&ctx.target.pid).is_some_and(|live| {
         live.started == ctx.target.started
@@ -291,7 +307,7 @@ pub(super) fn expand_live_tracked(
             && !idx.protected.contains(&live.pid)
             && !idx.is_under_peer(live.pid, ctx, &seeds)
             && idx.is_valid_target_parent(live, ctx)
-            && idx.matches_pgid_or_live_root(&ctx.target, live, ctx)
+            && idx.matches_pgid_or_self_promoted(&ctx.target, live, ctx, Some(&tracked_pids))
     }) {
         seeds.insert(ctx.target.pid);
         idx.expand_ppid_descendants(ctx, &mut seeds);
@@ -304,13 +320,13 @@ pub(super) fn expand_live_tracked(
             && live.pid != ctx.root_pid
             && !idx.protected.contains(&live.pid)
             && live.started == orig.started
-            && live.pgid == orig.pgid
             && !idx.is_under_peer(live.pid, ctx, &seeds)
+            && idx.matches_pgid_or_self_promoted(orig, live, ctx, Some(&tracked_pids))
         {
             seeds.insert(live.pid);
         }
     }
-    let unreused_leaders: Vec<u32> = tracked
+    let mut unreused_leaders: Vec<u32> = tracked
         .values()
         .filter(|r| r.pgid == r.pid && r.pid != ctx.root_pid)
         .filter(|r| match idx.by_pid.get(&r.pid) {
@@ -324,6 +340,15 @@ pub(super) fn expand_live_tracked(
         })
         .map(|r| r.pid)
         .collect();
+    // 纳入本轮新自举为独立组长的成员，立即补扫其可能已 double-fork 的同组孤儿。
+    for &pid in &seeds {
+        if pid != ctx.root_pid
+            && idx.by_pid.get(&pid).is_some_and(|r| r.pgid == r.pid)
+            && !unreused_leaders.contains(&pid)
+        {
+            unreused_leaders.push(pid);
+        }
+    }
     idx.collect_safe_group_members(ctx, &unreused_leaders, &mut seeds);
     idx.expand_ppid_descendants(ctx, &mut seeds);
 

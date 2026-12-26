@@ -110,12 +110,14 @@ pub(crate) async fn query_ps(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// 查询单个进程的进程组与 UTC 启动标识。
+/// 查询单个进程的进程组与 UTC 启动标识（自动过滤 `stat=Z` 僵尸进程，避免误判已退出进程仍存活）。
 pub async fn process_identity(pid: u32) -> Option<(u32, String)> {
     validate_pid(pid).ok()?;
     #[cfg(unix)]
     {
-        parse_single_identity(&query_ps(&["-o", "pgid=,lstart=", "-p", &pid.to_string()]).await?)
+        parse_single_identity_with_stat(
+            &query_ps(&["-o", "pgid=,stat=,lstart=", "-p", &pid.to_string()]).await?,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -241,6 +243,11 @@ pub(crate) fn normalize_lstart<'a>(tokens: impl IntoIterator<Item = &'a str>) ->
 }
 
 #[cfg(any(unix, test))]
+fn is_zombie_stat(stat: &str) -> bool {
+    stat.starts_with('Z')
+}
+
+#[cfg(any(unix, test))]
 fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
     let mut fields = line.split_ascii_whitespace();
     let pid: u32 = fields.next()?.parse().ok()?;
@@ -250,7 +257,7 @@ fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
     let ppid: u32 = fields.next()?.parse().ok()?;
     let pgid: u32 = fields.next()?.parse().ok()?;
     let zombie = if has_stat {
-        fields.next()?.starts_with('Z')
+        is_zombie_stat(fields.next()?)
     } else {
         false
     };
@@ -264,12 +271,16 @@ fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
     })
 }
 
-/// 解析 `ps -o pgid=,lstart=` 单行输出为 `(pgid, normalized_lstart)`。
+/// 解析 `ps -o pgid=,stat=,lstart=` 单行输出为 `(pgid, normalized_lstart)`；僵尸进程（`stat` 以 `Z` 开头）返回 `None`。
 #[cfg(any(unix, test))]
-fn parse_single_identity(text: &str) -> Option<(u32, String)> {
+fn parse_single_identity_with_stat(text: &str) -> Option<(u32, String)> {
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     let mut parts = line.split_ascii_whitespace();
     let pgid: u32 = parts.next()?.parse().ok()?;
+    let stat = parts.next()?;
+    if is_zombie_stat(stat) {
+        return None;
+    }
     let started = normalize_lstart(parts)?;
     Some((pgid, started))
 }
@@ -355,14 +366,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_single_identity_normalizes_whitespace() {
-        let out = "  4242 Mon Dec  5 19:32:17 2026\n";
+    fn parse_single_identity_normalizes_whitespace_and_filters_zombies() {
+        let out = "  4242 S+   Mon Dec  5 19:32:17 2026\n";
         assert_eq!(
-            parse_single_identity(out),
+            parse_single_identity_with_stat(out),
             Some((4242, "Mon Dec 5 19:32:17 2026".to_owned()))
         );
-        assert_eq!(parse_single_identity(""), None);
-        assert_eq!(parse_single_identity("4242\n"), None);
+        for zombie in [
+            "4242 Z    Mon Dec  5 19:32:17 2026\n",
+            "4242 Z+   Mon Dec  5 19:32:17 2026\n",
+            "4242 Zs   Mon Dec  5 19:32:17 2026\n",
+        ] {
+            assert_eq!(parse_single_identity_with_stat(zombie), None);
+        }
+        assert_eq!(parse_single_identity_with_stat(""), None);
+        assert_eq!(parse_single_identity_with_stat("4242 S\n"), None);
     }
 
     #[test]
@@ -396,6 +414,45 @@ mod tests {
         assert!(kill_group(u32::MAX, ProcessSignal::Kill).is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_identity_and_is_same_group_return_empty_for_unreaped_zombie()
+    -> Result<(), String> {
+        use std::path::Path;
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        // 拉起独立进程组子进程并立即退出但不 wait，制造真实未回收僵尸态。
+        let mut child = crate::agent_command(Path::new("/bin/sh"), Path::new("."))
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动僵尸测试子进程失败: {e}"))?;
+        let pid = child.id().ok_or("缺少测试子进程 PID")?;
+
+        // 等待内核将子进程切换为 Z 僵尸态（不调用 child.wait() 保持未回收）。
+        let became_zombie = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let raw = query_ps(&["-o", "stat=", "-p", &pid.to_string()]).await;
+                if raw.as_deref().is_some_and(|s| is_zombie_stat(s.trim())) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(became_zombie.is_ok(), "等待子进程进入僵尸态超时");
+
+        assert_eq!(process_identity(pid).await, None);
+        assert_eq!(start_identity(pid).await, None);
+        assert!(!is_same_group(pid, "any-start").await);
+
+        let _ = child.wait().await;
+        Ok(())
+    }
+
     #[test]
     fn single_and_full_snapshots_share_identity() {
         let raw = "4242 42 4242 1.0 4096 01:00 Mon Dec  5 19:32:17 2026 tool";
@@ -412,7 +469,7 @@ mod tests {
         assert_eq!(records[1].pid, 4243);
         assert!(records[1].zombie);
         assert_eq!(
-            parse_single_identity("4242 Mon Dec 5 19:32:17 2026"),
+            parse_single_identity_with_stat("4242 S+ Mon Dec 5 19:32:17 2026"),
             Some((all[0].pgid, all[0].started.clone()))
         );
         assert_eq!(

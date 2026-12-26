@@ -74,6 +74,13 @@ impl Identity {
     fn matches(&self, rec: &ProcessRecord) -> bool {
         rec.pid == self.pid && rec.pgid == self.group && rec.started == self.started
     }
+
+    /// 精确匹配，或原非组长后代（`self.group != self.pid`）在同一起动时间内自举成为独立组长（`setsid()`/`setpgid(0,0)`）。
+    fn matches_or_self_promoted(&self, rec: &ProcessRecord) -> bool {
+        rec.pid == self.pid
+            && rec.started == self.started
+            && (rec.pgid == self.group || (self.group != self.pid && rec.pgid == self.pid))
+    }
 }
 
 type Processes = HashMap<u32, ProcessRecord>;
@@ -120,6 +127,34 @@ fn is_under_peer_of_root(pid: u32, root: &Identity, owner: u32, all: &Processes)
         cur = rec.ppid;
     }
     false
+}
+
+/// 核对独立进程组 `pgid` 的存活成员是否全部可归属当前树（不含根、宿主祖先、基线或兄弟分支）。
+fn is_safe_same_group(
+    pgid: u32,
+    root: &Identity,
+    owner: u32,
+    protected: &HashSet<u32>,
+    baseline: &HashSet<u32>,
+    all: &Processes,
+    by_pgid: &HashMap<u32, Vec<&ProcessRecord>>,
+) -> bool {
+    if pgid == root.pid
+        || !is_valid_user_pid(pgid)
+        || protected.contains(&pgid)
+        || baseline.contains(&pgid)
+    {
+        return false;
+    }
+    let Some(group_members) = by_pgid.get(&pgid) else {
+        return false;
+    };
+    !group_members.iter().any(|rec| {
+        rec.pid == root.pid
+            || protected.contains(&rec.pid)
+            || baseline.contains(&rec.pid)
+            || is_under_peer_of_root(rec.pid, root, owner, all)
+    })
 }
 
 /// 进程是否仍位于未替换的原始 `root` 子树下（用于识别同根树内换组的已观测工具）。
@@ -177,30 +212,72 @@ impl Children {
         let root = Identity::from_record(root_rec);
         let protected = owner_ancestors(owner, all);
         let mut by_parent: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
+        let mut by_pgid: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
         for rec in all.values() {
             by_parent.entry(rec.ppid).or_default().push(rec);
+            by_pgid.entry(rec.pgid).or_default().push(rec);
         }
+        let empty_baseline = HashSet::new();
         let mut members = HashSet::new();
-        let mut todo = vec![root.pid];
+        let mut todo_parents = vec![root.pid];
+        let mut todo_leaders = Vec::new();
         // Unix 独立进程组组长：除沿 ppid 边收集后代外，一并纳入同组存活成员（含已过继 ppid=1 的 worker）。
-        for rec in all.values() {
-            if rec.pgid == root.pid
-                && rec.pid != root.pid
-                && !protected.contains(&rec.pid)
-                && !is_under_peer_of_root(rec.pid, &root, owner, all)
-                && members.insert(Identity::from_record(rec))
-            {
-                todo.push(rec.pid);
+        if let Some(root_group) = by_pgid.remove(&root.pid) {
+            for rec in root_group {
+                if rec.pid != root.pid
+                    && !protected.contains(&rec.pid)
+                    && !is_under_peer_of_root(rec.pid, &root, owner, all)
+                    && members.insert(Identity::from_record(rec))
+                {
+                    todo_parents.push(rec.pid);
+                    if rec.pgid == rec.pid {
+                        todo_leaders.push(rec.pid);
+                    }
+                }
             }
         }
-        while let Some(parent) = todo.pop() {
-            if let Some(children) = by_parent.remove(&parent) {
-                for child in children {
-                    if child.pid != root.pid
-                        && !protected.contains(&child.pid)
-                        && members.insert(Identity::from_record(child))
-                    {
-                        todo.push(child.pid);
+        // 不动点扩展：同时沿 ppid 边与已确认独立子组长的安全同组边收集，捕获 setsid 子组长 double-fork 孤儿。
+        while !todo_parents.is_empty() || !todo_leaders.is_empty() {
+            while let Some(parent) = todo_parents.pop() {
+                if let Some(children) = by_parent.remove(&parent) {
+                    for child in children {
+                        if child.pid != root.pid
+                            && !protected.contains(&child.pid)
+                            && !is_under_peer_of_root(child.pid, &root, owner, all)
+                            && members.insert(Identity::from_record(child))
+                        {
+                            todo_parents.push(child.pid);
+                            if child.pgid == child.pid {
+                                todo_leaders.push(child.pid);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(leader) = todo_leaders.pop() {
+                if !is_safe_same_group(
+                    leader,
+                    &root,
+                    owner,
+                    &protected,
+                    &empty_baseline,
+                    all,
+                    &by_pgid,
+                ) {
+                    continue;
+                }
+                if let Some(group_members) = by_pgid.remove(&leader) {
+                    for rec in group_members {
+                        if rec.pid != root.pid
+                            && !protected.contains(&rec.pid)
+                            && !is_under_peer_of_root(rec.pid, &root, owner, all)
+                            && members.insert(Identity::from_record(rec))
+                        {
+                            todo_parents.push(rec.pid);
+                            if rec.pgid == rec.pid && rec.pid != leader {
+                                todo_leaders.push(rec.pid);
+                            }
+                        }
                     }
                 }
             }
@@ -299,6 +376,12 @@ impl Children {
         if current.root != self.root {
             return;
         }
+        let tracked_pids: HashSet<u32> = self
+            .members
+            .iter()
+            .filter(|m| !self.baseline.contains(&m.pid))
+            .map(|m| m.pid)
+            .collect();
         let protected = owner_ancestors(owner, all);
         let root = &self.root;
         let baseline = &self.baseline;
@@ -306,8 +389,16 @@ impl Children {
             p.pid != root.pid
                 && !protected.contains(&p.pid)
                 && !baseline.contains(&p.pid)
-                && all.get(&p.pid).is_some_and(|live| p.matches(live))
                 && !is_under_peer_of_root(p.pid, root, owner, all)
+                && match all.get(&p.pid) {
+                    Some(live) => {
+                        p.matches(live)
+                            || (p.group != p.pid
+                                && p.matches_or_self_promoted(live)
+                                && (live.ppid <= 1 || tracked_pids.contains(&live.ppid)))
+                    }
+                    None => p.group == p.pid,
+                }
         });
         self.members.extend(
             current
@@ -322,9 +413,33 @@ impl Children {
         self.members.is_empty()
     }
 
+    #[cfg(test)]
     fn reap_plan(&self, owner: u32, now: &Processes) -> Vec<u32> {
+        let mut promoted_leaders = HashSet::new();
+        self.reap_plan_with(owner, now, &mut promoted_leaders)
+    }
+
+    fn reap_plan_with(
+        &self,
+        owner: u32,
+        now: &Processes,
+        promoted_leaders: &mut HashSet<u32>,
+    ) -> Vec<u32> {
         let protected = owner_ancestors(owner, now);
+        let mut by_parent: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
+        let mut by_pgid: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
+        for rec in now.values() {
+            by_parent.entry(rec.ppid).or_default().push(rec);
+            by_pgid.entry(rec.pgid).or_default().push(rec);
+        }
+        let tracked_pids: HashSet<u32> = self
+            .members
+            .iter()
+            .filter(|m| !self.baseline.contains(&m.pid))
+            .map(|m| m.pid)
+            .collect();
         let mut targets = HashSet::new();
+        let mut todo_leaders: Vec<u32> = promoted_leaders.iter().copied().collect();
         for p in &self.members {
             if p.pid == self.root.pid
                 || protected.contains(&p.pid)
@@ -333,13 +448,31 @@ impl Children {
             {
                 continue;
             }
-            let matched = now.get(&p.pid).is_some_and(|live| {
-                p.matches(live)
-                    || (live.started == p.started
-                        && is_descendant_of_live_root(p.pid, &self.root, owner, now))
-            });
-            if matched {
-                targets.insert(p.pid);
+            match now.get(&p.pid) {
+                Some(live) => {
+                    let under_live_root = live.started == p.started
+                        && is_descendant_of_live_root(p.pid, &self.root, owner, now);
+                    // 根进程在 SIGTERM 宽限期内快退时，原非组长子进程可能调 `setsid()`/`setpgid(0,0)`
+                    // 成为独立组长并过继到 ppid<=1（或其父仍在已跟踪集合中）；保持身份核验后继续回收。
+                    let self_promoted = p.group != p.pid
+                        && p.matches_or_self_promoted(live)
+                        && (live.ppid <= 1 || tracked_pids.contains(&live.ppid));
+                    if p.matches(live) || under_live_root || self_promoted {
+                        targets.insert(p.pid);
+                        if live.pgid == live.pid {
+                            todo_leaders.push(live.pid);
+                            if self_promoted || under_live_root {
+                                promoted_leaders.insert(live.pid);
+                            }
+                        }
+                    }
+                }
+                None if p.group == p.pid => {
+                    // POSIX 保证进程组尚未清空前不会复用该 PGID 对应的 PID；
+                    // 已观测独立子组长虽已退出，仍可安全补扫其 double-fork 同组孤儿。
+                    todo_leaders.push(p.pid);
+                }
+                None => {}
             }
         }
         if self.scope == ReapScope::Shutdown {
@@ -351,14 +484,16 @@ impl Children {
                         for p in current.members {
                             if !self.baseline.contains(&p.pid) {
                                 targets.insert(p.pid);
+                                if p.group == p.pid {
+                                    todo_leaders.push(p.pid);
+                                }
                             }
                         }
                     }
                 }
                 None => {
                     // 根进程已由 `wait()` 回收且 PID 未被内核复用：
-                    // POSIX 保证进程组尚未清空前内核不会复用该 PGID 对应的 PID，
-                    // 因此残留的 `pgid == root.pid` 存活进程均属窗口期遗留同组后代。
+                    // 残留的 `pgid == root.pid` 存活进程均属窗口期遗留同组后代。
                     for rec in now.values() {
                         if !rec.zombie
                             && rec.pgid == self.root.pid
@@ -373,22 +508,52 @@ impl Children {
                 }
             }
         }
-        // 向下追踪已验证目标自身派生的新孙进程；轮次中断绝不重扫 `root.pid` 直接子进程，避免误杀新轮工具。
-        let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-        for rec in now.values() {
-            by_parent.entry(rec.ppid).or_default().push(rec.pid);
-        }
-        let mut todo: Vec<u32> = targets.iter().copied().collect();
-        while let Some(parent) = todo.pop() {
-            if let Some(children) = by_parent.remove(&parent) {
-                for child_pid in children {
-                    if child_pid != self.root.pid
-                        && !protected.contains(&child_pid)
-                        && !self.baseline.contains(&child_pid)
-                        && !is_under_peer_of_root(child_pid, &self.root, owner, now)
-                        && targets.insert(child_pid)
-                    {
-                        todo.push(child_pid);
+        // 向下追踪已验证目标派生的后代与安全独立子组长的 double-fork 同组孤儿；
+        // 轮次中断绝不重扫 `root.pid` 直接子进程，避免误杀新轮工具。
+        let mut todo_parents: Vec<u32> = targets.iter().copied().collect();
+        while !todo_parents.is_empty() || !todo_leaders.is_empty() {
+            while let Some(parent) = todo_parents.pop() {
+                if let Some(children) = by_parent.remove(&parent) {
+                    for child in children {
+                        if child.pid != self.root.pid
+                            && !protected.contains(&child.pid)
+                            && !self.baseline.contains(&child.pid)
+                            && !is_under_peer_of_root(child.pid, &self.root, owner, now)
+                            && targets.insert(child.pid)
+                        {
+                            todo_parents.push(child.pid);
+                            if child.pgid == child.pid {
+                                todo_leaders.push(child.pid);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(leader) = todo_leaders.pop() {
+                if !is_safe_same_group(
+                    leader,
+                    &self.root,
+                    owner,
+                    &protected,
+                    &self.baseline,
+                    now,
+                    &by_pgid,
+                ) {
+                    continue;
+                }
+                if let Some(group_members) = by_pgid.remove(&leader) {
+                    for rec in group_members {
+                        if rec.pid != self.root.pid
+                            && !protected.contains(&rec.pid)
+                            && !self.baseline.contains(&rec.pid)
+                            && !is_under_peer_of_root(rec.pid, &self.root, owner, now)
+                            && targets.insert(rec.pid)
+                        {
+                            todo_parents.push(rec.pid);
+                            if rec.pgid == rec.pid && rec.pid != leader {
+                                todo_leaders.push(rec.pid);
+                            }
+                        }
                     }
                 }
             }
@@ -405,11 +570,12 @@ impl Children {
     pub async fn reap(self) {
         let owner = std::process::id();
         let mut signaled: HashSet<(u32, String)> = HashSet::new();
+        let mut promoted_leaders: HashSet<u32> = HashSet::new();
         for _ in 0..MAX_REAP_ROUNDS {
             let Some(now) = processes().await else {
                 return;
             };
-            let plan = self.reap_plan(owner, &now);
+            let plan = self.reap_plan_with(owner, &now, &mut promoted_leaders);
             let mut sent_new = false;
             for pid in plan {
                 let Some(rec) = now.get(&pid) else {
