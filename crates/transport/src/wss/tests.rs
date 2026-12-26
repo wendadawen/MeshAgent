@@ -56,11 +56,84 @@ fn reject_non_loopback_plain_ws_and_malformed_relay_urls() {
     assert!(validate_relay_url("ws://localhost:evil").is_err());
     assert!(validate_relay_url("wss://user:pass@relay.example.com").is_err());
     assert!(validate_relay_url("wss://relay.example.com#frag").is_err());
-    // 合法地址
+    // 合法地址（含大写 scheme 与各类合法回环表示）
     assert!(validate_relay_url("wss://relay.example.com").is_ok());
+    assert_eq!(
+        validate_relay_url("Wss://relay.example.com").expect("Wss"),
+        "wss://relay.example.com"
+    );
+    assert_eq!(
+        validate_relay_url("WS://127.0.0.2:39780").expect("WS 127.0.0.2"),
+        "ws://127.0.0.2:39780"
+    );
     assert!(validate_relay_url("ws://127.0.0.1:39780/?token=secret").is_ok());
     assert!(validate_relay_url("ws://[::1]:39780").is_ok());
+    assert!(validate_relay_url("ws://[0:0:0:0:0:0:0:1]:39780").is_ok());
+    assert!(validate_relay_url("ws://[::ffff:127.0.0.1]:39780").is_ok());
     assert!(validate_relay_url("ws://localhost:39780").is_ok());
+}
+
+#[test]
+fn sanitize_and_redact_block_all_userinfo_bypass_vectors() {
+    let cases = [
+        ("user:pass@relay.example.com/ws", "relay.example.com/ws"),
+        ("//user:pass@relay.example.com/ws", "//relay.example.com/ws"),
+        (
+            "wss://relay.example.com/proxy/http://user:pass@inner/p",
+            "wss://relay.example.com/proxy/http://inner/p",
+        ),
+        (
+            "wss://user:pa/ss@relay.example.com/ws",
+            "wss://relay.example.com/ws",
+        ),
+        (
+            "wss:///user:pass@relay.example.com/ws",
+            "wss:///relay.example.com/ws",
+        ),
+        (
+            "wss://user:p://ass@relay.example.com/ws",
+            "wss://relay.example.com/ws",
+        ),
+        (
+            "wss://user:pass@relay.example.com/ws/@alice?token=s#f",
+            "wss://relay.example.com/ws/@alice",
+        ),
+    ];
+    for (input, expected) in cases {
+        let sanitized = sanitize_relay_url_for_pairing(input);
+        assert_eq!(sanitized, expected, "pairing sanitize failed for {input}");
+        assert!(!sanitized.contains("pass"), "leaked pass in {sanitized}");
+        assert!(!sanitized.contains("ass@"), "leaked ass@ in {sanitized}");
+
+        let debug = redact_relay_url_for_debug(input);
+        assert!(!debug.contains("user:"), "leaked user in {debug}");
+        assert!(!debug.contains("pass"), "leaked pass in {debug}");
+        assert!(!debug.contains("pa/ss"), "leaked pa/ss in {debug}");
+        assert!(!debug.contains("p://ass"), "leaked p://ass in {debug}");
+    }
+    let dbg_q = redact_relay_url_for_debug("wss://u:p@relay.example.com/?token=secret#frag");
+    assert_eq!(
+        dbg_q,
+        "wss://[REDACTED]@relay.example.com/?[REDACTED]#[REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn connect_and_listener_reject_invalid_node_id() {
+    let kp = Arc::new(crate::crypto::NoiseKeypair::generate().expect("kp"));
+    let pub_key = kp.public_base64();
+    for bad in ["", "   ", "node with space", &"x".repeat(129)] {
+        assert!(
+            WssListener::connect("wss://relay.example.com", bad.into(), Arc::clone(&kp)).is_err(),
+            "WssListener 必须拒绝非法 node_id: {bad:?}"
+        );
+        assert!(
+            connect_wss("wss://relay.example.com", bad, Some(&pub_key), None)
+                .await
+                .is_err(),
+            "connect_wss 必须拒绝非法 node_id: {bad:?}"
+        );
+    }
 }
 
 #[tokio::test]

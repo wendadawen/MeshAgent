@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
-use crate::shared::percent_decode;
+use crate::shared::{is_valid_relay_id, percent_decode, unmap_ipv4};
 use crate::traits::{Channel, TransportError};
 use crate::ws::connect_encrypted_ws;
 
@@ -24,6 +24,7 @@ pub(crate) async fn connect_wss(
     expected_pub_key: Option<&str>,
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<Box<dyn Channel>, TransportError> {
+    validate_node_id(node_id)?;
     let ws_url = build_relay_ws_url(relay_url, "link", "node_id", node_id, false)?;
     let display = sanitize_relay_url_for_pairing(relay_url);
     connect_encrypted_ws(
@@ -37,6 +38,16 @@ pub(crate) async fn connect_wss(
     .await
 }
 
+/// 校验中继节点编号：不能为空、含空白/非 ASCII 可见字符或超过 128 字节。
+pub(super) fn validate_node_id(node_id: &str) -> Result<(), TransportError> {
+    if !is_valid_relay_id(node_id) {
+        return Err(TransportError::Connect(
+            "中继节点 ID 非法（须为 1..=128 字节 ASCII 可见字符）".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
 pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
     let trimmed = raw.trim();
@@ -47,14 +58,14 @@ pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
         .parse()
         .map_err(|err| TransportError::Connect(format!("中继地址格式非法: {err}")))?;
     let scheme = uri.scheme_str().unwrap_or("");
-    let is_plain_ws = match scheme {
-        "wss" => false,
-        "ws" => true,
-        _ => {
-            return Err(TransportError::Connect(
-                "中继地址必须以 wss:// 或 ws:// 开头".into(),
-            ));
-        }
+    let is_plain_ws = if scheme.eq_ignore_ascii_case("wss") {
+        false
+    } else if scheme.eq_ignore_ascii_case("ws") {
+        true
+    } else {
+        return Err(TransportError::Connect(
+            "中继地址必须以 wss:// 或 ws:// 开头".into(),
+        ));
     };
     let authority = uri
         .authority()
@@ -99,28 +110,153 @@ pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
         HeaderValue::from_str(&format!("Bearer {secret}"))
             .map_err(|err| TransportError::Connect(format!("中继口令包含非法请求头字符: {err}")))?;
     }
-    Ok(trimmed.to_string())
+    Ok(format!(
+        "{}{}",
+        scheme.to_ascii_lowercase(),
+        &trimmed[scheme.len()..]
+    ))
 }
 
 /// 剥离中继地址上的查询参数、片段与用户信息（如 `?token=...`、`user:pass@`），避免泄露到配对码、存储或日志。
 pub fn sanitize_relay_url_for_pairing(raw: &str) -> String {
     let trimmed = raw.trim();
     let base = trimmed.split(['?', '#']).next().unwrap_or("");
-    let Some(scheme_end) = base.find("://") else {
-        return base.trim_end_matches('/').to_string();
+    let (prefix, rest) = split_leading_scheme(base);
+    format!("{prefix}{}", strip_rest_credentials(rest, ""))
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 对中继地址做 `Debug` 日志脱敏：复用统一凭据剥离逻辑并显式标注查询串/片段已脱敏。
+pub(crate) fn redact_relay_url_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (before_hash, has_hash) = match trimmed.split_once('#') {
+        Some((head, _)) => (head, true),
+        None => (trimmed, false),
     };
-    let rest = &base[scheme_end + 3..];
+    let (base, has_query) = match before_hash.split_once('?') {
+        Some((head, _)) => (head, true),
+        None => (before_hash, false),
+    };
+    let (prefix, rest) = split_leading_scheme(base);
+    let mut out = format!("{prefix}{}", strip_rest_credentials(rest, "[REDACTED]@"));
+    if has_query {
+        out.push_str("?[REDACTED]");
+    }
+    if has_hash {
+        out.push_str("#[REDACTED]");
+    }
+    out
+}
+
+fn is_plain_host_port(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    match authority.split_once(':') {
+        None => true,
+        Some((host, port)) => {
+            !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+fn split_leading_scheme(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    if let Some(colon) = bytes.iter().position(|&b| b == b':')
+        && colon > 0
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..colon]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && s[colon..].starts_with("://")
+    {
+        let mut split_at = colon + 3;
+        while bytes.get(split_at) == Some(&b'/') {
+            split_at += 1;
+        }
+        return s.split_at(split_at);
+    }
+    if s.starts_with("//") {
+        let mut split_at = 2;
+        while bytes.get(split_at) == Some(&b'/') {
+            split_at += 1;
+        }
+        return s.split_at(split_at);
+    }
+    ("", s)
+}
+
+fn find_credential_at(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate().rev() {
+        if b == b'@' && idx > 0 && bytes[idx - 1] != b'/' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn strip_path_credentials(path: &str, marker: &str) -> String {
+    if !path.contains('@') {
+        return path.to_owned();
+    }
+    if let Some(idx) = path.find("://") {
+        let bytes = path.as_bytes();
+        let mut extra = idx + 3;
+        while bytes.get(extra) == Some(&b'/') {
+            extra += 1;
+        }
+        let (head, nested_rest) = path.split_at(extra);
+        return format!("{head}{}", strip_rest_credentials(nested_rest, marker));
+    }
+    let mut out = String::with_capacity(path.len() + marker.len());
+    for (i, seg) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        if let Some((_, tail)) = seg.rsplit_once('@')
+            && !seg.starts_with('@')
+        {
+            out.push_str(marker);
+            out.push_str(tail);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+fn strip_rest_credentials(rest: &str, marker: &str) -> String {
     let auth_end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let clean_auth = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    format!(
-        "{}{}{}",
-        &base[..scheme_end + 3],
-        clean_auth,
-        &rest[auth_end..]
-    )
-    .trim_end_matches('/')
-    .to_string()
+    let (authority, path) = rest.split_at(auth_end);
+    if let Some((_, host_port)) = authority.rsplit_once('@') {
+        format!(
+            "{marker}{host_port}{}",
+            strip_path_credentials(path, marker)
+        )
+    } else if !path.is_empty() && !is_plain_host_port(authority) {
+        if let Some(at_pos) = find_credential_at(rest) {
+            let after_at = &rest[at_pos + 1..];
+            format!("{marker}{}", strip_path_credentials(after_at, marker))
+        } else {
+            format!("{authority}{}", strip_path_credentials(path, marker))
+        }
+    } else {
+        format!("{authority}{}", strip_path_credentials(path, marker))
+    }
 }
 
 pub(super) fn build_relay_ws_url(
@@ -209,7 +345,11 @@ fn extract_relay_token(raw: &str) -> Option<String> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| unmap_ipv4(ip).is_loopback())
 }
 
 fn percent_encode_param(input: &str) -> String {

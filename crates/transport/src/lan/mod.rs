@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use tokio_tungstenite::tungstenite::http::Uri;
 
+use crate::shared::unmap_ipv4;
 use crate::traits::{Channel, TransportError};
 use crate::ws::connect_encrypted_ws;
 
@@ -20,7 +21,7 @@ pub fn lan_url(addr: &str) -> String {
 
 /// 判断 IP 是否属于合法局域网/回环/私网地址（拦截公网、未指定地址、组播与 `169.254.0.0/16` 云元数据段）。
 pub(crate) fn is_allowed_lan_ip(ip: IpAddr) -> bool {
-    match ip {
+    match unmap_ipv4(ip) {
         IpAddr::V4(v4) => {
             if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
                 return false;
@@ -56,7 +57,10 @@ fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
     let uri: Uri = trimmed
         .parse()
         .map_err(|err| TransportError::Connect(format!("局域网连接地址格式非法: {err}")))?;
-    if uri.scheme_str() != Some("ws") {
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ws"))
+    {
         return Err(TransportError::Connect(
             "局域网直连地址仅允许 ws:// 协议".into(),
         ));
@@ -118,10 +122,14 @@ mod tests {
     #[test]
     fn validate_lan_ws_url_blocks_ssrf_and_injection() {
         assert!(validate_lan_ws_url("ws://127.0.0.1:39771/ws").is_ok());
+        assert!(validate_lan_ws_url("WS://127.0.0.2:39771/ws").is_ok());
         assert!(validate_lan_ws_url("ws://192.168.1.10:39771/ws").is_ok());
         assert!(validate_lan_ws_url("ws://[::1]:39771/ws").is_ok());
+        assert!(validate_lan_ws_url("ws://[0:0:0:0:0:0:0:1]:39771/ws").is_ok());
+        assert!(validate_lan_ws_url("ws://[::ffff:127.0.0.1]:39771/ws").is_ok());
         for bad in [
             "ws://169.254.169.254:80/ws",
+            "ws://[::ffff:169.254.169.254]:80/ws",
             "ws://127.0.0.1:8080/internal?confirm=1",
             "ws://user:pass@127.0.0.1:8080/ws",
             "ws://8.8.8.8:80/ws",

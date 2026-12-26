@@ -10,6 +10,8 @@ use thiserror::Error;
 
 use crate::crypto::decode_public_key;
 use crate::lan::is_allowed_lan_addr;
+use crate::shared::is_valid_relay_id;
+use crate::wss::{redact_relay_url_for_debug, validate_relay_url};
 
 /// MeshAgent 配对码统一前缀。
 pub const PAIRING_PREFIX: &str = "ma1-";
@@ -40,12 +42,13 @@ pub struct PairingPayload {
 
 impl fmt::Debug for PairingPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let relay_url = self.relay_url.as_deref().map(redact_relay_url_for_debug);
         f.debug_struct("PairingPayload")
             .field("version", &self.version)
             .field("node_id", &self.node_id)
             .field("name", &self.name)
             .field("lan_addrs", &self.lan_addrs)
-            .field("relay_url", &self.relay_url)
+            .field("relay_url", &relay_url)
             .field("hub_pub_key", &self.hub_pub_key)
             .field("secret", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
@@ -106,6 +109,18 @@ impl PairingPayload {
             .map_err(|err| PairingError::InvalidJson(err.to_string()))?;
         if payload.version != 1 {
             return Err(PairingError::UnsupportedVersion(payload.version));
+        }
+        if !is_valid_relay_id(&payload.node_id) {
+            return Err(PairingError::InvalidJson(
+                "配对码节点 ID 不能为空且须为合法 ASCII 标识符".into(),
+            ));
+        }
+        if payload.secret.trim().is_empty() {
+            return Err(PairingError::InvalidJson("配对码密钥不能为空".into()));
+        }
+        if let Some(ref url) = payload.relay_url {
+            validate_relay_url(url)
+                .map_err(|err| PairingError::InvalidJson(format!("配对码中继地址非法: {err}")))?;
         }
         if payload.hub_pub_key.trim().is_empty() {
             return Err(PairingError::MissingHubPubKey);
@@ -235,5 +250,64 @@ mod tests {
                 "必须拒绝无效或低阶 Hub 公钥 {bad_key}"
             );
         }
+    }
+
+    #[test]
+    fn decode_rejects_empty_node_id_secret_and_invalid_relay_url() {
+        let valid = sample_payload();
+        for bad_node in ["", "   ", "bad node"] {
+            let mut p = valid.clone();
+            p.node_id = bad_node.into();
+            let code = p.encode().expect("encode");
+            assert!(
+                matches!(
+                    PairingPayload::decode(&code),
+                    Err(PairingError::InvalidJson(_))
+                ),
+                "必须拒绝非法 node_id: {bad_node:?}"
+            );
+        }
+        for bad_secret in ["", "   "] {
+            let mut p = valid.clone();
+            p.secret = bad_secret.into();
+            let code = p.encode().expect("encode");
+            assert!(
+                matches!(
+                    PairingPayload::decode(&code),
+                    Err(PairingError::InvalidJson(_))
+                ),
+                "必须拒绝空 secret"
+            );
+        }
+        for bad_relay in [
+            "",
+            "https://relay.example.com",
+            "ws://relay.example.com",
+            "wss://user:pass@relay.example.com",
+            "wss://relay.example.com#frag",
+        ] {
+            let mut p = valid.clone();
+            p.relay_url = Some(bad_relay.into());
+            let code = p.encode().expect("encode");
+            assert!(
+                matches!(
+                    PairingPayload::decode(&code),
+                    Err(PairingError::InvalidJson(_))
+                ),
+                "必须拒绝非法 relay_url: {bad_relay}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_relay_url_credentials_and_query() {
+        let mut p = sample_payload();
+        p.relay_url = Some("wss://alice:s3cr3t@relay.example.com/?token=topsecret#frag".into());
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("alice"));
+        assert!(!dbg.contains("s3cr3t"));
+        assert!(!dbg.contains("topsecret"));
+        assert!(!dbg.contains("secret-once"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

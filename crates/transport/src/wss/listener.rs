@@ -19,12 +19,15 @@ use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::shared::{
-    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, jitter_backoff, ws_config,
+    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, is_valid_relay_id,
+    jitter_backoff, ws_config,
 };
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
 
-use super::{build_relay_request, sanitize_relay_url_for_pairing, validate_relay_url};
+use super::{
+    build_relay_request, sanitize_relay_url_for_pairing, validate_node_id, validate_relay_url,
+};
 
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
@@ -37,7 +40,6 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 /// 控制连接至少稳定存活此时长后才重置退避，防止被秒踢时以 1 次/秒高频自旋。
 const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(30);
-const MAX_CONN_ID_LEN: usize = 128;
 
 type ActiveUnlockSlot = watch::Receiver<Option<mpsc::Sender<UnlockRequest>>>;
 
@@ -117,6 +119,7 @@ impl WssListener {
         tls_cfg: Option<Arc<rustls::ClientConfig>>,
     ) -> Result<Self, TransportError> {
         let normalized = validate_relay_url(relay_url)?;
+        validate_node_id(&node_id)?;
         let display_addr = sanitize_relay_url_for_pairing(&normalized);
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
         let task = tokio::spawn(hub_control_loop(normalized, node_id, keypair, tls_cfg, tx));
@@ -135,7 +138,7 @@ impl Drop for WssListener {
 }
 
 fn is_valid_conn_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_CONN_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+    is_valid_relay_id(id)
 }
 
 async fn hub_control_loop(

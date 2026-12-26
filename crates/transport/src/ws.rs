@@ -156,8 +156,14 @@ where
         .into_client_request()
         .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
     let uri = req.uri();
-    let scheme = uri.scheme_str().unwrap_or("");
-    if !matches!(scheme, "ws" | "wss") {
+    let is_wss = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss"));
+    let is_ws = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ws"));
+    if !is_ws && !is_wss {
+        let scheme = uri.scheme_str().unwrap_or("");
         return Err(TransportError::Connect(format!(
             "{display_target}: 不支持的协议 {scheme}"
         )));
@@ -165,9 +171,7 @@ where
     let host = uri
         .host()
         .ok_or_else(|| TransportError::Connect(format!("{display_target}: 缺少主机名")))?;
-    let port = uri
-        .port_u16()
-        .unwrap_or(if scheme == "wss" { 443 } else { 80 });
+    let port = uri.port_u16().unwrap_or(if is_wss { 443 } else { 80 });
     let connect_host = if host.starts_with('[') && host.ends_with(']') {
         &host[1..host.len() - 1]
     } else {
@@ -175,7 +179,7 @@ where
     };
 
     // DNS、所有 TCP 尝试和 TLS/HTTP 升级共用一个截止时间。请求保留原域名用于 SNI 与 Host。
-    let must_be_loopback = scheme == "ws" && require_loopback_if_plain;
+    let must_be_loopback = is_ws && require_loopback_if_plain;
     let deadline = Instant::now() + WS_CONNECT_TIMEOUT;
     let tcp = timeout_at(deadline, async {
         let addresses = lookup_host((connect_host, port)).await?;
@@ -200,7 +204,7 @@ where
     configure_tcp_keepalive(&tcp);
     let (limited, budget) = LimitedStream::new(tcp, initial_read_limit);
 
-    let connector = if scheme == "wss" {
+    let connector = if is_wss {
         let cfg = match tls_cfg {
             Some(c) => c,
             None => default_tls_client_config()?,
