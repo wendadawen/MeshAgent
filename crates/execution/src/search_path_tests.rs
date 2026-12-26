@@ -446,18 +446,8 @@ fn latest_nvm_node_bin_ranks_stable_above_prerelease_of_same_version() -> std::i
 
 #[cfg(unix)]
 #[test]
-fn relative_blank_and_missing_base_path_segments_fall_back_safely() -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = std::env::temp_dir().join(format!("mesh-path-rel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let cwd_bin = root.join("bin");
-    std::fs::create_dir_all(&cwd_bin)?;
-    let fake = cwd_bin.join("mesh-fake-exec");
-    std::fs::write(&fake, "#!/bin/sh\nexit 0\n")?;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
-
-    // relative PATH（`.` 与 `./bin`）必须被过滤，不出现在增强后的 PATH 中，也不被 find_binary_in_path 解析。
+fn relative_blank_and_missing_base_path_segments_fall_back_safely() {
+    // relative PATH（`.` 与 `./bin`）必须被过滤，不出现在增强后的 PATH 中，也不被 find_in_path_with_exts 探测。
     let rel_path = OsStr::new(".:./bin:relative/dir:   :/nonexistent/mesh-missing-dir");
     let augmented = augment_path(Some(rel_path), None, false).expect("应兜底 Unix 系统目录");
     let dirs: Vec<_> = std::env::split_paths(&augmented).collect();
@@ -477,11 +467,73 @@ fn relative_blank_and_missing_base_path_segments_fall_back_safely() -> std::io::
         assert!(out_dirs.contains(&PathBuf::from("/bin")));
     }
 
-    // `find_binary_in_path` 本身也必须跳过相对目录，避免 CWD 二进制劫持。
-    assert_eq!(
-        find_binary_in_path("Cargo.toml", OsStr::new(".:./crates/execution")),
-        None
+    // 即使检查闭包对任意路径返 true，相对目录也不得被探测。
+    let probed = std::cell::RefCell::new(Vec::new());
+    let found = find_in_path_with_exts("evil", OsStr::new(".:./bin:rel"), None, |p| {
+        probed.borrow_mut().push(p.to_path_buf());
+        true
+    });
+    assert_eq!(found, None);
+    assert!(
+        probed.borrow().is_empty(),
+        "相对 PATH 段不得被访问: {:?}",
+        probed.borrow()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn augment_path_dedups_dotdot_segments_and_drops_control_chars() {
+    let base = OsStr::new("/usr/bin:/usr/bin/../bin:/usr/./bin:/bad\ndir:/esc\x1bdir:/bin");
+    let out = augment_path(Some(base), None, false).expect("应保留合法系统目录");
+    let dirs: Vec<_> = std::env::split_paths(&out).collect();
+    assert_eq!(
+        dirs.iter().filter(|d| *d == Path::new("/usr/bin")).count(),
+        1
+    );
+    assert!(dirs.contains(&PathBuf::from("/bin")));
+    assert!(
+        dirs.iter().all(|d| !d
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f)),
+        "PATH 不得透传控制符: {dirs:?}"
+    );
+}
+
+#[test]
+fn search_path_cache_invalidates_when_tool_dir_created_within_ttl() -> std::io::Result<()> {
+    let root = std::env::temp_dir().join(format!("mesh-path-cache-ttl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    std::fs::create_dir_all(&home)?;
+    let cargo_bin = home.join(".cargo/bin");
+
+    let cache = Mutex::new(Vec::new());
+    let key = PathCacheKey {
+        prefer_local: false,
+        base: None,
+        home: Some(home.as_os_str().to_os_string()),
+        mise_data_dir: None,
+        asdf_data_dir: None,
+    };
+    let t0 = Instant::now();
+
+    let first = search_path_with_cache(&cache, key.clone(), t0).expect("首次构造 PATH");
+    assert!(!std::env::split_paths(&first).any(|d| d == cargo_bin));
+
+    // 在 60s TTL 内新建 ~/.cargo/bin，缓存必须立即失效并补齐新目录。
+    std::fs::create_dir_all(&cargo_bin)?;
+    let second = search_path_with_cache(&cache, key.clone(), t0 + Duration::from_secs(1))
+        .expect("创建工具目录后应刷新 PATH");
+    assert!(std::env::split_paths(&second).any(|d| d == cargo_bin));
+
+    // 删除该目录后也须在 TTL 内立即失效。
+    std::fs::remove_dir_all(&cargo_bin)?;
+    let third = search_path_with_cache(&cache, key, t0 + Duration::from_secs(2))
+        .expect("删除工具目录后应刷新 PATH");
+    assert!(!std::env::split_paths(&third).any(|d| d == cargo_bin));
 
     let _ = std::fs::remove_dir_all(&root);
     Ok(())

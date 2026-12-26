@@ -2,22 +2,48 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+#[path = "nvm_version.rs"]
+mod nvm_version;
+
+use nvm_version::latest_nvm_node_bin;
+#[cfg(test)]
+use nvm_version::parse_nvm_version;
 
 const SEARCH_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+const HOME_TOOL_REL_DIRS: &[&str] = &[
+    ".cargo/bin",
+    ".bun/bin",
+    ".npm-global/bin",
+    ".volta/bin",
+    ".fnm/current/bin",
+    ".nvm/current/bin",
+];
 #[cfg(any(windows, test))]
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 /// `CreateProcessW` 可直接执行的 Windows 扩展名白名单（拒绝 `.js`/`.vbs` 等脚本宿主关联后缀）。
 const DIRECT_WINDOWS_PATHEXT: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathCacheKey {
+    prefer_local: bool,
+    base: Option<OsString>,
+    home: Option<OsString>,
+    mise_data_dir: Option<OsString>,
+    asdf_data_dir: Option<OsString>,
+}
+
+/// 缓存探测指纹：感知 TTL 内新创建/删除的工具目录及 `~/.nvm/versions/node` 变更。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolDirProbeState {
+    dir_exists: Vec<(PathBuf, bool)>,
+    nvm_root_state: Option<(bool, Option<SystemTime>)>,
+}
+
 struct CachedPath {
-    key: (
-        bool,
-        Option<OsString>,
-        Option<OsString>,
-        Option<OsString>,
-        Option<OsString>,
-    ),
+    key: PathCacheKey,
+    probe: ToolDirProbeState,
     value: Option<OsString>,
     at: Instant,
 }
@@ -197,10 +223,30 @@ fn resolve_candidate_with_exts(
     None
 }
 
-/// 仅接受非空、非纯空白且为绝对路径的 `PATH` 目录段（阻断 `.`、`./bin` 等相对路径导致的 CWD 劫持）。
+/// 仅接受非空、非纯空白、无控制字符（如 `\n`/`\x1b`）且为绝对路径的 `PATH` 目录段（阻断 CWD 劫持与控制符注入）。
 fn is_safe_base_dir(dir: &Path) -> bool {
     let bytes = dir.as_os_str().as_encoded_bytes();
-    !bytes.is_empty() && !bytes.iter().all(|b| b.is_ascii_whitespace()) && dir.is_absolute()
+    !bytes.is_empty()
+        && !bytes.iter().all(|b| b.is_ascii_whitespace())
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && dir.is_absolute()
+}
+
+/// 词法归一化绝对路径中的 `.` 与 `..`（不解析符号链接，保留 `/usr/bin` 与 `/bin` 的独立性）。
+fn normalize_abs_dir(dir: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn find_in_path_with_exts(
@@ -234,48 +280,102 @@ fn resolve_home_env(home: Option<OsString>, userprofile: Option<OsString>) -> Op
         .or_else(|| userprofile.filter(|v| !v.is_empty()))
 }
 
-fn search_path(prefer_local: bool) -> Option<OsString> {
-    static CACHE: OnceLock<Mutex<Vec<CachedPath>>> = OnceLock::new();
-    let home = current_home();
-    let base = std::env::var_os("PATH");
-    let mise_data_dir = std::env::var_os("MISE_DATA_DIR");
-    let asdf_data_dir = std::env::var_os("ASDF_DATA_DIR");
-    let key = (
-        prefer_local,
-        base.clone(),
-        home.clone(),
-        mise_data_dir.clone(),
-        asdf_data_dir.clone(),
-    );
-    let now = Instant::now();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+fn probe_tool_dir_state(key: &PathCacheKey) -> ToolDirProbeState {
+    let home = key
+        .home
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let mut candidates = Vec::new();
+    #[cfg(unix)]
+    for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        candidates.push(PathBuf::from(sys));
+    }
+    if let Some(home) = &home {
+        if !key.prefer_local {
+            candidates.push(home.join(".local/bin"));
+        }
+        for rel in HOME_TOOL_REL_DIRS {
+            candidates.push(home.join(rel));
+        }
+    }
+    for (env_val, default_rel) in [
+        (key.mise_data_dir.as_deref(), ".local/share/mise"),
+        (key.asdf_data_dir.as_deref(), ".asdf"),
+    ] {
+        if let Some(shims) = resolve_shims_dir(env_val, home.as_deref(), default_rel) {
+            candidates.push(shims);
+        }
+    }
+    let dir_exists = candidates
+        .into_iter()
+        .map(|p| {
+            let exists = p.is_dir();
+            (p, exists)
+        })
+        .collect();
+    let nvm_root_state = home.map(|h| {
+        let nvm_root = h.join(".nvm/versions/node");
+        match std::fs::metadata(&nvm_root) {
+            Ok(meta) => (meta.is_dir(), meta.modified().ok()),
+            Err(_) => (false, None),
+        }
+    });
+    ToolDirProbeState {
+        dir_exists,
+        nvm_root_state,
+    }
+}
+
+fn search_path_with_cache(
+    cache: &Mutex<Vec<CachedPath>>,
+    key: PathCacheKey,
+    now: Instant,
+) -> Option<OsString> {
+    let probe = probe_tool_dir_state(&key);
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard
-            .iter()
-            .find(|e| e.key == key && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL)
+        && let Some(hit) = guard.iter().find(|e| {
+            e.key == key
+                && e.probe == probe
+                && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL
+        })
     {
         return hit.value.clone();
     }
-    let home_path = home.as_deref().map(PathBuf::from);
+    let home_path = key.home.as_deref().map(PathBuf::from);
     let value = augment_path_with_env(
-        base.as_deref(),
+        key.base.as_deref(),
         home_path.as_deref(),
-        mise_data_dir.as_deref(),
-        asdf_data_dir.as_deref(),
-        prefer_local,
+        key.mise_data_dir.as_deref(),
+        key.asdf_data_dir.as_deref(),
+        key.prefer_local,
     )
-    .or(base);
+    .or_else(|| key.base.clone());
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|e| {
             e.key != key && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL
         });
         guard.push(CachedPath {
             key,
+            probe,
             value: value.clone(),
             at: now,
         });
     }
     value
+}
+
+fn search_path(prefer_local: bool) -> Option<OsString> {
+    static CACHE: OnceLock<Mutex<Vec<CachedPath>>> = OnceLock::new();
+    let key = PathCacheKey {
+        prefer_local,
+        base: std::env::var_os("PATH"),
+        home: current_home(),
+        mise_data_dir: std::env::var_os("MISE_DATA_DIR"),
+        asdf_data_dir: std::env::var_os("ASDF_DATA_DIR"),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    search_path_with_cache(cache, key, Instant::now())
 }
 
 #[cfg(test)]
@@ -294,13 +394,16 @@ fn augment_path_with_env(
     let home = home.filter(|p| p.is_absolute());
     let local = home.map(|h| h.join(".local/bin"));
     let mut add = |dir: PathBuf| {
-        // 预先剔除无法拼入平台 PATH 的单条目录（如 Unix 下包含合法字符 `:` 的目录），
-        // 避免整次 `std::env::join_paths` 失败而清空全部补全目录（含 `/usr/bin:/bin`）。
-        if !dir.as_os_str().is_empty()
-            && std::env::join_paths([dir.as_os_str()]).is_ok()
-            && !parts.contains(&dir)
+        // 预先剔除无法拼入平台 PATH 或含控制字符的目录，并按词法归一化去重（如 `/usr/bin/../bin`）。
+        if !is_safe_base_dir(&dir) {
+            return;
+        }
+        let norm = normalize_abs_dir(&dir);
+        if !norm.as_os_str().is_empty()
+            && std::env::join_paths([norm.as_os_str()]).is_ok()
+            && !parts.contains(&norm)
         {
-            parts.push(dir);
+            parts.push(norm);
         }
     };
     if prefer_local && let Some(local) = &local {
@@ -375,14 +478,7 @@ fn collect_extra_bin_dirs_with_env(
         }
     };
     if let Some(home) = home {
-        for rel in [
-            ".cargo/bin",
-            ".bun/bin",
-            ".npm-global/bin",
-            ".volta/bin",
-            ".fnm/current/bin",
-            ".nvm/current/bin",
-        ] {
+        for rel in HOME_TOOL_REL_DIRS {
             push_if_dir(home.join(rel));
         }
     }
@@ -401,138 +497,6 @@ fn collect_extra_bin_dirs_with_env(
         push_if_dir(nvm_bin);
     }
     dirs
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum PreIdent {
-    Numeric(u64),
-    Text(String),
-}
-
-impl Ord for PreIdent {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        // SemVer 2.0.0：纯数字标识小于非数字标识；数字按数值比较，文本按字典序比较。
-        match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
-            (Self::Numeric(_), Self::Text(_)) => Ordering::Less,
-            (Self::Text(_), Self::Numeric(_)) => Ordering::Greater,
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreIdent {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct NvmVersion {
-    core: [u32; 3],
-    is_stable: bool,
-    prerelease: Vec<PreIdent>,
-}
-
-impl Ord for NvmVersion {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.core
-            .cmp(&other.core)
-            // SemVer 2.0.0：同主次修订号时，正式版高于所有预发布版本。
-            .then_with(|| self.is_stable.cmp(&other.is_stable))
-            .then_with(|| self.prerelease.cmp(&other.prerelease))
-    }
-}
-
-impl PartialOrd for NvmVersion {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn is_valid_semver_ident(part: &str) -> bool {
-    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn parse_semver_num_no_leading_zero<T: std::str::FromStr>(part: &str) -> Option<T> {
-    if part.is_empty()
-        || !part.bytes().all(|b| b.is_ascii_digit())
-        || (part.len() > 1 && part.starts_with('0'))
-    {
-        return None;
-    }
-    part.parse::<T>().ok()
-}
-
-fn parse_nvm_version(name: &str) -> Option<NvmVersion> {
-    // SemVer 2.0.0：最多允许单个前导 `v`/`V`，拒绝多重 `vvv...`。
-    let trimmed = name.strip_prefix(['v', 'V']).unwrap_or(name);
-    let (without_build, build_meta) = match trimmed.split_once('+') {
-        Some((base, build)) => (base, Some(build)),
-        None => (trimmed, None),
-    };
-    if let Some(build) = build_meta
-        && (build.is_empty() || !build.split('.').all(is_valid_semver_ident))
-    {
-        return None;
-    }
-    let (core_str, pre_str) = match without_build.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (without_build, None),
-    };
-    let mut core_parts = core_str.split('.');
-    let core = [
-        parse_semver_num_no_leading_zero(core_parts.next()?)?,
-        parse_semver_num_no_leading_zero(core_parts.next()?)?,
-        parse_semver_num_no_leading_zero(core_parts.next()?)?,
-    ];
-    if core_parts.next().is_some() {
-        return None;
-    }
-    let (is_stable, prerelease) = match pre_str {
-        None => (true, Vec::new()),
-        Some("") => return None,
-        Some(pre) => {
-            let mut idents = Vec::new();
-            for part in pre.split('.') {
-                if !is_valid_semver_ident(part) {
-                    return None;
-                }
-                if part.bytes().all(|b| b.is_ascii_digit()) {
-                    idents.push(PreIdent::Numeric(parse_semver_num_no_leading_zero(part)?));
-                } else {
-                    idents.push(PreIdent::Text(part.to_owned()));
-                }
-            }
-            (false, idents)
-        }
-    };
-    Some(NvmVersion {
-        core,
-        is_stable,
-        prerelease,
-    })
-}
-
-/// 在 `~/.nvm/versions/node/` 中选取版本号最新的 `bin` 目录，兼容 macOS 桌面端脱离 Shell 启动。
-fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
-    let root = home.join(".nvm/versions/node");
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut versions: Vec<(NvmVersion, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let bin = entry.path().join("bin");
-            if !bin.is_dir() {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let key = parse_nvm_version(&name)?;
-            Some((key, bin))
-        })
-        .collect();
-    versions.sort_by(|a, b| b.0.cmp(&a.0));
-    versions.into_iter().next().map(|(_, bin)| bin)
 }
 
 #[cfg(test)]
