@@ -37,6 +37,23 @@ const usePendingModels = create<{ bySession: Record<string, PendingModelSelectio
 }));
 
 const slots = new Map<string, ModelSwitchSlot>();
+const actionSeqBySession = new Map<string, number>();
+
+function nextActionSeq(sessionId: string): number {
+  const next = (actionSeqBySession.get(sessionId) ?? 0) + 1;
+  actionSeqBySession.set(sessionId, next);
+  return next;
+}
+
+/** 记录跨 Agent 切换发起序号，用于判断返回时是否已被后发的模型/Agent 切换覆盖。 */
+export function beginModelAction(sessionId: string): number {
+  return nextActionSeq(sessionId);
+}
+
+/** 判断指定会话的某个模型/Agent 切换请求是否仍为最新意图。 */
+export function isModelActionCurrent(sessionId: string, seq: number): boolean {
+  return (actionSeqBySession.get(sessionId) ?? 0) === seq;
+}
 
 function setPendingEntry(sessionId: string, entry: PendingModelSelection) {
   usePendingModels.setState((s) => ({
@@ -57,11 +74,12 @@ export function usePendingModel(sessionId: string | null): PendingModelSelection
   return usePendingModels((s) => (sessionId ? s.bySession[sessionId] : undefined));
 }
 
-/** 作废指定会话的在途同 Agent 模型切换（供跨 Agent 切换成功后调用，防迟到回包覆写）。 */
-export function clearPendingModel(sessionId: string) {
+/** 作废指定会话的在途同 Agent 模型切换（供跨 Agent 切换成功后调用，防迟到回包覆写或误杀后发请求）。 */
+export function clearPendingModel(sessionId: string, ifNotOlderThanSeq?: number) {
   const slot = slots.get(sessionId);
   if (slot) {
-    slot.seq += 1;
+    if (ifNotOlderThanSeq !== undefined && slot.seq > ifNotOlderThanSeq) return;
+    slot.seq = nextActionSeq(sessionId);
     slot.latest = null;
   }
   dropPendingEntry(sessionId);
@@ -74,6 +92,7 @@ export function clearAllPendingModels() {
     slot.latest = null;
   }
   slots.clear();
+  actionSeqBySession.clear();
   if (Object.keys(usePendingModels.getState().bySession).length > 0) {
     usePendingModels.setState({ bySession: {} });
   }
@@ -123,11 +142,19 @@ async function drainSlot(sessionId: string, slot: ModelSwitchSlot): Promise<void
         if (slot.seq !== sentSeq) continue;
         const { type: _type, ...updated } = reply;
         const pref = toModelPref(updated);
-        if (pref) claimSyncSeq("modelPrefs", nextSyncSeq());
-        useMesh.setState((s) => ({
-          sessions: upsertFreshSession(s.sessions, updated),
-          ...(pref ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) } : {}),
-        }));
+        const existing = sessionById(useMesh.getState().sessions, updated.id);
+        const isFresh = !existing || updated.updated_at >= existing.updated_at;
+        if (isFresh && pref) claimSyncSeq("modelPrefs", nextSyncSeq());
+        useMesh.setState((s) => {
+          const nextSessions = upsertFreshSession(s.sessions, updated);
+          if (nextSessions === s.sessions) return s;
+          return {
+            sessions: nextSessions,
+            ...(pref
+              ? { modelPrefs: rememberModelPref(s.modelPrefs, updated.provider, pref) }
+              : {}),
+          };
+        });
         if (slot.seq === sentSeq && slots.get(sessionId) === slot) {
           dropPendingEntry(sessionId);
         }
@@ -162,13 +189,13 @@ export function setModel(
   let slot = slots.get(sessionId);
   if (!slot || slot.epoch !== epoch) {
     if (slot) {
-      slot.seq += 1;
+      slot.seq = nextActionSeq(sessionId);
       slot.latest = null;
     }
     slot = { epoch, seq: 0, latest: null, running: null };
     slots.set(sessionId, slot);
   }
-  slot.seq += 1;
+  slot.seq = nextActionSeq(sessionId);
   slot.latest = req;
   if (!slot.running) {
     const active = slot;

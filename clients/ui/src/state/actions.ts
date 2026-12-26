@@ -8,7 +8,7 @@ import { fail, reportError, toError, unexpected } from "./errors";
 import { isNarrowViewport } from "../lib/format";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
-import { clearPendingModel, setModel } from "./modelSwitch";
+import { beginModelAction, clearPendingModel, isModelActionCurrent, setModel } from "./modelSwitch";
 import { clearNotificationTarget } from "./notificationTarget";
 import { dismissNotifyToastsForSession } from "./notifyToast";
 import { scheduleShellCacheWrite } from "./offlineCache";
@@ -62,13 +62,22 @@ export function selectSession(sessionId: string) {
     usePrefs.getState().set({ panelMaximized: false });
   }
   dismissNotifyToastsForSession(prev.hubId, sessionId);
-  useMesh.setState((s) => ({
-    ...stashCurrentNewChat(s),
-    activeId: sessionId,
-    newChat: null,
-    mode: "chat",
-    narrowView: "chat",
-  }));
+  useMesh.setState((s) => {
+    const switching = s.activeId !== sessionId;
+    return {
+      ...stashCurrentNewChat(s),
+      activeId: sessionId,
+      newChat: null,
+      mode: "chat",
+      narrowView: "chat",
+      // 跨会话切换时清理不属于目标会话的未消费脉冲请求，防止切回原会话幽灵触发。
+      ...(switching && s.fileOpenRequest?.sessionId !== sessionId ? { fileOpenRequest: null } : {}),
+      ...(switching && s.gitCommitRequest?.sessionId !== sessionId
+        ? { gitCommitRequest: null }
+        : {}),
+      ...(switching && s.composerInsert?.sessionId !== sessionId ? { composerInsert: null } : {}),
+    };
+  });
   const next = useMesh.getState();
   if (next.sessions.length > 0) scheduleShellCacheWrite(next.hubId, next.sessions, sessionId);
   void markSessionRead(sessionId);
@@ -88,6 +97,7 @@ interface SwitchAgentInput {
 
 /** 会话中途无损切换执行 Agent（仅空闲/出错态可用）。 */
 export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
+  const switchSeq = beginModelAction(input.sessionId);
   return runEpoch(async (epoch) => {
     const reply = expectReply(
       await invoke({
@@ -102,14 +112,20 @@ export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
       }),
       "session",
     );
-    if (!isHubEpoch(epoch)) return false;
+    if (!isHubEpoch(epoch) || !isModelActionCurrent(input.sessionId, switchSeq)) return false;
     const { type: _t, ...session } = reply;
-    clearPendingModel(input.sessionId);
-    claimSyncSeq("modelPrefs", nextSyncSeq());
-    useMesh.setState((s) => ({
-      sessions: upsertFreshSession(s.sessions, session),
-      modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
-    }));
+    clearPendingModel(input.sessionId, switchSeq);
+    const existing = useMesh.getState().sessions.find((s) => s.id === input.sessionId);
+    const isFresh = !existing || session.updated_at >= existing.updated_at;
+    if (isFresh) claimSyncSeq("modelPrefs", nextSyncSeq());
+    useMesh.setState((s) => {
+      const nextSessions = upsertFreshSession(s.sessions, session);
+      if (nextSessions === s.sessions) return s;
+      return {
+        sessions: nextSessions,
+        modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
+      };
+    });
     const afterSwitch = useMesh.getState();
     if (afterSwitch.hubId && afterSwitch.sessions.length > 0) {
       scheduleShellCacheWrite(afterSwitch.hubId, afterSwitch.sessions, afterSwitch.activeId);

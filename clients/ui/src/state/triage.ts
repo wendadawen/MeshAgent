@@ -1,7 +1,6 @@
 // 统一待处理分诊优先级计算、视觉退让分级与最近双会话 MRU 乒乓切换。
 
 import { useMemo } from "react";
-import { sessionGroups } from "./sessionIndex";
 import { useMesh } from "./store";
 import type { Session } from "./types";
 
@@ -57,12 +56,35 @@ export function attentionOf(
   return "idle";
 }
 
-/** 汇总全局可行动待处理会话并按优先级 + 最近更新时间排序（可排除当前正在查看的会话）。 */
+/** 汇总全局可行动待处理会话并按优先级 + 最近更新时间排序（排除当前查看的会话及其唯一等待冒泡）。 */
 export function computeTriageQueue(
   sessions: readonly Session[],
   excludeId?: string | null,
 ): TriageItem[] {
-  const { top, waitingParents } = sessionGroups(sessions);
+  const top: Session[] = [];
+  const activeTopIds = new Set<string>();
+  for (const s of sessions) {
+    if (!s.archived && !s.parent_id) {
+      top.push(s);
+      activeTopIds.add(s.id);
+    }
+  }
+  const waitingParents = new Set<string>();
+  const waitingChildTs = new Map<string, number>();
+  const orphanWaiting: Session[] = [];
+  for (const s of sessions) {
+    if (s.archived || !s.parent_id) continue;
+    // 当前正在查看的子会话不应把父会话再次冒成待处理目标，避免跳转到父会话形成死循环。
+    if (excludeId && s.id === excludeId) continue;
+    if (s.status !== "waiting_approval") continue;
+    if (activeTopIds.has(s.parent_id)) {
+      waitingParents.add(s.parent_id);
+      const prevTs = waitingChildTs.get(s.parent_id) ?? 0;
+      if (s.updated_at > prevTs) waitingChildTs.set(s.parent_id, s.updated_at);
+    } else {
+      orphanWaiting.push(s);
+    }
+  }
   const items: TriageItem[] = [];
   for (const s of top) {
     if (excludeId && s.id === excludeId) continue;
@@ -70,7 +92,17 @@ export function computeTriageQueue(
     if (!info) continue;
     items.push({ session: s, ...info });
   }
-  items.sort((a, b) => a.rank - b.rank || b.session.updated_at - a.session.updated_at);
+  for (const child of orphanWaiting) {
+    items.push({
+      session: child,
+      level: "waiting",
+      rank: TRIAGE_RANK.waiting,
+      waitingCollab: false,
+    });
+  }
+  const sortTsOf = (item: TriageItem) =>
+    Math.max(item.session.updated_at, waitingChildTs.get(item.session.id) ?? 0);
+  items.sort((a, b) => a.rank - b.rank || sortTsOf(b) - sortTsOf(a));
   return items;
 }
 
@@ -101,20 +133,28 @@ export function useTriageSummary(excludeId?: string | null): {
 }
 
 const MAX_MRU = 12;
-let mruIds: string[] = [];
+const mruByHub = new Map<string | null, string[]>();
 
-/** 记录用户最近访问的会话 ID，供 Ctrl+Tab 快速乒乓切回。 */
+/** 切 Hub 时立即清空 MRU 历史，防止跨 Hub 同名 sessionId 串台跳转。 */
+useMesh.subscribe((state, prev) => {
+  if (state.hubId !== prev.hubId) {
+    mruByHub.clear();
+  }
+});
+
+/** 记录用户最近访问的会话 ID，供 Ctrl+Tab 快速乒乓切回（按 Hub 隔离）。 */
 export function recordMruSession(sessionId: string | null | undefined) {
   if (!sessionId) return;
-  const idx = mruIds.indexOf(sessionId);
-  if (idx === 0) return;
-  const next = [sessionId, ...mruIds.filter((id) => id !== sessionId)];
-  mruIds = next.length > MAX_MRU ? next.slice(0, MAX_MRU) : next;
+  const hubId = useMesh.getState().hubId;
+  const current = mruByHub.get(hubId) ?? [];
+  if (current[0] === sessionId) return;
+  const next = [sessionId, ...current.filter((id) => id !== sessionId)];
+  mruByHub.set(hubId, next.length > MAX_MRU ? next.slice(0, MAX_MRU) : next);
 }
 
 /** 清空 MRU 访问历史（切换 Hub 或单测重置时使用）。 */
 export function resetMruSessions() {
-  mruIds = [];
+  mruByHub.clear();
 }
 
 /** 计算 Ctrl+Tab 乒乓切回的目标会话 ID：优先最近访问的其他未归档会话，不足时回落到最近更新的主会话。 */
@@ -122,6 +162,8 @@ export function getPingPongTarget(
   sessions: readonly Session[],
   currentId: string | null,
 ): string | null {
+  const hubId = useMesh.getState().hubId;
+  const mruIds = mruByHub.get(hubId) ?? [];
   const liveById = new Map<string, Session>();
   for (const s of sessions) {
     if (!s.archived) liveById.set(s.id, s);

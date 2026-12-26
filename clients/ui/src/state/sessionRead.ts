@@ -10,14 +10,27 @@ import {
   withLock,
 } from "./rpc";
 import { useMesh } from "./store";
+import type { Session } from "./types";
 
 const markingRead = new Set<string>();
 
-function rollbackUnread(sessionId: string, epoch: number) {
-  if (!isHubEpoch(epoch)) return;
-  useMesh.setState((cur) => ({
-    sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: true } : x)),
-  }));
+function rollbackUnread(
+  sessionId: string,
+  epoch: number,
+  prevUpdatedAt: number,
+  optimistic: Session | null,
+) {
+  if (!isHubEpoch(epoch) || !optimistic) return;
+  useMesh.setState((cur) => {
+    const idx = cur.sessions.findIndex((x) => x.id === sessionId);
+    if (idx < 0) return cur;
+    const x = cur.sessions[idx]!;
+    // 仅当会话仍未归档、仍停留在本次乐观写入快照且未收到更新权威状态时回滚 unread。
+    if (x.archived || x.unread || x.updated_at > prevUpdatedAt || x !== optimistic) return cur;
+    const next = cur.sessions.slice();
+    next[idx] = { ...x, unread: true };
+    return { sessions: next };
+  });
 }
 
 /** 标记会话已读并实时同步到 Hub（乐观消除本地未读态，静默重连宽限期内等恢复后补发并广播至其余端）。 */
@@ -31,11 +44,21 @@ export function markSessionRead(
     return Promise.resolve();
   }
   const epoch = currentHubEpoch();
+  const prevUpdatedAt = target.updated_at;
   const runInvoke = options?.invokeFn ?? rpcInvoke;
   return withLock(markingRead, `${epoch}:${sessionId}`, undefined, async () => {
-    useMesh.setState((cur) => ({
-      sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: false } : x)),
-    }));
+    let optimistic: Session | null = null;
+    useMesh.setState((cur) => {
+      const idx = cur.sessions.findIndex((x) => x.id === sessionId);
+      if (idx < 0) return cur;
+      const x = cur.sessions[idx]!;
+      if (!x.unread || x.archived) return cur;
+      optimistic = { ...x, unread: false };
+      const next = cur.sessions.slice();
+      next[idx] = optimistic;
+      return { sessions: next };
+    });
+    if (!optimistic) return;
     try {
       await invokeWithQuietWait(
         { type: "mark_session_read", session_id: sessionId },
@@ -43,8 +66,8 @@ export function markSessionRead(
         runInvoke,
       );
     } catch {
-      // 断线或只读端静默忽略，回滚本地未读态并在重连后以 Hub 最新状态为准
-      rollbackUnread(sessionId, epoch);
+      // 断线或只读端静默忽略，仅在无更新权威态时回滚本地未读态
+      rollbackUnread(sessionId, epoch, prevUpdatedAt, optimistic);
     }
   });
 }
