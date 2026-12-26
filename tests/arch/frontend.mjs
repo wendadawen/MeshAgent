@@ -82,6 +82,50 @@ function isPrimitiveLiteral(ts, node) {
   );
 }
 
+const GLOBAL_RECEIVERS = new Set(["window", "globalThis", "self"]);
+
+function getAccessPropName(ts, node) {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  if (ts.isElementAccessExpression(node)) {
+    const arg = unwrapExpr(ts, node.argumentExpression);
+    if (arg && ts.isStringLiteralLike(arg)) return arg.text;
+  }
+  return null;
+}
+
+function isNamedOrGlobal(ts, expr, name) {
+  const e = unwrapExpr(ts, expr);
+  if (!e) return false;
+  if (ts.isIdentifier(e) && e.text === name) return true;
+  if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+    const recv = unwrapExpr(ts, e.expression);
+    return Boolean(
+      recv &&
+        ts.isIdentifier(recv) &&
+        GLOBAL_RECEIVERS.has(recv.text) &&
+        getAccessPropName(ts, e) === name,
+    );
+  }
+  return false;
+}
+
+function hasStylePropInObject(ts, expr) {
+  const obj = unwrapExpr(ts, expr);
+  if (!obj || !ts.isObjectLiteralExpression(obj)) return false;
+  return obj.properties.some((prop) => {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
+    const name = prop.name;
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text === "style";
+    if (ts.isComputedPropertyName(name)) {
+      const key = unwrapExpr(ts, name.expression);
+      return Boolean(key && ts.isStringLiteralLike(key) && key.text === "style");
+    }
+    return false;
+  });
+}
+
+export { getAccessPropName, hasStylePropInObject, isNamedOrGlobal };
+
 function isUnstableSelector(ts, node, locals, seen = new Set()) {
   const e = unwrapExpr(ts, node);
   if (!e) return false;
@@ -399,9 +443,32 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         }
       } else if (ts.isCallExpression(node)) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-          const arg = node.arguments[0];
-          if (arg && ts.isStringLiteralLike(arg))
-            checkLayerImport(r, { spec: arg.text, typeOnly: false }, fail);
+          const arg = unwrapExpr(ts, node.arguments[0]);
+          if (arg && ts.isStringLiteralLike(arg)) {
+            const spec = arg.text;
+            checkLayerImport(r, { spec, typeOnly: false }, fail);
+            if (stateDeps && spec.startsWith(".")) {
+              const resolved = path.posix
+                .join(path.posix.dirname(r), spec)
+                .replace(/^clients\/ui\/src\/state\//, "");
+              for (const cand of [
+                resolved,
+                `${resolved}.ts`,
+                `${resolved}.tsx`,
+                `${resolved}/index.ts`,
+              ]) {
+                if (stateFiles.has(cand)) stateDeps.add(cand);
+              }
+            }
+            if (
+              r.startsWith("clients/ui/src/views/") &&
+              /\/state\/connection(?:\.[cm]?[jt]s)?$/.test(spec)
+            ) {
+              fail("ui-layer", `${r} 视图层禁止动态导入 state/connection`);
+            }
+          } else {
+            fail("ui-layer", `${r} 禁止使用动态拼接/变量 import() 绕过分层边界检查`);
+          }
         }
         collectStyleSetPropertyVar(ts, unwrapExpr, node, cssInv.definedCssVars);
         if (
@@ -422,50 +489,51 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
             );
           }
         }
-      } else if (
-        ts.isNewExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "WebSocket"
-      ) {
+      } else if (ts.isNewExpression(node) && isNamedOrGlobal(ts, node.expression, "WebSocket")) {
         if (!r.startsWith("clients/ui/src/bridge/"))
           fail("ui-layer", `${r} 禁止直接调用原生 WebSocket`);
       } else if (
-        ts.isJsxAttribute(node) &&
         r.endsWith(".tsx") &&
-        ts.isIdentifier(node.name) &&
-        node.name.text === "style"
+        ((ts.isJsxAttribute(node) && ts.isIdentifier(node.name) && node.name.text === "style") ||
+          (ts.isJsxSpreadAttribute(node) && hasStylePropInObject(ts, node.expression)))
       ) {
         fail("ui-no-inline-style", `${r} 禁止内联 style 属性，请使用 CSS Modules`);
       } else if (
         (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
         r.endsWith(".tsx")
       ) {
-        if (/#[0-9a-fA-F]{3,8}\b/.test(node.text))
+        if (/#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab)\s*\(/i.test(node.text))
           fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
-      } else if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
-        const obj = node.expression.text;
-        const prop = node.name.text;
-        if (obj === "console" && ["log", "debug", "info"].includes(prop)) {
+      } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const prop = getAccessPropName(ts, node);
+        if (
+          prop &&
+          ["log", "debug", "info"].includes(prop) &&
+          isNamedOrGlobal(ts, node.expression, "console")
+        ) {
           fail("ui-no-console-debug", `${r} 生产代码禁止残留 console.${prop}`);
         }
-        if (prop === "createObjectURL") hasCreateObjUrl = true;
-        if (prop === "revokeObjectURL") hasRevokeObjUrl = true;
-        if (connNamespaces.has(obj) && prop === "invoke")
-          fail("ui-layer", `${r} 视图层禁止经由命名空间调用底层 invoke RPC`);
-        const cssInfo = cssIdents.get(obj);
-        if (cssInfo) recordCssKey(cssInv.cssUsage, cssInfo, prop, `${obj}.${prop}`, r, fail);
-      } else if (
-        ts.isElementAccessExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        cssIdents.has(node.expression.text)
-      ) {
-        const cssInfo = cssIdents.get(node.expression.text);
-        const arg = node.argumentExpression;
-        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-          recordCssKey(cssInv.cssUsage, cssInfo, arg.text, arg.text, r, fail);
-        } else {
-          const usage = cssInv.cssUsage.get(cssInfo.cssPath);
-          if (usage) usage.dynamic = true;
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+          const obj = node.expression.text;
+          if (prop === "createObjectURL") hasCreateObjUrl = true;
+          if (prop === "revokeObjectURL") hasRevokeObjUrl = true;
+          if (connNamespaces.has(obj) && prop === "invoke")
+            fail("ui-layer", `${r} 视图层禁止经由命名空间调用底层 invoke RPC`);
+          const cssInfo = cssIdents.get(obj);
+          if (cssInfo) recordCssKey(cssInv.cssUsage, cssInfo, prop, `${obj}.${prop}`, r, fail);
+        } else if (
+          ts.isElementAccessExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          cssIdents.has(node.expression.text)
+        ) {
+          const cssInfo = cssIdents.get(node.expression.text);
+          const arg = node.argumentExpression;
+          if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+            recordCssKey(cssInv.cssUsage, cssInfo, arg.text, arg.text, r, fail);
+          } else {
+            const usage = cssInv.cssUsage.get(cssInfo.cssPath);
+            if (usage) usage.dynamic = true;
+          }
         }
       }
       ts.forEachChild(node, visit);

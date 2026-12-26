@@ -10,8 +10,10 @@ import { checkFrontendRules, loadTypeScript, parseTs } from "./frontend.mjs";
 import {
   extractRustEnumVariants,
   findCrossLayerImports,
+  findCrossLayerPathAttrs,
   findInlineTestRanges,
   findTestSleepLines,
+  hasForbiddenSqlx,
   isRustTestOnlyFile,
   maskRustNonCode,
   stripInlineTests,
@@ -99,10 +101,7 @@ function checkCargoAndConfigs() {
   );
 
   const releaseVer = meta.metadata?.meshagent?.version;
-  if (
-    typeof releaseVer !== "string" ||
-    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVer)
-  ) {
+  if (typeof releaseVer !== "string" || !SEMVER_RE.test(releaseVer)) {
     fail("version-sync", "根 Cargo.toml 缺少合法的 [workspace.metadata.meshagent].version");
   }
 
@@ -296,7 +295,13 @@ function checkTauriCommandContract() {
   }
 }
 
+export const SEMVER_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 export const FORBIDDEN_SQLX_RE = /\bsqlx\s*::|\buse\s+(?:::\s*)?sqlx\b|\bextern\s+crate\s+sqlx\b/;
+
+export const RUST_LINT_BYPASS_RE =
+  /#\s*!?\s*\[[^\]]*(?<![A-Za-z0-9_])(?:allow|expect)\s*\([^)]*(?:\bwarnings\b|(?:r#)?clippy\s*::\s*(?:r#)?(?:unwrap_used|expect_used|panic|all|restriction)\b)/;
 
 // 2. 检查 server 内部三层单向隔离：[storage, workspace] -> sessions -> [team, gateway]
 function checkServerLayers() {
@@ -323,11 +328,16 @@ function checkServerLayers() {
       if (isRustTestOnlyFile(r)) continue;
       const segs = r.slice("crates/server/src/".length).replace(/\.rs$/, "").split("/");
       if (segs[segs.length - 1] === "mod") segs.pop();
-      const code = maskRustNonCode(stripInlineTests(fs.readFileSync(file, "utf8")), true);
+      const withoutTests = stripInlineTests(fs.readFileSync(file, "utf8"));
+      const code = maskRustNonCode(withoutTests, true);
+      const codeWithStrings = stripRustComments(withoutTests);
       for (const mod of findCrossLayerImports(code, segs.length, forbidSet)) {
         fail("server-layer", `${r} 禁止跨层引用 ${mod}（含 crate:: / super:: 路径）`);
       }
-      if (rule.noSqlx && FORBIDDEN_SQLX_RE.test(code)) {
+      for (const mod of findCrossLayerPathAttrs(codeWithStrings, r, forbidSet)) {
+        fail("server-layer", `${r} 禁止通过 #[path = ...] 跨层引入 ${mod}`);
+      }
+      if (rule.noSqlx && hasForbiddenSqlx(code)) {
         fail("server-layer", `${r} 禁止绕过 storage 直接调用 sqlx`);
       }
     }
@@ -363,13 +373,11 @@ function checkRustLintBypasses() {
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
     path.join(ROOT, "clients/tauri_shared.rs"),
   ].filter((f) => fs.existsSync(f));
-  const bypassRe =
-    /#!?\[[^\]]*\b(?:allow|expect)\s*\([^)]*(?:\bwarnings\b|clippy::(?:unwrap_used|expect_used|panic|all|restriction)\b)/;
   for (const file of rsFiles) {
     const r = rel(file);
     if (isRustTestOnlyFile(r)) continue;
     const code = maskRustNonCode(stripInlineTests(fs.readFileSync(file, "utf8")), true);
-    if (bypassRe.test(code)) {
+    if (RUST_LINT_BYPASS_RE.test(code)) {
       fail(
         "rust-no-lint-bypass",
         `${r} 生产代码禁止通过 allow/expect(warnings/clippy::...) 绕过红线`,

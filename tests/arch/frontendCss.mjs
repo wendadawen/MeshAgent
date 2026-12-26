@@ -78,6 +78,10 @@ function isSafeHoverMedia(header) {
   );
 }
 
+function hasUnsafeHoverMedia(header) {
+  return /\(\s*(?:any-)?hover\s*:\s*none\s*\)/i.test(header) || /\bnot\b/i.test(header);
+}
+
 function stripCssQuoted(text) {
   return text.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
 }
@@ -93,7 +97,8 @@ export function inspectCssFile(content, relPath, fail) {
   const unquoted = stripCssQuoted(clean);
   if (
     relPath !== "clients/ui/src/styles/tokens.css" &&
-    (/#[0-9a-fA-F]{3,8}\b/.test(unquoted) || /\b(?:rgba?|hsla?|oklch)\s*\(/i.test(unquoted))
+    (/#[0-9a-fA-F]{3,8}\b/.test(unquoted) ||
+      /\b(?:rgba?|hsla?|oklch|oklab)\s*\(/i.test(unquoted))
   ) {
     fail("css-token", `${relPath} 禁止硬编码色值，请使用 tokens.css 变量`);
   }
@@ -101,10 +106,17 @@ export function inspectCssFile(content, relPath, fail) {
     fail("css-token", `${relPath} 禁止使用已废弃字号别名 --fs-xs / --fs-md`);
   }
   if (!isAllowedGlobal) {
-    if (/\bfont-size\s*:\s*\d+(?:\.\d+)?px\b/.test(clean)) {
+    const hasHardFontPx = [...unquoted.matchAll(/(?:^|[;{\s])font(?:-size)?\s*:([^;}]*)/gi)].some(
+      ([, val]) => /\b\d+(?:\.\d+)?px\b/i.test(val),
+    );
+    if (hasHardFontPx) {
       fail("css-token", `${relPath} 禁止硬编码 font-size px，请使用 var(--fs-*)`);
     }
-    if (/\b(?:gap|row-gap|column-gap|padding|margin)\s*:[^;]*var\(--radius-/.test(clean)) {
+    if (
+      /(?:^|[;{\s])(?:gap|row-gap|column-gap|(?:padding|margin)(?:-[a-z]+)*)\s*:[^;}]*var\(\s*--radius-/i.test(
+        unquoted,
+      )
+    ) {
       fail("css-token", `${relPath} 禁止将圆角变量 var(--radius-*) 用作间距/边距`);
     }
   }
@@ -113,7 +125,9 @@ export function inspectCssFile(content, relPath, fail) {
     declaredVars.add(name);
   }
   const bareVarRefs = new Set();
-  for (const [, name] of unquoted.matchAll(/\bvar\(\s*(--[A-Za-z0-9_-]+)\s*\)/g)) {
+  for (const [, name] of unquoted.matchAll(
+    /\bvar\(\s*(--[A-Za-z0-9_-]+)\s*(?:\)|,\s*\)|,\s*(?=var\s*\())/gi,
+  )) {
     bareVarRefs.add(name);
   }
   const defined = new Set();
@@ -121,7 +135,11 @@ export function inspectCssFile(content, relPath, fail) {
     for (const { header, body } of parseCssBlocks(text)) {
       if (CSS_SKIP_AT_RE.test(header)) continue;
       if (header.startsWith("@")) {
-        const nextSafe = /^@media\b/i.test(header) ? safe || isSafeHoverMedia(header) : safe;
+        const nextSafe = /^@media\b/i.test(header)
+          ? hasUnsafeHoverMedia(header)
+            ? false
+            : safe || isSafeHoverMedia(header)
+          : safe;
         scan(body, nextSafe, collectClasses && CSS_LOCAL_AT_RE.test(header));
         continue;
       }

@@ -4,14 +4,24 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { countFileLines, FORBIDDEN_SQLX_RE } from "./check.mjs";
-import { checkTsDiscipline, isNativeGlobalNode, loadTypeScript, parseTs } from "./frontend.mjs";
+import { countFileLines, FORBIDDEN_SQLX_RE, RUST_LINT_BYPASS_RE, SEMVER_RE } from "./check.mjs";
+import {
+  checkTsDiscipline,
+  getAccessPropName,
+  hasStylePropInObject,
+  isNamedOrGlobal,
+  isNativeGlobalNode,
+  loadTypeScript,
+  parseTs,
+} from "./frontend.mjs";
 import { inspectCssFile } from "./frontendCss.mjs";
 import {
   extractRustEnumVariants,
   findCrossLayerImports,
+  findCrossLayerPathAttrs,
   findInlineTestRanges,
   findTestSleepLines,
+  hasForbiddenSqlx,
   maskRustNonCode,
   stripInlineTests,
 } from "./rust.mjs";
@@ -344,5 +354,181 @@ test("isNativeGlobalNode 在 TSX AST 上封堵 https:// 绕过并识别各类原
       "// window.__TAURI_INTERNALS__\nexport const A = () => <div>https://example.com</div>;",
     ),
     false,
+  );
+});
+
+test("SEMVER_RE 严格遵循 SemVer 2.0.0 接受预发布+构建元数据并拒绝前导零", () => {
+  for (const valid of [
+    "0.8.45",
+    "0.8.45-rc.1+build.9",
+    "0.9.0+build.42",
+    "1.0.0-0",
+    "1.0.0-0a",
+    "1.2.3+01",
+  ]) {
+    assert.equal(SEMVER_RE.test(valid), true, valid);
+  }
+  for (const invalid of [
+    "01.2.3",
+    "1.02.3",
+    "1.2.03",
+    "1.0.0-01",
+    "1.0.0-rc.01",
+    "1.0.0-",
+    "1.0.0+",
+    "1.0.0-a..b",
+    "1.0.0+a..b",
+  ]) {
+    assert.equal(SEMVER_RE.test(invalid), false, invalid);
+  }
+});
+
+test("RUST_LINT_BYPASS_RE 封堵空白与 cfg_attr 形式的 clippy 绕过", () => {
+  for (const bad of [
+    "#[allow(clippy :: unwrap_used)]",
+    "#[allow(clippy:: unwrap_used)]",
+    "#![expect(clippy :: panic)]",
+    "# [ allow ( clippy :: expect_used ) ]",
+    "#[cfg_attr(not(test), allow(clippy :: unwrap_used))]",
+    "#[allow(dead_code, warnings)]",
+  ]) {
+    assert.equal(RUST_LINT_BYPASS_RE.test(bad), true, bad);
+  }
+  assert.equal(RUST_LINT_BYPASS_RE.test("#[allow(deprecated)]"), false);
+  assert.equal(RUST_LINT_BYPASS_RE.test("#[allow(dead_code)]"), false);
+});
+
+test("hasForbiddenSqlx 与 findCrossLayerPathAttrs 封堵分组 use 与 #[path] 跨层绕过", () => {
+  for (const bad of [
+    "use {sqlx as db};",
+    "use {crate::foo, sqlx as db};",
+    "use ::{sqlx};",
+    "use {foo, {sqlx}};",
+    "use ::sqlx as db;",
+    "pub(crate) use {\n  foo,\n  sqlx,\n};",
+    "extern crate r#sqlx;",
+    "::sqlx::query(\"SELECT 1\");",
+  ]) {
+    assert.equal(hasForbiddenSqlx(bad), true, bad);
+  }
+  for (const ok of [
+    "use crate::storage::sqlx_helper;",
+    "use crate::storage::{foo, sqlx};",
+    "use crate::storage::sqlx;",
+  ]) {
+    assert.equal(hasForbiddenSqlx(ok), false, ok);
+  }
+
+  const forbid = new Set(["storage", "sessions", "gateway", "team"]);
+  assert.deepEqual(
+    [
+      ...findCrossLayerPathAttrs(
+        '#[path = "../team/mod.rs"] mod t;',
+        "crates/server/src/workspace/evil.rs",
+        forbid,
+      ),
+    ],
+    ["team"],
+  );
+  assert.deepEqual(
+    [
+      ...findCrossLayerPathAttrs(
+        '#[cfg_attr(unix, path = r#"../storage.rs"#)] mod s;',
+        "crates/server/src/workspace/evil.rs",
+        forbid,
+      ),
+    ],
+    ["storage"],
+  );
+  assert.deepEqual(
+    [
+      ...findCrossLayerPathAttrs(
+        '#[path = "../router_tests.rs"] mod tests;',
+        "crates/server/src/gateway/router/mod.rs",
+        new Set(["team"]),
+      ),
+    ],
+    [],
+  );
+});
+
+test("findInlineTestRanges 完整覆盖 #[cfg(test)] 常量泛型 { 1 } 并继续检出 sleep", () => {
+  const src = [
+    "#[cfg(test)]",
+    "fn with_const_generic<const N: usize = { 1 }>() {",
+    "    std::thread::sleep(Duration::from_millis(1));",
+    "}",
+    "#[cfg(test)]",
+    "impl<const N: usize> Foo<{ 1 + 2 }> where Foo<{ 3 }>: Send {",
+    "    fn run() { tokio::time::sleep(Duration::from_millis(2)).await; }",
+    "}",
+    "fn prod_after() {}",
+  ].join("\n");
+  const stripped = stripInlineTests(src);
+  assert.doesNotMatch(stripped, /\bwith_const_generic\b|\brun\b|\bsleep\b/);
+  assert.match(stripped, /\bfn prod_after\b/);
+  const ranges = findInlineTestRanges(src);
+  const sleepHits = ranges.flatMap(([s, e]) =>
+    findTestSleepLines(src.slice(s, e), src.slice(0, s).split("\n").length - 1),
+  );
+  assert.deepEqual(sleepHits, [3, 7]);
+});
+
+test("frontend AST 辅助函数封堵 window.WebSocket、window.console.log 与 JSX 展开 style", () => {
+  const sample = [
+    "export const a = new window.WebSocket('ws://x');",
+    "export const b = globalThis['WebSocket'];",
+    "export const c = window.console.log('x');",
+    "export const d = self.console['debug']('x');",
+    "export const E = () => <div {...{ style: { color: 'rgb(255,0,0)' } }} />;",
+    "export const F = () => <div {...({ ['style']: {} })} />;",
+  ].join("\n");
+  const sf = parseTs(ts, "Demo.tsx", sample);
+  let wsHits = 0;
+  let consoleHits = 0;
+  let styleSpreadHits = 0;
+  const visit = (node) => {
+    if (ts.isNewExpression(node) && isNamedOrGlobal(ts, node.expression, "WebSocket")) wsHits += 1;
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const prop = getAccessPropName(ts, node);
+      if (prop && ["log", "debug", "info"].includes(prop) && isNamedOrGlobal(ts, node.expression, "console")) {
+        consoleHits += 1;
+      }
+    }
+    if (ts.isJsxSpreadAttribute(node) && hasStylePropInObject(ts, node.expression)) {
+      styleSpreadHits += 1;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  assert.equal(wsHits, 1);
+  assert.equal(consoleHits, 2);
+  assert.equal(styleSpreadHits, 2);
+});
+
+test("inspectCssFile 封堵大写 PX、calc、font 简写、oklab、padding-top radius、嵌套 hover:none 与 fallback var", () => {
+  const check = (css) => {
+    const rules = [];
+    const info = inspectCssFile(css, "clients/ui/src/views/Demo.module.css", (r) => rules.push(r));
+    return { rules, bareVarRefs: [...info.bareVarRefs] };
+  };
+  assert.deepEqual(check(".a { FONT-SIZE: 14PX; }").rules, ["css-token"]);
+  assert.deepEqual(check(".a { font-size: calc(14px); }").rules, ["css-token"]);
+  assert.deepEqual(check(".a { font: bold 14px/1.4 sans-serif; }").rules, ["css-token"]);
+  assert.deepEqual(check(".a { --my-font: 14px; font-family: sans-serif; }").rules, []);
+  assert.deepEqual(check(".a { color: oklab(0.5 0.1 -0.1); }").rules, ["css-token"]);
+  assert.deepEqual(check(".a { padding-top: var(--radius-md); }").rules, ["css-token"]);
+  assert.deepEqual(check(".a { margin-inline-start: var(--radius-sm); }").rules, ["css-token"]);
+  assert.deepEqual(
+    check("@media (hover: hover) { @media (hover: none) { .a:hover { opacity: 0.5; } } }").rules,
+    ["css-touch-safe"],
+  );
+  assert.deepEqual(
+    check("@media (hover: hover) { @media (min-width: 768px) { .a:hover { opacity: 0.5; } } }").rules,
+    [],
+  );
+  assert.deepEqual(
+    check(".a { color: VAR(--miss-a, var(--miss-b)); border-color: var(--miss-c, ); }").bareVarRefs.sort(),
+    ["--miss-a", "--miss-b", "--miss-c"],
   );
 });

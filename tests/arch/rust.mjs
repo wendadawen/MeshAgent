@@ -1,4 +1,4 @@
-// Rust 词法剥离、#[cfg(...test...)] 精确区间解析与 server 跨层路径分析。
+// Rust 词法剥离与 `#[cfg(...test...)]` 精确区间解析。
 
 /** 剥离 Rust 注释（支持嵌套块注释）；`maskStrings=true` 时同步遮罩字符串/原始字符串/字符字面量。 */
 export function maskRustNonCode(src, maskStrings = true) {
@@ -298,6 +298,7 @@ export function findInlineTestRanges(src) {
           let q = p;
           let paren = 0;
           let brk = 0;
+          let angle = 0;
           let itemEnd = n;
           while (q < n) {
             const ch = code[q];
@@ -306,9 +307,17 @@ export function findInlineTestRanges(src) {
             else if (ch === "[") brk += 1;
             else if (ch === "]") brk -= 1;
             else if (paren === 0 && brk === 0) {
-              if (ch === "{") {
+              if (kind === "decl" && (ch === "-" || ch === "=") && code[q + 1] === ">") {
+                q += 2;
+                continue;
+              }
+              if (kind === "decl" && ch === "<") {
+                angle += 1;
+              } else if (kind === "decl" && ch === ">") {
+                if (angle > 0) angle -= 1;
+              } else if (ch === "{") {
                 q = skipBalanced(code, q, "{", "}");
-                if (kind === "semi") continue;
+                if (kind === "semi" || (kind === "decl" && angle > 0)) continue;
                 const after = skipWs(q);
                 if (/^else\b/.test(code.slice(after))) {
                   q = after + 4;
@@ -316,10 +325,10 @@ export function findInlineTestRanges(src) {
                 }
                 itemEnd = q;
                 break;
-              } else if (ch === ";" || (ch === "," && kind === "other")) {
+              } else if (angle === 0 && (ch === ";" || (ch === "," && kind === "other"))) {
                 itemEnd = q + 1;
                 break;
-              } else if (ch === "}") {
+              } else if (angle === 0 && ch === "}") {
                 itemEnd = q;
                 break;
               }
@@ -451,119 +460,8 @@ export function extractRustEnumVariants(src, enumName) {
   return variants;
 }
 
-function splitTopLevelCommas(body) {
-  const parts = [];
-  let start = 0;
-  let depth = 0;
-  for (let i = 0; i < body.length; i += 1) {
-    const ch = body[i];
-    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
-    else if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
-    else if (ch === "," && depth === 0) {
-      parts.push(body.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  parts.push(body.slice(start).trim());
-  return parts.filter(Boolean);
-}
-
-function collectForbiddenPathHits(expr, remainingSupers, forbid, hits) {
-  let s = expr.trim();
-  let rem = remainingSupers;
-  while (true) {
-    if (/^self\s*::/.test(s)) s = s.replace(/^self\s*::\s*/, "");
-    else if (/^super\s*::/.test(s)) {
-      s = s.replace(/^super\s*::\s*/, "");
-      rem -= 1;
-    } else break;
-  }
-  if (rem < 0) return;
-  if (s.startsWith("{")) {
-    const end = skipBalanced(s, 0, "{", "}");
-    for (const part of splitTopLevelCommas(s.slice(1, end - 1))) {
-      collectForbiddenPathHits(part, rem, forbid, hits);
-    }
-    return;
-  }
-  if (rem === 0) {
-    const seg = s.match(/^(?:r#)?([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
-    if (seg && forbid.has(seg)) hits.add(seg);
-  }
-}
-
-/** 扫描 `crate::` 与任意层级 `super::` 路径（含花括号分组与内联 mod），返回越界模块名集合。 */
-export function findCrossLayerImports(code, fileDepth, forbid) {
-  const hits = new Set();
-  const braceStack = [];
-  let inlineModDepth = 0;
-  let pendingModBrace = false;
-  for (let i = 0, n = code.length; i < n;) {
-    const ch = code[i];
-    if (ch === "{") {
-      braceStack.push(pendingModBrace);
-      if (pendingModBrace) inlineModDepth += 1;
-      pendingModBrace = false;
-      i += 1;
-    } else if (ch === "}") {
-      if (braceStack.pop()) inlineModDepth -= 1;
-      pendingModBrace = false;
-      i += 1;
-    } else if (/[A-Za-z_]/.test(ch)) {
-      const start = i;
-      while (i < n && /[A-Za-z0-9_]/.test(code[i])) i += 1;
-      const word = code.slice(start, i);
-      if (word === "mod" && code[start - 1] !== "#") {
-        let j = i;
-        while (j < n && /\s/.test(code[j])) j += 1;
-        if (code[j] === "r" && code[j + 1] === "#") j += 2;
-        const nameStart = j;
-        while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
-        while (j < n && /\s/.test(code[j])) j += 1;
-        if (j > nameStart && code[j] === "{") {
-          pendingModBrace = true;
-          i = j;
-        }
-      } else if (
-        (word === "crate" || word === "super") &&
-        !(start >= 2 && code[start - 1] === ":" && code[start - 2] === ":")
-      ) {
-        let j = i;
-        while (j < n && /\s/.test(code[j])) j += 1;
-        if (code[j] === ":" && code[j + 1] === ":") {
-          let end = j + 2;
-          while (end < n) {
-            while (end < n && /\s/.test(code[end])) end += 1;
-            if (code[end] === "{") {
-              end = skipBalanced(code, end, "{", "}");
-              break;
-            }
-            const segStart = end;
-            if (
-              code[end] === "r" &&
-              code[end + 1] === "#" &&
-              /[A-Za-z_]/.test(code[end + 2] ?? "")
-            ) {
-              end += 2;
-            }
-            while (end < n && /[A-Za-z0-9_]/.test(code[end])) end += 1;
-            if (end === segStart) break;
-            let next = end;
-            while (next < n && /\s/.test(code[next])) next += 1;
-            if (code[next] === ":" && code[next + 1] === ":") {
-              end = next + 2;
-              continue;
-            }
-            break;
-          }
-          const rem = word === "crate" ? 0 : fileDepth + inlineModDepth - 1;
-          collectForbiddenPathHits(code.slice(j + 2, end), rem, forbid, hits);
-          i = end;
-        }
-      }
-    } else {
-      i += 1;
-    }
-  }
-  return hits;
-}
+export {
+  findCrossLayerImports,
+  findCrossLayerPathAttrs,
+  hasForbiddenSqlx,
+} from "./rustLayer.mjs";
