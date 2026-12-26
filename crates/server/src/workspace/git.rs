@@ -204,20 +204,18 @@ pub(super) async fn run_git_io(
     )
     .await?;
     let ok = truncated || status.is_some_and(|s| s.success());
-    // 路径输出不可用替代字符再次寻址；正文则允许展示非 UTF-8 文本的可读部分。
-    let stdout = if args.contains(&"-z")
-        || args.contains(&"--show-toplevel")
-        || args.first() == Some(&"branch")
-    {
-        // `-z` 列表被字节上限截断时先回退至上一个 `\0` 分隔符，避免截断在多字节 UTF-8 中间报错。
-        let clean = if truncated && args.contains(&"-z") {
+    // 路径输出不可用替代字符再次寻址：`-z` 列表按记录跳过无关非 UTF-8 项以免单文件击穿全仓查询。
+    let stdout = if args.contains(&"-z") {
+        // `-z` 列表被字节上限截断时先回退至上一个 `\0` 分隔符，避免截断在多字节 UTF-8 中间。
+        let clean = if truncated {
             let end = out.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
             &out[..end]
         } else {
             &out[..]
         };
-        String::from_utf8(clean.to_vec())
-            .map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
+        decode_nul_records(clean, args)
+    } else if args.contains(&"--show-toplevel") || args.first() == Some(&"branch") {
+        String::from_utf8(out).map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
     } else {
         String::from_utf8_lossy(&out).into_owned()
     };
@@ -227,6 +225,65 @@ pub(super) async fn run_git_io(
         stdout,
         stderr: String::from_utf8_lossy(&err).into_owned(),
     })
+}
+
+/// 按 `-z` 格式边界解码 NUL 分隔输出，整条跳过含非法 UTF-8 字节的无关记录（保持 `R`/`C` 双路径配对同步）。
+fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let is_porcelain = args.contains(&"--porcelain");
+    let is_name_status = args.contains(&"--name-status");
+    let is_numstat = args.contains(&"--numstat");
+    let mut parts = bytes.split(|&b| b == 0);
+    let mut out = String::with_capacity(bytes.len());
+    let push_valid = |out: &mut String, items: &[&[u8]]| {
+        let mut strs = Vec::with_capacity(items.len());
+        for raw in items {
+            let Ok(s) = std::str::from_utf8(raw) else {
+                return;
+            };
+            strs.push(s);
+        }
+        for s in strs {
+            out.push_str(s);
+            out.push('\0');
+        }
+    };
+    while let Some(first) = parts.next() {
+        if first.is_empty() {
+            continue;
+        }
+        if is_porcelain && first.len() >= 4 && first[2] == b' ' {
+            if matches!(first[0], b'R' | b'C') || matches!(first[1], b'R' | b'C') {
+                if let Some(orig) = parts.next() {
+                    push_valid(&mut out, &[first, orig]);
+                }
+            } else {
+                push_valid(&mut out, &[first]);
+            }
+        } else if is_name_status {
+            let Some(path) = parts.next() else { break };
+            if matches!(first.first(), Some(b'R' | b'C')) {
+                let Some(new_path) = parts.next() else { break };
+                push_valid(&mut out, &[first, path, new_path]);
+            } else {
+                push_valid(&mut out, &[first, path]);
+            }
+        } else if is_numstat {
+            if first.ends_with(b"\t") {
+                let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+                    break;
+                };
+                push_valid(&mut out, &[first, old, new]);
+            } else {
+                push_valid(&mut out, &[first]);
+            }
+        } else {
+            push_valid(&mut out, &[first]);
+        }
+    }
+    out
 }
 
 pub(super) async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {

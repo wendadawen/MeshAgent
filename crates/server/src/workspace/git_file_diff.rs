@@ -1,6 +1,5 @@
 //! 工作区与历史提交单文件/全仓多模式 Diff 查询（支持未暂存、已暂存、相对 HEAD、回合提交区间与最近提交回退）。
 
-use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +19,19 @@ use crate::workspace::git_graph::{
 };
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 
-/// Git 空树对象 SHA-1：在无首次提交（unborn `HEAD`）仓库中对比工作区与索引改动。
-const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// Git 空树对象 SHA-1 / SHA-256：在无首次提交（unborn `HEAD`）仓库中对比工作区与索引改动。
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+async fn empty_tree_hash(repo_root: &Path) -> &'static str {
+    if let Ok(out) = run_git(repo_root, &["rev-parse", "--show-object-format"]).await
+        && out.ok
+        && out.stdout.trim() == "sha256"
+    {
+        return EMPTY_TREE_SHA256;
+    }
+    EMPTY_TREE_SHA1
+}
 
 #[derive(Clone, Copy)]
 enum WorktreeMode {
@@ -59,7 +69,7 @@ async fn resolve_repo_from_target_parent(
         .await
         .unwrap_or_else(|_| base_root.to_path_buf());
     let target_abs = canon_base.join(rel);
-    let mut tail_parts: Vec<&OsStr> = Vec::new();
+    let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
     if let Some(name) = target_abs.file_name() {
         tail_parts.push(name);
     }
@@ -216,13 +226,15 @@ async fn build_untracked_preview(
             .take((MAX_DIFF_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .is_err()
+            || bytes.contains(&0)
             || is_probably_binary(&bytes)
         {
             return (String::new(), false);
         }
         let text = String::from_utf8_lossy(&bytes);
+        let header_path = history::format_diff_b_path(&p);
         let mut synthetic = format!(
-            "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+            "--- /dev/null\n+++ {header_path}\n@@ -0,0 +1,{} @@\n",
             text.lines().count()
         );
         for line in text.lines() {
@@ -284,7 +296,7 @@ async fn run_worktree_diff(
         if read_head_sha(repo_root).await.is_some() {
             "HEAD"
         } else {
-            EMPTY_TREE_HASH
+            empty_tree_hash(repo_root).await
         }
     } else {
         ""
@@ -303,18 +315,20 @@ async fn run_worktree_diff(
         "--no-textconv",
     ];
     let pathspec: SingleFilePathspec;
+    let mut tainted_targets = std::collections::HashSet::new();
     if let Some(p) = repo_rel {
-        // 若文件在索引中是由敏感文件暂存改名而来（如 `git mv secrets/hub.key safe.txt`），未暂存查询同样必须拒绝泄露上下文。
-        if matches!(mode, WorktreeMode::Unstaged) {
+        // 若文件在索引中是由敏感文件暂存改名而来（如 `git mv secrets/hub.key safe.txt`），Unstaged 与 Head 同样必须拒绝泄露。
+        if matches!(mode, WorktreeMode::Unstaged | WorktreeMode::Head) {
             let staged_out = run_git(
                 repo_root,
-                &["diff", "-M", "--name-status", "-z", "--cached"],
+                &["diff", "-M", "--name-status", "-z", "--cached", "--"],
             )
             .await?;
             verify_staged_rename_safety(repo_root, data_dir, p, staged_out).await?;
         }
         let mut ns_args = vec!["diff", "-M", "--name-status", "-z"];
         ns_args.extend_from_slice(mode_args);
+        ns_args.push("--");
         let status_out = run_git(repo_root, &ns_args).await?;
         pathspec =
             resolve_worktree_pathspec_from_status(repo_root, data_dir, p, status_out).await?;
@@ -325,8 +339,18 @@ async fn run_worktree_diff(
             return Ok((String::new(), false));
         }
     } else {
+        if matches!(mode, WorktreeMode::Unstaged | WorktreeMode::Head) {
+            let staged_out = run_git(
+                repo_root,
+                &["diff", "-M", "--name-status", "-z", "--cached", "--"],
+            )
+            .await?;
+            tainted_targets =
+                history::collect_tainted_staged_targets(repo_root, data_dir, staged_out).await?;
+        }
         args.push("-M");
         args.extend_from_slice(mode_args);
+        args.push("--");
     }
 
     let out = run_git(repo_root, &args).await?;
@@ -334,7 +358,8 @@ async fn run_worktree_diff(
         return Err(WorkspaceError::Git(out.message()));
     }
     if out.truncated || !out.stdout.trim().is_empty() {
-        let (diff, truncated) = filtered_diff(repo_root, data_dir, out.stdout).await?;
+        let stripped = history::strip_tainted_diff_sections(out.stdout, &tainted_targets);
+        let (diff, truncated) = filtered_diff(repo_root, data_dir, stripped).await?;
         return Ok((diff, out.truncated || truncated));
     }
     if !matches!(mode, WorktreeMode::Staged)

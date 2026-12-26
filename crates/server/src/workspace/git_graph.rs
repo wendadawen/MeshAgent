@@ -18,6 +18,26 @@ use crate::workspace::traits::{GitGraphData, WorkspaceError};
 const MAX_COMMITS_LIMIT: u32 = 200;
 pub(super) const MAX_DIFF_BYTES: usize = 256 * 1024;
 
+/// 固定 7 行单提交记录格式（`%H/%h/%P/%at/%D/%an/%s` 均为 Git 保证单行字段，彻底消除 `\x1e`/`\x1f` 分隔符注入）。
+const GRAPH_LOG_FORMAT: &str = "--format=%H%n%h%n%P%n%at%n%D%n%an%n%s";
+
+/// 将任意合法哈希/引用严格解引用为真实 commit 对象的完整哈希（拒绝 blob/tree，剥离附注标签）。
+pub(super) async fn resolve_commit_sha(
+    repo_root: &Path,
+    rev: &str,
+) -> Result<String, WorkspaceError> {
+    let target = format!("{rev}^{{commit}}");
+    let out = run_git(repo_root, &["rev-parse", "--verify", "--quiet", &target]).await?;
+    let resolved = out.trim();
+    if resolved.is_empty()
+        || resolved.len() > 64
+        || !resolved.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(WorkspaceError::Git(format!("未找到对应的提交对象: {rev}")));
+    }
+    Ok(resolved.to_owned())
+}
+
 pub(super) fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
     let trimmed = sha.trim();
     if trimmed.is_empty()
@@ -133,7 +153,7 @@ pub(super) async fn load_git_graph(
         args.push("--fixed-strings".into());
         args.push(format!("--grep={q}"));
     }
-    args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
+    args.push(GRAPH_LOG_FORMAT.into());
     args.push("--".into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
@@ -222,20 +242,15 @@ pub(super) async fn load_git_graph(
     };
 
     let mut commits = parse_commits(&log_out);
-    // 若搜索词像哈希前缀但 `--grep` 未命中提交信息，补做一次精确前缀匹配。
+    // 若搜索词像哈希前缀但 `--grep` 未命中提交信息，限定 `^{commit}` 补做精确匹配（兼容 SHA-256 64 位哈希，拒绝 blob/tree）。
     if commits.is_empty()
         && let Some(q) = clean_search
-        && q.len() >= 4
-        && q.len() <= 40
+        && (4..=64).contains(&q.len())
         && q.chars().all(|c| c.is_ascii_hexdigit())
+        && let Ok(commit_sha) = resolve_commit_sha(&repo_root, q).await
         && let Ok(single) = run_git(
             &repo_root,
-            &[
-                "show",
-                "-s",
-                "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e",
-                q,
-            ],
+            &["show", "-s", GRAPH_LOG_FORMAT, &commit_sha, "--"],
         )
         .await
     {
@@ -265,16 +280,12 @@ pub(super) async fn load_git_graph(
 }
 
 fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
+    let lines: Vec<&str> = log_out
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let mut commits = Vec::new();
-    for rec in log_out.split('\x1e') {
-        let trimmed = rec.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = trimmed.split('\x1f').collect();
-        if fields.len() < 6 {
-            continue;
-        }
+    for fields in lines.as_chunks::<7>().0 {
         let sha = fields[0].trim().to_owned();
         if sha.is_empty() {
             continue;
@@ -284,19 +295,19 @@ fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
             .split_whitespace()
             .map(ToOwned::to_owned)
             .collect();
-        let author = fields[3].trim().to_owned();
-        let timestamp = fields[4].trim().parse::<i64>().unwrap_or(0) * 1000;
-        let message = fields[5].trim().to_owned();
-        let refs = fields
-            .get(6)
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.strip_prefix("HEAD -> ").unwrap_or(s).to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let timestamp = fields[3]
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        let refs = fields[4]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("HEAD -> ").unwrap_or(s).to_owned())
+            .collect();
+        let author = fields[5].trim().to_owned();
+        let message = fields[6].trim().to_owned();
         commits.push(GitCommitInfo {
             sha,
             short_sha,
@@ -459,6 +470,7 @@ pub(super) async fn load_commit_single_file_diff(
             "-z",
             "--format=",
             sha,
+            "--",
         ],
     )
     .await?;
@@ -481,8 +493,10 @@ pub(super) async fn load_git_commit_detail(
     let Some(repo_root) = resolve_repo_root(dir).await? else {
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
+    // 严格解引用为真实 commit（拒绝敏感 blob/tree，剥离附注标签防污染 detail.sha 与 -z 流）。
+    let commit_sha = resolve_commit_sha(&repo_root, sha).await?;
     if let Some(p) = clean_path {
-        let mut candidates = vec![p.to_owned()];
+        let mut candidates = Vec::with_capacity(2);
         if let Some((_, prefix)) = repo_relative_prefix_async(&repo_root, dir)
             .await
             .filter(|(_, s)| !s.is_empty())
@@ -492,11 +506,13 @@ pub(super) async fn load_git_commit_detail(
                 candidates.push(prefixed);
             }
         }
-        let (diff, truncated) = load_commit_single_file_diff(&repo_root, data_dir, sha, candidates)
-            .await?
-            .unwrap_or_default();
+        candidates.push(p.to_owned());
+        let (diff, truncated) =
+            load_commit_single_file_diff(&repo_root, data_dir, &commit_sha, candidates)
+                .await?
+                .unwrap_or_default();
         return Ok(GitCommitDetail {
-            sha: sha.to_owned(),
+            sha: commit_sha,
             author: String::new(),
             timestamp: 0,
             message: String::new(),
@@ -505,7 +521,7 @@ pub(super) async fn load_git_commit_detail(
             truncated,
         });
     }
-    let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
+    let meta_args = ["show", "-s", "--format=%H%n%an%n%at%n%B", &commit_sha, "--"];
     let status_args = [
         "show",
         "-m",
@@ -514,7 +530,8 @@ pub(super) async fn load_git_commit_detail(
         "--name-status",
         "-z",
         "--format=",
-        sha,
+        &commit_sha,
+        "--",
     ];
     let numstat_args = [
         "show",
@@ -524,7 +541,8 @@ pub(super) async fn load_git_commit_detail(
         "--numstat",
         "-z",
         "--format=",
-        sha,
+        &commit_sha,
+        "--",
     ];
     let (meta_res, status_res, numstat_res) = tokio::join!(
         run_git(&repo_root, &meta_args),
@@ -532,13 +550,17 @@ pub(super) async fn load_git_commit_detail(
         run_git_bounded(&repo_root, &numstat_args),
     );
     let meta_out = meta_res?;
-    let fields: Vec<&str> = meta_out.splitn(4, '\x1f').collect();
+    let fields: Vec<&str> = meta_out.splitn(4, '\n').collect();
     if fields.len() < 4 {
         return Err(WorkspaceError::Git("解析提交元信息失败".into()));
     }
     let full_sha = fields[0].trim().to_owned();
     let author = fields[1].trim().to_owned();
-    let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
+    let timestamp = fields[2]
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(0)
+        .saturating_mul(1000);
     let message = fields[3].trim().to_owned();
 
     let (status_out, status_capped) = status_res?;
