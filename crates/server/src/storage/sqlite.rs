@@ -19,6 +19,7 @@ fn fs_err(err: impl std::fmt::Display) -> StoreError {
 }
 
 mod attachments;
+mod attachments_io;
 mod codec;
 mod collab;
 mod links;

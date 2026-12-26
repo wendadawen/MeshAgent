@@ -381,3 +381,179 @@ async fn hydrate_events_reuses_page_cache_for_duplicate_blob_refs() -> TestResul
     assert_eq!(last_dup[0].data_base64, dup_b64);
     Ok(())
 }
+
+#[tokio::test]
+async fn gc_protects_live_blobs_in_partially_corrupted_events_and_ignores_text_refs() -> TestResult
+{
+    let dir = TempDir::new("att-gc-partial")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let att_dir = dir.attachments_dir();
+    let live_raw = b"live-image-in-partial-corrupt-event";
+    let live_digest = crate::util::sha256_hex(live_raw);
+    let text_only_digest = "c".repeat(64);
+    let malformed_digest = "d".repeat(64);
+    let orphan_digest = "e".repeat(64);
+
+    for (digest, bytes) in [
+        (live_digest.as_str(), live_raw.as_slice()),
+        (text_only_digest.as_str(), b"text-only-orphan"),
+        (malformed_digest.as_str(), b"malformed-json-live"),
+        (orphan_digest.as_str(), b"true-orphan"),
+    ] {
+        let p = blob_path(&att_dir, digest).unwrap();
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, bytes)?;
+    }
+
+    // 1. 非图片字段缺失/类型错误导致 Event 反序列化失败，但 images 数组仍引用 live_digest。
+    let partial_json = format!(
+        r#"{{"type":"user_message","text":12345,"images":[{{"name":"a.png","mime_type":"image/png","data_base64":"  {BLOB_REF_PREFIX}{live_digest}"}}]}}"#
+    );
+    // 2. 合法事件但仅在 text 中提及前缀，不得钉死孤儿。
+    let text_ref_json = format!(
+        r#"{{"type":"user_message","text":"see {BLOB_REF_PREFIX}{text_only_digest}","images":[]}}"#
+    );
+    // 3. 截断/非法 JSON 但含摘要引用，保守保留防止误删。
+    let broken_json =
+        format!(r#"{{"type":"user_message","images":[{BLOB_REF_PREFIX}{malformed_digest}"#);
+    for payload in [partial_json, text_ref_json, broken_json] {
+        sqlx::query(
+            "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (1, 's1', 'user_message', ?)",
+        )
+        .bind(payload)
+        .execute(&store.pool)
+        .await?;
+    }
+
+    let removed = store.prune_orphan_attachments().await?;
+    assert_eq!(removed, 2, "仅应清理 text-only 与 true-orphan");
+    assert!(blob_path(&att_dir, &live_digest).unwrap().is_file());
+    assert!(blob_path(&att_dir, &malformed_digest).unwrap().is_file());
+    assert!(!blob_path(&att_dir, &text_only_digest).unwrap().exists());
+    assert!(!blob_path(&att_dir, &orphan_digest).unwrap().exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_blob_heals_corrupted_file_and_hydrate_rejects_bad_digest() -> TestResult {
+    let dir = TempDir::new("att-sha256")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let att_dir = dir.attachments_dir();
+    let raw = [0x89, b'P', b'N', b'G', 10, 20, 30, 40, 50, 60];
+    let digest = crate::util::sha256_hex(&raw);
+    let path = blob_path(&att_dir, &digest).unwrap();
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, b"corrupted-truncated")?;
+
+    // 水合阶段必须校验 SHA-256，坏文件清空而不是透传给客户端。
+    let mut imgs = [ImageAttachment {
+        name: "bad.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("  {BLOB_REF_PREFIX}{digest}"),
+    }];
+    hydrate_slice(&att_dir, &mut imgs);
+    assert!(imgs[0].data_base64.is_empty());
+
+    // 重传同内容时 store_blob 必须发现摘要不符并原子重写自愈。
+    let (ev, b64) = user_image_event("重传自愈", "heal.png", &raw);
+    let env = store.append_event(Some("s-heal"), ev).await?;
+    assert_eq!(fs::read(&path)?, raw);
+    let loaded = store
+        .list_session_events_range("s-heal", Some(env.seq), Some(env.seq), 1)
+        .await?;
+    assert_user_image_b64(&loaded[0].event, &b64);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hardlink_blob_is_rejected_symmetrically_by_store_budget_and_hydrate() -> TestResult {
+    let dir = TempDir::new("att-hardlink")?;
+    let att_dir = dir.attachments_dir();
+    let raw = b"hardlink-sensitive-image";
+    let digest = crate::util::sha256_hex(raw);
+    let path = blob_path(&att_dir, &digest).unwrap();
+    fs::create_dir_all(path.parent().unwrap())?;
+    let victim = dir.path().join("victim.bin");
+    fs::write(&victim, raw)?;
+    fs::hard_link(&victim, &path)?;
+
+    let tracker = BlobTracker::default();
+    assert!(verify_blob_file(&att_dir, &path).is_err());
+    assert!(store_blob(&tracker, &att_dir, raw).is_err());
+    assert_eq!(
+        verified_blob_base64_len(&att_dir, &format!("{BLOB_REF_PREFIX}{digest}")),
+        Some(0)
+    );
+    let mut imgs = [ImageAttachment {
+        name: "hl.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("{BLOB_REF_PREFIX}{digest}"),
+    }];
+    hydrate_slice(&att_dir, &mut imgs);
+    assert!(imgs[0].data_base64.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn leading_whitespace_blob_ref_is_consistent_across_has_blob_and_hydrate() -> TestResult {
+    let dir = TempDir::new("att-ws-ref")?;
+    let att_dir = dir.attachments_dir();
+    let raw = b"leading-ws-image-data";
+    let digest = crate::util::sha256_hex(raw);
+    let path = blob_path(&att_dir, &digest).unwrap();
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, raw)?;
+
+    let ev = Event::UserMessage {
+        text: "ws".into(),
+        images: vec![ImageAttachment {
+            name: "ws.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: format!("  {BLOB_REF_PREFIX}{digest}"),
+        }],
+    };
+    assert!(has_blob(&ev));
+    assert_eq!(
+        verified_blob_base64_len(&att_dir, &format!("  {BLOB_REF_PREFIX}{digest}")),
+        Some(STANDARD.encode(raw).len())
+    );
+    let mut envs = vec![EventEnvelope {
+        seq: 1,
+        ts: 1,
+        session_id: Some("s1".into()),
+        event: ev,
+    }];
+    hydrate_events(Some(&att_dir), &mut envs);
+    assert_user_image_b64(&envs[0].event, &STANDARD.encode(raw));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_guard_drop_triggers_async_orphan_removal() -> TestResult {
+    let dir = TempDir::new("att-drop-cleanup")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let att_dir = dir.attachments_dir();
+    let raw = b"aborted-before-sql-commit";
+    let digest = crate::util::sha256_hex(raw);
+    let path = blob_path(&att_dir, &digest).unwrap();
+    let (ev, _) = user_image_event("abort", "abort.png", raw);
+    let mut prep = encode_event(&store, &att_dir, ev).await?;
+    assert!(path.is_file());
+    let guard = BlobCleanupGuard::new(
+        store.pool.clone(),
+        store.blob_tracker.clone(),
+        Some(att_dir),
+        std::mem::take(&mut prep.created_blobs),
+        std::mem::take(&mut prep.blob_guards),
+    );
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!path.exists());
+    Ok(())
+}

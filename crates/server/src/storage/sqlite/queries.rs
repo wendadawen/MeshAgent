@@ -5,7 +5,9 @@ use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
 use sqlx::FromRow;
 
 use super::SqliteStore;
-use super::attachments::{PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage};
+use super::attachments::{
+    BlobCleanupGuard, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
+};
 use super::codec::{
     EventRow, SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err, write_session,
 };
@@ -100,6 +102,13 @@ impl SqliteStore {
             }
         }
 
+        let cleanup = BlobCleanupGuard::new(
+            self.pool.clone(),
+            self.blob_tracker.clone(),
+            self.attachments_dir.clone(),
+            created_blobs,
+            blob_guards,
+        );
         let tx_res: Result<Vec<EventEnvelope>, StoreError> = async {
             let mut tx = self
                 .pool
@@ -137,18 +146,17 @@ impl SqliteStore {
         }
         .await;
 
-        // 事务已提交或已回滚：先释放本事务守卫，再清理无任何其他活跃守卫与已提交引用的孤儿附件。
-        drop(blob_guards);
-        if tx_res.is_err() {
-            cleanup_unreferenced_blobs(
-                &self.pool,
-                &self.blob_tracker,
-                self.attachments_dir.as_deref(),
-                &created_blobs,
-            )
-            .await;
+        // 事务已提交或已回滚：提交释放活跃守卫，回滚确定性回收孤儿附件；异步取消由 Drop 触发回收。
+        match tx_res {
+            Ok(envelopes) => {
+                cleanup.commit();
+                Ok(envelopes)
+            }
+            Err(err) => {
+                cleanup.rollback().await;
+                Err(err)
+            }
         }
-        tx_res
     }
 
     /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。

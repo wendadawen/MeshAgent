@@ -524,7 +524,7 @@ pub(super) async fn insert_prepared_event<'a>(
     })
 }
 
-/// 单条事件落盘：先在库外完成附件编码与落盘，再执行 SQL 写入；写入失败立即回收本次新建附件。
+/// 单条事件落盘：先在库外完成附件编码与落盘，再执行 SQL 写入；写入失败或异步取消时回收本次新建附件。
 pub(super) async fn write_event(
     pool: &sqlx::SqlitePool,
     tracker: &super::attachments::BlobTracker,
@@ -534,20 +534,20 @@ pub(super) async fn write_event(
 ) -> Result<EventEnvelope, StoreError> {
     let mut prepared =
         super::attachments::encode_for_storage(pool, tracker, attachments_dir, event).await?;
-    let created_blobs = std::mem::take(&mut prepared.created_blobs);
-    let blob_guards = std::mem::take(&mut prepared.blob_guards);
-    let res = insert_prepared_event(pool, session_id, prepared).await;
-    drop(blob_guards);
-    match res {
-        Ok(env) => Ok(env),
+    let cleanup = super::attachments::BlobCleanupGuard::new(
+        pool.clone(),
+        tracker.clone(),
+        attachments_dir.map(std::path::Path::to_owned),
+        std::mem::take(&mut prepared.created_blobs),
+        std::mem::take(&mut prepared.blob_guards),
+    );
+    match insert_prepared_event(pool, session_id, prepared).await {
+        Ok(env) => {
+            cleanup.commit();
+            Ok(env)
+        }
         Err(err) => {
-            super::attachments::cleanup_unreferenced_blobs(
-                pool,
-                tracker,
-                attachments_dir,
-                &created_blobs,
-            )
-            .await;
+            cleanup.rollback().await;
             Err(err)
         }
     }
