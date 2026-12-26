@@ -4,24 +4,44 @@ import type { ModelInfo, ProviderKind, Session, SessionStatus } from "../protoco
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
-export function clock(ts: number): string {
+function toValidDate(ts: number): Date | null {
+  if (!Number.isFinite(ts)) return null;
   const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** 按本地自然日计算相差天数（经 UTC 零点消除夏令时 23/25 小时偏移）。 */
+function calendarDaysAgo(d: Date, n: Date): number {
+  const utcD = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  const utcN = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
+  return Math.round((utcN - utcD) / 86_400_000);
+}
+
+export function clock(ts: number): string {
+  const d = toValidDate(ts);
+  if (!d) return "—";
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 export function fullTime(ts: number): string {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${clock(ts)}:${pad2(d.getSeconds())}`;
+  const d = toValidDate(ts);
+  if (!d) return "—";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 /** 「刚刚 / 3 分钟前 / 2 小时前 / 昨天 19:28 / 4 天前」 */
 export function relAgo(ts: number, now: number): string {
+  const d = toValidDate(ts);
+  const n = toValidDate(now);
+  if (!d || !n) return "—";
   const s = (now - ts) / 1000;
-  if (s < 45) return "刚刚";
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  if (s < 172800) return `昨天 ${clock(ts)}`;
-  return `${Math.floor(s / 86400)} 天前`;
+  if (!Number.isFinite(s) || s < 45) return "刚刚";
+  // 59m30s 起直接进位为「1 小时前」，避免输出「60 分钟前」。
+  if (s < 3570) return `${Math.max(1, Math.round(s / 60))} 分钟前`;
+  if (s < 86400) return `${Math.max(1, Math.floor(s / 3600))} 小时前`;
+  const daysAgo = calendarDaysAgo(d, n);
+  if (daysAgo === 1) return `昨天 ${clock(ts)}`;
+  return `${Math.max(2, daysAgo)} 天前`;
 }
 
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
@@ -37,38 +57,50 @@ export function sliceUtf16Safe(text: string, maxUnits: number): string {
 
 /** 计算 `relAgo(ts, now)` 下一次真正发生文案跳变所需的毫秒数，非有限时间戳返回 null，封顶 32 位定时上限。 */
 export function nextRelAgoDelayMs(ts: number, now: number): number | null {
+  const d = toValidDate(ts);
+  const n = toValidDate(now);
+  if (!d || !n) return null;
   const rawAge = now - ts;
   if (!Number.isFinite(rawAge)) return null;
+  if (rawAge >= 86_400_000) {
+    // 跨日后文案按本地自然日跳变，精确定位到下一个本地零点。
+    const nextMidnight = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1).getTime();
+    return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(50, nextMidnight - now + 50));
+  }
   let nextBoundary: number;
   if (rawAge < 45_000) {
     nextBoundary = 45_000;
-  } else if (rawAge < 3_600_000) {
+  } else if (rawAge < 3_570_000) {
     const curMin = Math.max(1, Math.round(rawAge / 60_000));
-    nextBoundary = Math.min(3_600_000, (curMin + 0.5) * 60_000);
-  } else if (rawAge < 86_400_000) {
-    nextBoundary = (Math.floor(rawAge / 3_600_000) + 1) * 3_600_000;
-  } else if (rawAge < 172_800_000) {
-    nextBoundary = 172_800_000;
+    nextBoundary = Math.min(3_570_000, (curMin + 0.5) * 60_000);
   } else {
-    nextBoundary = (Math.floor(rawAge / 86_400_000) + 1) * 86_400_000;
+    const curHour = Math.max(1, Math.floor(rawAge / 3_600_000));
+    nextBoundary = (curHour + 1) * 3_600_000;
   }
   return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(50, nextBoundary - rawAge + 50));
 }
 
 /** 侧栏行尾：「刚刚 / 3 分钟 / 2 小时 / 昨天 / 4 天 / 2 个月」 */
 export function relShort(ts: number, now: number): string {
+  const d = toValidDate(ts);
+  const n = toValidDate(now);
+  if (!d || !n) return "—";
   const s = (now - ts) / 1000;
-  if (s < 60) return "刚刚";
+  if (!Number.isFinite(s) || s < 60) return "刚刚";
   if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
   if (s < 86400) return `${Math.floor(s / 3600)} 小时`;
-  if (s < 172800) return "昨天";
-  if (s < 86400 * 30) return `${Math.floor(s / 86400)} 天`;
-  return `${Math.floor(s / 86400 / 30)} 个月`;
+  const daysAgo = calendarDaysAgo(d, n);
+  if (daysAgo === 1) return "昨天";
+  if (daysAgo < 30) return `${Math.max(2, daysAgo)} 天`;
+  return `${Math.floor(daysAgo / 30)} 个月`;
 }
 
 /** 极简紧凑相对时间：「<1m / 3m / 2h / 4d / 2mo」 */
 export function relCompact(ts: number, now: number): string {
-  const s = Math.max(0, (now - ts) / 1000);
+  if (!toValidDate(ts) || !toValidDate(now)) return "—";
+  const diff = now - ts;
+  if (!Number.isFinite(diff)) return "—";
+  const s = Math.max(0, diff / 1000);
   if (s < 60) return "<1m";
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
@@ -78,6 +110,7 @@ export function relCompact(ts: number, now: number): string {
 
 /** 计算 `relCompact(ts, now)` 下一次跳变所需毫秒数，非有限时间戳返回 null，封顶 32 位定时上限。 */
 export function nextRelCompactDelayMs(ts: number, now: number): number | null {
+  if (!toValidDate(ts) || !toValidDate(now)) return null;
   const rawAge = now - ts;
   if (!Number.isFinite(rawAge)) return null;
   let nextBoundary: number;
@@ -97,7 +130,7 @@ export function nextRelCompactDelayMs(ts: number, now: number): number | null {
 
 /** 「42 秒 / 2 分 06 秒 / 1 小时 5 分」 */
 export function duration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
+  const s = Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : 0;
   if (s < 60) return `${s} 秒`;
   const m = Math.floor(s / 60);
   if (m < 60) return `${m} 分 ${pad2(s % 60)} 秒`;
@@ -118,20 +151,26 @@ export function compactDuration(ms: number): string {
 
 /** 实时计时「2:37」 */
 export function tick(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
+  const s = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   return `${Math.floor(s / 60)}:${pad2(s % 60)}`;
 }
 
 /** 工具耗时「8.4s / 3m 12s」 */
 export function toolDuration(ms: number): string {
-  const s = ms / 1000;
-  return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  if (!Number.isFinite(ms)) return "0.0s";
+  const safeMs = Math.max(0, ms);
+  // 先按四舍五入后的十分之一秒判定阈值，杜绝 "60.0s" 与 "1m 60s"。
+  const tenths = Math.round(safeMs / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const totalSecs = Math.round(safeMs / 1000);
+  return `${Math.floor(totalSecs / 60)}m ${totalSecs % 60}s`;
 }
 
 /** 「今天 20:27 / 昨天 19:28 / 12 月 3 日 09:10」 */
 export function dayLabel(ts: number, now: number): string {
-  const d = new Date(ts);
-  const n = new Date(now);
+  const d = toValidDate(ts);
+  const n = toValidDate(now);
+  if (!d || !n) return "—";
   const y = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1);
   const same = (a: Date, b: Date) =>
     a.getFullYear() === b.getFullYear() &&
@@ -147,23 +186,30 @@ export function dayLabel(ts: number, now: number): string {
 
 /** 仅今天/昨天分隔线会在本地次日零点跳变；更早日期永不变化，返回 null 零定时器开销。 */
 export function nextDayLabelDelayMs(ts: number, now: number): number | null {
-  const n = new Date(now);
+  const d = toValidDate(ts);
+  const n = toValidDate(now);
+  if (!d || !n) return null;
   const yesterdayStart = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1).getTime();
   if (ts < yesterdayStart) return null;
   const nextMidnight = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1).getTime();
-  return Math.max(1000, nextMidnight - now + 50);
+  return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(1000, nextMidnight - now + 50));
 }
 
 /** token 数「18.4k / 1.25M」 */
 export function tokens(n: number): string {
-  if (n < 1000) return String(n);
-  return n >= 1e6 ? `${(n / 1e6).toFixed(2).replace(/\.?0+$/, "")}M` : `${(n / 1000).toFixed(1)}k`;
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  const v = Math.round(n);
+  if (v < 1000) return String(v);
+  // 先按 0.1k 舍入边界判断，避免输出 "1000.0k"。
+  if (v < 999_950) return `${(v / 1000).toFixed(1)}k`;
+  return `${(v / 1e6).toFixed(2).replace(/\.0+$|(\.\d*[1-9])0+$/, "$1")}M`;
 }
 
 /** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */
 export function formatResetIn(resetsAt: number | null, now: number): string | null {
-  if (resetsAt === null || !Number.isFinite(resetsAt)) return null;
+  if (resetsAt === null || !Number.isFinite(resetsAt) || !Number.isFinite(now)) return null;
   const diffMs = resetsAt - now;
+  if (!Number.isFinite(diffMs)) return null;
   if (diffMs <= 60_000) return "即将重置";
   const totalMins = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMins / (60 * 24));
@@ -176,19 +222,30 @@ export function formatResetIn(resetsAt: number | null, now: number): string | nu
 
 /** 上下文上限「256k / 1M」 */
 export function limit(n: number): string {
-  return n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : `${Math.round(n / 1000)}k`;
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.round(n));
+  const k = Math.round(n / 1000);
+  return k >= 1000 ? `${Math.round(n / 1e5) / 10}M` : `${k}k`;
 }
 
 export function homePath(path: string): string {
   const norm = path.replace(/\\/g, "/");
-  return norm.replace(/^\/(?:Users|home)\/[^/]+/, "~").replace(/^[A-Za-z]:\/Users\/[^/]+/, "~");
+  return norm.replace(/^\/(?:Users|home)\/[^/]+/, "~").replace(/^[A-Za-z]:\/users\/[^/]+/i, "~");
 }
 
 /** 长路径只留末尾 n 段：「…/sessions/abc/workspace」 */
 export function tailPath(path: string, n = 2): string {
-  const norm = homePath(path);
+  const raw = homePath(path);
+  if (!raw) return "";
+  const trimmed = raw.replace(/\/+$/, "");
+  const norm = trimmed
+    ? /^[A-Za-z]:$/.test(trimmed) && raw.includes("/")
+      ? `${trimmed}/`
+      : trimmed
+    : "/";
+  const count = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 2;
   const seg = norm.split("/");
-  return seg.length > n + 1 ? `…/${seg.slice(-n).join("/")}` : norm;
+  return seg.length > count + 1 ? `…/${seg.slice(-count).join("/")}` : norm;
 }
 
 export function baseName(path: string): string {
@@ -198,35 +255,61 @@ export function baseName(path: string): string {
 
 /** 构造插入聊天输入框的工作区文件引用（含可选行号范围）。 */
 export function formatFileMention(path: string, line?: number, endLine?: number): string {
-  if (!line || line <= 0) return `@${path}`;
-  if (endLine && endLine > line) return `@${path}:L${line}-L${endLine}`;
-  return `@${path}:L${line}`;
+  if (!line || !Number.isFinite(line) || line <= 0) return `@${path}`;
+  const start = Math.floor(line);
+  if (endLine && Number.isFinite(endLine) && Math.floor(endLine) > start) {
+    return `@${path}:L${start}-L${Math.floor(endLine)}`;
+  }
+  return `@${path}:L${start}`;
 }
 
-/** 比较两个语义化版本号（如 `"0.3.3"` 与 `"0.3.2"`），前者更新返回正数。 */
+/** 比较两个语义化版本号（如 `"0.3.3"` 与 `"0.3.2"`，遵循 SemVer 2.0 预发布规则），前者更新返回正数。 */
 export function compareSemver(a: string, b: string): number {
-  const parse = (raw: string) =>
-    (raw.trim().replace(/^[vV]/, "").split(/[-+]/)[0] ?? "")
-      .split(".")
-      .map((part) => Number.parseInt(part, 10) || 0);
+  const parse = (raw: string) => {
+    const noBuild = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+    const dashIdx = noBuild.indexOf("-");
+    const corePart = dashIdx === -1 ? noBuild : noBuild.slice(0, dashIdx);
+    const prePart = dashIdx === -1 ? "" : noBuild.slice(dashIdx + 1);
+    const core = corePart.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const pre = prePart ? prePart.split(".") : [];
+    return { core, pre };
+  };
   const pa = parse(a);
   const pb = parse(b);
-  const len = Math.max(pa.length, pb.length);
+  const len = Math.max(pa.core.length, pb.core.length);
   for (let i = 0; i < len; i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
     if (diff !== 0) return diff;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i += 1) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ai < bi ? -1 : 1;
   }
   return 0;
 }
 
-/** 校验并解析安全的外部 HTTP(S) URL（阻断控制字符、内嵌凭证与空主机名）。 */
+/** 校验并解析安全的外部 HTTP(S) URL（阻断控制字符、内嵌凭证与空/纯点号非法主机名）。 */
 export function parseSafeHttpUrl(raw: string): URL | null {
   const clean = raw.trim();
   if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return null;
   try {
     const u = new URL(clean);
-    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
-    return bad || !u.hostname.replace(/\.$/, "").trim() ? null : u;
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
+    const host = u.hostname.replace(/\.+$/, "").trim();
+    if (!host || host.startsWith(".") || host.includes("..")) return null;
+    return u;
   } catch {
     return null;
   }
@@ -238,38 +321,48 @@ export function formatCacheSummary(
   write: number,
   style: "long" | "short" | "step" = "short",
 ): string | null {
-  if (read <= 0 && write <= 0) return null;
+  const safeRead = Number.isFinite(read) && read > 0 ? read : 0;
+  const safeWrite = Number.isFinite(write) && write > 0 ? write : 0;
+  if (safeRead <= 0 && safeWrite <= 0) return null;
   const labels =
     style === "long"
       ? (["命中 ", "写入 "] as const)
       : style === "step"
         ? (["缓 ", "写 "] as const)
         : (["读 ", "写 "] as const);
-  if (read > 0 && write > 0) return `${labels[0]}${tokens(read)} · ${labels[1]}${tokens(write)}`;
-  if (read > 0) return style === "short" ? tokens(read) : `${labels[0]}${tokens(read)}`;
-  return `${labels[1]}${tokens(write)}`;
+  if (safeRead > 0 && safeWrite > 0) {
+    return `${labels[0]}${tokens(safeRead)} · ${labels[1]}${tokens(safeWrite)}`;
+  }
+  if (safeRead > 0) return style === "short" ? tokens(safeRead) : `${labels[0]}${tokens(safeRead)}`;
+  return `${labels[1]}${tokens(safeWrite)}`;
 }
 
 /** 「v2.4.1」：只取版本号部分。 */
 export function version(raw: string | null): string {
-  if (!raw) return "未知版本";
-  const v = raw.match(/\d+(\.\d+)+/)?.[0] ?? raw;
+  const clean = raw?.trim();
+  if (!clean) return "未知版本";
+  const v = clean.match(/\d+(\.\d+)+/)?.[0] ?? clean;
   return v.startsWith("v") ? v : `v${v}`;
 }
 
 /** 格式化文件与日志字节数（B / KB / MB）。 */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (!Number.isFinite(bytes)) return "0 B";
+  const b = Math.max(0, bytes);
+  if (b < 1024) return `${Math.round(b)} B`;
+  // 先按 0.1 KB 舍入后再判进位，避免出现 "1024.0 KB"。
+  const kb = Math.round((b / 1024) * 10) / 10;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** 内存占用「142 MB / 1.2 GB」 */
 export function memorySize(bytes: number | null): string {
-  if (bytes === null || bytes <= 0) return "—";
+  if (bytes === null || !Number.isFinite(bytes) || bytes <= 0) return "—";
   const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-  if (mb >= 1) return `${Math.round(mb)} MB`;
+  const roundedMb = Math.round(mb);
+  if (roundedMb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  if (mb >= 1) return `${roundedMb} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
@@ -294,8 +387,9 @@ export function estimateTokens(text: string): number {
 
 /** 格式化生成速率：「~58t/s」（流式估算）或「62t/s」（驱动精确上报）。 */
 export function formatTokRate(rate: number, estimated: boolean): string {
+  const safe = Number.isFinite(rate) ? Math.max(0, rate) : 0;
   const prefix = estimated ? "~" : "";
-  const num = rate >= 10 ? String(Math.round(rate)) : rate.toFixed(1);
+  const num = safe >= 9.95 ? String(Math.round(safe)) : safe.toFixed(1);
   return `${prefix}${num}t/s`;
 }
 
@@ -307,9 +401,25 @@ export function isNarrowViewport(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MEDIA_QUERY).matches);
 }
 
-/** 规范化中继地址展示与同步值：去首尾空白、剥离查询口令并收掉末尾斜杠。 */
+/** 规范化中继地址展示与同步值：去首尾空白、剥离内嵌凭证/查询口令/#fragment 并收掉末尾斜杠。 */
 export function normalizeRelayUrl(raw: string | null | undefined): string {
-  return (raw ?? "").trim().split("?")[0]?.replace(/\/+$/, "") ?? "";
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const noQueryHash = trimmed.split(/[?#]/)[0] ?? "";
+  const schemeEnd = noQueryHash.indexOf("://");
+  let cleaned = noQueryHash;
+  if (schemeEnd !== -1) {
+    const afterScheme = schemeEnd + 3;
+    const pathStart = noQueryHash.indexOf("/", afterScheme);
+    const authority =
+      pathStart === -1 ? noQueryHash.slice(afterScheme) : noQueryHash.slice(afterScheme, pathStart);
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx !== -1) {
+      const rest = pathStart === -1 ? "" : noQueryHash.slice(pathStart);
+      cleaned = `${noQueryHash.slice(0, afterScheme)}${authority.slice(atIdx + 1)}${rest}`;
+    }
+  }
+  return cleaned.replace(/\/+$/, "");
 }
 
 /** 归一化非空标识字符串，非字符串或纯空白返回 undefined。 */
@@ -342,12 +452,14 @@ export function idleCountdownText(
   if (status === "running" || status === "waiting_approval") {
     return "运行中";
   }
-  const idleMs = Math.max(0, now - lastActiveAt);
+  const rawIdle = Number.isFinite(now) && Number.isFinite(lastActiveAt) ? now - lastActiveAt : 0;
+  const idleMs = Number.isFinite(rawIdle) ? Math.max(0, rawIdle) : 0;
   const compact = style === "compact";
   const elapsed = compact ? compactDuration(idleMs) : duration(idleMs);
   const base = compact ? elapsed : `闲置 ${elapsed}`;
-  if (!idleMinutes || idleMinutes <= 0) return base;
-  const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
+  if (!idleMinutes || !Number.isFinite(idleMinutes) || idleMinutes <= 0) return base;
+  const remainRaw = idleMinutes * 60_000 - idleMs;
+  const remainMs = Number.isFinite(remainRaw) ? Math.max(0, remainRaw) : 0;
   if (remainMs === 0) return `${base} · 即将休眠`;
   return compact
     ? `${base} · ${compactDuration(remainMs)} 后休眠`

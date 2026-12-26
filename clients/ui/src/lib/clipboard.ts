@@ -2,7 +2,7 @@
 
 type NativeClipboardWriter = (text: string) => Promise<boolean | null>;
 
-/** 将纯文本写入剪贴板；支持注入原生桥实现（返回 null 时自动降级到 Web 链路）。 */
+/** 将纯文本写入剪贴板；支持注入原生桥实现（返回 null 或 false 时自动降级到 Web 链路）。 */
 export async function writeClipboardText(
   text: string,
   nativeWrite?: NativeClipboardWriter,
@@ -10,7 +10,7 @@ export async function writeClipboardText(
   if (nativeWrite) {
     try {
       const native = await nativeWrite(text);
-      if (native !== null) return native;
+      if (native === true) return true;
     } catch {
       // 原生桥异常时回退到 Web 剪贴板链路
     }

@@ -17,14 +17,15 @@ const BG_TASK_PREFIX = "[后台任务完成] ";
 const TIMER_PREFIX = "[定时唤醒] ";
 const OVERDUE_TIMER_PREFIX = "[定时唤醒·已逾期] ";
 
+// 非贪婪匹配标题，避免单行正文出现多个 task_id 时吞并真实标题并反转状态。
 const BG_TASK_HEAD_RE =
-  /^\[后台任务完成\] 「(.+)」（task_id: ([^）]+)），状态：(成功|失败)（退出码 ([^）]+)），耗时 ([^。\n]+)。/;
-const TIMER_RE = /^\[定时唤醒\] 「(.+)」（task_id: ([^）]+)）已到点：\n?([\s\S]*)$/;
+  /^\[后台任务完成\] 「(.+?)」（task_id: ([^）]+)），状态：(成功|失败)（退出码 ([^）]+)），耗时 ([^。\r\n]+)。/;
+const TIMER_RE = /^\[定时唤醒\] 「(.+?)」（task_id: ([^）]+)）已到点：(?:\r?\n)?([\s\S]*)$/;
 const OVERDUE_TIMER_RE =
-  /^\[定时唤醒·已逾期\] 「(.+)」（task_id: ([^）]+)）原定时间已过（逾期 ([^）]+)），现补发一次唤醒：\n?([\s\S]*)$/;
+  /^\[定时唤醒·已逾期\] 「(.+?)」（task_id: ([^）]+)）原定时间已过（逾期 ([^）]+)），现补发一次唤醒：(?:\r?\n)?([\s\S]*)$/;
 
-const TAIL_FENCE_PREFIX = "\n最近输出：\n```\n";
-const TAIL_FENCE_SUFFIX = "\n```";
+const TAIL_FENCE_HEAD_RE = /^\r?\n最近输出：\r?\n```[ \t]*\r?\n/;
+const EMPTY_TAIL_FENCE_RE = /^\r?\n最近输出：\r?\n```[ \t]*```[ \t]*\r?\n?$/;
 
 /** 解析后台任务与定时唤醒系统消息；普通用户消息在首字符阶段 O(1) 返回 null。 */
 export function parseSystemWakeMessage(text: string): SystemWakeMessage | null {
@@ -37,11 +38,13 @@ export function parseSystemWakeMessage(text: string): SystemWakeMessage | null {
     if (!title || !taskId || !stateText || !exitCode || !duration) return null;
     const rest = text.slice(m[0].length);
     let detail = "";
-    if (rest.startsWith(TAIL_FENCE_PREFIX)) {
-      const inner = rest.slice(TAIL_FENCE_PREFIX.length);
-      detail = inner.endsWith(TAIL_FENCE_SUFFIX)
-        ? inner.slice(0, -TAIL_FENCE_SUFFIX.length)
-        : inner;
+    const tailMatch = TAIL_FENCE_HEAD_RE.exec(rest);
+    if (tailMatch) {
+      // 兼容尾随换行、CRLF、空围栏与闭合围栏前的额外空白。
+      const inner = rest.slice(tailMatch[0].length).replace(/\s+$/, "");
+      detail = inner === "```" ? "" : inner.replace(/\r?\n```$/, "").trimEnd();
+    } else if (EMPTY_TAIL_FENCE_RE.test(rest)) {
+      detail = "";
     } else if (rest.trim()) {
       detail = rest.trim();
     }

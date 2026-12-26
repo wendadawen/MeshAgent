@@ -12,7 +12,9 @@ export function runWithConcurrency<T>(
 ): Promise<void> {
   if (items.length === 0) return Promise.resolve();
   let cursor = 0;
-  const count = Math.min(Math.max(1, limit), items.length);
+  // 非有限或非正并发度统一回退到 1，防止 NaN 使任务被静默丢弃。
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 1;
+  const count = Math.min(safeLimit, items.length);
   const loop = async () => {
     while (cursor < items.length && shouldContinue()) {
       const item = items[cursor++]!;
