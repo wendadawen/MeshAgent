@@ -67,9 +67,7 @@ describe("Batch 1: filePreviewHelpers / HtmlDoubleBuffer / VirtualCodeLines", ()
   it("BUG-872/590/591: HTML 预览拒绝 BiDi 控制符，桥接注入 CSP 且在 window 捕获点击", () => {
     expect(sanitizeLocalPreviewHref("invoice_\u202Efdp.exe")).toBeNull();
     expect(sanitizeLocalPreviewHref("docs/readme.md")).toBe("docs/readme.md");
-    expect(sanitizeExternalPreviewUrl("https://example.com/\u202Epath")).toBe(
-      "https://example.com/path",
-    );
+    expect(sanitizeExternalPreviewUrl("https://example.com/\u202Epath")).toBeNull();
     const injected = injectPreviewBridge(
       "<!doctype html><html><head></head><body>hi</body></html>",
     );

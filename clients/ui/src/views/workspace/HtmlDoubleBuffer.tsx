@@ -6,7 +6,12 @@ import { Button } from "../../components/controls";
 import { canNativeHtmlPreview } from "../../state/connection";
 import {
   clampBlockedHref,
+  clampPreviewScroll,
+  clearPendingSwapTimers,
+  createPromptThrottler,
+  extractAllowedPreviewShortcut,
   postToFrame,
+  safeClosePort,
   sanitizeExternalPreviewUrl,
   sanitizeLocalPreviewHref,
   SCROLL_RESTORE_WAIT_MS,
@@ -14,13 +19,14 @@ import {
   type BufferSlot,
   type LinkPrompt,
   type PendingSwap,
+  type PromptThrottler,
 } from "./htmlPreviewHelpers";
+import { HtmlLinkBanner, HtmlStaleBanner } from "./HtmlPreviewBanner";
 import {
   acquireHtmlPreview,
   createBlobHtmlPreview,
   type HtmlPreviewResource,
 } from "./usePreviewAssets";
-import layout from "../../components/layout.module.css";
 import styles from "./HtmlDoubleBuffer.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -53,12 +59,19 @@ export function HtmlDoubleBuffer(props: {
 
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const portsRef = useRef<[MessagePort | null, MessagePort | null]>([null, null]);
+  const initPortKeyRef = useRef<[number | null, number | null]>([null, null]);
   const slotsRef = useRef<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const activeIdxRef = useRef<0 | 1>(0);
   const seqRef = useRef(0);
   const revisionRef = useRef(0);
   const scrollRef = useRef({ x: 0, y: 0 });
   const pendingSwapRef = useRef<PendingSwap | null>(null);
+  const postSwapRafRef = useRef<number | null>(null);
+  const lastShortcutAtRef = useRef(0);
+  const throttlerRef = useRef<PromptThrottler | null>(null);
+  if (!throttlerRef.current) {
+    throttlerRef.current = createPromptThrottler((next) => setLinkPrompt(next));
+  }
   const theme = useDocumentTheme();
   const themeRef = useRef(theme);
   themeRef.current = theme;
@@ -67,16 +80,18 @@ export function HtmlDoubleBuffer(props: {
   const onOpenLocalRef = useRef(onOpenLocal);
   onOpenLocalRef.current = onOpenLocal;
 
-  const closePort = useCallback((idx: 0 | 1) => {
-    const port = portsRef.current[idx];
-    if (!port) return;
-    portsRef.current[idx] = null;
-    port.onmessage = null;
-    try {
-      port.close();
-    } catch {
-      // 已关闭端口静默忽略。
+  const cancelPostSwapRaf = useCallback(() => {
+    if (postSwapRafRef.current !== null) {
+      cancelAnimationFrame(postSwapRafRef.current);
+      postSwapRafRef.current = null;
     }
+  }, []);
+
+  const closePort = useCallback((idx: 0 | 1, resetInitKey = true) => {
+    if (resetInitKey) initPortKeyRef.current[idx] = null;
+    const port = portsRef.current[idx];
+    portsRef.current[idx] = null;
+    safeClosePort(port);
   }, []);
 
   const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
@@ -85,14 +100,9 @@ export function HtmlDoubleBuffer(props: {
   }, []);
 
   const cancelPendingTimers = useCallback(() => {
-    const p = pendingSwapRef.current;
-    if (!p) return;
-    if (p.scrollTimer !== null) clearTimeout(p.scrollTimer);
-    if (p.swapTimer !== null) clearTimeout(p.swapTimer);
-    if (p.raf1 !== null) cancelAnimationFrame(p.raf1);
-    if (p.raf2 !== null) cancelAnimationFrame(p.raf2);
-    p.scrollTimer = p.swapTimer = p.raf1 = p.raf2 = null;
-  }, []);
+    cancelPostSwapRaf();
+    clearPendingSwapTimers(pendingSwapRef.current);
+  }, [cancelPostSwapRaf]);
 
   const matchPending = (slotIdx: 0 | 1, key: number): PendingSwap | null => {
     const p = pendingSwapRef.current;
@@ -125,7 +135,9 @@ export function HtmlDoubleBuffer(props: {
         // 切屏可见后再补发一次滚动恢复，避免隐藏态首次布局前 scrollHeight 为 0 被夹零。
         const { x, y } = scrollRef.current;
         if (x > 0 || y > 0) {
-          requestAnimationFrame(() => {
+          cancelPostSwapRaf();
+          postSwapRafRef.current = requestAnimationFrame(() => {
+            postSwapRafRef.current = null;
             if (activeIdxRef.current !== slotIdx) return;
             const msg = { type: "mesh-preview-restore-scroll", x, y };
             const port = portsRef.current[slotIdx];
@@ -140,7 +152,7 @@ export function HtmlDoubleBuffer(props: {
         target.resource.release();
       }
     },
-    [cancelPendingTimers, closePort, writeSlots],
+    [cancelPendingTimers, cancelPostSwapRaf, closePort, writeSlots],
   );
 
   const scheduleTwoRafSwap = useCallback(
@@ -163,9 +175,9 @@ export function HtmlDoubleBuffer(props: {
     [finalizeSwap],
   );
 
-  // 处理来自指定槽位的桥接消息；trusted 为 true 表示消息经不可伪造的每帧 MessageChannel 到达。
+  // 处理来自指定槽位的桥接消息；sandbox="allow-scripts" 与页面同 realm，任何本地文件导航一律经宿主人工确认。
   const handleBridgeMessage = useCallback(
-    (slotIdx: 0 | 1, slotKey: number, data: Record<string, unknown>, trusted: boolean) => {
+    (slotIdx: 0 | 1, slotKey: number, data: Record<string, unknown>) => {
       const type = data.type;
       const pending = pendingSwapRef.current;
       if (
@@ -184,58 +196,64 @@ export function HtmlDoubleBuffer(props: {
       if (!activeSlot || activeSlot.key !== slotKey) return;
 
       if (type === "mesh-preview-scroll") {
-        const x = Number(data.x);
-        const y = Number(data.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          scrollRef.current = { x: Math.max(0, x), y: Math.max(0, y) };
+        const clamped = clampPreviewScroll(data.x, data.y);
+        if (clamped) {
+          cancelPostSwapRaf();
+          scrollRef.current = clamped;
         }
         return;
       }
 
-      // 隐藏保活期间绝不响应后台 iframe 的链接跳转请求，避免强制切回标签抢焦点。
+      // 隐藏保活期间绝不响应后台 iframe 的链接或快捷键请求，避免强制切回标签抢焦点。
       if (!activePropRef.current) return;
+
+      if (type === "mesh-preview-shortcut") {
+        const shortcut = extractAllowedPreviewShortcut(data);
+        const now = Date.now();
+        if (!shortcut || now - lastShortcutAtRef.current < 150) return;
+        lastShortcutAtRef.current = now;
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            ...shortcut,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        return;
+      }
 
       if (type === "mesh-preview-external-link") {
         const safeUrl = sanitizeExternalPreviewUrl(data.href);
-        if (safeUrl) {
-          setLinkPrompt({ kind: "external", url: safeUrl });
-        } else {
-          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-        }
+        throttlerRef.current?.emit(
+          safeUrl
+            ? { kind: "external", url: safeUrl }
+            : { kind: "blocked", url: clampBlockedHref(data.href) },
+        );
         return;
       }
 
       if (type === "mesh-preview-local-link") {
         const safeHref = sanitizeLocalPreviewHref(data.href);
-        if (!safeHref) {
-          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-          return;
-        }
-        // 非可信通道（未经每帧 MessageChannel）严禁静默触发宿主文件导航，一律降级为人工确认条。
-        if (!trusted) {
-          setLinkPrompt({ kind: "local", url: safeHref });
-          return;
-        }
-        if (onOpenLocalRef.current?.(safeHref)) {
-          setLinkPrompt(null);
-        } else {
-          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-        }
+        throttlerRef.current?.emit(
+          safeHref
+            ? { kind: "local", url: safeHref }
+            : { kind: "blocked", url: clampBlockedHref(data.href) },
+        );
         return;
       }
 
       if (type === "mesh-preview-blocked-link") {
-        setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+        throttlerRef.current?.emit({ kind: "blocked", url: clampBlockedHref(data.href) });
       }
     },
-    [scheduleTwoRafSwap],
+    [cancelPostSwapRaf, scheduleTwoRafSwap],
   );
 
   // 加载新版 HTML 到空闲帧，旧帧保持可见直到新帧加载、恢复滚动并绘制两帧后原子切屏。
   useEffect(() => {
     const rev = (revisionRef.current += 1);
     let disposed = false;
-    setLinkPrompt(null);
+    throttlerRef.current?.clear(true);
     setLoadError(null);
     setStaleNotice(null);
 
@@ -358,6 +376,7 @@ export function HtmlDoubleBuffer(props: {
   useEffect(() => {
     return () => {
       cancelPendingTimers();
+      throttlerRef.current?.clear(false);
       pendingSwapRef.current = null;
       closePort(0);
       closePort(1);
@@ -393,12 +412,12 @@ export function HtmlDoubleBuffer(props: {
         standbyWin &&
         event.source === standbyWin
       ) {
-        handleBridgeMessage(pending.slotIdx, pending.key, data, false);
+        handleBridgeMessage(pending.slotIdx, pending.key, data);
         return;
       }
 
       if (!activeWin || !activeSlot || event.source !== activeWin) return;
-      handleBridgeMessage(activeIdxNow, activeSlot.key, data, false);
+      handleBridgeMessage(activeIdxNow, activeSlot.key, data);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -407,7 +426,13 @@ export function HtmlDoubleBuffer(props: {
   const handleFrameLoad = (slotIdx: 0 | 1, key: number) => {
     const frame = frameRefs.current[slotIdx];
     const slot = slotsRef.current[slotIdx];
-    closePort(slotIdx);
+    // 同一 (slotIdx, key) 仅允许首次 load 签发端口，防止 iframe 内部二次跳转骗取新端口。
+    if (initPortKeyRef.current[slotIdx] === key) {
+      closePort(slotIdx, false);
+      return;
+    }
+    initPortKeyRef.current[slotIdx] = key;
+    closePort(slotIdx, false);
 
     if (frame?.contentWindow && typeof MessageChannel === "function") {
       try {
@@ -416,7 +441,7 @@ export function HtmlDoubleBuffer(props: {
         channel.port1.onmessage = (pe: MessageEvent) => {
           const data = pe.data as Record<string, unknown> | null;
           if (!data || typeof data !== "object") return;
-          handleBridgeMessage(slotIdx, key, data, true);
+          handleBridgeMessage(slotIdx, key, data);
         };
         frame.contentWindow.postMessage(
           { type: "mesh-preview-init-port", theme: themeRef.current },
@@ -424,7 +449,7 @@ export function HtmlDoubleBuffer(props: {
           [channel.port2],
         );
       } catch {
-        closePort(slotIdx);
+        closePort(slotIdx, false);
       }
     }
     postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
@@ -447,22 +472,46 @@ export function HtmlDoubleBuffer(props: {
     }
   };
 
-  const handleFrameError = (slotIdx: 0 | 1, key: number) => {
-    if (matchPending(slotIdx, key)) {
-      finalizeSwap(slotIdx, key, false, "新内容加载失败，当前仍显示上一版预览");
-      return;
+  const handleFrameError = useCallback(
+    (slotIdx: 0 | 1, key: number) => {
+      if (matchPending(slotIdx, key)) {
+        finalizeSwap(slotIdx, key, false, "新内容加载失败，当前仍显示上一版预览");
+        return;
+      }
+      const curSlots = slotsRef.current;
+      const target = curSlots[slotIdx];
+      if (activeIdxRef.current === slotIdx && target?.key === key) {
+        const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+        updated[slotIdx] = null;
+        closePort(slotIdx);
+        writeSlots(updated);
+        target.resource.release();
+        setLoadError("HTML 预览渲染失败，请刷新重试");
+      }
+    },
+    [closePort, finalizeSwap, writeSlots],
+  );
+
+  // React 不会为 iframe 绑定非冒泡原生 error 监听，必须直挂 DOM 事件以触发失败兜底。
+  const slot0Key = slots[0]?.key ?? null;
+  const slot1Key = slots[1]?.key ?? null;
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    const pairs: Array<[0 | 1, number | null]> = [
+      [0, slot0Key],
+      [1, slot1Key],
+    ];
+    for (const [idx, key] of pairs) {
+      const el = frameRefs.current[idx];
+      if (!el || key === null) continue;
+      const onError = () => handleFrameError(idx, key);
+      el.addEventListener("error", onError);
+      cleanups.push(() => el.removeEventListener("error", onError));
     }
-    const curSlots = slotsRef.current;
-    const target = curSlots[slotIdx];
-    if (activeIdxRef.current === slotIdx && target?.key === key) {
-      const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
-      updated[slotIdx] = null;
-      closePort(slotIdx);
-      writeSlots(updated);
-      target.resource.release();
-      setLoadError("HTML 预览渲染失败，请刷新重试");
-    }
-  };
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [slot0Key, slot1Key, handleFrameError]);
 
   const activeSlot = slots[activeIdx];
   const hasAnySlot = Boolean(slots[0] || slots[1]);
@@ -500,82 +549,42 @@ export function HtmlDoubleBuffer(props: {
                 isActive ? `${styles.frame} ${styles.active}` : `${styles.frame} ${styles.standby}`
               }
               onLoad={() => handleFrameLoad(idx, slot.key)}
-              onError={() => handleFrameError(idx, slot.key)}
             />
           );
         })}
       </div>
 
       {staleNotice ? (
-        <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
-          <span className={`${layout.truncateFlex} ${styles.bannerText}`}>{staleNotice}</span>
-          <div className={styles.bannerActions}>
-            <Button size="xs" variant="primary" onClick={() => setReloadNonce((n) => n + 1)}>
-              重试
-            </Button>
-            <Button size="xs" variant="ghost" onClick={() => setStaleNotice(null)}>
-              关闭
-            </Button>
-          </div>
-        </div>
+        <HtmlStaleBanner
+          notice={staleNotice}
+          onRetry={() => setReloadNonce((n) => n + 1)}
+          onDismiss={() => setStaleNotice(null)}
+        />
       ) : null}
 
       {linkPrompt ? (
-        <div
-          className={
-            linkPrompt.kind === "blocked" ? `${styles.banner} ${styles.bannerWarn}` : styles.banner
-          }
-          role="status"
-        >
-          <span className={`${layout.truncateFlex} ${styles.bannerText}`} title={linkPrompt.url}>
-            {linkPrompt.kind === "blocked"
-              ? `已阻止不安全链接：${linkPrompt.url}`
-              : linkPrompt.kind === "local"
-                ? `本地链接：${linkPrompt.url}`
-                : `外部链接：${linkPrompt.url}`}
-          </span>
-          <div className={styles.bannerActions}>
-            {linkPrompt.kind === "local" ? (
-              <Button
-                size="xs"
-                variant="primary"
-                onClick={() => {
-                  const ok = onOpenLocalRef.current?.(linkPrompt.url);
-                  if (ok) setLinkPrompt(null);
-                  else setLinkPrompt({ kind: "blocked", url: clampBlockedHref(linkPrompt.url) });
-                }}
-              >
-                打开
-              </Button>
-            ) : null}
-            {linkPrompt.kind === "external" ? (
-              <>
-                <Button
-                  size="xs"
-                  variant="primary"
-                  onClick={() => {
-                    onOpenExternal(linkPrompt.url);
-                    setLinkPrompt(null);
-                  }}
-                >
-                  打开链接
-                </Button>
-                <Button
-                  size="xs"
-                  onClick={() => {
-                    onCopyLink(linkPrompt.url);
-                    setLinkPrompt(null);
-                  }}
-                >
-                  复制
-                </Button>
-              </>
-            ) : null}
-            <Button size="xs" variant="ghost" onClick={() => setLinkPrompt(null)}>
-              关闭
-            </Button>
-          </div>
-        </div>
+        <HtmlLinkBanner
+          prompt={linkPrompt}
+          onOpenLocal={(url) => {
+            const ok = onOpenLocalRef.current?.(url);
+            if (ok) throttlerRef.current?.clear(true);
+            else {
+              throttlerRef.current?.setImmediate({
+                kind: "blocked",
+                url: clampBlockedHref(url),
+              });
+            }
+          }}
+          onOpenExternal={(url) => {
+            onOpenExternal(url);
+            throttlerRef.current?.clear(true);
+          }}
+          onCopyLink={(url) => {
+            onCopyLink(url);
+            throttlerRef.current?.clear(true);
+          }}
+          onDismiss={() => throttlerRef.current?.clear(true)}
+        />
       ) : null}
     </div>
   );

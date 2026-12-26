@@ -290,7 +290,7 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     expect(onOpenLocal).not.toHaveBeenCalled();
     expect(view.getByText(/本地链接：架构图\.html/)).toBeTruthy();
 
-    // 触发 load 建立每帧专属 MessageChannel 后，合法本地链接点击正常直达宿主路由。
+    // 触发 load 建立每帧专属 MessageChannel 后，合法本地链接同样必须经过宿主确认条，绝不静默打开。
     await act(async () => {
       fireEvent.load(frame);
     });
@@ -299,15 +299,21 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
       transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "架构图.html" });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    expect(onOpenLocal).not.toHaveBeenCalled();
+    expect(view.getByText(/本地链接：架构图\.html/)).toBeTruthy();
+
+    fireEvent.click(view.getByRole("button", { name: "打开" }));
     expect(onOpenLocal).toHaveBeenCalledWith("架构图.html");
     expect(view.queryByText(/已阻止不安全链接/)).toBeNull();
     expect(useMesh.getState().fileOpenRequest?.path).toBe("docs/架构图.html");
 
-    // 经可信通道上报越界相对链接仍弹出阻止提示
+    // 越界相对链接在确认条点击「打开」时由宿主路由拒绝并转为阻止提示
     await act(async () => {
       transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "../../etc/passwd" });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    expect(view.getByText(/本地链接：\.\.\/\.\.\/etc\/passwd/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "打开" }));
     expect(view.getByText(/已阻止不安全链接/)).toBeTruthy();
   });
 });
