@@ -70,9 +70,19 @@ impl FailureLimiter {
     pub(super) fn is_limited(&mut self, bucket: &str) -> bool {
         let now = Instant::now();
         self.prune(now);
-        self.buckets
+        let limited = self
+            .buckets
             .get(bucket)
-            .is_some_and(|entry| entry.failures.len() >= AUTH_FAIL_LIMIT)
+            .is_some_and(|entry| entry.failures.len() >= AUTH_FAIL_LIMIT);
+        if limited {
+            // 命中限流快拒时同样刷新最近活跃序号，防止攻击者轮换新桶将活跃受限桶驱逐重置。
+            self.seq = self.seq.wrapping_add(1);
+            let seq = self.seq;
+            if let Some(entry) = self.buckets.get_mut(bucket) {
+                entry.last_seen_seq = seq;
+            }
+        }
+        limited
     }
 
     pub(super) fn record(&mut self, bucket: &str) {
@@ -122,28 +132,94 @@ impl FailureLimiter {
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+fn canonical_ip(ip: IpAddr) -> String {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                // IPv6 按 /64 网段聚合限流，防止单一 /64 内轮换 /128 绕过限流并驱逐其它桶。
+                let segs = v6.segments();
+                let prefix =
+                    std::net::Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0);
+                format!("{prefix}/64")
+            }
+        }
+        IpAddr::V4(v4) => v4.to_string(),
     }
+}
+
+fn parse_ip_ignoring_scope(raw: &str) -> Option<IpAddr> {
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    // 处理带 zone/scope_id 的链路本地 IPv6（如 `[fe80::1%en0]:1234` 或 `fe80::1%en0`）。
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        let host = host.split('%').next().unwrap_or(host);
+        return host.parse::<IpAddr>().ok();
+    }
+    if let Some((host, _)) = raw.split_once('%') {
+        return host.parse::<IpAddr>().ok();
+    }
+    None
 }
 
 pub(super) fn rate_limit_bucket(peer: &str) -> String {
     let trimmed = peer.trim();
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return canonical_ip(sock.ip()).to_string();
+    if let Some(ip) = parse_ip_ignoring_scope(trimmed) {
+        return canonical_ip(ip);
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return canonical_ip(ip).to_string();
-    }
-    // 中继每次建连都会分配新的 `relay:<uuid>`，必须归一到固定中继桶防止无限换桶绕过限流。
-    if trimmed.starts_with("relay:") {
+    // 中继每次建连都会分配新的 `relay:<uuid>`，必须大小写不敏感地归一到固定中继桶。
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("relay:") {
         return "relay".to_owned();
     }
     if trimmed.is_empty() {
         "unknown".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_aggregates_to_slash64_strips_scope_and_normalizes_relay_prefix() {
+        assert_eq!(
+            rate_limit_bucket("[2001:db8:1:2::1]:1234"),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(rate_limit_bucket("2001:db8:1:2::ffff"), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_bucket("[fe80::1%en0]:4567"), "fe80::/64");
+        assert_eq!(rate_limit_bucket("fe80::2%lo0"), "fe80::/64");
+        assert_eq!(rate_limit_bucket("RELAY:abc-123"), "relay");
+        assert_eq!(rate_limit_bucket("Relay:xyz-999"), "relay");
+    }
+
+    #[test]
+    fn rate_limited_hit_refreshes_last_seen_seq_against_bucket_eviction() {
+        let mut limiter = FailureLimiter::default();
+        for _ in 0..AUTH_FAIL_LIMIT {
+            limiter.record("auth:relay");
+        }
+        assert!(limiter.is_limited("auth:relay"));
+        for i in 0..AUTH_FAIL_MAX_BUCKETS {
+            let key = format!("auth:2001:db8:{i}::/64");
+            for _ in 0..AUTH_FAIL_LIMIT {
+                limiter.record(&key);
+            }
+            // 持续命中限流快拒应刷新 auth:relay 的活跃序号。
+            assert!(limiter.is_limited("auth:relay"));
+        }
+        assert!(
+            limiter.is_limited("auth:relay"),
+            "活跃受限桶 auth:relay 不得被新 /64 桶驱逐重置"
+        );
     }
 }

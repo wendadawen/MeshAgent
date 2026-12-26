@@ -517,3 +517,27 @@ async fn pairing_rejects_control_bidi_names_tampered_pub_key_and_short_circuits_
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn redeeming_regular_code_clears_first_code_and_blocks_invisible_names() -> TestResult {
+    let (auth, _, dir) = setup().await?;
+    auth.issue_first_code("Hub", &[], None).await?;
+    let first_code = std::fs::read_to_string(dir.join(FIRST_PAIRING_FILE))?;
+    let (other_code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    let _ = auth
+        .redeem_pairing_code("127.0.0.1:1001", &other_code, "Normal")
+        .await?;
+    assert!(
+        auth.redeem_pairing_code("127.0.0.1:1002", &first_code, "Ghost")
+            .await
+            .is_err(),
+        "其它配对码核销后内存中的首次配对码必须失效"
+    );
+    for invisible in [
+        "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{00AD}", "\u{3164}",
+    ] {
+        assert!(matches!(valid_name(invisible), Err(AuthError::Invalid(_))));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

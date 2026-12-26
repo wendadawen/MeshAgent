@@ -77,11 +77,12 @@ impl Drop for DiscoveryFile {
 
 /// 仅当 `server.json` 中的 `pid` 仍属于本进程时才清理，防止旧实例误删新实例的发现文件。
 pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
+    // 必须明确读出合法 JSON 且 `pid` 与当前进程一致才删除，避免误删他进程损坏或缺失 pid 的发现文件。
     let owned = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|val| val.get("pid").and_then(serde_json::Value::as_u64))
-        .is_none_or(|recorded| recorded == u64::from(pid));
+        == Some(u64::from(pid));
     if owned {
         let _ = std::fs::remove_file(path);
     }
@@ -117,6 +118,29 @@ mod tests {
                 0o600
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_discovery_if_owned_preserves_invalid_or_pidless_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("mesh-disc-own-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not-json")?;
+        remove_discovery_if_owned(&bad, 42);
+        assert!(bad.exists(), "损坏 JSON 发现文件不得被误删");
+
+        let no_pid = dir.join("nopid.json");
+        std::fs::write(&no_pid, r#"{"node_name":"other"}"#)?;
+        remove_discovery_if_owned(&no_pid, 42);
+        assert!(no_pid.exists(), "缺 pid 发现文件不得被误删");
+
+        let own = dir.join("own.json");
+        std::fs::write(&own, r#"{"pid":42}"#)?;
+        remove_discovery_if_owned(&own, 42);
+        assert!(!own.exists(), "同 pid 发现文件应被清理");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

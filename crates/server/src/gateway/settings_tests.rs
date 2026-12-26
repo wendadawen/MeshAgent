@@ -453,3 +453,66 @@ async fn disabling_browser_mcp_immediately_revokes_cdp_proxy_tokens() -> TestRes
     proxy.shutdown_handle().notify_waiters();
     Ok(())
 }
+
+#[tokio::test]
+async fn settings_validate_names_relay_base_model_lists_and_clamp_loaded_idle() -> TestResult {
+    let store = memory_store().await?;
+    store.set_meta(IDLE_KEY, &u32::MAX.to_string()).await?;
+    let service = SettingsService::load(Arc::clone(&store), "Hub".into()).await?;
+    assert_eq!(service.get().await.idle_minutes, IDLE_MAX_MINUTES);
+
+    for bad_name in ["a\0b", "a\x1bb", "a\u{202E}b", "\u{200B}"] {
+        assert!(crate::ServerConfig::normalize_node_name(bad_name).is_err());
+    }
+
+    // 大小写 host、空查询 `?`、默认端口 `:443` 均不得误清空已存 ?token=。
+    let _ = service
+        .update(SettingsPatch {
+            relay_url: Some("wss://relay.example.com/ws?token=secret".into()),
+            ..Default::default()
+        })
+        .await?;
+    for redacted in [
+        "wss://RELAY.EXAMPLE.COM/ws",
+        "wss://relay.example.com/ws?",
+        "wss://relay.example.com:443/ws",
+    ] {
+        let updated = service
+            .update(SettingsPatch {
+                relay_url: Some(redacted.into()),
+                ..Default::default()
+            })
+            .await?
+            .settings;
+        assert_eq!(
+            updated.relay_url.as_deref(),
+            Some("wss://relay.example.com/ws?token=secret"),
+            "{redacted} 不得清空已存口令"
+        );
+    }
+
+    // hidden ∩ pinned 与控制符模型名必须被拒。
+    assert!(
+        service
+            .update(SettingsPatch {
+                hidden_models: Some(BTreeMap::from([(ProviderKind::Mock, vec!["m1".into()],)])),
+                pinned_models: Some(BTreeMap::from([(ProviderKind::Mock, vec!["m1".into()],)])),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .update(SettingsPatch {
+                delegated_models: Some(BTreeMap::from([(
+                    ProviderKind::Mock,
+                    vec!["bad\u{202E}model".into()],
+                )])),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    Ok(())
+}

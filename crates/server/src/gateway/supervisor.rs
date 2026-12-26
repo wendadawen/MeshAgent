@@ -64,18 +64,24 @@ pub(super) async fn relay_supervisor(
             }
         };
 
+        let (relay_conn_cancel_tx, relay_conn_cancel_rx) = watch::channel(false);
         let mut closed_unexpectedly = false;
         loop {
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => return,
+                _ = stop_rx.changed() => {
+                    let _ = relay_conn_cancel_tx.send(true);
+                    return;
+                }
                 res = relay_rx.changed() => {
+                    // 热改或清空 relay_url 时，立即向经由旧 WssListener 建立的所有 /bridge 连接广播取消。
+                    let _ = relay_conn_cancel_tx.send(true);
                     if res.is_err() {
                         return;
                     }
                     break;
                 }
-                open = accept_next(&listener, &state) => {
+                open = accept_next(&listener, &state, Some(&relay_conn_cancel_rx)) => {
                     if !open {
                         closed_unexpectedly = true;
                         break;
@@ -84,6 +90,7 @@ pub(super) async fn relay_supervisor(
                 }
             }
         }
+        let _ = relay_conn_cancel_tx.send(true);
         if closed_unexpectedly {
             let delay = Duration::from_secs(backoff_secs);
             backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
@@ -110,18 +117,26 @@ pub(super) async fn accept_loop(
         tokio::select! {
             biased;
             _ = shutdown.as_mut() => break,
-            open = accept_next(listener, &state) => if !open { break; },
+            open = accept_next(listener, &state, None) => if !open { break; },
         }
     }
 }
 
-/// 两种监听共用接入与退避逻辑；停机或切换中继可随时取消正在等待的重试。
-async fn accept_next(listener: &dyn Listener, state: &Arc<AppState>) -> bool {
+/// 两种监听共用接入与退避逻辑；停机或切换中继可随时取消正在等待的重试与已建连接。
+async fn accept_next(
+    listener: &dyn Listener,
+    state: &Arc<AppState>,
+    extra_cancel: Option<&watch::Receiver<bool>>,
+) -> bool {
     let mut delay = Duration::from_millis(50);
     loop {
         match listener.accept().await {
             Ok(channel) => {
-                tokio::spawn(stream::handle_connection(channel, Arc::clone(state)));
+                tokio::spawn(stream::handle_connection_with_cancel(
+                    channel,
+                    Arc::clone(state),
+                    extra_cancel.cloned(),
+                ));
                 return true;
             }
             Err(TransportError::Closed) => return false,

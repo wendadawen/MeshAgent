@@ -23,6 +23,8 @@ const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
 const MODEL_PREFS_KEY: &str = "model_prefs";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
+const MAX_MODELS_PER_PROVIDER: usize = 256;
+const MAX_MODEL_NAME_CHARS: usize = 128;
 
 impl crate::ServerConfig {
     /// 启动参数与运行时改名共用同一套名称规则。
@@ -30,6 +32,9 @@ impl crate::ServerConfig {
         let name = raw.trim();
         if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
             return Err(format!("名称需为 1–{NAME_MAX_CHARS} 个字符"));
+        }
+        if crate::gateway::auth::has_forbidden_name_char(name) {
+            return Err("名称不能包含控制字符、零宽字符或双向文本控制符".into());
         }
         Ok(name.to_owned())
     }
@@ -80,7 +85,8 @@ impl SettingsService {
         let idle_minutes = store
             .get_meta(IDLE_KEY)
             .await?
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(|value| value.min(IDLE_MAX_MINUTES))
             .unwrap_or(DEFAULT_IDLE_MINUTES);
         let delegated_models = store
             .get_meta(DELEGATED_MODELS_KEY)
@@ -172,7 +178,7 @@ impl SettingsService {
             next.idle_minutes = minutes;
         }
         if let Some(map) = patch.delegated_models {
-            next.delegated_models = clean_delegated_models(map);
+            next.delegated_models = validate_model_list_map("派工授权模型", map)?;
         }
         if let Some(raw_relay) = patch.relay_url {
             let trimmed = raw_relay.trim();
@@ -181,11 +187,11 @@ impl SettingsService {
             } else {
                 let validated = validate_relay_url(trimmed)
                     .map_err(|err| SettingsError::Invalid(err.to_string()))?;
-                // 若前端提交的是同域名的脱敏地址（未携带 ?token=），保留已存口令防止微调设置时误清空。
-                let same_base_without_token = !validated.contains('?')
+                // 若前端提交的是同域名的脱敏地址（未携带非空 ?token= 查询串），保留已存口令防止微调设置时误清空。
+                let same_base_without_token = !has_nonempty_query(&validated)
                     && prev.relay_url.as_deref().is_some_and(|old| {
-                        sanitize_relay_url_for_pairing(old)
-                            == sanitize_relay_url_for_pairing(&validated)
+                        normalize_relay_base_for_compare(old)
+                            == normalize_relay_base_for_compare(&validated)
                     });
                 if same_base_without_token {
                     prev.relay_url.clone()
@@ -255,12 +261,27 @@ pub(super) async fn sync_sessions(sessions: &SessionManager, settings: &HubSetti
     sessions.set_browser_mcp_enabled(settings.browser_mcp_enabled);
 }
 
-/// 按提交顺序发布所有设置副本，再回收需要重载的空闲驱动。
+/// 按提交顺序发布所有设置副本，再回收需要重载的空闲驱动；传入调用方 `link_id` 时在写锁内复核未撤销。
+#[cfg(test)]
 pub(crate) async fn apply(
     state: &AppState,
     patch: SettingsPatch,
 ) -> Result<HubSettings, SettingsError> {
+    apply_as(state, None, patch).await
+}
+
+/// 在 `update_lock` 写锁内复核调用方 Link 仍有效后落盘并发布设置。
+pub(crate) async fn apply_as(
+    state: &AppState,
+    caller_link_id: Option<&str>,
+    patch: SettingsPatch,
+) -> Result<HubSettings, SettingsError> {
     let publish = state.settings.update_lock.lock().await;
+    if let Some(link_id) = caller_link_id
+        && let Err(err) = state.auth.link(link_id).await
+    {
+        return Err(SettingsError::Invalid(err.to_string()));
+    }
     let renamed = patch.name.is_some();
     let UpdateOutcome {
         settings,
@@ -348,14 +369,100 @@ fn apply_visibility_patch(
         return Ok(None);
     }
     if let Some(map) = hidden_models {
-        next.hidden_models = clean_delegated_models(map);
+        next.hidden_models = validate_model_list_map("隐藏模型", map)?;
     }
     if let Some(map) = pinned_models {
-        next.pinned_models = clean_delegated_models(map);
+        next.pinned_models = validate_model_list_map("置顶模型", map)?;
+    }
+    for (provider, hidden) in &next.hidden_models {
+        if let Some(pinned) = next.pinned_models.get(provider)
+            && hidden.iter().any(|model| pinned.contains(model))
+        {
+            return Err(SettingsError::Invalid(
+                "同一模型不能同时设为隐藏和置顶".into(),
+            ));
+        }
     }
     serde_json::to_string(next)
         .map(Some)
         .map_err(|err| SettingsError::Invalid(format!("模型偏好序列化失败: {err}")))
+}
+
+fn validate_model_list_map(
+    label: &str,
+    map: BTreeMap<ProviderKind, Vec<String>>,
+) -> Result<BTreeMap<ProviderKind, Vec<String>>, SettingsError> {
+    for list in map.values() {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().count() > MAX_MODEL_NAME_CHARS {
+                return Err(SettingsError::Invalid(format!(
+                    "{label}名称长度不能超过 {MAX_MODEL_NAME_CHARS} 个字符"
+                )));
+            }
+            if crate::gateway::auth::has_forbidden_name_char(trimmed) {
+                return Err(SettingsError::Invalid(format!(
+                    "{label}名称不能包含控制字符、零宽字符或双向文本控制符"
+                )));
+            }
+        }
+    }
+    let cleaned = clean_delegated_models(map);
+    for list in cleaned.values() {
+        if list.len() > MAX_MODELS_PER_PROVIDER {
+            return Err(SettingsError::Invalid(format!(
+                "单个 Agent 的{label}不能超过 {MAX_MODELS_PER_PROVIDER} 条"
+            )));
+        }
+    }
+    Ok(cleaned)
+}
+
+fn has_nonempty_query(url: &str) -> bool {
+    let without_hash = url.split('#').next().unwrap_or(url);
+    without_hash
+        .split_once('?')
+        .is_some_and(|(_, query)| !query.is_empty())
+}
+
+/// 比较脱敏中继基址时统一大小写、空查询与默认端口（`:443` / `:80`）。
+fn normalize_relay_base_for_compare(raw: &str) -> String {
+    let sanitized = sanitize_relay_url_for_pairing(raw);
+    let Some((scheme_raw, rest)) = sanitized.split_once("://") else {
+        return sanitized.to_ascii_lowercase();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "wss" => Some("443"),
+        "ws" => Some("80"),
+        _ => None,
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let normalized_authority = if let Some(host_end) = authority.rfind(']') {
+        let host = authority[..=host_end].to_ascii_lowercase();
+        let tail = &authority[host_end + 1..];
+        match (tail.strip_prefix(':'), default_port) {
+            (Some(port), Some(def)) if port == def => host,
+            _ => format!("{host}{tail}"),
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        let host_lower = host.to_ascii_lowercase();
+        if default_port == Some(port) {
+            host_lower
+        } else {
+            format!("{host_lower}:{port}")
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    };
+    let trimmed_path = path.trim_end_matches('/');
+    format!("{scheme}://{normalized_authority}{trimmed_path}")
 }
 
 fn clean_auto_compact(

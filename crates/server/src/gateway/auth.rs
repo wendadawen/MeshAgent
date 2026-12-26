@@ -147,6 +147,10 @@ impl AuthService {
         relay_url: Option<&str>,
     ) -> Result<(), ServerError> {
         if !self.store.list_links().await.map_err(store_err)?.is_empty() {
+            self.pending
+                .lock()
+                .await
+                .retain(|item| item.expires_at != i64::MAX);
             remove_quietly(&self.first_code_path);
             return Ok(());
         }
@@ -309,6 +313,11 @@ impl AuthService {
             .1
             .insert(info.id.clone(), info.clone());
         drop(_write_guard);
+        // 已有首个 Link 落盘后，同时清除内存中永不过期的首次配对码与磁盘文件，防其继续兑出幽灵 Link。
+        self.pending
+            .lock()
+            .await
+            .retain(|item| item.expires_at != i64::MAX);
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
@@ -458,19 +467,26 @@ impl AuthService {
     }
 }
 
-fn has_forbidden_name_char(name: &str) -> bool {
+pub(crate) fn has_forbidden_name_char(name: &str) -> bool {
     name.chars().any(|ch| {
         ch.is_control()
             || matches!(
                 ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
                     | '\u{2028}'
                     | '\u{2029}'
                     | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{3164}'
                     | '\u{FEFF}'
+                    | '\u{FFA0}'
             )
     })
 }
