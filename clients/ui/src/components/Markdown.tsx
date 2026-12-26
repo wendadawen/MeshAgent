@@ -33,6 +33,7 @@ import {
   InPreCtx,
   MarkdownCtx,
   MarkdownTable,
+  rehypeHoistParagraphBlocks,
   rehypeLimitCodeHighlight,
   type HastNode,
   type MarkdownRuntime,
@@ -55,15 +56,17 @@ const BARE_SAFE_EXT_RE =
 // 复合工程后缀（如 `vite.config.ts`、`FilesTab.module.css`、`index.d.ts`），与对象属性链天然无交集。
 const BARE_COMPOUND_EXT_RE =
   /\.(?:config|conf|module|test|spec|d)\.(?:tsx?|jsx?|mjs|cjs|css|scss|json)$/i;
-// 无扩展名工作区常见根文件白名单（已剔除被扩展名规则覆盖的冗余项）。
-const BARE_KNOWN_NAMES = new Set(["Makefile", "Dockerfile", "LICENSE"]);
+// 无扩展名工作区常见根文件白名单（与 linkRouter.ts 保持一致）。
+const BARE_KNOWN_NAME_SRC =
+  "Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile";
+const BARE_KNOWN_NAMES = new Set(BARE_KNOWN_NAME_SRC.split("|"));
 // 使用歧义后缀（`.json`/`.lock`/`.html`）但高置信度属于项目根目录清单的文件名。
 const BARE_ROOT_MANIFESTS = new Set(
   "package.json package-lock.json tsconfig.json Cargo.lock yarn.lock poetry.lock uv.lock Gemfile.lock flake.lock composer.json deno.json biome.json turbo.json vercel.json tauri.conf.json index.html".split(
     " ",
   ),
 );
-const COLON_LINE_SRC = ":L?\\d+(?::\\d+|-L?\\d+)?";
+const COLON_LINE_SRC = ":L?\\d+(?::\\d+)?(?:-L?\\d+(?::\\d+)?)?";
 const LINE_SUFFIX_RE = new RegExp(`(?:${COLON_LINE_SRC}|#L?\\d+(?:-L?\\d+)?)$`, "i");
 
 function hasValidFileStem(seg: string): boolean {
@@ -103,71 +106,105 @@ export function looksLikeWorkspaceFileRef(raw: string): boolean {
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
+const HAS_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
 const SAFE_EXTERNAL_SCHEME_RE = /^(https?:|mailto:|tel:)/i;
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;[a-z0-9=+-]+)*,/i;
 const LOCAL_FILE_URI_RE = /^file:\/\/(?:localhost)?\//i;
 const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const PROTOCOL_RELATIVE_RE = /^[/\\]{2}/;
 const LOCAL_HREF_PREFIX = "file://mesh-local/";
 const LOCAL_HREF_PREFIX_RE = /^file:\/\/mesh-local\//i;
-const LOCAL_HREF_RE = new RegExp(
-  `^(?:[a-zA-Z]:[\\\\/][^\\s<>|"'?*]+|(?:Makefile|Dockerfile|LICENSE|[\\p{L}\\p{N}._-]*[\\p{L}\\p{N}_]\\.[A-Za-z0-9]+)${COLON_LINE_SRC})$`,
+const LOCAL_DATA_IMG_PREFIX = "file://mesh-data-img/";
+const LOCAL_DATA_IMG_PREFIX_RE = /^file:\/\/mesh-data-img\//i;
+const ENCODED_WIN_DRIVE_RE = /^[a-zA-Z]:(?:%5[cC]|%2[fF]|[\\/])/;
+const WINDOWS_PATH_RE = /^[a-zA-Z]:[\\/][^<>|"'?*]+$/;
+const BARE_FILE_HREF_RE = new RegExp(
+  `^(?:${BARE_KNOWN_NAME_SRC}|[^:/\\\\<>|"'?*]*[\\p{L}\\p{N}_+]\\.[A-Za-z0-9]{1,12})${COLON_LINE_SRC}$`,
   "iu",
 );
 
-function stripControlAndTrim(value: string): string {
-  return value.replace(CONTROL_CHAR_RE, "").trim();
+const stripControlAndTrim = (value: string) => value.replace(CONTROL_CHAR_RE, "").trim();
+
+function safeDecodeHref(value: string): string | null {
+  if (!value.includes("%")) return value;
+  try {
+    const decoded = decodeURIComponent(value);
+    return HAS_CONTROL_CHAR_RE.test(decoded) ? null : decoded;
+  } catch {
+    return value;
+  }
 }
 
 function isProtectedLocalHref(value: string): boolean {
-  return (
-    Boolean(value) &&
-    !UNSAFE_HREF_RE.test(value) &&
-    !SAFE_EXTERNAL_SCHEME_RE.test(value) &&
-    LOCAL_HREF_RE.test(value)
+  if (!value || UNSAFE_HREF_RE.test(value) || SAFE_EXTERNAL_SCHEME_RE.test(value)) return false;
+  const d = safeDecodeHref(value);
+  return Boolean(
+    d &&
+    !PROTOCOL_RELATIVE_RE.test(d) &&
+    !UNSAFE_HREF_RE.test(d) &&
+    !SAFE_EXTERNAL_SCHEME_RE.test(d) &&
+    (WINDOWS_PATH_RE.test(d) || BARE_FILE_HREF_RE.test(d)),
   );
+}
+
+function unwrapProtectedLocal(raw: string): string | null {
+  const local = stripControlAndTrim(raw.replace(LOCAL_HREF_PREFIX_RE, ""));
+  if (!isProtectedLocalHref(local)) return null;
+  // Windows 反斜杠被 micromark 编码为 %5C，还原后 linkRouter 才能识别盘符路径。
+  return ENCODED_WIN_DRIVE_RE.test(local) ? (safeDecodeHref(local) ?? local) : local;
 }
 
 /** 校验并还原安全链接目标：受保护本地前缀必须严格符合本地路径格式，其余外链仅放行白名单协议或无协议相对路径。 */
 export function resolveSafeHref(rawHref: string | undefined): string | null {
-  if (!rawHref) return null;
-  const raw = stripControlAndTrim(rawHref);
+  const raw = rawHref ? stripControlAndTrim(rawHref) : "";
   if (!raw) return null;
-  if (LOCAL_HREF_PREFIX_RE.test(raw)) {
-    const local = stripControlAndTrim(raw.replace(LOCAL_HREF_PREFIX_RE, ""));
-    return isProtectedLocalHref(local) ? local : null;
+  if (LOCAL_HREF_PREFIX_RE.test(raw)) return unwrapProtectedLocal(raw);
+  const decoded = safeDecodeHref(raw);
+  if (!decoded || UNSAFE_HREF_RE.test(raw) || PROTOCOL_RELATIVE_RE.test(decoded)) return null;
+  if (SAFE_EXTERNAL_SCHEME_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
+  if (isProtectedLocalHref(raw)) {
+    return ENCODED_WIN_DRIVE_RE.test(raw) ? decoded : raw;
   }
-  if (UNSAFE_HREF_RE.test(raw)) return null;
-  if (SAFE_EXTERNAL_SCHEME_RE.test(raw)) return raw;
-  if (LOCAL_HREF_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
-  if (!HAS_SCHEME_RE.test(raw) && !raw.startsWith("//")) return raw;
-  return null;
+  return HAS_SCHEME_RE.test(raw) ? null : raw;
 }
 
-/** 在 rehypeSanitize 之前为 `file.rs:120` 与 `C:/...` 本地路径临时加上合法 `file:` 前缀，避免被误判为未知协议剥离。 */
+/** 在 rehypeSanitize 之前临时保护本地路径与安全栅格 data:image/，避免被误判为未知协议剥离。 */
 function rehypeProtectLocalLinks() {
-  return (tree: HastNode) => {
-    const visit = (node: HastNode) => {
-      if (node.type === "element" && node.tagName === "a") {
-        const href = node.properties?.href;
-        if (typeof href === "string") {
-          const trimmed = stripControlAndTrim(href);
-          if (isProtectedLocalHref(trimmed)) {
-            node.properties = { ...node.properties, href: `${LOCAL_HREF_PREFIX}${trimmed}` };
-          }
-        }
+  const visit = (node: HastNode) => {
+    if (node.type === "element" && (node.tagName === "a" || node.tagName === "img")) {
+      const attr = node.tagName === "a" ? "href" : "src";
+      const val = node.properties?.[attr];
+      if (typeof val === "string") {
+        const trimmed = stripControlAndTrim(val);
+        const prefix =
+          node.tagName === "img" && SAFE_DATA_IMAGE_RE.test(trimmed)
+            ? LOCAL_DATA_IMG_PREFIX
+            : isProtectedLocalHref(trimmed)
+              ? LOCAL_HREF_PREFIX
+              : "";
+        if (prefix) node.properties = { ...node.properties, [attr]: `${prefix}${trimmed}` };
       }
-      if (Array.isArray(node.children)) {
-        for (const child of node.children) visit(child);
-      }
-    };
-    visit(tree);
+    }
+    node.children?.forEach(visit);
   };
+  return (tree: HastNode) => visit(tree);
 }
 
-/** 覆盖 react-markdown 默认 URL 清洗：保留 `file://` 本地文件链接与 `file.py:120` 行号链接，同时阻断绕过与危险协议。 */
-function safeUrlTransform(url: string): string {
+/** 覆盖 react-markdown 默认 URL 清洗：保留本地文件链接与图片安全 data:image/，同时阻断反斜杠协议相对 URL 与危险协议。 */
+function safeUrlTransform(url: string, key?: string): string {
   const cleaned = stripControlAndTrim(url);
-  if (!cleaned || UNSAFE_HREF_RE.test(cleaned)) return "";
+  const decoded = cleaned ? safeDecodeHref(cleaned) : null;
+  if (!cleaned || !decoded || PROTOCOL_RELATIVE_RE.test(decoded)) return "";
+  if (key === "src") {
+    if (LOCAL_DATA_IMG_PREFIX_RE.test(cleaned)) {
+      const dataUrl = stripControlAndTrim(cleaned.replace(LOCAL_DATA_IMG_PREFIX_RE, ""));
+      return SAFE_DATA_IMAGE_RE.test(dataUrl) ? dataUrl : "";
+    }
+    if (SAFE_DATA_IMAGE_RE.test(cleaned)) return cleaned;
+  }
+  if (UNSAFE_HREF_RE.test(cleaned)) return "";
   if (LOCAL_HREF_PREFIX_RE.test(cleaned)) {
     const local = stripControlAndTrim(cleaned.replace(LOCAL_HREF_PREFIX_RE, ""));
     return isProtectedLocalHref(local) ? `${LOCAL_HREF_PREFIX}${local}` : "";
@@ -198,9 +235,7 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
       target={isHttp && !onOpenLink ? "_blank" : undefined}
       rel={isHttp && !onOpenLink ? "noreferrer" : undefined}
       onClick={intercept}
-      onAuxClick={(e) => {
-        if (e.button === 1) intercept(e);
-      }}
+      onAuxClick={(e) => e.button === 1 && intercept(e)}
     >
       <InLinkCtx.Provider value={true}>{props.children}</InLinkCtx.Provider>
     </a>
@@ -208,26 +243,26 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
 }
 
 function SafeImage(props: { src?: string; alt?: string }) {
+  const inLink = useContext(InLinkCtx);
   const { onResolveImage, onPreviewImage } = useContext(MarkdownCtx);
-  const raw = props.src?.trim() ?? "";
-  const isDirect = /^(https?:|data:image\/)/i.test(raw);
+  const rawSrc = stripControlAndTrim(props.src ?? "");
+  const raw = LOCAL_DATA_IMG_PREFIX_RE.test(rawSrc)
+    ? stripControlAndTrim(rawSrc.replace(LOCAL_DATA_IMG_PREFIX_RE, ""))
+    : LOCAL_HREF_PREFIX_RE.test(rawSrc)
+      ? (unwrapProtectedLocal(rawSrc) ?? "")
+      : rawSrc;
+  const isDirect = /^https?:/i.test(raw) || SAFE_DATA_IMAGE_RE.test(raw);
   const [resolved, setResolved] = useState<string | null>(isDirect ? raw : null);
 
   useEffect(() => {
-    if (isDirect) {
-      setResolved(raw);
-      return;
-    }
+    if (isDirect) return setResolved(raw);
     setResolved(null);
-    if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw)) return;
+    if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw) || PROTOCOL_RELATIVE_RE.test(raw))
+      return;
     let alive = true;
     void onResolveImage(raw)
-      .then((url) => {
-        if (alive) setResolved(url);
-      })
-      .catch(() => {
-        if (alive) setResolved(null);
-      });
+      .then((url) => alive && setResolved(url))
+      .catch(() => alive && setResolved(null));
     return () => {
       alive = false;
     };
@@ -243,12 +278,13 @@ function SafeImage(props: { src?: string; alt?: string }) {
       {...(remote ? { referrerPolicy: "no-referrer" as const } : {})}
     />
   );
-  if (!onPreviewImage) return imgEl;
+  if (!onPreviewImage || inLink) return imgEl;
+  const title = props.alt ? `查看大图：${props.alt}` : "查看大图";
   return (
     <button
       type="button"
       className={styles.imgBtn}
-      title={props.alt ? `查看大图：${props.alt}` : "查看大图"}
+      title={title}
       onClick={() => onPreviewImage(resolved)}
     >
       {imgEl}
@@ -260,19 +296,18 @@ function InlineCode(props: { className?: string; children?: ReactNode }) {
   const inPre = useContext(InPreCtx);
   const inLink = useContext(InLinkCtx);
   const { onOpenLink } = useContext(MarkdownCtx);
-  if (inPre || inLink || !onOpenLink || props.className) {
+  const raw =
+    !inPre && !inLink && onOpenLink && !props.className && typeof props.children === "string"
+      ? props.children.trim()
+      : "";
+  if (!raw || !looksLikeWorkspaceFileRef(raw))
     return <code className={props.className}>{props.children}</code>;
-  }
-  const raw = typeof props.children === "string" ? props.children.trim() : "";
-  if (!raw || !looksLikeWorkspaceFileRef(raw)) {
-    return <code>{props.children}</code>;
-  }
   return (
     <button
       type="button"
       className={styles.codeLink}
       title={`打开 ${raw}`}
-      onClick={() => onOpenLink(raw)}
+      onClick={() => onOpenLink?.(raw)}
     >
       <code>{raw}</code>
     </button>
@@ -339,8 +374,9 @@ function getRemarkPlugins(hasStar: boolean, hasMath: boolean): Options["remarkPl
   let plugins = REMARK_CACHE.get(key);
   if (!plugins) {
     plugins = [];
-    if (hasStar) plugins.push(remarkCjkEmphasis);
+    // remarkCjkEmphasis 使用 add: "before"，须置于 REMARK_GFM 之后才能抢先接管 `~~`。
     plugins.push(REMARK_GFM);
+    if (hasStar) plugins.push(remarkCjkEmphasis);
     if (hasMath) {
       plugins.push(remarkMath);
       plugins.push(remarkSafeMath);
@@ -360,7 +396,12 @@ function getRehypePlugins(
   if (!plugins) {
     plugins = [];
     if (hasHtml) {
-      plugins.push(rehypeRaw, rehypeProtectLocalLinks, REHYPE_SANITIZE_PLUGIN);
+      plugins.push(
+        rehypeRaw,
+        rehypeProtectLocalLinks,
+        REHYPE_SANITIZE_PLUGIN,
+        rehypeHoistParagraphBlocks,
+      );
     }
     if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
     if (needHighlight) {
@@ -420,7 +461,7 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
 }) {
   const { source, light = false, allowCache = true } = props;
   const { remarkPlugins, rehypePlugins, cacheable } = useMemo(() => {
-    const hasStar = source.includes("*");
+    const hasStar = source.includes("*") || source.includes("~~");
     const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
     const hasHtml = source.includes("<");
     const hasFence = source.includes("```") || source.includes("~~~");
@@ -518,6 +559,23 @@ export const Markdown = memo(function Markdown(props: {
     e.clipboardData.setData("text/plain", latex);
     e.preventDefault();
   }, []);
+  const renderedBlocks =
+    blocks && blocks.length > 1 ? (
+      blocks.map((block, idx) => (
+        <MarkdownBlock
+          key={idx}
+          source={block}
+          light={streaming && idx === blocks.length - 1}
+          allowCache={allowCache}
+        />
+      ))
+    ) : (
+      <MarkdownBlock
+        source={blocks ? (blocks[0] ?? "") : fullSource}
+        light={streaming}
+        allowCache={allowCache}
+      />
+    );
 
   return (
     <MarkdownCtx.Provider value={runtime}>
@@ -526,22 +584,7 @@ export const Markdown = memo(function Markdown(props: {
         className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}
         onCopy={onCopySelection}
       >
-        {blocks && blocks.length > 1 ? (
-          blocks.map((block, idx) => (
-            <MarkdownBlock
-              key={idx}
-              source={block}
-              light={streaming && idx === blocks.length - 1}
-              allowCache={allowCache}
-            />
-          ))
-        ) : (
-          <MarkdownBlock
-            source={blocks ? (blocks[0] ?? "") : fullSource}
-            light={streaming}
-            allowCache={allowCache}
-          />
-        )}
+        {renderedBlocks}
       </div>
     </MarkdownCtx.Provider>
   );

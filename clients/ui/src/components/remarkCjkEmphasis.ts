@@ -24,6 +24,7 @@ interface MicromarkConstruct {
     this: MicromarkContext,
     effects: MicromarkEffects,
     ok: MicromarkState,
+    nok?: MicromarkState,
   ) => MicromarkState;
   resolveAll?: (events: MicromarkEvent[], context: MicromarkContext) => MicromarkEvent[];
 }
@@ -38,6 +39,7 @@ type MicromarkState = (code: number | null) => MicromarkState | undefined;
 
 interface MicromarkContext {
   previous: number | null;
+  events?: MicromarkEvent[];
   parser: {
     constructs: {
       attentionMarkers: { null: number[] };
@@ -60,6 +62,7 @@ interface RemarkProcessorLike {
 
 const ASTERISK = 42;
 const UNDERSCORE = 95;
+const TILDE = 126;
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const UNICODE_PUNCT_RE = /[\p{P}\p{S}]/u;
 
@@ -172,13 +175,57 @@ const cjkAsteriskAttention: MicromarkConstruct = {
   },
 };
 
-const cjkAttentionExtension: MicromarkExtension = {
-  text: {
-    [ASTERISK]: cjkAsteriskAttention,
+const cjkTildeStrikethrough: MicromarkConstruct = {
+  name: "cjkStrikethrough",
+  add: "before",
+  tokenize(effects, ok, nok) {
+    const previous = this.previous;
+    const events = this.events ?? [];
+    const before = classify(previous);
+    let size = 0;
+
+    const more: MicromarkState = (code) => {
+      if (code === TILDE) {
+        if (size >= 2) return nok ? nok(code) : ok(code);
+        effects.consume(code);
+        size += 1;
+        return more;
+      }
+      if (size !== 2) return nok ? nok(code) : ok(code);
+      const token = effects.exit("strikethroughSequenceTemporary");
+      const after = classify(code);
+      const cjkOpenBoost = after === 2 && (isCjkIdeograph(previous) || isCjkPunct(code));
+      const cjkCloseBoost = before === 2 && (isCjkIdeograph(code) || isCjkPunct(previous));
+      token._open = after === 0 || (after === 2 && before !== 0) || cjkOpenBoost;
+      token._close = before === 0 || (before === 2 && after !== 0) || cjkCloseBoost;
+      return ok(code);
+    };
+
+    return (code) => {
+      const lastType = events[events.length - 1]?.[1].type;
+      if (previous === TILDE && lastType !== "characterEscape") {
+        return nok ? nok(code) : ok(code);
+      }
+      effects.enter("strikethroughSequenceTemporary");
+      return more(code);
+    };
+  },
+  resolveAll(events, context) {
+    const builtin = context.parser.constructs.insideSpan.null.find(
+      (item) => item.name === "strikethrough" && typeof item.resolveAll === "function",
+    );
+    return builtin?.resolveAll ? builtin.resolveAll(events, context) : events;
   },
 };
 
-/** 挂载到 `remarkPlugins`，解决中文与全角标点紧邻 `**`/`*` 时的加粗/斜体错配问题。 */
+const cjkAttentionExtension: MicromarkExtension = {
+  text: {
+    [ASTERISK]: cjkAsteriskAttention,
+    [TILDE]: cjkTildeStrikethrough,
+  },
+};
+
+/** 挂载到 `remarkPlugins`，解决中文与全角标点紧邻 `**`/`*`/`~~` 时的加粗/斜体/删除线错配问题。 */
 export function remarkCjkEmphasis(this: RemarkProcessorLike): void {
   const data = this.data() as RemarkDataBucket;
   const list = (data.micromarkExtensions ??= []);

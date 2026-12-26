@@ -21,7 +21,7 @@ export interface HastNode {
   type: string;
   value?: string;
   tagName?: string;
-  properties?: { className?: unknown; href?: unknown };
+  properties?: { className?: unknown; href?: unknown; src?: unknown };
   children?: HastNode[];
 }
 
@@ -69,6 +69,41 @@ function exceedsHighlightBudget(node: HastNode): boolean {
     return false;
   };
   return walk(node);
+}
+
+const P_BLOCK_TAGS = new Set(["table", "pre", "div", "blockquote", "ul", "ol", "details", "hr"]);
+
+/** 将 `<math><mtext><table>` 等清洗后遗留在 `<p>` 内的块级子元素拆出，避免 React DOM 嵌套报错。 */
+export function rehypeHoistParagraphBlocks() {
+  const isBlock = (n: HastNode) =>
+    n.type === "element" && Boolean(n.tagName && P_BLOCK_TAGS.has(n.tagName));
+  const splitParent = (parent: HastNode) => {
+    if (!Array.isArray(parent.children)) return;
+    const next: HastNode[] = [];
+    for (const child of parent.children) {
+      if (child.type === "element" && child.tagName === "p" && child.children?.some(isBlock)) {
+        let buf: HastNode[] = [];
+        const flush = () => {
+          if (buf.some((n) => n.type !== "text" || Boolean((n.value ?? "").trim()))) {
+            next.push({ ...child, children: buf });
+          }
+          buf = [];
+        };
+        for (const c of child.children) {
+          if (isBlock(c)) {
+            flush();
+            next.push(c);
+          } else buf.push(c);
+        }
+        flush();
+      } else {
+        splitParent(child);
+        next.push(child);
+      }
+    }
+    parent.children = next;
+  };
+  return (tree: HastNode) => splitParent(tree);
 }
 
 /** 对超大代码块或巨型压缩单行（如压缩 JSON）打上 `no-highlight`，避免同步语法高亮阻塞主线程。 */
@@ -165,11 +200,12 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
 
   return (
     <div className={layout.codeSurface}>
-      <div className={styles.cbHead}>
+      <div className={styles.cbHead} data-copy-ignore="">
         {showLang ? <span className={styles.cbLang}>{lang}</span> : null}
         <div className={styles.cbActions}>
           <button
             type="button"
+            data-copy-ignore=""
             className={wrap ? `${styles.cbAct} ${styles.cbActOn}` : styles.cbAct}
             aria-pressed={wrap}
             title={wrap ? "取消自动换行" : "自动换行"}
@@ -180,6 +216,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
           </button>
           <button
             type="button"
+            data-copy-ignore=""
             className={copied ? `${styles.cbAct} ${styles.cbDone}` : styles.cbAct}
             onClick={onClickCopy}
           >
