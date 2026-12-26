@@ -5,6 +5,17 @@ import { useDocumentTheme } from "../../components/asyncHooks";
 import { Button } from "../../components/controls";
 import { canNativeHtmlPreview } from "../../state/connection";
 import {
+  clampBlockedHref,
+  postToFrame,
+  sanitizeExternalPreviewUrl,
+  sanitizeLocalPreviewHref,
+  SCROLL_RESTORE_WAIT_MS,
+  SWAP_TIMEOUT_MS,
+  type BufferSlot,
+  type LinkPrompt,
+  type PendingSwap,
+} from "./htmlPreviewHelpers";
+import {
   acquireHtmlPreview,
   createBlobHtmlPreview,
   type HtmlPreviewResource,
@@ -13,90 +24,26 @@ import layout from "../../components/layout.module.css";
 import styles from "./HtmlDoubleBuffer.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-interface BufferSlot {
-  key: number;
-  resource: HtmlPreviewResource;
-}
-
-interface LinkPrompt {
-  kind: "external" | "blocked";
-  url: string;
-}
-
-interface PendingSwap {
-  slotIdx: 0 | 1;
-  key: number;
-  loaded: boolean;
-  swapped: boolean;
-  scrollTimer: ReturnType<typeof setTimeout> | null;
-  swapTimer: ReturnType<typeof setTimeout> | null;
-  raf1: number | null;
-  raf2: number | null;
-}
-
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
-const MAX_PREVIEW_HREF_LEN = 2048;
-const MAX_BLOCKED_HREF_LEN = 512;
-const SWAP_TIMEOUT_MS = 5000;
-const SCROLL_RESTORE_WAIT_MS = 120;
-
-/** 仅放行显式 `http:` / `https:` 无凭据绝对外链，彻底拒绝凭据钓鱼链接、`javascript:`、`vbscript:`、`data:`、`blob:` 与超长/畸形输入。 */
-export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const cleaned = raw.replace(CONTROL_CHAR_RE, "").trim();
-  if (!cleaned || cleaned.length > MAX_PREVIEW_HREF_LEN) return null;
-  try {
-    const parsed = new URL(cleaned);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (parsed.username || parsed.password || !parsed.hostname.replace(/\.$/, "").trim()) {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
-
-/** 仅放行无协议、非绝对路径、非控制字符且长度受限的相对本地链接候选，最终边界由宿主路径路由复核。 */
-export function sanitizeLocalPreviewHref(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const cleaned = raw.replace(CONTROL_CHAR_RE, "").trim();
-  if (
-    !cleaned ||
-    cleaned.length > MAX_PREVIEW_HREF_LEN ||
-    cleaned.startsWith("#") ||
-    /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[/\\~])/.test(cleaned)
-  ) {
-    return null;
-  }
-  return cleaned;
-}
-
-function clampBlockedHref(raw: unknown): string {
-  const cleaned = String(raw ?? "")
-    .replace(CONTROL_CHAR_RE, "")
-    .trim();
-  return cleaned.length > MAX_BLOCKED_HREF_LEN
-    ? `${cleaned.slice(0, MAX_BLOCKED_HREF_LEN)}…`
-    : cleaned;
-}
-
-function postToFrame(frame: HTMLIFrameElement | null, message: Record<string, unknown>) {
-  try {
-    frame?.contentWindow?.postMessage(message, "*");
-  } catch {
-    // 沙箱帧卸载或受限时静默忽略。
-  }
-}
+export { sanitizeExternalPreviewUrl, sanitizeLocalPreviewHref };
 
 export function HtmlDoubleBuffer(props: {
   title: string;
   html: string;
+  active?: boolean;
+  refreshTick?: number;
   onOpenExternal: (url: string) => void;
   onCopyLink: (url: string) => void;
   onOpenLocal?: (href: string) => boolean;
 }) {
-  const { title, html, onOpenExternal, onCopyLink, onOpenLocal } = props;
+  const {
+    title,
+    html,
+    active = true,
+    refreshTick = 0,
+    onOpenExternal,
+    onCopyLink,
+    onOpenLocal,
+  } = props;
   const [slots, setSlots] = useState<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const [activeIdx, setActiveIdx] = useState<0 | 1>(0);
   const [linkPrompt, setLinkPrompt] = useState<LinkPrompt | null>(null);
@@ -105,6 +52,7 @@ export function HtmlDoubleBuffer(props: {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
+  const portsRef = useRef<[MessagePort | null, MessagePort | null]>([null, null]);
   const slotsRef = useRef<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const activeIdxRef = useRef<0 | 1>(0);
   const seqRef = useRef(0);
@@ -114,8 +62,22 @@ export function HtmlDoubleBuffer(props: {
   const theme = useDocumentTheme();
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const activePropRef = useRef(active);
+  activePropRef.current = active;
   const onOpenLocalRef = useRef(onOpenLocal);
   onOpenLocalRef.current = onOpenLocal;
+
+  const closePort = useCallback((idx: 0 | 1) => {
+    const port = portsRef.current[idx];
+    if (!port) return;
+    portsRef.current[idx] = null;
+    port.onmessage = null;
+    try {
+      port.close();
+    } catch {
+      // 已关闭端口静默忽略。
+    }
+  }, []);
 
   const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
     slotsRef.current = next;
@@ -157,15 +119,28 @@ export function HtmlDoubleBuffer(props: {
         activeIdxRef.current = slotIdx;
         setActiveIdx(slotIdx);
         setLoadError(null);
+        closePort(oldIdx);
         writeSlots(updated);
         oldSlot?.resource.release();
+        // 切屏可见后再补发一次滚动恢复，避免隐藏态首次布局前 scrollHeight 为 0 被夹零。
+        const { x, y } = scrollRef.current;
+        if (x > 0 || y > 0) {
+          requestAnimationFrame(() => {
+            if (activeIdxRef.current !== slotIdx) return;
+            const msg = { type: "mesh-preview-restore-scroll", x, y };
+            const port = portsRef.current[slotIdx];
+            if (port) port.postMessage(msg);
+            else postToFrame(frameRefs.current[slotIdx], msg);
+          });
+        }
       } else {
         updated[slotIdx] = null;
+        closePort(slotIdx);
         writeSlots(updated);
         target.resource.release();
       }
     },
-    [cancelPendingTimers, writeSlots],
+    [cancelPendingTimers, closePort, writeSlots],
   );
 
   const scheduleTwoRafSwap = useCallback(
@@ -188,6 +163,74 @@ export function HtmlDoubleBuffer(props: {
     [finalizeSwap],
   );
 
+  // 处理来自指定槽位的桥接消息；trusted 为 true 表示消息经不可伪造的每帧 MessageChannel 到达。
+  const handleBridgeMessage = useCallback(
+    (slotIdx: 0 | 1, slotKey: number, data: Record<string, unknown>, trusted: boolean) => {
+      const type = data.type;
+      const pending = pendingSwapRef.current;
+      if (
+        type === "mesh-preview-scroll-restored" &&
+        pending &&
+        pending.loaded &&
+        pending.slotIdx === slotIdx &&
+        pending.key === slotKey
+      ) {
+        scheduleTwoRafSwap(pending.slotIdx, pending.key);
+        return;
+      }
+
+      if (activeIdxRef.current !== slotIdx) return;
+      const activeSlot = slotsRef.current[slotIdx];
+      if (!activeSlot || activeSlot.key !== slotKey) return;
+
+      if (type === "mesh-preview-scroll") {
+        const x = Number(data.x);
+        const y = Number(data.y);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          scrollRef.current = { x: Math.max(0, x), y: Math.max(0, y) };
+        }
+        return;
+      }
+
+      // 隐藏保活期间绝不响应后台 iframe 的链接跳转请求，避免强制切回标签抢焦点。
+      if (!activePropRef.current) return;
+
+      if (type === "mesh-preview-external-link") {
+        const safeUrl = sanitizeExternalPreviewUrl(data.href);
+        if (safeUrl) {
+          setLinkPrompt({ kind: "external", url: safeUrl });
+        } else {
+          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+        }
+        return;
+      }
+
+      if (type === "mesh-preview-local-link") {
+        const safeHref = sanitizeLocalPreviewHref(data.href);
+        if (!safeHref) {
+          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+          return;
+        }
+        // 非可信通道（未经每帧 MessageChannel）严禁静默触发宿主文件导航，一律降级为人工确认条。
+        if (!trusted) {
+          setLinkPrompt({ kind: "local", url: safeHref });
+          return;
+        }
+        if (onOpenLocalRef.current?.(safeHref)) {
+          setLinkPrompt(null);
+        } else {
+          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+        }
+        return;
+      }
+
+      if (type === "mesh-preview-blocked-link") {
+        setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+      }
+    },
+    [scheduleTwoRafSwap],
+  );
+
   // 加载新版 HTML 到空闲帧，旧帧保持可见直到新帧加载、恢复滚动并绘制两帧后原子切屏。
   useEffect(() => {
     const rev = (revisionRef.current += 1);
@@ -195,6 +238,22 @@ export function HtmlDoubleBuffer(props: {
     setLinkPrompt(null);
     setLoadError(null);
     setStaleNotice(null);
+
+    const dropStaleStandby = () => {
+      const pending = pendingSwapRef.current;
+      cancelPendingTimers();
+      pendingSwapRef.current = null;
+      if (!pending) return;
+      const curSlots = slotsRef.current;
+      const stale = curSlots[pending.slotIdx];
+      if (stale && stale.key === pending.key && pending.slotIdx !== activeIdxRef.current) {
+        const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
+        next[pending.slotIdx] = null;
+        closePort(pending.slotIdx);
+        writeSlots(next);
+        stale.resource.release();
+      }
+    };
 
     const handleAcquireFailure = () => {
       if (disposed || revisionRef.current !== rev) return;
@@ -209,6 +268,7 @@ export function HtmlDoubleBuffer(props: {
       if (staleStandby) {
         const next: [BufferSlot | null, BufferSlot | null] = [...curSlots];
         next[standbyIdx] = null;
+        closePort(standbyIdx);
         writeSlots(next);
         staleStandby.resource.release();
       }
@@ -225,7 +285,9 @@ export function HtmlDoubleBuffer(props: {
       const curActive = activeIdxRef.current;
 
       if (!curSlots[curActive]) {
-        const leftover = curSlots[curActive === 0 ? 1 : 0];
+        const leftoverIdx: 0 | 1 = curActive === 0 ? 1 : 0;
+        const leftover = curSlots[leftoverIdx];
+        closePort(leftoverIdx);
         const next: [BufferSlot | null, BufferSlot | null] = [{ key, resource }, null];
         activeIdxRef.current = 0;
         setActiveIdx(0);
@@ -237,6 +299,7 @@ export function HtmlDoubleBuffer(props: {
       const standbyIdx: 0 | 1 = curActive === 0 ? 1 : 0;
       const superseded = curSlots[standbyIdx];
       cancelPendingTimers();
+      closePort(standbyIdx);
       pendingSwapRef.current = {
         slotIdx: standbyIdx,
         key,
@@ -269,8 +332,7 @@ export function HtmlDoubleBuffer(props: {
       else handleAcquireFailure();
       return () => {
         disposed = true;
-        cancelPendingTimers();
-        pendingSwapRef.current = null;
+        dropStaleStandby();
       };
     }
 
@@ -288,22 +350,23 @@ export function HtmlDoubleBuffer(props: {
 
     return () => {
       disposed = true;
-      cancelPendingTimers();
-      pendingSwapRef.current = null;
+      dropStaleStandby();
     };
-  }, [html, reloadNonce, cancelPendingTimers, finalizeSwap, writeSlots]);
+  }, [html, refreshTick, reloadNonce, cancelPendingTimers, closePort, finalizeSwap, writeSlots]);
 
-  // 组件卸载时取消定时器并立即释放全部前后台预览句柄。
+  // 组件卸载时取消定时器并立即释放全部前后台预览句柄与 MessagePort。
   useEffect(() => {
     return () => {
       cancelPendingTimers();
       pendingSwapRef.current = null;
+      closePort(0);
+      closePort(1);
       const [s0, s1] = slotsRef.current;
       slotsRef.current = [null, null];
       s0?.resource.release();
       s1?.resource.release();
     };
-  }, [cancelPendingTimers]);
+  }, [cancelPendingTimers, closePort]);
 
   // 同步主应用深浅色主题给当前挂载的所有 iframe。
   useEffect(() => {
@@ -311,70 +374,59 @@ export function HtmlDoubleBuffer(props: {
     postToFrame(frameRefs.current[1], { type: "mesh-preview-theme", theme });
   }, [theme]);
 
-  // 监听 iframe 上报的滚动位置、回执、外链确认与危险协议拦截。
+  // 监听来自无 MessageChannel 的帧（如旧原生预览桥）的窗口消息；本地链接绝不静默放行。
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const data = event.data as Record<string, unknown> | null;
       if (!data || typeof data !== "object") return;
-      const type = data.type;
-      const activeWin = frameRefs.current[activeIdxRef.current]?.contentWindow ?? null;
+      const activeIdxNow = activeIdxRef.current;
+      const activeWin = frameRefs.current[activeIdxNow]?.contentWindow ?? null;
+      const activeSlot = slotsRef.current[activeIdxNow];
       const pending = pendingSwapRef.current;
       const standbyWin = pending
         ? (frameRefs.current[pending.slotIdx]?.contentWindow ?? null)
         : null;
 
       if (
-        type === "mesh-preview-scroll-restored" &&
+        data.type === "mesh-preview-scroll-restored" &&
         pending &&
-        pending.loaded &&
         standbyWin &&
         event.source === standbyWin
       ) {
-        scheduleTwoRafSwap(pending.slotIdx, pending.key);
+        handleBridgeMessage(pending.slotIdx, pending.key, data, false);
         return;
       }
 
-      if (!activeWin || event.source !== activeWin) return;
-
-      if (type === "mesh-preview-scroll") {
-        const x = Number(data.x);
-        const y = Number(data.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          scrollRef.current = { x: Math.max(0, x), y: Math.max(0, y) };
-        }
-        return;
-      }
-
-      if (type === "mesh-preview-external-link") {
-        const safeUrl = sanitizeExternalPreviewUrl(data.href);
-        if (safeUrl) {
-          setLinkPrompt({ kind: "external", url: safeUrl });
-        } else {
-          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-        }
-        return;
-      }
-
-      if (type === "mesh-preview-local-link") {
-        const safeHref = sanitizeLocalPreviewHref(data.href);
-        if (safeHref && onOpenLocalRef.current?.(safeHref)) {
-          setLinkPrompt(null);
-        } else {
-          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-        }
-        return;
-      }
-
-      if (type === "mesh-preview-blocked-link") {
-        setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
-      }
+      if (!activeWin || !activeSlot || event.source !== activeWin) return;
+      handleBridgeMessage(activeIdxNow, activeSlot.key, data, false);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [scheduleTwoRafSwap]);
+  }, [handleBridgeMessage]);
 
   const handleFrameLoad = (slotIdx: 0 | 1, key: number) => {
     const frame = frameRefs.current[slotIdx];
+    const slot = slotsRef.current[slotIdx];
+    closePort(slotIdx);
+
+    if (frame?.contentWindow && typeof MessageChannel === "function") {
+      try {
+        const channel = new MessageChannel();
+        portsRef.current[slotIdx] = channel.port1;
+        channel.port1.onmessage = (pe: MessageEvent) => {
+          const data = pe.data as Record<string, unknown> | null;
+          if (!data || typeof data !== "object") return;
+          handleBridgeMessage(slotIdx, key, data, true);
+        };
+        frame.contentWindow.postMessage(
+          { type: "mesh-preview-init-port", theme: themeRef.current },
+          "*",
+          [channel.port2],
+        );
+      } catch {
+        closePort(slotIdx);
+      }
+    }
     postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
 
     const pending = matchPending(slotIdx, key);
@@ -383,7 +435,10 @@ export function HtmlDoubleBuffer(props: {
 
     const { x, y } = scrollRef.current;
     if (x > 0 || y > 0) {
-      postToFrame(frame, { type: "mesh-preview-restore-scroll", x, y });
+      const msg = { type: "mesh-preview-restore-scroll", x, y };
+      const port = portsRef.current[slotIdx];
+      if (port && slot && !slot.resource.native) port.postMessage(msg);
+      else postToFrame(frame, msg);
       pending.scrollTimer = setTimeout(() => {
         scheduleTwoRafSwap(slotIdx, key);
       }, SCROLL_RESTORE_WAIT_MS);
@@ -402,6 +457,7 @@ export function HtmlDoubleBuffer(props: {
     if (activeIdxRef.current === slotIdx && target?.key === key) {
       const updated: [BufferSlot | null, BufferSlot | null] = [...curSlots];
       updated[slotIdx] = null;
+      closePort(slotIdx);
       writeSlots(updated);
       target.resource.release();
       setLoadError("HTML 预览渲染失败，请刷新重试");
@@ -474,9 +530,24 @@ export function HtmlDoubleBuffer(props: {
           <span className={`${layout.truncateFlex} ${styles.bannerText}`} title={linkPrompt.url}>
             {linkPrompt.kind === "blocked"
               ? `已阻止不安全链接：${linkPrompt.url}`
-              : `外部链接：${linkPrompt.url}`}
+              : linkPrompt.kind === "local"
+                ? `本地链接：${linkPrompt.url}`
+                : `外部链接：${linkPrompt.url}`}
           </span>
           <div className={styles.bannerActions}>
+            {linkPrompt.kind === "local" ? (
+              <Button
+                size="xs"
+                variant="primary"
+                onClick={() => {
+                  const ok = onOpenLocalRef.current?.(linkPrompt.url);
+                  if (ok) setLinkPrompt(null);
+                  else setLinkPrompt({ kind: "blocked", url: clampBlockedHref(linkPrompt.url) });
+                }}
+              >
+                打开
+              </Button>
+            ) : null}
             {linkPrompt.kind === "external" ? (
               <>
                 <Button

@@ -47,7 +47,9 @@ describe("P0-1 & P0-2: HTML 预览桥接注入状态机与 composedPath 对齐",
     const html2 = "<html title=Bob's><head></head><script>const s='a>b';</script>";
     const out2 = injectPreviewBridge(html2);
     const headEnd2 = out2.indexOf("<head>") + "<head>".length;
-    expect(out2.slice(headEnd2)).toMatch(/^<style data-mesh-preview-theme>/);
+    expect(out2.slice(headEnd2)).toMatch(
+      /^<meta http-equiv="Content-Security-Policy"[^>]*><style data-mesh-preview-theme>/,
+    );
     expect(out2).toContain("</head><script>const s='a>b';</script>");
 
     const html3 = "<head data-a = \"x>y\" data-b='p>q'><title>OK</title></head>";

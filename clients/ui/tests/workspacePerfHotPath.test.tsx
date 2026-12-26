@@ -297,7 +297,11 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
       parent: fakeParent,
       scrollX: 0,
       scrollY: 0,
-      addEventListener: () => undefined,
+      addEventListener: (type: string, fn: (e: Event) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
       requestAnimationFrame: (cb: FrameRequestCallback) => {
         cb(0);
         return 1;

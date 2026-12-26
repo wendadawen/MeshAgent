@@ -11,23 +11,45 @@ import { resolveWorkspaceImageRef } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import { readWorkspaceFile } from "../../state/workspace";
 
-export function usePreviewUrl(content: string | null | undefined, type: string) {
-  const [url, setUrl] = useState<string | null>(null);
+export interface PreviewUrlState {
+  url: string | null;
+  failed: boolean;
+}
+
+export function usePreviewUrlState(
+  content: string | null | undefined,
+  type: string,
+): PreviewUrlState {
+  const [state, setState] = useState<PreviewUrlState>({ url: null, failed: false });
   useEffect(() => {
     if (content == null) {
-      setUrl(null);
+      setState({ url: null, failed: false });
       return;
     }
     try {
       const data = type === "application/pdf" ? base64ToBytes(content) : content;
       const next = URL.createObjectURL(new Blob([data], { type }));
-      setUrl(next);
+      setState({ url: next, failed: false });
       return () => URL.revokeObjectURL(next);
     } catch {
-      setUrl(null);
+      setState({ url: null, failed: true });
     }
   }, [content, type]);
-  return url;
+  return state;
+}
+
+export function usePreviewUrl(content: string | null | undefined, type: string) {
+  return usePreviewUrlState(content, type).url;
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 export interface HtmlPreviewResource {
@@ -37,26 +59,33 @@ export interface HtmlPreviewResource {
 }
 
 const HTML_PREVIEW_BRIDGE_SCRIPT = [
+  "<meta http-equiv=\"Content-Security-Policy\" content=\"base-uri 'none'; form-action 'none'; object-src 'none';\">",
   '<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>',
   '<script data-mesh-preview-bridge>(function(){"use strict";',
-  "var p=window.parent,raf=0,lastX=-1,lastY=-1;",
+  "var p=window.parent,port=null,raf=0,lastX=-1,lastY=-1,restoring=false,restoreToken=0;",
   "var EXT=/^https?:\\/\\//i;",
   "var BAD_LOCAL=/^(?:[a-z][a-z0-9+.-]*:|[/\\\\~])/i;",
   'function clean(v){return String(v||"").replace(/[\\u0000-\\u001f\\u007f]/g,"").trim();}',
   'function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;d.setAttribute("data-theme",t);d.style.colorScheme=t;}',
-  'function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}',
-  'function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}',
-  'window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});',
-  'window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;',
+  'function post(m){try{if(port){port.postMessage(m);return;}if(p&&p!==window&&m.type!=="mesh-preview-local-link")p.postMessage(m,"*");}catch(_){}}',
+  'function scrollToPos(x,y){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}}',
+  'function reportScroll(){raf=0;if(restoring)return;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}',
+  'window.addEventListener("scroll",function(){if(!raf&&!restoring)raf=window.requestAnimationFrame(reportScroll);},{passive:true});',
+  'function handleHostMsg(d){if(!d||typeof d!=="object")return;',
   'if(d.type==="mesh-preview-theme"){applyTheme(d.theme);}',
-  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}',
+  'else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(!isFinite(x)||!isFinite(y))return;var tok=++restoreToken;restoring=true;var tries=0;function step(){if(tok!==restoreToken)return;tries+=1;scrollToPos(x,y);var sh=document.documentElement?document.documentElement.scrollHeight:0;if(tries<6&&sh<y+1){window.requestAnimationFrame(step);return;}lastX=window.scrollX||0;lastY=window.scrollY||0;restoring=false;post({type:"mesh-preview-scroll-restored"});}window.requestAnimationFrame(step);}',
+  "}",
+  'window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;',
+  'if(d.type==="mesh-preview-init-port"&&!port&&e.ports&&e.ports[0]){port=e.ports[0];port.onmessage=function(pe){handleHostMsg(pe.data);};if(d.theme)applyTheme(d.theme);return;}',
+  "handleHostMsg(d);",
   "});",
   'function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}',
   'function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}',
   'function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}',
-  'function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}',
-  'document.addEventListener("click",interceptNav,true);',
-  'document.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);',
+  "function isSameOriginAnchor(el){try{var base=new URL(document.baseURI||location.href);return base.href===location.href;}catch(_){return false;}}",
+  'function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#"){if(isSameOriginAnchor(a))return;e.preventDefault();e.stopPropagation();post({type:"mesh-preview-blocked-link",href:raw});return;}if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}',
+  'window.addEventListener("click",interceptNav,true);',
+  'window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);',
   'var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};',
   'try{Object.defineProperty(window,"open",{value:openGuard,writable:false,configurable:false});}catch(_){try{window.open=openGuard;}catch(__){}}',
   "})();</script>",
@@ -244,7 +273,7 @@ export function useMarkdownImages(
           res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
             ? `data:${res.mime_type};base64,${res.data_base64}`
             : res.mime_type === "image/svg+xml" && !res.truncated && res.content
-              ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.content)}`
+              ? `data:image/svg+xml;base64,${utf8ToBase64(res.content)}`
               : null;
         rememberImage(cache, target, url);
         return url;

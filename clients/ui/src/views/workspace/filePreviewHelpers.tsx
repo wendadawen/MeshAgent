@@ -14,14 +14,14 @@ export const MAX_HIGHLIGHT_CHARS = 200_000;
 export const MAX_LINE_HIGHLIGHT_LEN = 2000;
 
 export function fileExt(path: string): string {
-  const base = path.split("/").pop()?.toLowerCase() ?? "";
+  const base = path.split(/[/\\]/).pop()?.toLowerCase() ?? "";
   if (base === "makefile" || base === "dockerfile") return base;
   const dot = base.lastIndexOf(".");
-  return dot >= 0 ? base.slice(dot + 1) : "";
+  return dot > 0 ? base.slice(dot + 1) : "";
 }
 
 export function fileName(path: string): string {
-  return path.split("/").pop() || "download";
+  return path.split(/[/\\]/).pop() || "download";
 }
 
 export function parseDelimited(text: string, sep: string): string[][] {
@@ -42,18 +42,20 @@ export function parseDelimited(text: string, sep: string): string[][] {
       }
       continue;
     }
-    if (ch === '"') {
+    // 仅在字段开头进入引号态，避免 `Monitor 27"` 这类非引号中段双引号吞并后续列与行。
+    if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === sep) {
       row.push(cell);
       cell = "";
-    } else if (ch === "\n") {
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
       row.push(cell);
       if (row.some((c) => c.length > 0)) rows.push(row);
       row = [];
       cell = "";
       if (rows.length >= 200) break;
-    } else if (ch !== "\r") {
+    } else {
       cell += ch;
     }
   }

@@ -1,6 +1,6 @@
 // 文件预览顶栏（从 FilePreview.tsx 拆出保持单文件精简）：克制单栏排版，核心切换留在顶栏，低频操作统一收进更多菜单。
 
-import { memo, useCallback, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -19,6 +19,7 @@ import chrome from "./workspaceChrome.module.css";
 
 export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   sessionId: string;
+  active?: boolean;
   filePath: string;
   binary: boolean;
   truncated: boolean;
@@ -28,6 +29,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   canDiff: boolean;
   hasRichPreview: boolean;
   isJson: boolean;
+  canPrettyJson?: boolean;
   prettyJson: boolean;
   viewMode: "preview" | "source" | "diff";
   searchOpen: boolean;
@@ -49,14 +51,30 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onRefresh: () => void;
   onDownload: () => void;
 }) {
+  const { active = true } = props;
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
-  const closeMore = useCallback(() => setMoreOpen(false), []);
-  useDismiss(moreRef, moreOpen, closeMore);
+  const restoreMoreFocusRef = useRef(false);
+  const closeMore = useCallback((restoreFocus = false) => {
+    restoreMoreFocusRef.current = restoreFocus;
+    setMoreOpen(false);
+  }, []);
+  const dismissMore = useCallback(() => closeMore(true), [closeMore]);
+  useDismiss(moreRef, moreOpen, dismissMore);
 
-  const sessionCwd = useMesh(
-    (s) => s.sessions.find((item) => item.id === props.sessionId)?.cwd ?? null,
-  );
+  useEffect(() => {
+    if (!active && moreOpen) closeMore(false);
+  }, [active, moreOpen, closeMore]);
+
+  useEffect(() => {
+    if (moreOpen || !restoreMoreFocusRef.current) return;
+    restoreMoreFocusRef.current = false;
+    moreRef.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+  }, [moreOpen]);
+
+  const session = useMesh((s) => s.sessions.find((item) => item.id === props.sessionId));
+  const sessionCwd = session?.cwd ?? null;
+  const archived = Boolean(session?.archived);
   const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
   const canOpenEditor = Boolean(
     !props.deleted &&
@@ -157,6 +175,12 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             size="xs"
             variant="ghost"
             className={styles.previewModeBtn}
+            disabled={!props.prettyJson && props.canPrettyJson === false}
+            title={
+              !props.prettyJson && props.canPrettyJson === false
+                ? "JSON 内容无效或已截断，无法格式化"
+                : undefined
+            }
             onClick={props.onTogglePrettyJson}
           >
             {props.prettyJson ? "原文" : "格式化"}
@@ -181,64 +205,76 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           <IconButton
             size="row"
             title="更多操作"
+            aria-label="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
             active={moreOpen}
             onClick={() => setMoreOpen((v) => !v)}
           >
             <Icon name="more" size={14} />
           </IconButton>
           {moreOpen ? (
-            <Popover placement="below-end" mobileSheet sheetTitle="文件操作" onDismiss={closeMore}>
-              {canOpenEditor ? (
+            <Popover
+              placement="below-end"
+              mobileSheet
+              sheetTitle="文件操作"
+              onDismiss={dismissMore}
+            >
+              <div role="menu" aria-label="文件操作">
+                {canOpenEditor ? (
+                  <MenuItem
+                    icon="compose"
+                    label="在 VS Code 中打开"
+                    onClick={() => {
+                      closeMore(false);
+                      void openWorkspaceEditor(props.sessionId, props.filePath);
+                    }}
+                  />
+                ) : null}
                 <MenuItem
-                  icon="compose"
-                  label="在 VS Code 中打开"
+                  icon="refresh"
+                  label="刷新"
                   onClick={() => {
-                    closeMore();
-                    void openWorkspaceEditor(props.sessionId, props.filePath);
+                    closeMore(false);
+                    props.onRefresh();
                   }}
                 />
-              ) : null}
-              <MenuItem
-                icon="refresh"
-                label="刷新"
-                onClick={() => {
-                  closeMore();
-                  props.onRefresh();
-                }}
-              />
-              <MenuItem
-                icon="inter"
-                label="插入路径到输入框"
-                onClick={() => {
-                  closeMore();
-                  (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
-                  insertToComposer(
-                    props.sessionId,
-                    formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
-                  );
-                  toast("已插入路径到输入框", "check");
-                }}
-              />
-              {!props.deleted ? (
                 <MenuItem
-                  icon="download"
-                  label="下载原文件"
+                  icon="inter"
+                  label="插入路径到输入框"
+                  disabled={archived}
                   onClick={() => {
-                    closeMore();
-                    props.onDownload();
+                    closeMore(false);
+                    if (archived) return;
+                    (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
+                    insertToComposer(
+                      props.sessionId,
+                      formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
+                    );
+                    toast("已插入路径到输入框", "check");
                   }}
                 />
-              ) : null}
-              {!props.deleted && !props.binary ? (
-                <MenuItem
-                  icon="copy"
-                  label="复制全文"
-                  onClick={() => {
-                    closeMore();
-                    copyText(props.displayedSource, "已复制文件内容");
-                  }}
-                />
-              ) : null}
+                {!props.deleted ? (
+                  <MenuItem
+                    icon="download"
+                    label="下载原文件"
+                    onClick={() => {
+                      closeMore(false);
+                      props.onDownload();
+                    }}
+                  />
+                ) : null}
+                {!props.deleted && !props.binary ? (
+                  <MenuItem
+                    icon="copy"
+                    label="复制全文"
+                    onClick={() => {
+                      closeMore(false);
+                      copyText(props.displayedSource, "已复制文件内容");
+                    }}
+                  />
+                ) : null}
+              </div>
             </Popover>
           ) : null}
         </div>

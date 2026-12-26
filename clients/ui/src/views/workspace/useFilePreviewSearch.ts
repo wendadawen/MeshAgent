@@ -1,6 +1,14 @@
 // 文件预览搜索、全屏焦点陷阱与快捷键 Hook（从 filePreview.tsx 拆出保持单文件精简）。
 
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { isNativeImeEvent } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
@@ -56,6 +64,7 @@ export function useFilePreviewSearch(opts: {
   }
   const prevInsertTickRef = useRef(composerInsertTick);
   const skipFocusRestoreRef = useRef(false);
+  const preSearchFocusRef = useRef<HTMLElement | null>(null);
   const isFullscreen = fullscreen && active;
 
   useEffect(() => {
@@ -71,7 +80,8 @@ export function useFilePreviewSearch(opts: {
     setFullscreen(false);
   }, []);
 
-  useEffect(() => {
+  // 外部插入路径到输入框时同步退出全屏并摘除 data-fullscreen-overlay，避免焦点被遮罩吞掉。
+  useLayoutEffect(() => {
     const prev = prevInsertTickRef.current;
     prevInsertTickRef.current = composerInsertTick;
     if (composerInsertTick !== null && composerInsertTick !== prev && fullscreen) {
@@ -96,7 +106,17 @@ export function useFilePreviewSearch(opts: {
     setSearchQuery("");
     setMdSearchTotal(0);
     clearMarkdownSearchHighlight(mdRootRef.current, highlightOwnerRef.current ?? undefined);
-  }, [mdRootRef]);
+    const prev = preSearchFocusRef.current;
+    preSearchFocusRef.current = null;
+    if (prev?.isConnected && rootRef.current?.contains(prev)) {
+      prev.focus({ preventScroll: true });
+    } else if (
+      document.activeElement === document.body ||
+      rootRef.current?.contains(document.activeElement)
+    ) {
+      rootRef.current?.focus({ preventScroll: true });
+    }
+  }, [mdRootRef, rootRef]);
 
   useEffect(() => {
     if (deleted && searchOpen) closeSearch();
@@ -109,21 +129,25 @@ export function useFilePreviewSearch(opts: {
   const isFullscreenRef = useRef(isFullscreen);
   isFullscreenRef.current = isFullscreen;
 
+  // 全屏预览属于 modal 层，优先级高于底层聊天搜索栏（overlay），防止物理返回键穿透关闭底层浮层。
   useEffect(() => {
     if (!active) return;
-    return registerBackHandler(() => {
-      if (searchOpenRef.current) {
-        closeSearch();
+    return registerBackHandler(
+      () => {
+        if (searchOpenRef.current) {
+          closeSearch();
+          return true;
+        }
+        if (isFullscreenRef.current) {
+          setFullscreen(false);
+          return true;
+        }
+        onBackRef.current();
         return true;
-      }
-      if (isFullscreenRef.current) {
-        setFullscreen(false);
-        return true;
-      }
-      onBackRef.current();
-      return true;
-    }, BACK_PRIORITY.view);
-  }, [active, closeSearch]);
+      },
+      isFullscreen ? BACK_PRIORITY.modal : BACK_PRIORITY.view,
+    );
+  }, [active, isFullscreen, closeSearch]);
 
   useEffect(() => {
     if (!active) return;
@@ -150,6 +174,17 @@ export function useFilePreviewSearch(opts: {
         e.stopPropagation();
         if (!isMdPreview && viewMode !== "source") {
           onSwitchToSourceForSearch();
+        }
+        if (searchOpenRef.current) {
+          const input = rootRef.current?.querySelector<HTMLInputElement>(
+            'input[type="search"], [role="search"] input',
+          );
+          input?.focus({ preventScroll: true });
+          input?.select();
+          return;
+        }
+        if (document.activeElement instanceof HTMLElement) {
+          preSearchFocusRef.current = document.activeElement;
         }
         setSearchOpen(true);
       }
@@ -228,6 +263,9 @@ export function useFilePreviewSearch(opts: {
     if (searchOpen) {
       closeSearch();
       return;
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      preSearchFocusRef.current = document.activeElement;
     }
     if (!isMdPreview && viewMode !== "source") onSwitchToSourceForSearch();
     setSearchOpen(true);

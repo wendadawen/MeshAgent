@@ -1,6 +1,6 @@
 // 选行引用与行内审查批注浮条：支持直接引用选中行区间、按当前 Hub 分桶暂存多条批注并一键汇总回流至输入框。
 
-import { createContext, memo, useContext, useState, type KeyboardEvent } from "react";
+import { createContext, memo, useContext, useEffect, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
@@ -30,13 +30,23 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   const { sessionId, selection, onClear } = props;
   const exitFullscreen = useContext(FullscreenExitContext);
   const hubId = useMesh((s) => s.hubId);
+  const archived = useMesh((s) =>
+    Boolean(s.sessions.find((item) => item.id === sessionId)?.archived),
+  );
   const narrow = useNarrow();
   const ime = useCompositionGuard();
   const [composing, setComposing] = useState(false);
   const [note, setNote] = useState("");
   const label = formatLineRangeLabel(selection.path, selection.startLine, selection.endLine);
 
+  // 选区跨文件/跨行或切换会话时立即重置批注草稿，防止草稿串台错绑。
+  useEffect(() => {
+    setComposing(false);
+    setNote("");
+  }, [sessionId, selection.path, selection.startLine, selection.endLine]);
+
   const handleQuote = () => {
+    if (archived) return;
     const mention = formatQuoteMention(selection.path, selection.startLine, selection.endLine);
     exitFullscreen?.();
     insertToComposer(sessionId, mention);
@@ -47,6 +57,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   };
 
   const handleSaveNote = () => {
+    if (archived) return;
     const saved = addReviewAnnotation({
       sessionId,
       hubId,
@@ -82,11 +93,12 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
         </span>
         {narrow ? null : <span className={styles.hint}>Shift+点击扩展区间</span>}
         <div className={styles.actions}>
-          <Button size="xs" onClick={handleQuote}>
+          <Button size="xs" disabled={archived} onClick={handleQuote}>
             直接引用
           </Button>
           <Button
             size="xs"
+            disabled={archived}
             variant={composing ? "primary" : "ghost"}
             onClick={() => setComposing((v) => !v)}
           >
@@ -97,7 +109,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
           </IconButton>
         </div>
       </div>
-      {composing ? (
+      {composing && !archived ? (
         <div className={styles.noteRow}>
           <input
             type="text"
@@ -123,12 +135,16 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
   const { sessionId } = props;
   const exitFullscreen = useContext(FullscreenExitContext);
   const hubId = useMesh((s) => s.hubId);
+  const archived = useMesh((s) =>
+    Boolean(s.sessions.find((item) => item.id === sessionId)?.archived),
+  );
   const items = useReviewAnnotations(sessionId);
   const [expanded, setExpanded] = useState(false);
 
   if (items.length === 0) return null;
 
   const handleFlush = () => {
+    if (archived) return;
     const count = flushReviewAnnotationsToComposer(sessionId, hubId);
     if (count > 0) {
       exitFullscreen?.();
@@ -150,7 +166,13 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
           <span>已收集 {items.length} 条批注</span>
         </button>
         <div className={styles.actions}>
-          <Button size="xs" variant="primary" onClick={handleFlush}>
+          <Button
+            size="xs"
+            variant="primary"
+            disabled={archived}
+            title={archived ? "会话已归档，无法写入输入框" : undefined}
+            onClick={handleFlush}
+          >
             一键汇总回流输入框
           </Button>
           <Button size="xs" onClick={() => clearReviewAnnotations(sessionId, hubId)}>

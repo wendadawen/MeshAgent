@@ -231,11 +231,13 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const handleLineClick = useCallback(
     (info: DiffLineClickInfo) => {
       setSelection((prev) => {
+        // 跨文件 Shift+点击不合并选区，直接以新文件当前行作为新起点。
+        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
         const next = nextLineSelection(
-          prev?.range ?? null,
+          sameFile ? (prev?.range ?? null) : null,
           workspacePath,
           info.line,
-          info.shiftKey,
+          sameFile && info.shiftKey,
         );
         return next ? { range: next, rawPath: info.filePath } : null;
       });
@@ -243,7 +245,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
     [workspacePath],
   );
 
-  if (!state.loaded && state.loading) {
+  if (state.loading && (!state.loaded || !state.diff.trim())) {
     return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
   }
 

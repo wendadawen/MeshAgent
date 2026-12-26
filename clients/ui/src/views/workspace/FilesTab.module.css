@@ -235,7 +235,7 @@
 .previewHead {
   display: flex;
   flex: none;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px;
   align-items: center;
   min-height: 44px;
@@ -245,14 +245,18 @@
 }
 
 .previewHead [data-path-breadcrumbs] {
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 100px;
+  min-width: 80px;
 }
 
 .previewActions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-left: auto;
   gap: 2px;
 }
 
@@ -326,6 +330,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior-x: contain;
   padding: 14px 16px;
 }
 
@@ -333,6 +338,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior-x: contain;
   padding: 8px 10px;
 }
 
@@ -363,6 +369,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior-x: contain;
   padding: 6px 0;
   font-family: var(--font-mono);
   font-size: var(--fs-ui);

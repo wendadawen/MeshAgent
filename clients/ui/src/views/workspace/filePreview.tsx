@@ -25,7 +25,7 @@ import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
 import { FullscreenExitContext } from "./ReviewQuoteBar";
 import { useFilePreviewSearch } from "./useFilePreviewSearch";
-import { useMarkdownImages, usePreviewUrl } from "./usePreviewAssets";
+import { useMarkdownImages, usePreviewUrlState } from "./usePreviewAssets";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -80,7 +80,18 @@ export function FilePreviewPane(props: {
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
   const isExternal = isAbsoluteFilePath(file.path);
-  const hasRichPreview = !props.deleted && (isHtml || isMarkdown || isSvg || isTable || isCanvas);
+  const parsedTableRows = useMemo(
+    () => (isTable ? parseDelimited(file.content, ext === "tsv" ? "\t" : ",") : []),
+    [isTable, file.content, ext],
+  );
+  // 二进制 SVG 与空 CSV/TSV 无可切换的富预览/源码对偶视图，避免顶栏按钮空转或锁死。
+  const hasRichPreview =
+    !props.deleted &&
+    (isHtml ||
+      isMarkdown ||
+      (isSvg && !file.binary) ||
+      (isTable && parsedTableRows.length > 0) ||
+      isCanvas);
   const canDiff = Boolean(
     !file.binary &&
     (props.deleted ||
@@ -107,17 +118,21 @@ export function FilePreviewPane(props: {
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
 
-  const displayedSource = useMemo(() => {
-    if (!isJson || !prettyJson || file.binary) return file.content;
+  const prettyJsonResult = useMemo(() => {
+    if (!isJson || file.binary || file.truncated) return null;
     try {
       return JSON.stringify(JSON.parse(file.content), null, 2);
     } catch {
-      return file.content;
+      return null;
     }
-  }, [file.content, file.binary, isJson, prettyJson]);
+  }, [file.content, file.binary, file.truncated, isJson]);
+  const canPrettyJson = prettyJsonResult !== null;
+  const displayedSource =
+    isJson && prettyJson && prettyJsonResult !== null ? prettyJsonResult : file.content;
 
+  // 统一剥离 CRLF 的行尾 `\r`，避免缩进参考线断裂与缩进宽度误判。
   const lines = useMemo(
-    () => (file.binary ? [] : displayedSource.split("\n")),
+    () => (file.binary ? [] : displayedSource.split(/\r?\n/)),
     [file.binary, displayedSource],
   );
 
@@ -148,12 +163,14 @@ export function FilePreviewPane(props: {
       return;
     }
     if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
+      // 同文件跨视图/行号跳转时立即关闭搜索条，避免旧搜索高亮吞没目标行或在 Diff/HTML 中空转。
+      ctrl.closeSearch();
       if (props.initialDiff && canDiff) {
         setDiffAutoOpened(true);
         setDiffFallbackNotice(false);
         return setViewMode("diff");
       }
-      if (targetLine) {
+      if (targetLine && targetLine >= 1) {
         setDiffAutoOpened(false);
         setDiffFallbackNotice(false);
         return setViewMode("source");
@@ -162,7 +179,9 @@ export function FilePreviewPane(props: {
       setDiffFallbackNotice(false);
       return setViewMode(hasRichPreview ? "preview" : "source");
     }
-    if (targetLine && targetLine !== prev && viewMode !== "source") setViewMode("source");
+    if (targetLine && targetLine >= 1 && targetLine !== prev && viewMode !== "source") {
+      setViewMode("source");
+    }
   }, [
     targetLine,
     viewMode,
@@ -171,6 +190,7 @@ export function FilePreviewPane(props: {
     props.deleted,
     canDiff,
     hasRichPreview,
+    ctrl.closeSearch,
   ]);
 
   const handleEmptyDiffFallback = useCallback(() => {
@@ -185,8 +205,17 @@ export function FilePreviewPane(props: {
     setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
   }, [hasRichPreview, targetLine]);
 
-  const pdfUrl = usePreviewUrl(isPdf && !inlinePdf ? file.data_base64 : null, "application/pdf");
-  const svgBlobUrl = usePreviewUrl(hasSvgInline ? file.content : null, "image/svg+xml");
+  const effectiveViewMode = viewMode === "preview" && !hasRichPreview ? "source" : viewMode;
+  const pdfState = usePreviewUrlState(
+    active && isPdf && !inlinePdf ? file.data_base64 : null,
+    "application/pdf",
+  );
+  const svgState = usePreviewUrlState(
+    active && hasSvgInline && effectiveViewMode === "preview" ? file.content : null,
+    "image/svg+xml",
+  );
+  const pdfUrl = pdfState.url;
+  const svgBlobUrl = svgState.url;
 
   const lang = useMemo(
     () => detectCodeLanguage(file.path, file.binary ? undefined : file.content),
@@ -201,13 +230,7 @@ export function FilePreviewPane(props: {
     [props.onSelectDir, ctrl.setFullscreen],
   );
 
-  const tableRows = useMemo(
-    () =>
-      isTable && viewMode === "preview"
-        ? parseDelimited(file.content, ext === "tsv" ? "\t" : ",")
-        : [],
-    [isTable, viewMode, file.content, ext],
-  );
+  const tableRows = isTable && effectiveViewMode === "preview" ? parsedTableRows : [];
 
   const imgSrc =
     file.mime_type && file.data_base64
@@ -220,7 +243,8 @@ export function FilePreviewPane(props: {
     void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
   };
 
-  const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
+  const endLine =
+    targetLine && targetLine >= 1 ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
   const openMdLink = useCallback(
     (url: string) => handleMarkdownLink(sessionId, url, file.path),
     [sessionId, file.path],
@@ -261,6 +285,7 @@ export function FilePreviewPane(props: {
     >
       <FilePreviewHeader
         sessionId={sessionId}
+        active={active}
         filePath={file.path}
         binary={file.binary}
         truncated={file.truncated}
@@ -270,8 +295,9 @@ export function FilePreviewPane(props: {
         canDiff={canDiff}
         hasRichPreview={hasRichPreview}
         isJson={isJson}
-        prettyJson={prettyJson}
-        viewMode={viewMode}
+        canPrettyJson={canPrettyJson}
+        prettyJson={prettyJson && canPrettyJson}
+        viewMode={effectiveViewMode}
         searchOpen={ctrl.searchOpen}
         isFullscreen={ctrl.isFullscreen}
         canStepBack={props.canStepBack}
@@ -291,7 +317,13 @@ export function FilePreviewPane(props: {
           if (next !== "source") ctrl.closeSearch();
           setViewMode(next);
         }}
-        onTogglePrettyJson={() => setPrettyJson((v) => !v)}
+        onTogglePrettyJson={() => {
+          if (!prettyJson && !canPrettyJson) {
+            toast("JSON 内容无效或已截断，无法格式化", "alert", "", "error");
+            return;
+          }
+          setPrettyJson((v) => !v);
+        }}
         onToggleSearch={ctrl.toggleSearch}
         onRefresh={() => {
           setRefreshTick((t) => t + 1);
@@ -357,11 +389,14 @@ export function FilePreviewPane(props: {
         </Suspense>
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
-      ) : (isImage || (isSvg && viewMode === "preview")) && imgSrc ? (
+      ) : isPdf && !inlinePdf && pdfState.failed ? (
+        <div className={chrome.paneEmpty}>PDF 文件数据无效或预览资源创建失败，请下载原文件查看</div>
+      ) : (isImage || (isSvg && effectiveViewMode === "preview")) && imgSrc ? (
         <ImageZoomView
           src={imgSrc}
           alt={file.path}
           meta={`${isSvg ? "SVG" : file.mime_type} · ${formatBytes(file.size)}`}
+          onOpenLightbox={() => openLightbox(imgSrc)}
         />
       ) : file.binary ? (
         <div className={chrome.paneEmpty}>
@@ -369,7 +404,7 @@ export function FilePreviewPane(props: {
             ? `文件超过 20 MB 预览上限（${formatBytes(file.size)}）`
             : `二进制文件 · ${formatBytes(file.size)}`}
         </div>
-      ) : isCanvas && viewMode === "preview" ? (
+      ) : isCanvas && effectiveViewMode === "preview" ? (
         file.truncated ? (
           <div className={chrome.paneEmpty}>画布源文件超过完整预览上限，请查看源码</div>
         ) : (
@@ -384,19 +419,21 @@ export function FilePreviewPane(props: {
             />
           </Suspense>
         )
-      ) : isHtml && viewMode === "preview" ? (
+      ) : isHtml && effectiveViewMode === "preview" ? (
         file.truncated ? (
           <div className={chrome.paneEmpty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
         ) : (
           <HtmlDoubleBuffer
             title={file.path}
             html={file.content}
+            active={active}
+            refreshTick={refreshTick}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
             onOpenLocal={handleOpenPreviewLocal}
           />
         )
-      ) : isMarkdown && viewMode === "preview" ? (
+      ) : isMarkdown && effectiveViewMode === "preview" ? (
         <div className={styles.mdWrap}>
           <Markdown
             containerRef={mdRootRef}
@@ -407,9 +444,11 @@ export function FilePreviewPane(props: {
             onCopy={writeClipboard}
           />
         </div>
-      ) : isSvg && viewMode === "preview" ? (
-        <div className={chrome.paneEmpty}>正在加载 SVG…</div>
-      ) : isTable && viewMode === "preview" && tableRows.length > 0 ? (
+      ) : isSvg && effectiveViewMode === "preview" ? (
+        <div className={chrome.paneEmpty}>
+          {svgState.failed ? "SVG 预览资源创建失败，请切换到源码查看" : "正在加载 SVG…"}
+        </div>
+      ) : isTable && effectiveViewMode === "preview" && tableRows.length > 0 ? (
         <div className={styles.tableWrap}>
           <table className={styles.csvTable}>
             <thead>

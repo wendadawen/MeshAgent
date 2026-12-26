@@ -27,7 +27,14 @@ function useGitDiffSelection(sessionId: string, repoPrefix: string | undefined, 
     (info: DiffLineClickInfo) => {
       const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
       setSelection((prev) => {
-        const next = nextLineSelection(prev?.range ?? null, wsPath, info.line, info.shiftKey);
+        // 多文件 Diff 跨文件 Shift+点击不合并选区，重置为目标文件当前行。
+        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
+        const next = nextLineSelection(
+          sameFile ? (prev?.range ?? null) : null,
+          wsPath,
+          info.line,
+          sameFile && info.shiftKey,
+        );
         return next ? { range: next, rawPath: info.filePath } : null;
       });
     },

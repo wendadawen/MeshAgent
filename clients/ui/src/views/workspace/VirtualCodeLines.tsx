@@ -36,33 +36,38 @@ interface VirtualWindow {
   bottomPx: number;
 }
 
-/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度；大文件在未测得视口高度时绝不退化为全量渲染。 */
+/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度；拦截 NaN/越界偏移，防止大文件骤缩白屏。 */
 export function computeLineWindow(
   total: number,
   scrollTop: number,
   viewHeight: number,
   rowHeight: number,
 ): VirtualWindow {
-  if (total <= 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
-  if (total <= VIRTUAL_THRESHOLD) {
-    return { start: 0, end: total - 1, topPx: 0, bottomPx: 0 };
+  if (!Number.isFinite(total) || total <= 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
+  const safeTotal = Math.floor(total);
+  if (safeTotal <= VIRTUAL_THRESHOLD) {
+    return { start: 0, end: safeTotal - 1, topPx: 0, bottomPx: 0 };
   }
-  if (viewHeight <= 0 || rowHeight <= 0) {
-    const end = Math.min(total - 1, VIRTUAL_THRESHOLD - 1);
-    const estRow = rowHeight > 0 ? rowHeight : DEFAULT_ROW_HEIGHT;
+  const safeRowHeight = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : 0;
+  const safeViewHeight = Number.isFinite(viewHeight) && viewHeight > 0 ? viewHeight : 0;
+  if (safeViewHeight <= 0 || safeRowHeight <= 0) {
+    const end = Math.min(safeTotal - 1, VIRTUAL_THRESHOLD - 1);
+    const estRow = safeRowHeight > 0 ? safeRowHeight : DEFAULT_ROW_HEIGHT;
     return {
       start: 0,
       end,
       topPx: 0,
-      bottomPx: Math.round(Math.max(0, total - 1 - end) * estRow),
+      bottomPx: Math.round(Math.max(0, safeTotal - 1 - end) * estRow),
     };
   }
-  const firstVisible = Math.floor(Math.max(0, scrollTop) / rowHeight);
-  const visibleCount = Math.ceil(viewHeight / rowHeight);
-  const start = Math.max(0, firstVisible - OVERSCAN_LINES);
-  const end = Math.min(total - 1, firstVisible + visibleCount + OVERSCAN_LINES);
-  const topPx = Math.round(start * rowHeight);
-  const bottomPx = Math.round(Math.max(0, total - 1 - end) * rowHeight);
+  const safeScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
+  const visibleCount = Math.ceil(safeViewHeight / safeRowHeight);
+  const maxFirstVisible = Math.max(0, safeTotal - visibleCount);
+  const firstVisible = Math.min(maxFirstVisible, Math.floor(safeScrollTop / safeRowHeight));
+  const start = Math.max(0, Math.min(safeTotal - 1, firstVisible - OVERSCAN_LINES));
+  const end = Math.min(safeTotal - 1, firstVisible + visibleCount + OVERSCAN_LINES);
+  const topPx = Math.round(start * safeRowHeight);
+  const bottomPx = Math.round(Math.max(0, safeTotal - 1 - end) * safeRowHeight);
   return { start, end, topPx, bottomPx };
 }
 
@@ -95,7 +100,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const [selection, setSelection] = useState<LineSelection | null>(null);
   useEffect(() => {
     setSelection(null);
-  }, [filePath]);
+  }, [sessionId, filePath]);
   useEffect(() => {
     setSelection((prev) =>
       !prev || (prev.startLine >= 1 && prev.endLine <= lines.length) ? prev : null,
@@ -278,7 +283,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const no = i + 1;
     const isSearchActive = activeSearchLine === no;
     const isSearchMatch = matchedLineSet.has(no);
-    const isTargetHit = Boolean(targetLine && no >= targetLine && no <= endLine);
+    const isTargetHit = Boolean(targetLine && targetLine >= 1 && no >= targetLine && no <= endLine);
     const isSelected = Boolean(
       selection &&
       selection.path === filePath &&

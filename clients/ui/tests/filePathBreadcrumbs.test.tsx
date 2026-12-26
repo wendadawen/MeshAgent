@@ -228,9 +228,9 @@ describe("路径面包屑拆分与点击跳转目录", () => {
       path.resolve(import.meta.dirname, "../src/views/workspace/FilesTab.module.css"),
       "utf8",
     );
-    expect(css).toMatch(/\.previewHead\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    expect(css).toMatch(/\.previewHead\s*\{[^}]*flex-wrap:\s*wrap;/s);
     expect(css).toMatch(
-      /\.previewHead\s+\[data-path-breadcrumbs\]\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*min-width:\s*0;/s,
+      /\.previewHead\s+\[data-path-breadcrumbs\]\s*\{[^}]*flex:\s*1\s+1\s+100px;[^}]*min-width:\s*80px;/s,
     );
   });
 });

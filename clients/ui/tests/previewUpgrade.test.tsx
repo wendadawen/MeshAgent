@@ -126,17 +126,28 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     expect(standby?.hasAttribute("inert")).toBe(true);
     expect(revokeUrl).not.toHaveBeenCalledWith("blob:double-1");
 
-    const standbyPost = vi.fn();
+    let standbyPort: MessagePort | null = null;
+    const standbyPost = vi.fn((msg: unknown, _origin?: string, transfer?: Transferable[]) => {
+      if (
+        msg &&
+        typeof msg === "object" &&
+        (msg as { type?: string }).type === "mesh-preview-init-port" &&
+        transfer?.[0]
+      ) {
+        standbyPort = transfer[0] as MessagePort;
+      }
+    });
+    const portMessages: unknown[] = [];
     Object.defineProperty(standby, "contentWindow", {
       value: { postMessage: standbyPost },
       configurable: true,
     });
 
     fireEvent.load(standby);
-    expect(standbyPost).toHaveBeenCalledWith(
-      { type: "mesh-preview-restore-scroll", x: 12, y: 240 },
-      "*",
-    );
+    expect(standbyPort).not.toBeNull();
+    standbyPort!.onmessage = (ev: MessageEvent) => portMessages.push(ev.data);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(portMessages).toContainEqual({ type: "mesh-preview-restore-scroll", x: 12, y: 240 });
 
     // 模拟新帧回执滚动恢复完成并经过 2 帧 rAF 揭幕
     await act(async () => {
@@ -252,9 +263,22 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
       />,
     );
     const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
-    const frameWin = { postMessage: vi.fn() } as unknown as Window;
+    let transferredPort: MessagePort | null = null;
+    const frameWin = {
+      postMessage: vi.fn((msg: unknown, _origin?: string, transfer?: Transferable[]) => {
+        if (
+          msg &&
+          typeof msg === "object" &&
+          (msg as { type?: string }).type === "mesh-preview-init-port" &&
+          transfer?.[0]
+        ) {
+          transferredPort = transfer[0] as MessagePort;
+        }
+      }),
+    } as unknown as Window;
     Object.defineProperty(frame, "contentWindow", { value: frameWin, configurable: true });
 
+    // 未经每帧 MessageChannel 的伪造 window.message 绝不能静默触发宿主文件导航（降级为人工确认条）。
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent("message", {
@@ -263,18 +287,26 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
         }),
       );
     });
+    expect(onOpenLocal).not.toHaveBeenCalled();
+    expect(view.getByText(/本地链接：架构图\.html/)).toBeTruthy();
+
+    // 触发 load 建立每帧专属 MessageChannel 后，合法本地链接点击正常直达宿主路由。
+    await act(async () => {
+      fireEvent.load(frame);
+    });
+    expect(transferredPort).not.toBeNull();
+    await act(async () => {
+      transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "架构图.html" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(onOpenLocal).toHaveBeenCalledWith("架构图.html");
     expect(view.queryByText(/已阻止不安全链接/)).toBeNull();
     expect(useMesh.getState().fileOpenRequest?.path).toBe("docs/架构图.html");
 
-    // 伪造越界相对链接仍弹出阻止提示
+    // 经可信通道上报越界相对链接仍弹出阻止提示
     await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          source: frameWin,
-          data: { type: "mesh-preview-local-link", href: "../../etc/passwd" },
-        }),
-      );
+      transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "../../etc/passwd" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(view.getByText(/已阻止不安全链接/)).toBeTruthy();
   });
