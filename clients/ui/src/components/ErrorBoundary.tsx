@@ -1,6 +1,7 @@
 // 全局界面异常隔离边界：兜住任意子页渲染错误，避免单个局部异常导致整屏白屏。
 
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { ERROR_MESSAGES } from "../protocol";
 import { Button } from "./controls";
 import styles from "./ErrorBoundary.module.css";
 
@@ -14,22 +15,75 @@ interface State {
   error: unknown;
 }
 
-/** 安全格式化任意抛出值（兼容 Error、字符串、空值、数字与对象），避免渲染期二次崩屏或丢失原文。 */
-function formatBoundaryError(error: unknown): string {
-  if (error instanceof Error) return error.message || error.name || "未知渲染错误";
-  if (typeof error === "string") return error.trim() || "未知渲染错误";
+function readStringProp(target: object, key: string): string | null {
+  try {
+    const val = (target as Record<string, unknown>)[key];
+    return typeof val === "string" ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeFormatObject(error: object): string {
+  const seen = new WeakSet<object>();
+  try {
+    const json = JSON.stringify(error, (_key, value: unknown) => {
+      if (typeof value === "bigint") return value.toString();
+      if (typeof value === "symbol") return value.toString();
+      if (typeof value === "object" && value !== null) {
+        if (seen.has(value)) return "[循环引用]";
+        seen.add(value);
+      }
+      return value;
+    });
+    if (json && json !== "{}") return json;
+  } catch {
+    // 含抛错 getter 或不可序列化属性时回退安全摘要，避免触发二次异常
+  }
+  try {
+    const raw = Object.prototype.toString.call(error);
+    if (raw && raw !== "[object Object]") return raw;
+  } catch {
+    // 忽略 toStringTag getter 异常
+  }
+  return "未知渲染错误";
+}
+
+/** 安全格式化任意抛出值（兼容无原型/循环对象、抛错 getter 与协议 ErrorPayload）。 */
+export function formatBoundaryError(error: unknown): string {
   if (error === null || error === undefined) return "未知渲染错误";
+  if (typeof error === "string") return error.trim() || "未知渲染错误";
   if (typeof error === "number" || typeof error === "boolean" || typeof error === "bigint") {
     return String(error);
   }
-  if (typeof error === "object" && "message" in error && typeof error.message === "string") {
-    return error.message.trim() || "未知渲染错误";
-  }
+  if (typeof error === "symbol") return error.toString();
+  if (typeof error === "function") return error.name ? `[Function: ${error.name}]` : "未知渲染错误";
+  if (typeof error !== "object") return "未知渲染错误";
+
   try {
-    return JSON.stringify(error) || "未知渲染错误";
+    if (error instanceof Error) {
+      const msg = readStringProp(error, "message")?.trim();
+      if (msg) return msg;
+      const name = readStringProp(error, "name")?.trim();
+      if (name) return name;
+      return "未知渲染错误";
+    }
   } catch {
-    return String(error) || "未知渲染错误";
+    // instanceof 或 Symbol.hasInstance 可能抛错，继续走通用对象分支
   }
+
+  const code = readStringProp(error, "code");
+  const detail = readStringProp(error, "detail");
+  if (code !== null && Object.hasOwn(ERROR_MESSAGES, code)) {
+    const title = ERROR_MESSAGES[code as keyof typeof ERROR_MESSAGES];
+    const trimmedDetail = detail?.trim() ?? "";
+    return trimmedDetail ? `${title}：${trimmedDetail}` : title;
+  }
+
+  const message = readStringProp(error, "message")?.trim();
+  if (message) return message;
+
+  return safeFormatObject(error);
 }
 
 export class ErrorBoundary extends Component<Props, State> {

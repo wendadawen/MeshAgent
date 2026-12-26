@@ -5,8 +5,9 @@ import { loadBridge } from "./bridge";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { startConnection } from "./state/connection";
 import { reportError } from "./state/errors";
+import { refreshHub } from "./state/hubSync";
 import { useApplyPrefs } from "./state/prefs";
-import { useMesh } from "./state/store";
+import { createEmptyHubState, useMesh } from "./state/store";
 import { AppShell } from "./views/AppShell";
 
 function PrefsSync() {
@@ -32,17 +33,21 @@ export function App() {
   }, []);
   return (
     <ErrorBoundary
-      onReset={() =>
+      onReset={() => {
+        const prev = useMesh.getState();
+        const wasConnected = prev.connection.state === "connected";
         useMesh.setState({
-          activeId: null,
+          ...createEmptyHubState(),
+          sessionLoadGen: prev.sessionLoadGen + 1,
           newChat: null,
           dialog: null,
           lightbox: null,
           settingsPage: null,
           mode: "chat",
           narrowView: "list",
-        })
-      }
+        });
+        if (wasConnected) void refreshHub(true).catch((err: unknown) => reportError(err));
+      }}
     >
       <PrefsSync />
       <AppShell />
