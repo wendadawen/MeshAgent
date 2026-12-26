@@ -34,6 +34,8 @@ pub(super) struct ActiveTurn {
     pub reset_context_on_finish: bool,
     /// 手动压缩轮次追踪状态（仅 `TurnKind::Compact` 期间为 `Some`）。
     pub compact: Option<CompactTurnState>,
+    /// 本轮为回答某条指定 `deferred` 异步提问而启动（仅在 `deliver()` 成功后精确闭合该提问）。
+    pub answering_question_id: Option<String>,
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     started_at: Instant,
@@ -63,6 +65,7 @@ impl ActiveTurn {
                 pre_used: session.context_used,
                 ..CompactTurnState::default()
             }),
+            answering_question_id: None,
             git_base_sha: None,
             started_at: Instant::now(),
             wait_started_at: None,
@@ -149,6 +152,11 @@ pub(super) async fn on_context(
 ) -> Result<(), SessionError> {
     let ((rev, session), effective_used) = {
         let mut state = live.inner.lock().await;
+        let manual_measured_post = state
+            .current_turn
+            .as_ref()
+            .and_then(|turn| turn.compact.as_ref())
+            .is_some_and(|c| c.measured_post);
         let effective_used = if let Some(compact) = state
             .current_turn
             .as_mut()
@@ -158,8 +166,15 @@ pub(super) async fn on_context(
         } else {
             used
         };
-        // 压缩边界可晚于压缩后的水位事件。记下事实，保留最近一次真实测量。
-        let next_used = effective_used.or(state.session.context_used);
+        // 自动压缩事件无新水位采样时清零旧高水位，避免永久停留在压缩前超阈值数值；
+        // 手动压缩已收到压缩后测量时保留该测量值。
+        let next_used = if effective_used.is_some() {
+            effective_used
+        } else if reset == Some(ContextResetKind::Compact) && !manual_measured_post {
+            None
+        } else {
+            state.session.context_used
+        };
         let next_limit = limit
             .filter(|&n| n > 0)
             .unwrap_or(state.session.context_limit);

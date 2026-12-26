@@ -34,6 +34,97 @@ const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
 const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
 /// 首屏历史快照字节预算（2 MiB，兼顾移动端弱网首屏速度与多图/超宽工具输出场景）。
 const HISTORY_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// 单条消息正文最大字节数（2 MiB，防止超大文本击穿单帧预算）。
+const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// 单条消息最多允许携带的图片附件数。
+const MAX_IMAGES_PER_MESSAGE: usize = 16;
+/// 单张图片 Base64 最大字节数（16 MiB）。
+const MAX_SINGLE_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
+/// 单条消息所有图片 Base64 总字节上限（24 MiB，对齐出站 `FRAME_BUDGET = 32 MiB - 64 KiB`）。
+const MAX_TOTAL_IMAGES_BASE64_BYTES: usize = 24 * 1024 * 1024;
+/// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
+const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// 内部外置附件引用前缀，严禁客户端伪造传入。
+const FORGED_BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
+
+/// 校验并规整用户提交的图片附件列表，封堵空图绕过、伪造内部引用、非法 MIME、折行 Base64 与文件名穿越。
+fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, SessionError> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    if images.len() > MAX_IMAGES_PER_MESSAGE {
+        return Err(SessionError::InvalidInput(format!(
+            "单条消息最多支持 {MAX_IMAGES_PER_MESSAGE} 张图片"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for img in images {
+        let name = img.name.trim();
+        if name.len() > 255
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+        {
+            return Err(SessionError::InvalidInput("图片文件名无效".into()));
+        }
+        let mime = img.mime_type.trim().to_ascii_lowercase();
+        if mime.is_empty()
+            || mime.len() > 128
+            || mime.chars().any(char::is_control)
+            || !matches!(
+                mime.as_str(),
+                "image/png"
+                    | "image/jpeg"
+                    | "image/jpg"
+                    | "image/webp"
+                    | "image/gif"
+                    | "image/bmp"
+                    | "image/tiff"
+                    | "image/heic"
+                    | "image/heif"
+                    | "image/avif"
+            )
+        {
+            return Err(SessionError::InvalidInput("不支持的图片 MIME 类型".into()));
+        }
+        if img
+            .data_base64
+            .trim_start()
+            .starts_with(FORGED_BLOB_REF_PREFIX)
+        {
+            return Err(SessionError::InvalidInput(
+                "图片数据包含非法内部引用前缀".into(),
+            ));
+        }
+        if img.data_base64.is_empty() {
+            return Err(SessionError::InvalidInput("图片数据不能为空".into()));
+        }
+        if img.data_base64.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(SessionError::InvalidInput(
+                "图片 Base64 数据不能包含空白或换行".into(),
+            ));
+        }
+        if img.data_base64.len() > MAX_SINGLE_IMAGE_BASE64_BYTES {
+            return Err(SessionError::InvalidInput("单张图片大小超出上限".into()));
+        }
+        let decoded = STANDARD
+            .decode(&img.data_base64)
+            .map_err(|_| SessionError::InvalidInput("图片 Base64 数据无效".into()))?;
+        if decoded.is_empty() {
+            return Err(SessionError::InvalidInput("图片数据不能为空".into()));
+        }
+        total_bytes = total_bytes.saturating_add(img.data_base64.len());
+        if total_bytes > MAX_TOTAL_IMAGES_BASE64_BYTES {
+            return Err(SessionError::InvalidInput(
+                "消息图片总大小超出传输上限".into(),
+            ));
+        }
+        img.mime_type = mime;
+    }
+    Ok(total_bytes)
+}
 
 /// 会话详情：元数据、当前页历史事件、是否还有更早历史、内存队列与待处理审批/提问。
 #[derive(Debug, Clone)]
@@ -53,6 +144,12 @@ pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     pub(super) archive_locks: crate::util::KeyedLocks,
+    /// 跨会话置顶与重排串行锁，防止并发 `reorder_pinned_sessions` / `pin_session` 写出重复 `pinned_at` 或混合脏序。
+    pub(super) reorder_pin_lock: Mutex<()>,
+    /// 父会话并发派工占位表（`parent_id -> 正在预热的 child_id 集合`），防止并发派工击穿 `MAX_RUNNING_CHILDREN`。
+    pub(super) dispatch_slots: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
+    /// 仅在检查 `running_child_ids ∪ dispatch_slots` 并占位瞬间持有，不跨驱动启动等待。
+    pub(super) dispatch_slot_locks: crate::util::KeyedLocks,
     idle_minutes: Arc<AtomicU32>,
     awake_sessions: Arc<StdMutex<HashMap<String, KeepAwakeGuard>>>,
     bg_stop: watch::Sender<bool>,
@@ -113,6 +210,9 @@ impl SessionManager {
             engine,
             lives,
             archive_locks: crate::util::KeyedLocks::default(),
+            reorder_pin_lock: Mutex::new(()),
+            dispatch_slots: Arc::new(StdMutex::new(HashMap::new())),
+            dispatch_slot_locks: crate::util::KeyedLocks::default(),
             idle_minutes,
             awake_sessions,
             bg_stop,
@@ -257,8 +357,10 @@ impl SessionManager {
         session_id: &str,
         limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
+        crate::sessions::records::validate_session_id(session_id)?;
         let live = self.lives.lock().await.get(session_id).cloned();
-        let (session, queue, queue_held, pending, pending_questions) = if let Some(live) = live {
+        let (mut session, queue, queue_held, pending, pending_questions) = if let Some(live) = live
+        {
             let state = live.inner.lock().await;
             (
                 state.session.clone(),
@@ -269,8 +371,18 @@ impl SessionManager {
             )
         } else {
             let session = self.stored_session(session_id).await?;
-            (session, Vec::new(), false, Vec::new(), Vec::new())
+            let deferred = if session.archived {
+                Vec::new()
+            } else {
+                crate::sessions::records::load_pending_deferred_questions(&self.engine, &session.id)
+                    .await
+            };
+            (session, Vec::new(), false, Vec::new(), deferred)
         };
+        if !pending_questions.is_empty() && session.pending_summary.is_none() {
+            session.pending_summary =
+                crate::sessions::pump::compute_pending_summary(&pending, &pending_questions);
+        }
         let (raw, has_more, stats) = self.history_page(&session.id, None, limit).await?;
         let session = self.engine.enrich(session).await;
         Ok(SessionDetail {
@@ -289,7 +401,7 @@ impl SessionManager {
         &self,
         session_id: &str,
         text: &str,
-        images: Vec<ImageAttachment>,
+        mut images: Vec<ImageAttachment>,
         steer: bool,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
@@ -297,8 +409,11 @@ impl SessionManager {
         if text.is_empty() && images.is_empty() {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
+        if text.len() > MAX_MESSAGE_TEXT_BYTES {
+            return Err(SessionError::InvalidInput("消息正文超出长度上限".into()));
+        }
+        let images_bytes = validate_message_images(&mut images)?;
         let images_count = images.len();
-        let images_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let lock_started = Instant::now();
@@ -316,10 +431,16 @@ impl SessionManager {
                         .into(),
                 ));
             }
-            (
-                is_busy(state.session.status),
-                state.session.parent_id.is_none(),
-            )
+            let busy = is_busy(state.session.status);
+            if busy {
+                let queued_bytes: usize = state.queue.iter().map(|m| m.text.len()).sum();
+                if queued_bytes.saturating_add(text.len()) > MAX_QUEUE_TOTAL_BYTES {
+                    return Err(SessionError::InvalidInput(
+                        "排队消息总量超出上限，请等待处理或取消部分排队消息".into(),
+                    ));
+                }
+            }
+            (busy, state.session.parent_id.is_none())
         };
         let outcome = if busy {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
@@ -361,6 +482,7 @@ impl SessionManager {
         let _action = live.action.lock().await;
         live.edit_queue(&self.engine, |state| {
             let removed = state.take_queued(queue_id)?;
+            state.clear_deferred_answer_owner(queue_id);
             if state.queue.is_empty()
                 && state.system_queue.is_empty()
                 && state.gate == QueueGate::Held
@@ -377,12 +499,14 @@ impl SessionManager {
         &self,
         session_ids: &[String],
     ) -> Result<Vec<Session>, SessionError> {
+        let _reorder_guard = self.reorder_pin_lock.lock().await;
         let mut current = self
             .engine
             .store
             .list_sessions(false, None)
             .await
             .map_err(|e| SessionError::Storage(e.to_string()))?;
+        self.overlay_live_sessions(&mut current).await;
         current.retain(|s| s.parent_id.is_none() && !s.archived && s.pinned_at.is_some());
         current.sort_by(|a, b| b.pinned_at.cmp(&a.pinned_at).then_with(|| a.id.cmp(&b.id)));
         let pinned_set: HashSet<&str> = current.iter().map(|s| s.id.as_str()).collect();

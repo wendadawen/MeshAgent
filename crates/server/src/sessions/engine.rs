@@ -46,6 +46,42 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    /// 逐级校验目录非软链并创建，防止 `<data_dir>/sessions` 被符号链接替换后逃逸出 `data_dir`。
+    async fn ensure_real_subdir(dir: &Path) -> Result<(), SessionError> {
+        match tokio::fs::symlink_metadata(dir).await {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(()),
+            Ok(_) => Err(SessionError::InvalidInput(format!(
+                "沙箱路径为符号链接或非目录: {}",
+                dir.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::create_dir(dir)
+                    .await
+                    .or_else(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .map_err(|err| {
+                        SessionError::Storage(format!("创建无项目沙箱目录失败: {err}"))
+                    })?;
+                let meta = tokio::fs::symlink_metadata(dir)
+                    .await
+                    .map_err(|err| SessionError::Storage(format!("校验沙箱目录失败: {err}")))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SessionError::InvalidInput(format!(
+                        "沙箱路径为符号链接或非目录: {}",
+                        dir.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(err) => Err(SessionError::Storage(format!("校验沙箱目录失败: {err}"))),
+        }
+    }
+
     /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/v4/sessions/<id>/workspace/` 存在；
     /// 若为无项目父会话拉起的子会话（`cwd = None` 且 `parent_id = Some(pid)`），共用父会话沙箱目录。
     pub(super) async fn resolve_working_dir(
@@ -56,14 +92,33 @@ impl Engine {
             return Ok(PathBuf::from(cwd));
         }
         let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
-        let sandbox = self
-            .data_dir
-            .join("sessions")
-            .join(owner_id)
-            .join("workspace");
-        tokio::fs::create_dir_all(&sandbox)
+        if owner_id.trim().is_empty()
+            || owner_id == "."
+            || owner_id == ".."
+            || owner_id.contains('/')
+            || owner_id.contains('\\')
+            || owner_id.contains('\0')
+        {
+            return Err(SessionError::InvalidInput("会话沙箱目录标识无效".into()));
+        }
+        Self::ensure_real_subdir(&self.data_dir).await?;
+        let sessions_dir = self.data_dir.join("sessions");
+        Self::ensure_real_subdir(&sessions_dir).await?;
+        let owner_dir = sessions_dir.join(owner_id);
+        Self::ensure_real_subdir(&owner_dir).await?;
+        let sandbox = owner_dir.join("workspace");
+        Self::ensure_real_subdir(&sandbox).await?;
+        let canon_data = tokio::fs::canonicalize(&self.data_dir)
             .await
-            .map_err(|err| SessionError::Storage(format!("创建无项目沙箱目录失败: {err}")))?;
+            .map_err(|err| SessionError::Storage(format!("解析数据目录真实路径失败: {err}")))?;
+        let canon_sandbox = tokio::fs::canonicalize(&sandbox)
+            .await
+            .map_err(|err| SessionError::Storage(format!("解析沙箱目录真实路径失败: {err}")))?;
+        if !canon_sandbox.starts_with(&canon_data) {
+            return Err(SessionError::InvalidInput(
+                "无项目沙箱目录不能逃逸出数据目录".into(),
+            ));
+        }
         Ok(sandbox)
     }
 

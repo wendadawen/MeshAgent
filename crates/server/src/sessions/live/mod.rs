@@ -3,7 +3,7 @@
 mod driver;
 mod persist;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,9 @@ use crate::sessions::SessionError;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
 use crate::util::now_ms;
-pub(in crate::sessions) use persist::{spawn_stop_driver, stop_driver};
+pub(in crate::sessions) use persist::{
+    STOP_DRIVER_TIMEOUT, spawn_stop_driver, stop_driver_bounded,
+};
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
 pub(in crate::sessions) struct FinishedTurn {
@@ -76,9 +78,32 @@ pub(in crate::sessions) struct LiveState {
     pub applied_auto_compact: Option<String>,
     /// 连续驱动异常退出（`AgentExited`）次数：成功回合清零，第 2 次起熔断搁置排队。
     pub consecutive_agent_exits: u32,
+    /// 正在冷启动/执行或已排队等待投递的异步提问回答（`question_id -> turn_id 或 queue_id`），防重复提交双重发射。
+    pub in_flight_deferred_answers: HashMap<String, String>,
 }
 
 impl LiveState {
+    pub(in crate::sessions) fn session_rev(&self) -> u64 {
+        self.session_rev
+    }
+
+    pub(in crate::sessions) fn next_rev(&self) -> u64 {
+        self.session_rev.saturating_add(1)
+    }
+
+    pub(in crate::sessions) fn set_session_rev(&mut self, rev: u64) {
+        self.session_rev = self.session_rev.max(rev);
+    }
+
+    pub(in crate::sessions) fn commit_session_rev(&mut self, rev: u64, session: Session) {
+        self.session = session;
+        self.set_session_rev(rev);
+    }
+
+    pub(in crate::sessions) fn clear_deferred_answer_owner(&mut self, owner: &str) {
+        self.in_flight_deferred_answers.retain(|_, v| v != owner);
+    }
+
     pub(in crate::sessions) fn advance_rev(&mut self) -> u64 {
         self.session_rev = self.session_rev.saturating_add(1);
         self.session_rev
@@ -136,14 +161,14 @@ impl LiveState {
     ) -> Option<FinishedTurn> {
         let turn = self.current_turn.take()?;
         let done = ok && !interrupted;
+        self.clear_deferred_answer_owner(&turn.id);
         self.pending.clear();
         if done {
             self.consecutive_agent_exits = 0;
-            // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
-            self.pending_questions.retain(|q| q.deferred);
-        } else {
-            self.pending_questions.clear();
         }
+        // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）不属于单轮阻塞 RPC，
+        // 仅在消息真实投递或归档时关闭，非关联轮次失败/打断或冷启动提前打断均不得静默清空。
+        self.pending_questions.retain(|q| q.deferred);
         if turn.reset_context_on_finish {
             self.session.context_limit = 0;
         }
@@ -283,6 +308,7 @@ impl LiveSession {
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 consecutive_agent_exits: 0,
+                in_flight_deferred_answers: HashMap::new(),
             }),
             persist_gate: Mutex::new(0),
             action: Mutex::new(()),

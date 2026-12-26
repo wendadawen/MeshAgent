@@ -1,6 +1,7 @@
 //! 会话落盘、内存装载与字段更新。
 
 mod model;
+mod validate;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,6 +19,9 @@ use crate::util::now_ms;
 pub use model::normalize_model_options;
 pub(in crate::sessions) use model::{
     ResolvedModel, normalize_model_params, resolve_provider_model,
+};
+pub(in crate::sessions) use validate::{
+    bounded_not_found, load_pending_deferred_questions, validate_session_id, validate_session_title,
 };
 
 /// 创建新会话的完整参数。
@@ -85,10 +89,10 @@ impl SessionManager {
             },
         )
         .await?;
-        let title = params
-            .title
-            .map(|value| value.trim().to_owned())
-            .unwrap_or_default();
+        let title = match params.title {
+            Some(value) => validate_session_title(&value)?,
+            None => String::new(),
+        };
         let now = now_ms();
         let session = Session {
             id: Uuid::new_v4().to_string(),
@@ -124,6 +128,7 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> Result<Arc<LiveSession>, SessionError> {
+        validate_session_id(session_id)?;
         if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live);
         }
@@ -141,7 +146,18 @@ impl SessionManager {
         }
         match self.stored_session(session_id).await {
             Ok(latest) => {
+                let archived = latest.archived;
                 candidate.inner.lock().await.refresh_from_stored(latest);
+                if !archived {
+                    let deferred = load_pending_deferred_questions(&self.engine, session_id).await;
+                    if !deferred.is_empty() {
+                        let mut state = candidate.inner.lock().await;
+                        if state.pending_questions.is_empty() && !state.session.archived {
+                            state.pending_questions = deferred;
+                            crate::sessions::pump::sync_pending_summary(&mut state);
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let mut lives = self.lives.lock().await;
@@ -162,12 +178,13 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> Result<Session, SessionError> {
+        validate_session_id(session_id)?;
         self.engine
             .store
             .get_session(session_id)
             .await
             .map_err(engine::map_store)?
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))
+            .ok_or_else(|| bounded_not_found(session_id))
     }
 
     async fn try_mutate<F>(
@@ -182,15 +199,22 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         let (rev, session) = {
-            let mut state = live.inner.lock().await;
-            update(&mut state.session)?;
+            let state = live.inner.lock().await;
+            let mut candidate = state.session.clone();
+            update(&mut candidate)?;
             if touch_updated_at {
-                state.session.updated_at = now_ms();
+                candidate.updated_at = now_ms();
             }
-            state.snapshot()
+            (state.next_rev(), candidate)
         };
         live.persist_snapshot(&self.engine, rev, &session, None)
             .await?;
+        {
+            let mut state = live.inner.lock().await;
+            if state.session_rev() < rev {
+                state.commit_session_rev(rev, session.clone());
+            }
+        }
         Ok(self.engine.enrich(session).await)
     }
 
@@ -218,25 +242,30 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("模型不能为空".into()));
         }
         let live = self.live_for(session_id).await?;
-        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行；并发切厂商时释放锁重探。
-        let mut probed_provider = live.inner.lock().await.session.provider;
-        let mut probed = self.engine.providers.probe_one(probed_provider).await;
-        let (_action, current) = loop {
-            let action = live.action.lock().await;
-            let current = {
-                let state = live.inner.lock().await;
-                if state.session.archived {
-                    return Err(SessionError::Archived);
-                }
-                state.session.clone()
-            };
-            if current.provider == probed_provider {
-                break (action, current);
+        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行；并发切厂商时拒绝写入旧厂商模型。
+        let probed_provider = live.inner.lock().await.session.provider;
+        let probed = self.engine.providers.probe_one(probed_provider).await;
+        let _action = live.action.lock().await;
+        let current = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
             }
-            drop(action);
-            probed_provider = current.provider;
-            probed = self.engine.providers.probe_one(probed_provider).await;
+            if state.session.provider != probed_provider {
+                return Err(SessionError::InvalidInput(
+                    "会话已切换 Agent，请重新选择模型".into(),
+                ));
+            }
+            state.session.clone()
         };
+        // 子会话切模型同样受全局派工授权白名单约束，禁止绕过派工策略。
+        if current.parent_id.is_some() && !self.is_model_delegated(current.provider, model).await? {
+            return Err(SessionError::InvalidInput(format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                current.provider.as_str(),
+                model
+            )));
+        }
         let model_changed = current.model != model;
         let raw_fast = fast.unwrap_or(if model_changed { false } else { current.fast });
         let raw_thinking = thinking.unwrap_or(if model_changed {
@@ -289,26 +318,46 @@ impl SessionManager {
         const MAX_SYNC_RETRIES: usize = 4;
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
+        // 复核子会话权限上限：Ask 父会话禁止将其子会话提权为 Auto。
+        let parent_id = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            state.session.parent_id.clone()
+        };
+        if permission == PermissionMode::Auto
+            && let Some(pid) = parent_id.as_deref()
+        {
+            let parent = self.get_session(pid).await?;
+            if parent.permission != PermissionMode::Auto {
+                return Err(SessionError::InvalidInput(
+                    "Ask 模式父会话的子会话不允许提权为 Auto".into(),
+                ));
+            }
+        }
         let mut synced_gen: Option<u64> = None;
         let mut committed = None;
         for _ in 0..=MAX_SYNC_RETRIES {
             let sync_target = {
-                let mut state = live.inner.lock().await;
+                let state = live.inner.lock().await;
                 if state.session.archived {
                     return Err(SessionError::Archived);
                 }
                 match state.driver.clone() {
-                    // 无存活驱动或已同步当前代际：在单次 inner 锁内提交权限并拍快照，消除与冷启动的双锁竞态。
+                    // 先落盘再提交内存字段，避免持久化失败时内存与 SQLite 状态分裂。
                     None => {
-                        state.session.permission = permission;
-                        state.session.updated_at = now_ms();
-                        committed = Some(state.snapshot());
+                        let mut updated = state.session.clone();
+                        updated.permission = permission;
+                        updated.updated_at = now_ms();
+                        committed = Some((state.next_rev(), updated));
                         break;
                     }
                     Some(_) if synced_gen == Some(state.driver_gen) => {
-                        state.session.permission = permission;
-                        state.session.updated_at = now_ms();
-                        committed = Some(state.snapshot());
+                        let mut updated = state.session.clone();
+                        updated.permission = permission;
+                        updated.updated_at = now_ms();
+                        committed = Some((state.next_rev(), updated));
                         break;
                     }
                     Some(driver) => (driver, state.driver_gen),
@@ -327,6 +376,14 @@ impl SessionManager {
         };
         live.persist_snapshot(&self.engine, rev, &updated, None)
             .await?;
+        {
+            let mut state = live.inner.lock().await;
+            if state.session_rev() < rev {
+                state.session.permission = permission;
+                state.session.updated_at = updated.updated_at;
+                state.set_session_rev(rev);
+            }
+        }
         Ok(self.engine.enrich(updated).await)
     }
 
@@ -335,12 +392,14 @@ impl SessionManager {
         session_id: &str,
         title: &str,
     ) -> Result<Session, SessionError> {
-        let title = title.trim();
+        let title = validate_session_title(title)?;
         if title.is_empty() {
             return Err(SessionError::InvalidInput("标题不能为空".into()));
         }
-        let title = title.to_owned();
         self.try_mutate(session_id, true, move |session| {
+            if session.archived {
+                return Err(SessionError::Archived);
+            }
             session.title = title;
             Ok(())
         })
@@ -352,6 +411,7 @@ impl SessionManager {
         session_id: &str,
         pinned: bool,
     ) -> Result<Session, SessionError> {
+        let _pin_guard = self.reorder_pin_lock.lock().await;
         self.try_mutate(session_id, false, move |session| {
             if session.parent_id.is_some() {
                 return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
@@ -422,13 +482,20 @@ impl SessionManager {
     /// 卸掉指定厂商当前处于空闲态的常驻驱动，使新修改的厂商级策略在下轮自动热重载生效。
     pub async fn reap_idle_provider(&self, provider: ProviderKind) -> usize {
         let lives: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
-        let mut count = 0;
+        let mut tasks = tokio::task::JoinSet::new();
         for live in lives {
-            let matched = {
-                let st = live.inner.lock().await;
-                st.session.provider == provider && st.driver.is_some()
-            };
-            if matched && live.try_detach_if_idle(&self.engine).await {
+            let engine = self.engine.clone();
+            tasks.spawn(async move {
+                let matched = {
+                    let st = live.inner.lock().await;
+                    st.session.provider == provider && st.driver.is_some()
+                };
+                matched && live.try_detach_if_idle(&engine).await
+            });
+        }
+        let mut count = 0;
+        while let Some(res) = tasks.join_next().await {
+            if matches!(res, Ok(true)) {
                 count += 1;
             }
         }

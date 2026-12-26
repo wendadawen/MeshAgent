@@ -12,6 +12,9 @@ use crate::sessions::engine::{self, Engine};
 use crate::sessions::queue_state::QueueGate;
 use crate::util::now_ms;
 
+/// 等待旧驱动 `stop()` 退出的有界超时，避免单点挂起死锁 `live.action` 或队头阻塞全局收割。
+pub(in crate::sessions) const STOP_DRIVER_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl LiveSession {
     /// 单事务提交归档/恢复（含 `SessionUpdated` 与可选的 `TurnFinished`/`QueueUpdated`），
     /// 仅在数据库落盘成功后精准更新内存字段与清理队列/待决审批，绝不覆写并发状态或提前丢态。
@@ -181,22 +184,35 @@ impl LiveSession {
     pub(in crate::sessions) async fn detach_driver_bounded(&self, timeout: Duration) {
         let (driver, _) = self.inner.lock().await.take_driver();
         if let Some(driver) = driver {
-            let handle = tokio::spawn(stop_driver(driver));
-            let _ = tokio::time::timeout(timeout, handle).await;
+            stop_driver_bounded(driver, timeout).await;
         }
     }
 }
 
-/// 所有摘除旧驱动入口的统一收尾：回收进程（`wait` 决定是否等待退出）并交还待广播的离线快照。
+/// 所有摘除旧驱动入口的统一收尾：回收进程（`wait` 决定是否有界等待退出）并交还待广播的离线快照。
 async fn retire_driver((driver, snapshot): TakenDriver, wait: bool) -> Option<SessionSnapshot> {
     if let Some(driver) = driver {
         if wait {
-            stop_driver(driver).await;
+            stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
         } else {
             spawn_stop_driver(driver);
         }
     }
     snapshot
+}
+
+/// 有界等待驱动停止：超时后交由已派生任务后台兜底，绝不永久持锁卡死调用方。
+pub(in crate::sessions) async fn stop_driver_bounded(
+    driver: Arc<dyn DriverSession>,
+    timeout: Duration,
+) {
+    let handle = tokio::spawn(stop_driver(driver));
+    if tokio::time::timeout(timeout, handle).await.is_err() {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "关闭驱动超时，已交由后台继续收尾"
+        );
+    }
 }
 
 pub(in crate::sessions) fn spawn_stop_driver(driver: Arc<dyn DriverSession>) {
