@@ -1,14 +1,19 @@
 // 对话滚动控制器核心原语：从 useChatScroll 抽离测量、锚点回补、贴底与切窗动作，守住 Hook 体量与单职责。
 
 import type { Dispatch, RefObject, SetStateAction } from "react";
+import type { NotifyKind } from "../../bridge/interface";
 import {
   alignToViewportAnchor,
+  ANCHOR_BOTTOM_GAP,
+  ANCHOR_TOP_GAP,
+  BOTTOM_EPSILON,
   capturePrependAnchor,
   captureViewportAnchor,
   CHAT_VIRTUAL_THRESHOLD,
   computeChatWindow,
   computePrependDelta,
-  ESTIMATED_ENTRY_H,
+  distBottom,
+  estimateEntryHeight,
   findEntryNode,
   getCachedOffsets,
   sameWindowIndices,
@@ -24,10 +29,18 @@ import {
   type SavedScrollPosition,
 } from "./scrollMemory";
 
-export const BOTTOM_EPSILON = 36;
-export const SHOW_JUMP = 400;
+export { BOTTOM_EPSILON };
+export const SHOW_JUMP = 280;
 const TOP_LOAD_THRESHOLD = 180;
+const TOP_LOAD_COOLDOWN_MS = 250;
 const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
+
+/** 按视口高度计算回底胶囊迟滞显隐阈值，杜绝在单一像素线上反复闪烁。 */
+export function getPillThresholds(clientHeight: number): { showAt: number; hideAt: number } {
+  const showAt =
+    clientHeight > 0 ? Math.min(280, Math.max(160, Math.round(clientHeight * 0.45))) : 220;
+  return { showAt, hideAt: Math.round(showAt * 0.55) };
+}
 
 /** 判断当前时间线是否满足不足一屏时自动续拉更早历史的前置条件（单一真源）。 */
 export function canAutoFillTimeline(opts: ChatScrollOptions): boolean {
@@ -60,23 +73,30 @@ interface ChatScrollActionsDeps {
   setWin: Dispatch<SetStateAction<ChatScrollWindowState>>;
 }
 
-/** 取消所有挂起的滚动/抑制 rAF 与跳底超时句柄，确保组件卸载零泄漏。 */
+/** 取消所有挂起的滚动/抑制 rAF 与跳底/冷却超时句柄，确保组件卸载零泄漏。 */
 export function cancelScrollRafs(s: ChatScrollState) {
-  if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
-  if (s.windowRaf !== null) window.cancelAnimationFrame(s.windowRaf);
-  if (s.resizeRaf !== null) window.cancelAnimationFrame(s.resizeRaf);
-  if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
-  if (s.suppressTopRaf !== null) window.cancelAnimationFrame(s.suppressTopRaf);
-  if (s.suppressFollowRaf !== null) window.cancelAnimationFrame(s.suppressFollowRaf);
+  for (const id of [
+    s.followRaf,
+    s.windowRaf,
+    s.resizeRaf,
+    s.skipRaf,
+    s.collapseRaf,
+    s.suppressFollowRaf,
+  ]) {
+    if (id !== null) window.cancelAnimationFrame(id);
+  }
+  if (s.suppressTopTimer !== null) window.clearTimeout(s.suppressTopTimer);
   if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
-  s.followRaf =
-    s.windowRaf =
-    s.resizeRaf =
-    s.skipRaf =
-    s.suppressTopRaf =
-    s.suppressFollowRaf =
-    s.jumpTimer =
-      null;
+  Object.assign(s, {
+    followRaf: null,
+    windowRaf: null,
+    resizeRaf: null,
+    skipRaf: null,
+    collapseRaf: null,
+    suppressFollowRaf: null,
+    suppressTopTimer: null,
+    jumpTimer: null,
+  });
 }
 
 export function createChatScrollActions(deps: ChatScrollActionsDeps) {
@@ -148,24 +168,24 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     setWin((w) => (w.top === top ? { ...w, epoch: w.epoch + 1 } : { ...w, top }));
   };
 
+  // 只做纯锚点回补，禁止同帧反向调用 syncWindowTop 触发立刻裁剪（根治上滑虚拟化乒乓循环）。
   const alignViewport = (box: HTMLDivElement) => {
     const prevTop = s.lastScrollTop;
     const adjusted = alignToViewportAnchor(box, flowRef.current, s.viewAnchor, prevTop);
     if (adjusted) {
       s.programmaticTop = Math.abs(box.scrollTop - prevTop) >= 0.5 ? box.scrollTop : null;
       syncMetrics(box);
-      syncWindowTop(box);
     }
     return adjusted;
   };
 
   const suppressTopBriefly = () => {
     s.suppressTopLoad = true;
-    if (s.suppressTopRaf !== null) window.cancelAnimationFrame(s.suppressTopRaf);
-    s.suppressTopRaf = window.requestAnimationFrame(() => {
-      s.suppressTopRaf = null;
+    if (s.suppressTopTimer !== null) window.clearTimeout(s.suppressTopTimer);
+    s.suppressTopTimer = window.setTimeout(() => {
+      s.suppressTopTimer = null;
       s.suppressTopLoad = false;
-    });
+    }, TOP_LOAD_COOLDOWN_MS);
   };
 
   const suppressFollowBriefly = () => {
@@ -200,19 +220,41 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     return true;
   };
 
-  const alignToAnchor = (box: HTMLDivElement, target: HTMLElement | null) => {
+  const alignToAnchor = (box: HTMLDivElement, target: HTMLElement | null, kind?: NotifyKind) => {
     s.jumping = false;
     if (!target) {
       settleJump(box);
       setPill("none");
       return;
     }
-    const delta = target.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    const boxRect = box.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const viewH = boxRect.height > 0 ? boxRect.height : box.clientHeight;
+    let desiredOffset = viewH > 0 ? ANCHOR_TOP_GAP : 0;
+    if (viewH > 0 && (kind === "approval" || kind === "question")) {
+      // 待审批/待提问对齐至视口中下区域，保留上方 ~35% 上下文可见且避免卡片底边裁切。
+      const idealTop = Math.round(viewH * 0.35);
+      desiredOffset =
+        targetRect.height > 0
+          ? Math.max(
+              ANCHOR_TOP_GAP,
+              Math.min(idealTop, viewH - ANCHOR_BOTTOM_GAP - targetRect.height),
+            )
+          : idealTop;
+    } else if (viewH > 0 && kind === "failed") {
+      // 失败回合优先让错误区与重试按钮完整落入视口下半区可见。
+      desiredOffset =
+        targetRect.height > 0
+          ? Math.max(ANCHOR_TOP_GAP, viewH - ANCHOR_BOTTOM_GAP - targetRect.height)
+          : Math.round(viewH * 0.55);
+    }
+    const delta = targetRect.top - boxRect.top - desiredOffset;
     setProgrammaticScroll(box, box.scrollTop + delta);
     const distance = s.lastScrollH - s.lastScrollTop - s.lastClientH;
     s.stick = distance <= BOTTOM_EPSILON;
     s.viewAnchor = s.stick ? null : captureViewportAnchor(box, flowRef.current);
-    setPill(distance > SHOW_JUMP ? "jump" : "none");
+    const { showAt } = getPillThresholds(box.clientHeight);
+    setPill(!s.stick && distance > showAt ? "jump" : "none");
     if (box.scrollTop <= TOP_LOAD_THRESHOLD) suppressTopBriefly();
     syncWindowTop(box, { force: true });
   };
@@ -225,7 +267,7 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       s.pendingAnchor = null;
       s.viewAnchor = null;
     } else {
-      s.pendingAnchor = capturePrependAnchor(scrollRef.current, flowRef.current);
+      s.pendingAnchor = capturePrependAnchor(scrollRef.current, flowRef.current, cur.entries);
       s.viewAnchor = captureViewportAnchor(scrollRef.current, flowRef.current);
     }
     cur.onLoadEarlier();
@@ -248,22 +290,27 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     if (!area) return;
     const targetNode = findEntryNode(area, matchKey);
     if (!targetNode) return;
+    const hitNode = targetNode.querySelector<HTMLElement>("[data-search-part-hit]") ?? targetNode;
     s.lastMatchKey = focusKey;
     s.jumping = s.stick = false;
     suppressTopBriefly();
     const box = scrollRef.current;
     if (box) {
       const boxRect = box.getBoundingClientRect();
-      const targetRect = targetNode.getBoundingClientRect();
+      const targetRect = hitNode.getBoundingClientRect();
       if (boxRect.height > 0 && targetRect.height > 0) {
-        const delta = targetRect.top - boxRect.top - (boxRect.height - targetRect.height) / 2;
+        // 超高长回合（> 0.75 屏）改按顶安全距对齐，不再强行几何居中把开头甩出视口。
+        const delta =
+          targetRect.height > boxRect.height * 0.75
+            ? targetRect.top - (boxRect.top + ANCHOR_TOP_GAP)
+            : targetRect.top - boxRect.top - (boxRect.height - targetRect.height) / 2;
         setProgrammaticScroll(box, box.scrollTop + delta);
         s.viewAnchor = captureViewportAnchor(box, area);
         syncWindowTop(box);
         return;
       }
     }
-    targetNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    hitNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
   };
 
   const handleScroll = () => {
@@ -328,11 +375,14 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       s.viewAnchor = captureViewportAnchor(el, flowRef.current);
       syncWindowTop(el, { force: true });
     }
+    const { showAt, hideAt } = getPillThresholds(ch);
     if (s.stick) {
       s.viewAnchor = null;
       setPill("none");
       forgetScrollPosition(optsRef.current.memoryKey);
-    } else if (dist > SHOW_JUMP) {
+    } else if (dist <= hideAt) {
+      setPill("none");
+    } else if (dist > showAt) {
       setPill((p) => (p === "none" ? "jump" : p));
     }
     if (!s.suppressTopLoad && movingUp && (!s.stick || dist > 1) && st <= TOP_LOAD_THRESHOLD) {
@@ -340,75 +390,64 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     }
   };
 
-  const followOnSend = () => {
-    const cur = scrollRef.current;
-    // 用户主动发出新消息时始终切回底部跟随，避免从长回复开头或上文追问后看不见刚发出的消息与回复。
-    if (s.skipRaf !== null) {
-      window.cancelAnimationFrame(s.skipRaf);
-      s.skipRaf = null;
+  /** 统一跳底/发信回底策略：尾条未挂载或距底超 1.5 屏直接切尾窗并同步贴底；近距且尾条已挂载走原生平滑滚动。 */
+  const scrollToBottom = (el: HTMLDivElement | null) => {
+    if (s.skipRaf !== null) window.cancelAnimationFrame(s.skipRaf);
+    if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
+    if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
+    s.skipRaf = s.followRaf = s.jumpTimer = null;
+    if (s.focusKey) setWin((w) => (w.released === s.focusKey ? w : { ...w, released: s.focusKey }));
+    setPill("none");
+    forgetScrollPosition(optsRef.current.memoryKey);
+    if (!el) {
+      Object.assign(s, { stick: true, jumping: false, skipPin: false, jumpTarget: 0 });
+      return;
     }
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    const dist = Math.max(0, target - el.scrollTop);
+    const curEntries = optsRef.current.entries;
+    const tailMounted = curEntries.length === 0 || s.range.end >= curEntries.length - 1;
+    const ch = el.clientHeight;
+    if (
+      !tailMounted ||
+      ch <= 0 ||
+      dist > ch * 1.5 ||
+      dist < NEAR_BOTTOM ||
+      typeof el.scrollTo !== "function"
+    ) {
+      Object.assign(s, {
+        stick: true,
+        jumping: false,
+        skipPin: false,
+        jumpTarget: 0,
+        viewAnchor: null,
+      });
+      syncWindowTop(el, { force: true });
+      pinBottom(el);
+      return;
+    }
+    Object.assign(s, { stick: true, jumping: true, skipPin: false, jumpTarget: target });
+    el.scrollTo({ top: target, behavior: "smooth" });
+    s.jumpTimer = window.setTimeout(() => {
+      s.jumpTimer = null;
+      if (scrollRef.current && s.jumping && s.stick) settleJump(scrollRef.current);
+    }, 800);
+  };
+
+  const followOnSend = () => {
+    // 用户主动发出新消息时始终切回底部跟随，避免从长回复开头或上文追问后看不见刚发出的消息与回复。
     Object.assign(s, {
-      stick: true,
-      jumping: false,
-      skipPin: false,
       suppressFollow: false,
       touch: "idle",
       touchX: null,
       touchY: null,
       touchStartTop: null,
       topPullFired: false,
-      viewAnchor: null,
     });
-    if (s.focusKey) {
-      setWin((w) => (w.released === s.focusKey ? w : { ...w, released: s.focusKey }));
-    }
-    setPill("none");
-    forgetScrollPosition(optsRef.current.memoryKey);
-    // 若虚拟窗口尚未覆盖尾部，先触发切窗挂载尾条再贴底，消除先闪一整屏空白垫片再二次跳动。
-    if (cur && optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD) {
-      syncWindowTop(cur, { force: true });
-    }
-    if (s.followRaf !== null) window.cancelAnimationFrame(s.followRaf);
-    s.followRaf = window.requestAnimationFrame(() => {
-      const box = scrollRef.current;
-      if (!box || !s.stick) {
-        s.followRaf = null;
-        return;
-      }
-      settleJump(box);
-      s.followRaf = window.requestAnimationFrame(() => {
-        s.followRaf = null;
-        if (scrollRef.current && s.stick) pinBottom(scrollRef.current);
-      });
-    });
+    scrollToBottom(scrollRef.current);
   };
 
-  const jump = () => {
-    const el = scrollRef.current;
-    if (s.skipRaf !== null) {
-      window.cancelAnimationFrame(s.skipRaf);
-      s.skipRaf = null;
-    }
-    Object.assign(s, { stick: true, jumping: true, skipPin: false });
-    if (s.focusKey) setWin((w) => ({ ...w, released: s.focusKey }));
-    setPill("none");
-    if (s.jumpTimer !== null) window.clearTimeout(s.jumpTimer);
-    s.jumpTimer = null;
-    if (!el) {
-      s.jumpTarget = 0;
-      return;
-    }
-    const target = Math.max(0, el.scrollHeight - el.clientHeight);
-    s.jumpTarget = target;
-    el.scrollTo({ top: target, behavior: "smooth" });
-    if (target - el.scrollTop < NEAR_BOTTOM) settleJump(el);
-    else {
-      s.jumpTimer = window.setTimeout(() => {
-        s.jumpTimer = null;
-        if (scrollRef.current && s.jumping && s.stick) settleJump(scrollRef.current);
-      }, 800);
-    }
-  };
+  const jump = () => scrollToBottom(scrollRef.current);
 
   const reconcileVirtualLayout = (
     box: HTMLDivElement,
@@ -420,7 +459,7 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     spacerChanged: boolean,
   ) => {
     if (s.stick) {
-      if (spacerChanged) pinBottom(box);
+      if (spacerChanged || distBottom(box) > 1) pinBottom(box);
       return;
     }
     const aligned = s.viewAnchor ? alignViewport(box) : null;
@@ -449,34 +488,68 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     area: HTMLDivElement,
     saved: SavedScrollPosition,
   ) => {
+    const restoredTop = computeRestoredScrollTop(box, area, saved);
+    if (restoredTop === null) {
+      forgetScrollPosition(optsRef.current.memoryKey);
+      settleJump(box);
+      setPill("none");
+      return;
+    }
     s.stick = false;
     s.jumping = false;
-    setProgrammaticScroll(box, computeRestoredScrollTop(box, area, saved));
+    setProgrammaticScroll(box, restoredTop);
     const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
     s.stick = distance <= BOTTOM_EPSILON;
     s.viewAnchor = s.stick ? null : captureViewportAnchor(box, area);
-    setPill(s.stick ? "none" : distance > SHOW_JUMP ? "jump" : "none");
+    const { showAt } = getPillThresholds(box.clientHeight);
+    setPill(!s.stick && distance > showAt ? "jump" : "none");
     if (box.scrollTop <= TOP_LOAD_THRESHOLD) suppressTopBriefly();
     syncWindowTop(box);
   };
 
+  const alignByPrependCandidates = (el: HTMLDivElement) => {
+    const cands = s.pendingAnchor?.candidates;
+    if (!cands || cands.length === 0) return null;
+    const prevTop = s.lastScrollTop;
+    for (const cand of cands) {
+      const candidateAnchor = { key: cand.key, docTop: cand.docTop };
+      const res = alignToViewportAnchor(el, flowRef.current, candidateAnchor, prevTop);
+      if (res !== null) {
+        if (res) {
+          s.programmaticTop = Math.abs(el.scrollTop - prevTop) >= 0.5 ? el.scrollTop : null;
+          syncMetrics(el);
+        }
+        return res;
+      }
+    }
+    return null;
+  };
+
   const compensatePrepend = (el: HTMLDivElement, addedCount: number, winVh: number) => {
     const pendingAnchor = s.pendingAnchor;
-    s.pendingAnchor = null;
     if (s.stick && !s.jumping) {
+      s.pendingAnchor = null;
       // 贴底态自动补页（canAutoFill）维持钉底，绝不污染 viewAnchor 或压制后续跟底。
       pinBottom(el);
       suppressTopBriefly();
       return;
     }
     const virtualized = optsRef.current.entries.length > CHAT_VIRTUAL_THRESHOLD && winVh > 0;
-    const aligned = virtualized && s.viewAnchor ? alignViewport(el) : null;
-    const fallback =
-      aligned !== null
-        ? 0
-        : virtualized && s.viewAnchor
-          ? addedCount * ESTIMATED_ENTRY_H
-          : computePrependDelta(el, flowRef.current, pendingAnchor, s.lastScrollH);
+    const aligned = virtualized
+      ? (alignByPrependCandidates(el) ?? (s.viewAnchor ? alignViewport(el) : null))
+      : null;
+    s.pendingAnchor = null;
+    let fallback = 0;
+    if (aligned === null) {
+      if (virtualized && (s.viewAnchor || pendingAnchor)) {
+        const curEntries = optsRef.current.entries;
+        for (let i = 0; i < Math.min(addedCount, curEntries.length); i += 1) {
+          fallback += estimateEntryHeight(curEntries[i]!);
+        }
+      } else {
+        fallback = computePrependDelta(el, flowRef.current, pendingAnchor, s.lastScrollH);
+      }
+    }
     if (fallback > 0) {
       setProgrammaticScroll(el, el.scrollTop + fallback);
       syncWindowTop(el);

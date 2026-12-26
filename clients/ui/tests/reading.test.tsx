@@ -69,33 +69,50 @@ it("页面可见、恢复前台或补齐历史不替用户已读；操作当前�
   ).toEqual([[mark]]);
 });
 
-it("执行中展示过程；完成后折叠，结论可直接阅读，展开能找回原文", () => {
+it("执行中展示过程且刚完成时保留展开防跳动；历史已完成回合默认折叠，展开能找回原文", () => {
   act(() => useMesh.setState({ timelines: { s1: reply(false) } }));
-  render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+  const liveView = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
   expect(screen.getByText("我先看看日志")).toBeTruthy();
   act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
-  expect(screen.queryByText("我先看看日志")).toBeNull();
+  expect(screen.getByText("我先看看日志")).toBeTruthy();
   expect(screen.getByText("这是最终结论").closest("[data-reply-start]")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /收起执行过程/ }));
+  expect(screen.queryByText("我先看看日志")).toBeNull();
+  liveView.unmount();
+
+  // 重新打开历史已完成回合：默认折叠，点击「查看执行过程」可展开原文。
+  render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+  expect(screen.queryByText("我先看看日志")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /查看执行过程/ }));
   expect(screen.getByText("我先看看日志")).toBeTruthy();
 });
 
-it("初次加载定位长回复开头，之后事件不抢走手动滚动的位置", () => {
-  const size = vi
-    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-    .mockImplementation(function (this: HTMLElement) {
-      return new DOMRect(0, this.dataset.replyStart ? 450 : 50, 390, 700);
-    });
-  const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
-  const replyNode = screen.getByText("这是最终结论").closest("[data-reply-start]");
-  expect(replyNode).toBeTruthy();
-  const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-  expect(box?.scrollTop).toBe(400);
-  if (!box) throw new Error("缺少对话滚动区域");
-  box.scrollTop = 120;
-  act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
-  expect(box.scrollTop).toBe(120);
-  size.mockRestore();
+it("初次打开会话默认落底，之后事件不抢走手动滚动的位置", () => {
+  const origScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+  const origClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+    configurable: true,
+    get: () => 1100,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get: () => 700,
+  });
+  try {
+    const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+    const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    expect(box?.scrollTop).toBe(400);
+    if (!box) throw new Error("缺少对话滚动区域");
+    box.scrollTop = 120;
+    fireEvent.scroll(box);
+    act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
+    expect(box.scrollTop).toBe(120);
+  } finally {
+    if (origScroll) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScroll);
+    else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
+    if (origClient) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClient);
+    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+  }
 });
 
 it("插话留在原轮，折叠后仍可看到用户输入；来自其他轮次的内容不显示", () => {
@@ -191,27 +208,37 @@ it("微幅上滑或手机手指按住时，流式增高不抢视图；滚回底�
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(1200);
 
-  // 手机手指仅按住未实际滚动期间，流式增高暂不抢视图；松手后补回贴底，不永久脱底。
+  // 手机手指按住且增高 <= 2 * BOTTOM_EPSILON（72px）时，松手柔和追平继续贴底。
   fireEvent.touchStart(box);
-  metrics.scrollHeight = 1850;
+  metrics.scrollHeight = 1750;
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(1200);
-  // 按住期间即便收到同位置 scroll 也不误判脱底。
   fireEvent.scroll(box);
   fireEvent.touchEnd(window);
-  expect(box.scrollTop).toBe(1350);
-  metrics.scrollHeight = 1900;
+  expect(box.scrollTop).toBe(1250);
+  metrics.scrollHeight = 1800;
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(1400);
+  expect(box.scrollTop).toBe(1300);
 
-  // 向上拨动滚轮即使尚未触发 scroll，也会立即松开吸底。
-  fireEvent.wheel(box, { deltaY: -40 });
+  // 若按住期间流式已拉开超过 72px，松手绝不突兀拽底，而是柔和释放贴底并提示新消息。
+  fireEvent.touchStart(box);
   metrics.scrollHeight = 1950;
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(1400);
+  expect(box.scrollTop).toBe(1300);
+  fireEvent.touchEnd(window);
+  expect(box.scrollTop).toBe(1300);
+  expect(screen.getByRole("button", { name: "查看新消息" })).toBeTruthy();
+
+  // 重新滚回底部恢复贴底后，向上拨动滚轮立即松开吸底。
+  box.scrollTop = 1450;
+  fireEvent.scroll(box);
+  fireEvent.wheel(box, { deltaY: -40 });
+  metrics.scrollHeight = 2000;
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(1450);
 });
 
-it("跳底途中被滚轮、按键或手动上滚打断后不再强拉回底；无 scrollend 时也不锁定", () => {
+it("跳底近距走平滑滚动并可随时打断，远距（>1.5 屏）直接同步贴底无二段瞬移", () => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   act(() => useMesh.setState({ timelines: { s1: reply(false) } }));
@@ -223,39 +250,45 @@ it("跳底途中被滚轮、按键或手动上滚打断后不再强拉回底；�
   box.scrollTo = vi.fn();
   act(() => FakeResizeObserver.flush());
 
-  box.scrollTop = 600;
+  // 距底 600px（<= 1.5 * 500 = 750 且尾条已挂载）：走原生平滑滚动，途中上滚立刻打断。
+  box.scrollTop = 900;
   fireEvent.scroll(box);
-  const jumpBtn = screen.getByRole("button", { name: "回到底部" });
-  fireEvent.click(jumpBtn);
+  fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
   expect(box.scrollTo).toHaveBeenCalledWith({ top: 1500, behavior: "smooth" });
 
-  // 中途向上滚：立刻取消跳底并松开吸底。
-  box.scrollTop = 580;
+  box.scrollTop = 880;
   fireEvent.scroll(box);
-  metrics.scrollHeight = 2200;
+  metrics.scrollHeight = 2100;
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(580);
+  expect(box.scrollTop).toBe(880);
 
-  // 不触发 scrollend：再次点击跳底，抵达原目标 1700 时期间流式又长到 2400，仍立刻解锁并补齐贴底。
-  const jumpBtn2 = screen.getByRole("button", { name: "回到底部" });
-  fireEvent.click(jumpBtn2);
-  expect(box.scrollTo).toHaveBeenLastCalledWith({ top: 1700, behavior: "smooth" });
-  metrics.scrollHeight = 2400;
-  box.scrollTop = 1700;
+  // 不触发 scrollend：再次点击近距跳底（dist = 720 <= 750），抵达原目标 1600 时期间流式长到 2200 仍补齐贴底。
+  fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
+  expect(box.scrollTo).toHaveBeenLastCalledWith({ top: 1600, behavior: "smooth" });
+  metrics.scrollHeight = 2200;
+  box.scrollTop = 1600;
   fireEvent.scroll(box);
-  expect(box.scrollTop).toBe(1900);
+  expect(box.scrollTop).toBe(1700);
 
-  // 再次离开底部后跳底，若平滑滚动未推进并被键盘打断，不锁定跳底状态且不抢视图。
-  box.scrollTop = 700;
+  // 键盘打断平滑跳底后不锁定且不抢视图。
+  box.scrollTop = 1100;
   fireEvent.scroll(box);
   fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
   fireEvent.keyDown(box, { key: "PageUp" });
-  metrics.scrollHeight = 2500;
+  metrics.scrollHeight = 2300;
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(700);
+  expect(box.scrollTop).toBe(1100);
+
+  // 远距（dist = 1600 > 750）点击回底：直接同步贴底，不调 scrollTo 做跨屏慢滚。
+  vi.mocked(box.scrollTo).mockClear();
+  box.scrollTop = 200;
+  fireEvent.scroll(box);
+  fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
+  expect(box.scrollTo).not.toHaveBeenCalled();
+  expect(box.scrollTop).toBe(1800);
 });
 
-it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复保留开头，流式会话直达底部", () => {
+it("切换会话不沿用上个会话滚动位置；已完成与流式会话切入均默认直达底部", () => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   const s2 = makeSession({
@@ -270,30 +303,10 @@ it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复�
     provider: "agy",
     model: "gemini-2.5-pro",
   });
-  const size = vi
-    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-    .mockImplementation(function (this: HTMLElement) {
-      return new DOMRect(0, this.dataset.replyStart ? 460 : 60, 780, 600);
-    });
   useMesh.setState({
     sessions: [session, s2, s3],
     timelines: { s1: reply(true), s2: reply(true), s3: reply(false) },
   });
-
-  const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
-  const box1 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-  if (!box1) throw new Error("缺少滚动区域");
-  box1.scrollTop = 123;
-
-  // 切换到 s2：不沿用 s1 的 123，且略超一屏（distance=60 < 90）时 ResizeObserver 不把开头滚走。
-  act(() => useMesh.setState({ activeId: "s2" }));
-  const box2 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-  if (!box2) throw new Error("缺少 s2 滚动区域");
-  expect(box2).not.toBe(box1);
-  expect(box2.scrollTop).toBe(400);
-  setMetrics(box2, { scrollHeight: 1060, clientHeight: 600 });
-  // 模拟在真实尺寸下重新打开 s2：distance = 1060 - 600 - 400 = 60。
-  act(() => useMesh.setState({ activeId: "s1" }));
   const origLayout = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
   const origClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
   Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
@@ -305,14 +318,17 @@ it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复�
     get: () => 600,
   });
   try {
-    act(() => useMesh.setState({ activeId: "s2" }));
-    const box2Real = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-    if (!box2Real) throw new Error("缺少 s2 滚动区域");
-    expect(box2Real.scrollTop).toBe(400);
-    act(() => FakeResizeObserver.flush());
-    expect(box2Real.scrollTop).toBe(400);
+    const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    const box1 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    if (!box1) throw new Error("缺少滚动区域");
+    box1.scrollTop = 123;
 
-    // 切换到流式中的 s3（无 data-reply-start）：初次进入直接定位底部，不停在顶部 0。
+    act(() => useMesh.setState({ activeId: "s2" }));
+    const box2 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    if (!box2) throw new Error("缺少 s2 滚动区域");
+    expect(box2).not.toBe(box1);
+    expect(box2.scrollTop).toBe(460);
+
     act(() => useMesh.setState({ activeId: "s3" }));
     const box3 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
     if (!box3) throw new Error("缺少 s3 滚动区域");
@@ -322,40 +338,47 @@ it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复�
     else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
     if (origClient) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClient);
     else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
-    size.mockRestore();
   }
 });
 
 it("手机返回列表后重进同一会话保持阅读位置，切工作区面板也不重置", () => {
-  let box: HTMLElement | null = null;
-  const size = vi
-    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-    .mockImplementation(function (this: HTMLElement) {
-      const top = this.dataset.replyStart ? 520 - (box?.scrollTop ?? 0) : 20;
-      return new DOMRect(0, top, 390, 700);
-    });
-  useMesh.setState({ narrowView: "list", timelines: { s1: reply(true) } });
-  const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
-  box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-  if (!box) throw new Error("缺少滚动区域");
-  // 处于列表页时不提前定位。
-  expect(box.scrollTop).toBe(0);
+  const origLayout = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+  const origClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+    configurable: true,
+    get: () => 1200,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get: () => 700,
+  });
+  try {
+    useMesh.setState({ narrowView: "list", timelines: { s1: reply(true) } });
+    const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+    const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    if (!box) throw new Error("缺少滚动区域");
+    expect(box.scrollTop).toBe(0);
 
-  // 从列表点开对话：定位到答复开头 500。
-  act(() => useMesh.setState({ narrowView: "chat" }));
-  expect(box.scrollTop).toBe(500);
+    // 从列表点开对话：默认落底 500。
+    act(() => useMesh.setState({ narrowView: "chat" }));
+    expect(box.scrollTop).toBe(500);
 
-  // 手动滚到上文 140 后切去工作区面板再返回对话：保持原阅读位置。
-  box.scrollTop = 140;
-  act(() => useMesh.setState({ narrowView: "panel" }));
-  act(() => useMesh.setState({ narrowView: "chat" }));
-  expect(box.scrollTop).toBe(140);
+    // 手动滚到上文 140 后切去工作区面板或退回会话列表再返回：保持手动阅读位置。
+    box.scrollTop = 140;
+    fireEvent.scroll(box);
+    act(() => useMesh.setState({ narrowView: "panel" }));
+    act(() => useMesh.setState({ narrowView: "chat" }));
+    expect(box.scrollTop).toBe(140);
 
-  // 退回会话列表再重进同一会话：组件未重挂载，保持手动阅读位置。
-  act(() => useMesh.setState({ narrowView: "list" }));
-  act(() => useMesh.setState({ narrowView: "chat" }));
-  expect(box.scrollTop).toBe(140);
-  size.mockRestore();
+    act(() => useMesh.setState({ narrowView: "list" }));
+    act(() => useMesh.setState({ narrowView: "chat" }));
+    expect(box.scrollTop).toBe(140);
+  } finally {
+    if (origLayout) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origLayout);
+    else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
+    if (origClient) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClient);
+    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+  }
 });
 
 it("视口缩放时底部用户保持贴底，但伴随用户上滑时不抢回底部", () => {

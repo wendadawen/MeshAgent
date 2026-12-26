@@ -4,10 +4,19 @@ import type { NotifyKind } from "../../bridge/interface";
 import type { Entry } from "../../state/types";
 
 export const CHAT_VIRTUAL_THRESHOLD = 24;
-export const ESTIMATED_ENTRY_H = 160;
+export const BOTTOM_EPSILON = 36;
+export const ANCHOR_TOP_GAP = 24;
+export const ANCHOR_BOTTOM_GAP = 32;
 const WIDE_OVERSCAN_PX = 900;
 const NARROW_MIN_OVERSCAN_PX = 480;
 const MAX_HEIGHT_CACHE = 2000;
+
+/** 按条目类型给出贴近真实排版的首帧估算高度，缩小虚拟化前后的高度跳差。 */
+export const estimateEntryHeight = (entry: Entry): number =>
+  entry.kind === "turn" ? 320 : entry.kind === "user" ? 76 : 56;
+
+export const entryHeight = (entry: Entry, heights: ReadonlyMap<string, number>): number =>
+  heights.get(entry.key) ?? estimateEntryHeight(entry);
 
 interface OffsetTable {
   offsets: number[];
@@ -55,12 +64,7 @@ export function getCachedOffsets(
     return cache.table;
   }
   const table = buildOffsets(entries, heights);
-  cache.firstSeq = firstSeq;
-  cache.length = length;
-  cache.headKey = headKey;
-  cache.tailKey = tailKey;
-  cache.heightsVersion = heightsVersion;
-  cache.table = table;
+  Object.assign(cache, { firstSeq, length, headKey, tailKey, heightsVersion, table });
   return table;
 }
 
@@ -75,8 +79,7 @@ function binaryFindStart(
   let hi = entries.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    const h = heights.get(entries[mid]!.key) ?? ESTIMATED_ENTRY_H;
-    if (offsets[mid]! + h < minTop) lo = mid + 1;
+    if (offsets[mid]! + entryHeight(entries[mid]!, heights) < minTop) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -149,13 +152,19 @@ const escAttr = (v: string) =>
 
 export function resolveAnchor(area: HTMLDivElement, target: ScrollNotificationTarget | null) {
   const q = (sel: string, root: ParentNode = area) => root.querySelector<HTMLElement>(sel);
-  // 待审批/待提问已统一停靠在底部 DecisionDock，普通打开会话不再把流内灰色占位条顶到屏幕最顶边。
-  if (!target) return q("[data-reply-start]");
+  // 默认普通打开/切入会话直接落底；仅在显式通知目标驱动时才定向定位具体卡片或错误区。
+  if (!target) return null;
   if (target.kind === "approval" || target.kind === "question") {
     const exact = target.requestId
       ? q(`[data-request-id="${escAttr(target.requestId)}"][data-needs-input]`)
       : null;
     return exact ?? q("[data-needs-input]") ?? q("[data-reply-start]");
+  }
+  if (target.kind === "failed") {
+    const turn = target.turnId ? q(`[data-turn-id="${escAttr(target.turnId)}"]`) : null;
+    if (turn) return q("[data-turn-error]", turn) ?? turn;
+    const errors = area.querySelectorAll<HTMLElement>("[data-turn-error]");
+    return errors.length > 0 ? (errors[errors.length - 1] ?? null) : null;
   }
   const turn = target.turnId ? q(`[data-turn-id="${escAttr(target.turnId)}"]`) : null;
   return turn
@@ -203,7 +212,7 @@ function buildOffsets(entries: readonly Entry[], heights: ReadonlyMap<string, nu
   let y = 0;
   for (let i = 0; i < entries.length; i += 1) {
     offsets[i] = y;
-    y += heights.get(entries[i]!.key) ?? ESTIMATED_ENTRY_H;
+    y += entryHeight(entries[i]!, heights);
   }
   return { offsets, total: y };
 }
@@ -227,7 +236,7 @@ export function computeChatWindow(
   const effectiveVh = viewHeight > 0 ? viewHeight : 800;
   const overscan = getOverscanPx(effectiveVh, Boolean(opts?.narrow));
   const { offsets, total } = opts?.offsets ?? buildOffsets(entries, heights);
-  const hAt = (i: number) => heights.get(entries[i]!.key) ?? ESTIMATED_ENTRY_H;
+  const hAt = (i: number) => entryHeight(entries[i]!, heights);
   let start: number;
   let end: number;
   if (focusIndex !== null && focusIndex >= 0 && focusIndex < n) {
@@ -265,7 +274,7 @@ function buildRangeForBounds(
   if (n === 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0 };
   const safeStart = Math.max(0, Math.min(start, n - 1));
   const safeEnd = Math.max(safeStart, Math.min(end, n - 1));
-  const hEnd = heights.get(entries[safeEnd]!.key) ?? ESTIMATED_ENTRY_H;
+  const hEnd = entryHeight(entries[safeEnd]!, heights);
   const topPx = Math.round(table.offsets[safeStart] ?? 0);
   const bottomPx =
     safeEnd >= n - 1
@@ -317,9 +326,10 @@ export function resolveChatWindow(params: {
     const effectiveVh = viewHeight > 0 ? viewHeight : 800;
     const overscan = getOverscanPx(effectiveVh, narrow);
     const tailGap = (table.offsets[n - 1] ?? 0) - (table.offsets[prevRange.end] ?? 0);
-    // 原本贴着末尾时顺延包含少量新尾条，但绝不改动已挂载起点 start 与上方垫片。
+    // 原本贴着末尾时顺延包含少量新尾条，并锁定上方垫片高度防后台 heightsVersion 微抖。
     const nextEnd = wasAtTail && tailGap <= overscan ? n - 1 : Math.min(n - 1, prevRange.end);
-    return buildRangeForBounds(prevRange.start, nextEnd, entries, heights, table);
+    const next = buildRangeForBounds(prevRange.start, nextEnd, entries, heights, table);
+    return { ...next, topPx: prevRange.topPx };
   }
   // 自由阅读切窗或首次跨过虚拟化阈值时统一以实时滚动坐标为基准，避免任何滞后 winTop 甩偏视口。
   const next = computeChatWindow(entries, heights, params.liveScrollTop, viewHeight, false, null, {
@@ -361,13 +371,14 @@ export function recordEntryHeight(
   return changed;
 }
 
-/** 静默采集已挂载条目的真实高度写入缓存，绝不直接改动 scrollTop。 */
+/** 静默采集已挂载条目的真实高度写入缓存（优先读不受 transform 影响的 offsetHeight，jsdom 退回 Rect）。 */
 export function measureEntryHeights(flowEl: HTMLDivElement, heights: Map<string, number>): boolean {
   let changed = false;
   for (const child of entryNodes(flowEl)) {
     const key = child.dataset.entryKey;
     if (!key) continue;
-    const measured = Math.ceil(child.getBoundingClientRect().height);
+    const raw = child.offsetHeight > 0 ? child.offsetHeight : child.getBoundingClientRect().height;
+    const measured = Math.ceil(raw);
     if (measured <= 0) continue;
     if (recordEntryHeight(heights, key, measured)) changed = true;
   }
@@ -434,22 +445,69 @@ export function alignToViewportAnchor(
   return true;
 }
 
-export function capturePrependAnchor(el: HTMLDivElement, flowEl: HTMLDivElement | null) {
-  const items = flowEl ? entryNodes(flowEl) : [];
-  const picked =
-    items.find((n, i) => i > 0 && n.offsetTop + n.offsetHeight > el.scrollTop) ??
-    items.find((n) => n.offsetTop + n.offsetHeight > el.scrollTop) ??
-    items[0];
-  return {
-    key: picked?.dataset.entryKey ?? null,
-    offsetTop: picked?.offsetTop ?? 0,
-    offsetBottom: picked ? picked.offsetTop + picked.offsetHeight : 0,
-    single: items.length === 1,
-    scrollHeight: el.scrollHeight,
-  };
+export interface PrependAnchorCandidate {
+  key: string;
+  offsetTop: number;
+  offsetBottom: number;
+  docTop: number;
+  single: boolean;
 }
 
-type PrependAnchor = ReturnType<typeof capturePrependAnchor>;
+export interface PrependAnchor {
+  candidates: PrependAnchorCandidate[];
+  scrollHeight: number;
+}
+
+/** 捕获前插双候选锚点 [primary, backup]；首条为跨页未起头回合（!hasStart）时优先选稳定次条防合并丢锚。 */
+export function capturePrependAnchor(
+  el: HTMLDivElement,
+  flowEl: HTMLDivElement | null,
+  entries?: readonly Entry[],
+): PrependAnchor {
+  const items = flowEl ? entryNodes(flowEl) : [];
+  if (items.length === 0) return { candidates: [], scrollHeight: el.scrollHeight };
+  const splitHeadKey =
+    entries && entries[0]?.kind === "turn" && !entries[0].hasStart ? entries[0].key : null;
+  const boxRect = el.getBoundingClientRect();
+  const boxTop = boxRect.top;
+  const boxBottom = boxRect.height > 0 ? boxRect.bottom : boxTop + el.clientHeight;
+  const hasViewport = boxBottom > boxTop;
+  const baseTop = el.scrollTop - boxTop;
+  const isVis = (n: HTMLElement) => {
+    const r = n.getBoundingClientRect();
+    if (r.height > 0) return r.bottom > boxTop + 1 && (!hasViewport || r.top < boxBottom);
+    const bot = n.offsetTop + n.offsetHeight;
+    return (
+      bot > el.scrollTop && (el.clientHeight <= 0 || n.offsetTop < el.scrollTop + el.clientHeight)
+    );
+  };
+  // 视口落在顶部虚拟空白垫片区（尚无可见已挂载条目）时不捕获远方旧窗节点，待切窗后由 viewAnchor 接管。
+  if (hasViewport && !items.some(isVis)) {
+    return { candidates: [], scrollHeight: el.scrollHeight };
+  }
+  const ordered: HTMLElement[] = [];
+  const add = (list: HTMLElement[]) => {
+    for (const n of list) if (!ordered.includes(n)) ordered.push(n);
+  };
+  const primary = splitHeadKey
+    ? items.filter((n) => n.dataset.entryKey !== splitHeadKey)
+    : items.slice(1);
+  add(primary.filter(isVis));
+  if (!splitHeadKey && isVis(items[0]!)) add([items[0]!]);
+  add(primary);
+  add(items);
+  const candidates = ordered
+    .filter((n) => Boolean(n.dataset.entryKey))
+    .slice(0, 2)
+    .map((node) => ({
+      key: node.dataset.entryKey!,
+      offsetTop: node.offsetTop,
+      offsetBottom: node.offsetTop + node.offsetHeight,
+      docTop: node.getBoundingClientRect().top + baseTop,
+      single: items.length === 1,
+    }));
+  return { candidates, scrollHeight: el.scrollHeight };
+}
 
 export function computePrependDelta(
   el: HTMLDivElement,
@@ -457,11 +515,18 @@ export function computePrependDelta(
   anchor: PrependAnchor | null,
   lastScrollH: number,
 ) {
-  const node = anchor?.key ? findEntryNode(flowEl, anchor.key) : null;
-  if (node && anchor) {
-    return anchor.single
-      ? node.offsetTop + node.offsetHeight - anchor.offsetBottom
-      : node.offsetTop - anchor.offsetTop;
+  if (anchor && anchor.candidates.length > 0) {
+    const boxTop = el.getBoundingClientRect().top;
+    for (const c of anchor.candidates) {
+      const node = findEntryNode(flowEl, c.key);
+      if (!node) continue;
+      if (node.offsetTop || node.offsetHeight || c.offsetTop || c.offsetBottom) {
+        return c.single
+          ? node.offsetTop + node.offsetHeight - c.offsetBottom
+          : node.offsetTop - c.offsetTop;
+      }
+      return node.getBoundingClientRect().top - boxTop + el.scrollTop - c.docTop;
+    }
   }
   const baseH = anchor?.scrollHeight ?? lastScrollH;
   return baseH > 0 ? el.scrollHeight - baseH : 0;
@@ -488,7 +553,8 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     windowRaf: null as number | null,
     resizeRaf: null as number | null,
     skipRaf: null as number | null,
-    suppressTopRaf: null as number | null,
+    collapseRaf: null as number | null,
+    suppressTopTimer: null as number | null,
     suppressFollowRaf: null as number | null,
     jumpTimer: null as number | null,
     skipPin: false,
@@ -498,6 +564,7 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     viewAnchor: null as ViewportAnchor | null,
     prevFirstSeq: firstSeq,
     prevLastSeq: lastSeq,
+    prevTailSig: "",
     prevEntryCount: count,
     opened: false,
     prevVisible: false,

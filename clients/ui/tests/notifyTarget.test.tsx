@@ -260,6 +260,8 @@ describe("通知点击定位与跨主机导航", () => {
         const y = (docTop: number) => docTop - (curBox?.scrollTop ?? 0);
         if (this.dataset.turnReplyStart && this.closest('[data-turn-id="t1"]'))
           return new DOMRect(0, y(320), 600, 120);
+        if (this.dataset.turnError !== undefined && this.closest('[data-turn-id="t-err"]'))
+          return new DOMRect(0, y(440), 600, 120);
         if (this.dataset.turnId === "t-err") return new DOMRect(0, y(440), 600, 120);
         if (this.dataset.requestId === "ap-live") return new DOMRect(0, y(580), 600, 120);
         if (this.dataset.requestId === "q-live") return new DOMRect(0, y(760), 600, 120);
@@ -272,38 +274,38 @@ describe("通知点击定位与跨主机导航", () => {
     let box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
     if (!box) throw new Error("缺少滚动容器");
 
-    // 1. 定位非末轮答复开头（300）、失败轮次（420）、未决提问（740），消费后允许用户再次点开同一目标。
+    // 1. 定位非末轮答复开头（保留 24px 顶安全距 -> 276）、失败轮次（底落入视口下半区 -> 172）、未决提问（对齐视口 35% 处保留上下文 -> 600）。
     box.scrollTop = 0;
     const t1Target: NotifyTarget = { hubId: "hub-a", sessionId: "s1", kind: "done", turnId: "t1" };
     h.tap(t1Target);
-    expect(box.scrollTop).toBe(300);
+    expect(box.scrollTop).toBe(276);
     expect(useMesh.getState().notificationTarget).toBeNull();
     box.scrollTop = 40;
     h.tap(t1Target);
-    expect(box.scrollTop).toBe(300);
+    expect(box.scrollTop).toBe(276);
 
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "failed", turnId: "t-err" });
-    expect(box.scrollTop).toBe(420);
+    expect(box.scrollTop).toBe(172);
 
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "question", requestId: "q-live" });
-    expect(box.scrollTop).toBe(740);
+    expect(box.scrollTop).toBe(600);
 
-    // 2. 已解决审批退化至其他未决卡片 ap-live（560）；无其他未决时与超分页 turnId 退化至 [data-reply-start]（470）。
+    // 2. 已解决审批退化至其他未决卡片 ap-live（420）；无其他未决时与超分页 turnId 退化至 [data-reply-start]（approval -> 330，done -> 446）。
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "approval", requestId: "ap-old" });
-    expect(box.scrollTop).toBe(560);
+    expect(box.scrollTop).toBe(420);
 
     h.tap({ hubId: "hub-a", sessionId: "s-done", kind: "approval", requestId: "ap-done" });
     await waitFor(() => expect(useMesh.getState().timelines["s-done"]?.loaded).toBe(true));
     box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
     if (!box) throw new Error("缺少 s-done 滚动容器");
-    expect(box.scrollTop).toBe(470);
+    expect(box.scrollTop).toBe(330);
 
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s-done", kind: "done", turnId: "t-older-page" });
-    expect(box.scrollTop).toBe(470);
+    expect(box.scrollTop).toBe(446);
 
     const mutations = h.invoked.filter(({ command }) => NO_MUTATION_CMDS.has(command.type));
     expect(mutations).toHaveLength(0);

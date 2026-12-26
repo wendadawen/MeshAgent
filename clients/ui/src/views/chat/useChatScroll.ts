@@ -1,10 +1,12 @@
 // 对话滚动与虚拟窗口：贴底、翻页补偿、视口锚点防跳动、搜索与通知定位共用一套控制器。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Entry } from "../../state/types";
 import {
   captureViewportAnchor,
   CHAT_VIRTUAL_THRESHOLD,
   computeChatWindow,
   createChatScrollState,
+  distBottom,
   findFocusIndex,
   getCachedOffsets,
   measureEntryHeights,
@@ -26,7 +28,7 @@ import {
   canAutoFillTimeline,
   cancelScrollRafs,
   createChatScrollActions,
-  SHOW_JUMP,
+  getPillThresholds,
   type ChatScrollWindowState,
   type ScrollPillState,
 } from "./chatScrollActions";
@@ -36,6 +38,38 @@ import {
   hasUnmeasuredEntries,
   type EntryObserverController,
 } from "./chatScrollObserver";
+
+/** 计算尾部可见内容签名，仅在新增可见消息或末条正文/部件真实变化时递增，过滤 context_updated 等元事件。 */
+function getTailContentSignature(entries: readonly Entry[]): string {
+  const len = entries.length;
+  if (len === 0) return "";
+  const tail = entries[len - 1]!;
+  switch (tail.kind) {
+    case "user":
+      return `u:${tail.key}:${tail.text.length}:${tail.images.length}`;
+    case "note":
+      return `n:${tail.key}:${tail.text.length}`;
+    case "error":
+      return `e:${tail.key}:${tail.error.code}:${tail.error.detail.length}`;
+    case "turn": {
+      let partChars = 0;
+      let partStates = 0;
+      for (const p of tail.parts) {
+        if (p.kind === "text" || p.kind === "think" || p.kind === "steer") {
+          partChars += p.text.length;
+        } else if (p.kind === "tool") {
+          partChars += p.output?.length ?? 0;
+          if (p.ok !== null) partStates += 1;
+        } else if (p.kind === "approval") {
+          if (p.decision !== null || p.cancelled) partStates += 1;
+        } else if (p.kind === "question") {
+          if (p.answer !== null || p.cancelled) partStates += 1;
+        }
+      }
+      return `t:${tail.key}:${tail.state}:${tail.parts.length}:${partChars}:${partStates}:${tail.error ? `${tail.error.code}:${tail.error.detail.length}` : ""}`;
+    }
+  }
+}
 
 export function useChatScroll(options: ChatScrollOptions) {
   const { entries, firstSeq, lastSeq, loaded, loadingMore } = options;
@@ -93,12 +127,29 @@ export function useChatScroll(options: ChatScrollOptions) {
   const focusIndex = focusKey && win.released !== focusKey ? rawFocusIdx : null;
   s.focusIndex = focusIndex;
   s.vh = win.vh;
-  // 用户在离线缓存水合期间已主动上滚脱离贴底（!s.stick）时立即退出尾锚，避免切窗回拽。
-  const anchorTail = s.stick && !s.jumping && (s.opened || !savedInitRef.current);
-  // 切回恢复或大页前插时先把锚点纳入窗口，避免布局阶段找不到锚点跌回估算高度。
   const prepending = s.prevFirstSeq !== null && firstSeq !== null && firstSeq < s.prevFirstSeq;
-  const anchorKey = !s.opened ? savedInitRef.current?.anchorKey : s.viewAnchor?.key;
-  const anchorIndex = anchorKey ? entries.findIndex((e) => e.key === anchorKey) : -1;
+  const resolveAnchorIndex = () => {
+    if (!s.opened) {
+      const key = savedInitRef.current?.anchorKey;
+      return key ? entries.findIndex((e) => e.key === key) : -1;
+    }
+    if (prepending && s.pendingAnchor) {
+      for (const cand of s.pendingAnchor.candidates) {
+        const idx = entries.findIndex((e) => e.key === cand.key);
+        if (idx >= 0) return idx;
+      }
+    }
+    const key = s.viewAnchor?.key;
+    return key ? entries.findIndex((e) => e.key === key) : -1;
+  };
+  const anchorIndex = resolveAnchorIndex();
+  const hasValidSaved = Boolean(
+    savedInitRef.current &&
+    (!savedInitRef.current.anchorKey || entries.length === 0 || anchorIndex >= 0),
+  );
+  // 用户在离线缓存水合期间已主动上滚脱离贴底（!s.stick）时立即退出尾锚，避免切窗回拽；失效记忆直接回落尾锚。
+  const anchorTail =
+    !s.jumping && (s.opened ? s.stick : !hasValidSaved || (s.stick && !savedInitRef.current));
   const windowFocus =
     focusIndex ??
     ((!s.opened || (prepending && !anchorTail)) && anchorIndex >= 0 ? anchorIndex : null);
@@ -227,7 +278,8 @@ export function useChatScroll(options: ChatScrollOptions) {
         { narrow, offsets: act.getOffsets() },
       );
       setWin((w) => (w.vh === ch ? w : { ...w, vh: ch }));
-      if (!sameWindowIndices(exactRange, range)) return;
+      // 首帧 win.vh === 0 时先同步视口高度使虚拟化就绪，再消费 s.opened = true。
+      if (win.vh === 0 || !sameWindowIndices(exactRange, range)) return;
     }
     const resumedVisible = s.resumedVisible;
     s.resumedVisible = false;
@@ -242,7 +294,7 @@ export function useChatScroll(options: ChatScrollOptions) {
       s.opened = true;
       s.appliedTargetId = notificationTarget.id;
       if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
-      act.alignToAnchor(box, resolveAnchor(area, notificationTarget));
+      act.alignToAnchor(box, resolveAnchor(area, notificationTarget), notificationTarget.kind);
       optsRef.current.onNotificationTargetApplied?.(notificationTarget.id);
       return;
     }
@@ -275,7 +327,8 @@ export function useChatScroll(options: ChatScrollOptions) {
     if (!s.stick) {
       const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
       s.viewAnchor = captureViewportAnchor(box, area);
-      setPill(distance > SHOW_JUMP ? "jump" : "none");
+      const { showAt } = getPillThresholds(box.clientHeight);
+      setPill(distance > showAt ? "jump" : "none");
       act.syncWindowTop(box);
       return;
     }
@@ -295,8 +348,8 @@ export function useChatScroll(options: ChatScrollOptions) {
     narrow,
   ]);
 
-  // 搜索定位：等待目标条目真实挂载后再一次性居中定位，避免先按估算坐标瞬移歪掉或未挂载就提前消费命中。
-  useEffect(() => {
+  // 搜索定位改用 useLayoutEffect，在 paint 前一次性落位，彻底消除首帧闪烁。
+  useLayoutEffect(() => {
     if (notificationTarget) return;
     if (!activeMatchKey || !matchFocusKey) {
       if (s.lastMatchKey) setWin((w) => (w.released ? { ...w, released: null } : w));
@@ -344,9 +397,12 @@ export function useChatScroll(options: ChatScrollOptions) {
     options.onLoadEarlier,
   ]);
 
+  const tailSig = getTailContentSignature(entries);
   useLayoutEffect(() => {
     const prevLast = s.prevLastSeq;
+    const prevSig = s.prevTailSig;
     s.prevLastSeq = lastSeq;
+    s.prevTailSig = tailSig;
     if (lastSeq === 0) {
       s.stick = true;
       s.jumping = false;
@@ -359,9 +415,14 @@ export function useChatScroll(options: ChatScrollOptions) {
       setPill("none");
       return;
     }
-    if (prevLast > 0 && lastSeq > prevLast && !s.stick) setPill("fresh");
-    if (scroll.current) act.followBottom(scroll.current);
-  }, [lastSeq]);
+    const box = scroll.current;
+    const tailGrew = prevSig !== "" && tailSig !== "" && tailSig !== prevSig && !prepending;
+    if (tailGrew && prevLast > 0 && lastSeq >= prevLast && !s.stick && box) {
+      const { hideAt } = getPillThresholds(box.clientHeight);
+      if (distBottom(box) > hideAt) setPill("fresh");
+    }
+    if (box) act.followBottom(box);
+  }, [lastSeq, tailSig, prepending]);
 
   // 单例增量条目 ResizeObserver：短对话也提前沉淀实测高度，平滑跨过虚拟化阈值且拦截上方异变跳动。
   useEffect(() => {
@@ -378,10 +439,11 @@ export function useChatScroll(options: ChatScrollOptions) {
         dockRef: dock,
         entryObserverRef,
         bottomEpsilon: BOTTOM_EPSILON,
-        showJump: SHOW_JUMP,
+        getPillThresholds,
         setPill,
         setWin,
         syncMetrics: act.syncMetrics,
+        setProgrammaticScroll: act.setProgrammaticScroll,
         alignViewport: act.alignViewport,
         followBottom: act.followBottom,
         settleJump: act.settleJump,

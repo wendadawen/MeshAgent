@@ -382,44 +382,55 @@ describe("阅读上文时下方跑任务与新消息防跳动", () => {
     expect(box.dataset.away).toBe("0");
   });
 
-  it("底部展开长折叠卡片时先稳住视口，2 帧后正式释放贴底，后续流式不再把卡片拽飞", () => {
+  it("底部展开超高折叠卡片时露出内容且触发头顶在安全顶线，释放贴底后流式不再拽飞；中部展开有空间时零位移", () => {
     const geo = createGeometry(600);
     for (let i = 0; i < 10; i += 1) geo.setHeight(`e-${i}`, 160, false);
     const view = render(<Harness entries={makeEntries(10)} lastSeq={10} />);
     const box = view.getByTestId("scroll") as HTMLDivElement;
-    const beforeTop = box.scrollTop;
-    expect(beforeTop).toBe(1000);
+    expect(box.scrollTop).toBe(1000);
 
-    // 点击最后一条内的折叠卡片展开 740px：冒泡释放贴底，展开期间与 2 帧后均不拉回底部。
+    // 底部最后一条展开至 900px（超高）：推进 416px 让触发头停在安全顶线 24px 并露出展开区，随后释放贴底。
     const tailNode = box.querySelector<HTMLElement>('[data-entry-key="e-9"]');
     expect(tailNode).toBeTruthy();
     act(() => releaseChatStick(tailNode));
     geo.setHeight("e-9", 900, true);
     geo.flush();
-    geo.flush();
-    expect(box.scrollTop).toBe(beforeTop);
+    expect(box.scrollTop).toBe(1416);
+    expect(tailNode!.getBoundingClientRect().top).toBe(24);
 
-    // 宽限期结束后下面继续来新消息，因为已正式解除贴底，视口仍停留在展开的卡片处。
+    // 展开已释放贴底，下面继续来新消息时视口仍停留在展开的卡片处，不被拽飞。
     geo.setHeight("e-10", 400, false);
     view.rerender(<Harness entries={makeEntries(11)} lastSeq={11} />);
     geo.flush();
-    expect(box.scrollTop).toBe(beforeTop);
+    expect(box.scrollTop).toBe(1416);
+
+    // 历史中部空间充足（展开后底边 <= safeBottom）：1px 都不动。
+    geo.scrollTo(box, 0);
+    const midNode = box.querySelector<HTMLElement>('[data-entry-key="e-1"]');
+    act(() => releaseChatStick(midNode));
+    geo.setHeight("e-1", 260, true);
+    geo.flush();
+    expect(box.scrollTop).toBe(0);
   });
 
-  it("普通打开会话不把流内待审批占位条顶到屏幕顶边，通知精准跳转仍定位对应卡片", () => {
+  it("普通打开会话默认落底返回 null；显式通知按类型精准定位审批、失败错误区与完成回复", () => {
     const area = document.createElement("div");
     const pending = document.createElement("div");
     pending.setAttribute("data-needs-input", "true");
     pending.setAttribute("data-request-id", "req-1");
-    area.append(pending);
+    const reply = document.createElement("div");
+    reply.setAttribute("data-reply-start", "true");
+    const failedTurn = document.createElement("div");
+    failedTurn.setAttribute("data-turn-id", "t-err");
+    const errBox = document.createElement("div");
+    errBox.setAttribute("data-turn-error", "true");
+    failedTurn.append(errBox);
+    area.append(pending, reply, failedTurn);
 
     expect(resolveAnchor(area, null)).toBeNull();
     expect(resolveAnchor(area, { id: 1, kind: "approval", requestId: "req-1" })).toBe(pending);
-
-    const reply = document.createElement("div");
-    reply.setAttribute("data-reply-start", "true");
-    area.append(reply);
-    expect(resolveAnchor(area, null)).toBe(reply);
+    expect(resolveAnchor(area, { id: 2, kind: "failed", turnId: "t-err" })).toBe(errBox);
+    expect(resolveAnchor(area, { id: 3, kind: "done" })).toBe(reply);
   });
 
   it("虚拟列表中搜索定位等待目标条目挂载后一次性居中，不被估算坐标甩偏或吞掉命中", () => {

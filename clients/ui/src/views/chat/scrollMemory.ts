@@ -59,19 +59,18 @@ export function captureSavedScrollPosition(
   };
 }
 
-/** 根据已记忆快照计算恢复目标 scrollTop（优先按锚点对齐，缺锚点时回落到像素坐标）。 */
+/** 根据已记忆快照计算恢复目标 scrollTop；若非空锚点在当前时间线已失效则返回 null 回落贴底。 */
 export function computeRestoredScrollTop(
   box: HTMLDivElement,
   area: HTMLDivElement,
   saved: SavedScrollPosition,
-): number {
+): number | null {
   const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
   if (saved.anchorKey) {
     const anchorNode = findEntryNode(area, saved.anchorKey);
-    if (anchorNode) {
-      const curOffset = anchorNode.getBoundingClientRect().top - box.getBoundingClientRect().top;
-      return Math.max(0, Math.min(maxTop, box.scrollTop + (curOffset - saved.anchorOffset)));
-    }
+    if (!anchorNode) return null;
+    const curOffset = anchorNode.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    return Math.max(0, Math.min(maxTop, box.scrollTop + (curOffset - saved.anchorOffset)));
   }
   return Math.max(0, Math.min(maxTop, saved.top));
 }

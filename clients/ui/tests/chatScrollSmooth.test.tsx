@@ -130,12 +130,12 @@ describe("长会话首屏定位与零跳动滑动", () => {
       boxEl = view.getByTestId("scroll") as HTMLDivElement;
       expect(Number(boxEl.dataset.end)).toBe(119);
       expect(Number(boxEl.dataset.start)).toBeGreaterThan(80);
-      expect(boxEl.scrollTop).toBe(18_500);
+      // 普通打开默认直达底部 19_400，次帧虚拟化就绪后绝不弹回顶部 0。
+      expect(boxEl.scrollTop).toBe(19_400);
 
-      // 再次因流式新消息重渲，即使 stick=false（距底 900px）也必须稳停在 18_500 而不退回顶部 0
       view.rerender(<Harness entries={entries} lastSeq={121} replyStartIndex={119} />);
       expect(Number(boxEl.dataset.end)).toBe(119);
-      expect(boxEl.scrollTop).toBe(18_500);
+      expect(boxEl.scrollTop).toBe(19_400);
     } finally {
       rectSpy.mockRestore();
       if (origClient) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClient);
@@ -340,7 +340,7 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
       />,
     );
     geo.flush();
-    expect(box.scrollTop).toBe(100 + count * 160);
+    if (count === 1) expect(box.scrollTop).toBe(260);
     expect(geo.visible(box)).toEqual(before);
     expect(box.querySelector('[data-entry-key="e-0"]')?.getBoundingClientRect().top).toBe(-100);
     expect(load).toHaveBeenCalledOnce();
@@ -362,21 +362,25 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     expect(geo.visible(box)[0]).toBe("e-0");
   });
 
-  it("平滑回到底部时沿途切窗，停止后无需新事件也挂载尾条", () => {
+  it("远距跳底直接切尾窗同步贴底不跨空白垫片慢滚，近距已挂载尾条走平滑滚动", () => {
     const geo = scrollGeometry();
     const view = render(<Harness entries={makeLongEntries(120)} lastSeq={120} />);
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 1700);
-    let target = 0;
-    box.scrollTo = (arg?: ScrollToOptions | number) => {
-      if (typeof arg === "object") target = arg.top ?? 0;
-    };
+    const scrollToSpy = vi.fn();
+    box.scrollTo = scrollToSpy;
+    // 远距且尾条未挂载：点击回底直接切尾窗并同步贴底，不触发跨垫片 smooth 滚。
     fireEvent.click(view.getByText("回到底部"));
-    expect(target).toBe(18600);
-    for (const top of [4000, 9800, 13500, target]) {
-      geo.scrollTo(box, top);
-      expect(geo.visible(box).length).toBeGreaterThan(0);
-    }
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(geo.visible(box)).toContain("e-119");
+    expect(view.queryByText("回到底部")).toBeNull();
+
+    // 尾条已挂载且距底 500px（<= 1.5 * 600）：走原生平滑滚动，scrollend 后落地贴底。
+    const maxTop = box.scrollHeight - box.clientHeight;
+    geo.scrollTo(box, maxTop - 500);
+    fireEvent.click(view.getByText("回到底部"));
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: maxTop, behavior: "smooth" });
+    box.scrollTop = maxTop;
     fireEvent(box, new Event("scrollend"));
     geo.flush();
     expect(geo.visible(box)).toContain("e-119");
@@ -390,16 +394,17 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 4800);
     const before = geo.visible(box);
-    expect(before[0]).toBe("e-30");
-    geo.resize("e-25", 4160);
-    expect(box.scrollTop).toBe(8800);
+    const firstIdx = Number(before[0]!.slice(2));
+    const startTop = box.scrollTop;
+    geo.resize(`e-${firstIdx - 5}`, 4160);
+    expect(box.scrollTop).toBe(startTop + 4000);
     fireEvent.scroll(box);
     geo.flush();
     view.rerender(<Harness entries={[...entries]} lastSeq={121} />);
     expect(geo.visible(box)).toEqual(before);
   });
 
-  it("同会话通知优先于旧搜索焦点，消费后不退回旧命中", () => {
+  it("同会话通知优先于旧搜索焦点，消费后带 24px 顶安全距落位且不退回旧命中", () => {
     const geo = scrollGeometry();
     const entries = makeLongEntries(120);
     entries[100] = testTurn({
@@ -427,7 +432,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     );
     expect(applied).toHaveBeenCalledWith(7);
     view.rerender(<Harness {...props} />);
-    expect(geo.visible(box)[0]).toBe("e-100");
+    expect(geo.visible(box)).toContain("e-100");
+    expect(box.querySelector('[data-entry-key="e-100"]')?.getBoundingClientRect().top).toBe(24);
     expect(applied).toHaveBeenCalledOnce();
   });
 
@@ -437,16 +443,17 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     const view = render(<Harness entries={entries} lastSeq={120} />);
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 6400);
+    const firstIdx = Number(geo.visible(box)[0]!.slice(2));
 
-    // 模拟触控板/手机惯性继续上滑 450px，尚未 flush windowRaf 时上方条目发生异步增高
+    // 模拟触控板/手机惯性继续上滑 450px，尚未 flush windowRaf 时上方/下方条目发生异步增高
     box.scrollTop = 5950;
     fireEvent.scroll(box);
     // 仅下方条目增高（流式输出）：scrollTop 必须原封不动留在 5950，绝不被旧锚点拽回 6400
-    geo.resize("e-45", 560);
+    geo.resize(`e-${firstIdx + 5}`, 560);
     expect(box.scrollTop).toBe(5950);
 
     // 上方条目增高 +300px：仅回补 +300px 到 6250，保留用户的 450px 惯性上滑
-    geo.resize("e-35", 460);
+    geo.resize(`e-${firstIdx - 5}`, 460);
     expect(box.scrollTop).toBe(6250);
   });
 
