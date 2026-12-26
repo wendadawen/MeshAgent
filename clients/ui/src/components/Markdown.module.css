@@ -346,7 +346,7 @@
   border: 1px dashed var(--color-line-strong);
   border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
