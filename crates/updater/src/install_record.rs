@@ -7,17 +7,29 @@
 //!   提示用户检查是否位于只读磁盘映像或手动拖入应用程序目录（用户手动检查更新仍可重试）。
 
 use std::cmp::Ordering;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::util::{
-    cleanup_stale_tmps, compare_semver, parse_semver, save_json_atomic, strip_v_prefix,
+    RegularFileError, cleanup_stale_tmps, compare_semver, parse_semver, read_regular_file_bounded,
+    save_json_atomic, strip_v_prefix,
 };
 
 /// 安装记录文件名（存放于应用配置目录）。
 const INSTALL_RECORD_FILE_NAME: &str = "updater-install-record.json";
+
+/// 安装记录文件最大读取字节上限。
+const MAX_INSTALL_RECORD_BYTES: u64 = 16 * 1024;
+
+/// 进程内序列化安装记录的读改写操作，防止并发调用丢失累加次数或恢复标记。
+fn install_record_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 /// 同一目标版本触发多少次安装后仍未推进版本，立即抑制后台静默循环。
 pub const MAX_AUTO_INSTALL_ATTEMPTS: u32 = 2;
@@ -129,7 +141,8 @@ fn is_record_suppressed(record: &InstallRecord, current_version: &str, now_ms: u
     }
     record.attempts >= MAX_AUTO_INSTALL_ATTEMPTS
         || (record.attempts >= 1
-            && now_ms.saturating_sub(record.last_attempt_ms) >= INSTALL_GRACE_MS)
+            // 使用绝对差值判定宽限期，防止墙钟大幅回拨时 `saturating_sub` 恒为 0 而永久冻结防循环抑制。
+            && now_ms.abs_diff(record.last_attempt_ms) >= INSTALL_GRACE_MS)
 }
 
 /// 判断后台静默检查发现的 `remote_version` 是否被历史安装记录抑制。
@@ -149,23 +162,47 @@ pub async fn load_install_record_in_dir(app_data_dir: Option<&Path>) -> Option<I
     load_install_record(&path).await
 }
 
-/// 读取指定路径的安装记录；损坏或含非法 SemVer 的文件会被删除自愈。
+/// 校验安装记录字段完整性：`from_version` 与 `target_version` 均须为合法 SemVer、目标严格高于来源且 `attempts > 0`。
+fn is_valid_install_record(record: &InstallRecord) -> bool {
+    let (Ok(from_ver), Ok(target_ver)) = (
+        parse_semver(&record.from_version),
+        parse_semver(&record.target_version),
+    ) else {
+        return false;
+    };
+    record.attempts > 0 && target_ver.cmp_precedence(&from_ver).is_gt()
+}
+
+/// 读取指定路径的安装记录；损坏或版本号倒挂的常规文件会被删除自愈（拒绝跟随软链/硬链）。
 async fn load_install_record(path: &Path) -> Option<InstallRecord> {
     cleanup_stale_tmps(path).await;
-    let bytes = tokio::fs::read(path).await.ok()?;
-    match serde_json::from_slice::<InstallRecord>(&bytes) {
-        Ok(record) if parse_semver(&record.target_version).is_ok() && record.attempts > 0 => {
-            Some(record)
+    let bytes = match read_regular_file_bounded(path, MAX_INSTALL_RECORD_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(RegularFileError::NotFound) => return None,
+        Err(RegularFileError::Unsafe(reason)) => {
+            tracing::warn!(path = %path.display(), reason = %reason, "拒绝读取不安全的安装记录文件");
+            return None;
         }
+        Err(RegularFileError::Io(err)) => {
+            tracing::warn!(path = %path.display(), error = %err, "读取安装记录文件失败");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<InstallRecord>(&bytes) {
+        Ok(record) if is_valid_install_record(&record) => Some(record),
         _ => {
-            let _ = tokio::fs::remove_file(path).await;
+            if let Err(err) = tokio::fs::remove_file(path).await
+                && err.kind() != ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), error = %err, "清理损坏安装记录文件失败");
+            }
             None
         }
     }
 }
 
 /// 原子写入安装记录；入口严格校验 `from_version` 与 `target_version` 为合法 SemVer 2.0.0 且目标版本严格高于当前版本，
-/// 与现有记录同目标版本时累加尝试次数并保留 `resume_local_hub`。
+/// 与现有记录同目标版本时累加尝试次数；切换目标版本时重置次数但仍保留尚未消费的 `resume_local_hub`。
 async fn record_install_attempt(
     path: &Path,
     from_version: &str,
@@ -184,6 +221,7 @@ async fn record_install_attempt(
     }
     let normalized_from = strip_v_prefix(from_version).to_owned();
     let normalized_target = strip_v_prefix(target_version).to_owned();
+    let _guard = install_record_lock().lock().await;
     let prev = load_install_record(path).await;
     let (attempts, prev_resume) = match prev {
         Some(ref existing)
@@ -195,7 +233,8 @@ async fn record_install_attempt(
                 existing.resume_local_hub,
             )
         }
-        _ => (1, false),
+        Some(ref existing) => (1, existing.resume_local_hub),
+        None => (1, false),
     };
     let record = InstallRecord {
         from_version: normalized_from,
@@ -208,7 +247,23 @@ async fn record_install_attempt(
     Ok(record)
 }
 
-/// 安装失败时恢复本轮尝试前的历史安装记录（此前无记录则删除当前记录），复用单一原子落盘真源。
+/// 恢复指定路径的安装记录（此前无记录则删除当前记录）并返回真实 I/O 结果。
+async fn restore_install_record(
+    path: &Path,
+    previous: Option<&InstallRecord>,
+) -> Result<(), String> {
+    let _guard = install_record_lock().lock().await;
+    let Some(prev) = previous else {
+        return match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("删除安装记录失败: {err}")),
+        };
+    };
+    save_json_atomic(path, prev, "安装记录").await
+}
+
+/// 安装失败时恢复本轮尝试前的历史安装记录（此前无记录则删除当前记录），失败时记录告警日志。
 pub async fn restore_install_record_in_dir(
     app_data_dir: Option<&Path>,
     previous: Option<&InstallRecord>,
@@ -217,11 +272,9 @@ pub async fn restore_install_record_in_dir(
         return;
     };
     let path = dir.join(INSTALL_RECORD_FILE_NAME);
-    let Some(prev) = previous else {
-        let _ = tokio::fs::remove_file(path).await;
-        return;
-    };
-    let _ = save_json_atomic(&path, prev, "安装记录").await;
+    if let Err(err) = restore_install_record(&path, previous).await {
+        tracing::warn!(path = %path.display(), error = %err, "恢复历史安装记录失败");
+    }
 }
 
 /// 核对应用配置目录中的安装记录并自动清理已成功升级或损坏的记录。
@@ -236,12 +289,14 @@ pub async fn evaluate_install_record_in_dir(
     evaluate_install_record(&dir.join(INSTALL_RECORD_FILE_NAME), current_version, now_ms).await
 }
 
-/// 核对指定路径的安装记录并自动清理已成功升级或版本号不可解析的损坏记录，同时一次性消费 `resume_local_hub`。
+/// 核对指定路径的安装记录并自动清理已成功升级或损坏记录，同时一次性消费 `resume_local_hub`；
+/// 只读目录等导致清理或落盘失败时显式告警，避免误报 `ClearedUpgraded` 或反复消费 `resume_local_hub`。
 async fn evaluate_install_record(
     path: &Path,
     current_version: &str,
     now_ms: u64,
 ) -> InstallRecordOutcome {
+    let _guard = install_record_lock().lock().await;
     let Some(mut record) = load_install_record(path).await else {
         return InstallRecordOutcome::None;
     };
@@ -253,9 +308,18 @@ async fn evaluate_install_record(
         );
         return InstallRecordOutcome::None;
     };
-    let resume_local_hub = record.resume_local_hub;
+    let mut resume_local_hub = record.resume_local_hub;
     if !ord.is_lt() {
-        let _ = tokio::fs::remove_file(path).await;
+        if let Err(err) = tokio::fs::remove_file(path).await
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "清理已升级的安装记录失败，避免误报已清理或重复消费恢复标记"
+            );
+            return InstallRecordOutcome::None;
+        }
         return InstallRecordOutcome::ClearedUpgraded {
             target_version: record.target_version,
             resume_local_hub,
@@ -263,7 +327,15 @@ async fn evaluate_install_record(
     }
     if record.resume_local_hub {
         record.resume_local_hub = false;
-        let _ = save_json_atomic(path, &record, "安装记录").await;
+        if let Err(err) = save_json_atomic(path, &record, "安装记录").await {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "持久消费 resume_local_hub 标记失败，本次抑制自动恢复以防只读目录反复触发"
+            );
+            record.resume_local_hub = true;
+            resume_local_hub = false;
+        }
     }
     if is_record_suppressed(&record, current_version, now_ms) {
         let message = format_suppressed_message(&record.target_version);
@@ -280,227 +352,5 @@ async fn evaluate_install_record(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "mesh-updater-install-record-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ))
-    }
-
-    #[tokio::test]
-    async fn writes_increments_and_suppresses_same_version_loop() {
-        let dir = temp_dir("suppress");
-        let path = dir.join(INSTALL_RECORD_FILE_NAME);
-        let t0 = 1_700_000_000_000_u64;
-
-        let first = record_install_attempt(&path, "0.7.0", "v0.8.0", t0, false)
-            .await
-            .unwrap();
-        assert_eq!(first.attempts, 1);
-        assert_eq!(first.target_version, "0.8.0");
-        assert!(!first.resume_local_hub);
-        assert!(matches!(
-            evaluate_install_record(&path, "0.7.0", t0 + 1_000).await,
-            InstallRecordOutcome::Pending { .. }
-        ));
-        assert!(matches!(
-            evaluate_install_record(&path, "0.7.0", t0 + INSTALL_GRACE_MS).await,
-            InstallRecordOutcome::Suppressed { .. }
-        ));
-
-        let second = record_install_attempt(&path, "0.7.0", "0.8.0", t0 + 2_000, false)
-            .await
-            .unwrap();
-        assert_eq!(second.attempts, 2);
-        let outcome = evaluate_install_record(&path, "0.7.0", t0 + 3_000).await;
-        match outcome {
-            InstallRecordOutcome::Suppressed {
-                record,
-                message,
-                resume_local_hub,
-            } => {
-                assert_eq!(record.attempts, 2);
-                assert!(!resume_local_hub);
-                assert!(message.contains("0.8.0"));
-                if cfg!(target_os = "macos") {
-                    assert!(message.contains("只读磁盘映像"));
-                } else {
-                    assert!(message.contains("安装目录写权限"));
-                }
-                assert!(is_version_suppressed(
-                    &record,
-                    "0.7.0",
-                    "v0.8.0",
-                    t0 + 3_000
-                ));
-                assert!(!is_version_suppressed(
-                    &record,
-                    "0.7.0",
-                    "0.8.1",
-                    t0 + 3_000
-                ));
-            }
-            other => panic!("expected Suppressed, got {other:?}"),
-        }
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn clears_record_when_upgraded_or_corrupted() {
-        let dir = temp_dir("clear");
-        let path = dir.join(INSTALL_RECORD_FILE_NAME);
-        let t0 = 1_700_000_000_000_u64;
-
-        record_install_attempt(&path, "0.7.0", "0.8.0", t0, false)
-            .await
-            .unwrap();
-        assert!(matches!(
-            evaluate_install_record(&path, "0.8.0", t0 + 5_000).await,
-            InstallRecordOutcome::ClearedUpgraded { target_version, resume_local_hub: false } if target_version == "0.8.0"
-        ));
-        assert!(!path.exists());
-
-        // 更高版本同样清理记录
-        record_install_attempt(&path, "0.7.0", "0.8.0", t0, false)
-            .await
-            .unwrap();
-        assert!(matches!(
-            evaluate_install_record(&path, "v0.9.0", t0 + 5_000).await,
-            InstallRecordOutcome::ClearedUpgraded { .. }
-        ));
-        assert!(!path.exists());
-
-        // 损坏 JSON 自动删除自愈
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        tokio::fs::write(&path, b"{not valid json").await.unwrap();
-        assert!(matches!(
-            evaluate_install_record(&path, "0.7.0", t0).await,
-            InstallRecordOutcome::None
-        ));
-        assert!(!path.exists());
-
-        // 含非法 SemVer 的损坏记录自动删除自愈，不得永久卡在 Pending
-        tokio::fs::write(
-            &path,
-            br#"{"fromVersion":"0.7.0","targetVersion":"01.02.03","attempts":1,"lastAttemptMs":1}"#,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            evaluate_install_record(&path, "0.7.0", t0).await,
-            InstallRecordOutcome::None
-        ));
-        assert!(!path.exists());
-
-        // 入口必须拒绝空字符串与违反 SemVer 2.0.0 的目标版本
-        for bad in ["", "   ", "01.02.03", "+1.0.0", "1.0.0+", "not-semver"] {
-            assert!(
-                record_install_attempt(&path, "0.7.0", bad, t0, false)
-                    .await
-                    .is_err(),
-                "必须拒绝非法目标版本: {bad:?}"
-            );
-        }
-
-        // 非法当前版本、相等版本或降级目标版本都不得写入或覆盖既有抑制记录
-        let suppressed = record_install_attempt(&path, "0.7.0", "0.9.0", t0, true)
-            .await
-            .unwrap();
-        for (from, target) in [
-            ("not-semver", "0.9.0"),
-            ("", "0.9.0"),
-            ("0.8.0", "0.8.0"),
-            ("0.8.0", "0.7.0"),
-            ("0.8.0+build.1", "0.8.0+build.2"),
-        ] {
-            assert!(
-                record_install_attempt(&path, from, target, t0 + 1, false)
-                    .await
-                    .is_err(),
-                "必须拒绝非法或非升级安装记录: {from:?} -> {target:?}"
-            );
-        }
-        assert_eq!(load_install_record(&path).await, Some(suppressed.clone()));
-
-        // 调用方传非 SemVer current_version 时，严禁删除磁盘上合法的安装记录（含 resume_local_hub）
-        assert_eq!(
-            evaluate_install_record(&path, "not-semver", t0 + 2).await,
-            InstallRecordOutcome::None
-        );
-        assert_eq!(load_install_record(&path).await, Some(suppressed));
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn resume_local_hub_persists_across_same_version_retry_and_consumes_once() {
-        let dir = temp_dir("resume-hub");
-        let path = dir.join(INSTALL_RECORD_FILE_NAME);
-        let t0 = 1_700_000_000_000_u64;
-
-        // 1. 首次停掉内嵌 Hub 记录 resume_local_hub=true，落盘可读回，同版本重试传 false 仍保持 true。
-        let first = InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "v0.8.0", t0, true)
-            .await
-            .unwrap();
-        assert_eq!(first.attempts, 1);
-        assert!(first.resume_local_hub);
-        assert_eq!(load_install_record_in_dir(Some(&dir)).await, Some(first));
-
-        let retry =
-            InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "0.8.0", t0 + 1_000, false)
-                .await
-                .unwrap();
-        assert_eq!(retry.attempts, 2);
-        assert!(retry.resume_local_hub);
-
-        // 2. 升级生效后清理记录并一次性带出 resume_local_hub=true；再次核对返回 false。
-        let upgraded = evaluate_install_record_in_dir(Some(&dir), "0.8.0", t0 + 2_000).await;
-        assert!(upgraded.resume_local_hub());
-        assert!(matches!(
-            upgraded,
-            InstallRecordOutcome::ClearedUpgraded {
-                ref target_version,
-                resume_local_hub: true,
-            } if target_version == "0.8.0"
-        ));
-        assert!(!path.exists());
-        let second_eval = evaluate_install_record_in_dir(Some(&dir), "0.8.0", t0 + 3_000).await;
-        assert_eq!(second_eval, InstallRecordOutcome::None);
-        assert!(!second_eval.resume_local_hub());
-
-        // 3. 若升级未生效（Pending），首次核对消费 resume_local_hub=true 并落盘清零，后续重启不再重复消费。
-        InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "0.8.0", t0, true)
-            .await
-            .unwrap();
-        let pending_once = evaluate_install_record_in_dir(Some(&dir), "0.7.0", t0 + 500).await;
-        assert!(pending_once.resume_local_hub());
-        let persisted = load_install_record_in_dir(Some(&dir)).await.unwrap();
-        assert!(!persisted.resume_local_hub);
-        let pending_twice = evaluate_install_record_in_dir(Some(&dir), "0.7.0", t0 + 600).await;
-        assert!(!pending_twice.resume_local_hub());
-
-        // 4. 切换新目标版本且本次未停 Hub 时不继承旧版本的标记；缺省字段旧 JSON 反序列化默认为 false。
-        let switched =
-            InstallRecord::record_attempt_in_dir(Some(&dir), "0.7.0", "0.9.0", t0 + 900, false)
-                .await
-                .unwrap();
-        assert_eq!(switched.attempts, 1);
-        assert!(!switched.resume_local_hub);
-        tokio::fs::write(
-            &path,
-            br#"{"fromVersion":"0.7.0","targetVersion":"0.8.0","attempts":1,"lastAttemptMs":10}"#,
-        )
-        .await
-        .unwrap();
-        assert!(!load_install_record(&path).await.unwrap().resume_local_hub);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-}
+#[path = "install_record_tests.rs"]
+mod tests;
