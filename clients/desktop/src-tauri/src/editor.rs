@@ -82,15 +82,31 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn expand_external_path(raw: &str) -> Result<Option<PathBuf>, ErrorPayload> {
+    expand_external_path_with_home(raw, home_dir().as_deref())
+}
+
+fn expand_external_path_with_home(
+    raw: &str,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>, ErrorPayload> {
     if raw == "~" {
-        return home_dir()
-            .map(Some)
+        return home
+            .map(|dir| Some(dir.to_path_buf()))
             .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"));
     }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        let home = home_dir()
-            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"))?;
-        return Ok(Some(home.join(rest)));
+        let home =
+            home.ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "无法确定用户主目录"))?;
+        // 清理 `~/` 后多余的前导斜杠，避免 `PathBuf::join` 丢弃主目录跳转到根目录。
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let joined = home.join(rest);
+        if !joined.starts_with(home) {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "主目录相对路径无效",
+            ));
+        }
+        return Ok(Some(joined));
     }
     let path = Path::new(raw);
     if path.is_absolute() {
@@ -294,6 +310,28 @@ mod tests {
             .to_string();
         assert!(resolve_target(None, Some(&missing)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn expand_external_path_strips_leading_slashes_after_tilde() {
+        let home = Path::new("/tmp/mesh-test-home");
+        assert_eq!(
+            expand_external_path_with_home("~//etc/hosts", Some(home)).unwrap(),
+            Some(home.join("etc/hosts"))
+        );
+        assert_eq!(
+            expand_external_path_with_home("~///notes.md", Some(home)).unwrap(),
+            Some(home.join("notes.md"))
+        );
+        assert_eq!(
+            expand_external_path_with_home("~//", Some(home)).unwrap(),
+            Some(home.join(""))
+        );
+        assert_eq!(
+            expand_external_path_with_home("~", Some(home)).unwrap(),
+            Some(home.to_path_buf())
+        );
+        assert!(expand_external_path_with_home("~//etc/hosts", None).is_err());
     }
 
     #[test]

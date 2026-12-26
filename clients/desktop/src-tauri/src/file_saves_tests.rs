@@ -1,0 +1,282 @@
+//! 文件下载分片写入、名称清洗与并发取消/完成竞态单元测试。
+
+use super::*;
+
+async fn begin(saves: &FileSaves, dir: &Path, name: &str) -> Result<u64, String> {
+    saves
+        .begin_save_in_dir(dir.to_owned(), name.to_owned())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn count_part_files(dir: &Path) -> Result<usize, String> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with(".meshagent-download-") && n.ends_with(".part"))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[test]
+fn sanitizes_download_name_and_publishes_without_overwriting() -> Result<(), String> {
+    for (raw, expected) in [
+        ("../../etc/passwd", "passwd"),
+        ("..hidden.txt", "hidden.txt"),
+        ("report.pdf...  ", "report.pdf"),
+        ("CON", "_CON"),
+        ("nul.txt", "_nul.txt"),
+        ("COM1.tar.gz", "_COM1.tar.gz"),
+        ("lpt9.", "_lpt9"),
+        ("aux .log", "_aux .log"),
+        ("file.CON", "file.CON"),
+        ("a:b*c?d.md", "abcd.md"),
+        ("   ", "download"),
+        (":\u{3000}..\u{3000}:", "download"),
+        (":\u{3000}.\u{3000}:", "download"),
+        (":\u{3000}report.txt.\u{3000}:", "report.txt"),
+        ("CON\u{3000}.txt", "_CON\u{3000}.txt"),
+    ] {
+        assert_eq!(sanitize_download_name(raw), expected, "raw={raw:?}");
+    }
+    // 超长保留设备名 + 空白在截断与裁剪尾随空白后必须复检并加下划线前缀。
+    assert_eq!(
+        sanitize_download_name(&format!("CON{}x.txt", " ".repeat(236))),
+        "_CON.txt"
+    );
+    assert_eq!(
+        sanitize_download_name(&format!("NUL{}x", " ".repeat(240))),
+        "_NUL"
+    );
+    assert_eq!(
+        sanitize_download_name(&format!("COM1{}x.log", " ".repeat(236))),
+        "_COM1.log"
+    );
+    let truncated = sanitize_download_name(&format!("{}   ...txt", "a".repeat(235)));
+    assert!(truncated.len() <= 240 && truncated.ends_with(".txt"));
+    assert!(!truncated.ends_with(" .txt") && !truncated.ends_with("..txt"));
+
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    std::fs::write(dir.path().join("report.pdf"), b"original").map_err(|e| e.to_string())?;
+    let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(file.path(), b"new").map_err(|e| e.to_string())?;
+    let saved =
+        publish_file(file.into_temp_path(), dir.path(), "report.pdf").map_err(|e| e.to_string())?;
+    assert_eq!(saved, "report (1).pdf");
+    assert_eq!(
+        std::fs::read(dir.path().join("report.pdf")).ok().as_deref(),
+        Some(b"original".as_slice())
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(saved)).ok().as_deref(),
+        Some(b"new".as_slice())
+    );
+    Ok(())
+}
+
+fn assert_err<T>(res: SaveResult<T>, code: ErrorCode) {
+    assert!(matches!(res, Err(err) if err.code == code));
+}
+
+#[tokio::test]
+async fn abort_all_releases_all_slots_and_removes_part_files() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let saves = FileSaves::default();
+    let mut tokens = Vec::new();
+    for idx in 0..MAX_SAVES {
+        tokens.push(begin(&saves, dir.path(), &format!("archive-{idx}.bin")).await?);
+    }
+    assert_err(
+        saves
+            .begin_save_in_dir(dir.path().to_owned(), "overflow.bin".into())
+            .await,
+        ErrorCode::InvalidInput,
+    );
+    assert_eq!(count_part_files(dir.path())?, MAX_SAVES);
+
+    let first = tokens[0];
+    let chunk = base64::engine::general_purpose::STANDARD.encode(b"partial");
+    saves
+        .write_chunk(first, chunk)
+        .await
+        .map_err(|e| e.to_string())?;
+    saves.abort_all().await;
+    assert_eq!(count_part_files(dir.path())?, 0);
+    assert_err(
+        saves.write_chunk(first, String::new()).await,
+        ErrorCode::NotFound,
+    );
+
+    let fresh = begin(&saves, dir.path(), "fresh.bin").await?;
+    assert_eq!(count_part_files(dir.path())?, 1);
+    saves.abort_save(fresh).await;
+    assert_eq!(count_part_files(dir.path())?, 0);
+    Ok(())
+}
+
+async fn active_handle(saves: &FileSaves, token: u64) -> Result<Arc<Mutex<PendingSave>>, String> {
+    let map = saves.inner.pending.lock().await;
+    map.get(&token)
+        .cloned()
+        .ok_or_else(|| "缺失待处理句柄".into())
+}
+
+#[tokio::test]
+async fn finish_and_abort_handle_active_ref_and_closed_flag() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let saves = FileSaves::default();
+    let token = begin(&saves, dir.path(), "keep.bin").await?;
+    let active_ref = active_handle(&saves, token).await?;
+    assert_err(saves.finish_save(token).await, ErrorCode::Storage);
+    assert!(saves.inner.pending.lock().await.contains_key(&token));
+    drop(active_ref);
+    assert_eq!(
+        saves.finish_save(token).await.map_err(|e| e.to_string())?,
+        "keep.bin"
+    );
+    assert!(dir.path().join("keep.bin").is_file());
+
+    // 即便仍有克隆句柄未释放，abort_save 也必须立刻置 closed 并关闭文件句柄、删掉 .part。
+    let aborted = begin(&saves, dir.path(), "aborted.bin").await?;
+    let leaked_ref = active_handle(&saves, aborted).await?;
+    saves.abort_save(aborted).await;
+    assert_eq!(count_part_files(dir.path())?, 0);
+    assert!(leaked_ref.lock().await.closed);
+    drop(leaked_ref);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_slow_save_does_not_block_other_tokens() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let saves = FileSaves::default();
+    let a = begin(&saves, dir.path(), "a").await?;
+    let b = begin(&saves, dir.path(), "b").await?;
+    let handle = active_handle(&saves, a).await?;
+    let writing = handle.lock().await;
+    let cancelling = saves.abort_save(a);
+    tokio::pin!(cancelling);
+    tokio::select! {
+        biased;
+        () = &mut cancelling => return Err("取消未等待在途写入".into()),
+        () = std::future::ready(()) => {}
+    }
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        saves.write_chunk(b, "Yg==".into()),
+    )
+    .await;
+    res.map_err(|_| "取消 A 阻塞了 B")?
+        .map_err(|e| e.to_string())?;
+    drop(writing);
+    drop(handle);
+    cancelling.await;
+    saves.abort_save(b).await;
+    assert_eq!(count_part_files(dir.path())?, 0);
+
+    // 验证 abort_all 并发清理：单个句柄被慢写入占锁时，其余句柄仍能独立完成清理。
+    let slow = begin(&saves, dir.path(), "slow").await?;
+    let fast = begin(&saves, dir.path(), "fast").await?;
+    let slow_handle = active_handle(&saves, slow).await?;
+    let slow_writing = slow_handle.lock().await;
+    let aborting = saves.abort_all();
+    tokio::pin!(aborting);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while count_part_files(dir.path()).unwrap_or(2) > 1 {
+            tokio::select! {
+                biased;
+                () = &mut aborting => break,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "慢句柄阻塞了并发清理其他句柄")?;
+    assert_eq!(count_part_files(dir.path())?, 1);
+    drop(slow_writing);
+    drop(slow_handle);
+    tokio::time::timeout(std::time::Duration::from_secs(2), aborting)
+        .await
+        .map_err(|_| "释放慢句柄后 abort_all 超时")?;
+    assert_eq!(count_part_files(dir.path())?, 0);
+    assert_err(saves.finish_save(fast).await, ErrorCode::NotFound);
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_chunk_failure_closes_save_before_pending_removal() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let saves = FileSaves::default();
+    let token = begin(&saves, dir.path(), "corrupt.bin").await?;
+    let pending_lock = saves.inner.pending.lock().await;
+    let res_err = saves.write_chunk(token, "!!!not-base64!!!".into());
+    // 即使 pending 锁仍被并发方持有，只要先释放让 write_chunk 拿到句柄并失败，
+    // 并发 finish_save 也不得在清理前把半成品发布为成功文件。
+    drop(pending_lock);
+    assert_err(res_err.await, ErrorCode::Storage);
+    assert!(!dir.path().join("corrupt.bin").exists());
+    assert_eq!(count_part_files(dir.path())?, 0);
+    assert_err(saves.finish_save(token).await, ErrorCode::NotFound);
+
+    // 模拟 write_chunk 持句柄期间失败并卡在重新获取 pending 锁的窗口期：
+    // 验证释放句柄锁后 save.closed 已为 true且 file/temp 已被摘除。
+    let token2 = begin(&saves, dir.path(), "window.bin").await?;
+    let handle2 = active_handle(&saves, token2).await?;
+    let handle2_ref = Arc::clone(&handle2);
+    let write_task = tokio::spawn({
+        let saves = saves.clone();
+        async move { saves.write_chunk(token2, "!!!bad!!!".into()).await }
+    });
+    assert_err(
+        write_task.await.map_err(|e| e.to_string())?,
+        ErrorCode::Storage,
+    );
+    let locked = handle2_ref.lock().await;
+    assert!(locked.closed);
+    assert!(locked.file.is_none());
+    assert!(locked.temp.is_none());
+    drop(locked);
+    assert!(!dir.path().join("window.bin").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn begin_queued_before_reload_and_write_chunk_errors_clean_part_files() -> Result<(), String>
+{
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let saves = FileSaves::default();
+    let guard = saves.inner.pending.lock().await;
+    let queued = saves.begin_save_in_dir(dir.path().to_owned(), "old".into());
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        _ = &mut queued => return Err("创建下载未等待令牌锁".into()),
+        () = std::future::ready(()) => {}
+    }
+    drop(guard);
+    let ((), result) = tokio::join!(biased; saves.abort_all(), queued);
+    assert_err(result, ErrorCode::InvalidInput);
+    assert_eq!(count_part_files(dir.path())?, 0);
+
+    let bad_b64 = begin(&saves, dir.path(), "bad.bin").await?;
+    assert_err(
+        saves.write_chunk(bad_b64, "!!!not-base64!!!".into()).await,
+        ErrorCode::Storage,
+    );
+    assert_eq!(count_part_files(dir.path())?, 0);
+    assert_err(saves.finish_save(bad_b64).await, ErrorCode::NotFound);
+
+    let oversize = begin(&saves, dir.path(), "big.bin").await?;
+    let big = "A".repeat(MAX_CHUNK_CHARS + 1);
+    assert_err(
+        saves.write_chunk(oversize, big).await,
+        ErrorCode::InvalidInput,
+    );
+    assert_eq!(count_part_files(dir.path())?, 0);
+    Ok(())
+}
