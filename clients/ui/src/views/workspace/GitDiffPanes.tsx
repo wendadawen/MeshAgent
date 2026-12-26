@@ -21,7 +21,7 @@ function useGitDiffSelection(sessionId: string, repoPrefix: string | undefined, 
 
   useEffect(() => {
     setSelection(null);
-  }, [resetKey]);
+  }, [sessionId, repoPrefix, resetKey]);
 
   const handleLineClick = useCallback(
     (info: DiffLineClickInfo) => {

@@ -28,6 +28,27 @@ const GIT_STATUS_LABEL: Record<string, string> = {
 
 const MAX_COMPACT_CHAIN = 8;
 
+const BIDI_AND_ZERO_WIDTH_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+
+/** 将 BiDi 控制符与零宽不可见字符转为显式 [U+XXXX] 占位，防止文件名欺骗。 */
+export function sanitizeBidiDisplay(text: string): string {
+  return text.replace(
+    BIDI_AND_ZERO_WIDTH_RE,
+    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
+  );
+}
+
+/** 解析 Git 重命名显示路径（兼容 `old => new` 与 `dir/{old => new}/file`），返回目标新路径。 */
+export function resolveGitTargetPath(path: string): string {
+  if (/{[^{}]* => [^{}]*}/.test(path)) {
+    const resolved = path.replace(/{[^{}]* => ([^{}]*)}/g, "$1").replace(/\/{2,}/g, "/");
+    return resolved.replace(/^\/+/, "");
+  }
+  const arrow = path.lastIndexOf(" => ");
+  if (arrow >= 0) return path.slice(arrow + 4);
+  return path;
+}
+
 export function gitStatusLabel(code: string, staged?: boolean): string {
   const base = GIT_STATUS_LABEL[code] ?? "已变更";
   return staged ? `${base}（已暂存）` : base;

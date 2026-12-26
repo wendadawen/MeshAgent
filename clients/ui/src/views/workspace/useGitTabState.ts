@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { reportError } from "../../state/errors";
+import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
 import { clearGitCommitRequest } from "../../state/ui";
@@ -89,9 +89,13 @@ export function useGitTabState(session: Session, active: boolean) {
   commitDetailsRef.current = commitDetails;
   const fileDiffCacheRef = useRef(fileDiffCache);
   fileDiffCacheRef.current = fileDiffCache;
+  const activeFileDiffRef = useRef(activeFileDiff);
+  activeFileDiffRef.current = activeFileDiff;
   const pendingFocusRef = useRef<{ sha: string; file: string } | null>(null);
   const searchTimerRef = useRef<number | null>(null);
-  const prevLimitRef = useRef<number | null>(null);
+  const prevLimitRef = useRef<{ from: number; to: number; query: string; branch: string } | null>(
+    null,
+  );
 
   const clearSearchTimer = useCallback(() => {
     if (searchTimerRef.current !== null) {
@@ -114,12 +118,8 @@ export function useGitTabState(session: Session, active: boolean) {
         );
         if (!alive()) return;
         prevLimitRef.current = null;
-        // 若所选分支已被外部删除，自动回退至默认分支避免下拉卡死空列表。
-        if (
-          branchVal &&
-          data.branches.length > 0 &&
-          !data.branches.some((b) => b.name === branchVal)
-        ) {
+        // 若所选分支已被外部删除或仓库已无可用分支，自动回退至「全部分支」避免持续携带无效分支参数。
+        if (branchVal && !data.branches.some((b) => b.name === branchVal)) {
           setGraph(data);
           setSelectedBranch("");
           return;
@@ -127,10 +127,17 @@ export function useGitTabState(session: Session, active: boolean) {
         setGraph(data);
       } catch (err) {
         if (alive()) {
-          // 翻页失败回滚 limit，保证「加载更多」按钮保留供重试。
+          // 仅在原翻页请求本身失败时回滚 limit，防止搜索/切分支打断后的跨操作误回滚。
           const rollback = prevLimitRef.current;
           prevLimitRef.current = null;
-          if (rollback !== null) setLimit(rollback);
+          if (
+            rollback &&
+            rollback.to === limitVal &&
+            rollback.query === queryVal &&
+            rollback.branch === branchVal
+          ) {
+            setLimit(rollback.from);
+          }
           reportError(err);
         }
       } finally {
@@ -154,6 +161,10 @@ export function useGitTabState(session: Session, active: boolean) {
         setLoadingCommitSha(null);
         setLoadingDirty(false);
         setLoadingFileDiff(false);
+        const curDiff = activeFileDiffRef.current;
+        if (curDiff && !fileDiffCacheRef.current.has(fileDiffKey(curDiff.sha, curDiff.path))) {
+          setFileDiffErr("连接已断开，未能加载该文件 Diff，重连后可重试");
+        }
       }
       return;
     }
@@ -179,10 +190,12 @@ export function useGitTabState(session: Session, active: boolean) {
     if (!connected || loading) return;
     setLimit((n) => {
       const next = Math.min(200, n + 60);
-      if (next !== n) prevLimitRef.current = n;
+      if (next !== n) {
+        prevLimitRef.current = { from: n, to: next, query: searchText, branch: selectedBranch };
+      }
       return next;
     });
-  }, [connected, loading]);
+  }, [connected, loading, searchText, selectedBranch]);
 
   const closeDirtyDiff = useCallback(() => {
     guard.invalidate("dirty");
@@ -201,6 +214,9 @@ export function useGitTabState(session: Session, active: boolean) {
   const fetchSingleFileDiff = useCallback(
     (sha: string, filePath: string) => {
       const key = fileDiffKey(sha, filePath);
+      guard.invalidate("dirty");
+      setLoadingDirty(false);
+      setDirtyDiff(null);
       setActiveFileDiff({ sha, path: filePath });
       setFileDiffErr(null);
       if (fileDiffCacheRef.current.has(key)) {
@@ -221,8 +237,7 @@ export function useGitTabState(session: Session, active: boolean) {
           }
         } catch (err) {
           if (fileAlive()) {
-            reportError(err);
-            setFileDiffErr("加载该文件 Diff 失败，可点击重试");
+            setFileDiffErr(errorLine(err) || "加载该文件 Diff 失败，可点击重试");
           }
         } finally {
           if (fileAlive()) setLoadingFileDiff(false);
@@ -234,6 +249,8 @@ export function useGitTabState(session: Session, active: boolean) {
 
   const openCommit = useCallback(
     async (sha: string, focusFile?: string, toggle = false) => {
+      guard.invalidate("dirty");
+      setLoadingDirty(false);
       if (toggle && !focusFile && expandedSha === sha) {
         guard.invalidate("commit");
         setLoadingCommitSha(null);
@@ -424,6 +441,7 @@ export function useGitTabState(session: Session, active: boolean) {
       fileDiffCacheRef.current = new Map();
       setCommitDetails(new Map());
       setFileDiffCache(new Map());
+      setGraph((prev) => (prev ? { ...prev, commits: [] } : null));
       setSelectedBranch(nextBranch);
       setLimit(80);
     },

@@ -13,13 +13,13 @@
 }
 
 .root [data-git="M"] {
-  --git-fg: var(--color-warn);
+  --git-fg: var(--color-warn-fg);
   --git-bg: var(--color-warn-soft);
 }
 
 .root [data-git="U"],
 .root [data-git="A"] {
-  --git-fg: var(--color-ok);
+  --git-fg: var(--color-ok-fg);
   --git-bg: var(--color-ok-soft);
 }
 
@@ -30,7 +30,7 @@
 
 .root [data-git="D"],
 .root [data-git="C"] {
-  --git-fg: var(--color-err);
+  --git-fg: var(--color-err-fg);
   --git-bg: var(--color-err-soft);
 }
 
@@ -58,6 +58,10 @@
 }
 
 .paneEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   padding: 20px 12px;
   text-align: center;
   font-size: var(--fs-sm);

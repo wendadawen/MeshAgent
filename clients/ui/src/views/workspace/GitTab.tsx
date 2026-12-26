@@ -8,7 +8,12 @@ import { relAgo } from "../../lib/format";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
-import { CommitRail, GitCommitFilesPanel, GitDirtyFilesBox } from "./GitCommitDetail";
+import {
+  CommitContinuationRail,
+  CommitRail,
+  GitCommitFilesPanel,
+  GitDirtyFilesBox,
+} from "./GitCommitDetail";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import styles from "./GitTab.module.css";
@@ -138,7 +143,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             <div className={chrome.paneEmpty}>正在加载提交文件…</div>
           ) : null}
 
-          {git.loading && !git.graph ? (
+          {git.loading && git.rows.length === 0 ? (
             <div className={chrome.paneEmpty}>正在读取 Git…</div>
           ) : git.rows.length === 0 ? (
             standaloneDetail ? null : (
@@ -192,25 +197,30 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     </button>
 
                     {isExpanded ? (
-                      expandedDetail ? (
-                        <GitCommitFilesPanel
-                          sessionId={session.id}
-                          detail={expandedDetail}
-                          repoPrefix={git.graph?.repo_prefix}
-                          now={now}
-                          rowSubject={commit.message}
-                          selectedFile={
-                            git.activeFileDiff?.sha === expandedDetail.sha
-                              ? git.activeFileDiff.path
-                              : null
-                          }
-                          filter={git.detailFileFilter}
-                          onFilterChange={git.setDetailFileFilter}
-                          onSelectFile={(path) => git.fetchSingleFileDiff(expandedDetail.sha, path)}
-                        />
-                      ) : git.loadingCommitSha === commit.sha ? (
-                        <div className={styles.expandedLoading}>正在读取变更文件…</div>
-                      ) : null
+                      <div className={styles.expandedWrap}>
+                        <CommitContinuationRail row={row} />
+                        {expandedDetail ? (
+                          <GitCommitFilesPanel
+                            sessionId={session.id}
+                            detail={expandedDetail}
+                            repoPrefix={git.graph?.repo_prefix}
+                            now={now}
+                            rowSubject={commit.message}
+                            selectedFile={
+                              git.activeFileDiff?.sha === expandedDetail.sha
+                                ? git.activeFileDiff.path
+                                : null
+                            }
+                            filter={git.detailFileFilter}
+                            onFilterChange={git.setDetailFileFilter}
+                            onSelectFile={(path) =>
+                              git.fetchSingleFileDiff(expandedDetail.sha, path)
+                            }
+                          />
+                        ) : git.loadingCommitSha === commit.sha ? (
+                          <div className={styles.expandedLoading}>正在读取变更文件…</div>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 );

@@ -9,7 +9,7 @@ import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../.
 import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { formatFileMention } from "../../lib/format";
-import { gitStatusLabel } from "./filesTreeHelpers";
+import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
 import { FilterInput } from "../../components/FilterInput";
 import type { GraphRow } from "./gitGraph";
 import styles from "./GitCommitDetail.module.css";
@@ -80,6 +80,38 @@ export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
   );
 });
 
+/** 提交详情展开区的纵向续接泳道：与 CommitRail 的出线轨道对齐，消除展开详情时图谱竖线断层。 */
+export const CommitContinuationRail = memo(function CommitContinuationRail({
+  row,
+}: {
+  row: GraphRow;
+}) {
+  const width = row.columns * LANE_W;
+  const lanes = useMemo(() => {
+    const seen = new Set<number>();
+    const list: { lane: number; color: number }[] = [];
+    for (const edge of row.edges) {
+      if (edge.part !== "out" && edge.part !== "through") continue;
+      if (seen.has(edge.to)) continue;
+      seen.add(edge.to);
+      list.push({ lane: edge.to, color: edge.color });
+    }
+    return list;
+  }, [row.edges]);
+
+  return (
+    <span className={styles.railSlot} aria-hidden="true">
+      <svg className={styles.graphSvg} width={width}>
+        {lanes.map(({ lane, color }) => {
+          const bx = laneX(lane);
+          return <line key={`cont-${lane}`} x1={bx} y1={0} x2={bx} y2="100%" data-track={color} />;
+        })}
+      </svg>
+      <svg className={styles.railSizer} width={width} height={1} />
+    </span>
+  );
+});
+
 /** 拆分文件路径为文件名与所在目录（仿 VSCode 变更文件行：文件名清晰加粗、目录路径置灰）。 */
 function splitDisplayPath(path: string): { name: string; dir: string } {
   if (path.includes(" => ")) return { name: path, dir: "" };
@@ -119,12 +151,15 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
       ) : null}
       {files.map((f, i) => {
         const { name, dir } = splitDisplayPath(f.path);
+        const safePath = sanitizeBidiDisplay(f.path);
+        const safeName = sanitizeBidiDisplay(name);
+        const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
         return (
           <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
             <button
               type="button"
               className={styles.fileRow}
-              title={f.path}
+              title={safePath}
               onClick={() => props.onOpenDiff(f)}
             >
               <span
@@ -136,8 +171,14 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
                 {f.status}
               </span>
               <span className={styles.fileNameWrap}>
-                <span className={styles.fileName}>{name}</span>
-                {dir ? <span className={styles.fileDir}>{dir}</span> : null}
+                <span className={styles.fileName}>
+                  <bdi>{safeName}</bdi>
+                </span>
+                {safeDir ? (
+                  <span className={styles.fileDir}>
+                    <bdi>{safeDir}</bdi>
+                  </span>
+                ) : null}
               </span>
               {f.staged ? <Tag accent>暂存</Tag> : null}
             </button>
@@ -145,7 +186,10 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
               size="sm"
               title="在文件面板打开"
               onClick={() =>
-                openWorkspaceFile(sessionId, repoPathToWorkspacePath(f.path, repoPrefix))
+                openWorkspaceFile(
+                  sessionId,
+                  repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                )
               }
             >
               <Icon name="external" size={12} />
@@ -200,7 +244,10 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
 
   const handleOpenFile = useCallback(
     (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+      openWorkspaceFile(
+        sessionId,
+        repoPathToWorkspacePath(resolveGitTargetPath(targetPath), repoPrefix),
+      ),
     [sessionId, repoPrefix],
   );
 
@@ -265,6 +312,9 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
         <div className={styles.fileList}>
           {visibleFiles.map((f) => {
             const { name, dir } = splitDisplayPath(f.path);
+            const safePath = sanitizeBidiDisplay(f.path);
+            const safeName = sanitizeBidiDisplay(name);
+            const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
             return (
               <div key={f.path} className={styles.fileRowWrap}>
                 <button
@@ -274,7 +324,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
                       ? `${styles.fileRow} ${styles.fileRowOn}`
                       : styles.fileRow
                   }
-                  title={f.path}
+                  title={safePath}
                   onClick={() => props.onSelectFile(f.path)}
                 >
                   <span
@@ -286,8 +336,14 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
                     {f.status}
                   </span>
                   <span className={styles.fileNameWrap}>
-                    <span className={styles.fileName}>{name}</span>
-                    {dir ? <span className={styles.fileDir}>{dir}</span> : null}
+                    <span className={styles.fileName}>
+                      <bdi>{safeName}</bdi>
+                    </span>
+                    {safeDir ? (
+                      <span className={styles.fileDir}>
+                        <bdi>{safeDir}</bdi>
+                      </span>
+                    ) : null}
                   </span>
                   <span className={styles.fileStat}>
                     {f.additions > 0 ? (
@@ -305,9 +361,11 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
                   size="sm"
                   title="引用文件路径"
                   onClick={() => {
-                    const mention = formatFileMention(repoPathToWorkspacePath(f.path, repoPrefix));
+                    const mention = formatFileMention(
+                      repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                    );
                     insertToComposer(sessionId, mention);
-                    toast(`已插入引用 ${mention}`, "check");
+                    toast(`已插入引用 ${sanitizeBidiDisplay(mention)}`, "check");
                   }}
                 >
                   <Icon name="inter" size={12} />
