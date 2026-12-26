@@ -37,7 +37,7 @@ use crate::guard::{
     parse_query, read_request_line, require_param, resolve_client_ip,
 };
 use crate::pipe::InflightQuota;
-use handlers::{BridgeWaiterPayload, handle_bridge, handle_hub, handle_link};
+use handlers::{BridgeWaiterPayload, handle_bridge, handle_hub, handle_link, pre_auth_hub_family};
 
 const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +55,8 @@ const MAX_LINK_CONNS: usize = 640;
 /// `/hub` 控制通道与 `/bridge` 数据连接独立限额，避免桥接打满时同 `node_id` Hub 重连自锁 503。
 const MAX_HUB_CONTROL_CONNS: usize = 128;
 const MAX_HUB_BRIDGE_CONNS: usize = 384;
+/// 首行预读池饱和时并发回写 `503` 的有界配额，避免零响应静默断连且不放大并发内存。
+const MAX_OVERLOAD_REPLY_CONNS: usize = 64;
 
 /// 中继运行配置。
 #[derive(Debug, Clone, Default)]
@@ -225,13 +227,14 @@ async fn serve_inner(
         limits,
     ));
     let request_line_slots = Arc::new(Semaphore::new(limits.request_line));
+    let overload_reply_slots = Arc::new(Semaphore::new(MAX_OVERLOAD_REPLY_CONNS));
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
 
     'accept: loop {
         let accept = accept_tcp(&listener);
         tokio::pin!(accept);
-        let (stream, peer) = loop {
+        let (mut stream, peer) = loop {
             tokio::select! {
                 biased;
                 () = &mut shutdown => break 'accept,
@@ -254,7 +257,23 @@ async fn serve_inner(
             }
         };
         let Ok(req_line_permit) = Arc::clone(&request_line_slots).try_acquire_owned() else {
-            warn!(peer = %peer, "中继首行预读队列已满，拒绝新连接");
+            warn!(peer = %peer, "中继首行预读队列已满，返回 503 拒接");
+            if let Ok(reply_permit) = Arc::clone(&overload_reply_slots).try_acquire_owned() {
+                let mut shutdown_rx = state.shutdown.subscribe();
+                connections.spawn(async move {
+                    let _permit = reply_permit;
+                    let deadline = Instant::now() + OVERLOAD_REPLY_TIMEOUT;
+                    reply_http_non_ws(
+                        &mut stream,
+                        &[],
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        OVERLOAD_REPLY_TIMEOUT,
+                        deadline,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                });
+            }
             continue;
         };
         let state = Arc::clone(&state);
@@ -329,7 +348,7 @@ async fn handle_tcp(
     let mut shutdown_rx = state.shutdown.subscribe();
     configure_tcp_keepalive(&stream);
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let (prefix, line) = tokio::select! {
+    let (mut prefix, line) = tokio::select! {
         biased;
         () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         res = read_request_line(&mut stream, REQUEST_LINE_TIMEOUT) => res?,
@@ -374,6 +393,17 @@ async fn handle_tcp(
     let is_hub_route = target == "/hub" || target.starts_with("/hub?");
     let is_bridge_route = target == "/bridge" || target.starts_with("/bridge?");
     let is_hub_family = is_hub_route || is_bridge_route;
+    if is_hub_family {
+        pre_auth_hub_family(
+            &mut stream,
+            peer,
+            &state,
+            &mut prefix,
+            handshake_deadline,
+            &mut shutdown_rx,
+        )
+        .await?;
+    }
     let pre_pool = if is_hub_family {
         &state.hub_pre_handshake_slots
     } else {
@@ -435,6 +465,10 @@ async fn handle_tcp(
                     if is_hub_route != (path == "/hub") || is_bridge_route != (path == "/bridge") {
                         return Err(http_reply(StatusCode::BAD_REQUEST, "route mismatch"));
                     }
+                    // 所有 WebSocket 路由（含匿名模式下的 /hub 与 /bridge）一律拒绝浏览器 Origin，防 CSWSH。
+                    if req.headers().contains_key(ORIGIN) {
+                        return Err(http_reply(StatusCode::FORBIDDEN, "origin forbidden"));
+                    }
                     let params = parse_query(req.uri().query().unwrap_or(""));
                     let client_ip = resolve_client_ip(
                         peer.ip(),
@@ -477,9 +511,6 @@ async fn handle_tcp(
                             }
                         }
                         "/link" => {
-                            if req.headers().contains_key(ORIGIN) {
-                                return Err(http_reply(StatusCode::FORBIDDEN, "origin forbidden"));
-                            }
                             let node_id = require_param(&params, "node_id")?;
                             let slot = Arc::clone(&state.link_slots)
                                 .try_acquire_owned()

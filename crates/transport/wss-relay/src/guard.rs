@@ -1,21 +1,24 @@
 //! 中继连接防滥用守卫：首行预读流、读流量限额、可信反代客户端 IP 提取、单 IP 并发与频控、常量时间口令校验。
 
+#[path = "guard_http.rs"]
+mod http;
+
 use std::collections::{HashMap, VecDeque};
-use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use mesh_transport::shared::{is_valid_relay_id, normalize_ip, percent_decode, unmap_ipv4};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+pub(crate) use http::{
+    PrefixedStream, drain_request_headers, parse_raw_auth_headers, read_http_headers,
+    read_request_line,
+};
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
@@ -33,9 +36,6 @@ const MAX_AUTH_FAILS_PER_IP: usize = 20;
 
 /// 握手与建桥阶段未认证 `/link` 的底层读入字节上限（48 KiB）。
 pub(crate) const PRE_BRIDGE_READ_LIMIT: usize = 48 * 1024;
-const MAX_REQUEST_LINE_BYTES: usize = 2048;
-/// 非 WebSocket 响应（`/health`、`400`、`503`）在回复关闭前最多吸收的 HTTP 请求头字节上限。
-const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 
 /// 从可信反向代理提取客户端真实 IP 时信任的请求头来源。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,132 +63,6 @@ impl ClientIpHeader {
     }
 }
 
-/// 在截止时间与 8 KiB 上限内吸收完剩余 HTTP 请求头至 `\r\n\r\n`，
-/// 避免直接回复并关闭套接字时因接收缓冲区仍有未读字节而触发 TCP RST。
-pub(crate) async fn drain_request_headers(
-    stream: &mut TcpStream,
-    prefix: &[u8],
-    deadline: tokio::time::Instant,
-) {
-    if prefix.windows(4).any(|w| w == b"\r\n\r\n") {
-        return;
-    }
-    let mut total = prefix.len();
-    let keep = prefix.len().min(3);
-    let mut tail = Vec::with_capacity(keep + 512);
-    tail.extend_from_slice(&prefix[prefix.len() - keep..]);
-    let mut tmp = [0u8; 512];
-    while total < MAX_HTTP_HEADER_BYTES {
-        let max_read = (MAX_HTTP_HEADER_BYTES - total).min(tmp.len());
-        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..max_read])).await
-        else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        total += n;
-        tail.extend_from_slice(&tmp[..n]);
-        if tail.windows(4).any(|w| w == b"\r\n\r\n") {
-            return;
-        }
-        let next_keep = tail.len().min(3);
-        let drain_end = tail.len() - next_keep;
-        tail.drain(..drain_end);
-    }
-}
-
-/// 在限定时间与字节内完整读取 HTTP 请求首行（直到 `\r\n`），杜绝 TCP 拆包绕过路由配置选择。
-pub(crate) async fn read_request_line(
-    stream: &mut TcpStream,
-    timeout: Duration,
-) -> Result<(Vec<u8>, String), String> {
-    let mut buf = Vec::with_capacity(128);
-    let mut tmp = [0u8; 256];
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            let line = std::str::from_utf8(&buf[..pos])
-                .map_err(|_| "HTTP 首行包含非法 UTF-8".to_owned())?
-                .to_owned();
-            return Ok((buf, line));
-        }
-        if buf.len() >= MAX_REQUEST_LINE_BYTES {
-            return Err("HTTP 首行超出安全上限".to_owned());
-        }
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            return Err("读取 HTTP 首行超时".to_owned());
-        }
-        let max_read = (MAX_REQUEST_LINE_BYTES - buf.len()).min(tmp.len());
-        let n = tokio::time::timeout(remain, stream.read(&mut tmp[..max_read]))
-            .await
-            .map_err(|_| "读取 HTTP 首行超时".to_owned())?
-            .map_err(|e| format!("读取 HTTP 首行失败: {e}"))?;
-        if n == 0 {
-            return Err("读取 HTTP 首行前连接关闭".to_owned());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-}
-
-/// 带预读前缀的异步流：用于先完整读出 HTTP 首行判断 `/health` 与 `/hub`，再无损交回 `tokio-tungstenite`。
-pub(crate) struct PrefixedStream<S> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: S,
-}
-
-impl<S> PrefixedStream<S> {
-    pub(crate) fn new(prefix: Vec<u8>, inner: S) -> Self {
-        Self {
-            prefix,
-            pos: 0,
-            inner,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let avail = &self.prefix[self.pos..];
-            let n = avail.len().min(buf.remaining());
-            buf.put_slice(&avail[..n]);
-            self.pos += n;
-            if self.pos == self.prefix.len() {
-                self.prefix.clear();
-                self.prefix.shrink_to_fit();
-                self.pos = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 /// 常量时间字节串比较（基于 `subtle::ConstantTimeEq`，避免编译器优化导致时序侧信道）。
 pub(crate) fn ct_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
@@ -200,8 +74,9 @@ fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpAddr]) -> bool {
 }
 
 /// 解析转发头中的客户端 IP，兼容纯 IP、`IPv4:port`、`[IPv6]` 与 `[IPv6]:port` 并归一化 IPv4-mapped IPv6。
+/// 使用 `trim_ascii()` 避免 Unicode NBSP（`\u{00A0}`）被误当作空白跳过（V50-726）。
 fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
-    let s = raw.trim();
+    let s = raw.trim_ascii();
     if s.is_empty() {
         return None;
     }
@@ -231,6 +106,28 @@ pub(crate) fn resolve_client_ip(
     trusted_proxies: &[IpAddr],
     header_mode: ClientIpHeader,
 ) -> IpAddr {
+    let xff: Vec<&[u8]> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|h| h.as_bytes())
+        .collect();
+    let x_real_ip: Vec<&[u8]> = req
+        .headers()
+        .get_all("x-real-ip")
+        .iter()
+        .map(|h| h.as_bytes())
+        .collect();
+    resolve_client_ip_from_headers(peer_ip, &xff, &x_real_ip, trusted_proxies, header_mode)
+}
+
+pub(crate) fn resolve_client_ip_from_headers(
+    peer_ip: IpAddr,
+    xff_headers: &[&[u8]],
+    x_real_ip_headers: &[&[u8]],
+    trusted_proxies: &[IpAddr],
+    header_mode: ClientIpHeader,
+) -> IpAddr {
     let peer_ip = unmap_ipv4(peer_ip);
     if header_mode == ClientIpHeader::Peer {
         return peer_ip;
@@ -242,13 +139,12 @@ pub(crate) fn resolve_client_ip(
     match header_mode {
         ClientIpHeader::Peer => peer_ip,
         ClientIpHeader::XForwardedFor => {
-            let xff_headers: Vec<_> = req.headers().get_all("x-forwarded-for").iter().collect();
-            for hdr in xff_headers.into_iter().rev() {
-                let lossy = String::from_utf8_lossy(hdr.as_bytes());
-                // 跳过整行为空的附加 XFF 头，但保留非空头内 `, ,` 非法项的严格回退语义。
-                if lossy.trim().is_empty() {
+            for hdr in xff_headers.iter().rev() {
+                // 仅按 ASCII 空白判定空头，杜绝尾随 NBSP（\xc2\xa0）被跳过并继续信任前一行伪造头。
+                if hdr.trim_ascii().is_empty() {
                     continue;
                 }
+                let lossy = String::from_utf8_lossy(hdr);
                 for raw in lossy.rsplit(',') {
                     let Some(ip) = parse_forwarded_ip(raw) else {
                         return peer_ip;
@@ -261,16 +157,14 @@ pub(crate) fn resolve_client_ip(
             peer_ip
         }
         ClientIpHeader::XRealIp => {
-            let Some(hdr) = req
-                .headers()
-                .get_all("x-real-ip")
+            let Some(hdr) = x_real_ip_headers
                 .iter()
                 .rev()
-                .find(|h| !h.as_bytes().trim_ascii().is_empty())
+                .find(|h| !h.trim_ascii().is_empty())
             else {
                 return peer_ip;
             };
-            let lossy = String::from_utf8_lossy(hdr.as_bytes());
+            let lossy = String::from_utf8_lossy(hdr);
             let Some(ip) = parse_forwarded_ip(&lossy) else {
                 return peer_ip;
             };

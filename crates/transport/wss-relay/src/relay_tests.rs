@@ -548,7 +548,7 @@ async fn half_open_health_respects_concurrency_limit_and_exits_fast_on_shutdown(
             .await;
         let mut resp = Vec::new();
         let _ = tokio::time::timeout(Duration::from_millis(80), probe.read_to_end(&mut resp)).await;
-        if resp.is_empty() {
+        if resp.starts_with(b"HTTP/1.1 503") {
             rejected_by_limit = true;
             break;
         }

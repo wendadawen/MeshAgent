@@ -13,10 +13,18 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{Instrument, debug, debug_span, info, warn};
 use uuid::Uuid;
 
-use super::{ActiveLink, HubEntry, RelayState, wait_shutdown};
+use super::{
+    ActiveLink, HTTP_SHORT_REPLY_TIMEOUT, HubEntry, REQUEST_LINE_TIMEOUT, RelayState,
+    reply_http_non_ws, wait_shutdown,
+};
 use crate::frame_gate::FrameQuotaHandle;
-use crate::guard::IpConnPermit;
+use crate::guard::{
+    IpConnPermit, check_token, parse_raw_auth_headers, read_http_headers,
+    resolve_client_ip_from_headers,
+};
 use crate::pipe::{WsStream, close_ws, pipe_bidirectional_gated};
+use std::net::SocketAddr;
+use tokio::net::TcpStream;
 
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -52,6 +60,56 @@ fn cancel_orphan_pending_links(
         }
         true
     });
+}
+
+/// `/hub` 与 `/bridge` 在占用专属 `hub_pre_handshake_slots` 前先完成 Origin 与口令预校验，
+/// 防止未鉴权慢速请求打满专属预握手池阻断合法 Hub/Bridge。
+pub(super) async fn pre_auth_hub_family(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &RelayState,
+    prefix: &mut Vec<u8>,
+    handshake_deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let auth_deadline = handshake_deadline.min(Instant::now() + REQUEST_LINE_TIMEOUT);
+    let hdr_end = tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown_rx) => return Err("中继正在关闭".to_owned()),
+        res = read_http_headers(stream, prefix, auth_deadline) => res?,
+    };
+    let raw_hdrs = parse_raw_auth_headers(&prefix[..hdr_end]);
+    let resp: &'static [u8] = if raw_hdrs.has_origin {
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else if state.token.is_some() {
+        let client_ip = resolve_client_ip_from_headers(
+            peer.ip(),
+            &raw_hdrs.xff,
+            &raw_hdrs.x_real_ip,
+            &state.trusted_proxies,
+            state.client_ip_header,
+        );
+        if state.ip_guard.is_auth_blocked(client_ip) {
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if check_token(state.token.as_deref(), raw_hdrs.bearer).is_err() {
+            state.ip_guard.record_auth_fail(client_ip);
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    };
+    reply_http_non_ws(
+        stream,
+        prefix,
+        resp,
+        HTTP_SHORT_REPLY_TIMEOUT,
+        handshake_deadline,
+        shutdown_rx,
+    )
+    .await;
+    Err("Hub/Bridge 预校验未通过".to_owned())
 }
 
 pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(

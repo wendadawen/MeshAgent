@@ -404,3 +404,110 @@ async fn unlock_from_stale_hub_generation_is_rejected() {
     drop(h1_client);
     let _ = tokio::time::timeout(Duration::from_secs(1), ctrl_task).await;
 }
+
+#[tokio::test]
+async fn unauth_hub_requests_do_not_consume_hub_pre_handshake_slots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let limits = PreHandshakeLimits {
+        request_line: 16,
+        hub: 2,
+        link: 2,
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let cfg = RelayConfig {
+        token: Some("super-secret-relay-token-123456".into()),
+        trusted_proxies: Vec::new(),
+    };
+    let server = tokio::spawn(serve_inner(
+        listener,
+        cfg,
+        ClientIpHeader::Peer,
+        limits,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // 发起 4 条（> hub 限额 2）无 Authorization 的慢速 GET /hub，绝不得占满 hub_pre_handshake_slots。
+    let mut unauth_conns = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(addr).await.expect("connect unauth");
+        s.write_all(b"GET /hub?node_id=attacker HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write half hub");
+        unauth_conns.push(s);
+    }
+
+    // 合法携带 Bearer 口令的 /hub 连接必须依然能正常完成 101 升级，不被返回 503。
+    let mut valid_hub = TcpStream::connect(addr).await.expect("connect valid");
+    valid_hub
+        .write_all(
+            format!(
+                "GET /hub?node_id=legit HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: Bearer super-secret-relay-token-123456\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write valid hub");
+    let mut resp = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), valid_hub.read(&mut resp))
+        .await
+        .expect("valid hub timeout")
+        .expect("read ok");
+    let text = std::str::from_utf8(&resp[..n]).unwrap_or("");
+    assert!(
+        text.starts_with("HTTP/1.1 101"),
+        "未鉴权慢速请求不应耗尽 hub 预握手池，实际响应: {text}"
+    );
+
+    drop(unauth_conns);
+    drop(valid_hub);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn hub_and_bridge_reject_browser_origin_even_in_anonymous_mode() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(serve(listener, RelayConfig::default()));
+
+    for path in ["/hub?node_id=cswsh", "/bridge?conn_id=cswsh", "/link?node_id=cswsh"] {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Origin: https://evil.example\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write req");
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut resp))
+            .await
+            .expect("origin reject timeout");
+        assert!(
+            resp.starts_with(b"HTTP/1.1 403"),
+            "{path} 必须拒绝浏览器 Origin，实际: {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    server.abort();
+}

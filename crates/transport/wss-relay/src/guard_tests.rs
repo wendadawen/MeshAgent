@@ -303,3 +303,36 @@ fn unauth_link_cap_allows_eight_way_reconnect_storm() {
     }
     assert!(guard.try_enter_link(ip).is_err(), "超出上限仍须返回拒绝");
 }
+
+#[test]
+fn xff_trailing_nbsp_header_or_suffix_falls_back_to_peer_ip() {
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let proxy: IpAddr = "10.0.0.2".parse().expect("proxy");
+
+    // 尾随仅含 NBSP（\xc2\xa0）的 XFF 头不得被 Unicode trim 跳过而继续信任前一行伪造头。
+    let nbsp_hdr = build_request(&[
+        ("x-forwarded-for", b"198.51.100.42"),
+        ("x-forwarded-for", b"\xc2\xa0"),
+    ]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &nbsp_hdr,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        loopback
+    );
+
+    // 单项末尾携带 NBSP（如 "198.51.100.42\xc2\xa0"）同样必须回退 peer_ip。
+    let nbsp_suffix = build_request(&[("x-forwarded-for", b"198.51.100.42\xc2\xa0")]);
+    assert_eq!(
+        resolve_client_ip(
+            loopback,
+            &nbsp_suffix,
+            &[proxy],
+            ClientIpHeader::XForwardedFor
+        ),
+        loopback
+    );
+}
