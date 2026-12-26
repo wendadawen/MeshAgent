@@ -51,9 +51,10 @@ impl WebPreviewManager {
         self.proxy_port.store(port, Ordering::Relaxed);
     }
 
-    /// 汇总当前已知禁止浏览器页面访问的 Hub 内部回环端口（上游 Chrome CDP 端口与 `WebCdpProxy` 端口）。
+    /// 汇总当前已知禁止浏览器页面访问的 Hub 内部回环端口（上游 Chrome CDP 端口、`WebCdpProxy` 端口与默认 Hub 网关端口 39771）。
     pub(in crate::workspace) fn blocked_loopback_ports(&self) -> Vec<u16> {
-        let mut ports = Vec::with_capacity(2);
+        const DEFAULT_HUB_GATEWAY_PORT: u16 = 39771;
+        let mut ports = Vec::with_capacity(3);
         let chrome = self.last_port.load(Ordering::Relaxed);
         if chrome > 0 {
             ports.push(chrome);
@@ -61,6 +62,9 @@ impl WebPreviewManager {
         let proxy = self.proxy_port.load(Ordering::Relaxed);
         if proxy > 0 && !ports.contains(&proxy) {
             ports.push(proxy);
+        }
+        if !ports.contains(&DEFAULT_HUB_GATEWAY_PORT) {
+            ports.push(DEFAULT_HUB_GATEWAY_PORT);
         }
         ports
     }
@@ -495,13 +499,21 @@ impl WebPreviewManager {
         }
     }
 
-    /// AI 经 CDP 代理创建新页面后登记归属、定向通知该会话，并在后台静默清理残留的冷启动空白占位页。
-    pub(in crate::workspace) fn record_ai_tab_owner(&self, target_id: &str, owner_id: &str) {
-        let has_boot_blanks = {
+    /// AI 经 CDP 代理创建新页面后登记归属（不覆写已归属其他会话的标签）、定向通知该会话，并在后台静默清理残留的冷启动空白占位页。
+    pub(in crate::workspace) fn record_ai_tab_owner(
+        &self,
+        target_id: &str,
+        owner_id: &str,
+    ) -> bool {
+        let (owned, has_boot_blanks) = {
             let mut quota = crate::util::lock_unpoisoned(&self.quota);
-            quota.record_tab(target_id, owner_id, now_millis());
-            quota.has_unowned_boot_blanks()
+            let owned = quota.record_tab_if_unowned(target_id, owner_id, now_millis());
+            (owned, quota.has_unowned_boot_blanks())
         };
+        if !owned {
+            tracing::warn!(target_id, owner_id, "拒绝覆写已归属其他会话的标签页");
+            return false;
+        }
         self.zero_tab_since_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.touch_activity();
@@ -513,6 +525,38 @@ impl WebPreviewManager {
                 mgr.reap_boot_blanks(&keep_id).await;
             });
         }
+        true
+    }
+
+    pub(super) async fn reserve_ai_tab_quota_inner(&self, owner: &str) {
+        let _guard = self.browser.lock().await;
+        let port = self.last_port.load(Ordering::Relaxed);
+        if port == 0 {
+            crate::util::lock_unpoisoned(&self.quota).reserve_pending_ai_create(owner);
+            return;
+        }
+        let live = cdp_list_targets(port).await.ok();
+        let protected = self.protected_target_ids().await;
+        let evict_ids = {
+            let mut quota = crate::util::lock_unpoisoned(&self.quota);
+            let incoming = quota.reserve_pending_ai_create(owner);
+            live.as_deref().map_or_else(Vec::new, |list| {
+                quota.prune_missing(list);
+                quota.eviction_candidates_for_add(owner, list, &protected, incoming)
+            })
+        };
+        self.evict_tabs(port, evict_ids).await;
+    }
+
+    pub(in crate::workspace) fn release_ai_tab_reservation(&self, owner_session_id: &str) {
+        crate::util::lock_unpoisoned(&self.quota).release_pending_ai_create(owner_session_id);
+    }
+
+    pub(in crate::workspace) fn can_create_browser_context(&self, pending: usize) -> bool {
+        crate::util::lock_unpoisoned(&self.quota)
+            .total_browser_contexts()
+            .saturating_add(pending)
+            < crate::workspace::web_control::MAX_TRACKED_BROWSER_CONTEXTS
     }
 
     pub(in crate::workspace) fn notify_agent_pointer(

@@ -494,7 +494,7 @@ async fn evict_tabs_notifies_evicted_owner_and_stuck_close_preserves_ledger() {
     while rx.try_recv().is_ok() {}
 
     // 1) 触发配额驱逐后，被驱逐页所属会话必须收到 WebTargetsChanged。
-    mgr.enforce_ai_tab_quota("sess-ev").await;
+    mgr.reserve_ai_tab_quota("sess-ev").await;
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("evict notify timeout")

@@ -12,6 +12,8 @@ use crate::workspace::web_http::parse_cdp_navigate_url;
 
 #[path = "web_proxy_policy.rs"]
 mod policy;
+#[path = "web_proxy_redirect.rs"]
+mod redirect;
 pub use policy::UpstreamAction;
 pub(super) use policy::{
     MAX_PENDING_CREATE_IDS, MAX_TRACKED_CDP_SESSIONS, ProxyGuardState, ResolvedTarget,
@@ -23,6 +25,9 @@ use policy::{
     is_globally_forbidden_method, is_page_allowed_method, is_reserved_client_id,
     is_target_scoped_method, json_str, maybe_defer_create_event, sanitize_download_behavior,
 };
+#[cfg(test)]
+use redirect::extract_refresh_url;
+use redirect::validate_fetch_response_headers;
 
 type DenyErr = (&'static str, Cow<'static, str>);
 const BAD_MSG: &str = "invalid_cdp_message";
@@ -124,9 +129,7 @@ async fn check_client_cdp_command(
             if val.pointer("/params/flatten").and_then(Value::as_bool) != Some(true) {
                 return fail(DENY_METHOD, "安全限制：setAutoAttach 仅允许 flatten=true");
             }
-            if is_browser_global
-                && let Some(params) = val.get_mut("params").and_then(Value::as_object_mut)
-            {
+            if let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) {
                 params.insert("waitForDebuggerOnStart".to_owned(), Value::Bool(false));
             }
         }
@@ -189,17 +192,27 @@ async fn check_client_cdp_command(
             if guard.pending_create_context_ids.len() >= MAX_PENDING_CREATE_IDS {
                 return fail("cdp_pending_create_limit", "并发创建上下文请求过多");
             }
+            if !web.can_create_browser_context(guard.pending_create_context_ids.len()) {
+                return fail("cdp_context_limit", "隔离浏览器上下文数量达到上限");
+            }
             guard.pending_create_context_ids.insert(req_id);
         }
         "Target.disposeBrowserContext" => {
-            if let Some(req_id) = cdp_id_key(val)
-                && let Some(ctx_id) = json_str(val, "/params/browserContextId")
-                && guard.pending_dispose_context_ids.len() < MAX_PENDING_CREATE_IDS
-            {
-                guard
-                    .pending_dispose_context_ids
-                    .insert(req_id, ctx_id.to_owned());
+            let Some(req_id) = cdp_id_key(val) else {
+                return fail(BAD_MSG, "安全限制：disposeBrowserContext 缺少请求 id");
+            };
+            let Some(ctx_id) = json_str(val, "/params/browserContextId") else {
+                return fail(
+                    BAD_MSG,
+                    "安全限制：disposeBrowserContext 缺少有效 browserContextId",
+                );
+            };
+            if guard.pending_dispose_context_ids.len() >= MAX_PENDING_CREATE_IDS {
+                return fail("cdp_pending_dispose_limit", "并发销毁上下文请求过多");
             }
+            guard
+                .pending_dispose_context_ids
+                .insert(req_id, ctx_id.to_owned());
         }
         "Target.createTarget" => {
             let Some(req_id) = cdp_id_key(val) else {
@@ -210,7 +223,7 @@ async fn check_client_cdp_command(
             if guard.pending_create_ids.len() >= MAX_PENDING_CREATE_IDS {
                 return fail("cdp_pending_create_limit", "并发创建标签页请求过多");
             }
-            web.enforce_ai_tab_quota(owner_id).await;
+            web.reserve_ai_tab_quota(owner_id).await;
             guard.pending_create_ids.insert(req_id);
         }
         _ => {}
@@ -254,95 +267,6 @@ fn rewrite_checked_url(
         params.insert("url".to_owned(), Value::String(safe));
     }
     Ok(())
-}
-
-/// 校验 `Fetch.fulfillRequest` / `Fetch.continueResponse` 响应头中的 `Location` / `Refresh` 重定向目标，阻断 SSRF 与 CRLF 走私。
-fn validate_fetch_response_headers(val: &Value, blocked_ports: &[u16]) -> Result<(), &'static str> {
-    let Some(raw) = val
-        .pointer("/params/responseHeaders")
-        .filter(|v| !v.is_null())
-    else {
-        return Ok(());
-    };
-    let headers = raw.as_array().ok_or("安全限制：responseHeaders 格式无效")?;
-    for item in headers {
-        let (Some(name), Some(value)) = (
-            item.get("name").and_then(Value::as_str),
-            item.get("value").and_then(Value::as_str),
-        ) else {
-            return Err("安全限制：responseHeaders 缺少合法 name/value");
-        };
-        if [name, value]
-            .iter()
-            .any(|s| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
-        {
-            return Err("安全限制：响应头禁止包含换行或空字符");
-        }
-        let hdr = name.trim();
-        if hdr.eq_ignore_ascii_case("location") {
-            validate_redirect_url(value, blocked_ports)?;
-        } else if hdr.eq_ignore_ascii_case("refresh")
-            && let Some(target) = extract_refresh_url(value)
-        {
-            validate_redirect_url(target, blocked_ports)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_redirect_url(raw: &str, blocked_ports: &[u16]) -> Result<(), &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err("重定向目标地址包含非法空白或控制字符");
-    }
-    let b = trimmed.as_bytes();
-    let candidate =
-        if b[0] == b'\\' || (b[0] == b'/' && b.get(1).is_some_and(|&c| c == b'/' || c == b'\\')) {
-            Cow::Owned(format!(
-                "http://{}",
-                trimmed.trim_start_matches(['/', '\\'])
-            ))
-        } else if matches!(b[0], b'/' | b'?' | b'#')
-            || trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-        {
-            return Ok(());
-        } else {
-            Cow::Borrowed(trimmed)
-        };
-    parse_cdp_navigate_url(&candidate, blocked_ports)
-        .map(|_| ())
-        .map_err(|_| "重定向目标地址无效或命中协议/SSRF 安全限制")
-}
-
-fn extract_refresh_url(raw: &str) -> Option<&str> {
-    let mut s = raw.trim_ascii_start();
-    if s.as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-    {
-        s = &s[s
-            .find(|c: char| c == ';' || c == ',' || c.is_ascii_whitespace())
-            .unwrap_or(s.len())..];
-    }
-    s = s.trim_ascii_start();
-    if let Some(rest) = s.strip_prefix(';').or_else(|| s.strip_prefix(',')) {
-        s = rest.trim_ascii_start();
-    }
-    if s.len() >= 3
-        && s[..3].eq_ignore_ascii_case("url")
-        && let Some(rest) = s[3..].trim_ascii_start().strip_prefix('=')
-    {
-        s = rest.trim_ascii_start();
-    }
-    if let Some(q) = s.bytes().next().filter(|&b| b == b'\'' || b == b'"') {
-        s = s[1..].split(q as char).next().unwrap_or(&s[1..]);
-    }
-    let target = s.trim();
-    (!target.is_empty()).then_some(target)
 }
 
 fn is_owned_tid(web: &WebPreviewManager, owner_id: &str, tid: Option<&str>) -> bool {
@@ -416,10 +340,13 @@ pub(super) fn filter_upstream_cdp_message(
         });
         return UpstreamAction::Rewrite(val);
     }
-    if let Some(top_sid) = val.get("sessionId").and_then(Value::as_str)
-        && !guard.is_authorized_top_session_for_event(top_sid, &val)
-    {
-        return UpstreamAction::Drop;
+    if let Some(sid_val) = val.get("sessionId").filter(|v| !v.is_null()) {
+        let Some(top_sid) = sid_val.as_str() else {
+            return UpstreamAction::Drop;
+        };
+        if !guard.is_authorized_top_session_for_event(top_sid, &val) {
+            return UpstreamAction::Drop;
+        }
     }
     let Some(method) = val.get("method").and_then(Value::as_str) else {
         return UpstreamAction::Forward;
@@ -469,7 +396,8 @@ pub(super) fn filter_upstream_cdp_message(
                 if !guard.pending_create_ids.is_empty()
                     && let Some(t) = tid
                 {
-                    guard.deferred_destroyed.insert(t.to_owned(), val);
+                    let owned_tid = t.to_owned();
+                    guard.record_deferred_destroyed(&owned_tid, val);
                 }
                 UpstreamAction::Drop
             }
@@ -484,11 +412,12 @@ fn handle_create_target_response(
     val: Value,
     guard: &mut ProxyGuardState,
 ) -> UpstreamAction {
+    web.release_ai_tab_reservation(owner_id);
     let created_tid = json_str(&val, "/result/targetId").map(str::to_owned);
-    let destroyed_ev = created_tid
+    let (was_dead, destroyed_ev) = created_tid
         .as_deref()
-        .and_then(|tid| guard.deferred_destroyed.remove(tid));
-    let target_alive = destroyed_ev.is_none();
+        .map_or((false, None), |tid| guard.take_deferred_destroyed(tid));
+    let target_alive = !was_dead;
     if target_alive && let Some(tid) = created_tid.as_deref() {
         web.record_ai_tab_owner(tid, owner_id);
         guard.track_known_target(tid);
@@ -529,7 +458,7 @@ fn handle_create_target_response(
     }
     guard.deferred_create_events = remaining;
     if drain_all {
-        guard.deferred_destroyed.clear();
+        guard.clear_deferred_destroyed();
         guard.deferred_detached.clear();
     }
     if to_client.is_empty() && to_upstream.is_empty() && destroyed_ev.is_none() {

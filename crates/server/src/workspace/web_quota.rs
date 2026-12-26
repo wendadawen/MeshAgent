@@ -9,7 +9,7 @@ pub const MAX_TABS_PER_SESSION: usize = 8;
 /// 整台 Hub 默认允许保留的最大托管浏览器标签数量。
 pub const MAX_TABS_GLOBAL: usize = 32;
 /// 最多追踪的隔离 `browserContextId` 归属条目上限。
-const MAX_TRACKED_BROWSER_CONTEXTS: usize = 256;
+pub const MAX_TRACKED_BROWSER_CONTEXTS: usize = 256;
 
 /// 判断 URL 是否为空白可复用新标签。
 pub fn is_blank_tab_url(url: &str) -> bool {
@@ -34,6 +34,8 @@ pub struct SessionTabQuota {
     boot_blanks: HashSet<String>,
     /// `browserContextId -> owner_session_id` 归属账本，防止跨会话读写或销毁隔离上下文。
     browser_contexts: HashMap<String, String>,
+    /// 并发在途尚未收到响应的 AI `Target.createTarget` 预占计数（按根会话记账）。
+    pending_ai_creates: HashMap<String, usize>,
 }
 
 impl SessionTabQuota {
@@ -46,6 +48,46 @@ impl SessionTabQuota {
                 last_used_ms: now_ms,
             },
         );
+    }
+
+    /// 仅在目标无归属或已归属同一会话时登记，严禁静默夺取他会话已有标签页归属。
+    pub fn record_tab_if_unowned(
+        &mut self,
+        target_id: &str,
+        owner_session_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(existing) = self.owner_of(target_id)
+            && !existing.is_empty()
+            && existing != owner_session_id
+        {
+            return false;
+        }
+        self.record_tab(target_id, owner_session_id, now_ms);
+        true
+    }
+
+    pub fn reserve_pending_ai_create(&mut self, owner_session_id: &str) -> usize {
+        let entry = self
+            .pending_ai_creates
+            .entry(owner_session_id.to_owned())
+            .or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn release_pending_ai_create(&mut self, owner_session_id: &str) {
+        if let Some(count) = self.pending_ai_creates.get_mut(owner_session_id) {
+            if *count <= 1 {
+                self.pending_ai_creates.remove(owner_session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn total_browser_contexts(&self) -> usize {
+        self.browser_contexts.len()
     }
 
     /// 标记新拉起 Chrome 实例初始自带的无归属空白占位页（绝不向会话暴露，仅按需认领或随首张真页创建后静默回收）。

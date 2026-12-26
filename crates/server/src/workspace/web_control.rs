@@ -11,7 +11,7 @@ use tokio::time::Instant;
 mod quota;
 #[cfg(test)]
 pub use quota::{MAX_TABS_GLOBAL, MAX_TABS_PER_SESSION};
-pub use quota::{SessionTabQuota, is_blank_tab_url};
+pub use quota::{MAX_TRACKED_BROWSER_CONTEXTS, SessionTabQuota, is_blank_tab_url};
 
 /// 局域网 / 本机低延迟阈值（RTT ≤ 33ms 连续 2 帧即判定为快链路并放宽在途帧窗）。
 pub const FAST_LINK_RTT_MS: u64 = 33;

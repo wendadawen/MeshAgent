@@ -76,12 +76,43 @@ fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
 }
 
 fn check_ipv4_host(v4: Ipv4Addr) -> Result<bool, WorkspaceError> {
-    if v4.is_link_local() {
+    // 阿里云实例元数据地址 100.100.100.200 与 RFC3927 链路本地 / 云元数据段 169.254.0.0/16。
+    if v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200) {
         return Err(WorkspaceError::InvalidPath(
             "安全限制：禁止访问云元数据或链路本地地址".into(),
         ));
     }
     Ok(v4.is_loopback() || v4.is_unspecified())
+}
+
+/// 提取各类 IPv6 过渡/转换机制中内嵌的 IPv4 地址（IPv4-mapped/compatible、IPv4-translated、NAT64、6to4、Teredo）。
+fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    // IPv4-translated: ::ffff:0:a.b.c.d
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return Some(Ipv4Addr::from(((u32::from(s[6])) << 16) | u32::from(s[7])));
+    }
+    // NAT64 well-known (64:ff9b::/96) 与 local-use (64:ff9b:1::/48)
+    if s[0] == 0x0064
+        && s[1] == 0xff9b
+        && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 0x0001)
+    {
+        return Some(Ipv4Addr::from(((u32::from(s[6])) << 16) | u32::from(s[7])));
+    }
+    // 6to4: 2002::/16 (bits 16..48)
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::from(((u32::from(s[1])) << 16) | u32::from(s[2])));
+    }
+    // Teredo: 2001:0000::/32 (last 32 bits inverted)
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        return Some(Ipv4Addr::from(
+            ((u32::from(!s[6])) << 16) | u32::from(!s[7]),
+        ));
+    }
+    None
 }
 
 fn check_ipv6_host(v6: Ipv6Addr) -> Result<bool, WorkspaceError> {
@@ -100,10 +131,53 @@ fn check_ipv6_host(v6: Ipv6Addr) -> Result<bool, WorkspaceError> {
     if v6.is_loopback() || v6.is_unspecified() {
         return Ok(true);
     }
-    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+    if let Some(v4) = extract_embedded_ipv4(v6) {
         return check_ipv4_host(v4);
     }
     Ok(false)
+}
+
+/// 识别常见回环/通配符 DNS 别名域名（`localtest.me`、`lvh.me`、`vcap.me` 及 `<ip>.nip.io`/`sslip.io`/`xip.io`）。
+fn classify_dns_alias_loopback(bare: &str) -> Result<Option<bool>, WorkspaceError> {
+    for alias in ["localtest.me", "lvh.me", "vcap.me"] {
+        if bare == alias || bare.ends_with(&format!(".{alias}")) {
+            return Ok(Some(true));
+        }
+    }
+    for suffix in [".nip.io", ".sslip.io", ".xip.io"] {
+        if let Some(prefix) = bare.strip_suffix(suffix) {
+            if let Some(v4) = extract_wildcard_dns_ipv4(prefix) {
+                return check_ipv4_host(v4).map(Some);
+            }
+            // 无法解析的通配符 DNS 子域保守按回环风险拦截元数据/内部端口。
+            return Ok(Some(true));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_wildcard_dns_ipv4(prefix: &str) -> Option<Ipv4Addr> {
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.len() >= 4 {
+        let tail = labels[labels.len() - 4..].join(".");
+        if let Some(v4) = parse_whatwg_ipv4(&tail) {
+            return Some(v4);
+        }
+    }
+    let last = labels.last()?;
+    if let Some(v4) = parse_whatwg_ipv4(last) {
+        return Some(v4);
+    }
+    let dashed = last.replace('-', ".");
+    if dashed != *last
+        && let Some(v4) = parse_whatwg_ipv4(&dashed)
+    {
+        return Some(v4);
+    }
+    if last.len() == 8 && last.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u32::from_str_radix(last, 16).ok().map(Ipv4Addr::from);
+    }
+    None
 }
 
 fn classify_host_loopback(raw_host: &str) -> Result<bool, WorkspaceError> {
@@ -129,6 +203,9 @@ fn classify_host_loopback(raw_host: &str) -> Result<bool, WorkspaceError> {
     }
     if let Some(v4) = parse_whatwg_ipv4(&bare) {
         return check_ipv4_host(v4);
+    }
+    if let Some(is_loopback) = classify_dns_alias_loopback(&bare)? {
+        return Ok(is_loopback);
     }
     Ok(bare == "localhost" || bare.ends_with(".localhost"))
 }
@@ -328,6 +405,20 @@ mod tests {
             "http://0X:9222/json/list",
             "http://0x7f.0x.0x.1:9222/json/list",
             "http://169.254.0x.1/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:0:127.0.0.1]:9222/json/list",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::127.0.0.1]:9222/json/list",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+            "http://[2002:7f00:0001::]:9222/json/list",
+            "http://[2002:a9fe:a9fe::]/latest/meta-data/",
+            "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data/",
+            "http://[2001:0000::80ff:fffe]:9222/json/list",
+            "http://127.0.0.1.nip.io:9222/json/list",
+            "http://127-0-0-1.nip.io:9222/json/list",
+            "http://localtest.me:9222/json/list",
+            "http://169.254.169.254.nip.io/latest/meta-data/",
             "http://user@127.0.0.1:41234/tok/json/list",
             "localhost:41234/tok/json/list",
         ] {

@@ -1,6 +1,7 @@
 //! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，按需拉起 Hub 托管隔离 Chrome，
 //! 支持按会话即时踢断吊销连接、受控白名单与路径策略鉴权、AI 光标精确归属与新建标签配额纳管。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mesh_protocol::ExternalMcpServer;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
@@ -34,6 +35,8 @@ use crate::workspace::web_stream::send_ws_timed;
 
 #[path = "web_proxy_guard.rs"]
 mod guard;
+#[path = "web_proxy_http.rs"]
+mod http_route;
 #[path = "web_proxy_io.rs"]
 mod io_util;
 pub use guard::UpstreamAction;
@@ -41,6 +44,7 @@ use guard::{
     ProxyGuardState, ResolvedTarget, filter_upstream_cdp_message, inspect_client_cdp_command,
     resolve_cdp_target_id,
 };
+use http_route::handle_http;
 
 /// 单条 CDP 连接的指令鉴权与上游事件过滤状态句柄。
 pub struct CdpGuardSession {
@@ -80,15 +84,14 @@ impl CdpGuardSession {
         self.state.session_targets.contains_key(sid)
     }
 }
-use io_util::{
-    PrefixedStream, extract_ws_path, is_upgrade, send_all_json, split_token_path, wait_revoked,
-    write_http_json, ws_err,
-};
+use io_util::{PrefixedStream, send_all_json, split_token_path, wait_revoked, ws_err};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_HTTP_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_CONNS_PER_OWNER: usize = 8;
 const BROWSER_TOKEN_PREFIX: &str = "browser-";
 
 /// 令牌簿与启用开关共用同一把锁，彻底消除关闭 `browser_mcp_enabled` 时的 TOCTOU 签发窗口。
@@ -97,14 +100,46 @@ struct ProxyTokens {
     book: TokenBook<watch::Sender<bool>>,
 }
 
+struct OwnerConnGuard {
+    inner: Arc<ProxyInner>,
+    owner_id: String,
+}
+
+impl Drop for OwnerConnGuard {
+    fn drop(&mut self) {
+        let mut counts = crate::util::lock_unpoisoned(&self.inner.owner_conns);
+        if let Some(count) = counts.get_mut(&self.owner_id) {
+            if *count <= 1 {
+                counts.remove(&self.owner_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// 后台 accept 与连接协程共享的内部状态（不反向持有 `WebCdpProxy`，避免强 `Arc` 环泄漏端口与令牌文件）。
 struct ProxyInner {
     addr: SocketAddr,
     web: WebPreviewManager,
     tokens: StdMutex<ProxyTokens>,
+    owner_conns: StdMutex<HashMap<String, usize>>,
 }
 
 impl ProxyInner {
+    fn try_acquire_owner_conn(self: &Arc<Self>, owner_id: &str) -> Option<OwnerConnGuard> {
+        let mut counts = crate::util::lock_unpoisoned(&self.owner_conns);
+        let cur = counts.get(owner_id).copied().unwrap_or(0);
+        if cur >= MAX_CONNS_PER_OWNER {
+            return None;
+        }
+        counts.insert(owner_id.to_owned(), cur + 1);
+        Some(OwnerConnGuard {
+            inner: Arc::clone(self),
+            owner_id: owner_id.to_owned(),
+        })
+    }
+
     fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
         let state = crate::util::lock_unpoisoned(&self.tokens);
         state
@@ -152,6 +187,7 @@ impl WebCdpProxy {
                 enabled: true,
                 book: TokenBook::default(),
             }),
+            owner_conns: StdMutex::new(HashMap::new()),
         });
         let bg = Arc::clone(&inner);
         let stop = arm_shutdown(&shutdown);
@@ -287,72 +323,8 @@ impl WebCdpProxy {
     }
 }
 
-async fn handle_http(proxy: Arc<ProxyInner>, mut stream: TcpStream, req: &str) {
-    let path = req
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("");
-    let (code, payload) = match split_token_path(path).filter(|(_, r)| {
-        matches!(
-            r.trim_end_matches('/'),
-            "json/version" | "json/list" | "json"
-        )
-    }) {
-        None => (404, json!({"error": "not found"})),
-        Some((token, rest)) => match proxy.resolve_token(token) {
-            None => (403, json!({"error": "forbidden"})),
-            Some((owner_id, _)) => match proxy.web.ensure_browser().await {
-                Err(e) => (502, json!({"error": e.to_string()})),
-                Ok(info) if rest.trim_end_matches('/') == "json/version" => {
-                    match crate::workspace::web_http::cdp_version_json(info.port).await {
-                        Err(e) => (502, json!({"error": e.to_string()})),
-                        Ok(mut ver) => {
-                            if let Some(p) = ver
-                                .get("webSocketDebuggerUrl")
-                                .and_then(Value::as_str)
-                                .and_then(extract_ws_path)
-                            {
-                                ver["webSocketDebuggerUrl"] = Value::String(format!(
-                                    "ws://127.0.0.1:{}/{token}{p}",
-                                    proxy.addr.port()
-                                ));
-                            }
-                            (200, ver)
-                        }
-                    }
-                }
-                Ok(info) => (
-                    200,
-                    Value::Array(
-                        info.targets
-                            .into_iter()
-                            .filter(|t| proxy.web.is_target_strictly_owned_by(&t.id, &owner_id))
-                            .map(|t| {
-                                let ws_url = extract_ws_path(&t.ws_url)
-                                    .map(|p| {
-                                        format!("ws://127.0.0.1:{}/{token}{p}", proxy.addr.port())
-                                    })
-                                    .unwrap_or_default();
-                                json!({
-                                    "id": t.id,
-                                    "type": "page",
-                                    "title": t.title,
-                                    "url": t.url,
-                                    "webSocketDebuggerUrl": ws_url
-                                })
-                            })
-                            .collect(),
-                    ),
-                ),
-            },
-        },
-    };
-    let _ = timeout(WRITE_TIMEOUT, write_http_json(&mut stream, code, &payload)).await;
-}
-
 async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
-    let mut target_info: Option<(String, watch::Receiver<bool>, String)> = None;
+    let mut target_info: Option<(String, watch::Receiver<bool>, String, OwnerConnGuard)> = None;
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(16 << 20);
     cfg.max_frame_size = Some(16 << 20);
@@ -366,6 +338,12 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
             let rest = rest.trim_end_matches('/');
             let Some((owner_id, revoked_rx)) = proxy.resolve_token(token) else {
                 return Err(ws_err(StatusCode::FORBIDDEN, "forbidden"));
+            };
+            let Some(conn_guard) = proxy.try_acquire_owner_conn(&owner_id) else {
+                return Err(ws_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "session cdp connection limit reached",
+                ));
             };
             if let Some(page_id) = rest.strip_prefix("devtools/page/") {
                 if validate_target_id(page_id).is_err() {
@@ -386,13 +364,15 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
             } else {
                 return Err(ws_err(StatusCode::NOT_FOUND, "unsupported cdp path"));
             }
-            target_info = Some((owner_id, revoked_rx, rest.to_owned()));
+            target_info = Some((owner_id, revoked_rx, rest.to_owned(), conn_guard));
             Ok(resp)
         },
         Some(cfg),
     )
     .await;
-    let (Ok(client_ws), Some((owner_id, mut revoked_rx, rest))) = (accept, target_info) else {
+    let (Ok(client_ws), Some((owner_id, mut revoked_rx, rest, _conn_guard))) =
+        (accept, target_info)
+    else {
         return;
     };
     if *revoked_rx.borrow() {
@@ -422,6 +402,7 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
     let mut last_pointer_at: Option<tokio::time::Instant> = None;
     let mut guard =
         ProxyGuardState::for_connection(&page_target_id, &[info.port, proxy.addr.port()]);
+    let mut idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
     loop {
         tokio::select! {
             biased;
@@ -429,8 +410,13 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                 let _ = send_ws_timed(&mut c_sink, Message::Close(None)).await;
                 break;
             }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                let _ = send_ws_timed(&mut c_sink, Message::Close(None)).await;
+                break;
+            }
             msg = c_rx.next() => match msg {
                 Some(Ok(m)) => {
+                    idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
                     proxy.web.touch_activity();
                     let closing = matches!(m, Message::Close(_));
                     match prepare_client_ws_msg(
@@ -459,40 +445,47 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
             },
             msg = u_rx.next() => match msg {
                 Some(Ok(m)) => {
-                    let out = if let Message::Text(ref txt) = m
-                        && let Ok(val) = serde_json::from_str::<Value>(txt)
-                    {
-                        match filter_upstream_cdp_message(
-                            &proxy.web,
-                            &owner_id,
-                            val,
-                            &mut guard,
-                        ) {
-                            UpstreamAction::Forward => Some(m),
-                            UpstreamAction::Rewrite(rewritten) => {
-                                Some(Message::Text(rewritten.to_string().into()))
+                    idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
+                    let out = match m {
+                        Message::Text(ref txt) => {
+                            let Ok(val) = serde_json::from_str::<Value>(txt) else {
+                                continue;
+                            };
+                            if !val.is_object() {
+                                continue;
                             }
-                            UpstreamAction::ForwardMany {
-                                to_client,
-                                to_upstream,
-                            } => {
-                                if !send_all_json(&mut u_sink, to_upstream).await
-                                    || !send_all_json(&mut c_sink, to_client).await
-                                {
-                                    break;
+                            match filter_upstream_cdp_message(
+                                &proxy.web,
+                                &owner_id,
+                                val,
+                                &mut guard,
+                            ) {
+                                UpstreamAction::Forward => Some(m),
+                                UpstreamAction::Rewrite(rewritten) => {
+                                    Some(Message::Text(rewritten.to_string().into()))
                                 }
-                                None
-                            }
-                            UpstreamAction::Drop => None,
-                            UpstreamAction::DropAndSendUpstream(cmds) => {
-                                if !send_all_json(&mut u_sink, cmds).await {
-                                    break;
+                                UpstreamAction::ForwardMany {
+                                    to_client,
+                                    to_upstream,
+                                } => {
+                                    if !send_all_json(&mut u_sink, to_upstream).await
+                                        || !send_all_json(&mut c_sink, to_client).await
+                                    {
+                                        break;
+                                    }
+                                    None
                                 }
-                                None
+                                UpstreamAction::Drop => None,
+                                UpstreamAction::DropAndSendUpstream(cmds) => {
+                                    if !send_all_json(&mut u_sink, cmds).await {
+                                        break;
+                                    }
+                                    None
+                                }
                             }
                         }
-                    } else {
-                        Some(m)
+                        Message::Binary(_) => continue,
+                        other => Some(other),
                     };
                     if let Some(out) = out {
                         let closing = matches!(out, Message::Close(_));
@@ -504,6 +497,9 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                 _ => break,
             },
         }
+    }
+    for _ in 0..guard.pending_create_ids.len() {
+        proxy.web.release_ai_tab_reservation(&owner_id);
     }
 }
 
@@ -582,7 +578,7 @@ async fn handle_conn(proxy: Arc<ProxyInner>, mut stream: TcpStream) {
         return;
     };
     let head = String::from_utf8_lossy(&raw[..end]);
-    if is_upgrade(&head) {
+    if io_util::is_upgrade(&head) {
         handle_ws(proxy, PrefixedStream::new(raw, stream)).await;
     } else {
         handle_http(proxy, stream, &head).await;

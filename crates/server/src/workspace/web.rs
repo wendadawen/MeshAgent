@@ -94,21 +94,29 @@ fn detach_matching(
 
 fn check_cdp_limits(
     map: &HashMap<TabKey, CdpSessionHandle>,
+    pending: &HashMap<TabKey, PendingAttach>,
     conn_id: uuid::Uuid,
     session_id: &str,
     tab_id: &str,
 ) -> Result<(), WorkspaceError> {
     let key = (conn_id, tab_id.to_owned());
-    let replacing = map.get(&key);
-    let total = map.len() - usize::from(replacing.is_some());
+    let replacing_active = map.get(&key);
+    let replacing_pending = pending.get(&key);
+    let total = (map.len() - usize::from(replacing_active.is_some()))
+        + (pending.len() - usize::from(replacing_pending.is_some()));
     if total >= MAX_CDP_GLOBAL {
         return Err(WorkspaceError::Io(format!(
             "Hub 最多同时附着 {MAX_CDP_GLOBAL} 个浏览器实况流"
         )));
     }
-    let replacing_same_session = replacing.is_some_and(|h| h.session_id == session_id);
-    let per_sess = map.values().filter(|h| h.session_id == session_id).count()
-        - usize::from(replacing_same_session);
+    let per_sess = map
+        .iter()
+        .filter(|(k, h)| *k != &key && h.session_id == session_id)
+        .count()
+        + pending
+            .iter()
+            .filter(|(k, r)| *k != &key && r.session_id == session_id)
+            .count();
     if per_sess >= MAX_CDP_PER_SESSION {
         return Err(WorkspaceError::Io(format!(
             "单个会话最多同时附着 {MAX_CDP_PER_SESSION} 个浏览器实况流"
@@ -378,7 +386,7 @@ impl WebPreviewManager {
             let map = self.cdp_tabs.lock().await;
             let mut pending = self.pending.lock().await;
             pending.retain(|_, req| !req.cancel.is_closed());
-            check_cdp_limits(&map, conn_id, session_id, tab_id)?;
+            check_cdp_limits(&map, &pending, conn_id, session_id, tab_id)?;
             let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
             pending.insert(
                 tab_key.clone(),
@@ -414,7 +422,7 @@ impl WebPreviewManager {
             let (ws_stream, port, target_id) = result?;
             self.verify_port(port)?;
             self.verify_target_owner(&target_id, owner_id)?;
-            check_cdp_limits(&map, conn_id, session_id, tab_id)?;
+            check_cdp_limits(&map, &pending, conn_id, session_id, tab_id)?;
             let frames = self.web_frames(conn_id).await;
             frames.attach(generation, tab_id);
             map.insert(

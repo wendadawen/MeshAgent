@@ -478,3 +478,114 @@ async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
+    use super::extract_refresh_url;
+    use super::policy::cdp_id_key;
+
+    // V50-132 + V50-137: UTF-8 边界无 panic 且支持前导 + / 多分号 / 前置参数。
+    assert_eq!(extract_refresh_url("0;a中"), Some("a中"));
+    assert_eq!(
+        extract_refresh_url("+0;url=http://169.254.169.254/latest"),
+        Some("http://169.254.169.254/latest")
+    );
+    assert_eq!(
+        extract_refresh_url("0; ;url=http://169.254.169.254/latest"),
+        Some("http://169.254.169.254/latest")
+    );
+    assert_eq!(
+        extract_refresh_url("0;foo=1;url='http://169.254.169.254/latest'"),
+        Some("http://169.254.169.254/latest")
+    );
+
+    // V50-483: 浮点 2^63 不得与 i64::MAX 碰撞。
+    let k_int = cdp_id_key(&json!({"id": i64::MAX}));
+    let k_flt = cdp_id_key(&json!({"id": 9223372036854775808.0_f64}));
+    assert_ne!(k_int, k_flt);
+    assert_eq!(
+        cdp_id_key(&json!({"id": 42})),
+        cdp_id_key(&json!({"id": 42.0}))
+    );
+
+    // V50-138 + V50-949: 无关父会话不可越权，非字符串 sessionId 必须丢弃。
+    let (dir, mgr) = make_mgr("r3-hard");
+    mgr.record_ai_tab_owner("t-1", "sess-a");
+    mgr.record_ai_tab_owner("t-2", "sess-a");
+    let mut guard = ProxyGuardState::new();
+    guard.record_attached_session("s-parent", "t-1".into(), None);
+    guard.record_attached_session("s-other", "t-2".into(), None);
+    let cross_ev = json!({"sessionId": "s-parent", "method": "Target.detachedFromTarget", "params": {"sessionId": "s-other"}});
+    assert!(matches!(
+        filter_upstream_cdp_message(&mgr, "sess-a", cross_ev, &mut guard),
+        UpstreamAction::Drop
+    ));
+    let non_str_sid = json!({"sessionId": 123, "method": "Runtime.consoleAPICalled", "params": {}});
+    assert!(matches!(
+        filter_upstream_cdp_message(&mgr, "sess-a", non_str_sid, &mut guard),
+        UpstreamAction::Drop
+    ));
+
+    // V50-144: flattened 页会话上 setAutoAttach 也必须强制 waitForDebuggerOnStart=false。
+    let mut auto_attach = json!({"id": 5, "sessionId": "s-parent", "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true, "waitForDebuggerOnStart": true}});
+    assert!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut auto_attach)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        auto_attach["params"]["waitForDebuggerOnStart"],
+        json!(false)
+    );
+
+    // V50-140: disposeBrowserContext 缺少 id 必须拒绝。
+    let mut no_id_dispose =
+        json!({"method": "Target.disposeBrowserContext", "params": {"browserContextId": "ctx-1"}});
+    assert!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut no_id_dispose)
+            .await
+            .is_some()
+    );
+
+    // V50-141: 达到 MAX_TRACKED_BROWSER_CONTEXTS 时代理拦截 createBrowserContext。
+    for i in 0..crate::workspace::web_control::MAX_TRACKED_BROWSER_CONTEXTS {
+        mgr.record_browser_context_owner(&format!("ctx-{i}"), "sess-a");
+    }
+    let mut create_over = json!({"id": 99, "method": "Target.createBrowserContext", "params": {}});
+    let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut create_over)
+        .await
+        .expect("超过上下文上限应被代理拦截");
+    assert_eq!(err["error"]["data"]["reason"], "cdp_context_limit");
+
+    // V50-145: record_ai_tab_owner 不得覆盖已归属他会话的标签。
+    assert!(mgr.record_ai_tab_owner("t-owned", "sess-a"));
+    assert!(!mgr.record_ai_tab_owner("t-owned", "sess-b"));
+    assert!(mgr.is_target_strictly_owned_by("t-owned", "sess-a"));
+
+    // V50-139: deferred_destroyed 超过 64 条后仍能拦截已死新建目标复活。
+    guard.pending_create_ids.insert(("".into(), "77".into()));
+    guard.record_deferred_destroyed(
+        "dead-new",
+        json!({"method": "Target.targetDestroyed", "params": {"targetId": "dead-new"}}),
+    );
+    for i in 0..80 {
+        let tid = format!("churn-{i}");
+        guard.record_deferred_destroyed(
+            &tid,
+            json!({"method": "Target.targetDestroyed", "params": {"targetId": tid}}),
+        );
+    }
+    let res = filter_upstream_cdp_message(
+        &mgr,
+        "sess-a",
+        json!({"id": 77, "result": {"targetId": "dead-new"}}),
+        &mut guard,
+    );
+    assert!(matches!(
+        res,
+        UpstreamAction::ForwardMany { .. } | UpstreamAction::Forward
+    ));
+    assert!(!mgr.is_target_strictly_owned_by("dead-new", "sess-a"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

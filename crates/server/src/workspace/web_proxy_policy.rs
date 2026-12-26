@@ -20,6 +20,8 @@ pub(in crate::workspace::web_proxy) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
 pub(in crate::workspace::web_proxy) const MAX_PENDING_CREATE_IDS: usize = 64;
 const MAX_KNOWN_TARGETS: usize = 512;
 const MAX_DEFERRED_CREATE_EVENTS: usize = 64;
+const MAX_DEFERRED_DESTROYED: usize = 1024;
+const MAX_DEFERRED_DESTROYED_IDS: usize = 8192;
 const INTERNAL_ID_BASE: i64 = -1_000_000_000;
 const INTERNAL_ID_MIN: i64 = -2_000_000_000;
 
@@ -83,6 +85,7 @@ pub(in crate::workspace::web_proxy) struct ProxyGuardState {
     pub(super) pending_dispose_context_ids: HashMap<(String, String), String>,
     pub(super) deferred_create_events: VecDeque<(String, Value)>,
     pub(super) deferred_destroyed: BoundedMap<String, Value>,
+    pub(super) deferred_destroyed_ids: HashSet<String>,
     pub(super) deferred_detached: BoundedMap<String, ()>,
     pub(super) blocked_ports: Vec<u16>,
     session_parents: HashMap<String, String>,
@@ -114,7 +117,8 @@ impl ProxyGuardState {
             pending_create_context_ids: HashSet::new(),
             pending_dispose_context_ids: HashMap::new(),
             deferred_create_events: VecDeque::new(),
-            deferred_destroyed: BoundedMap::new(MAX_DEFERRED_CREATE_EVENTS),
+            deferred_destroyed: BoundedMap::new(MAX_DEFERRED_DESTROYED),
+            deferred_destroyed_ids: HashSet::new(),
             deferred_detached: BoundedMap::new(MAX_DEFERRED_CREATE_EVENTS),
             blocked_ports: blocked_ports.iter().copied().filter(|&p| p > 0).collect(),
             session_parents: HashMap::new(),
@@ -181,8 +185,7 @@ impl ProxyGuardState {
 
     fn matches_child_parent(&self, parent: &str, child: &str) -> (bool, bool) {
         let active = self.session_targets.contains_key(child)
-            && (self.session_parents.get(child).map(String::as_str) == Some(parent)
-                || self.session_targets.contains_key(parent));
+            && self.session_parents.get(child).map(String::as_str) == Some(parent);
         let pending = self
             .pending_detach_sids
             .map
@@ -226,8 +229,27 @@ impl ProxyGuardState {
         self.pending_detach_sids.remove(sid).is_some()
     }
 
+    pub(super) fn record_deferred_destroyed(&mut self, tid: &str, ev: Value) {
+        if self.deferred_destroyed_ids.len() < MAX_DEFERRED_DESTROYED_IDS {
+            self.deferred_destroyed_ids.insert(tid.to_owned());
+        }
+        self.deferred_destroyed.insert(tid.to_owned(), ev);
+    }
+
+    pub(super) fn take_deferred_destroyed(&mut self, tid: &str) -> (bool, Option<Value>) {
+        let was_dead = self.deferred_destroyed_ids.remove(tid);
+        let ev = self.deferred_destroyed.remove(tid);
+        (was_dead || ev.is_some(), ev)
+    }
+
+    pub(super) fn clear_deferred_destroyed(&mut self) {
+        self.deferred_destroyed.clear();
+        self.deferred_destroyed_ids.clear();
+    }
+
     pub(super) fn is_deferred_dead(&self, tid: &str, ev: &Value) -> bool {
-        self.deferred_destroyed.map.contains_key(tid)
+        self.deferred_destroyed_ids.contains(tid)
+            || self.deferred_destroyed.map.contains_key(tid)
             || ev
                 .pointer("/params/sessionId")
                 .and_then(Value::as_str)
@@ -341,41 +363,9 @@ pub(super) fn is_target_scoped_method(method: &str) -> bool {
     list_contains(TARGET_SCOPED_METHODS, method)
 }
 
-/// 以 `(sessionId, id)` 复合键索引请求响应（规范化整数与等值浮点），防止跨模式误删与数值形式碰撞。
-pub(super) fn cdp_id_key(val: &Value) -> Option<(String, String)> {
-    let id = val.get("id").filter(|v| !v.is_null())?;
-    let sid = val.get("sessionId").and_then(Value::as_str).unwrap_or("");
-    let norm = if let Some(n) = id.as_i64() {
-        n.to_string()
-    } else if let Some(n) = id.as_u64() {
-        n.to_string()
-    } else if let Some(f) = id.as_f64()
-        && f.is_finite()
-        && f.fract() == 0.0
-        && (i64::MIN as f64..=i64::MAX as f64).contains(&f)
-    {
-        (f as i64).to_string()
-    } else {
-        serde_json::to_string(id).ok()?
-    };
-    Some((sid.to_owned(), norm))
-}
-
-pub(super) fn json_str<'a>(val: &'a Value, ptr: &str) -> Option<&'a str> {
-    val.pointer(ptr)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-pub(super) fn has_top_level_session_id(val: &Value) -> bool {
-    val.get("sessionId").is_some_and(|v| !v.is_null())
-}
-
-pub(super) fn is_reserved_client_id(val: &Value) -> bool {
-    val.get("id").is_some_and(|id| {
-        id.as_i64().is_some_and(|n| n < 0) || id.as_f64().is_some_and(|n| n < 0.0)
-    })
-}
+pub(super) use super::redirect::{
+    cdp_id_key, has_top_level_session_id, is_reserved_client_id, json_str,
+};
 
 pub(super) fn sanitize_download_behavior(
     data_dir: &Path,
