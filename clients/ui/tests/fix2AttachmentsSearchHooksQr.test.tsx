@@ -148,9 +148,9 @@ describe("ContextChart NaN 与重复 seq 容错 (V50-865)", () => {
         peak={2000}
         compactions={0}
         points={[
-          { seq: Number.NaN, ts: 1000, used: 500, limit: 4000, reset: null, measured: true },
-          { seq: 1, ts: 2000, used: 1000, limit: 4000, reset: null, measured: true },
-          { seq: 1, ts: 3000, used: 1500, limit: 4000, reset: null, measured: true },
+          { seq: Number.NaN, ts: 1000, used: 500, limit: 4000, measured: true },
+          { seq: 1, ts: 2000, used: 1000, limit: 4000, measured: true },
+          { seq: 1, ts: 3000, used: 1500, limit: 4000, measured: true },
         ]}
       />,
     );

@@ -109,15 +109,20 @@ export function useCompositionGuard() {
 
   const onCompositionEnd = useCallback(
     (e: CompositionEvent) => {
+      const keyAt = composingKeyAtRef.current;
       composingKeyAtRef.current = null;
-      // WKWebView 组合期可能先派发 keydown(229) 再派发 compositionend，并紧随 1ms 尾随 Enter/Escape；
-      // 因此无论此前是否收到 229，都要开启短窗口拦截尾随按键。
-      clear();
-      postCompEndAtRef.current = e.timeStamp;
-      postCompRafRef.current = window.requestAnimationFrame(() => {
-        postCompEndAtRef.current = null;
-        postCompRafRef.current = null;
-      });
+      // 仅当组合期尚未显式处理过 Enter/Escape 时开启短窗口（WKWebView 的 Process/229 不置位 composingKeyAtRef，
+      // 因此其后的 compositionend 仍会拦截 1ms 尾随 Enter/Escape）。
+      const keyHandledBeforeEnd =
+        keyAt !== null && e.timeStamp - keyAt >= 0 && e.timeStamp - keyAt <= 80;
+      if (!keyHandledBeforeEnd) {
+        clear();
+        postCompEndAtRef.current = e.timeStamp;
+        postCompRafRef.current = window.requestAnimationFrame(() => {
+          postCompEndAtRef.current = null;
+          postCompRafRef.current = null;
+        });
+      }
     },
     [clear],
   );
