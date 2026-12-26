@@ -18,14 +18,13 @@ export function App() {
   useEffect(() => {
     let active = true;
     let stop: (() => void) | undefined;
-    void loadBridge().then(
-      (bridge) => {
+    void loadBridge()
+      .then((bridge) => {
         if (active) stop = startConnection(bridge);
-      },
-      (err) => {
+      })
+      .catch((err: unknown) => {
         if (active) reportError(err);
-      },
-    );
+      });
     return () => {
       active = false;
       stop?.();

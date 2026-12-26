@@ -47,6 +47,7 @@ export function QrScanner(props: {
     let mounted = true;
     let scanned = false;
     let failed = false;
+    let starting = false;
     let runSeq = 0;
     let stream: MediaStream | null = null;
     let attachedVideo: HTMLVideoElement | null = null;
@@ -67,6 +68,7 @@ export function QrScanner(props: {
 
     const stopScanner = () => {
       runSeq += 1;
+      starting = false;
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
@@ -87,32 +89,37 @@ export function QrScanner(props: {
           video &&
           canvas &&
           video.readyState === video.HAVE_ENOUGH_DATA &&
-          video.videoWidth > 0
+          video.videoWidth > 0 &&
+          video.videoHeight > 0
         ) {
           const width = Math.min(video.videoWidth, 640);
-          const height = Math.round((video.videoHeight / video.videoWidth) * width);
+          const height = Math.max(1, Math.round((video.videoHeight / video.videoWidth) * width));
           if (canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
             canvas.height = height;
           }
-          const ctx = canvas.getContext("2d", { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, width, height);
-            const image = ctx.getImageData(0, 0, width, height);
-            const found = jsQR(image.data, image.width, image.height, {
-              inversionAttempts: "dontInvert",
-            });
-            if (found?.data) {
-              const text = found.data.trim();
-              if (text.startsWith("ma1-")) {
-                scanned = true;
-                stopScanner();
-                navigator.vibrate?.(30);
-                onScannedRef.current(text);
-                return;
+          try {
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(video, 0, 0, width, height);
+              const image = ctx.getImageData(0, 0, width, height);
+              const found = jsQR(image.data, image.width, image.height, {
+                inversionAttempts: "dontInvert",
+              });
+              if (found?.data) {
+                const text = found.data.trim();
+                if (text.startsWith("ma1-")) {
+                  scanned = true;
+                  stopScanner();
+                  navigator.vibrate?.(30);
+                  onScannedRef.current(text);
+                  return;
+                }
+                setHint("无效配对码，需以 ma1- 开头");
               }
-              setHint("无效配对码，需以 ma1- 开头");
             }
+          } catch {
+            // 单帧绘制或解码异常不影响后续扫码帧循环。
           }
         }
       }
@@ -120,7 +127,17 @@ export function QrScanner(props: {
     }
 
     async function startScanner() {
-      if (!mounted || scanned || failed || document.visibilityState === "hidden") return;
+      if (
+        !mounted ||
+        scanned ||
+        failed ||
+        starting ||
+        stream ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      starting = true;
       const mySeq = (runSeq += 1);
       const isCurrent = () => mounted && !scanned && mySeq === runSeq;
       let myStream: MediaStream | null = null;
@@ -182,13 +199,15 @@ export function QrScanner(props: {
             ? "未检测到可用摄像头"
             : "摄像头启动失败";
         setError(`${hintMsg}，请返回手动粘贴配对码。`);
+      } finally {
+        if (mySeq === runSeq) starting = false;
       }
     }
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         stopScanner();
-      } else if (mounted && !scanned && !stream) {
+      } else if (mounted && !scanned && !stream && !starting) {
         if (failed) {
           // 从系统设置切回前台后自动重置并重新挂载 video 尝试重扫。
           failed = false;

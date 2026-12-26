@@ -10,32 +10,51 @@ interface Props {
 }
 
 interface State {
-  error: Error | null;
+  hasError: boolean;
+  error: unknown;
+}
+
+/** 安全格式化任意抛出值（兼容 Error、字符串、空值、数字与对象），避免渲染期二次崩屏或丢失原文。 */
+function formatBoundaryError(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name || "未知渲染错误";
+  if (typeof error === "string") return error.trim() || "未知渲染错误";
+  if (error === null || error === undefined) return "未知渲染错误";
+  if (typeof error === "number" || typeof error === "boolean" || typeof error === "bigint") {
+    return String(error);
+  }
+  if (typeof error === "object" && "message" in error && typeof error.message === "string") {
+    return error.message.trim() || "未知渲染错误";
+  }
+  try {
+    return JSON.stringify(error) || "未知渲染错误";
+  } catch {
+    return String(error) || "未知渲染错误";
+  }
 }
 
 export class ErrorBoundary extends Component<Props, State> {
-  state: State = { error: null };
+  state: State = { hasError: false, error: null };
 
-  static getDerivedStateFromError(error: Error): State {
-    return { error };
+  static getDerivedStateFromError(error: unknown): State {
+    return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
+  componentDidCatch(error: unknown, info: ErrorInfo) {
     console.error("[MeshAgent] 界面渲染异常:", error, info.componentStack);
   }
 
   private reset = () => {
-    this.setState({ error: null });
+    this.setState({ hasError: false, error: null });
     this.props.onReset?.();
   };
 
   render() {
-    if (!this.state.error) return this.props.children;
+    if (!this.state.hasError) return this.props.children;
     return (
       <div className={styles.wrap} role="alert">
         <div className={styles.card}>
           <h2 className={styles.title}>当前页面遇到异常</h2>
-          <p className={styles.detail}>{this.state.error.message || "未知渲染错误"}</p>
+          <p className={styles.detail}>{formatBoundaryError(this.state.error)}</p>
           <div className={styles.actions}>
             <Button variant="primary" size="sm" onClick={this.reset}>
               重试恢复

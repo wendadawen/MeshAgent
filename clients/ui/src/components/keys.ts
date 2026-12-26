@@ -26,6 +26,14 @@ function isPostCompositionCommitKey(key: string): boolean {
   return key === "Enter" || key === "Escape";
 }
 
+/** 阻断组词中及 compositionend 后伴随的 Escape 冒泡与默认行为，防止穿透全局 Escape 栈误关浮层。 */
+function suppressImeEscape(e: KeyboardEvent): void {
+  if (e.key !== "Escape") return;
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+  if (typeof e.nativeEvent?.stopPropagation === "function") e.nativeEvent.stopPropagation();
+}
+
 /** 判断是否为 WebKit 在 compositionend 同帧伴随派发的上屏 Enter 或取消预编辑 Escape。 */
 function isPostCompositionKey(e: KeyboardEvent, compositionEndAt: number | null): boolean {
   if (compositionEndAt === null || !isPostCompositionCommitKey(e.key)) return false;
@@ -113,12 +121,19 @@ export function useCompositionGuard() {
     (e: KeyboardEvent) => {
       if (isComposing(e)) {
         clear();
-        if (isPostCompositionCommitKey(e.key)) composingKeyAtRef.current = e.timeStamp;
+        if (isPostCompositionCommitKey(e.key)) {
+          composingKeyAtRef.current = e.timeStamp;
+          suppressImeEscape(e);
+        }
         return true;
       }
       const postCompAt = postCompEndAtRef.current;
       clear();
-      return isPostCompositionKey(e, postCompAt);
+      if (isPostCompositionKey(e, postCompAt)) {
+        suppressImeEscape(e);
+        return true;
+      }
+      return false;
     },
     [clear],
   );

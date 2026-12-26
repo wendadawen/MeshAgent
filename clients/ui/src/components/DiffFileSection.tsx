@@ -18,6 +18,7 @@ export interface DiffSelectedRange {
   filePath: string;
   startLine: number;
   endLine: number;
+  side?: "old" | "new";
 }
 
 function rowClass(line: ParsedDiffLine, selected: boolean, selectable: boolean): string {
@@ -26,7 +27,9 @@ function rowClass(line: ParsedDiffLine, selected: boolean, selectable: boolean):
   else if (line.kind === "del") parts.push(styles.del);
   else if (line.kind === "hunk") parts.push(styles.hunk);
   else if (line.kind === "meta") parts.push(styles.meta);
-  if (selectable && line.targetLine !== null) parts.push(styles.selectableRow);
+  if (selectable && line.kind !== "del" && line.newLine !== null) {
+    parts.push(styles.selectableRow);
+  }
   if (selected) parts.push(styles.selectedRow);
   return parts.join(" ");
 }
@@ -36,12 +39,15 @@ export function isLineSelected(
   line: ParsedDiffLine,
   selectedRange: DiffSelectedRange | null | undefined,
 ): boolean {
-  if (!selectedRange || selectedRange.filePath !== filePath || line.targetLine === null) {
+  if (!selectedRange || selectedRange.filePath !== filePath) {
     return false;
   }
   const s = Math.min(selectedRange.startLine, selectedRange.endLine);
   const e = Math.max(selectedRange.startLine, selectedRange.endLine);
-  return line.targetLine >= s && line.targetLine <= e;
+  if (selectedRange.side === "old") {
+    return line.kind === "del" && line.oldLine !== null && line.oldLine >= s && line.oldLine <= e;
+  }
+  return line.kind !== "del" && line.newLine !== null && line.newLine >= s && line.newLine <= e;
 }
 
 export const DiffRow = memo(function DiffRow(props: {
@@ -52,12 +58,13 @@ export const DiffRow = memo(function DiffRow(props: {
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
   const { filePath, line, selectable, selected, onLineClick } = props;
-  const clickable = selectable && line.targetLine !== null && Boolean(onLineClick);
+  const clickable =
+    selectable && line.kind !== "del" && line.newLine !== null && Boolean(onLineClick);
   const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
-    if (!clickable || line.targetLine === null || !onLineClick) return;
+    if (!clickable || line.newLine === null || !onLineClick) return;
     onLineClick({
       filePath,
-      line: line.targetLine,
+      line: line.newLine,
       oldLine: line.oldLine,
       newLine: line.newLine,
       text: line.text,
@@ -75,7 +82,7 @@ export const DiffRow = memo(function DiffRow(props: {
         <button
           type="button"
           className={styles.gutterBtn}
-          aria-label={`选择第 ${line.targetLine} 行`}
+          aria-label={`选择第 ${line.newLine} 行`}
           onClick={handleClick}
         >
           <span className={styles.lineNo}>{line.oldLine ?? ""}</span>

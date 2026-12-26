@@ -12,14 +12,25 @@ function dispatchScrollHint(
   trigger: EventTarget | null,
   container?: HTMLElement | null,
 ) {
-  if (trigger instanceof HTMLElement) {
-    trigger.dispatchEvent(
-      new CustomEvent(type, {
-        bubbles: true,
-        detail: { trigger, container: container ?? null },
-      }),
-    );
+  if (!(trigger instanceof HTMLElement)) return;
+  if (trigger.closest("[data-docked]")) {
+    // 停靠审批卡位于 .scroll 的兄弟节点内，冒泡事件到不了 .scroll；改在停靠卡自身滚动容器内露出锚点。
+    if (type === ANCHOR_COLLAPSE_EVENT) {
+      window.requestAnimationFrame(() => {
+        const target = container ?? trigger;
+        if (typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+    return;
   }
+  trigger.dispatchEvent(
+    new CustomEvent(type, {
+      bubbles: true,
+      detail: { trigger, container: container ?? null },
+    }),
+  );
 }
 
 const HEAD_MAX_CHARS = 240;
@@ -34,22 +45,93 @@ const INVISIBLE_CHAR_RE =
 const INVISIBLE_CHAR_GLOBAL_RE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00a0\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 
-// 常见高危 Shell / Git / SQL 片段。
-const DANGER_TOKEN_SOURCE = [
-  String.raw`rm\s+-[a-zA-Z]*[rf][a-zA-Z]*`,
-  String.raw`\bsudo\b`,
-  String.raw`\bmkfs(?:\.\w+)?\b`,
-  String.raw`\bdd\s+if=`,
-  String.raw`chmod\s+-R\s+777`,
-  String.raw`git\s+push\b[^\n|;&]*--force(?:-with-lease)?\b`,
-  String.raw`git\s+reset\s+--hard\b`,
-  String.raw`(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh)\b`,
-  String.raw`\bDROP\s+(?:TABLE|DATABASE)\b`,
-  String.raw`\beval\s+`,
-].join("|");
+// 常见单片段高危 Shell / Git / SQL 模式（无嵌套/跨词通配量词，严格 O(N) 线性扫描且均含前置词边界）。
+const SIMPLE_DANGER_RE =
+  /\brm\s+-[a-eg-qs-z]*[rf][a-zA-Z]*|\bsudo\b|\bmkfs(?:\.\w+)?\b|\bdd\s+if=|\bchmod\s+-R\s+777\b|\bgit\s+reset\s+--hard\b|\bDROP\s+(?:TABLE|DATABASE)\b|\beval\s+/gi;
 
-const DANGER_CHECK_RE = new RegExp(DANGER_TOKEN_SOURCE, "i");
-const DANGER_GLOBAL_RE = new RegExp(DANGER_TOKEN_SOURCE, "gi");
+const CMD_SEG_SPLIT_RE = /[\n|;&]/;
+const GIT_PUSH_RE = /\bgit\s+push\b/i;
+const FORCE_FLAG_RE = /--force(?:-with-lease)?\b/i;
+const FETCH_CMD_RE = /\b(?:curl|wget)\b/i;
+const PIPE_SHELL_HEAD_RE = /^\s*(?:sh|bash|zsh)\b/i;
+
+/** 线性时间查找全部高危片段区间 `[start, end)`，杜绝长命令下的 O(N²) ReDoS 回溯。 */
+function findDangerRanges(text: string, stopOnFirst = false): Array<[number, number]> {
+  if (!text) return [];
+  const ranges: Array<[number, number]> = [];
+
+  SIMPLE_DANGER_RE.lastIndex = 0;
+  for (let m = SIMPLE_DANGER_RE.exec(text); m; m = SIMPLE_DANGER_RE.exec(text)) {
+    ranges.push([m.index, m.index + m[0].length]);
+    if (stopOnFirst) return ranges;
+  }
+
+  // 分段线性扫描 `git push ... --force(?:-with-lease)`，每段仅从首个 `git push` 向后检索一次。
+  let segStart = 0;
+  while (segStart < text.length) {
+    const rest = text.slice(segStart);
+    const sepMatch = CMD_SEG_SPLIT_RE.exec(rest);
+    const segEnd = sepMatch ? segStart + sepMatch.index : text.length;
+    const seg = text.slice(segStart, segEnd);
+    const pushMatch = GIT_PUSH_RE.exec(seg);
+    if (pushMatch) {
+      const afterPush = pushMatch.index + pushMatch[0].length;
+      const forceMatch = FORCE_FLAG_RE.exec(seg.slice(afterPush));
+      if (forceMatch) {
+        ranges.push([
+          segStart + pushMatch.index,
+          segStart + afterPush + forceMatch.index + forceMatch[0].length,
+        ]);
+        if (stopOnFirst) return ranges;
+      }
+    }
+    segStart = segEnd + 1;
+  }
+
+  // 按行与管道符线性扫描相邻段 `(curl|wget) ... | (sh|bash|zsh)`。
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    const nlIdx = text.indexOf("\n", lineStart);
+    const lineEnd = nlIdx >= 0 ? nlIdx : text.length;
+    let prevStart = lineStart;
+    let pipeIdx = text.indexOf("|", lineStart);
+    while (pipeIdx >= 0 && pipeIdx < lineEnd) {
+      const nextPipe = text.indexOf("|", pipeIdx + 1);
+      const nextEnd = nextPipe >= 0 && nextPipe < lineEnd ? nextPipe : lineEnd;
+      const nextSeg = text.slice(pipeIdx + 1, nextEnd);
+      const shMatch = PIPE_SHELL_HEAD_RE.exec(nextSeg);
+      if (shMatch) {
+        const prevSeg = text.slice(prevStart, pipeIdx);
+        const fetchMatch = FETCH_CMD_RE.exec(prevSeg);
+        if (fetchMatch) {
+          ranges.push([prevStart + fetchMatch.index, pipeIdx + 1 + shMatch[0].length]);
+          if (stopOnFirst) return ranges;
+        }
+      }
+      prevStart = pipeIdx + 1;
+      pipeIdx = nextPipe;
+    }
+    lineStart = lineEnd + 1;
+  }
+
+  if (ranges.length <= 1) return ranges;
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [ranges[0]!];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const cur = ranges[i]!;
+    const last = merged[merged.length - 1]!;
+    if (cur[0] <= last[1]) {
+      if (cur[1] > last[1]) last[1] = cur[1];
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+export function hasDangerToken(text: string): boolean {
+  return findDangerRanges(text, true).length > 0;
+}
 
 function invisibleLabel(ch: string): string {
   const code = ch.charCodeAt(0);
@@ -133,13 +215,14 @@ function tokenizeInvisible(text: string, baseKind: "text" | "danger"): Segment[]
 
 function tokenizeCommand(text: string): Segment[] {
   if (!text) return [];
+  const ranges = findDangerRanges(text);
+  if (ranges.length === 0) return tokenizeInvisible(text, "text");
   const out: Segment[] = [];
-  DANGER_GLOBAL_RE.lastIndex = 0;
   let last = 0;
-  for (let m = DANGER_GLOBAL_RE.exec(text); m; m = DANGER_GLOBAL_RE.exec(text)) {
-    if (m.index > last) out.push(...tokenizeInvisible(text.slice(last, m.index), "text"));
-    out.push(...tokenizeInvisible(m[0], "danger"));
-    last = m.index + m[0].length;
+  for (const [start, end] of ranges) {
+    if (start > last) out.push(...tokenizeInvisible(text.slice(last, start), "text"));
+    out.push(...tokenizeInvisible(text.slice(start, end), "danger"));
+    last = end;
   }
   if (last < text.length) out.push(...tokenizeInvisible(text.slice(last), "text"));
   return out;
@@ -175,7 +258,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
   }, [command]);
   const split = useMemo(() => splitHeadTailCommand(command), [command]);
   const hasInvisible = useMemo(() => INVISIBLE_CHAR_RE.test(command), [command]);
-  const hasDanger = useMemo(() => DANGER_CHECK_RE.test(command), [command]);
+  const hasDanger = useMemo(() => hasDangerToken(command), [command]);
 
   const showSplit = split.truncated && !expanded;
   const headSegments = useMemo(
