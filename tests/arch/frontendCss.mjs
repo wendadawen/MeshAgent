@@ -86,6 +86,124 @@ function stripCssQuoted(text) {
   return text.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
 }
 
+function stripCommentsForValueCheck(css) {
+  return css.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\//g, (m) =>
+    m.startsWith("/*") ? "" : m,
+  );
+}
+
+function decodeCssEscapes(text) {
+  return text.replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\(.)/g, (_, hex, ch) => {
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "\uFFFD";
+    }
+    return ch;
+  });
+}
+
+function extractBalancedCalls(text, funcRe) {
+  const calls = [];
+  let m;
+  funcRe.lastIndex = 0;
+  while ((m = funcRe.exec(text)) !== null) {
+    const start = m.index + m[0].length;
+    let depth = 1;
+    let i = start;
+    while (i < text.length && depth > 0) {
+      if (text[i] === "(") depth += 1;
+      else if (text[i] === ")") depth -= 1;
+      i += 1;
+    }
+    if (depth === 0) calls.push(text.slice(start, i - 1));
+  }
+  return calls;
+}
+
+const CSS_SAFE_KEYWORDS = new Set([
+  "auto",
+  "normal",
+  "none",
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "revert-layer",
+  "transparent",
+  "currentcolor",
+  "solid",
+  "dashed",
+  "dotted",
+  "double",
+  "bold",
+  "italic",
+  "block",
+  "inline",
+  "flex",
+  "grid",
+  "hidden",
+  "visible",
+  "scroll",
+  "wrap",
+  "nowrap",
+  "center",
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "start",
+  "end",
+  "middle",
+  "baseline",
+  "contain",
+  "cover",
+  "serif",
+  "sans-serif",
+  "monospace",
+]);
+
+function hasHardcodedColorMix(valText) {
+  for (const rawArgs of extractBalancedCalls(valText, /\bcolor-mix\s*\(/gi)) {
+    let cleaned = rawArgs;
+    while (/\bvar\s*\(/i.test(cleaned)) {
+      const next = cleaned.replace(/\bvar\s*\([^()]*\)/gi, " ");
+      if (next === cleaned) break;
+      cleaned = next;
+    }
+    cleaned = cleaned
+      .replace(
+        /\bin\s+(?:srgb(?:-linear)?|display-p3|a98-rgb|prophoto-rgb|rec2020|lab|oklab|xyz(?:-d50|-d65)?|hsl|hwb|lch|oklch)(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?/gi,
+        " ",
+      )
+      .replace(/[+-]?\d*\.?\d+%?/g, " ")
+      .replace(/[,/\s]+/g, " ")
+      .trim();
+    if (!cleaned) continue;
+    if (/#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color)\s*\(/i.test(cleaned)) {
+      return true;
+    }
+    for (const word of cleaned.split(" ")) {
+      if (/^[a-z]{3,}$/i.test(word) && !CSS_SAFE_KEYWORDS.has(word.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isHardcodedColorFallback(fb) {
+  const trimmed = fb.trim();
+  if (!trimmed) return false;
+  if (/^var\s*\(/i.test(trimmed)) return false;
+  if (/#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color)\s*\(/i.test(trimmed)) {
+    return true;
+  }
+  if (/^[a-z]{3,}$/i.test(trimmed) && !CSS_SAFE_KEYWORDS.has(trimmed.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
 /** 单趟校验 CSS 令牌、触屏安全规则并提取本地类名与变量定义/引用。 */
 export function inspectCssFile(content, relPath, fail) {
   const isAllowedGlobal =
@@ -94,41 +212,58 @@ export function inspectCssFile(content, relPath, fail) {
     fail("css-module", `${relPath} 必须使用局部 .module.css`);
   }
   const clean = stripCssComments(content);
-  const unquoted = stripCssQuoted(clean);
+  const valueUnquoted = decodeCssEscapes(stripCssQuoted(stripCommentsForValueCheck(content)));
   if (
     relPath !== "clients/ui/src/styles/tokens.css" &&
-    (/#[0-9a-fA-F]{3,8}\b/.test(unquoted) ||
-      /\b(?:rgba?|hsla?|oklch|oklab)\s*\(/i.test(unquoted))
+    (/#[0-9a-fA-F]{3,8}\b/.test(valueUnquoted) ||
+      /\b(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color)\s*\(/i.test(valueUnquoted) ||
+      hasHardcodedColorMix(valueUnquoted))
   ) {
     fail("css-token", `${relPath} 禁止硬编码色值，请使用 tokens.css 变量`);
   }
-  if (/--fs-(?:xs|md)\b/.test(clean)) {
+  if (/--fs-(?:xs|md)\b/.test(valueUnquoted)) {
     fail("css-token", `${relPath} 禁止使用已废弃字号别名 --fs-xs / --fs-md`);
   }
   if (!isAllowedGlobal) {
-    const hasHardFontPx = [...unquoted.matchAll(/(?:^|[;{\s])font(?:-size)?\s*:([^;}]*)/gi)].some(
+    const hasHardFontPx = [...valueUnquoted.matchAll(/(?:^|[;{\s])font(?:-size)?\s*:([^;}]*)/gi)].some(
       ([, val]) => /\b\d+(?:\.\d+)?px\b/i.test(val),
     );
     if (hasHardFontPx) {
       fail("css-token", `${relPath} 禁止硬编码 font-size px，请使用 var(--fs-*)`);
     }
     if (
-      /(?:^|[;{\s])(?:gap|row-gap|column-gap|(?:padding|margin)(?:-[a-z]+)*)\s*:[^;}]*var\(\s*--radius-/i.test(
-        unquoted,
+      /(?:^|[;{\s])(?:gap|row-gap|column-gap|inset(?:-[a-z]+)*|(?:padding|margin)(?:-[a-z]+)*)\s*:[^;}]*var\(\s*--radius-/i.test(
+        valueUnquoted,
       )
     ) {
       fail("css-token", `${relPath} 禁止将圆角变量 var(--radius-*) 用作间距/边距`);
     }
   }
   const declaredVars = new Set();
-  for (const [, name] of unquoted.matchAll(/(?:^|[;{\s])(--[A-Za-z0-9_-]+)\s*:/gm)) {
+  for (const [, name] of valueUnquoted.matchAll(/(?:^|[;{\s])(--[A-Za-z0-9_-]+)\s*:/gm)) {
     declaredVars.add(name);
   }
   const bareVarRefs = new Set();
-  for (const [, name] of unquoted.matchAll(
-    /\bvar\(\s*(--[A-Za-z0-9_-]+)\s*(?:\)|,\s*\)|,\s*(?=var\s*\())/gi,
-  )) {
-    bareVarRefs.add(name);
+  let hasColorVarFallback = false;
+  for (const rawArgs of extractBalancedCalls(valueUnquoted, /\bvar\s*\(/gi)) {
+    const commaIdx = rawArgs.indexOf(",");
+    const nameMatch = (commaIdx === -1 ? rawArgs : rawArgs.slice(0, commaIdx)).trim().match(/^(--[A-Za-z0-9_-]+)$/);
+    if (!nameMatch) continue;
+    const varName = nameMatch[1];
+    if (commaIdx === -1) {
+      bareVarRefs.add(varName);
+      continue;
+    }
+    const fallback = rawArgs.slice(commaIdx + 1).trim();
+    if (!fallback || /^var\s*\(/i.test(fallback)) {
+      bareVarRefs.add(varName);
+    } else if (isHardcodedColorFallback(fallback)) {
+      bareVarRefs.add(varName);
+      hasColorVarFallback = true;
+    }
+  }
+  if (hasColorVarFallback && relPath !== "clients/ui/src/styles/tokens.css") {
+    fail("css-token", `${relPath} 禁止在 var() 回退值中硬编码色值`);
   }
   const defined = new Set();
   const scan = (text, safe, collectClasses) => {
@@ -219,9 +354,10 @@ export function collectStyleSetPropertyVar(ts, unwrapExpr, node, definedCssVars)
   }
 }
 
-/** 绑定 TS/TSX 中导入的 `.module.css` 命名空间，并校验目标文件存在。 */
+/** 绑定 TS/TSX 中导入的 `.module.css` 命名空间与具名导入，并校验目标文件存在。 */
 export function bindCssModuleImport(file, r, spec, clause, bindings, ts, inv, cssIdents, fail) {
-  const cssPath = path.resolve(path.dirname(file), spec);
+  const cleanSpec = spec.split(/[?#]/, 1)[0];
+  const cssPath = path.resolve(path.dirname(file), cleanSpec);
   const defined = inv.cssClasses.get(cssPath);
   if (!defined) {
     fail("css-module-key", `${r} 引用的样式文件不存在: ${spec}`);
@@ -230,6 +366,14 @@ export function bindCssModuleImport(file, r, spec, clause, bindings, ts, inv, cs
   const ident =
     clause?.name?.text ?? (bindings && ts.isNamespaceImport(bindings) ? bindings.name.text : null);
   if (ident) cssIdents.set(ident, { cssPath, defined });
+  if (bindings && ts.isNamedImports(bindings)) {
+    for (const el of bindings.elements) {
+      if (el.isTypeOnly) continue;
+      const key = (el.propertyName ?? el.name).text;
+      if (key === "default") cssIdents.set(el.name.text, { cssPath, defined });
+      else recordCssKey(inv.cssUsage, { cssPath, defined }, key, key, r, fail);
+    }
+  }
   const usage = inv.cssUsage.get(cssPath);
   if (usage) usage.imported = true;
 }

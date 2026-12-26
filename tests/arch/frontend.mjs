@@ -10,11 +10,25 @@ import {
   finalizeCssChecks,
   recordCssKey,
 } from "./frontendCss.mjs";
+import {
+  evalStaticString,
+  getAccessPropName,
+  HARD_COLOR_RE,
+  hasStylePropInObject,
+  isBindingExtractingInvoke,
+  isCreateElementCall,
+  isJsxFile,
+  isScriptFile,
+  isStateConnectionSpec,
+  normalizeImportSpec,
+  resolveStateCandidates,
+  unwrapExpr,
+} from "./frontendHelpers.mjs";
 
 const NATIVE_GLOBAL_RE =
-  /\b(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)\b/;
+  /\b(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)\b/;
 const NATIVE_GLOBAL_IDENT_RE =
-  /^(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)$/;
+  /^(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)$/;
 const ZUSTAND_HOOKS = new Set(["useMesh", "usePrefs", "useUpdater"]);
 const UNSTABLE_ARRAY_METHODS = new Set([
   "filter",
@@ -23,13 +37,14 @@ const UNSTABLE_ARRAY_METHODS = new Set([
   "concat",
   "flat",
   "flatMap",
+  "sort",
   "toSorted",
   "toReversed",
   "toSpliced",
   "with",
 ]);
 const UNSTABLE_OBJECT_METHODS = new Set(["keys", "values", "entries", "assign", "fromEntries"]);
-const UNSTABLE_CTORS = new Set(["Map", "Set", "Array", "Object"]);
+const UNSTABLE_CTORS = new Set(["Map", "Set", "Array", "Object", "Date"]);
 const FORBID_LAYER_IMPORTS = {
   components: ["state", "bridge", "views"],
   bridge: ["state", "components", "views"],
@@ -48,22 +63,15 @@ export function loadTypeScript(root) {
 }
 
 export function parseTs(ts, relPath, content) {
-  const kind =
-    relPath.endsWith(".tsx") || relPath.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const lower = relPath.toLowerCase();
+  const kind = lower.endsWith(".tsx")
+    ? ts.ScriptKind.TSX
+    : lower.endsWith(".jsx")
+      ? ts.ScriptKind.JSX
+      : /\.[cm]?js$/.test(lower)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
   return ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, kind);
-}
-
-function unwrapExpr(ts, expr) {
-  while (
-    expr &&
-    (ts.isParenthesizedExpression(expr) ||
-      ts.isAsExpression(expr) ||
-      ts.isSatisfiesExpression(expr) ||
-      ts.isNonNullExpression(expr) ||
-      ts.isTypeAssertionExpression(expr))
-  )
-    expr = expr.expression;
-  return expr;
 }
 
 function isPrimitiveLiteral(ts, node) {
@@ -84,15 +92,6 @@ function isPrimitiveLiteral(ts, node) {
 
 const GLOBAL_RECEIVERS = new Set(["window", "globalThis", "self"]);
 
-function getAccessPropName(ts, node) {
-  if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  if (ts.isElementAccessExpression(node)) {
-    const arg = unwrapExpr(ts, node.argumentExpression);
-    if (arg && ts.isStringLiteralLike(arg)) return arg.text;
-  }
-  return null;
-}
-
 function isNamedOrGlobal(ts, expr, name) {
   const e = unwrapExpr(ts, expr);
   if (!e) return false;
@@ -107,21 +106,6 @@ function isNamedOrGlobal(ts, expr, name) {
     );
   }
   return false;
-}
-
-function hasStylePropInObject(ts, expr) {
-  const obj = unwrapExpr(ts, expr);
-  if (!obj || !ts.isObjectLiteralExpression(obj)) return false;
-  return obj.properties.some((prop) => {
-    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
-    const name = prop.name;
-    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text === "style";
-    if (ts.isComputedPropertyName(name)) {
-      const key = unwrapExpr(ts, name.expression);
-      return Boolean(key && ts.isStringLiteralLike(key) && key.text === "style");
-    }
-    return false;
-  });
 }
 
 export { getAccessPropName, hasStylePropInObject, isNamedOrGlobal };
@@ -157,13 +141,21 @@ function isUnstableSelector(ts, node, locals, seen = new Set()) {
       isUnstableSelector(ts, e.left, locals, seen) || isUnstableSelector(ts, e.right, locals, seen)
     );
   }
-  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-    const method = e.expression.name.text;
+  if (
+    ts.isCallExpression(e) &&
+    (ts.isPropertyAccessExpression(e.expression) || ts.isElementAccessExpression(e.expression))
+  ) {
+    const method = getAccessPropName(ts, e.expression);
     const recv = unwrapExpr(ts, e.expression.expression);
-    if (UNSTABLE_ARRAY_METHODS.has(method)) return true;
+    if (method && UNSTABLE_ARRAY_METHODS.has(method)) return true;
     if (method === "reduce" || method === "reduceRight")
       return e.arguments.length < 2 || !isPrimitiveLiteral(ts, e.arguments[1]);
-    if (ts.isIdentifier(recv) && recv.text === "Object" && UNSTABLE_OBJECT_METHODS.has(method))
+    if (
+      method &&
+      ts.isIdentifier(recv) &&
+      recv.text === "Object" &&
+      UNSTABLE_OBJECT_METHODS.has(method)
+    )
       return true;
     if (ts.isIdentifier(recv) && recv.text === "Array" && (method === "from" || method === "of"))
       return true;
@@ -171,7 +163,7 @@ function isUnstableSelector(ts, node, locals, seen = new Set()) {
   return false;
 }
 
-function hasUnstableZustandReturn(ts, fn) {
+export function hasUnstableZustandReturn(ts, fn) {
   const locals = new Map();
   const rets = [];
   if (ts.isBlock(fn.body)) {
@@ -187,13 +179,21 @@ function hasUnstableZustandReturn(ts, fn) {
   return rets.some((ret) => isUnstableSelector(ts, ret, locals));
 }
 
-/** 判定 AST 标识符或字符串/模板字面量节点是否引用原生全局钩子。 */
+/** 判定 AST 标识符、计算键、静态拼接或字符串/模板字面量节点是否引用原生全局钩子。 */
 export function isNativeGlobalNode(ts, node) {
   if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
     return NATIVE_GLOBAL_IDENT_RE.test(node.text);
   }
   if (ts.isStringLiteralLike(node)) {
     return node.text === "mesh-host-resume" || NATIVE_GLOBAL_RE.test(node.text);
+  }
+  if (ts.isComputedPropertyName(node)) {
+    const val = evalStaticString(ts, node.expression);
+    return val !== null && (val === "mesh-host-resume" || NATIVE_GLOBAL_RE.test(val));
+  }
+  if (ts.isElementAccessExpression(node)) {
+    const val = evalStaticString(ts, node.argumentExpression);
+    return val !== null && (val === "mesh-host-resume" || NATIVE_GLOBAL_RE.test(val));
   }
   if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
     return NATIVE_GLOBAL_RE.test(node.text);
@@ -247,12 +247,13 @@ export function checkTsDiscipline(ts, sf, content, relPath, fail) {
 
 function checkLayerImport(file, { spec, typeOnly }, fail) {
   const source = file.split("/")[3];
-  if (!spec.startsWith(".")) {
-    if (source !== "bridge" && spec.startsWith("@tauri-apps/"))
+  const cleanSpec = normalizeImportSpec(spec);
+  if (!cleanSpec.startsWith(".")) {
+    if (source !== "bridge" && cleanSpec.startsWith("@tauri-apps/"))
       fail("ui-layer", `${file} 禁止直接引用 Tauri API: ${spec}`);
     return;
   }
-  const resolved = path.posix.join(path.posix.dirname(file), spec);
+  const resolved = path.posix.join(path.posix.dirname(file), cleanSpec);
   if (
     !file.startsWith("clients/ui/src/protocol/") &&
     (resolved === "clients/ui/src/protocol/generated" ||
@@ -367,7 +368,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   }
 
   const cssInv = collectCssInventory(uiSrc, walkFiles, rel, fail);
-  const tsFiles = walkFiles(uiSrc, (f) => f.endsWith(".ts") || f.endsWith(".tsx"));
+  const tsFiles = walkFiles(uiSrc, isScriptFile);
   const stateFiles = new Set(
     tsFiles
       .map((f) => rel(f))
@@ -389,8 +390,20 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
     const stateDeps = r.startsWith("clients/ui/src/state/") ? stateEdges.get(r.slice(21)) : null;
     const cssIdents = new Map();
     const connNamespaces = new Set();
+    const localObjects = new Map();
     let hasCreateObjUrl = false;
     let hasRevokeObjUrl = false;
+
+    const collectLocalObjects = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const init = unwrapExpr(ts, node.initializer);
+        if (init && (ts.isObjectLiteralExpression(init) || ts.isIdentifier(init))) {
+          localObjects.set(node.name.text, init);
+        }
+      }
+      ts.forEachChild(node, collectLocalObjects);
+    };
+    collectLocalObjects(sf);
 
     const visit = (node) => {
       if (!isBridgeFile && !hasNativeGlobal && isNativeGlobalNode(ts, node)) {
@@ -401,6 +414,7 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         const specNode = node.moduleSpecifier;
         if (specNode && ts.isStringLiteralLike(specNode)) {
           const spec = specNode.text;
+          const cleanSpec = normalizeImportSpec(spec);
           const clause = ts.isImportDeclaration(node) ? node.importClause : node;
           const bindings = ts.isImportDeclaration(node) ? clause?.namedBindings : node.exportClause;
           const elems = bindings?.elements;
@@ -409,37 +423,44 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
             (!clause?.name && elems?.length > 0 && elems.every((e) => e.isTypeOnly)),
           );
           checkLayerImport(r, { spec, typeOnly }, fail);
-          if (stateDeps && !typeOnly && spec.startsWith(".")) {
-            const resolved = path.posix
-              .join(path.posix.dirname(r), spec)
-              .replace(/^clients\/ui\/src\/state\//, "");
-            for (const cand of [
-              resolved,
-              `${resolved}.ts`,
-              `${resolved}.tsx`,
-              `${resolved}/index.ts`,
-            ]) {
-              if (stateFiles.has(cand)) stateDeps.add(cand);
-            }
+          if (stateDeps && !typeOnly) {
+            for (const cand of resolveStateCandidates(r, spec, stateFiles)) stateDeps.add(cand);
           }
-          if (ts.isImportDeclaration(node) && !typeOnly && spec.endsWith(".module.css")) {
+          if (ts.isImportDeclaration(node) && !typeOnly && cleanSpec.endsWith(".module.css")) {
             bindCssModuleImport(file, r, spec, clause, bindings, ts, cssInv, cssIdents, fail);
           }
-          if (
-            ts.isImportDeclaration(node) &&
-            !typeOnly &&
-            r.startsWith("clients/ui/src/views/") &&
-            /\/state\/connection(?:\.[cm]?[jt]s)?$/.test(spec)
-          ) {
-            if (bindings && ts.isNamespaceImport(bindings)) connNamespaces.add(bindings.name.text);
-            else if (bindings && ts.isNamedImports(bindings)) {
-              for (const el of bindings.elements) {
-                if (!el.isTypeOnly && (el.propertyName ?? el.name).text === "invoke") {
-                  fail("ui-layer", `${r} 视图层禁止直接导入底层 invoke RPC`);
+          if (!typeOnly && r.startsWith("clients/ui/src/views/") && isStateConnectionSpec(r, spec)) {
+            if (ts.isImportDeclaration(node)) {
+              if (bindings && ts.isNamespaceImport(bindings)) connNamespaces.add(bindings.name.text);
+              else if (bindings && ts.isNamedImports(bindings)) {
+                for (const el of bindings.elements) {
+                  if (!el.isTypeOnly && (el.propertyName ?? el.name).text === "invoke") {
+                    fail("ui-layer", `${r} 视图层禁止直接导入底层 invoke RPC`);
+                  }
                 }
               }
+            } else if (!node.exportClause) {
+              fail("ui-layer", `${r} 视图层禁止整体转发导出 state/connection`);
+            } else if (ts.isNamedExports(node.exportClause)) {
+              for (const el of node.exportClause.elements) {
+                if (!el.isTypeOnly && (el.propertyName ?? el.name).text === "invoke") {
+                  fail("ui-layer", `${r} 视图层禁止转发导出底层 invoke RPC`);
+                }
+              }
+            } else if (ts.isNamespaceExport(node.exportClause)) {
+              fail("ui-layer", `${r} 视图层禁止命名空间转发导出 state/connection`);
             }
           }
+        }
+      } else if (ts.isVariableDeclaration(node) && connNamespaces.size > 0 && node.initializer) {
+        const init = unwrapExpr(ts, node.initializer);
+        if (
+          init &&
+          ts.isIdentifier(init) &&
+          connNamespaces.has(init.text) &&
+          isBindingExtractingInvoke(ts, node.name)
+        ) {
+          fail("ui-layer", `${r} 视图层禁止解构底层 invoke RPC`);
         }
       } else if (ts.isCallExpression(node)) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
@@ -447,23 +468,10 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
           if (arg && ts.isStringLiteralLike(arg)) {
             const spec = arg.text;
             checkLayerImport(r, { spec, typeOnly: false }, fail);
-            if (stateDeps && spec.startsWith(".")) {
-              const resolved = path.posix
-                .join(path.posix.dirname(r), spec)
-                .replace(/^clients\/ui\/src\/state\//, "");
-              for (const cand of [
-                resolved,
-                `${resolved}.ts`,
-                `${resolved}.tsx`,
-                `${resolved}/index.ts`,
-              ]) {
-                if (stateFiles.has(cand)) stateDeps.add(cand);
-              }
+            if (stateDeps) {
+              for (const cand of resolveStateCandidates(r, spec, stateFiles)) stateDeps.add(cand);
             }
-            if (
-              r.startsWith("clients/ui/src/views/") &&
-              /\/state\/connection(?:\.[cm]?[jt]s)?$/.test(spec)
-            ) {
+            if (r.startsWith("clients/ui/src/views/") && isStateConnectionSpec(r, spec)) {
               fail("ui-layer", `${r} 视图层禁止动态导入 state/connection`);
             }
           } else {
@@ -471,6 +479,13 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
           }
         }
         collectStyleSetPropertyVar(ts, unwrapExpr, node, cssInv.definedCssVars);
+        if (
+          isCreateElementCall(ts, node) &&
+          node.arguments.length >= 2 &&
+          hasStylePropInObject(ts, node.arguments[1], localObjects)
+        ) {
+          fail("ui-no-inline-style", `${r} 禁止经由 createElement 传入内联 style`);
+        }
         if (
           ts.isIdentifier(node.expression) &&
           ZUSTAND_HOOKS.has(node.expression.text) &&
@@ -493,16 +508,20 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         if (!r.startsWith("clients/ui/src/bridge/"))
           fail("ui-layer", `${r} 禁止直接调用原生 WebSocket`);
       } else if (
-        r.endsWith(".tsx") &&
+        isJsxFile(r) &&
         ((ts.isJsxAttribute(node) && ts.isIdentifier(node.name) && node.name.text === "style") ||
-          (ts.isJsxSpreadAttribute(node) && hasStylePropInObject(ts, node.expression)))
+          (ts.isJsxSpreadAttribute(node) && hasStylePropInObject(ts, node.expression, localObjects)))
       ) {
         fail("ui-no-inline-style", `${r} 禁止内联 style 属性，请使用 CSS Modules`);
       } else if (
-        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
-        r.endsWith(".tsx")
+        isJsxFile(r) &&
+        (ts.isStringLiteral(node) ||
+          ts.isNoSubstitutionTemplateLiteral(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node))
       ) {
-        if (/#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab)\s*\(/i.test(node.text))
+        if (HARD_COLOR_RE.test(node.text))
           fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
       } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         const prop = getAccessPropName(ts, node);
@@ -513,24 +532,17 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
         ) {
           fail("ui-no-console-debug", `${r} 生产代码禁止残留 console.${prop}`);
         }
-        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
-          const obj = node.expression.text;
-          if (prop === "createObjectURL") hasCreateObjUrl = true;
-          if (prop === "revokeObjectURL") hasRevokeObjUrl = true;
+        if (prop === "createObjectURL") hasCreateObjUrl = true;
+        if (prop === "revokeObjectURL") hasRevokeObjUrl = true;
+        const recv = unwrapExpr(ts, node.expression);
+        if (recv && ts.isIdentifier(recv)) {
+          const obj = recv.text;
           if (connNamespaces.has(obj) && prop === "invoke")
             fail("ui-layer", `${r} 视图层禁止经由命名空间调用底层 invoke RPC`);
           const cssInfo = cssIdents.get(obj);
-          if (cssInfo) recordCssKey(cssInv.cssUsage, cssInfo, prop, `${obj}.${prop}`, r, fail);
-        } else if (
-          ts.isElementAccessExpression(node) &&
-          ts.isIdentifier(node.expression) &&
-          cssIdents.has(node.expression.text)
-        ) {
-          const cssInfo = cssIdents.get(node.expression.text);
-          const arg = node.argumentExpression;
-          if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-            recordCssKey(cssInv.cssUsage, cssInfo, arg.text, arg.text, r, fail);
-          } else {
+          if (cssInfo && prop !== null) {
+            recordCssKey(cssInv.cssUsage, cssInfo, prop, `${obj}.${prop}`, r, fail);
+          } else if (cssInfo && ts.isElementAccessExpression(node)) {
             const usage = cssInv.cssUsage.get(cssInfo.cssPath);
             if (usage) usage.dynamic = true;
           }
@@ -547,12 +559,12 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   checkStateAcyclic(stateEdges, fail);
   finalizeCssChecks(cssInv, rel, fail);
 
-  // 测试与根 TS 配置文件同样禁止 any / @ts-ignore
+  // 测试与根 TS/JS 配置文件同样禁止 any / @ts-ignore
   const extraTs = [
-    ...walkFiles(path.join(uiRoot, "tests"), (f) => f.endsWith(".ts") || f.endsWith(".tsx")),
+    ...walkFiles(path.join(uiRoot, "tests"), isScriptFile),
     ...fs
       .readdirSync(uiRoot, { withFileTypes: true })
-      .filter((e) => e.isFile() && /\.[jt]sx?$/.test(e.name))
+      .filter((e) => e.isFile() && isScriptFile(e.name))
       .map((e) => path.join(uiRoot, e.name)),
   ];
   for (const file of extraTs) {
