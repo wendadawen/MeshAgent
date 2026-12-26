@@ -7,7 +7,7 @@ import type {
   UpdateConfig,
   UpdateState,
 } from "../bridge/interface";
-import { reportError } from "./errors";
+import { errorText, reportError, toError } from "./errors";
 import { toast } from "./store";
 import { isStatusBusy, type SessionStatus } from "./types";
 
@@ -18,9 +18,25 @@ interface UpdaterStore {
   state: UpdateState;
   config: UpdateConfig;
   dismissedVersion: string | null;
+  checking: boolean;
   installing: boolean;
   /** 最近一次真正进入运行或写回新 error 态的更新操作阶段（单一真源，避免跨阶段串味）。 */
   actionPhase: UpdateActionPhase | null;
+}
+
+function resolveRejectMessage(err: unknown): string {
+  const detail = toError(err).detail.trim();
+  return detail || errorText(err);
+}
+
+function clearsDismissedOnEvent(update: UpdateState): boolean {
+  return (
+    update.status === "checking" ||
+    update.status === "downloading" ||
+    update.status === "installing" ||
+    update.status === "idle" ||
+    update.status === "up_to_date"
+  );
 }
 
 function nextActionPhase(
@@ -62,6 +78,7 @@ let silentCheckRunning = false;
 let checkSeq = 0;
 let configReady = false;
 let eventSeq = 0;
+let checkBusy = false;
 let installBusy = false;
 let configQueue: Promise<void> = Promise.resolve();
 
@@ -70,6 +87,7 @@ export const useUpdater = create<UpdaterStore>(() => ({
   state: { status: "idle", current: "" },
   config: DEFAULT_CONFIG,
   dismissedVersion: null,
+  checking: false,
   installing: false,
   actionPhase: null,
 }));
@@ -81,8 +99,10 @@ export function onUpdateEvent(update: UpdateState) {
     useUpdater.setState({ state: { status: "idle", current: update.current }, actionPhase: null });
     return;
   }
+  const clearDismissed = !silentCheckRunning && clearsDismissedOnEvent(update);
   useUpdater.setState((s) => ({
     state: update,
+    ...(clearDismissed ? { dismissedVersion: null } : {}),
     actionPhase: nextActionPhase(s.actionPhase, update, s.installing),
   }));
 }
@@ -94,10 +114,12 @@ export function stopUpdater(bridge?: ClientBridge) {
   checkSeq += 1;
   silentCheckRunning = false;
   configReady = false;
+  checkBusy = false;
   installBusy = false;
   configQueue = Promise.resolve();
-  if (useUpdater.getState().installing) {
-    useUpdater.setState({ installing: false });
+  const cur = useUpdater.getState();
+  if (cur.checking || cur.installing) {
+    useUpdater.setState({ checking: false, installing: false });
   }
 }
 
@@ -107,6 +129,7 @@ export async function initUpdater(bridge: ClientBridge) {
   const seq = (checkSeq += 1);
   const seenEvents = eventSeq;
   silentCheckRunning = false;
+  checkBusy = false;
   const supported = bridge.capabilities.canAutoUpdate;
   if (switched) {
     configReady = false;
@@ -117,11 +140,12 @@ export async function initUpdater(bridge: ClientBridge) {
       supported,
       dismissedVersion: null,
       state: { status: "idle", current: "" },
+      checking: false,
       installing: false,
       actionPhase: null,
     });
   } else {
-    useUpdater.setState({ supported });
+    useUpdater.setState({ supported, checking: false });
   }
   try {
     // 读取基线与局部修改共用队列，先取得持久化值，再依次合并用户改动。
@@ -159,6 +183,14 @@ export async function initUpdater(bridge: ClientBridge) {
             actionPhase: nextActionPhase(s.actionPhase, next, s.installing),
           }));
         }
+      } catch {
+        if (activeBridge === bridge && seq === checkSeq) {
+          useUpdater.setState((s) =>
+            s.state.status === "checking"
+              ? { state: { status: "idle", current: s.state.current }, actionPhase: null }
+              : s,
+          );
+        }
       } finally {
         if (activeBridge === bridge && seq === checkSeq) silentCheckRunning = false;
       }
@@ -170,10 +202,11 @@ export async function initUpdater(bridge: ClientBridge) {
 
 export async function checkForUpdates() {
   const b = activeBridge;
-  if (!b) return;
+  if (!b || checkBusy || installBusy) return;
+  checkBusy = true;
   const seq = (checkSeq += 1);
   silentCheckRunning = false;
-  useUpdater.setState({ dismissedVersion: null });
+  useUpdater.setState({ checking: true, dismissedVersion: null });
   try {
     const next = await b.checkUpdate();
     if (activeBridge !== b || seq !== checkSeq) return;
@@ -185,8 +218,27 @@ export async function checkForUpdates() {
           : nextActionPhase(s.actionPhase, next, s.installing),
     }));
   } catch (err) {
-    // 若 checkUpdate 直接 reject 且未改写既有 error 态，绝不覆写 actionPhase 篡改原有下载错误归属。
-    if (activeBridge === b && seq === checkSeq) reportError(err);
+    if (activeBridge === b && seq === checkSeq) {
+      reportError(err);
+      // 仅当本轮已进入 checking 忙态时才复位为 error；直接 reject 时不覆写既有下载错误归属。
+      useUpdater.setState((s) =>
+        s.state.status === "checking"
+          ? {
+              state: {
+                status: "error",
+                current: s.state.current,
+                message: resolveRejectMessage(err),
+              },
+              actionPhase: "check",
+            }
+          : s,
+      );
+    }
+  } finally {
+    if (activeBridge === b && seq === checkSeq) {
+      checkBusy = false;
+      useUpdater.setState({ checking: false });
+    }
   }
 }
 
@@ -202,7 +254,22 @@ export async function installUpdate() {
       toast(notice.trim(), "alert");
     }
   } catch (err) {
-    if (activeBridge === bridge) reportError(err);
+    if (activeBridge === bridge) {
+      reportError(err);
+      // 下载/安装进入忙态后 reject 未发回终态事件时复位为 error，避免永久锁死进度条与镜像配置。
+      useUpdater.setState((s) =>
+        s.state.status === "downloading" || s.state.status === "installing"
+          ? {
+              state: {
+                status: "error",
+                current: s.state.current,
+                message: resolveRejectMessage(err),
+              },
+              actionPhase: s.state.status === "installing" ? "install" : "download",
+            }
+          : s,
+      );
+    }
   } finally {
     if (activeBridge === bridge) {
       installBusy = false;

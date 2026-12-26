@@ -15,6 +15,7 @@ export function UpdateBanner() {
   const busy = useMesh((s) => s.localHubBusy);
   const {
     update,
+    checking,
     installing,
     notes,
     isLongNotes,
@@ -112,12 +113,21 @@ export function UpdateBanner() {
         ) : (
           <>
             {canRetryInstall ? (
-              <Button size="xs" variant="primary" disabled={installing} onClick={requestInstall}>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={installing || checking}
+                onClick={requestInstall}
+              >
                 {installing ? "准备中…" : "重试更新"}
               </Button>
             ) : (
-              <Button size="xs" disabled={installing} onClick={() => void triggerCheckForUpdates()}>
-                {errorPhase === "not_applied" ? "重新检查" : "重试"}
+              <Button
+                size="xs"
+                disabled={installing || checking}
+                onClick={() => void triggerCheckForUpdates()}
+              >
+                {checking ? "检查中…" : errorPhase === "not_applied" ? "重新检查" : "重试"}
               </Button>
             )}
             <Button

@@ -57,17 +57,30 @@ export function triggerInstallUpdate(): Promise<void> {
 /** 统一管理活跃会话二次确认、更新说明长短判定与折叠展开，以及分阶段错误重试。 */
 export function useUpdateAction() {
   const update = useUpdater((s) => s.state);
+  const checking = useUpdater((s) => s.checking);
   const installing = useUpdater((s) => s.installing);
   const actionPhase = useUpdater((s) => s.actionPhase);
   const activeCount = useMesh((s) => countActiveSessions(s.sessions));
   const [notesOpenFor, setNotesOpenFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
+  const errorPhase: UpdateErrorPhase | null =
+    update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
+  const errorMessage =
+    update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
+  const canRetryInstall =
+    update.status === "error" &&
+    errorPhase === "download" &&
+    !update.message.includes("请先检查更新") &&
+    !update.message.includes("官方发布仓库");
+  const canConfirmInstall =
+    update.status === "ready" || update.status === "available" || canRetryInstall;
+
   const targetKey =
     update.status === "ready" || update.status === "available"
       ? `ver:${update.version}`
       : update.status === "error"
-        ? `err:${update.message}`
+        ? `err:${errorPhase ?? "unknown"}:${canRetryInstall ? 1 : 0}:${update.message}`
         : null;
 
   useEffect(() => {
@@ -87,20 +100,11 @@ export function useUpdateAction() {
     notes !== null &&
     (notes.length > LONG_NOTES_CHARS || notes.split("\n").length > LONG_NOTES_LINES);
   const notesExpanded = notes !== null && (!isLongNotes || notesOpenFor === targetKey);
-  const confirming = targetKey !== null && confirmFor === targetKey && activeCount > 0;
-
-  const errorPhase: UpdateErrorPhase | null =
-    update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
-  const errorMessage =
-    update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
-  const canRetryInstall =
-    update.status === "error" &&
-    errorPhase === "download" &&
-    !update.message.includes("请先检查更新") &&
-    !update.message.includes("官方发布仓库");
+  const confirming =
+    targetKey !== null && confirmFor === targetKey && activeCount > 0 && canConfirmInstall;
 
   const requestInstall = () => {
-    if (installing || !targetKey) return;
+    if (installing || !targetKey || !canConfirmInstall) return;
     if (activeCount > 0) {
       setConfirmFor(targetKey);
       return;
@@ -110,7 +114,7 @@ export function useUpdateAction() {
   };
 
   const confirmInstall = () => {
-    if (installing) return;
+    if (installing || !canConfirmInstall) return;
     setConfirmFor(null);
     void triggerInstallUpdate();
   };
@@ -130,6 +134,7 @@ export function useUpdateAction() {
 
   return {
     update,
+    checking,
     installing,
     activeCount,
     notes,
