@@ -36,10 +36,50 @@ use crate::workspace::web_stream::send_ws_timed;
 mod guard;
 #[path = "web_proxy_io.rs"]
 mod io_util;
+pub use guard::UpstreamAction;
 use guard::{
-    ProxyGuardState, ResolvedTarget, UpstreamAction, filter_upstream_cdp_message,
-    inspect_client_cdp_command, resolve_cdp_target_id,
+    ProxyGuardState, ResolvedTarget, filter_upstream_cdp_message, inspect_client_cdp_command,
+    resolve_cdp_target_id,
 };
+
+/// 单条 CDP 连接的指令鉴权与上游事件过滤状态句柄。
+pub struct CdpGuardSession {
+    page_target_id: String,
+    state: ProxyGuardState,
+}
+
+impl CdpGuardSession {
+    pub fn new(page_target_id: &str, blocked_ports: &[u16]) -> Self {
+        Self {
+            page_target_id: page_target_id.to_owned(),
+            state: ProxyGuardState::for_connection(page_target_id, blocked_ports),
+        }
+    }
+
+    pub async fn inspect_client_command(
+        &mut self,
+        web: &WebPreviewManager,
+        owner_id: &str,
+        val: &mut Value,
+    ) -> Option<Value> {
+        let method = val.get("method").and_then(Value::as_str)?.to_owned();
+        let state = &mut self.state;
+        inspect_client_cdp_command(web, owner_id, &method, val, &self.page_target_id, state).await
+    }
+
+    pub fn filter_upstream(
+        &mut self,
+        web: &WebPreviewManager,
+        owner_id: &str,
+        val: Value,
+    ) -> UpstreamAction {
+        filter_upstream_cdp_message(web, owner_id, val, &mut self.state)
+    }
+
+    pub fn has_session(&self, sid: &str) -> bool {
+        self.state.session_targets.contains_key(sid)
+    }
+}
 use io_util::{
     PrefixedStream, extract_ws_path, is_upgrade, send_all_json, split_token_path, wait_revoked,
     write_http_json, ws_err,
@@ -51,13 +91,42 @@ const MAX_HTTP_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const BROWSER_TOKEN_PREFIX: &str = "browser-";
 
+/// 令牌簿与启用开关共用同一把锁，彻底消除关闭 `browser_mcp_enabled` 时的 TOCTOU 签发窗口。
+struct ProxyTokens {
+    enabled: bool,
+    book: TokenBook<watch::Sender<bool>>,
+}
+
+/// 后台 accept 与连接协程共享的内部状态（不反向持有 `WebCdpProxy`，避免强 `Arc` 环泄漏端口与令牌文件）。
+struct ProxyInner {
+    addr: SocketAddr,
+    web: WebPreviewManager,
+    tokens: StdMutex<ProxyTokens>,
+}
+
+impl ProxyInner {
+    fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
+        let state = crate::util::lock_unpoisoned(&self.tokens);
+        state
+            .enabled
+            .then(|| state.book.resolve(token))
+            .flatten()
+            .map(|(o, tx)| (o.to_owned(), tx.subscribe()))
+    }
+}
+
 /// Hub 托管的回环 CDP 代理（仅监听本机回环、按需唤醒浏览器、透明双向转发）。
 pub struct WebCdpProxy {
     addr: SocketAddr,
-    web: WebPreviewManager,
-    /// 复用 `loopback_mcp::TokenBook` 常量时间比对，元数据为按 `owner_id` 隔离的吊销通知通道。
-    tokens: StdMutex<TokenBook<watch::Sender<bool>>>,
+    inner: Arc<ProxyInner>,
     shutdown: Arc<Notify>,
+}
+
+impl Drop for WebCdpProxy {
+    fn drop(&mut self) {
+        self.set_enabled(false);
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl WebCdpProxy {
@@ -76,13 +145,15 @@ impl WebCdpProxy {
             .map_err(|e| WorkspaceError::Io(format!("读取浏览器 CDP 代理端口失败: {e}")))?;
         web.set_proxy_port(addr.port());
         let shutdown = Arc::new(Notify::new());
-        let proxy = Arc::new(Self {
+        let inner = Arc::new(ProxyInner {
             addr,
             web,
-            tokens: StdMutex::default(),
-            shutdown: Arc::clone(&shutdown),
+            tokens: StdMutex::new(ProxyTokens {
+                enabled: true,
+                book: TokenBook::default(),
+            }),
         });
-        let p = Arc::clone(&proxy);
+        let bg = Arc::clone(&inner);
         let stop = arm_shutdown(&shutdown);
         tokio::spawn(async move {
             let (running, _) = watch::channel(());
@@ -92,7 +163,7 @@ impl WebCdpProxy {
                 "CDP 代理",
                 || listener.accept(),
                 |(stream, _), permit| {
-                    let conn = handle_conn(Arc::clone(&p), stream);
+                    let conn = handle_conn(Arc::clone(&bg), stream);
                     let mut stop = running.subscribe();
                     tokio::spawn(async move {
                         let _permit = permit;
@@ -102,44 +173,85 @@ impl WebCdpProxy {
             )
             .await;
         });
-        Ok(proxy)
+        Ok(Arc::new(Self {
+            addr,
+            inner,
+            shutdown,
+        }))
     }
 
     pub fn shutdown_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.shutdown)
     }
 
-    /// 吊销全部已签发令牌并即时断开所有活跃 CDP 代理连接（关闭 `browser_mcp_enabled` 或停机时调用）。
-    pub fn revoke_all(&self) {
-        for tx in crate::util::lock_unpoisoned(&self.tokens).revoke_all_returning_meta() {
+    /// 切换代理启用闩锁：禁用时在同一把锁内关闭签发、吊销全部令牌并断开活跃连接；重新开启后恢复签发。
+    pub fn set_enabled(&self, enabled: bool) {
+        let revoked = {
+            let mut state = crate::util::lock_unpoisoned(&self.inner.tokens);
+            state.enabled = enabled;
+            if enabled {
+                Vec::new()
+            } else {
+                state.book.revoke_all_returning_meta()
+            }
+        };
+        for tx in revoked {
             tx.send_replace(true);
         }
     }
 
-    /// 停机时回收全部浏览器代理令牌文件并断开活跃连接。
-    pub fn cleanup_all_tokens(&self) {
-        self.revoke_all();
+    /// 返回当前代理是否处于允许签发与鉴权的启用状态。
+    pub fn is_enabled(&self) -> bool {
+        crate::util::lock_unpoisoned(&self.inner.tokens).enabled
     }
 
-    /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（供测试与直连调试使用）。
+    /// 吊销全部已签发令牌并即时断开所有活跃 CDP 代理连接。
+    pub fn revoke_all(&self) {
+        let revoked = crate::util::lock_unpoisoned(&self.inner.tokens)
+            .book
+            .revoke_all_returning_meta();
+        for tx in revoked {
+            tx.send_replace(true);
+        }
+    }
+
+    /// 停机时关闭代理闩锁、回收全部浏览器代理令牌文件并断开活跃连接。
+    pub fn cleanup_all_tokens(&self) {
+        self.set_enabled(false);
+    }
+
+    /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（禁用态返回空串且不写入令牌簿）。
     pub fn endpoint_for_owner(&self, owner_id: &str) -> String {
-        let mut book = crate::util::lock_unpoisoned(&self.tokens);
-        let tok = book.ensure_in_memory_with(owner_id, || watch::channel(false).0);
+        let mut state = crate::util::lock_unpoisoned(&self.inner.tokens);
+        if !state.enabled {
+            return String::new();
+        }
+        let tok = state
+            .book
+            .ensure_in_memory_with(owner_id, || watch::channel(false).0);
         format!("http://127.0.0.1:{}/{tok}", self.addr.port())
     }
 
-    /// 生成挂载给当前会话的专属 `browser` MCP 配置（令牌通过 `0600` 文件经环境变量传入，绝不进入命令行 `argv`）。
+    /// 生成挂载给当前会话的专属 `browser` MCP 配置（禁用态直接返回 `None`，不落盘任何令牌文件）。
     pub fn mcp_for_owner(&self, owner_id: &str, data_dir: &Path) -> Option<ExternalMcpServer> {
+        if !self.is_enabled() {
+            return None;
+        }
         let command = std::env::current_exe().ok()?.to_string_lossy().into_owned();
         let data = data_dir.to_string_lossy();
         let token_dir = ensure_runtime_subdir(data_dir, Some("browser-tokens")).ok()?;
-        let token_file = crate::util::lock_unpoisoned(&self.tokens).ensure_file_with(
-            owner_id,
-            &token_dir,
-            BROWSER_TOKEN_PREFIX,
-            || watch::channel(false).0,
-        )?;
-        let base_ep = format!("http://127.0.0.1:{}", self.addr.port());
+        let token_file = {
+            let mut state = crate::util::lock_unpoisoned(&self.inner.tokens);
+            if !state.enabled {
+                return None;
+            }
+            state
+                .book
+                .ensure_file_with(owner_id, &token_dir, BROWSER_TOKEN_PREFIX, || {
+                    watch::channel(false).0
+                })?
+        };
+        let base_ep = format!("http://127.0.0.1:{}", self.inner.addr.port());
         let args = [
             "browser-mcp",
             "--data-dir",
@@ -149,15 +261,16 @@ impl WebCdpProxy {
         ]
         .map(str::to_owned)
         .into();
+        let tok_env = (
+            BROWSER_TOKEN_FILE_ENV.to_owned(),
+            token_file.to_string_lossy().into_owned(),
+        );
         Some(ExternalMcpServer {
             name: "browser".into(),
             command,
             args,
             env: vec![
-                (
-                    BROWSER_TOKEN_FILE_ENV.to_owned(),
-                    token_file.to_string_lossy().into_owned(),
-                ),
+                tok_env,
                 (BROWSER_OWNER_ID_ENV.to_owned(), owner_id.to_owned()),
             ],
         })
@@ -165,20 +278,16 @@ impl WebCdpProxy {
 
     /// 归档根会话时吊销其 CDP 代理令牌并即时踢断该会话全部活跃 WebSocket 连接。
     pub fn revoke_owner(&self, owner_id: &str) {
-        let cancel = crate::util::lock_unpoisoned(&self.tokens).revoke_returning_meta(owner_id);
+        let cancel = crate::util::lock_unpoisoned(&self.inner.tokens)
+            .book
+            .revoke_returning_meta(owner_id);
         if let Some(tx) = cancel {
             tx.send_replace(true);
         }
     }
-
-    fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
-        let book = crate::util::lock_unpoisoned(&self.tokens);
-        book.resolve(token)
-            .map(|(owner, tx)| (owner.to_owned(), tx.subscribe()))
-    }
 }
 
-async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) {
+async fn handle_http(proxy: Arc<ProxyInner>, mut stream: TcpStream, req: &str) {
     let path = req
         .lines()
         .next()
@@ -242,10 +351,9 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream, req: &str) 
     let _ = timeout(WRITE_TIMEOUT, write_http_json(&mut stream, code, &payload)).await;
 }
 
-async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: PrefixedStream) {
+async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
     let mut target_info: Option<(String, watch::Receiver<bool>, String)> = None;
     let mut cfg = WebSocketConfig::default();
-    // tokio-tungstenite 默认不启用 permessage-deflate，避免对已压缩 JPEG/WebP 帧做无效二次压缩膨胀。
     cfg.max_message_size = Some(16 << 20);
     cfg.max_frame_size = Some(16 << 20);
     let accept = tokio_tungstenite::accept_hdr_async_with_config(
@@ -456,7 +564,6 @@ async fn prepare_client_ws_msg(
                     web.notify_agent_pointer(owner_id, tid, x, y, action);
                 }
             }
-            // 一律重序列化校验/改写后的 JSON 对象，杜绝原始文本解析器差异绕过。
             Ok(Message::Text(val.to_string().into()))
         }
         Message::Binary(_) => Err(cdp_error_response(
@@ -469,7 +576,7 @@ async fn prepare_client_ws_msg(
     }
 }
 
-async fn handle_conn(proxy: Arc<WebCdpProxy>, mut stream: TcpStream) {
+async fn handle_conn(proxy: Arc<ProxyInner>, mut stream: TcpStream) {
     let Ok((raw, end)) = read_http_head(&mut stream, MAX_HTTP_REQ_BYTES, HTTP_READ_TIMEOUT).await
     else {
         return;

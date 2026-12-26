@@ -268,10 +268,8 @@ pub(crate) async fn apply(
         browser_mcp_changed,
     } = state.settings.update(patch).await?;
     sync_sessions(&state.sessions, &settings).await;
-    if !settings.browser_mcp_enabled
-        && let Some(proxy) = &state.web_proxy
-    {
-        proxy.revoke_all();
+    if let Some(proxy) = &state.web_proxy {
+        proxy.set_enabled(settings.browser_mcp_enabled);
     }
     if renamed
         && !*state.shutdown_rx.borrow()
