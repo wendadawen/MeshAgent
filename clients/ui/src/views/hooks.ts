@@ -8,7 +8,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
 import { useMountedRef, useSlotGuard, type SlotGuard } from "../components/asyncHooks";
@@ -18,6 +17,7 @@ import { currentHubEpoch, isHubEpoch } from "../state/connection";
 import { reportError } from "../state/errors";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { useMesh } from "../state/store";
+export { useDragSize, type DragSizeOptions } from "./hooksDrag";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
@@ -84,6 +84,7 @@ export function useHubActionLock<K extends string = string>(
     () => () => {
       seqRef.current += 1;
       busyKeyRef.current = null;
+      setBusyKey(null);
     },
     [],
   );
@@ -179,16 +180,17 @@ function getSharedClock(ms: number): SharedClock {
 
 const noopSubscribe = () => () => undefined;
 
-/** 共享单例时钟：相同刷新周期复用定时器，后台隐藏自动暂停，回前台即时追平；`ms = null` 时冻结在最近时刻。 */
+/** 共享单例时钟：相同刷新周期复用定时器，后台隐藏自动暂停，回前台即时追平；`ms = null` 或非有限正数时冻结在最近时刻。 */
 export function useNow(ms: number | null): number {
+  const validMs = ms !== null && Number.isFinite(ms) && ms > 0 ? ms : null;
   const lastNow = useRef(Date.now());
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      if (ms === null || ms <= 0) return noopSubscribe();
-      const clock = getSharedClock(ms);
+      if (validMs === null) return noopSubscribe();
+      const clock = getSharedClock(validMs);
       if (clock.listeners.size === 0) clock.now = Date.now();
       clock.listeners.add(onStoreChange);
-      startClockTimer(ms, clock);
+      startClockTimer(validMs, clock);
       if (!clocksVisListening && typeof document !== "undefined") {
         document.addEventListener("visibilitychange", onClocksVisibilityChange);
         clocksVisListening = true;
@@ -197,7 +199,7 @@ export function useNow(ms: number | null): number {
         clock.listeners.delete(onStoreChange);
         if (clock.listeners.size === 0) {
           stopClockTimer(clock);
-          clocks.delete(ms);
+          clocks.delete(validMs);
           if (clocks.size === 0 && clocksVisListening && typeof document !== "undefined") {
             document.removeEventListener("visibilitychange", onClocksVisibilityChange);
             clocksVisListening = false;
@@ -205,13 +207,13 @@ export function useNow(ms: number | null): number {
         }
       };
     },
-    [ms],
+    [validMs],
   );
   // 渲染期快照保持纯只读，不向模块级 clocks 写入条目，避免并发中断渲染或 SSR 泄漏空时钟。
   const getSnapshot = useCallback(() => {
-    if (ms === null || ms <= 0) return lastNow.current;
-    return clocks.get(ms)?.now ?? lastNow.current;
-  }, [ms]);
+    if (validMs === null) return lastNow.current;
+    return clocks.get(validMs)?.now ?? lastNow.current;
+  }, [validMs]);
   const now = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   lastNow.current = now;
   return now;
@@ -266,7 +268,14 @@ export function useScheduledText(
 export function useConfirmAction(timeoutMs = 4000) {
   const [armed, setArmed] = useState<string | null>(null);
   const timerRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = 0;
+      setArmed(null);
+    },
+    [],
+  );
 
   const disarm = useCallback(() => {
     window.clearTimeout(timerRef.current);
@@ -278,7 +287,11 @@ export function useConfirmAction(timeoutMs = 4000) {
     (key: string, action: () => void | Promise<unknown>) => {
       if (armed === key) {
         disarm();
-        void action();
+        try {
+          void Promise.resolve(action()).catch(reportError);
+        } catch (err) {
+          reportError(err);
+        }
         return;
       }
       setArmed(key);
@@ -502,91 +515,4 @@ export function useSmoothText(target: string, live: boolean): string {
   return live && shown < target.length
     ? target.slice(0, avoidSplitSurrogate(target, shown))
     : target;
-}
-
-/** 按下拖动条后跟随指针计算新尺寸（拖动期间直改 CSS 变量避免高频写 localStorage 与整树重绘，松手一次落盘）。 */
-export function useDragSize(opts: {
-  axis: "x" | "y";
-  get: () => number;
-  apply: (value: number) => void;
-  /** 可选：松手时以最终值落盘持久化。 */
-  commit?: (value: number) => void;
-  /** 指针位移转换为尺寸增量的方向：1 同向，-1 反向。 */
-  sign: 1 | -1;
-}) {
-  const stopRef = useRef<(() => void) | null>(null);
-  const releaseRafRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      const owned = stopRef.current !== null || releaseRafRef.current !== null;
-      if (releaseRafRef.current !== null) {
-        window.cancelAnimationFrame(releaseRafRef.current);
-        releaseRafRef.current = null;
-      }
-      stopRef.current?.();
-      if (owned) delete document.body.dataset.dragging;
-    },
-    [],
-  );
-
-  return (event: ReactPointerEvent) => {
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    event.preventDefault();
-    if (releaseRafRef.current !== null) {
-      window.cancelAnimationFrame(releaseRafRef.current);
-      releaseRafRef.current = null;
-    }
-    stopRef.current?.();
-    const target = event.currentTarget instanceof Element ? event.currentTarget : null;
-    const pointerId = event.pointerId;
-    try {
-      target?.setPointerCapture?.(pointerId);
-    } catch {
-      // 忽略虚拟/不支持 capture 的指针
-    }
-    const start = opts.axis === "x" ? event.clientX : event.clientY;
-    const base = opts.get();
-    let latest = base;
-    let moved = false;
-    const onMove = (e: PointerEvent) => {
-      if (e.pointerId !== pointerId) return;
-      const pos = opts.axis === "x" ? e.clientX : e.clientY;
-      latest = base + opts.sign * (pos - start);
-      moved = true;
-      opts.apply(latest);
-    };
-    const cleanup = (deferClearDragging: boolean) => {
-      document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
-      document.removeEventListener("pointercancel", onUp);
-      window.removeEventListener("blur", onBlur);
-      try {
-        target?.releasePointerCapture?.(pointerId);
-      } catch {
-        // 忽略已释放的指针
-      }
-      stopRef.current = null;
-      if (moved) opts.commit?.(latest);
-      if (deferClearDragging) {
-        // 延后一帧移除 data-dragging，让同步落盘的 :root CSS 变量先生效再恢复过渡动画。
-        releaseRafRef.current = window.requestAnimationFrame(() => {
-          releaseRafRef.current = null;
-          delete document.body.dataset.dragging;
-        });
-      } else {
-        delete document.body.dataset.dragging;
-      }
-    };
-    const onUp = (e: PointerEvent) => {
-      if (e.pointerId !== pointerId) return;
-      cleanup(true);
-    };
-    const onBlur = () => cleanup(true);
-    stopRef.current = () => cleanup(false);
-    document.body.dataset.dragging = opts.axis;
-    document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
-    document.addEventListener("pointercancel", onUp);
-    window.addEventListener("blur", onBlur);
-  };
 }
