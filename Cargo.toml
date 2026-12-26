@@ -40,7 +40,7 @@ repository = "https://github.com/wendadawen/MeshAgent"
 
 # 全仓唯一的对外发版版本号真源（发版只需改这一行）
 [workspace.metadata.meshagent]
-version = "0.8.53"
+version = "0.8.54"
 
 # 全仓库禁止使用 unsafe 代码
 [workspace.lints.rust]
