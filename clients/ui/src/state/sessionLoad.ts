@@ -5,12 +5,14 @@ import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
-import { setQueueHeld } from "./queueMeta";
+import { consumePendingSend, hasPendingSends } from "./pendingSends";
+import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
-import { pendingStreamWatchPromise } from "./streamWatch";
+import { isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
 import {
   captureHydrationGen,
+  hasUnwatchedBodyGapRisk,
   invalidateSessionHydration,
   isHydrationCurrent,
   pruneTimelines,
@@ -56,6 +58,8 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   if (!s0.hubId || s0.timelines[sessionId]?.loaded || loadingBuffers.has(sessionId)) return;
   const targetHubId = s0.hubId;
   const targetSess = s0.sessions.find((x) => x.id === sessionId);
+  const existedAtStart = Boolean(targetSess);
+  const prevLastSeq = s0.timelines[sessionId]?.lastSeq ?? 0;
   if (!s0.timelines[sessionId] && targetSess?.status !== "waiting_approval") {
     // 切换至尚未加载的会话时异步水合离线快照，绑定 (hubId, sessionId) 水合代际防过期回包覆写。
     const hydrationToken = captureHydrationGen(targetHubId, sessionId);
@@ -111,6 +115,8 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
     if (buffer.stale) {
       if (staleAttempt < MAX_STALE_RETRIES) {
         shouldRetryStale = true;
+      } else if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
+        clearSessionLoadError(sessionId);
       } else {
         setSessionLoadError(sessionId, "会话状态已变更，请重试加载");
       }
@@ -119,93 +125,135 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
       const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
       const detailSeq = Math.max(base.lastSeq, detail.stats?.as_of_seq ?? 0);
       const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);
-      const folded = foldEvents(
-        buffer.events.filter((e) => e.event.type !== "collab_turn_updated"),
-        reconciled,
-      );
-      // 加载期间的实时 session_updated / context_updated / queue_updated 已由 store.ts::ingest 写入，
-      // 仅在不存在更新事件时用 detail 快照补齐，避免重复维护两套合并逻辑产生分叉。
-      const hasNewer = (type: EventEnvelope["event"]["type"]) =>
-        buffer.events.some((e) => e.event.type === type && (e.seq === 0 || e.seq > detailSeq));
-      const hasLiveSession = hasNewer("session_updated") || hasNewer("context_updated");
-      const hasLiveQueue = hasNewer("queue_updated");
-      const timeline: Timeline = {
-        ...folded,
-        loaded: true,
-        hasMore: detail.has_more,
-        loadingMore: false,
-        loadEarlierFailed: false,
-      };
-      // 线上历史已就位：先作废该会话未结算的旧离线水合，并在 setState 外统计页体积避免 updater 副作用。
-      invalidateSessionHydration(targetHubId, sessionId);
-      trackPage(sessionId, detail.events, true);
-      trackPage(
-        sessionId,
-        buffer.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq > detailSeq),
-      );
-      if (!hasLiveQueue) {
-        setQueueHeld(sessionId, Boolean(detail.queue_held && detail.queue.length > 0), detailSeq);
-      }
-      useMesh.setState((s) => {
-        const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);
-        const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
-        const sessions =
-          !hasLiveSession && s.sessions.some((x) => x.id === detail.session.id)
-            ? s.sessions.map((x) => {
-                if (x.id !== detail.session.id || detail.session.updated_at < x.updated_at) {
-                  return x;
-                }
-                // mark_session_read 不改 updated_at；并发 get_session 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
-                const keepRead = detail.session.updated_at === x.updated_at && !x.unread;
-                return keepRead && detail.session.unread
-                  ? { ...detail.session, unread: false }
-                  : detail.session;
-              })
-            : s.sessions;
-        const queues = hasLiveQueue ? s.queues : { ...s.queues, [sessionId]: detail.queue };
-        if (detail.session.parent_id || detail.collab === undefined) {
+      const liveBufferEvents = buffer.events.filter((e) => e.event.type !== "collab_turn_updated");
+      const freshBufferEvents = liveBufferEvents.filter((e) => e.seq > base.lastSeq);
+      const hasUnwatchedGap =
+        !isSessionStreamWatched(sessionId) &&
+        hasUnwatchedBodyGapRisk(reconciled, freshBufferEvents);
+      // 以 loaded=true 折叠缓冲事件，确保无匹配开回合的 turn_finished 能触发脏态重拉而非静默丢回合。
+      const folded = foldEvents(liveBufferEvents, { ...reconciled, loaded: true });
+      if (hasUnwatchedGap || !folded.loaded) {
+        if (staleAttempt < MAX_STALE_RETRIES) {
+          shouldRetryStale = true;
+        } else if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
+          clearSessionLoadError(sessionId);
+        } else {
+          setSessionLoadError(sessionId, "会话状态已变更，请重试加载");
+        }
+      } else {
+        // 加载期间的实时 session_updated / context_updated / queue_updated 已由 store.ts::ingest 写入，
+        // 仅在不存在更新事件时用 detail 快照补齐，避免重复维护两套合并逻辑产生分叉。
+        const hasNewer = (type: EventEnvelope["event"]["type"]) =>
+          buffer.events.some((e) => e.event.type === type && (e.seq === 0 || e.seq > detailSeq));
+        const hasLiveSession = buffer.events.some(
+          (e) =>
+            (e.event.type === "session_updated" &&
+              (e.seq === 0 ||
+                e.seq > base.lastSeq ||
+                e.event.session.updated_at >= detail.session.updated_at)) ||
+            (e.event.type === "context_updated" && (e.seq === 0 || e.seq > detailSeq)),
+        );
+        const hasLiveQueue = hasNewer("queue_updated");
+        const detailQueueSeq = Math.max(detailSeq, 0);
+        const isQueueSnapshotFresh =
+          !hasLiveQueue &&
+          (detailQueueSeq > 0
+            ? isFreshQueueSeq(sessionId, detailQueueSeq)
+            : getQueueSeq(sessionId) === 0);
+        const timeline: Timeline = {
+          ...folded,
+          loaded: true,
+          hasMore: detail.has_more,
+          loadingMore: false,
+          loadEarlierFailed: false,
+        };
+        // 线上历史已就位：先作废该会话未结算的旧离线水合，并在 setState 外统计页体积避免 updater 副作用。
+        invalidateSessionHydration(targetHubId, sessionId);
+        trackPage(sessionId, detail.events, true);
+        trackPage(
+          sessionId,
+          liveBufferEvents.filter((e) => e.seq > detailSeq),
+        );
+        if (isQueueSnapshotFresh) {
+          setQueueHeld(
+            sessionId,
+            Boolean(detail.queue_held && detail.queue.length > 0),
+            detailQueueSeq,
+          );
+        }
+        useMesh.setState((s) => {
+          const merged = pruneTimelines({ ...s.timelines, [sessionId]: timeline }, s.activeId);
+          const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
+          const sessions =
+            !hasLiveSession && s.sessions.some((x) => x.id === detail.session.id)
+              ? s.sessions.map((x) => {
+                  if (x.id !== detail.session.id || detail.session.updated_at < x.updated_at) {
+                    return x;
+                  }
+                  // mark_session_read 不改 updated_at；并发 get_session 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
+                  const keepRead = detail.session.updated_at === x.updated_at && !x.unread;
+                  return keepRead && detail.session.unread
+                    ? { ...detail.session, unread: false }
+                    : detail.session;
+                })
+              : s.sessions;
+          const queues = isQueueSnapshotFresh
+            ? { ...s.queues, [sessionId]: detail.queue }
+            : s.queues;
+          if (detail.session.parent_id) {
+            return {
+              sessions,
+              timelines: merged,
+              sessionLoadErrors: restErrors,
+              queues,
+            };
+          }
+          const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
+          const snap = commitCollabSnapshot(
+            s.hubId,
+            s.collabs[sessionId],
+            detail.collab ?? [],
+            s.collabTurnEvents,
+          );
+          let next = {
+            collabs: { ...s.collabs, [sessionId]: snap.collab },
+            collabDirty: restDirty,
+            collabTurnEvents: snap.collabTurnEvents,
+          };
+          for (const env of buffer.events) {
+            if (env.event.type === "collab_turn_updated") {
+              next = applyCollabTurnUpdated(
+                { hubId: s.hubId, sessions, ...next },
+                env.session_id,
+                env.event.turn,
+              );
+            }
+          }
           return {
             sessions,
             timelines: merged,
             sessionLoadErrors: restErrors,
             queues,
+            ...next,
           };
-        }
-        const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
-        const snap = commitCollabSnapshot(
-          s.hubId,
-          s.collabs[sessionId],
-          detail.collab,
-          s.collabTurnEvents,
-        );
-        let next = {
-          collabs: { ...s.collabs, [sessionId]: snap.collab },
-          collabDirty: restDirty,
-          collabTurnEvents: snap.collabTurnEvents,
-        };
-        for (const env of buffer.events) {
-          if (env.event.type === "collab_turn_updated") {
-            next = applyCollabTurnUpdated(
-              { hubId: s.hubId, sessions, ...next },
-              env.session_id,
-              env.event.turn,
-            );
+        });
+        // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡。
+        if (hasPendingSends(sessionId)) {
+          for (const env of detail.events) {
+            if (env.event.type === "user_message" && env.seq > prevLastSeq) {
+              consumePendingSend(sessionId, env.event.text, env.event.images?.length ?? 0);
+            }
           }
         }
-        return {
-          sessions,
-          timelines: merged,
-          sessionLoadErrors: restErrors,
-          queues,
-          ...next,
-        };
-      });
-      scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
+        scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
+      }
     }
   } catch (err) {
     if (isHubEpoch(epoch) && loadingBuffers.get(sessionId) === buffer) {
       if (buffer.stale && staleAttempt < MAX_STALE_RETRIES) {
         shouldRetryStale = true;
+      } else if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
+        clearSessionLoadError(sessionId);
       } else {
         reportError(err);
         setSessionLoadError(sessionId, errorText(toError(err)) || "加载会话失败");
@@ -215,6 +263,10 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
     if (loadingBuffers.get(sessionId) === buffer) loadingBuffers.delete(sessionId);
   }
   if (shouldRetryStale && isHubEpoch(epoch)) {
+    if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
+      clearSessionLoadError(sessionId);
+      return;
+    }
     await ensureLoaded(sessionId, staleAttempt + 1);
   }
 }
@@ -269,11 +321,17 @@ export async function loadEarlier(sessionId: string) {
     const latest = useMesh.getState().timelines[sessionId];
     if (latest && latest.loaded && latest.loadingMore && latest.firstSeq === beforeSeq) {
       applied = true;
-      const next = prependOlderEvents(detail.events, detail.has_more, latest);
-      trackPage(
-        sessionId,
-        detail.events.filter((e) => e.event.type !== "collab_turn_updated" && e.seq < beforeSeq),
+      const olderEvents = detail.events.filter(
+        (e) => e.event.type !== "collab_turn_updated" && e.seq < beforeSeq,
       );
+      const foldedOlder = prependOlderEvents(detail.events, detail.has_more, latest);
+      const madeProgress =
+        olderEvents.length > 0 && (foldedOlder.firstSeq ?? beforeSeq) < beforeSeq;
+      // 空页或全重叠页时强制收敛 hasMore，防止无限向上翻页请求死循环。
+      const next =
+        detail.has_more && !madeProgress ? { ...foldedOlder, hasMore: false } : foldedOlder;
+      touchTimeline(sessionId);
+      trackPage(sessionId, olderEvents);
       useMesh.setState((s) => {
         const cur = s.timelines[sessionId];
         if (!cur || !cur.loaded || !cur.loadingMore || cur.firstSeq !== beforeSeq) return s;

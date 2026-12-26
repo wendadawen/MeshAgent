@@ -88,18 +88,25 @@ export function hasStreamBodyEvent(events: readonly EventEnvelope[]): boolean {
 }
 
 /**
- * 未获确认的会话收到回合结束且同批未携带任何正文/工具流时，说明服务端按 StreamFilter 跳过了正文：
- * 严禁折叠进已加载时间线，必须清空待折叠缓冲并标旧待权威重拉。
+ * 未获确认的会话收到回合结束且该回合未携带任何正文/工具流时，说明服务端按 StreamFilter 跳过了正文：
+ * 按回合分段检查，避免同批混杂旧回合正文与新回合被过滤结束时早退漏标 stale。
  */
 export function shouldMarkUnwatchedStale(
   sessionId: string,
   events: readonly EventEnvelope[],
 ): boolean {
   if (isSessionStreamWatched(sessionId)) return false;
-  let sawTurnFinished = false;
+  let sawBodyInTurn = false;
   for (const env of events) {
-    if (isStreamBodyEventType(env.event.type)) return false;
-    if (env.event.type === "turn_finished") sawTurnFinished = true;
+    const type = env.event.type;
+    if (isStreamBodyEventType(type)) {
+      sawBodyInTurn = true;
+    } else if (type === "turn_started") {
+      sawBodyInTurn = false;
+    } else if (type === "turn_finished") {
+      if (!sawBodyInTurn) return true;
+      sawBodyInTurn = false;
+    }
   }
-  return sawTurnFinished;
+  return false;
 }

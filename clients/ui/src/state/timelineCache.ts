@@ -20,13 +20,17 @@ interface Usage {
 }
 const recent = new Map<string, Usage>();
 
+const MAX_HYDRATION_GENS = 256;
 /** 按 (hubId, sessionId) 维护离线水合代际号：线上加载、waiting_approval 清空、重连重置或删会话时递增作废旧回调。 */
 const hydrationGens = new Map<string, number>();
 let globalHydrationGen = 0;
+let hydrationSeq = 0;
+let hydrationEvictedUpTo = 0;
 
 interface HydrationToken {
   global: number;
   session: number;
+  capturedAt: number;
 }
 
 const hydrationKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
@@ -35,6 +39,7 @@ export function captureHydrationGen(hubId: string, sessionId: string): Hydration
   return {
     global: globalHydrationGen,
     session: hydrationGens.get(hydrationKey(hubId, sessionId)) ?? 0,
+    capturedAt: hydrationSeq,
   };
 }
 
@@ -43,21 +48,31 @@ export function isHydrationCurrent(
   sessionId: string,
   token: HydrationToken,
 ): boolean {
-  return (
-    globalHydrationGen === token.global &&
-    (hydrationGens.get(hydrationKey(hubId, sessionId)) ?? 0) === token.session
-  );
+  if (globalHydrationGen !== token.global) return false;
+  const current = hydrationGens.get(hydrationKey(hubId, sessionId)) ?? 0;
+  if (current !== token.session) return false;
+  // 若该会话失效记录已因超出上限被淘汰，则早于淘汰水位的零代际令牌一律视为过期。
+  if (current === 0 && token.capturedAt < hydrationEvictedUpTo) return false;
+  return true;
 }
 
 export function invalidateSessionHydration(hubId: string | null, sessionId: string) {
   if (!hubId) return;
   const key = hydrationKey(hubId, sessionId);
-  hydrationGens.set(key, (hydrationGens.get(key) ?? 0) + 1);
+  hydrationGens.delete(key);
+  hydrationGens.set(key, (hydrationSeq += 1));
+  while (hydrationGens.size > MAX_HYDRATION_GENS) {
+    const oldest = hydrationGens.entries().next().value;
+    if (!oldest) break;
+    hydrationGens.delete(oldest[0]);
+    if (oldest[1] > hydrationEvictedUpTo) hydrationEvictedUpTo = oldest[1];
+  }
 }
 
 export function invalidateAllHydrations() {
   globalHydrationGen += 1;
   hydrationGens.clear();
+  hydrationEvictedUpTo = 0;
 }
 
 /** 保守估算字符串与事件对象开销；不重新序列化图片或扫描历史。 */
@@ -151,9 +166,22 @@ export function trackPage(id: string, events: EventEnvelope[], reset = false) {
 
 /** 任何路径切换活跃会话（包括通知）时都按访问顺序淘汰，活跃会话始终保留。 */
 export function pruneTimelines(timelines: Timelines, activeId: string | null): Timelines {
+  const keys = Object.keys(timelines);
+  let totalKeys = keys.length;
   // 先清掉已不在 timelines 中的幽灵计数条目，避免按虚高体积误删正常会话。
   for (const id of recent.keys()) {
     if (!(id in timelines)) recent.delete(id);
+  }
+  let next = timelines;
+  // 优先淘汰未登记在 recent 中的离线水合条目，防止缓存总数无限突破 MAX_CACHED。
+  if (totalKeys > MAX_CACHED) {
+    for (const id of keys) {
+      if (totalKeys <= MAX_CACHED) break;
+      if (id === activeId || recent.has(id)) continue;
+      if (next === timelines) next = { ...timelines };
+      delete next[id];
+      totalKeys -= 1;
+    }
   }
   let count = 0,
     bytes = 0;
@@ -161,15 +189,15 @@ export function pruneTimelines(timelines: Timelines, activeId: string | null): T
     count += item.count + item.pending.length;
     bytes += item.bytes + item.pendingBytes;
   }
-  let next = timelines;
   for (const [id, item] of recent) {
-    if (recent.size <= MAX_CACHED && count <= MAX_EVENTS && bytes <= MAX_BYTES) break;
+    if (totalKeys <= MAX_CACHED && count <= MAX_EVENTS && bytes <= MAX_BYTES) break;
     if (id === activeId) continue;
     count -= item.count + item.pending.length;
     bytes -= item.bytes + item.pendingBytes;
     recent.delete(id);
     if (next === timelines) next = { ...timelines };
     delete next[id];
+    totalKeys -= 1;
   }
   return next;
 }
@@ -186,7 +214,7 @@ export function hasPendingStreamBody(id: string): boolean {
  * - 收到未经历完整正文流的 turn_finished / user_steered；
  * - 收到属于进行中回合的 approval_requested / question_requested（无正文流且非后台首段纯控制）。
  */
-function hasUnwatchedBodyGapRisk(
+export function hasUnwatchedBodyGapRisk(
   tl: Timeline,
   events: readonly EventEnvelope[],
   allowInitialTurnControl = false,
