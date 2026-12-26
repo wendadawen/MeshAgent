@@ -90,13 +90,118 @@ fn macos_executable_candidates_never_trust_spoofable_ps_comm() {
     assert!(
         !candidates
             .iter()
-            .any(|p| p == Path::new("/tmp/fake/mesh-server")),
+            .any(|c| c.path == Path::new("/tmp/fake/mesh-server")),
         "不应信任可伪造的 argv[0] / ps -o comm=: {candidates:?}"
     );
     assert!(
-        candidates.iter().any(|p| p == Path::new("/bin/sleep")),
+        candidates.iter().any(|c| c.path == Path::new("/bin/sleep")),
         "lsof 应返回真实映像路径 /bin/sleep: {candidates:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_expected_bin_never_falls_back_to_filename_match() {
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(!name.is_empty());
+    // 不传 expected_bin 时允许按文件名匹配自身。
+    assert!(super::process_matches_server(
+        std::process::id(),
+        None,
+        name
+    ));
+    // 显式传入不存在的 expected_bin 时必须严格返回 false，禁止回退文件名匹配。
+    assert!(!super::process_matches_server(
+        std::process::id(),
+        Some(Path::new("/nonexistent/dir/mesh-server")),
+        name
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_lsof_entry_matches_inode_after_directory_rename() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let app_dir = root.path().join("OldApp.app");
+    std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+    let bin = app_dir.join("sleep-copy");
+    std::fs::copy("/bin/sleep", &bin).map_err(|e| e.to_string())?;
+    // Apple Silicon 要求被复制的 Mach-O 具备合法签名，否则会被 AMFI 立即 SIGKILL。
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["-f", "-s", "-"])
+        .arg(&bin)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !signed.status.success() {
+        return Err(format!("codesign 失败: {}", signed.status));
+    }
+    let canon = std::fs::canonicalize(&bin).map_err(|e| e.to_string())?;
+    let expected_id = super::file_id_of_path(&canon).ok_or("缺少预期 file_id")?;
+
+    let mut child = std::process::Command::new(&canon)
+        .arg("30")
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    // 等待内核完成 exec 与签名核验（确认进程已映射目标 inode）后再模拟目录交换。
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < ready_deadline {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("测试子进程提前退出: {status}"));
+        }
+        if super::process_matches_target(pid, &canon, Some(expected_id)) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        super::process_matches_target(pid, &canon, Some(expected_id)),
+        "目录交换前应已映射目标 inode"
+    );
+
+    // 模拟 macOS 更新时整体目录交换为 .old，并放回另一副本。
+    let old_dir = root.path().join("OldApp.app.old");
+    std::fs::rename(&app_dir, &old_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+    std::fs::copy("/bin/sleep", &bin).map_err(|e| e.to_string())?;
+
+    let matched = super::process_matches_target(pid, &canon, Some(expected_id));
+    let mismatched_id = super::file_id_of_path(&bin);
+    let killed = child.kill();
+    let _ = child.wait();
+    let _ = killed;
+
+    assert!(matched, "目录交换后应仍凭 inode 识别旧版运行进程");
+    assert_ne!(Some(expected_id), mismatched_id, "新副本应有不同 inode");
+    Ok(())
+}
+
+#[test]
+fn parses_lsof_dev_inode_and_path_in_any_order() {
+    let sample = "p99\nftxt\ni424242\nD0x100000f\nn/Applications/MeshAgent.app.old/Contents/MacOS/mesh-server\nftxt\ni11\nD0x2\nn/usr/lib/dyld\n";
+    let entry = super::parse_lsof_txt_entry(sample);
+    assert!(entry.is_some());
+    if let Some(entry) = entry {
+        assert_eq!(
+            entry.path,
+            PathBuf::from("/Applications/MeshAgent.app.old/Contents/MacOS/mesh-server")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            entry.file_id,
+            Some(super::FileId {
+                dev: 0x100000f,
+                ino: 424242,
+            })
+        );
+    }
 }
 
 #[test]

@@ -48,6 +48,12 @@ fn is_update_cache_file_name(name: &str) -> bool {
     name.starts_with("mesh-update-") && name.ends_with(".bin")
 }
 
+/// 匹配 `tempfile::NamedTempFile` 崩溃遗留的 `.tmpXXXXXX` 孤儿临时文件。
+fn is_orphan_temp_file_name(name: &str) -> bool {
+    name.strip_prefix(".tmp")
+        .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// 将更新包字节原子写入缓存目录并记录 SHA-256 摘要，返回落盘句柄（防御性拒绝空切片）。
 pub(crate) fn write_update_cache(
     cache_dir: &Path,
@@ -142,7 +148,7 @@ fn cleanup_stale_files_in_dir(dir: &Path, keep_path: Option<&Path>, cutoff: Syst
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !is_update_cache_file_name(name) {
+        if !is_update_cache_file_name(name) && !is_orphan_temp_file_name(name) {
             continue;
         }
         let path = entry.path();
@@ -156,7 +162,8 @@ fn cleanup_stale_files_in_dir(dir: &Path, keep_path: Option<&Path>, cutoff: Syst
         if !meta.file_type().is_file() {
             continue;
         }
-        if meta.modified().is_ok_and(|mtime| mtime <= cutoff) {
+        // 严格小于 cutoff，避免粗粒度文件系统时间戳相等时误删刚写入的新鲜缓存。
+        if meta.modified().is_ok_and(|mtime| mtime < cutoff) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -333,12 +340,22 @@ mod tests {
             let _ = (outside_dir, link_dir.0);
         }
 
-        // 新于 cutoff 的文件不得被误删。
+        // 新于 cutoff 或时间戳恰好等于 cutoff 的文件不得被误删。
         let fresh = dir.path().join("mesh-update-0.9.0.bin");
         std::fs::write(&fresh, b"fresh")?;
+        let orphan_tmp = dir.path().join(".tmpAb12Cd");
+        std::fs::write(&orphan_tmp, b"partial")?;
         let past_cutoff = SystemTime::UNIX_EPOCH;
         cleanup_stale_files_in_dir(dir.path(), None, past_cutoff);
         assert!(fresh.exists(), "启动后新写入缓存不得被误删");
+        assert!(orphan_tmp.exists(), "启动后新创建的临时文件不得被误删");
+
+        let exact_mtime = std::fs::metadata(&fresh)?.modified()?;
+        cleanup_stale_files_in_dir(dir.path(), None, exact_mtime);
+        assert!(fresh.exists(), "mtime == cutoff 的新鲜缓存不得被误删");
+
+        cleanup_stale_files_in_dir(dir.path(), None, cutoff);
+        assert!(!orphan_tmp.exists(), "过期 .tmpXXXXXX 孤儿临时文件应被清理");
         Ok(())
     }
 

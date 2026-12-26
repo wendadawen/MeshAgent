@@ -117,11 +117,17 @@ async fn verify_external_hub(mut cmd: ProcessCommand, dir: &Path) -> Result<(), 
         .spawn()
         .map_err(|err| format!("无法拉起测试用外部 Hub: {err}"))?;
 
-    // 故意传入不存在的 server_bin：若桌面端试图重复拉起新进程，start() 会立刻报错。
-    let observer = LocalHub::with_options(LocalHubOptions {
+    // 显式指定不存在的 server_bin 时严禁回退按裸文件名误认外部进程（V50-463 / V50-920）。
+    let strict_observer = LocalHub::with_options(LocalHubOptions {
         data_dir: Some(dir.to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(dir.join("must-not-spawn-mesh-server")),
+        ..Default::default()
+    });
+    let observer = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.to_path_buf()),
+        bind_addr: Some("127.0.0.1:0".into()),
+        server_bin: None,
         ..Default::default()
     });
 
@@ -133,6 +139,7 @@ async fn verify_external_hub(mut cmd: ProcessCommand, dir: &Path) -> Result<(), 
         }
         poll.tick().await;
     }
+    assert!(!strict_observer.status().await.running);
     assert!(observer.status().await.pairing_code.is_some());
     let pid_before = read_discovery_pid(dir)?;
     assert_eq!(Some(pid_before), external.id().map(u64::from));

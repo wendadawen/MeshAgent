@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -45,11 +45,20 @@ pub struct LocalHubOptions {
     pub port_release_timeout: Option<Duration>,
 }
 
+/// 已预核验的复用态内嵌 Hub 目标（Unix 附带 inode 标识以兼容 macOS `.app` 整体目录交换）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedReused {
+    pid: u32,
+    expected_canon: PathBuf,
+    #[cfg(unix)]
+    file_id: Option<stop::FileId>,
+}
+
 /// 更新安装前预解析出的内嵌 Hub 停服计划（避免磁盘覆盖安装包后再反查可执行路径失败）。
 #[derive(Debug, Default)]
 pub struct EmbeddedStopPlan {
     target: String,
-    verified_reused: Option<(u32, PathBuf)>,
+    verified_reused: Option<VerifiedReused>,
 }
 
 /// 停止内嵌 Hub 失败时的结构化错误，保留是否已经实际停止过运行中 Hub。
@@ -82,6 +91,7 @@ pub struct LocalHub {
     options: LocalHubOptions,
     start_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
+    last_managed_pid: AtomicU32,
     update_gate_count: AtomicUsize,
     update_committed: AtomicBool,
 }
@@ -120,6 +130,7 @@ impl LocalHub {
             options,
             start_lock: tokio::sync::Mutex::new(()),
             child: Mutex::new(None),
+            last_managed_pid: AtomicU32::new(0),
             update_gate_count: AtomicUsize::new(0),
             update_committed: AtomicBool::new(false),
         }
@@ -134,6 +145,14 @@ impl LocalHub {
     fn is_updating(&self) -> bool {
         self.update_committed.load(Ordering::Acquire)
             || self.update_gate_count.load(Ordering::Acquire) > 0
+    }
+
+    async fn check_updating_abort(&self) -> Result<(), String> {
+        if self.is_updating() {
+            self.stop_managed_async().await;
+            return Err("正在安装更新，暂不启动同机 Hub".into());
+        }
+        Ok(())
     }
 
     pub async fn status(&self) -> LocalHubStatus {
@@ -175,50 +194,49 @@ impl LocalHub {
         let dir = self.data_dir()?;
         reject_symlink_data_dir(&dir)?;
         if self.is_ready(&dir).await {
+            self.check_updating_abort().await?;
             return Ok(());
         }
         ensure_private_data_dir(&dir)?;
 
-        // 若上次拉起的 Hub 已退出或正在收尾退出（如刚收到 StopHub），记录其 PID 以便后续校验端口释放。
+        // 若上次拉起的 Hub 已退出（包括已被 status() 回收）或正在收尾退出，保留其 PID 以校验端口释放。
         let mut poll = tokio::time::interval(POLL_STEP);
-        let mut stopped_managed_pid = None;
-        let tracked_pid = self.peek_managed_pid();
+        let tracked_pid = self.peek_managed_pid().or_else(|| self.last_managed_pid());
+        let mut stopped_managed_pid = self.last_managed_pid();
         if self.reap_exited()?.is_some() {
-            stopped_managed_pid = tracked_pid;
+            stopped_managed_pid = self.last_managed_pid().or(tracked_pid);
         }
         if !self.need_spawn()? {
             let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
             while tokio::time::Instant::now() < wait_exit_until {
-                if self.is_updating() {
-                    self.stop_managed_async().await;
-                    return Err("正在安装更新，暂不启动同机 Hub".into());
-                }
+                self.check_updating_abort().await?;
                 if self.reap_exited()?.is_some() || self.peek_managed_pid().is_none() {
-                    stopped_managed_pid = tracked_pid;
+                    stopped_managed_pid = self.last_managed_pid().or(tracked_pid);
                     break;
                 }
                 if self.is_ready(&dir).await {
-                    if self.is_updating() {
-                        self.stop_managed_async().await;
-                        return Err("正在安装更新，暂不启动同机 Hub".into());
-                    }
+                    self.check_updating_abort().await?;
                     return Ok(());
                 }
                 poll.tick().await;
             }
             if !self.need_spawn()? {
-                if self.is_updating() {
-                    self.stop_managed_async().await;
-                    return Err("正在安装更新，暂不启动同机 Hub".into());
-                }
+                self.check_updating_abort().await?;
                 if self.is_ready(&dir).await {
-                    if self.is_updating() {
-                        self.stop_managed_async().await;
-                        return Err("正在安装更新，暂不启动同机 Hub".into());
-                    }
+                    self.check_updating_abort().await?;
                     return Ok(());
                 }
-                stopped_managed_pid = self.peek_managed_pid().or(tracked_pid);
+                // server.json 瞬时损坏时托管子进程可能仍健康存活，禁止强杀并重建。
+                if matches!(
+                    proc::read_server_state(&dir).await,
+                    proc::ServerRead::Corrupt
+                ) {
+                    return Err("同机 Hub 发现文件损坏，托管进程仍在运行，已跳过强杀".into());
+                }
+                stopped_managed_pid = self
+                    .peek_managed_pid()
+                    .or_else(|| self.last_managed_pid())
+                    .or(tracked_pid);
                 self.stop_managed_async().await;
             }
         }
@@ -228,6 +246,9 @@ impl LocalHub {
             // 仅确认旧进程已完全退出且服务不可达时，才清理陈旧的 server.json；
             // 若等待期间外部 Hub 已就绪，则直接复用，不再重复拉起。
             if self.is_ready(&dir).await {
+                if self.is_updating() {
+                    return Err("正在安装更新，暂不启动同机 Hub".into());
+                }
                 return Ok(());
             }
             if self.is_updating() {
@@ -270,16 +291,14 @@ impl LocalHub {
                 self.options.app_version.as_deref(),
             )?;
             expected_pid = Some(child.id());
+            self.last_managed_pid.store(0, Ordering::Release);
             *lock_child(&self.child)? = Some(child);
             tracing::info!(path = %binary.display(), "已启动同机 Hub");
         }
 
         let deadline = tokio::time::Instant::now() + READY_WAIT;
         while tokio::time::Instant::now() < deadline {
-            if self.is_updating() {
-                self.stop_managed_async().await;
-                return Err("正在安装更新，暂不启动同机 Hub".into());
-            }
+            self.check_updating_abort().await?;
             if let Some(status) = self.reap_exited()? {
                 return Err(format!("同机 Hub 启动后意外退出（{status}）"));
             }
@@ -289,10 +308,7 @@ impl LocalHub {
                 return Err("同机 Hub 启动过程中被停止".into());
             }
             if self.is_ready(&dir).await {
-                if self.is_updating() {
-                    self.stop_managed_async().await;
-                    return Err("正在安装更新，暂不启动同机 Hub".into());
-                }
+                self.check_updating_abort().await?;
                 return Ok(());
             }
             poll.tick().await;
@@ -344,7 +360,14 @@ impl LocalHub {
         let verified_reused = match (pid, embedded) {
             (Some(pid), Some(bin)) => tokio::task::spawn_blocking(move || {
                 let canon = std::fs::canonicalize(&bin).ok()?;
-                stop::process_matches_canonical(pid, &canon).then_some((pid, canon))
+                #[cfg(unix)]
+                let file_id = stop::file_id_of_path(&canon);
+                stop::process_matches_canonical(pid, &canon).then_some(VerifiedReused {
+                    pid,
+                    expected_canon: canon,
+                    #[cfg(unix)]
+                    file_id,
+                })
             })
             .await
             .ok()
@@ -391,14 +414,26 @@ impl LocalHub {
                     }
                 }
             }
-            let Some((pid, expected_canon)) = verified_reused else {
+            let Some(reused) = verified_reused else {
                 return (None, Ok(false));
             };
+            let VerifiedReused {
+                pid,
+                expected_canon,
+                #[cfg(unix)]
+                file_id,
+            } = reused;
             if skipped_pid == Some(pid) {
                 return (None, Ok(false));
             }
             tracing::info!(pid, path = %expected_canon.display(), "升级前优雅停止复用态内嵌同机 Hub");
-            match stop::terminate_pid_gracefully(pid, &expected_canon, graceful_timeout) {
+            match stop::terminate_pid_gracefully(
+                pid,
+                &expected_canon,
+                #[cfg(unix)]
+                file_id,
+                graceful_timeout,
+            ) {
                 stop::TerminateOutcome::Stopped => (None, Ok(true)),
                 stop::TerminateOutcome::AlreadyExited => (None, Ok(false)),
                 stop::TerminateOutcome::SkippedMismatch => (
@@ -462,8 +497,15 @@ impl LocalHub {
         self.child.lock().ok()?.as_ref().map(Child::id)
     }
 
+    fn last_managed_pid(&self) -> Option<u32> {
+        let pid = self.last_managed_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
+    }
+
     fn take_managed_child(&self) -> Option<Child> {
-        self.child.lock().ok().and_then(|mut guard| guard.take())
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take())?;
+        self.last_managed_pid.store(child.id(), Ordering::Release);
+        Some(child)
     }
 
     fn embedded_server_bin(&self) -> Option<PathBuf> {
@@ -485,9 +527,13 @@ impl LocalHub {
         let mut child = lock_child(&self.child)?;
         let exited = match child.as_mut() {
             Some(proc) => match proc.try_wait() {
-                Ok(Some(status)) => Some(status),
+                Ok(Some(status)) => {
+                    self.last_managed_pid.store(proc.id(), Ordering::Release);
+                    Some(status)
+                }
                 Ok(None) => None,
                 Err(_) => {
+                    self.last_managed_pid.store(proc.id(), Ordering::Release);
                     *child = None;
                     return Ok(None);
                 }

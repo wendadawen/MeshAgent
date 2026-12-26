@@ -14,6 +14,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const PORT_POLL_STEP: Duration = Duration::from_millis(50);
 /// 与 Hub 约定的首次配对码文件名（Hub 还没有任何 Link 时写入）。
 const PAIRING_FILE: &str = "pairing.code";
+const MAX_PAIRING_CODE_BYTES: u64 = 1024;
+const MAX_SERVER_JSON_BYTES: u64 = 64 * 1024;
+
+/// `server.json` 读取状态，区分「文件缺失」与「损坏/超限/非法软链」，避免误杀健康托管 Hub。
+#[derive(Debug)]
+pub(super) enum ServerRead {
+    Missing,
+    Corrupt,
+    Ready(ServerFile),
+}
 
 /// Hub 写出的服务发现文件 `server.json`（包含探活地址与必填进程号）。
 #[derive(Debug, Deserialize)]
@@ -78,19 +88,94 @@ pub(super) async fn is_ready(
     probe_tcp(&tcp_target(&meta)).await
 }
 
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "目标不是普通文件",
+        ));
+    }
+    if link_meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "文件超出大小上限",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() || open_meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "文件状态异常或超出大小上限",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "文件在打开期间被替换",
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "文件超出大小上限",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn dir_is_symlink(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 pub(super) async fn read_pairing_code(dir: &Path) -> Option<String> {
-    let text = tokio::fs::read_to_string(dir.join(PAIRING_FILE))
-        .await
-        .ok()?;
+    let dir = dir.to_path_buf();
+    let text = tokio::task::spawn_blocking(move || {
+        if dir_is_symlink(&dir) {
+            return None;
+        }
+        read_regular_file_capped(&dir.join(PAIRING_FILE), MAX_PAIRING_CODE_BYTES).ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
     let code = text.trim();
     (!code.is_empty()).then(|| code.to_owned())
 }
 
+pub(super) async fn read_server_state(dir: &Path) -> ServerRead {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if dir_is_symlink(&dir) {
+            return ServerRead::Corrupt;
+        }
+        let text = match read_regular_file_capped(&dir.join("server.json"), MAX_SERVER_JSON_BYTES) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ServerRead::Missing,
+            Err(_) => return ServerRead::Corrupt,
+        };
+        match serde_json::from_str::<ServerFile>(&text) {
+            Ok(meta) => ServerRead::Ready(meta),
+            Err(_) => ServerRead::Corrupt,
+        }
+    })
+    .await
+    .unwrap_or(ServerRead::Missing)
+}
+
 pub(super) async fn read_server(dir: &Path) -> Option<ServerFile> {
-    let text = tokio::fs::read_to_string(dir.join("server.json"))
-        .await
-        .ok()?;
-    serde_json::from_str(&text).ok()
+    match read_server_state(dir).await {
+        ServerRead::Ready(meta) => Some(meta),
+        ServerRead::Missing | ServerRead::Corrupt => None,
+    }
 }
 
 pub(super) fn locate_server() -> Result<PathBuf, String> {
@@ -140,15 +225,20 @@ pub(super) fn tcp_target(meta: &ServerFile) -> String {
 }
 
 fn websocket_host(ws_url: &str) -> Option<String> {
-    let rest = ws_url
-        .strip_prefix("ws://")
-        .or_else(|| ws_url.strip_prefix("wss://"))?;
-    let host = rest.split('/').next()?.trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
+    let url = ws_url.trim();
+    let scheme_end = url.find("://")?;
+    let scheme = &url[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
+        return None;
     }
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 fn normalize_listen_addr(listen_addr: &str) -> String {
@@ -240,6 +330,84 @@ fn server_file_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{ServerFile, normalize_listen_addr};
+
+    #[test]
+    fn websocket_host_handles_case_query_fragment_and_userinfo() {
+        assert_eq!(
+            super::websocket_host("WS://127.0.0.1:8080/ws"),
+            Some("127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            super::websocket_host("WSS://user:pass@127.0.0.1:8443?token=abc#frag"),
+            Some("127.0.0.1:8443".into())
+        );
+        assert_eq!(
+            super::websocket_host("ws://127.0.0.1:9000#onlyfrag"),
+            Some("127.0.0.1:9000".into())
+        );
+        assert_eq!(
+            super::websocket_host("ws://[::1]:9000?a=1"),
+            Some("[::1]:9000".into())
+        );
+        assert_eq!(super::websocket_host("ws://user@"), None);
+        assert_eq!(super::websocket_host("http://127.0.0.1:80"), None);
+    }
+
+    #[tokio::test]
+    async fn read_pairing_code_and_server_reject_symlinks_and_oversized_files() -> Result<(), String>
+    {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let outside = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOPSECRET").map_err(|e| e.to_string())?;
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, dir.path().join(super::PAIRING_FILE))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(super::read_pairing_code(dir.path()).await, None);
+            std::fs::remove_file(dir.path().join(super::PAIRING_FILE))
+                .map_err(|e| e.to_string())?;
+
+            std::os::unix::fs::symlink(&secret, dir.path().join("server.json"))
+                .map_err(|e| e.to_string())?;
+            assert!(matches!(
+                super::read_server_state(dir.path()).await,
+                super::ServerRead::Corrupt
+            ));
+            std::fs::remove_file(dir.path().join("server.json")).map_err(|e| e.to_string())?;
+        }
+
+        // 超大 pairing.code 与 server.json 必须拒绝读取。
+        let huge_code = "A".repeat(super::MAX_PAIRING_CODE_BYTES as usize + 10);
+        std::fs::write(dir.path().join(super::PAIRING_FILE), huge_code)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(super::read_pairing_code(dir.path()).await, None);
+
+        std::fs::write(dir.path().join(super::PAIRING_FILE), " 123456 \n")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            super::read_pairing_code(dir.path()).await,
+            Some("123456".into())
+        );
+
+        let huge_json = format!(
+            r#"{{"ws_url":"ws://127.0.0.1:1/ws","listen_addr":"127.0.0.1:1","pid":1,"pad":"{}"}}"#,
+            "x".repeat(super::MAX_SERVER_JSON_BYTES as usize + 10)
+        );
+        std::fs::write(dir.path().join("server.json"), huge_json).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            super::read_server_state(dir.path()).await,
+            super::ServerRead::Corrupt
+        ));
+
+        std::fs::write(dir.path().join("server.json"), "{broken").map_err(|e| e.to_string())?;
+        assert!(matches!(
+            super::read_server_state(dir.path()).await,
+            super::ServerRead::Corrupt
+        ));
+        Ok(())
+    }
 
     #[test]
     fn maps_wildcard_addresses_to_loopback() {

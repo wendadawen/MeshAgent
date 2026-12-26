@@ -301,7 +301,12 @@ async fn stop_embedded_rejects_mismatched_reused_plan_without_lying() -> Result<
     let pid = child.id();
     let plan = EmbeddedStopPlan {
         target: String::new(),
-        verified_reused: Some((pid, PathBuf::from("/nonexistent/moved/mesh-server"))),
+        verified_reused: Some(VerifiedReused {
+            pid,
+            expected_canon: PathBuf::from("/nonexistent/moved/mesh-server"),
+            #[cfg(unix)]
+            file_id: None,
+        }),
     };
     let res = hub.stop_embedded_with_plan(plan).await;
     let alive_after = stop::is_pid_alive(pid);
@@ -344,5 +349,101 @@ async fn status_does_not_reap_exited_child_while_start_lock_is_held() -> Result<
         .reap_exited()?
         .ok_or("status 不应吞掉已退出子进程状态")?;
     assert_eq!(reaped.code(), Some(7));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_reap_preserves_last_managed_pid_for_port_guard() -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let pid = child.id();
+    let server_json = dir.path().join("server.json");
+    std::fs::write(
+        &server_json,
+        format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{pid}}}"#),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        port_release_timeout: Some(Duration::from_millis(80)),
+        ..Default::default()
+    });
+    *lock_child(&hub.child)? = Some(child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while stop::is_pid_alive(pid) && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+
+    // status() 调用 reap_exited() 回收子进程后，仍必须保留 last_managed_pid。
+    let status = hub.status().await;
+    assert!(!status.running);
+    assert!(hub.peek_managed_pid().is_none());
+    assert_eq!(hub.last_managed_pid(), Some(pid));
+
+    // 后续 start() 仍须等待端口释放，不得删除 server.json。
+    let err = hub
+        .start()
+        .await
+        .expect_err("应因端口仍被旧托管进程占用而拒绝启动");
+    assert!(err.contains("端口"), "unexpected err: {err}");
+    assert!(server_json.exists(), "不得删除仍占用端口的 server.json");
+    drop(listener);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_does_not_kill_healthy_managed_child_when_server_json_corrupt() -> Result<(), String>
+{
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let server_json = dir.path().join("server.json");
+    std::fs::write(&server_json, "{truncated").map_err(|err| err.to_string())?;
+
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let pid = child.id();
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    *lock_child(&hub.child)? = Some(child);
+
+    let err = tokio::time::timeout(Duration::from_secs(4), hub.start())
+        .await
+        .map_err(|_| "server.json 损坏时 start() 超时")?
+        .expect_err("应拒绝强杀并返回损坏错误");
+    assert!(err.contains("损坏"), "unexpected err: {err}");
+    assert!(stop::is_pid_alive(pid), "不得强杀仍存活的托管子进程");
+    assert_eq!(hub.peek_managed_pid(), Some(pid));
+    hub.stop_managed();
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_reuse_branch_respects_update_gate_entered_during_probe() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        ..Default::default()
+    });
+    let gate = hub.enter_update_gate();
+    let err = hub.start().await.expect_err("更新闸门期间不得返回 Ok");
+    assert!(err.contains("更新"), "unexpected err: {err}");
+    drop(gate);
     Ok(())
 }
