@@ -358,6 +358,7 @@ pub(crate) struct EncryptedChannel {
     send_gate: Mutex<u64>,
     recv_gate: Mutex<RecvGateState>,
     unlock_gate: Mutex<()>,
+    inner_unlocked: AtomicBool,
     large_frames_unlocked: AtomicBool,
     poisoned_tx: watch::Sender<bool>,
 }
@@ -378,6 +379,7 @@ impl EncryptedChannel {
             send_gate: Mutex::new(0),
             recv_gate: Mutex::new(RecvGateState::new()),
             unlock_gate: Mutex::new(()),
+            inner_unlocked: AtomicBool::new(false),
             large_frames_unlocked: AtomicBool::new(large_frames_unlocked),
             poisoned_tx: watch::Sender::new(false),
         })
@@ -526,20 +528,21 @@ impl Channel for EncryptedChannel {
         if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
-        if self.large_frames_unlocked.load(Ordering::Acquire) {
+        if self.inner_unlocked.load(Ordering::Acquire) {
             return Ok(());
         }
         let _guard = self.unlock_gate.lock().await;
         if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
-        if self.large_frames_unlocked.load(Ordering::Acquire) {
+        if self.inner_unlocked.load(Ordering::Acquire) {
             return Ok(());
         }
         self.inner.unlock_large_frames().await?;
         if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
+        self.inner_unlocked.store(true, Ordering::Release);
         self.large_frames_unlocked.store(true, Ordering::Release);
         Ok(())
     }

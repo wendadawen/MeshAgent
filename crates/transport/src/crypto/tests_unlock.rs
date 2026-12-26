@@ -113,6 +113,49 @@ async fn unlock_large_frames_is_single_flight_and_rejects_poisoned_channel() {
     t2.await.expect("t2").expect("unlock 2");
     assert_eq!(calls.load(Ordering::Acquire), 1);
 
+    // 发起方即使初始已放行大帧解码，也必须把首次 unlock_large_frames 转发到底层解除读限额。
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let client_started = Arc::new(Notify::new());
+    let client_release = Arc::new(Notify::new());
+    let (ca_tx, ca_rx) = mpsc::unbounded_channel();
+    let (cb_tx, cb_rx) = mpsc::unbounded_channel();
+    let c_counting: Box<dyn Channel> = Box::new(UnlockSpyChannel {
+        inner: MemChannel {
+            tx: ca_tx,
+            rx: Mutex::new(cb_rx),
+            label: "c-count",
+        },
+        calls: Arc::clone(&client_calls),
+        started: Arc::clone(&client_started),
+        release: Arc::clone(&client_release),
+        closed_now: Arc::new(AtomicBool::new(false)),
+    });
+    let s_plain: Box<dyn Channel> = Box::new(MemChannel {
+        tx: cb_tx,
+        rx: Mutex::new(ca_rx),
+        label: "s-plain",
+    });
+    let (c_res, _s_res) = tokio::join!(
+        handshake_pinned_initiator(
+            c_counting,
+            require_pinned_pub_key(Some(&pub_key)).expect("key")
+        ),
+        handshake_responder(s_plain, &kp)
+    );
+    let client_ch = Arc::new(c_res.expect("client"));
+    let c1 = Arc::clone(&client_ch);
+    let ct1 = tokio::spawn(async move { c1.unlock_large_frames().await });
+    tokio::time::timeout(Duration::from_secs(1), client_started.notified())
+        .await
+        .expect("client unlock started");
+    client_release.notify_waiters();
+    ct1.await.expect("ct1").expect("client unlock 1");
+    client_ch
+        .unlock_large_frames()
+        .await
+        .expect("client unlock 2");
+    assert_eq!(client_calls.load(Ordering::Acquire), 1);
+
     // 置毒/关闭后再调用 unlock_large_frames 必须返回 Closed，不得触发底层解锁。
     server.close().await.expect("close");
     assert!(matches!(
