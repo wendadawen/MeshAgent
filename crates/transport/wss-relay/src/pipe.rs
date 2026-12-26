@@ -287,8 +287,10 @@ async fn on_ping_tick(
         *missed_pongs = 0;
         return None;
     }
-    if ctx.dst_read_paused.load(Ordering::Acquire) {
-        // 目标端正受本侧慢接收背压暂停读取，不能将对端误判为 Ping 失活。
+    let dst_paused = ctx.dst_read_paused.load(Ordering::Acquire);
+    let src_paused = ctx.src_read_paused.load(Ordering::Acquire);
+    if dst_paused && !src_paused {
+        // 仅单侧受背压暂停读取时免除对端探活误杀；双侧同时暂停时必须恢复探活，防止双黑洞死链永不回收。
         *missed_pongs = 0;
         #[cfg(test)]
         if let Some(notify_tx) = &ctx.timing.paused_tick_tx {
@@ -391,14 +393,7 @@ async fn pump(
                 () = std::future::ready(()) => pending.take(),
             }
         } else {
-            // 全局在途配额已耗尽时先暂停拉取新帧，待其他连接释放内存后再恢复读取。
-            if ctx.quota.available() == 0 {
-                match acquire_quota_with_ping(writer, &ctx, &mut ticker, &mut missed_pongs, 1).await
-                {
-                    QuotaWait::Acquired(probe) => drop(probe),
-                    QuotaWait::Closed(reason) => return reason,
-                }
-            }
+            // 即使全局配额暂时归零，空闲桥接仍须持续轮询 reader.next() 以及时传播 Close/EOF 并释放槽位。
             tokio::select! {
                 biased;
                 _ = ticker.tick() => {
@@ -466,10 +461,22 @@ async fn pump(
                     }
                     Incoming::Control => {}
                     Incoming::End(reason) => {
-                        if is_graceful_read_end(reason)
-                            && matches!(timeout(RELAY_CLOSE_TIMEOUT, &mut send_fut).await, Ok(Ok(())))
-                        {
-                            ctx.forwarded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        if is_graceful_read_end(reason) {
+                            // 复用 send_fragmented 自带的进展/总超时，避免 2s 截断尾帧并误发干净 Close。
+                            match send_fut.await {
+                                Ok(()) => {
+                                    ctx.forwarded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    return reason;
+                                }
+                                Err(err) => {
+                                    warn!(direction, bytes, error = %err, "优雅关闭前冲刷在途尾帧失败");
+                                    return if to_link {
+                                        "link_write_error"
+                                    } else {
+                                        "hub_write_error"
+                                    };
+                                }
+                            }
                         }
                         return reason;
                     }
@@ -493,6 +500,9 @@ async fn pump(
     }
 }
 
+#[cfg(test)]
+#[path = "pipe_resilience_tests.rs"]
+mod resilience_tests;
 #[cfg(test)]
 #[path = "pipe_tests.rs"]
 mod tests;

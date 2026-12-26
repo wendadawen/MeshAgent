@@ -499,7 +499,8 @@ async fn global_quota_backpressure_and_zero_leak_on_cancel() {
     let (paused_tick_tx, mut paused_tick_rx) = tokio::sync::mpsc::unbounded_channel();
     let timing2 = BridgeTiming {
         ping_interval: Duration::from_millis(15),
-        max_missed_pongs: 2,
+        // 留足轮次观察 3 次 PauseGuard，避免尚未开始读取的 hub2 提前触发 Ping 超时。
+        max_missed_pongs: 4,
         paused_tick_tx: Some(paused_tick_tx),
     };
     let bridge2 = tokio::spawn(pipe_bidirectional_with_quota(
