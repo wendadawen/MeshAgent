@@ -40,6 +40,21 @@ fn inject_bridge_preserves_doctype_html_head_and_resists_spoofing() {
     );
     assert!(out_bom.ends_with("ok</head>"));
 
+    // 越过 `<?xml ...?>` 伪注释与无空白 `<!DOCTYPEhtml>`，保持标准模式不退回 Quirks Mode。
+    let xml_doc = r#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPEhtml><p>std</p>"#;
+    let out_xml = inject_preview_bridge(xml_doc);
+    let after_xml_dt = r#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPEhtml>"#.len();
+    assert!(out_xml.starts_with(r#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPEhtml>"#));
+    assert!(out_xml[after_xml_dt..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+    assert!(out_xml.ends_with("<p>std</p>"));
+
+    let xml_with_head =
+        r#"<?xml version="1.0"?><!DOCTYPE html><html><head></head><body>x</body></html>"#;
+    let out_xml_head = inject_preview_bridge(xml_with_head);
+    let after_xml_head = r#"<?xml version="1.0"?><!DOCTYPE html><html><head>"#.len();
+    assert!(out_xml_head.starts_with(r#"<?xml version="1.0"?><!DOCTYPE html><html><head>"#));
+    assert!(out_xml_head[after_xml_head..].starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
+
     // 不可被伪造 marker、注释、前置 <script> 或 <header> 误导
     let spoofed = format!("<!-- {BRIDGE_MARKER} --><p>payload</p>");
     assert!(inject_preview_bridge(&spoofed).starts_with(HTML_PREVIEW_BRIDGE_SCRIPT));
@@ -162,10 +177,35 @@ fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
 
     let denied = build_http_preview_response(&store, "POST", &handle.url);
     assert_eq!(denied.status, 405);
+    assert_eq!(denied.csp, Some(HTML_PREVIEW_CSP));
     assert_eq!(denied.body, b"Method Not Allowed");
 
     let missing = build_http_preview_response(&store, "GET", "/deadbeef");
     assert_eq!(missing.status, 404);
+    assert_eq!(missing.csp, Some(HTML_PREVIEW_CSP));
+
+    // 严禁忽略 Host/Port/Userinfo/Scheme 或接受多前导斜杠路径。
+    for bad_url in [
+        format!("meshpreview://evil.example/{}", handle.id),
+        format!("meshpreview://localhost:9000/{}", handle.id),
+        format!("meshpreview://user:pass@localhost/{}", handle.id),
+        format!("http://evil.example/{}", handle.id),
+        format!("https://meshpreview.localhost/{}", handle.id),
+        format!("meshpreview://localhost////{}", handle.id),
+        format!("////{}", handle.id),
+        format!("//{}", handle.id),
+        handle.id.clone(),
+    ] {
+        let resp = build_http_preview_response(&store, "GET", &bad_url);
+        assert_eq!(resp.status, 404, "应拒绝非法预览请求 {bad_url}");
+        assert_eq!(resp.csp, Some(HTML_PREVIEW_CSP));
+    }
+
+    let win_url = format!("http://meshpreview.localhost/{}", handle.id);
+    assert_eq!(
+        build_http_preview_response(&store, "GET", &win_url).status,
+        200
+    );
 
     let full_url = format!("{}?v=1#section-1", handle.url);
     let ok = build_http_preview_response(&store, "GET", &full_url);
@@ -219,7 +259,10 @@ fn evicts_true_lru_respects_total_bytes_cap_and_rejects_invalid_or_oversize() {
     assert_eq!(parse_preview_id("/../etc/passwd"), None);
     assert_eq!(parse_preview_id("/abc/def"), None);
     assert_eq!(parse_preview_id("/1-DEADBEEF"), None);
+    assert_eq!(parse_preview_id("//1-deadbeef"), None);
+    assert_eq!(parse_preview_id("////1-deadbeef"), None);
     assert_eq!(parse_preview_id("/1-deadbeef"), Some("1-deadbeef"));
+    assert_eq!(parse_preview_id("1-deadbeef"), Some("1-deadbeef"));
 
     let huge = "a".repeat(MAX_HTML_BYTES + 1);
     assert!(store.register(huge).is_err());

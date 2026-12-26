@@ -19,8 +19,49 @@ pub(crate) fn next_name_rev() -> u64 {
 }
 
 struct CachedHubs {
-    stamp: Option<(Option<SystemTime>, u64)>,
+    stamp: Option<FileStamp>,
     hubs: Vec<HubConfig>,
+}
+
+/// 本地凭证文件元数据指纹：覆盖时间戳、长度与 Unix inode/ctime/权限位，
+/// 确保同时间戳等长原子替换与外部 `chmod` 均能立即击穿缓存并自愈收紧权限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+fn stamp_from_metadata(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode() & 0o7777,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -29,7 +70,7 @@ struct StoreState {
     name_revs: HashMap<String, u64>,
 }
 
-/// 基于本地私有文件的 Hub 列表存储（按文件时间戳+长度做内存缓存，避免高频重复读盘与 chmod）。
+/// 基于本地私有文件的 Hub 列表存储（按文件元数据指纹做内存缓存，避免高频重复读盘与 chmod）。
 pub struct FileHubStore {
     path: PathBuf,
     write_lock: Mutex<StoreState>,
@@ -46,9 +87,19 @@ impl FileHubStore {
         }
     }
 
-    fn file_stamp(&self) -> Option<(Option<SystemTime>, u64)> {
-        let meta = std::fs::metadata(&self.path).ok()?;
-        Some((meta.modified().ok(), meta.len()))
+    fn file_stamp(&self) -> Result<Option<FileStamp>, ConnectorError> {
+        let meta = match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(store_err(err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(store_err("Hub 列表文件不得为符号链接"));
+        }
+        if !meta.file_type().is_file() {
+            return Err(store_err("Hub 列表路径必须是普通文件"));
+        }
+        Ok(Some(stamp_from_metadata(&meta)))
     }
 
     /// 读改写整份列表，同一时刻只允许一个写入者。
@@ -209,7 +260,7 @@ impl FileHubStore {
     ) -> Result<(), ConnectorError> {
         write_private(&self.path, &hubs)?;
         *cache = Some(CachedHubs {
-            stamp: self.file_stamp(),
+            stamp: self.file_stamp()?,
             hubs,
         });
         Ok(())
@@ -219,24 +270,58 @@ impl FileHubStore {
         &self,
         cache: &mut Option<CachedHubs>,
     ) -> Result<Vec<HubConfig>, ConnectorError> {
-        let stamp = self.file_stamp();
+        use std::io::Read as _;
+
+        let stamp = self.file_stamp()?;
         if let Some(hit) = cache.as_ref()
             && hit.stamp == stamp
         {
             return Ok(hit.hubs.clone());
         }
-        #[cfg(unix)]
-        if stamp.is_some() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
-        }
-        let hubs: Vec<HubConfig> = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let Some(expected) = stamp else {
+            *cache = Some(CachedHubs {
+                stamp: None,
+                hubs: Vec::new(),
+            });
+            return Ok(Vec::new());
+        };
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                *cache = Some(CachedHubs {
+                    stamp: None,
+                    hubs: Vec::new(),
+                });
+                return Ok(Vec::new());
+            }
             Err(err) => return Err(store_err(err)),
         };
+        // 以已打开文件描述符核对元数据并执行权限收紧，阻断符号链接替换与路径竞态。
+        let opened_meta = file.metadata().map_err(store_err)?;
+        if !opened_meta.file_type().is_file() {
+            return Err(store_err("Hub 列表路径必须是普通文件"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if opened_meta.dev() != expected.dev || opened_meta.ino() != expected.ino {
+                return Err(store_err("Hub 列表文件在读取期间被替换"));
+            }
+            if (opened_meta.mode() & 0o777) != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(store_err)?;
+            }
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(store_err)?;
+        let hubs: Vec<HubConfig> = serde_json::from_slice(&bytes).map_err(store_err)?;
+        let final_stamp = file
+            .metadata()
+            .ok()
+            .map(|meta| stamp_from_metadata(&meta))
+            .or(Some(expected));
         *cache = Some(CachedHubs {
-            stamp: self.file_stamp(),
+            stamp: final_stamp,
             hubs: hubs.clone(),
         });
         Ok(hubs)
@@ -290,7 +375,16 @@ fn cleanup_stale_tmps(path: &Path, include_current_pid: bool) {
 }
 
 /// 先写唯一 `0o600` 临时文件 + `sync_all` 再原子替换并 fsync 目录，避免异常掉电损坏本地凭证表。
+/// 不在写入前清理当前 PID 的 `.tmp` 文件，防止同进程多 `FileHubStore` 实例并发写盘互相删除活跃临时文件。
 fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(store_err("Hub 列表文件不得为符号链接"));
+        }
+        if !meta.file_type().is_file() {
+            return Err(store_err("Hub 列表路径必须是普通文件"));
+        }
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(store_err)?;
         #[cfg(unix)]
@@ -300,7 +394,6 @@ fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> 
                 .map_err(store_err)?;
         }
     }
-    cleanup_stale_tmps(path, true);
     let bytes = serde_json::to_vec_pretty(hubs).map_err(store_err)?;
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

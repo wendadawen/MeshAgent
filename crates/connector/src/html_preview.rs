@@ -86,18 +86,17 @@ pub fn build_http_preview_response(
         return HtmlPreviewResponse {
             status: 405,
             content_type: "text/plain; charset=utf-8",
-            csp: None,
+            csp: Some(HTML_PREVIEW_CSP),
             cache_control: Some("no-store"),
             x_content_type_options: Some("nosniff"),
             body: b"Method Not Allowed".to_vec(),
         };
     }
-    let path = extract_preview_path(path_or_url);
-    let Some(bytes) = store.get(path) else {
+    let Some(bytes) = extract_preview_path(path_or_url).and_then(|path| store.get(path)) else {
         return HtmlPreviewResponse {
             status: 404,
             content_type: "text/plain; charset=utf-8",
-            csp: None,
+            csp: Some(HTML_PREVIEW_CSP),
             cache_control: Some("no-store"),
             x_content_type_options: Some("nosniff"),
             body: b"Preview Not Found".to_vec(),
@@ -117,19 +116,27 @@ pub fn build_http_preview_response(
     }
 }
 
-fn extract_preview_path(raw: &str) -> &str {
+fn extract_preview_path(raw: &str) -> Option<&str> {
     let without_frag = raw.split('#').next().unwrap_or(raw);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    if let Some(after_scheme) = without_query
-        .find("://")
-        .map(|idx| &without_query[idx + 3..])
-    {
-        after_scheme
-            .find('/')
-            .map_or("", |slash| &after_scheme[slash..])
-    } else {
-        without_query
+    if let Some((scheme, after_scheme)) = without_query.split_once("://") {
+        let (authority, _) = after_scheme.split_once('/')?;
+        if authority.contains('@') || authority.contains('\\') {
+            return None;
+        }
+        let valid_origin = (scheme.eq_ignore_ascii_case(HTML_PREVIEW_SCHEME)
+            && authority.eq_ignore_ascii_case("localhost"))
+            || (scheme.eq_ignore_ascii_case("http")
+                && authority.eq_ignore_ascii_case("meshpreview.localhost"));
+        if !valid_origin {
+            return None;
+        }
+        return Some(&after_scheme[authority.len()..]);
     }
+    if !without_query.starts_with('/') {
+        return None;
+    }
+    Some(without_query)
 }
 
 /// 将轻量预览桥接脚本注入 HTML 文档头部。
@@ -179,6 +186,14 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
         while pos < bytes.len() && is_html_ws(bytes[pos]) {
             pos += 1;
         }
+        // HTML5 将 `<?xml ...?>` 等处理指令按伪注释解析，跳过至首个 `>` 以保留后续标准模式 `<!DOCTYPE>`。
+        if bytes[pos..].starts_with(b"<?") {
+            if let Some(gt) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
+                pos += 2 + gt + 1;
+                continue;
+            }
+            return bytes.len();
+        }
         if !bytes[pos..].starts_with(b"<!--") {
             return pos;
         }
@@ -213,12 +228,7 @@ fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
     if rest.len() < 9 || !rest[..9].eq_ignore_ascii_case(b"<!doctype") {
         return None;
     }
-    if let Some(&next) = rest.get(9)
-        && !is_html_ws(next)
-        && next != b'>'
-    {
-        return None;
-    }
+    // HTML5 tokenizer 在消费 `<!doctype` 后无论是否带空白（如 `<!DOCTYPEhtml>`）均进入 DOCTYPE 状态。
     let gt = rest.iter().position(|&b| b == b'>')?;
     Some(pos + gt + 1)
 }
@@ -404,9 +414,9 @@ impl HtmlPreviewStore {
     }
 }
 
-/// 从请求路径提取合法预览令牌（仅允许小写十六进制与连字符，防止路径穿越或畸形输入）。
+/// 从请求路径提取合法预览令牌（最多剥离单个前导 `/`，仅允许小写十六进制与连字符）。
 fn parse_preview_id(raw_path: &str) -> Option<&str> {
-    let trimmed = raw_path.trim_start_matches('/');
+    let trimmed = raw_path.strip_prefix('/').unwrap_or(raw_path);
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
