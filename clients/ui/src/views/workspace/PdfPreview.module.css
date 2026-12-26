@@ -211,3 +211,8 @@
   color: var(--color-text);
   font-size: var(--fs-sm);
 }
+
+.passwordInput:focus {
+  border-color: var(--color-accent-ring);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}

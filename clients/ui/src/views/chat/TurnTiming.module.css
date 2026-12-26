@@ -36,7 +36,8 @@
   flex: none;
   align-items: center;
   gap: 3px;
-  color: var(--color-text-3);
+  font-weight: 540;
+  color: var(--git-pink);
 }
 
 .duration {
@@ -44,7 +45,8 @@
   color: var(--color-warn-fg);
 }
 
-.timeErr {
+.timeErr,
+.timeErr .ago {
   color: var(--color-err-fg);
 }
 

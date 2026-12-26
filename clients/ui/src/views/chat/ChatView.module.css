@@ -239,10 +239,11 @@
   }
 }
 
-/* 软键盘或短视口保护：为消息流与回底胶囊保留顶栏下方净空，限制输入区增高并防止底栏溢出裁切。 */
+/* 软键盘或短视口保护：为消息流与回底胶囊保留顶栏下方净空，顶部留白防止输入舱外描边被滚动容器裁切。 */
 @media (max-height: 560px) {
   .dock {
     max-height: calc(100% - 48px);
+    padding-top: var(--space-2);
     padding-bottom: var(--space-2);
   }
 
@@ -272,6 +273,7 @@
   .dock {
     overflow-y: auto;
     overscroll-behavior-y: contain;
+    padding-top: var(--space-2);
     padding-bottom: max(var(--space-2), env(safe-area-inset-bottom, 0px));
   }
 

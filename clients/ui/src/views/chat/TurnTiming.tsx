@@ -55,7 +55,7 @@ export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
   return (
     <span className={props.className} title={absTime} aria-label={ariaLabel} data-turn-time="">
       <span className={props.agoClassName}>
-        <Icon name={tone === "error" ? "alert" : "clock"} size={tone === "error" ? 12 : 11} />
+        {tone === "error" ? <Icon name="alert" size={12} /> : null}
         {relText}
       </span>
       {statusText ? <span>{statusText}</span> : null}

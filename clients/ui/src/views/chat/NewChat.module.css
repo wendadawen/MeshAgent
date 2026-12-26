@@ -160,15 +160,6 @@
     0 0 0 1px var(--color-line);
 }
 
-@media (max-width: 420px) {
-  .agentBar {
-    flex-wrap: wrap;
-    justify-content: center;
-    overflow-x: visible;
-    border-radius: var(--radius-xl);
-  }
-}
-
 .dirCard {
   width: 100%;
   overflow: hidden;

@@ -58,15 +58,14 @@ afterEach(() => {
 });
 
 describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
-  it("V50-208/V50-451: TasksTab CSS 使用 -fg 状态令牌并在 480px 以下允许任务行折行", () => {
+  it("V50-208: TasksTab CSS 使用 -fg 状态令牌并保持任务行单行紧凑不强制折行", () => {
     const css = readFileSync(
       resolve(__dirname, "../src/views/workspace/TasksTab.module.css"),
       "utf8",
     );
     expect(css).toContain("background: var(--color-warn-fg);");
     expect(css).toContain("color: var(--color-err-fg);");
-    expect(css).toContain("@media (max-width: 480px)");
-    expect(css).toContain("flex-wrap: wrap;");
+    expect(css).not.toContain("@media (max-width: 480px)");
   });
 
   it("V50-704: 多子会话同时刷新失败（不同 detail）仅聚合弹 1 条 Error Toast", async () => {

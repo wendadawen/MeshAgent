@@ -158,7 +158,7 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     const timeParts = () => Array.from(timeEl().children).map((el) => el.textContent);
     expect(timeParts()).toEqual(["<1m", "11s"]);
     expect(timeEl().textContent).not.toContain("·");
-    expect(timeEl().querySelector("svg")).not.toBeNull();
+    expect(timeEl().querySelector("svg")).toBeNull();
     expect(timeEl().getAttribute("title")).toBe(format.fullTime(base));
     expect(timeEl().getAttribute("aria-label")).toContain(format.fullTime(base));
 

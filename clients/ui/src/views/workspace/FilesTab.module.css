@@ -235,7 +235,7 @@
 .previewHead {
   display: flex;
   flex: none;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
   align-items: center;
   min-height: 44px;
@@ -245,18 +245,14 @@
 }
 
 .previewHead [data-path-breadcrumbs] {
-  flex: 1 1 100px;
-  min-width: 80px;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .previewActions {
   display: flex;
-  flex: 0 1 auto;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  justify-content: flex-end;
-  max-width: 100%;
-  margin-left: auto;
   gap: 2px;
 }
 

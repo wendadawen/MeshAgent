@@ -74,6 +74,13 @@
   animation: sheet-in 0.22s var(--ease-spring);
 }
 
+/* 移动端底部抽屉恒定全宽，防止业务侧桌面弹层 className 的固定宽度覆盖抽屉。 */
+.popOvl > .popSheet {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .popSheetHead {
   display: flex;
   flex: none;

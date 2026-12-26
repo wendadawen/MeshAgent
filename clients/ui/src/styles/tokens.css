@@ -15,7 +15,7 @@
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
-  --fs-input-touch: max(16px, var(--fs-body));
+  --fs-input-touch: var(--fs-body);
   --fs-xl: calc(20px * var(--fz));
   --fs-2xl: calc(24px * var(--fz));
   --lh: 1.65;

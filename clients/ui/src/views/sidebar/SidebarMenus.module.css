@@ -237,6 +237,11 @@
     height: 42px;
   }
 
+  .hubPop {
+    width: 100%;
+    max-width: 100%;
+  }
+
   .ibx {
     width: 100%;
     max-height: 78dvh;

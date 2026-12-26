@@ -401,21 +401,6 @@
   color: var(--color-text-3);
 }
 
-@media (max-width: 480px) {
-  .taskRow {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
-
-  .taskName {
-    flex: 1 1 60%;
-  }
-
-  .actions {
-    margin-left: auto;
-  }
-}
-
 @media (hover: hover) and (pointer: fine) {
   .actionBtn:hover:not(:disabled) {
     background: var(--color-hover);
@@ -457,8 +442,12 @@
     gap: 4px;
   }
 
-  .actions {
+  .taskRow {
     gap: 6px;
+  }
+
+  .actions {
+    gap: 4px;
   }
 
   .actionBtn {

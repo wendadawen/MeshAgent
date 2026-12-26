@@ -464,8 +464,10 @@ describe("基础 CSS 安全区、溢出钳位与焦点环守卫 (BUG-152 / BUG-1
     expect(ssCss).toMatch(/\.opt:focus-visible\s*\{[^}]*--color-accent-ring/);
 
     const resetCss = readCss("styles/reset.css");
-    expect(resetCss).toContain("input:focus-visible");
-    expect(resetCss).toContain("textarea:focus-visible");
-    expect(resetCss).toContain('[tabindex]:not([tabindex="-1"]):focus-visible');
+    const resetBase = resetCss.split("@media (forced-colors: active)")[0] ?? resetCss;
+    expect(resetBase).not.toContain("input:focus-visible");
+    expect(resetBase).not.toContain("textarea:focus-visible");
+    expect(resetBase).toContain('[tabindex]:not([tabindex="-1"]):focus-visible');
+    expect(overlaysCss).toMatch(/\.popOvl\s*>\s*\.popSheet\s*\{[^}]*width:\s*100%;/s);
   });
 });
