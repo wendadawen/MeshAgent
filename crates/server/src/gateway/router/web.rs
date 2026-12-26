@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
-use mesh_protocol::{ErrorCode, ErrorPayload, Reply};
+use mesh_protocol::{ErrorPayload, Reply};
 use uuid::Uuid;
 
+use super::require_active_session as require_router_active_session;
 use crate::gateway::AppState;
 use crate::workspace::web_dialog::validate_file_input_paths_async;
 use crate::workspace::{CdpControl, CdpViewport};
@@ -13,15 +14,8 @@ use crate::workspace::{CdpControl, CdpViewport};
 async fn require_active_session(
     state: &AppState,
     session_id: &str,
-) -> Result<(String, String), ErrorPayload> {
-    let sid = session_id.trim();
-    if sid.is_empty() {
-        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "缺少关联会话"));
-    }
-    let session = state.sessions.get_session(sid).await?;
-    if session.archived {
-        return Err(ErrorCode::SessionArchived.into());
-    }
+) -> Result<(String, String), mesh_protocol::ErrorPayload> {
+    let session = require_router_active_session(state, session_id).await?;
     let owner_id = session.parent_id.unwrap_or_else(|| session.id.clone());
     Ok((owner_id, session.id))
 }

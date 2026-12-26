@@ -6,7 +6,7 @@ mod web;
 
 use std::sync::Arc;
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Event, HubScope, Reply, RpcResult};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Event, HubScope, Reply, RpcResult, Session};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
@@ -14,6 +14,45 @@ use crate::gateway::settings::SettingsPatch;
 use crate::gateway::workspace;
 use crate::workspace::{CdpControl, CdpViewport, GitDiffQuery};
 use session::SessionOp;
+
+pub(super) const MAX_ID_LEN: usize = 128;
+
+/// 统一校验协议标识符（非空、长度有界、无 NUL/控制字符），避免各路由错误码分裂或放大 NotFound 回显。
+pub(super) fn validate_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, ErrorPayload> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("{label}不能为空"),
+        ));
+    }
+    if trimmed.len() > MAX_ID_LEN {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("{label}长度超过 {MAX_ID_LEN} 字节上限"),
+        ));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("{label}包含非法控制字符"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// 校验目标会话存在且未归档，统一拦截已归档会话上的写操作与目录落盘操作。
+pub(super) async fn require_active_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Session, ErrorPayload> {
+    let sid = validate_id(session_id, "会话 ID")?;
+    let session = state.sessions.get_session(sid).await?;
+    if session.archived {
+        return Err(ErrorCode::SessionArchived.into());
+    }
+    Ok(session)
+}
 
 #[cfg(test)]
 pub(in crate::gateway) use session::{remember_session_model, spawn_archive};
@@ -316,10 +355,12 @@ async fn dispatch_inner(
 
         C::ListDirs { path } => workspace::list_dirs(state, path.as_deref()).await,
         C::WorkspaceListFiles { session_id, path } => {
-            workspace::list_files(state, &session_id, path.as_deref()).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::list_files(state, &active.id, path.as_deref()).await
         }
         C::WorkspaceReadFile { session_id, path } => {
-            workspace::read_file(state, &session_id, &path).await
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::read_file(state, sid, &path).await
         }
         C::WorkspaceReadFileChunk {
             session_id,
@@ -327,10 +368,12 @@ async fn dispatch_inner(
             offset,
             revision,
         } => {
-            workspace::read_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::read_file_chunk(state, sid, &path, offset, revision.as_deref()).await
         }
         C::WorkspaceSearchFiles { session_id, query } => {
-            workspace::search_files(state, &session_id, &query).await
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::search_files(state, sid, &query).await
         }
         C::WorkspaceGitGraph {
             session_id,
@@ -338,14 +381,8 @@ async fn dispatch_inner(
             branch,
             search,
         } => {
-            workspace::git_graph(
-                state,
-                &session_id,
-                limit,
-                branch.as_deref(),
-                search.as_deref(),
-            )
-            .await
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::git_graph(state, sid, limit, branch.as_deref(), search.as_deref()).await
         }
         C::WorkspaceGitDiff {
             session_id,
@@ -355,6 +392,7 @@ async fn dispatch_inner(
             base_sha,
             head_sha,
         } => {
+            let sid = validate_id(&session_id, "会话 ID")?;
             let query = GitDiffQuery {
                 path: path.as_deref(),
                 scope,
@@ -362,28 +400,44 @@ async fn dispatch_inner(
                 base_sha: base_sha.as_deref(),
                 head_sha: head_sha.as_deref(),
             };
-            workspace::git_diff(state, &session_id, query).await
+            workspace::git_diff(state, sid, query).await
         }
         C::WorkspaceGitCommit {
             session_id,
             sha,
             path,
-        } => workspace::git_commit(state, &session_id, &sha, path.as_deref()).await,
+        } => {
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::git_commit(state, sid, &sha, path.as_deref()).await
+        }
         C::SessionProcessTree { session_id } => {
-            workspace::session_process_tree(state, &session_id).await
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::session_process_tree(state, sid).await
         }
         C::KillSessionProcess { session_id, pid } => {
-            workspace::kill_session_process(state, &session_id, pid).await
+            let active = require_active_session(state, &session_id).await?;
+            workspace::kill_session_process(state, &active.id, pid).await
         }
-        C::BgTaskList { session_id } => workspace::bg_task_list(state, &session_id).await,
+        C::BgTaskList { session_id } => {
+            let sid = validate_id(&session_id, "会话 ID")?;
+            workspace::bg_task_list(state, sid).await
+        }
         C::BgTaskLog {
             session_id,
             task_id,
-        } => workspace::bg_task_log(state, &session_id, task_id).await,
+        } => {
+            let sid = validate_id(&session_id, "会话 ID")?;
+            let tid = validate_id(&task_id, "任务 ID")?;
+            workspace::bg_task_log(state, sid, tid.to_owned()).await
+        }
         C::BgTaskStop {
             session_id,
             task_id,
-        } => workspace::bg_task_stop(state, &session_id, &task_id).await,
+        } => {
+            let active = require_active_session(state, &session_id).await?;
+            let tid = validate_id(&task_id, "任务 ID")?;
+            workspace::bg_task_stop(state, &active.id, tid).await
+        }
     }
 }
 
@@ -405,6 +459,8 @@ pub(super) async fn notify_hub(state: &AppState, scope: HubScope) {
     }
 }
 
+#[cfg(test)]
+mod fixes_tests;
 #[cfg(test)]
 #[path = "../router_tests.rs"]
 mod tests;

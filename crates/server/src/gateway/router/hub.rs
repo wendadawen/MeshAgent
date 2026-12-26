@@ -9,11 +9,15 @@ use mesh_protocol::{
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
-use super::notify_hub;
+use super::{notify_hub, validate_id};
 use crate::gateway::AppState;
 use crate::gateway::idempotency::run_detached;
-use crate::gateway::mcp::validate_and_normalize_mcp;
+use crate::gateway::mcp::{check_mcp_store_constraints, validate_and_normalize_mcp};
 use crate::gateway::settings::{self, SettingsPatch};
+
+/// 串行化外部 MCP 校验与写入，防止并发提交大小写冲突名（如 `MyMcp` 与 `mymcp`）双双落盘。
+static MCP_SAVE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// 所有 Link 读取设置时均剥离中继查询口令。
 fn public_settings(mut settings: HubSettings) -> HubSettings {
@@ -103,6 +107,7 @@ pub(super) async fn revoke_link(
     link_id: &str,
     target: String,
 ) -> Result<Reply, ErrorPayload> {
+    let target = validate_id(&target, "Link ID")?.to_owned();
     let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
         if !s.auth.revoke_link(&link_id, &target).await? {
@@ -163,7 +168,11 @@ pub(super) async fn save_external_mcp(
 ) -> Result<Reply, ErrorPayload> {
     let normalized = validate_and_normalize_mcp(server)?;
     run_detached(state, |s| async move {
+        let _guard = MCP_SAVE_LOCK.lock().await;
+        let existing = s.store.list_external_mcps().await?;
+        check_mcp_store_constraints(&existing, &normalized)?;
         s.store.save_external_mcp(&normalized).await?;
+        drop(_guard);
         after_mcp_change(&s).await
     })
     .await
@@ -173,9 +182,15 @@ pub(super) async fn delete_external_mcp(
     state: &Arc<AppState>,
     name: String,
 ) -> Result<Reply, ErrorPayload> {
+    let trimmed = validate_id(&name, "外部 MCP 名称")?.to_owned();
+    if trimmed.len() > 64 {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "外部 MCP 名称超过 64 字节上限",
+        ));
+    }
     run_detached(state, |s| async move {
-        let trimmed = name.trim();
-        if !s.store.delete_external_mcp(trimmed).await? {
+        if !s.store.delete_external_mcp(&trimmed).await? {
             return Err(ErrorPayload::new(
                 ErrorCode::NotFound,
                 format!("外部 MCP 不存在: {trimmed}"),

@@ -1,0 +1,338 @@
+//! 网关路由安全与边界修复回归测试（BUG-116/117/578/579/580/583/890/914/921）。
+
+use std::collections::BTreeMap;
+
+use mesh_protocol::{
+    ApprovalDecision, Command, ErrorCode, ExternalMcpServer, ImageAttachment, ModelSelection,
+    PermissionMode, ProviderKind, RpcResult,
+};
+
+use super::dispatch;
+use super::session::validate::{MAX_MESSAGE_IMAGES_BASE64_BYTES, MAX_MESSAGE_TEXT_BYTES};
+use crate::gateway::auth::Principal;
+use crate::gateway::tests::{
+    new_test_child, new_test_session, pair_link, seed_session, test_app_state,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn err_code(res: RpcResult) -> Option<ErrorCode> {
+    match res {
+        RpcResult::Err(err) => Some(err.code),
+        RpcResult::Ok(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn send_message_validates_images_and_bounds_aligned_with_frame_budget() -> TestResult {
+    const {
+        assert!(
+            MAX_MESSAGE_IMAGES_BASE64_BYTES + MAX_MESSAGE_TEXT_BYTES * 6
+                < 32 * 1024 * 1024 - 64 * 1024
+        );
+    }
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let session = new_test_session(&state).await;
+    let send = |text: String, images: Vec<ImageAttachment>| {
+        dispatch(
+            &state,
+            uuid::Uuid::nil(),
+            Some(&principal),
+            "local",
+            Command::SendMessage {
+                session_id: session.id.clone(),
+                text,
+                images,
+                steer: false,
+                idempotency_key: None,
+            },
+        )
+    };
+    let good_b64 = "iVBORw0KGgo=";
+    for bad in [
+        ImageAttachment {
+            name: "empty.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: String::new(),
+        },
+        ImageAttachment {
+            name: "zero.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "   ".into(),
+        },
+        ImageAttachment {
+            name: "notb64.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "%%%invalid%%%".into(),
+        },
+        ImageAttachment {
+            name: "xss.html".into(),
+            mime_type: "text/html".into(),
+            data_base64: good_b64.into(),
+        },
+        ImageAttachment {
+            name: "crlf.png".into(),
+            mime_type: "image/png\r\nX-Injected: 1".into(),
+            data_base64: good_b64.into(),
+        },
+        ImageAttachment {
+            name: "../escape.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: good_b64.into(),
+        },
+        ImageAttachment {
+            name: "nul\0.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: good_b64.into(),
+        },
+    ] {
+        assert_eq!(
+            err_code(send(String::new(), vec![bad]).await),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+    assert_eq!(
+        err_code(send("x".repeat(MAX_MESSAGE_TEXT_BYTES + 1), Vec::new()).await),
+        Some(ErrorCode::InvalidInput)
+    );
+    let oversized_img = ImageAttachment {
+        name: "huge.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: "A".repeat(MAX_MESSAGE_IMAGES_BASE64_BYTES + 4),
+    };
+    assert_eq!(
+        err_code(send(String::new(), vec![oversized_img]).await),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_model_changes_enforce_delegation_and_preserve_human_prefs() -> TestResult {
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let parent = new_test_session(&state).await;
+    let child = new_test_child(&state, &parent.id).await;
+    super::remember_session_model(&state, &parent).await;
+    let before = state.settings.get().await.model_prefs;
+
+    // 默认未授权任何 delegated_models 时，拒绝子会话改模型/切厂商。
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::SetSessionModel {
+                    session_id: child.id.clone(),
+                    model: "mock-pro".into(),
+                    effort: None,
+                    fast: None,
+                    thinking: None,
+                    context_tier: None,
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::Forbidden)
+    );
+
+    // 仅授权 mock-fast：拒绝未授权 mock-pro，放行 mock-fast 且绝不覆写人类全局 model_prefs。
+    state
+        .sessions
+        .set_delegated_models(BTreeMap::from([(
+            ProviderKind::Mock,
+            vec!["mock-fast".into()],
+        )]))
+        .await;
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::SwitchSessionAgent {
+                    session_id: child.id.clone(),
+                    provider: ProviderKind::Mock,
+                    selection: ModelSelection {
+                        model: Some("mock-pro".into()),
+                        effort: None,
+                        fast: false,
+                        thinking: false,
+                        context_tier: None,
+                    },
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::Forbidden)
+    );
+    let ok = dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::SetSessionModel {
+            session_id: child.id.clone(),
+            model: "mock-fast".into(),
+            effort: None,
+            fast: None,
+            thinking: None,
+            context_tier: None,
+        },
+    )
+    .await;
+    assert!(matches!(ok, RpcResult::Ok(_)));
+    assert_eq!(state.settings.get().await.model_prefs, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn archived_sessions_reject_mutating_and_sandbox_creating_routes() -> TestResult {
+    let (dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let archived = seed_session("arch-gate", None, PermissionMode::Ask, true);
+    state.store.save_session(&archived).await?;
+
+    for cmd in [
+        Command::SleepSession {
+            session_id: archived.id.clone(),
+        },
+        Command::MarkSessionRead {
+            session_id: archived.id.clone(),
+        },
+        Command::CancelQueuedMessage {
+            session_id: archived.id.clone(),
+            queue_id: "q1".into(),
+        },
+        Command::RespondApproval {
+            session_id: archived.id.clone(),
+            approval_id: "a1".into(),
+            decision: ApprovalDecision::Allow,
+            reason: None,
+        },
+        Command::BgTaskStop {
+            session_id: archived.id.clone(),
+            task_id: "bg-123".into(),
+        },
+        Command::KillSessionProcess {
+            session_id: archived.id.clone(),
+            pid: 99999,
+        },
+        Command::WorkspaceListFiles {
+            session_id: archived.id.clone(),
+            path: None,
+        },
+    ] {
+        assert_eq!(
+            err_code(dispatch(&state, uuid::Uuid::nil(), Some(&principal), "local", cmd).await),
+            Some(ErrorCode::SessionArchived)
+        );
+    }
+    assert!(
+        !dir.path.join("workspaces").join(&archived.id).exists(),
+        "已归档会话不得落盘创建沙箱目录"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_ids_and_case_insensitive_mcp_conflicts_return_invalid_input() -> TestResult {
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let huge_id = "s".repeat(4096);
+    for bad_id in ["", "   ", "bad\0id", huge_id.as_str()] {
+        for cmd in [
+            Command::GetSession {
+                session_id: bad_id.into(),
+                limit: None,
+            },
+            Command::RevokeLink {
+                link_id: bad_id.into(),
+            },
+            Command::WebBrowserEnsure {
+                session_id: bad_id.into(),
+            },
+            Command::DeleteExternalMcp {
+                name: bad_id.into(),
+            },
+        ] {
+            let res = dispatch(&state, uuid::Uuid::nil(), Some(&principal), "local", cmd).await;
+            let RpcResult::Err(err) = res else {
+                return Err("非法 ID 必须返回错误".into());
+            };
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.detail.len() < 256, "错误详情不得回显超长原始 ID");
+        }
+    }
+
+    // 超长标题拒绝（BUG-116）。
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::CreateSession {
+                    provider: ProviderKind::Mock,
+                    selection: ModelSelection {
+                        model: Some("mock-fast".into()),
+                        effort: None,
+                        fast: false,
+                        thinking: false,
+                        context_tier: None,
+                    },
+                    cwd: None,
+                    title: Some("标".repeat(200)),
+                    permission: None,
+                    idempotency_key: None,
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    // 外部 MCP 大小写不敏感冲突拒绝（BUG-580 / BUG-921）。
+    let mk_mcp = |name: &str| Command::SaveExternalMcp {
+        server: ExternalMcpServer {
+            name: name.into(),
+            command: "npx".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        },
+    };
+    assert!(matches!(
+        dispatch(
+            &state,
+            uuid::Uuid::nil(),
+            Some(&principal),
+            "local",
+            mk_mcp("MyMcp")
+        )
+        .await,
+        RpcResult::Ok(_)
+    ));
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                mk_mcp("mymcp")
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
