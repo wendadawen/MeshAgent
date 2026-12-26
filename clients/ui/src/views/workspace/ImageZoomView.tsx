@@ -43,9 +43,11 @@ export function clampImagePan(
     : Math.max(vh * 0.5, vh * safeScale * 0.75);
   const px = Number.isFinite(pan.x) ? pan.x : pan.x === Number.POSITIVE_INFINITY ? maxX : -maxX;
   const py = Number.isFinite(pan.y) ? pan.y : pan.y === Number.POSITIVE_INFINITY ? maxY : -maxY;
+  const x = Number.isNaN(pan.x) ? 0 : Math.min(maxX, Math.max(-maxX, px));
+  const y = Number.isNaN(pan.y) ? 0 : Math.min(maxY, Math.max(-maxY, py));
   return {
-    x: Number.isNaN(pan.x) ? 0 : Math.min(maxX, Math.max(-maxX, px)),
-    y: Number.isNaN(pan.y) ? 0 : Math.min(maxY, Math.max(-maxY, py)),
+    x: Object.is(x, -0) ? 0 : x,
+    y: Object.is(y, -0) ? 0 : y,
   };
 }
 
@@ -154,9 +156,13 @@ export function ImageZoomView(props: {
 
   const applyZoom = useCallback((nextScale: number, nextMode: "fit" | "actual" = "actual") => {
     const clamped = clampImageZoom(nextScale);
+    // 同步更新 ref，避免同一批连续 Ctrl+滚轮或捏合读到陈旧缩放比丢步。
+    scaleRef.current = clamped;
+    modeRef.current = nextMode;
     setMode(nextMode);
     setScale(clamped);
     if (nextMode === "fit" && clamped <= 1) {
+      panRef.current = { x: 0, y: 0 };
       setPan({ x: 0, y: 0 });
       return;
     }
@@ -167,29 +173,40 @@ export function ImageZoomView(props: {
         height: vp.clientHeight || 400,
       };
       const imgSize = measureBaseImageSize(imgRef.current, nextMode, vpSize);
-      setPan((prev) => clampImagePan(prev, clamped, vpSize, imgSize));
+      setPan((prev) => {
+        const next = clampImagePan(prev, clamped, vpSize, imgSize);
+        panRef.current = next;
+        return next;
+      });
     }
   }, []);
 
   const resetFit = useCallback(() => {
+    modeRef.current = "fit";
+    scaleRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
     setMode("fit");
     setScale(1);
     setPan({ x: 0, y: 0 });
   }, []);
 
   const setActual = useCallback(() => {
+    modeRef.current = "actual";
+    scaleRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
     setMode("actual");
     setScale(1);
     setPan({ x: 0, y: 0 });
   }, []);
 
   const toggleFitActual = useCallback(() => {
+    if (loadError) return;
     if (modeRef.current === "fit" && scaleRef.current === 1) {
       setActual();
     } else {
       resetFit();
     }
-  }, [resetFit, setActual]);
+  }, [loadError, resetFit, setActual]);
 
   // 绑定非被动 wheel 监听：仅拦截 Ctrl/Cmd + 滚轮（含触控板双指捏合），不劫持整页滚动。
   useEffect(() => {
@@ -253,7 +270,7 @@ export function ImageZoomView(props: {
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!pointersRef.current.has(e.pointerId)) return;
+    if (loadError || !pointersRef.current.has(e.pointerId)) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size >= 2 && pinchRef.current) {
@@ -307,13 +324,37 @@ export function ImageZoomView(props: {
     .filter(Boolean)
     .join(" ");
 
+  const handleImgError = () => {
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    dragRef.current = null;
+    setPanning(false);
+    setLoadError(true);
+  };
+
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (loadError || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      applyZoom(scaleRef.current + ZOOM_STEP, modeRef.current);
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      applyZoom(scaleRef.current - ZOOM_STEP, modeRef.current);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      resetFit();
+    }
+  };
+
   return (
     <div className={styles.root}>
       <div
         ref={viewportRef}
         className={viewportCls}
+        tabIndex={0}
         data-zoom-mode={mode}
         data-zoom-percent={zoomPercent}
+        onKeyDown={handleViewportKeyDown}
         onDoubleClick={toggleFitActual}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -332,7 +373,7 @@ export function ImageZoomView(props: {
             alt={alt}
             draggable={false}
             className={`${styles.img} ${mode === "fit" ? styles.imgFit : styles.imgActual}`}
-            onError={() => setLoadError(true)}
+            onError={handleImgError}
           />
         )}
       </div>

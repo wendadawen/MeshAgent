@@ -50,12 +50,16 @@ export default function CanvasPreview(props: {
     setView([]);
     setError(null);
     setReady(false);
-    const finishError = (message: string) => {
+    const finishError = (rawMessage: unknown) => {
       if (disposed) return;
       disposed = true;
       clearTimeout(timer);
       instance?.terminate();
       sendRequest.current = null;
+      const message =
+        typeof rawMessage === "string" && rawMessage.trim()
+          ? rawMessage.trim()
+          : "画布预览失败，请重试";
       setError(message);
       setReady(false);
     };
@@ -83,13 +87,22 @@ export default function CanvasPreview(props: {
         sendRequest.current = post;
         instance.onmessage = (event: MessageEvent<CanvasReply>) => {
           if (disposed) return;
-          const reply = event.data;
-          if (reply.type === "error") {
-            finishError(reply.message);
+          const reply: unknown = event.data;
+          if (!reply || typeof reply !== "object" || Array.isArray(reply)) {
+            finishError("画布返回了无效消息");
+            return;
+          }
+          const rec = reply as Record<string, unknown>;
+          if (rec.type === "error") {
+            finishError(rec.message);
+            return;
+          }
+          if (rec.type !== "render" || typeof rec.payload !== "string") {
+            finishError("画布返回了无效消息");
             return;
           }
           try {
-            const result = parseCanvasReply(reply.payload);
+            const result = parseCanvasReply(rec.payload);
             pending = Math.max(0, pending - 1);
             if (pending > 0) armTimeout();
             else clearTimeout(timer);
@@ -147,10 +160,10 @@ export default function CanvasPreview(props: {
     if (!root) return;
     for (const item of view) {
       if (item.type === "scroll" && typeof item.top === "number" && Number.isFinite(item.top)) {
-        root.scrollTo({ top: Math.max(0, item.top) });
+        root.scrollTo?.({ top: Math.max(0, item.top) });
       }
       if (item.type === "focus" && typeof item.id === "string" && /^\d{1,12}$/.test(item.id)) {
-        root.querySelector(`[data-canvas-view="${item.id}"]`)?.scrollIntoView({ block: "start" });
+        root.querySelector(`[data-canvas-view="${item.id}"]`)?.scrollIntoView?.({ block: "start" });
       }
     }
   }, [view]);

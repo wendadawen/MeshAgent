@@ -172,12 +172,18 @@ export function CanvasChart({
   const normalized = stacked && Boolean(props.normalized);
   const values = series.map((item) => categories.map((_, i) => item.values[i] ?? null));
   if (normalized) {
+    let overflowed = false;
     categories.forEach((_, index) => {
       const total = values.reduce((sum, row) => sum + Math.max(0, row[index] ?? 0), 0);
+      if (!Number.isFinite(total)) {
+        overflowed = true;
+        return;
+      }
       for (const row of values)
         if (row[index] !== null)
           row[index] = total ? (Math.max(0, row[index] ?? 0) / total) * 100 : 0;
     });
+    if (overflowed) return <div className={styles.unsupported}>图表数值超出范围</div>;
   }
   const referenceLines = array(props.referenceLines)
     .slice(0, 8)

@@ -13,6 +13,7 @@ import { Icon } from "../../components/Icon";
 import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
+import { errorLine } from "../../state/errors";
 import { base64ToBytes } from "../../lib/bytes";
 import {
   acquirePage,
@@ -36,6 +37,12 @@ function resourceUrl(directory: string) {
 
 type DestroyablePdfDoc = PDFDocumentProxy & { destroy?: () => Promise<void> };
 
+function isPdfPasswordError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { name?: unknown; code?: unknown };
+  return rec.name === "PasswordException" || rec.code === 1 || rec.code === 2;
+}
+
 const OUTLINE_LEVELS = [styles.outlineL0, styles.outlineL1, styles.outlineL2, styles.outlineL3];
 const outlineLevelClass = (level: number) => OUTLINE_LEVELS[Math.min(3, Math.max(0, level))] ?? "";
 
@@ -49,6 +56,10 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [error, setError] = useState<string | null>(null);
+  const [passwordNeeded, setPasswordNeeded] = useState(false);
+  const [passwordDraft, setPasswordDraft] = useState("");
+  const [password, setPassword] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [width, setWidth] = useState(0);
   const [rendered, setRendered] = useState<{
     pdf: PDFDocumentProxy;
@@ -103,6 +114,12 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     };
   }, []);
 
+  useEffect(() => {
+    setPassword(null);
+    setPasswordDraft("");
+    setPasswordNeeded(false);
+  }, [props.base64]);
+
   // 加载 PDF 文档与目录大纲（切换文件时重置搜索态与缩放比）。
   useEffect(() => {
     let disposed = false;
@@ -112,6 +129,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     setPage(1);
     setZoom(100);
     setError(null);
+    setPasswordNeeded(false);
 
     let task: ReturnType<typeof getDocument>;
     let resolvedDoc: DestroyablePdfDoc | null = null;
@@ -119,6 +137,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
       // 变量承接参数，避免 pdf.js 类型未声明 isEvalSupported 时被多余属性检查拒绝。
       const source = {
         data: base64ToBytes(props.base64),
+        ...(password !== null ? { password } : {}),
         cMapUrl: resourceUrl("cmaps"),
         cMapPacked: true,
         standardFontDataUrl: resourceUrl("standard_fonts"),
@@ -129,7 +148,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
       };
       task = getDocument(source);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorLine(err));
       return;
     }
     void task.promise.then(
@@ -149,7 +168,13 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
         );
       },
       (err: unknown) => {
-        if (!disposed) setError(err instanceof Error ? err.message : String(err));
+        if (disposed) return;
+        if (isPdfPasswordError(err)) {
+          setPasswordNeeded(true);
+          setError(password !== null ? "密码不正确，请重试" : "该 PDF 已加密，请输入密码解锁");
+          return;
+        }
+        setError(errorLine(err));
       },
     );
     return () => {
@@ -161,7 +186,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
       void docToDestroy?.destroy?.().catch(() => undefined);
       void task.destroy().catch(() => undefined);
     };
-  }, [props.base64, resetNavigation, setOutline, bumpOutlineSeq]);
+  }, [props.base64, password, reloadTick, resetNavigation, setOutline, bumpOutlineSeq]);
 
   const bindCanvas = useCallback((el: HTMLCanvasElement | null) => {
     if (!el && canvasRef.current) {
@@ -264,7 +289,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
         }
       } catch (err) {
         if (!disposed) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(errorLine(err));
         }
       } finally {
         releaseOffscreen();
@@ -317,7 +342,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
             <Icon name="chevR" className={styles.prev} />
           </IconButton>
           <span>
-            {hasPages ? page : 0} / {pdf.numPages}
+            {hasPages ? page : 0} / {Math.max(0, pdf.numPages)}
           </span>
           <IconButton
             title="下一页"
@@ -405,11 +430,36 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
 
         <div ref={scrollRef} className={styles.scroll} aria-busy={rendering && !error}>
           {error ? (
-            <div className={chrome.paneEmpty} role="alert">
-              PDF 预览失败：{error}
+            <div className={`${chrome.paneEmpty} ${styles.errorState}`} role="alert">
+              <span>PDF 预览失败：{error}</span>
+              {passwordNeeded ? (
+                <form
+                  className={styles.unlockForm}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setPassword(passwordDraft);
+                    setReloadTick((t) => t + 1);
+                  }}
+                >
+                  <input
+                    type="password"
+                    className={styles.passwordInput}
+                    aria-label="PDF 解锁密码"
+                    placeholder="输入密码…"
+                    value={passwordDraft}
+                    onChange={(e) => setPasswordDraft(e.target.value)}
+                  />
+                  <Button size="xs" variant="primary" type="submit">
+                    解锁
+                  </Button>
+                </form>
+              ) : null}
+              <Button size="xs" variant="ghost" onClick={() => setReloadTick((t) => t + 1)}>
+                重试
+              </Button>
             </div>
           ) : null}
-          {pdf && pdf.numPages === 0 && !error ? (
+          {pdf && pdf.numPages <= 0 && !error ? (
             <div className={chrome.paneEmpty}>PDF 文件暂无页面</div>
           ) : null}
           {rendering && !error ? <div className={chrome.paneEmpty}>正在加载 PDF…</div> : null}

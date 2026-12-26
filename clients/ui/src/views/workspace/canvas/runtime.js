@@ -314,11 +314,25 @@
       prune(viewIds, usedViews);
       for (const effect of pendingEffects) effect();
       if (!changed) {
-        const state = JSON.stringify(localState);
+        let state = "";
+        const ownKeys = Object.keys(localState);
+        if (ownKeys.length === 0) {
+          state = "{}";
+        } else {
+          try {
+            const serialized = JSON.stringify(localState);
+            if (typeof serialized === "string" && serialized.length <= 262144 && serialized !== "{}") {
+              state = serialized;
+            }
+          } catch {
+            // 循环引用或 BigInt 等不可序列化状态仅跳过持久化，避免崩溃或误删既有存档。
+            state = "";
+          }
+        }
         const result = JSON.stringify({
           tree,
           view,
-          state: state.length <= 262144 ? state : "",
+          state,
         });
         view = [];
         if (result.length > 4000000) throw new Error("画布渲染数据超出预览上限");

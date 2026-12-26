@@ -201,7 +201,13 @@ function applyTextLayerHighlights(
     }
   }
   if (activeSpan) {
-    activeSpan.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    activeSpan.scrollIntoView?.({
+      block: "center",
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
   }
 }
 

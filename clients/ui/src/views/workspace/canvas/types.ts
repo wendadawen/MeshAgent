@@ -48,7 +48,14 @@ export function eventId(value: unknown): string | null {
 
 export function parseCanvasReply(raw: string) {
   if (raw.length > 4_000_000) throw new Error("画布内容超出预览上限");
-  const data = recordOf(JSON.parse(raw));
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("画布返回的数据格式无效");
+  }
+  const data = parsed as Record<string, unknown>;
+  if (!("tree" in data)) {
+    throw new Error("画布返回的数据缺少内容");
+  }
   let count = 0;
   const inspect = (value: unknown, depth: number) => {
     if (++count > 80_000 || depth > 80) throw new Error("画布内容超出预览上限");
