@@ -2,13 +2,18 @@
 //!
 //! 桌面端与移动端共用，不依赖具体界面框架。
 
-use std::collections::HashMap;
-use std::io::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use crate::notify::sanitize::{MAX_TITLE_CHARS, sanitize_notice_text};
+use crate::store_fs::{
+    MAX_STORE_BYTES, cleanup_stale_tmps, ensure_regular_single_link, ensure_safe_parent_dir,
+    lock_store_exclusive, open_read_no_follow, quarantine_corrupt_file, store_err, write_private,
+};
 use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 
@@ -70,7 +75,7 @@ struct StoreState {
     name_revs: HashMap<String, u64>,
 }
 
-/// 基于本地私有文件的 Hub 列表存储（按文件元数据指纹做内存缓存，避免高频重复读盘与 chmod）。
+/// 基于本地私有文件的 Hub 列表存储（按文件元数据指纹做内存缓存，并经 `hubs-v4.json.lock` 跨实例串行化写操作）。
 pub struct FileHubStore {
     path: PathBuf,
     write_lock: Mutex<StoreState>,
@@ -80,7 +85,7 @@ impl FileHubStore {
     /// 新一代 Link 不导入旧 Hub 配对。文件名只在连接层定义一次。
     pub fn in_app_dir(dir: &Path) -> Self {
         let path = dir.join("hubs-v4.json");
-        cleanup_stale_tmps(&path, false);
+        cleanup_stale_tmps(&path);
         Self {
             path,
             write_lock: Mutex::new(StoreState::default()),
@@ -88,21 +93,17 @@ impl FileHubStore {
     }
 
     fn file_stamp(&self) -> Result<Option<FileStamp>, ConnectorError> {
+        ensure_safe_parent_dir(&self.path, false)?;
         let meta = match std::fs::symlink_metadata(&self.path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(store_err(err)),
         };
-        if meta.file_type().is_symlink() {
-            return Err(store_err("Hub 列表文件不得为符号链接"));
-        }
-        if !meta.file_type().is_file() {
-            return Err(store_err("Hub 列表路径必须是普通文件"));
-        }
+        ensure_regular_single_link(&meta)?;
         Ok(Some(stamp_from_metadata(&meta)))
     }
 
-    /// 读改写整份列表，同一时刻只允许一个写入者。
+    /// 跨实例独占锁保护下读改写整份列表，同一时刻只允许一个写入者。
     fn update(
         &self,
         change: impl FnOnce(&mut StoreState, &mut Vec<HubConfig>),
@@ -111,6 +112,7 @@ impl FileHubStore {
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        let _flock = lock_store_exclusive(&self.path)?;
         let mut hubs = self.read_locked(&mut state.cache)?;
         change(&mut state, &mut hubs);
         self.commit_locked(&mut state.cache, hubs)
@@ -151,7 +153,7 @@ impl FileHubStore {
         Ok(HubEntry::from(&hub))
     }
 
-    /// 按添加顺序列出已保存的 Hub。
+    /// 按添加顺序列出已保存的 Hub（已按 `hub_id` 去重）。
     pub(crate) fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
         let mut state = self
             .write_lock
@@ -167,7 +169,7 @@ impl FileHubStore {
             .unwrap_or(false)
     }
 
-    /// 判断指定 `hub_id` 是否已配对且钉扎了匹配的 Hub 公钥。
+    /// 判断指定 `hub_id` 是否已配对且钉扎了匹配的 Hub 公钥（仅核对去重后的权威条目）。
     pub(crate) fn has_pinned_hub(
         &self,
         hub_id: &str,
@@ -176,10 +178,11 @@ impl FileHubStore {
         Ok(self
             .list()?
             .into_iter()
-            .any(|hub| hub.hub_id == hub_id && hub.hub_pub_key.as_deref() == Some(hub_pub_key)))
+            .find(|hub| hub.hub_id == hub_id)
+            .is_some_and(|hub| hub.hub_pub_key.as_deref() == Some(hub_pub_key)))
     }
 
-    /// 新增或更新（同一 `hub_id` 原位替换），并推进该 Hub 的名称修订号以屏蔽在途旧改名任务。
+    /// 新增或更新（同一 `hub_id` 原位替换并清除重复项），推进名称修订号屏蔽在途旧改名任务。
     pub(crate) fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
         self.update(|state, hubs| {
             state.name_revs.insert(hub.hub_id.clone(), next_name_rev());
@@ -200,38 +203,39 @@ impl FileHubStore {
         self.sync_hub_name_rev(hub_id, name, next_name_rev())
     }
 
-    /// 带单调修订号守卫的原子改名：拒绝晚到的低修订号旧名称覆盖新名称，杜绝并发乱序。
+    /// 带单调修订号守卫的原子改名：净化控制符/ANSI/BiDi 并拒绝低修订号旧名称覆盖新名称。
     pub(crate) fn sync_hub_name_rev(
         &self,
         hub_id: &str,
         name: &str,
         rev: u64,
     ) -> Result<bool, ConnectorError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let cleaned = sanitize_notice_text(name, MAX_TITLE_CHARS);
+        if cleaned.is_empty() {
             return Ok(false);
         }
         let mut state = self
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        let _flock = lock_store_exclusive(&self.path)?;
         if state.name_revs.get(hub_id).is_some_and(|&prev| rev < prev) {
             return Ok(false);
         }
-        state.name_revs.insert(hub_id.to_owned(), rev);
         let mut hubs = self.read_locked(&mut state.cache)?;
+        state.name_revs.insert(hub_id.to_owned(), rev);
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             return Ok(false);
         };
-        if target.name == trimmed {
+        if target.name == cleaned {
             return Ok(false);
         }
-        target.name = trimmed.to_owned();
+        target.name = cleaned;
         self.commit_locked(&mut state.cache, hubs)?;
         Ok(true)
     }
 
-    /// 锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝并发读-改-写丢失更新。
+    /// 跨实例锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝丢失更新。
     fn mutate_hub(
         &self,
         hub_id: &str,
@@ -241,6 +245,7 @@ impl FileHubStore {
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        let _flock = lock_store_exclusive(&self.path)?;
         let mut hubs = self.read_locked(&mut state.cache)?;
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             return Ok(None);
@@ -258,10 +263,11 @@ impl FileHubStore {
         cache: &mut Option<CachedHubs>,
         hubs: Vec<HubConfig>,
     ) -> Result<(), ConnectorError> {
-        write_private(&self.path, &hubs)?;
+        let deduped = dedup_hubs(hubs);
+        write_private(&self.path, &deduped)?;
         *cache = Some(CachedHubs {
             stamp: self.file_stamp()?,
-            hubs,
+            hubs: deduped,
         });
         Ok(())
     }
@@ -270,8 +276,6 @@ impl FileHubStore {
         &self,
         cache: &mut Option<CachedHubs>,
     ) -> Result<Vec<HubConfig>, ConnectorError> {
-        use std::io::Read as _;
-
         let stamp = self.file_stamp()?;
         if let Some(hit) = cache.as_ref()
             && hit.stamp == stamp
@@ -285,7 +289,7 @@ impl FileHubStore {
             });
             return Ok(Vec::new());
         };
-        let mut file = match std::fs::File::open(&self.path) {
+        let file = match open_read_no_follow(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 *cache = Some(CachedHubs {
@@ -296,10 +300,10 @@ impl FileHubStore {
             }
             Err(err) => return Err(store_err(err)),
         };
-        // 以已打开文件描述符核对元数据并执行权限收紧，阻断符号链接替换与路径竞态。
         let opened_meta = file.metadata().map_err(store_err)?;
-        if !opened_meta.file_type().is_file() {
-            return Err(store_err("Hub 列表路径必须是普通文件"));
+        ensure_regular_single_link(&opened_meta)?;
+        if opened_meta.len() > MAX_STORE_BYTES {
+            return Err(store_err("Hub 列表文件超出大小上限"));
         }
         #[cfg(unix)]
         {
@@ -307,16 +311,33 @@ impl FileHubStore {
             if opened_meta.dev() != expected.dev || opened_meta.ino() != expected.ino {
                 return Err(store_err("Hub 列表文件在读取期间被替换"));
             }
-            if (opened_meta.mode() & 0o777) != 0o600 {
+            // 使用 0o7777 掩码自愈剥离 setuid/setgid/sticky 等特殊权限位。
+            if (opened_meta.mode() & 0o7777) != 0o600 {
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(store_err)?;
             }
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(store_err)?;
-        let hubs: Vec<HubConfig> = serde_json::from_slice(&bytes).map_err(store_err)?;
-        let final_stamp = file
-            .metadata()
+        file.take(MAX_STORE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(store_err)?;
+        if bytes.len() as u64 > MAX_STORE_BYTES {
+            return Err(store_err("Hub 列表文件超出大小上限"));
+        }
+        let parsed: Vec<HubConfig> = match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!("Hub 列表文件已损坏，已隔离备份并恢复为空列表: {err}");
+                quarantine_corrupt_file(&self.path);
+                *cache = Some(CachedHubs {
+                    stamp: None,
+                    hubs: Vec::new(),
+                });
+                return Ok(Vec::new());
+            }
+        };
+        let hubs = dedup_hubs(parsed);
+        let final_stamp = std::fs::symlink_metadata(&self.path)
             .ok()
             .map(|meta| stamp_from_metadata(&meta))
             .or(Some(expected));
@@ -341,253 +362,29 @@ pub(crate) fn normalize_relay_url(
     )))
 }
 
+/// 按 `hub_id` 去重（保留首条权威记录），防止重复项致 `has_pinned_hub` 信任已废弃旧公钥。
+fn dedup_hubs(hubs: Vec<HubConfig>) -> Vec<HubConfig> {
+    let mut seen = HashSet::with_capacity(hubs.len());
+    hubs.into_iter()
+        .filter(|hub| seen.insert(hub.hub_id.clone()))
+        .collect()
+}
+
 fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
-    match hubs.iter_mut().find(|item| item.hub_id == hub.hub_id) {
-        Some(existing) => *existing = hub,
-        None => hubs.push(hub),
+    let id = hub.hub_id.clone();
+    if let Some(pos) = hubs.iter().position(|item| item.hub_id == id) {
+        hubs[pos] = hub;
+        let mut idx = 0;
+        hubs.retain(|item| {
+            let keep = idx == pos || item.hub_id != id;
+            idx += 1;
+            keep
+        });
+    } else {
+        hubs.push(hub);
     }
-}
-
-/// 清理异常崩溃遗留的同目录 `.tmp` 临时文件（启动时仅清其他 PID 残留；持锁写入前可清全部陈旧残留）。
-fn cleanup_stale_tmps(path: &Path, include_current_pid: bool) {
-    let (Some(dir), Some(base_name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let my_pid = std::process::id().to_string();
-    let prefix = format!("{base_name}.");
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".tmp") {
-            continue;
-        }
-        let Some(rest) = name.strip_prefix(&prefix) else {
-            continue;
-        };
-        let pid_part = rest.split('.').next().unwrap_or("");
-        if include_current_pid || pid_part != my_pid {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// 先写唯一 `0o600` 临时文件 + `sync_all` 再原子替换并 fsync 目录，避免异常掉电损坏本地凭证表。
-/// 不在写入前清理当前 PID 的 `.tmp` 文件，防止同进程多 `FileHubStore` 实例并发写盘互相删除活跃临时文件。
-fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(store_err("Hub 列表文件不得为符号链接"));
-        }
-        if !meta.file_type().is_file() {
-            return Err(store_err("Hub 列表路径必须是普通文件"));
-        }
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(store_err)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(store_err)?;
-        }
-    }
-    let bytes = serde_json::to_vec_pretty(hubs).map_err(store_err)?;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let write_res = options.open(&tmp).and_then(|mut file| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()
-    });
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(store_err(err));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(store_err(err));
-    }
-    #[cfg(unix)]
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
-
-fn store_err(err: impl std::fmt::Display) -> ConnectorError {
-    ConnectorError::Store(err.to_string())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hub(id: &str, token: &str) -> HubConfig {
-        HubConfig {
-            hub_id: id.into(),
-            name: format!("Hub {id}"),
-            lan_urls: vec!["ws://127.0.0.1:1/ws".into()],
-            relay_url: None,
-            hub_pub_key: None,
-            token: Some(token.into()),
-            network_mode: Default::default(),
-        }
-    }
-
-    #[test]
-    fn saves_replaces_and_removes_hubs_in_a_private_file() -> Result<(), ConnectorError> {
-        let dir = std::env::temp_dir().join(format!("mesh-hubs-{}", std::process::id()));
-        let store = FileHubStore::in_app_dir(&dir);
-        assert!(store.list()?.is_empty());
-        store.save(&hub("a", "t1"))?;
-        store.save(&hub("b", "t2"))?;
-        store.save(&hub("a", "t3"))?;
-        let hubs = store.list()?;
-        assert_eq!(hubs.len(), 2);
-        assert_eq!(hubs[0].token.as_deref(), Some("t3"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&store.path)
-                .map_err(store_err)?
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        store.remove("a")?;
-        assert_eq!(store.list()?.len(), 1);
-        assert!(store.sync_hub_name("b", "客厅主机")?);
-        assert!(!store.sync_hub_name("b", "客厅主机")?);
-        assert_eq!(store.list()?[0].name, "客厅主机");
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-    #[test]
-    fn fresh_pairing_ignores_old_file_and_reopens_current_network_modes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("mesh-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let old = dir.join("hubs.json");
-        let bytes =
-            br#"[{"hub_id":"old","name":"old","lan_urls":[],"token":"old","use_relay":false}]"#;
-        std::fs::write(&old, bytes)?;
-        let store = FileHubStore::in_app_dir(&dir);
-        assert!(store.list()?.is_empty());
-        for (i, mode) in [
-            crate::traits::NetworkMode::LanOnly,
-            crate::traits::NetworkMode::RelayOnly,
-            crate::traits::NetworkMode::Auto,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut entry = hub(&i.to_string(), "fresh");
-            entry.network_mode = mode;
-            store.save(&entry)?;
-            assert_eq!(FileHubStore::in_app_dir(&dir).list()?[i], entry);
-        }
-        assert_eq!(std::fs::read(old)?, bytes);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[test]
-    fn network_patch_distinguishes_missing_null_and_url_and_name_rev_blocks_stale_overwrite()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let missing: HubNetworkPatch = serde_json::from_value(serde_json::json!({}))?;
-        assert_eq!(missing.relay_url, None);
-
-        let cleared: HubNetworkPatch =
-            serde_json::from_value(serde_json::json!({ "relayUrl": null }))?;
-        assert_eq!(cleared.relay_url, Some(None));
-
-        let dir = std::env::temp_dir().join(format!("mesh-patch-rev-{}", std::process::id()));
-        let store = FileHubStore::in_app_dir(&dir);
-        let mut h = hub("h1", "tok");
-        h.relay_url = Some("wss://old.example.com".into());
-        store.save(&h)?;
-
-        // 省略字段保持既有 relay_url 不变。
-        let kept = store.update_network("h1", missing)?;
-        assert_eq!(kept.relay_url.as_deref(), Some("wss://old.example.com"));
-
-        // 非法协议、含凭据 user:pass@、#片段、控制字符查询参数与仅路径/查询/片段输入均须返回 InvalidInput 且不破坏已存配置。
-        for bad_raw in [
-            "https://relay.example.com",
-            "wss://user:pass@relay.example.com",
-            "wss://relay.example.com#frag",
-            "wss://relay.example.com?token=bad\r\nX-Inject:1",
-            "/",
-            "?token=abc",
-            "#frag",
-        ] {
-            let patch: HubNetworkPatch =
-                serde_json::from_value(serde_json::json!({ "relayUrl": bad_raw }))?;
-            let bad = store
-                .update_network("h1", patch)
-                .expect_err("应拒绝非法中继地址");
-            assert_eq!(bad.code, ErrorCode::InvalidInput, "输入 {bad_raw:?}");
-            assert_eq!(
-                store.list()?[0].relay_url.as_deref(),
-                Some("wss://old.example.com")
-            );
-        }
-
-        // 合法含 ?token= 的中继地址先通过校验，落盘时脱敏剥离查询参数。
-        let with_token: HubNetworkPatch = serde_json::from_value(
-            serde_json::json!({ "relayUrl": "wss://token.example.com/?token=secret" }),
-        )?;
-        assert_eq!(
-            store.update_network("h1", with_token)?.relay_url.as_deref(),
-            Some("wss://token.example.com")
-        );
-
-        // 纯空白字符串允许清空 relay_url。
-        let blank_patch: HubNetworkPatch =
-            serde_json::from_value(serde_json::json!({ "relayUrl": "   " }))?;
-        assert_eq!(store.update_network("h1", blank_patch)?.relay_url, None);
-
-        // 先恢复一个地址再验证显式 null 同样清空 relay_url。
-        let restore: HubNetworkPatch =
-            serde_json::from_value(serde_json::json!({ "relayUrl": "wss://old.example.com" }))?;
-        assert_eq!(
-            store.update_network("h1", restore)?.relay_url.as_deref(),
-            Some("wss://old.example.com")
-        );
-        let wiped = store.update_network("h1", cleared)?;
-        assert_eq!(wiped.relay_url, None);
-
-        // 合法 wss:// 更新成功。
-        let updated: HubNetworkPatch =
-            serde_json::from_value(serde_json::json!({ "relayUrl": "wss://new.example.com" }))?;
-        let saved = store.update_network("h1", updated)?;
-        assert_eq!(saved.relay_url.as_deref(), Some("wss://new.example.com"));
-
-        // 高修订号改名落盘后，迟到的低修订号旧改名必须被拒绝。
-        let rev_old = next_name_rev();
-        let rev_new = next_name_rev();
-        assert!(store.sync_hub_name_rev("h1", "新主机名", rev_new)?);
-        assert!(!store.sync_hub_name_rev("h1", "旧主机名", rev_old)?);
-        assert_eq!(store.list()?[0].name, "新主机名");
-
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

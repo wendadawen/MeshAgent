@@ -9,7 +9,7 @@ mod consumer;
 mod dismiss;
 mod reconcile;
 mod ring;
-mod sanitize;
+pub(crate) mod sanitize;
 mod session_cache;
 mod state;
 mod target;

@@ -9,6 +9,7 @@ mod html_preview;
 pub mod notify;
 mod pool;
 mod store;
+mod store_fs;
 mod traits;
 
 pub use bridge::{BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, run_event_forwarder};

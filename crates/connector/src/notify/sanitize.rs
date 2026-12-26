@@ -1,6 +1,6 @@
 //! 通知标识符与展示文本净化工具：阻断控制符、ANSI 转义、BiDi 覆写与零宽字符伪造。
 
-pub(super) const MAX_TITLE_CHARS: usize = 120;
+pub(crate) const MAX_TITLE_CHARS: usize = 120;
 pub(super) const MAX_BODY_CHARS: usize = 240;
 
 /// 判定是否为不可见格式符、BiDi 方向覆写符、行/段分隔符或零宽字符。
@@ -18,7 +18,7 @@ pub(super) fn is_invisible_format_char(ch: char) -> bool {
 
 /// 剥离 ANSI 转义序列（CSI `ESC [ ... @-~`、OSC `ESC ] ... BEL/ST` 与其他双字节 ESC 序列），
 /// 并过滤控制符与不可见格式符，最后折叠空白并按 Unicode 字符数截断。
-pub(super) fn sanitize_notice_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_notice_text(raw: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut chars = raw.chars().peekable();
     let mut prev_space = true;
