@@ -252,10 +252,10 @@ async fn cancelling_kill_process_tree_verified_during_sigterm_grace_still_escala
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    // 模拟屏蔽 SIGTERM 的子进程：收到 SIGTERM 时打印 GOT_TERM 但不退出，直到被 SIGKILL 结束。
+    // 模拟屏蔽 SIGTERM 的子进程：收到 SIGTERM 时打印 GOT_TERM 后继续阻塞不退出，直到被 SIGKILL 结束。
     let script = r#"
         exec 3<&0
-        /bin/sh -c 'trap "echo GOT_TERM" TERM; echo "TARGET $$"; /bin/cat <&3 >/dev/null' &
+        /bin/sh -c 'trap "echo GOT_TERM" TERM; echo "TARGET $$"; while :; do read _ <&3 || :; done' &
         wait
     "#;
     let mut agent = crate::agent_command(Path::new("/bin/sh"), Path::new("."))
