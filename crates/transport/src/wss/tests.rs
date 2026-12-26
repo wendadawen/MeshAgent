@@ -118,6 +118,80 @@ fn sanitize_and_redact_block_all_userinfo_bypass_vectors() {
     );
 }
 
+#[test]
+fn sanitize_redact_and_query_filter_cover_nested_at_secret_numeric_pass_and_double_encoding() {
+    let leak_cases = [
+        (
+            "wss://relay.example.com/proxy/user:pass@host/http://a:b@inner/p",
+            "wss://relay.example.com/proxy/host/http://inner/p",
+            &["user:", "pass", "a:b"][..],
+        ),
+        (
+            "wss://alice.smith:1234/ws@relay.example.com/ws",
+            "wss://relay.example.com/ws",
+            &["alice.smith", "1234", "ws@"][..],
+        ),
+        (
+            "wss://user:123/456@relay.example.com/ws",
+            "wss://relay.example.com/ws",
+            &["user:123", "456@"][..],
+        ),
+        (
+            "wss://relay.example.com/@secret@host/ws",
+            "wss://relay.example.com/host/ws",
+            &["@secret", "secret@"][..],
+        ),
+    ];
+    for (input, expected, forbidden) in leak_cases {
+        let sanitized = sanitize_relay_url_for_pairing(input);
+        assert_eq!(sanitized, expected, "sanitize failed for {input}");
+        let redacted = redact_relay_url_for_debug(input);
+        for word in forbidden {
+            assert!(
+                !sanitized.contains(word),
+                "sanitize leaked {word} in {sanitized} (from {input})"
+            );
+            assert!(
+                !redacted.contains(word),
+                "redact leaked {word} in {redacted} (from {input})"
+            );
+        }
+    }
+
+    // 多轮编码与大小写混淆的 token / node_id 参数必须全部剥离。
+    let normalized = build_relay_ws_url_normalized(
+        "wss://relay.example.com/?TOKEN=a&%2574oken=b&%74oken=c&NODE_ID=evil&%256eode_id=bad&ok=1",
+        "hub",
+        "node_id",
+        "real-hub",
+        true,
+    );
+    assert_eq!(normalized, "wss://relay.example.com/hub?node_id=real-hub&ok=1");
+}
+
+#[test]
+fn validate_relay_url_rejects_trim_crlf_duplicate_token_and_invalid_utf8() {
+    let bad_urls = [
+        "\r\nwss://relay.example.com",
+        "wss://relay.example.com\r\n",
+        " wss://relay.example.com",
+        "wss://relay.example.com/?token=good&token=bad%0d%0aX-Inject:1",
+        "wss://relay.example.com/?token=good&%74oken=bad%0d%0aX-Inject:1",
+        "wss://relay.example.com/?%74oken=bad%0d%0aX-Inject:1",
+        "wss://relay.example.com/?token=good&TOKEN=dup",
+        "wss://relay.example.com/?token=%FF%FE",
+        "wss://relay.example.com/?extra=%FF%FE",
+        "wss://relay.example.com/?extra=a%250d%250ab",
+    ];
+    for bad in bad_urls {
+        assert!(
+            validate_relay_url(bad).is_err(),
+            "必须拒绝非法中继地址: {bad:?}"
+        );
+    }
+    assert!(validate_relay_url("wss://relay.example.com/?token=abc%25def&region=sg").is_ok());
+}
+
 #[tokio::test]
 async fn connect_and_listener_reject_invalid_node_id() {
     let kp = Arc::new(crate::crypto::NoiseKeypair::generate().expect("kp"));

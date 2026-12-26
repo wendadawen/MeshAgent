@@ -37,8 +37,17 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// 百分比解码查询参数片段（兼容 `%XX` 十六进制字节）。
+/// 百分比解码查询参数片段（兼容 `%XX` 十六进制字节，非法 UTF-8 替换为 U+FFFD）。
 pub fn percent_decode(raw: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(raw)).into_owned()
+}
+
+/// 严格百分比解码：遇到非法 UTF-8 字节序列（如 `%FF%FE`）立即返回错误，避免有损替换放行脏输入。
+pub fn percent_decode_strict(raw: &str) -> Result<String, &'static str> {
+    String::from_utf8(percent_decode_bytes(raw)).map_err(|_| "包含非法 UTF-8 百分比编码")
+}
+
+fn percent_decode_bytes(raw: &str) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -54,7 +63,7 @@ pub fn percent_decode(raw: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -125,6 +134,8 @@ mod tests {
         assert_eq!(percent_decode("hub%2D1%20test"), "hub-1 test");
         assert_eq!(percent_decode("%74oken"), "token");
         assert_eq!(percent_decode("bad%ZZ%2"), "bad%ZZ%2");
+        assert_eq!(percent_decode_strict("%74oken"), Ok("token".to_owned()));
+        assert!(percent_decode_strict("%FF%FE").is_err());
     }
 
     #[test]

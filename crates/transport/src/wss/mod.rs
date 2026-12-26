@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
-use crate::shared::{is_valid_relay_id, percent_decode, unmap_ipv4};
+use crate::shared::{is_valid_relay_id, percent_decode, percent_decode_strict, unmap_ipv4};
 use crate::traits::{Channel, TransportError};
 use crate::ws::connect_encrypted_ws;
 
@@ -49,12 +49,20 @@ pub(super) fn validate_node_id(node_id: &str) -> Result<(), TransportError> {
 }
 
 /// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
+/// 拒绝首尾空白/控制字符、非法 UTF-8 百分比编码及任何重复 `token` 参数中的 CRLF。
 pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
-    let trimmed = raw.trim();
-    if trimmed.contains('#') {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || raw.trim() != raw
+    {
+        return Err(TransportError::Connect(
+            "中继地址不允许包含首尾空白或控制字符".into(),
+        ));
+    }
+    if raw.contains('#') {
         return Err(TransportError::Connect("中继地址不允许包含 # 片段".into()));
     }
-    let uri: Uri = trimmed
+    let uri: Uri = raw
         .parse()
         .map_err(|err| TransportError::Connect(format!("中继地址格式非法: {err}")))?;
     let scheme = uri.scheme_str().unwrap_or("");
@@ -106,15 +114,81 @@ pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
             "非本机中继地址必须使用 wss:// 加密传输".into(),
         ));
     }
-    if let Some(secret) = extract_relay_token(trimmed) {
-        HeaderValue::from_str(&format!("Bearer {secret}"))
-            .map_err(|err| TransportError::Connect(format!("中继口令包含非法请求头字符: {err}")))?;
-    }
+    validate_relay_query(raw)?;
     Ok(format!(
         "{}{}",
         scheme.to_ascii_lowercase(),
-        &trimmed[scheme.len()..]
+        &raw[scheme.len()..]
     ))
+}
+
+const MAX_PERCENT_DECODE_PASSES: usize = 8;
+
+/// 严格多轮百分比解码（封顶 8 轮），拒绝非法 UTF-8（如 `%FF%FE`）与恶意嵌套编码。
+fn percent_decode_iter_strict(raw: &str) -> Result<String, TransportError> {
+    let mut cur = raw.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let next = percent_decode_strict(&cur)
+            .map_err(|_| TransportError::Connect("中继地址查询参数包含非法 UTF-8".into()))?;
+        if next == cur {
+            return Ok(cur);
+        }
+        cur = next;
+    }
+    Err(TransportError::Connect("中继地址查询参数编码嵌套过深".into()))
+}
+
+fn has_control_after_iter_decode(raw: &str) -> bool {
+    let mut cur = raw.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        if cur.bytes().any(|b| b.is_ascii_control()) {
+            return true;
+        }
+        let next = percent_decode(&cur);
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+fn validate_relay_query(raw: &str) -> Result<(), TransportError> {
+    let Some((_, query)) = raw.split_once('?') else {
+        return Ok(());
+    };
+    let mut seen_token = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key_canon = percent_decode_iter_strict(raw_key)?;
+        let val_once = percent_decode_strict(raw_val)
+            .map_err(|_| TransportError::Connect("中继地址查询参数包含非法 UTF-8".into()))?;
+        if key_canon.bytes().any(|b| b.is_ascii_control())
+            || val_once.bytes().any(|b| b.is_ascii_control())
+            || has_control_after_iter_decode(raw_val)
+        {
+            return Err(TransportError::Connect(
+                "中继地址查询参数不允许包含控制字符或 CRLF".into(),
+            ));
+        }
+        if key_canon.eq_ignore_ascii_case("token") {
+            if seen_token {
+                return Err(TransportError::Connect(
+                    "中继地址不允许重复携带多个 token 参数".into(),
+                ));
+            }
+            seen_token = true;
+            if !val_once.is_empty() {
+                HeaderValue::from_str(&format!("Bearer {val_once}")).map_err(|err| {
+                    TransportError::Connect(format!("中继口令包含非法请求头字符: {err}"))
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 剥离中继地址上的查询参数、片段与用户信息（如 `?token=...`、`user:pass@`），避免泄露到配对码、存储或日志。
@@ -168,7 +242,10 @@ fn is_plain_host_port(authority: &str) -> bool {
     match authority.split_once(':') {
         None => true,
         Some((host, port)) => {
-            !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            !host.is_empty()
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
         }
     }
 }
@@ -209,26 +286,15 @@ fn find_credential_at(s: &str) -> Option<usize> {
     None
 }
 
-fn strip_path_credentials(path: &str, marker: &str) -> String {
-    if !path.contains('@') {
-        return path.to_owned();
-    }
-    if let Some(idx) = path.find("://") {
-        let bytes = path.as_bytes();
-        let mut extra = idx + 3;
-        while bytes.get(extra) == Some(&b'/') {
-            extra += 1;
-        }
-        let (head, nested_rest) = path.split_at(extra);
-        return format!("{head}{}", strip_rest_credentials(nested_rest, marker));
-    }
+fn strip_path_segments(path: &str, marker: &str) -> String {
     let mut out = String::with_capacity(path.len() + marker.len());
     for (i, seg) in path.split('/').enumerate() {
         if i > 0 {
             out.push('/');
         }
-        if let Some((_, tail)) = seg.rsplit_once('@')
-            && !seg.starts_with('@')
+        // 仅保留 lone 前导 @handle（如 /@alice），剥离 user:pass@host 与 @secret@host。
+        if let Some((before, tail)) = seg.rsplit_once('@')
+            && !before.is_empty()
         {
             out.push_str(marker);
             out.push_str(tail);
@@ -239,24 +305,56 @@ fn strip_path_credentials(path: &str, marker: &str) -> String {
     out
 }
 
+fn strip_path_credentials(path: &str, marker: &str) -> String {
+    if !path.contains('@') {
+        return path.to_owned();
+    }
+    if let Some(idx) = path.find("://") {
+        let bytes = path.as_bytes();
+        let mut extra = idx + 3;
+        while bytes.get(extra) == Some(&b'/') {
+            extra += 1;
+        }
+        let (before_scheme, nested_rest) = path.split_at(extra);
+        // 嵌套 `://` 前的路径段同样可能携带 `user:pass@`，不得早退原样放行。
+        return format!(
+            "{}{}",
+            strip_path_segments(before_scheme, marker),
+            strip_rest_credentials(nested_rest, marker)
+        );
+    }
+    strip_path_segments(path, marker)
+}
+
 fn strip_rest_credentials(rest: &str, marker: &str) -> String {
     let auth_end = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(auth_end);
     if let Some((_, host_port)) = authority.rsplit_once('@') {
-        format!(
+        return format!(
             "{marker}{host_port}{}",
             strip_path_credentials(path, marker)
-        )
-    } else if !path.is_empty() && !is_plain_host_port(authority) {
-        if let Some(at_pos) = find_credential_at(rest) {
-            let after_at = &rest[at_pos + 1..];
-            format!("{marker}{}", strip_path_credentials(after_at, marker))
-        } else {
-            format!("{authority}{}", strip_path_credentials(path, marker))
-        }
-    } else {
-        format!("{authority}{}", strip_path_credentials(path, marker))
+        );
     }
+    if !path.is_empty() {
+        let path_before_scheme = path.find("://").map_or(path, |idx| &path[..idx]);
+        let suspect_user_pass = !is_plain_host_port(authority) || authority.contains(':');
+        if suspect_user_pass
+            && let Some(rel_at) = find_credential_at(if !is_plain_host_port(authority) {
+                rest
+            } else {
+                path_before_scheme
+            })
+        {
+            let at_pos = if !is_plain_host_port(authority) {
+                rel_at
+            } else {
+                auth_end + rel_at
+            };
+            let after_at = &rest[at_pos + 1..];
+            return format!("{marker}{}", strip_path_credentials(after_at, marker));
+        }
+    }
+    format!("{authority}{}", strip_path_credentials(path, marker))
 }
 
 pub(super) fn build_relay_ws_url(
@@ -274,6 +372,14 @@ pub(super) fn build_relay_ws_url(
         param_val,
         include_query,
     ))
+}
+
+fn is_reserved_query_key(raw_key: &str, param_key: &str) -> bool {
+    // 多轮严格解码并忽略大小写，拦截 TOKEN、%74oken、%2574oken 及非法编码绕过（失败闭锁）。
+    let Ok(decoded) = percent_decode_iter_strict(raw_key) else {
+        return true;
+    };
+    decoded.eq_ignore_ascii_case("token") || decoded.eq_ignore_ascii_case(param_key)
 }
 
 fn build_relay_ws_url_normalized(
@@ -298,9 +404,7 @@ fn build_relay_ws_url_normalized(
                 continue;
             }
             let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-            let decoded_key = percent_decode(raw_key);
-            // 解码后再比对，防止 %74oken 或 %6eode_id 绕过剥离与防覆盖过滤。
-            if decoded_key == "token" || decoded_key == param_key {
+            if is_reserved_query_key(raw_key, param_key) {
                 continue;
             }
             out.push('&');
@@ -335,10 +439,11 @@ fn extract_relay_token(raw: &str) -> Option<String> {
     let query = raw.split_once('?')?.1.split('#').next().unwrap_or("");
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
-            && percent_decode(k) == "token"
+            && let Ok(key) = percent_decode_iter_strict(k)
+            && key.eq_ignore_ascii_case("token")
             && !v.is_empty()
         {
-            return Some(percent_decode(v));
+            return percent_decode_strict(v).ok();
         }
     }
     None
