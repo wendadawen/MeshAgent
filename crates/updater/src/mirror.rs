@@ -74,7 +74,10 @@ pub(crate) fn normalize_mirror_prefix(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none_or(|h| h.is_empty()) {
+    if parsed.scheme() != "https"
+        || parsed.port() == Some(0)
+        || parsed.host_str().is_none_or(|h| h.is_empty())
+    {
         return None;
     }
     if !parsed.username().is_empty()
@@ -93,51 +96,144 @@ pub(crate) fn is_github_host(host: &str) -> bool {
     GITHUB_HOSTS.iter().any(|g| g.eq_ignore_ascii_case(host))
 }
 
-/// 严格校验 GitHub 官方 `https://github.com` 链接：禁非默认端口、内嵌凭据与降级协议。
+/// 判断地址是否为可安全重写加速镜像的 GitHub 官方 HTTPS 地址（禁非默认端口与内嵌凭据）。
+fn is_mirrorable_github_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(is_github_host)
+}
+
+/// 严格校验 GitHub 官方 `https://github.com` 链接：禁非默认端口、内嵌凭据、查询串、片段与降级协议。
 fn is_clean_github_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
         && url
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
 }
 
-/// 拒绝路径穿越与转义分隔符（`%2e%2e`、`%2e.`、`.%2e`、`%2f`、`%5c`、`\` 及 `.`/`..`/空路径段）。
-pub(crate) fn has_unsafe_path_str(raw: &str) -> bool {
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 单层百分号解码：无有效 `%XX` 序列时返回 `None`。
+fn decode_percent_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            changed = true;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    changed.then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+const MAX_PERCENT_DECODE_PASSES: usize = 8;
+
+fn contains_unsafe_path_token(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("%2e%2e")
         || lower.contains("%2e.")
         || lower.contains(".%2e")
         || lower.contains("%2f")
         || lower.contains("%5c")
+        || lower.contains("%00")
         || raw.contains('\\')
+        || raw.contains('\0')
+}
+
+/// 拒绝路径穿越、空字节、转义分隔符及多重百分号编码伪装（含 `%252e%252e`、`%252f`、`%255c`、`%2500`）。
+pub(crate) fn has_unsafe_path_str(raw: &str) -> bool {
+    if contains_unsafe_path_token(raw) {
+        return true;
+    }
+    let mut cur = raw.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let Some(next) = decode_percent_once(&cur) else {
+            return false;
+        };
+        if contains_unsafe_path_token(&next) {
+            return true;
+        }
+        cur = next;
+    }
+    // 超过解码轮次上限仍可继续展开，视为恶意嵌套编码。
+    decode_percent_once(&cur).is_some()
+}
+
+fn has_unsafe_release_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+        return true;
+    }
+    let mut cur = seg.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let Some(next) = decode_percent_once(&cur) else {
+            return false;
+        };
+        if next.is_empty()
+            || next == "."
+            || next == ".."
+            || next.contains('/')
+            || next.contains('\\')
+            || next.contains('\0')
+        {
+            return true;
+        }
+        cur = next;
+    }
+    decode_percent_once(&cur).is_some()
 }
 
 fn has_unsafe_release_path(url: &Url) -> bool {
     has_unsafe_path_str(url.as_str())
         || url
             .path_segments()
-            .is_none_or(|mut segs| segs.any(|s| s.is_empty() || s == "." || s == ".."))
+            .is_none_or(|mut segs| segs.any(has_unsafe_release_segment))
 }
 
-/// 统一校验 `https://github.com/{repo}/releases/...` 下载路径（可选放行 `latest/download/`）。
+/// 按 ASCII 大小写不敏感匹配前缀（用于 GitHub `owner/repo` 路径段），返回原始切片剩余部分。
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&input[prefix.len()..])
+}
+
+/// 统一校验 `https://github.com/{repo}/releases/...` 下载路径（`owner/repo` 按 GitHub 规则大小写不敏感，可选放行 `latest/download/`）。
 fn is_allowed_repo_release_url(repo: &str, url: &Url, allow_latest: bool) -> bool {
     if repo.is_empty() || !is_clean_github_url(url) || has_unsafe_release_path(url) {
         return false;
     }
-    let path = url.path();
-    let download_prefix = format!("/{repo}/releases/download/");
-    if let Some(rest) = path.strip_prefix(&download_prefix) {
+    let repo_prefix = format!("/{repo}/");
+    let Some(after_repo) = strip_prefix_ignore_ascii_case(url.path(), &repo_prefix) else {
+        return false;
+    };
+    if let Some(rest) = after_repo.strip_prefix("releases/download/") {
         // 严格限定 `<tag>/<asset>` 两段，拦截 `v1/%2e%2e/a` 被 Url::parse 折叠后的单段残留。
         return rest.split('/').count() == 2 && !rest.ends_with('/');
     }
-    if allow_latest {
-        let latest_prefix = format!("/{repo}/releases/latest/download/");
-        if let Some(rest) = path.strip_prefix(&latest_prefix) {
-            return rest.split('/').count() == 1 && !rest.is_empty();
-        }
+    if allow_latest && let Some(rest) = after_repo.strip_prefix("releases/latest/download/") {
+        return rest.split('/').count() == 1 && !rest.is_empty();
     }
     false
 }
@@ -253,21 +349,27 @@ where
     Err(last_error.unwrap_or_else(|| "无法连接到更新服务".into()))
 }
 
-/// 仅对 GitHub 域名拼上加速镜像前缀，其余地址保持不变。
+/// 仅对无凭据、默认端口的 GitHub HTTPS 域名拼上加速镜像前缀，其余地址保持不变。
 pub fn apply_mirror_prefix(prefix: Option<&str>, target: &Url) -> Url {
     let Some(clean) = prefix.and_then(normalize_mirror_prefix) else {
         return target.clone();
     };
-    let is_github = target.scheme() == "https" && target.host_str().is_some_and(is_github_host);
-    if !is_github {
+    if !is_mirrorable_github_url(target) {
         return target.clone();
     }
     Url::parse(&format!("{clean}{target}")).unwrap_or_else(|_| target.clone())
 }
 
+/// 路由候选偏好：显式区分「尚未探测（检查阶段）」「官方源胜出」「指定镜像胜出」。
+enum RoutePreference<'a> {
+    None,
+    Official,
+    Mirror(&'a str),
+}
+
 /// 统一的镜像与代理尝试序列构造：`(镜像前缀, 是否走系统代理)`。
 fn build_route_attempts(
-    preferred_prefix: Option<&str>,
+    preference: RoutePreference<'_>,
     cfg: &UpdaterConfig,
     has_proxy: bool,
 ) -> Vec<(Option<String>, bool)> {
@@ -294,33 +396,56 @@ fn build_route_attempts(
         push((None, true));
     }
     push((None, false));
-    // 检查更新后可能已切换镜像，旧优胜者只能调整当前候选的顺序。
-    if let Some(prefix) = preferred_prefix.and_then(normalize_mirror_prefix)
-        && let Some(pos) = attempts
-            .iter()
-            .position(|(p, _)| p.as_ref() == Some(&prefix))
-    {
-        attempts[..=pos].rotate_right(1);
+    match preference {
+        RoutePreference::None => {}
+        RoutePreference::Official => {
+            // 官方源已在检查阶段胜出：将代理/直连前置，镜像仅作下载失败时的回落。
+            attempts.sort_by_key(|(prefix, _)| prefix.is_some());
+        }
+        RoutePreference::Mirror(raw) => {
+            // 检查更新后可能已切换镜像，旧优胜者只能调整当前候选的顺序。
+            if let Some(prefix) = normalize_mirror_prefix(raw)
+                && let Some(pos) = attempts
+                    .iter()
+                    .position(|(p, _)| p.as_ref() == Some(&prefix))
+            {
+                attempts[..=pos].rotate_right(1);
+            }
+        }
     }
     attempts
 }
 
 /// 按当前模式生成「检查更新」的尝试顺序：`(镜像前缀, 是否走系统代理)`。
 pub fn build_check_attempts(cfg: &UpdaterConfig, has_proxy: bool) -> Vec<(Option<String>, bool)> {
-    build_route_attempts(None, cfg, has_proxy)
+    build_route_attempts(RoutePreference::None, cfg, has_proxy)
 }
 
 /// 生成安装包下载候选序列：`(目标 URL, 镜像前缀, 是否走系统代理)`。
 ///
-/// 镜像候选一律直连（`use_proxy = false`），原站 GitHub 候选按系统代理存在情况先代理再直连回落。
+/// - 对非可镜像 GitHub 地址直接跳过镜像候选，按代理优先、直连回落返回；
+/// - `winning_prefix` 为 `Some(p)` 表示镜像 `p` 在检查阶段胜出；为 `None` 表示官方源胜出
+///   （优先官方代理/直连，配置的镜像仅作回落）。
 pub fn build_download_attempts(
     winning_prefix: Option<&str>,
     cfg: &UpdaterConfig,
     has_proxy: bool,
     original: &Url,
 ) -> Vec<(Url, Option<String>, bool)> {
+    if !is_mirrorable_github_url(original) {
+        let mut out = Vec::new();
+        if has_proxy {
+            out.push((original.clone(), None, true));
+        }
+        out.push((original.clone(), None, false));
+        return out;
+    }
+    let preference = match winning_prefix {
+        Some(prefix) => RoutePreference::Mirror(prefix),
+        None => RoutePreference::Official,
+    };
     let mut out = Vec::new();
-    for (prefix, use_proxy) in build_route_attempts(winning_prefix, cfg, has_proxy) {
+    for (prefix, use_proxy) in build_route_attempts(preference, cfg, has_proxy) {
         let url = apply_mirror_prefix(prefix.as_deref(), original);
         if !out
             .iter()
@@ -332,8 +457,24 @@ pub fn build_download_attempts(
     out
 }
 
-/// 读取常见代理环境变量（仅返回 `http` / `https` 代理供更新器使用）。
+/// 读取非空的 `NO_PROXY` / `no_proxy` 环境变量值（优先大写，空串继续回落小写）。
+pub(crate) fn env_no_proxy() -> Option<String> {
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 读取常见代理环境变量（仅返回 `http` / `https` 代理供更新器使用；`NO_PROXY=*` 时直接返回 `None`）。
 pub fn system_proxy_url() -> Option<Url> {
+    if env_no_proxy().is_some_and(|raw| raw.split(',').any(|item| item.trim() == "*")) {
+        return None;
+    }
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -369,6 +510,9 @@ pub(crate) async fn load_config(path: &Path) -> UpdaterConfig {
     };
     let mut cfg: UpdaterConfig = serde_json::from_slice(&bytes).unwrap_or_default();
     cfg.custom_url = normalize_mirror_prefix(&cfg.custom_url).unwrap_or_default();
+    if cfg.mode == MirrorMode::Custom && cfg.custom_url.is_empty() {
+        cfg.mode = MirrorMode::Auto;
+    }
     cfg
 }
 

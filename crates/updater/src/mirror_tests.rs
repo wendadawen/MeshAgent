@@ -9,10 +9,22 @@ fn normalizes_valid_https_mirror_and_rejects_invalid() {
     assert_eq!(normalize_mirror_prefix("http://insecure.example.com"), None);
     assert_eq!(normalize_mirror_prefix("https://user:pw@example.com"), None);
     assert_eq!(normalize_mirror_prefix("https://example.com?a=1"), None);
+    assert_eq!(
+        normalize_mirror_prefix("https://mirror.example.com:0/"),
+        None
+    );
+    assert_eq!(
+        normalize_mirror_prefix("https://mirror.example.com:0/prefix"),
+        None
+    );
+    assert_eq!(
+        normalize_mirror_prefix("https://mirror.example.com:8443"),
+        Some("https://mirror.example.com:8443/".into())
+    );
 }
 
 #[test]
-fn applies_mirror_only_to_github_hosts() {
+fn applies_mirror_only_to_clean_github_hosts() {
     let gh =
         Url::parse("https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json")
             .unwrap();
@@ -22,11 +34,21 @@ fn applies_mirror_only_to_github_hosts() {
         "https://mirror.example.com/https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json"
     );
 
-    let other = Url::parse("https://example.com/file.tar.gz").unwrap();
-    assert_eq!(
-        apply_mirror_prefix(Some("https://mirror.example.com"), &other),
-        other
-    );
+    for untouched in [
+        "https://example.com/file.tar.gz",
+        "http://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
+        "https://user:secret@github.com/wendadawen/MeshAgent/releases/download/v1/a.apk",
+        "https://:secret@github.com/wendadawen/MeshAgent/releases/download/v1/a.apk",
+        "https://user@github.com/wendadawen/MeshAgent/releases/download/v1/a.apk",
+        "https://github.com:8443/wendadawen/MeshAgent/releases/download/v1/a.apk",
+    ] {
+        let url = Url::parse(untouched).unwrap();
+        assert_eq!(
+            apply_mirror_prefix(Some("https://mirror.example.com"), &url),
+            url,
+            "不得向非默认端口、含凭据或非 GitHub 地址拼接镜像前缀: {untouched}"
+        );
+    }
 }
 
 #[test]
@@ -67,6 +89,63 @@ fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
 }
 
 #[test]
+fn download_attempts_keep_official_first_when_official_won_and_skip_mirrors_for_non_github() {
+    let gh = Url::parse(
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
+    )
+    .unwrap();
+    // winning_prefix = None 表示官方源在检查阶段胜出：代理与直连必须排在内置镜像之前。
+    let official_won = build_download_attempts(None, &UpdaterConfig::default(), true, &gh);
+    assert_eq!(official_won.len(), 4);
+    assert_eq!(
+        (
+            official_won[0].0.clone(),
+            official_won[0].1.clone(),
+            official_won[0].2
+        ),
+        (gh.clone(), None, true)
+    );
+    assert_eq!(
+        (
+            official_won[1].0.clone(),
+            official_won[1].1.clone(),
+            official_won[1].2
+        ),
+        (gh.clone(), None, false)
+    );
+    assert_eq!(official_won[2].1.as_deref(), Some(BUILTIN_MIRRORS[0]));
+    assert!(!official_won[2].2);
+    assert_eq!(official_won[3].1.as_deref(), Some(BUILTIN_MIRRORS[1]));
+    assert!(!official_won[3].2);
+
+    let official_direct = build_download_attempts(None, &UpdaterConfig::default(), false, &gh);
+    assert_eq!(official_direct.len(), 3);
+    assert_eq!(
+        (
+            official_direct[0].0.clone(),
+            official_direct[0].1.clone(),
+            official_direct[0].2
+        ),
+        (gh.clone(), None, false)
+    );
+    assert_eq!(official_direct[1].1.as_deref(), Some(BUILTIN_MIRRORS[0]));
+    assert_eq!(official_direct[2].1.as_deref(), Some(BUILTIN_MIRRORS[1]));
+
+    // 非 GitHub URL 不得绑定镜像前缀，且必须保持代理优先、直连回落。
+    let other = Url::parse("https://example.com/pkg.apk").unwrap();
+    let other_attempts = build_download_attempts(
+        Some(BUILTIN_MIRRORS[0]),
+        &UpdaterConfig::default(),
+        true,
+        &other,
+    );
+    assert_eq!(
+        other_attempts,
+        vec![(other.clone(), None, true), (other, None, false)]
+    );
+}
+
+#[test]
 fn previous_custom_mirror_cannot_reenter_after_config_change() {
     for mode in [MirrorMode::Auto, MirrorMode::Direct, MirrorMode::Custom] {
         let cfg = UpdaterConfig {
@@ -75,7 +154,7 @@ fn previous_custom_mirror_cannot_reenter_after_config_change() {
             ..Default::default()
         };
         assert_eq!(
-            build_route_attempts(Some("https://old.example/"), &cfg, true),
+            build_route_attempts(RoutePreference::Mirror("https://old.example/"), &cfg, true),
             build_check_attempts(&cfg, true)
         );
     }
@@ -119,6 +198,15 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         "https://github.com/wendadawen/MeshAgent/releases/download/../../evil/MeshAgent/a.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/%2e%2e/a.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz?next=%2e%2e",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz?redirect=https://evil.example",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz?",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz#frag",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz#",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/%252e%252e/a.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%252fa.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%255ca.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%00.tar.gz",
+        "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a%2500.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%2fa.tar.gz",
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir%5ca.tar.gz",
         r"https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/dir\a.tar.gz",
@@ -147,6 +235,16 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         &upper_host
     ));
     assert!(is_allowed_endpoint_download(&endpoints, &upper_host));
+    // GitHub owner/repo 大小写不敏感，必须放行合法资产。
+    let mixed_repo = Url::parse(
+        "https://github.com/Wendadawen/meshagent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+    )
+    .unwrap();
+    assert!(is_allowed_release_asset(
+        "wendadawen/MeshAgent",
+        &mixed_repo
+    ));
+    assert!(is_allowed_endpoint_download(&endpoints, &mixed_repo));
     // 空端点或无效端点必须显式拒绝，绝不静默回落放行默认仓库。
     assert!(!is_allowed_endpoint_download(&[], &tagged));
     let non_gh = vec![Url::parse("https://example.com/latest.json").unwrap()];
@@ -303,4 +401,41 @@ async fn concurrent_save_config_writes_never_race_or_corrupt() {
     }
     tokio::fs::remove_dir_all(&dir).await.unwrap();
     assert_eq!(names, vec!["updater.json"]);
+}
+
+#[tokio::test]
+async fn load_config_falls_back_to_auto_when_custom_url_is_invalid() {
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-updater-cfg-fallback-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join("updater.json");
+    tokio::fs::write(
+        &path,
+        br#"{"mode":"custom","customUrl":"http://insecure.example.com","autoCheck":false}"#,
+    )
+    .await
+    .unwrap();
+    let loaded = load_config(&path).await;
+    assert_eq!(loaded.mode, MirrorMode::Auto);
+    assert!(loaded.custom_url.is_empty());
+    assert!(!loaded.auto_check);
+
+    // 端口 :0 同样必须被拒绝并回落到 Auto。
+    tokio::fs::write(
+        &path,
+        br#"{"mode":"custom","customUrl":"https://mirror.example.com:0/","autoCheck":true}"#,
+    )
+    .await
+    .unwrap();
+    let loaded_zero = load_config(&path).await;
+    assert_eq!(loaded_zero.mode, MirrorMode::Auto);
+    assert!(loaded_zero.custom_url.is_empty());
+    assert!(loaded_zero.auto_check);
+
+    tokio::fs::remove_dir_all(&dir).await.unwrap();
 }
