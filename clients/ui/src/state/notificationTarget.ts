@@ -2,12 +2,14 @@
 
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
-import { toError } from "./errors";
+import { alertError, toError } from "./errors";
 import { cleanId } from "../lib/format";
 import { dismissNotifyToastsForSession } from "./notifyToast";
 import { usePrefs } from "./prefs";
+import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
-import { useMesh } from "./store";
+import { toast, useMesh } from "./store";
+import { touchTimeline } from "./timelineCache";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
 const PERMANENT_CONNECT_ERRORS = new Set([
@@ -16,6 +18,11 @@ const PERMANENT_CONNECT_ERRORS = new Set([
   "forbidden",
   "protocol_mismatch",
   "hub_key_mismatch",
+  "invalid_input",
+  "unsupported",
+  "pairing_code_invalid",
+  "pairing_code_expired",
+  "pairing_code_limit",
 ]);
 
 /** 判断断连错误码是否属于不可自动恢复的永久鉴权/协议拒绝（瞬时断网/超时返回 false）。 */
@@ -223,6 +230,7 @@ function routeTarget(
         state.connection.reason !== null &&
         isPermanentConnectError(state.connection.reason.code)
       ) {
+        alertError(state.connection.reason);
         pending = null;
         return false;
       }
@@ -267,6 +275,7 @@ function routeTarget(
       state.connection.reason !== null &&
       isPermanentConnectError(state.connection.reason.code)
     ) {
+      alertError(state.connection.reason);
       pending = null;
       return false;
     }
@@ -327,6 +336,7 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     }
     if (allowListFallback && !cur.fallbackShown) {
       fallbackToList();
+      toast("未找到目标会话", "alert");
       pending = {
         ...cur,
         startedInSettings: false,
@@ -337,23 +347,35 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     return null;
   }
   pending = null;
+  touchTimeline(session.id);
   // 点击通知主动进入目标会话时与侧栏点选一致：撤回该会话通知条、退出最大化工作区并标已读，绝不自动审批、提问或发言。
   dismissNotifyToastsForSession(target.hubId, session.id);
   if (usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });
   }
-  useMesh.setState((s) => ({
-    ...stashCurrentNewChat(s),
-    activeId: session.id,
-    newChat: null,
-    mode: "chat",
-    settingsPage: null,
-    narrowView: "chat",
-    dialog: null,
-    lightbox: null,
-    notificationTarget: { ...target, id, sessionId: session.id },
-  }));
+  useMesh.setState((s) => {
+    const switching = s.activeId !== session.id;
+    return {
+      ...stashCurrentNewChat(s),
+      activeId: session.id,
+      newChat: null,
+      mode: "chat",
+      settingsPage: null,
+      narrowView: "chat",
+      dialog: null,
+      lightbox: null,
+      ...(switching && s.fileOpenRequest?.sessionId !== session.id
+        ? { fileOpenRequest: null }
+        : {}),
+      ...(switching && s.gitCommitRequest?.sessionId !== session.id
+        ? { gitCommitRequest: null }
+        : {}),
+      ...(switching && s.composerInsert?.sessionId !== session.id ? { composerInsert: null } : {}),
+      notificationTarget: { ...target, id, sessionId: session.id },
+    };
+  });
   void markSessionRead(session.id, { allowHidden: true });
+  void ensureLoaded(session.id);
   return session.id;
 }
 

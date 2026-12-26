@@ -89,9 +89,17 @@ function syncTracked() {
 function pruneOverflow() {
   syncTracked();
   while (tracked.size > MAX_NOTIFY_TOASTS) {
-    const oldest = tracked.keys().next().value;
-    if (oldest === undefined) break;
-    removeEntry(oldest);
+    // 优先淘汰已结束的 done/failed 通知，保留尚未决定的审批/提问入口。
+    let victim: string | undefined;
+    for (const [key, entry] of tracked) {
+      if (entry.kind === "done" || entry.kind === "failed") {
+        victim = key;
+        break;
+      }
+    }
+    if (victim === undefined) victim = tracked.keys().next().value;
+    if (victim === undefined) break;
+    removeEntry(victim);
   }
 }
 
@@ -114,7 +122,7 @@ export function showNotifyToast(alert: Alert, bodyText: string): number | null {
     label: "前往查看",
     onClick: () => {
       if (!navigator) return;
-      if (navigator(target) !== false) removeEntry(key);
+      if (navigator(target) !== false && tracked.get(key)?.toastId === toastId) removeEntry(key);
     },
   });
 
@@ -164,8 +172,13 @@ function deferredKey(hubId: string, sessionId: string, requestId: string) {
   return `${hubId}\0${sessionId}\0${requestId}`;
 }
 
-/** 有界 FIFO 记录异步提问键，防止长时间运行无界增长。 */
-function rememberDeferredRequest(key: string) {
+/** 有界 FIFO 记录异步提问键，防止长时间运行无界增长（供实时流与重连快照共用）。 */
+export function rememberDeferredRequest(hubId: string, sessionId: string, requestId: string) {
+  const cleanHub = cleanId(hubId);
+  const cleanSid = cleanId(sessionId);
+  const cleanReq = cleanId(requestId);
+  if (!cleanHub || !cleanSid || !cleanReq) return;
+  const key = deferredKey(cleanHub, cleanSid, cleanReq);
   if (deferredRequests.has(key)) return;
   deferredRequests.add(key);
   if (deferredRequests.size > MAX_DEFERRED_KEYS) {
@@ -174,16 +187,38 @@ function rememberDeferredRequest(key: string) {
   }
 }
 
-/** 批量检查实时事件，自动撤回已解决审批/提问、已结束回合挂起决策或已归档会话的通知 Toast。 */
-export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEnvelope[]) {
+function isDeferredQuestionInTimeline(sessionId: string, requestId: string): boolean {
+  const tl = useMesh.getState().timelines[sessionId];
+  if (!tl) return false;
+  for (let i = tl.entries.length - 1; i >= 0; i -= 1) {
+    const entry = tl.entries[i];
+    if (entry?.kind !== "turn") continue;
+    for (const part of entry.parts) {
+      if (part.kind === "question" && part.id === requestId) return part.deferred;
+    }
+  }
+  return false;
+}
+
+/** 批量检查实时事件（按 seq 水位去重与 updated_at 新鲜度校验），撤回已解决审批/提问、已结束回合决策、已读完成或已归档会话的通知 Toast。 */
+export function dismissNotifyToastsForBatch(
+  hubId: string | null,
+  batch: EventEnvelope[],
+  minSeq = 0,
+) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub || batch.length === 0) return;
+  const sessionUpdatedAt = new Map<string, number>();
+  for (const s of useMesh.getState().sessions) {
+    sessionUpdatedAt.set(s.id, s.updated_at);
+  }
   for (const env of batch) {
+    if (minSeq > 0 && env.seq > 0 && env.seq <= minSeq) continue;
     const ev = env.event;
     if (ev.type === "question_requested" && env.session_id) {
       const reqId = cleanId(ev.request.id);
       if (reqId && ev.request.deferred) {
-        rememberDeferredRequest(deferredKey(cleanHub, env.session_id, reqId));
+        rememberDeferredRequest(cleanHub, env.session_id, reqId);
       }
     } else if (ev.type === "approval_resolved") {
       dismissNotifyToastForRequest(cleanHub, env.session_id, ev.approval_id);
@@ -203,7 +238,8 @@ export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEn
         } else if (entry.kind === "question") {
           const isDeferred = Boolean(
             entry.requestId &&
-            deferredRequests.has(deferredKey(cleanHub, cleanSid, entry.requestId)),
+            (deferredRequests.has(deferredKey(cleanHub, cleanSid, entry.requestId)) ||
+              isDeferredQuestionInTimeline(cleanSid, entry.requestId)),
           );
           if (!keepDeferred || !isDeferred) removeEntry(key);
         }
@@ -213,11 +249,26 @@ export function dismissNotifyToastsForBatch(hubId: string | null, batch: EventEn
         for (const k of Array.from(deferredRequests))
           if (k.startsWith(prefix)) deferredRequests.delete(k);
       }
-    } else if (ev.type === "session_updated" && ev.session.archived) {
-      const prefix = `${cleanHub}\0${ev.session.id}\0`;
-      for (const k of Array.from(deferredRequests))
-        if (k.startsWith(prefix)) deferredRequests.delete(k);
-      dismissNotifyToastsForSession(cleanHub, ev.session.id);
+    } else if (ev.type === "session_updated") {
+      const prevTs = sessionUpdatedAt.get(ev.session.id);
+      if (prevTs !== undefined && ev.session.updated_at < prevTs) continue;
+      sessionUpdatedAt.set(ev.session.id, ev.session.updated_at);
+      if (ev.session.archived) {
+        const prefix = `${cleanHub}\0${ev.session.id}\0`;
+        for (const k of Array.from(deferredRequests))
+          if (k.startsWith(prefix)) deferredRequests.delete(k);
+        dismissNotifyToastsForSession(cleanHub, ev.session.id);
+      } else if (!ev.session.unread) {
+        for (const [key, entry] of Array.from(tracked.entries())) {
+          if (
+            entry.hubId === cleanHub &&
+            entry.sessionId === ev.session.id &&
+            (entry.kind === "done" || entry.kind === "failed")
+          ) {
+            removeEntry(key);
+          }
+        }
+      }
     }
   }
 }

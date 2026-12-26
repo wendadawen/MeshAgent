@@ -2,6 +2,7 @@
 
 import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
+import { isDesktopWindowBlurred } from "./focusSync";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { usePrefs } from "./prefs";
 import {
@@ -153,13 +154,16 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
     const focused =
       typeof document !== "undefined" &&
       !document.hidden &&
+      !isDesktopWindowBlurred() &&
       (typeof document.hasFocus === "function" ? document.hasFocus() : true);
+    let notified = false;
     if (!focused) {
       if (native) {
         const sendNotify = alert.target
           ? native.notify(alert.title, text, alert.target)
           : native.notify(alert.title, text);
         void sendNotify.catch(reportError);
+        notified = true;
       }
     } else if (
       !bridge?.capabilities.nativeBackgroundNotify &&
@@ -168,8 +172,11 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       hasNotifyToastNavigator()
     ) {
       showNotifyToast(alert, text);
+      notified = true;
     }
-    if (prefs.sound && !chimed) {
+    const shouldChime =
+      notified || (Boolean(bridge?.capabilities.nativeBackgroundNotify) && alert.away);
+    if (prefs.sound && shouldChime && !chimed) {
       chimed = true;
       playChime();
     }

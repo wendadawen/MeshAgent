@@ -13,6 +13,7 @@ import {
   dismissNotifyToastsForHub,
   hasPendingDecisionNotifyToasts,
   reconcileNotifyToastsForPending,
+  rememberDeferredRequest,
 } from "./notifyToast";
 import * as rpc from "./rpc";
 import { cancelHubCacheWrites } from "./offlineCache";
@@ -329,7 +330,10 @@ export function reconcilePendingToastsOnReconnect(hubId: string | null, epoch: n
       if (!rpc.isHubEpoch(epoch) || reply.type !== "pending") return;
       const live = new Set<string>();
       for (const a of reply.approvals) live.add(`${a.session_id}\0${a.id}`);
-      for (const q of reply.questions) live.add(`${q.session_id}\0${q.id}`);
+      for (const q of reply.questions) {
+        live.add(`${q.session_id}\0${q.id}`);
+        if (q.deferred) rememberDeferredRequest(hubId, q.session_id, q.id);
+      }
       reconcileNotifyToastsForPending(hubId, live);
     })
     .catch(() => undefined);

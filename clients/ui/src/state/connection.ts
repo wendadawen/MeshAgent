@@ -173,7 +173,7 @@ export function startConnection(b: ClientBridge): () => void {
         finishedProviders.add(env.event.provider);
       }
     }
-    dismissNotifyToastsForBatch(batchHubId, batch);
+    dismissNotifyToastsForBatch(batchHubId, batch, alertBatch.getLastSeenSeq(batchHubId));
     announceAlerts(
       rpc.getBridge(),
       refreshAlertAway(alertBatch.processBatch(batchHubId, batch, ingest(batch))),

@@ -3,6 +3,8 @@
 import type { ClientBridge } from "../bridge/interface";
 import type { StreamFilter } from "../protocol";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
+import { isSessionsScopeSynced } from "./hubSync";
+import { currentHubEpoch } from "./rpc";
 import { isViewingSession, useMesh } from "./store";
 import {
   beginStreamSwitch,
@@ -39,7 +41,14 @@ function resolveWatchedSession(
 
 type FocusSyncCleanup = (() => void) & { onHostResume: () => void };
 
-const RETRY_DELAYS_MS = [500, 1000, 2000] as const;
+const RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 15000] as const;
+
+let sharedDesktopBlurred = false;
+
+/** 供通知通道与失焦上报共享的桌面窗口失焦态，防止 blur 后与 `document.hasFocus()` 判定撕裂。 */
+export function isDesktopWindowBlurred(): boolean {
+  return sharedDesktopBlurred;
+}
 
 /** 订阅连接状态、当前会话与页面可见性，去重上报 `Command::SetFocus` 与省流 `StreamFilter` 到 Hub。 */
 export function bindHubFocusSync(
@@ -52,12 +61,24 @@ export function bindHubFocusSync(
   let lastConnKey: string | null = null;
   let pageHidden = false;
   let windowBlurred = false;
+  sharedDesktopBlurred = false;
+  let sawDocUnfocusedWhileBlurred = false;
   let watched: string | null = null;
   let hadRestrictionOnConn = false;
   let pushSeq = 0;
   let retryAttempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const unwatchedBaseline = new Map<string, number>();
+
+  const setWindowBlurred = (blurred: boolean) => {
+    windowBlurred = blurred;
+    if (desktop) sharedDesktopBlurred = blurred;
+    if (!blurred) {
+      sawDocUnfocusedWhileBlurred = false;
+    } else if (typeof document !== "undefined" && typeof document.hasFocus === "function") {
+      sawDocUnfocusedWhileBlurred = !document.hasFocus();
+    }
+  };
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
@@ -70,8 +91,7 @@ export function bindHubFocusSync(
     if (pushSeq !== mySeq) return;
     const cur = useMesh.getState();
     if (!cur.hubId || cur.connection.state !== "connected") return;
-    const delay = RETRY_DELAYS_MS[retryAttempt];
-    if (delay === undefined) return;
+    const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)]!;
     retryAttempt += 1;
     clearRetryTimer();
     retryTimer = setTimeout(() => {
@@ -114,10 +134,16 @@ export function bindHubFocusSync(
     }
     if (hubSwitched) clearWatchedStreamSession();
     const docVisible = typeof document === "undefined" || !document.hidden;
-    const winFocused =
+    const docHasFocus =
       !desktop || typeof document === "undefined" || typeof document.hasFocus !== "function"
         ? true
-        : !windowBlurred && document.hasFocus();
+        : document.hasFocus();
+    // 失焦期间若浏览器曾真正报告 hasFocus=false 后又恢复为 true（部分宿主漏发 window.focus），自动解除粘滞失焦。
+    if (desktop && windowBlurred) {
+      if (!docHasFocus) sawDocUnfocusedWhileBlurred = true;
+      else if (sawDocUnfocusedWhileBlurred) setWindowBlurred(false);
+    }
+    const winFocused = !desktop ? true : !windowBlurred && docHasFocus;
     const active = !forceInactive && !pageHidden && docVisible && winFocused;
     const sessionId = active && s.activeId && isViewingSession(s, s.activeId) ? s.activeId : null;
     const nextWatched = resolveWatchedSession(desktop, active, s);
@@ -179,12 +205,14 @@ export function bindHubFocusSync(
     if (!needsConfirm) {
       confirmStreamWatchImmediate(nextWatched);
       const baseline = unwatchedBaseline.get(nextWatched);
-      unwatchedBaseline.delete(nextWatched);
+      const sessionsSynced = isSessionsScopeSynced(currentHubEpoch());
+      if (sessionsSynced) unwatchedBaseline.delete(nextWatched);
       const nextSess = s.sessions.find((x) => x.id === nextWatched);
       const tl = s.timelines[nextWatched];
       const updatedWhileAway =
         baseline !== undefined && nextSess !== undefined && nextSess.updated_at > baseline;
       if (tl?.loaded && updatedWhileAway) {
+        unwatchedBaseline.delete(nextWatched);
         markStaleIfLoaded(nextWatched);
         useMesh.setState((cur) => ({ sessionLoadGen: cur.sessionLoadGen + 1 }));
       }
@@ -230,7 +258,7 @@ export function bindHubFocusSync(
             : null;
         if (curConnKey !== connKey || watched !== nextWatched) return;
         confirmStreamWatch(seq, nextWatched);
-        unwatchedBaseline.delete(nextWatched);
+        if (isSessionsScopeSynced(currentHubEpoch())) unwatchedBaseline.delete(nextWatched);
         const tl = cur.timelines[nextWatched];
         if (!tl?.loaded) {
           useMesh.setState((state) => ({ sessionLoadGen: state.sessionLoadGen + 1 }));
@@ -260,13 +288,13 @@ export function bindHubFocusSync(
     push();
   };
   const onFocus = () => {
-    windowBlurred = false;
+    setWindowBlurred(false);
     if (typeof document === "undefined" || !document.hidden) pageHidden = false;
     push();
   };
   const onBlur = () => {
     if (!desktop) return;
-    windowBlurred = true;
+    setWindowBlurred(true);
     push(true);
   };
   const onPageHide = () => {
@@ -281,7 +309,7 @@ export function bindHubFocusSync(
       typeof document.hasFocus !== "function" ||
       document.hasFocus()
     ) {
-      windowBlurred = false;
+      setWindowBlurred(false);
     }
     push();
   };
@@ -302,6 +330,18 @@ export function bindHubFocusSync(
       state.narrowView !== prev.narrowView
     ) {
       push();
+    } else if (state.sessions !== prev.sessions && watched && unwatchedBaseline.has(watched)) {
+      const baseline = unwatchedBaseline.get(watched);
+      const nextSess = state.sessions.find((x) => x.id === watched);
+      if (baseline !== undefined && nextSess !== undefined && nextSess.updated_at > baseline) {
+        unwatchedBaseline.delete(watched);
+        if (state.timelines[watched]?.loaded) {
+          markStaleIfLoaded(watched);
+          useMesh.setState((cur) => ({ sessionLoadGen: cur.sessionLoadGen + 1 }));
+        }
+      } else if (isSessionsScopeSynced(currentHubEpoch())) {
+        unwatchedBaseline.delete(watched);
+      }
     }
   });
   const narrow =
@@ -322,6 +362,7 @@ export function bindHubFocusSync(
     retryAttempt = 0;
     clearRetryTimer();
     clearWatchedStreamSession();
+    if (desktop) sharedDesktopBlurred = false;
     offStore();
     if (typeof document !== "undefined")
       document.removeEventListener("visibilitychange", onVisibilityChange);
