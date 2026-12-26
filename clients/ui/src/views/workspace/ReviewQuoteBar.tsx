@@ -39,11 +39,11 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
   const [note, setNote] = useState("");
   const label = formatLineRangeLabel(selection.path, selection.startLine, selection.endLine);
 
-  // 选区跨文件/跨行或切换会话时立即重置批注草稿，防止草稿串台错绑。
+  // 选区跨文件/跨行、切换会话或切换 Hub 时立即重置批注草稿，防止草稿串台错绑。
   useEffect(() => {
     setComposing(false);
     setNote("");
-  }, [sessionId, selection.path, selection.startLine, selection.endLine]);
+  }, [hubId, sessionId, selection.path, selection.startLine, selection.endLine]);
 
   const handleQuote = () => {
     if (archived) return;
@@ -77,6 +77,7 @@ export const ReviewSelectionBar = memo(function ReviewSelectionBar(props: {
     if (ime.shouldIgnoreKeyDown(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       setComposing(false);
       setNote("");
     } else if (e.key === "Enter" && !e.shiftKey) {
@@ -141,6 +142,10 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
   const items = useReviewAnnotations(sessionId);
   const [expanded, setExpanded] = useState(false);
 
+  useEffect(() => {
+    if (items.length === 0 && expanded) setExpanded(false);
+  }, [items.length, expanded]);
+
   if (items.length === 0) return null;
 
   const handleFlush = () => {
@@ -184,9 +189,15 @@ export const ReviewBatchDock = memo(function ReviewBatchDock(props: { sessionId:
         <div className={styles.dockList}>
           {items.map((item) => {
             const label = formatLineRangeLabel(item.path, item.startLine, item.endLine);
+            const slash = label.lastIndexOf("/");
+            const dirPart = slash >= 0 ? label.slice(0, slash + 1) : "";
+            const filePart = slash >= 0 ? label.slice(slash + 1) : label;
             return (
               <div key={item.id} className={styles.dockItem}>
-                <span className={styles.dockItemLoc}>{label}</span>
+                <span className={styles.dockItemLoc} title={label}>
+                  {dirPart ? <span className={styles.dockItemDir}>{dirPart}</span> : null}
+                  <span className={styles.dockItemFile}>{filePart}</span>
+                </span>
                 <span className={styles.dockItemNote}>{item.note}</span>
                 <IconButton
                   title="删除批注"

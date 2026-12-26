@@ -23,6 +23,7 @@ import { formatFileMention } from "../../lib/format";
 import { findTreeEntry } from "./filesTreeHelpers";
 import { FileTree } from "./FileTree";
 import { FilterInput } from "../../components/FilterInput";
+import { ReviewBatchDock } from "./ReviewQuoteBar";
 import { useFilesTree } from "./useFilesTree";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -383,6 +384,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             onViewDiff={(entry) => void openFile(entry.path, { entry, initialDiff: true })}
           />
         ) : null}
+        <ReviewBatchDock sessionId={session.id} />
       </div>
     </>
   );

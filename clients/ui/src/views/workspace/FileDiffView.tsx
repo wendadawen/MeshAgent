@@ -89,7 +89,16 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const gitQueryPath = gitPath ?? path;
   const queryInRepo = pathInRepo || Boolean(gitPath);
   const hubId = useMesh((s) => s.hubId);
-  const [scopeMode, setScopeMode] = useState<GitDiffScope>("auto");
+  const scopeKey = `${workspacePath}\0${gitQueryPath}\0${gitBaseSha ?? ""}\0${gitHeadSha ?? ""}`;
+  const [scopeState, setScopeState] = useState<{ key: string; scope: GitDiffScope }>({
+    key: scopeKey,
+    scope: "auto",
+  });
+  const scopeMode: GitDiffScope = scopeState.key === scopeKey ? scopeState.scope : "auto";
+  const setScopeMode = useCallback(
+    (next: GitDiffScope) => setScopeState({ key: scopeKey, scope: next }),
+    [scopeKey],
+  );
   const [retryTick, setRetryTick] = useState(0);
   const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
     null,
@@ -108,12 +117,17 @@ export const FileDiffView = memo(function FileDiffView(props: {
   const guard = useHubSlotGuard<"diff">(hubId);
 
   useEffect(() => {
-    setScopeMode("auto");
-  }, [workspacePath, gitQueryPath, gitBaseSha, gitHeadSha]);
-
-  useEffect(() => {
     setSelection(null);
-  }, [workspacePath, gitQueryPath, scopeMode, refreshTick, retryTick]);
+  }, [
+    sessionId,
+    workspacePath,
+    gitQueryPath,
+    gitBaseSha,
+    gitHeadSha,
+    scopeMode,
+    refreshTick,
+    retryTick,
+  ]);
 
   useEffect(() => {
     const valid = guard.begin("diff");
@@ -149,7 +163,17 @@ export const FileDiffView = memo(function FileDiffView(props: {
       return () => guard.invalidate("diff");
     }
 
-    setState((prev) => ({ ...prev, loading: true, error: null }));
+    setState({
+      loaded: false,
+      loading: true,
+      diff: "",
+      truncated: false,
+      source: preferStaged ? "staged" : "unstaged",
+      hasUnstaged: false,
+      hasStaged: false,
+      fromTurnFallback: false,
+      error: null,
+    });
     void (async () => {
       try {
         const res = await loadGitDiff(sessionId, gitQueryPath, {
@@ -230,16 +254,17 @@ export const FileDiffView = memo(function FileDiffView(props: {
 
   const handleLineClick = useCallback(
     (info: DiffLineClickInfo) => {
+      const targetPath = info.filePath || workspacePath;
       setSelection((prev) => {
         // 跨文件 Shift+点击不合并选区，直接以新文件当前行作为新起点。
-        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
+        const sameFile = Boolean(prev && prev.rawPath === targetPath);
         const next = nextLineSelection(
           sameFile ? (prev?.range ?? null) : null,
-          workspacePath,
+          targetPath,
           info.line,
           sameFile && info.shiftKey,
         );
-        return next ? { range: next, rawPath: info.filePath } : null;
+        return next ? { range: next, rawPath: targetPath } : null;
       });
     },
     [workspacePath],
@@ -363,7 +388,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
           diff={state.diff}
           variant="pane"
           filePath={workspacePath}
-          selectable
+          selectable={!state.loading}
           selectedRange={
             selection
               ? {

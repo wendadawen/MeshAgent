@@ -65,10 +65,10 @@ export function makeDeletedPreviewFile(path: string): FileContent {
   };
 }
 
-/** 将 Git 仓库根相对路径换算为当前会话工作目录相对路径（兼容子目录会话与兄弟目录文件）。 */
+/** 将 Git 仓库根相对路径换算为当前会话工作目录相对路径（兼容子目录会话、兄弟目录与首尾含空格文件名）。 */
 export function repoPathToWorkspacePath(repoPath: string, repoPrefix?: string): string {
-  const clean = repoPath.trim().replace(/^\/+/, "");
-  const prefix = repoPrefix?.trim().replace(/^\/+|\/+$/g, "") ?? "";
+  const clean = repoPath.replace(/^\/+/, "");
+  const prefix = repoPrefix?.replace(/^\/+|\/+$/g, "") ?? "";
   if (!prefix || !clean) return clean;
   if (clean === prefix) return ".";
   if (clean.startsWith(`${prefix}/`)) return clean.slice(prefix.length + 1);
