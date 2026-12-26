@@ -19,7 +19,6 @@ use tracing::{debug, warn};
 use crate::frame_gate::{FrameGate, FrameQuotaHandle};
 use crate::guard::PrefixedStream;
 pub(crate) use crate::quota::InflightQuota;
-#[cfg(test)]
 use probe::on_ping_tick;
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Bytes;

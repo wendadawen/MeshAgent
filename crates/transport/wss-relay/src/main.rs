@@ -93,7 +93,7 @@ async fn main() {
             return;
         }
         Ok(CliAction::Version) => {
-            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("MESHAGENT_BUILD_VERSION"));
             return;
         }
         Err(msg) => {
@@ -237,5 +237,19 @@ mod tests {
         assert_eq!(parse_cli_args(["--version".into()]), Ok(CliAction::Version));
         assert!(parse_cli_args(["--definitely-invalid-flag".into()]).is_err());
         assert!(parse_cli_args(["unexpected-arg".into()]).is_err());
+    }
+
+    #[test]
+    fn build_version_matches_workspace_metadata_version() {
+        let root_toml =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Cargo.toml"))
+                .expect("read root Cargo.toml");
+        let expected = root_toml
+            .split("[workspace.metadata.meshagent]")
+            .nth(1)
+            .and_then(|s| s.lines().find(|l| l.trim().starts_with("version")))
+            .and_then(|l| l.split('"').nth(1))
+            .expect("workspace metadata version");
+        assert_eq!(env!("MESHAGENT_BUILD_VERSION"), expected);
     }
 }
