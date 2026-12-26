@@ -28,7 +28,8 @@
 }
 
 .head:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
@@ -110,7 +111,8 @@
 }
 
 .diffPreview:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow:
     0 0 0 1px var(--color-line-strong),
     inset 0 0 0 2px var(--color-accent-ring);
@@ -266,7 +268,8 @@
 }
 
 .copyBtn:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 

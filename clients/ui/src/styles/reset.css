@@ -138,5 +138,60 @@ body[data-dragging="y"] {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Windows 高对比度（forced-colors）适配：补齐边界、开关、状态与可见键盘焦点环。 */
+@media (forced-colors: active) {
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible,
+  select:focus-visible,
+  summary:focus-visible,
+  [tabindex]:not([tabindex="-1"]):focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="menuitem"]:focus-visible,
+  [role="option"]:focus-visible,
+  [role="radio"]:focus-visible,
+  [role="switch"]:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px !important;
+  }
+
+  [role="switch"] {
+    border: 1px solid ButtonText;
+    forced-color-adjust: none;
+  }
+
+  [role="switch"][aria-checked="true"] {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  [role="switch"]::after {
+    background: ButtonText;
+  }
+
+  [role="switch"][aria-checked="true"]::after {
+    background: HighlightText;
+  }
+
+  [role="dialog"],
+  [role="alert"],
+  [role="status"],
+  [data-mesh-popover],
+  [data-ss-pop] {
+    border: 1px solid CanvasText;
+  }
+
+  [aria-selected="true"],
+  [aria-checked="true"]:not([role="switch"]),
+  [aria-pressed="true"],
+  [aria-current="page"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
   }
 }

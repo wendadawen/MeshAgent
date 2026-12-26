@@ -452,7 +452,7 @@ describe("基础 CSS 安全区、溢出钳位与焦点环守卫 (BUG-152 / BUG-1
     expect(overlaysCss).toMatch(/\.lightbox\s*\{[^}]*env\(safe-area-inset-top/);
     expect(overlaysCss).toMatch(/\.lightbox\s*\{[^}]*env\(safe-area-inset-left/);
     expect(overlaysCss).toMatch(
-      /\.dlg,\s*\.dlgNarrow\s*\{[^}]*max-height:\s*min\(92dvh,\s*100%\);/,
+      /\.dlg,\s*\.dlgNarrow\s*\{[^}]*max-height:\s*min\(92%,\s*calc\(var\(--ovl-h,\s*100dvh\)/,
     );
     expect(overlaysCss).toMatch(/\.ovl\s*\{[^}]*env\(safe-area-inset-right/);
 

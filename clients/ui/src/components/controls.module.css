@@ -21,7 +21,8 @@
 }
 
 .btn:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
@@ -32,20 +33,20 @@
 }
 
 .md {
-  height: 34px;
-  padding: 0 14px;
+  min-height: 34px;
+  padding: 4px 14px;
   font-size: var(--fs-ui);
 }
 
 .sm {
-  height: 30px;
-  padding: 0 var(--space-4);
+  min-height: 30px;
+  padding: 3px var(--space-4);
   font-size: var(--fs-sm);
 }
 
 .xs {
-  height: 26px;
-  padding: 0 10px;
+  min-height: 26px;
+  padding: 2px 10px;
   font-size: var(--fs-sm);
   border-radius: var(--radius-sm);
 }
@@ -128,7 +129,8 @@
 }
 
 .ib:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   color: var(--color-text);
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
@@ -201,7 +203,8 @@
 }
 
 .sw:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
   box-shadow:
     inset 0 0 0 2px var(--color-accent-ring),
     0 0 0 2px var(--color-accent-soft);
@@ -239,8 +242,8 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 10px;
+  min-height: 26px;
+  padding: 2px 10px;
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
@@ -252,7 +255,8 @@
 }
 
 .segBtn:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
@@ -290,7 +294,8 @@
 
 .inp:focus,
 .inp:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow:
     0 0 0 1px var(--color-accent-ring),
     inset 0 0 0 1px var(--color-accent-ring);
