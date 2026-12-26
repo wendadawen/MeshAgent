@@ -13,14 +13,10 @@ use crate::acp::AcpAdapter;
 use crate::acp::map::{
     client_capabilities, detect_resume_capability, detect_system_prompt_mode, map_mcp_servers,
 };
-use crate::acp::models::{
-    AcpModel, parse_legacy_default_model, parse_legacy_models, resolve_model,
-};
+use crate::acp::models::{AcpModel, parse_legacy_default_model, parse_legacy_models};
 #[cfg(test)]
 pub(super) use crate::acp::open_session::StubAdapter;
-pub(super) use crate::acp::open_session::{
-    OpenSessionReq, legacy_fallback_model, open_or_load_session,
-};
+pub(super) use crate::acp::open_session::{OpenSessionReq, open_or_load_session};
 use crate::acp::permission::cancelled_outcome;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
@@ -36,7 +32,7 @@ use crate::traits::{DriverEvent, ProviderError};
 pub(super) use crate::acp::inbound::pump_inbound;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
@@ -44,6 +40,7 @@ pub(super) struct PendingApproval {
     pub allow_option_id: Option<String>,
     pub allow_is_always: bool,
     pub deny_option_id: Option<String>,
+    pub turn_gen: Option<u64>,
 }
 
 pub(super) struct SteerHandle {
@@ -60,7 +57,7 @@ pub(super) enum SyncOutcome {
 
 /// 远端常驻连接当前已确认应用的模型三态：区分初始默认、显式已应用与同步中途未明态。
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AppliedModel {
+pub(super) enum AppliedModel {
     ServerDefault,
     Explicit(DesiredModel),
     Unknown,
@@ -69,11 +66,11 @@ enum AppliedModel {
 pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
-    available_models: Vec<AcpModel>,
+    pub(super) available_models: Vec<AcpModel>,
     pub(super) default_model: Option<DesiredModel>,
-    model_config_id: Option<String>,
+    pub(super) model_config_id: Option<String>,
     pub native_steer: bool,
-    applied_model: Mutex<AppliedModel>,
+    pub(super) applied_model: Mutex<AppliedModel>,
     /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启该连接清除永久放行缓存。
     pub used_allow_always: AtomicBool,
 }
@@ -122,6 +119,10 @@ impl LiveConn {
 impl LiveProcess for LiveConn {
     fn is_closed(&self) -> bool {
         self.rpc.is_closed()
+    }
+
+    fn is_writable(&self) -> bool {
+        self.rpc.is_writable()
     }
 
     fn pid(&self) -> Option<u32> {
@@ -182,6 +183,8 @@ pub(super) struct AcpState {
     pub desired_model_seq: AtomicU64,
     /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
     pub known_models: Mutex<Vec<AcpModel>>,
+    /// 跨重连缓存上次参数化 `configOptions` 配置（`config_id`、模型目录、默认档位），防 `session/load` 省略后丢失。
+    pub last_parameterized: Mutex<Option<(String, Vec<AcpModel>, Option<DesiredModel>)>>,
     /// 冷启动传统模式缺失模型目录时仅同步探测一次 `adapter.probe()`，避免重复拉起短命探测。
     pub probed_legacy_catalog: AtomicBool,
     pub permission: Mutex<PermissionMode>,
@@ -193,6 +196,8 @@ pub(super) struct AcpState {
     pub flags: TurnFlags,
     /// 会话停机通知通道，确保握手与入站泵在 `stop()` 或 `Drop` 时立即可中止并打破强引用环。
     pub stopped_tx: watch::Sender<bool>,
+    /// 后台预热任务句柄，供 `stop()` / `Drop` 立即中止，杜绝泄漏握手子进程。
+    pub warm_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
     pub session_owners: AtomicUsize,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
@@ -298,7 +303,8 @@ impl AcpState {
                 }
             };
 
-        let fallback_legacy = if super::parameters::inspect(&session_res).is_some() {
+        let has_cfg = super::parameters::inspect(&session_res).is_some();
+        let fallback_legacy = if has_cfg {
             Vec::new()
         } else {
             let legacy_models = parse_legacy_models(&session_res);
@@ -307,23 +313,53 @@ impl AcpState {
                 self.probed_legacy_catalog.store(true, Ordering::SeqCst);
                 legacy_models
             } else {
-                self.resolve_legacy_catalog().await
+                match or_stopped(&self.flags, &mut stopped_rx, async {
+                    Ok(self.resolve_legacy_catalog().await)
+                })
+                .await
+                {
+                    Ok(models) => models,
+                    Err(err) => {
+                        rpc.shutdown().await;
+                        guard.disarm();
+                        return Err(err);
+                    }
+                }
             }
         };
-        let live = Arc::new(LiveConn::from_session_response(
+        let mut live_conn = LiveConn::from_session_response(
             Arc::clone(&rpc),
             session_id.clone(),
             &session_res,
             fallback_legacy,
             self.adapter.supports_native_steer(&init),
-        ));
+        );
+        if let Some(cfg_id) = live_conn.model_config_id.clone() {
+            *self.last_parameterized.lock().await = Some((
+                cfg_id,
+                live_conn.available_models.clone(),
+                live_conn.default_model.clone(),
+            ));
+        } else if live_conn.available_models.is_empty()
+            && let Some((cfg_id, models, default_model)) =
+                self.last_parameterized.lock().await.clone()
+        {
+            live_conn.model_config_id = Some(cfg_id);
+            live_conn.available_models = models;
+            live_conn.default_model = default_model;
+        }
+        let live = Arc::new(live_conn);
         if let Err(err) = or_stopped(&self.flags, &mut stopped_rx, self.sync_model(&live)).await {
             rpc.shutdown().await;
             guard.disarm();
             return Err(err);
         }
         // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
-        rpc.flush_inbound().await?;
+        if let Err(err) = or_stopped(&self.flags, &mut stopped_rx, rpc.flush_inbound()).await {
+            rpc.shutdown().await;
+            guard.disarm();
+            return Err(err);
+        }
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
             .await?;
@@ -337,137 +373,15 @@ impl AcpState {
         Ok(live)
     }
 
-    async fn resolve_legacy_catalog(&self) -> Vec<AcpModel> {
-        let known = self.known_models.lock().await.clone();
-        if !known.is_empty() {
-            return known;
+    pub(super) fn abort_warm_task(&self) {
+        if let Some(handle) = self
+            .warm_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
         }
-        let cached = self.cached_models.lock().await.clone();
-        if !cached.is_empty() {
-            return cached;
-        }
-        if self.probed_legacy_catalog.swap(true, Ordering::SeqCst) {
-            return Vec::new();
-        }
-        let (_, probed) = self.adapter.probe().await;
-        if !probed.is_empty() {
-            *self.known_models.lock().await = probed.clone();
-            let mut cache = self.cached_models.lock().await;
-            if cache.is_empty() {
-                *cache = probed.clone();
-            }
-        }
-        probed
-    }
-
-    pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<SyncOutcome, ProviderError> {
-        let desired = self.desired_model.lock().await.clone();
-        self.sync_model_to(live, &desired).await
-    }
-
-    async fn apply_remote_model(
-        &self,
-        live: &LiveConn,
-        resolved: &str,
-        effort: Option<&str>,
-    ) -> Result<(), ProviderError> {
-        if let Some(config_id) = live.model_config_id.as_deref() {
-            super::parameters::apply(live, config_id, resolved, effort).await
-        } else {
-            live.rpc
-                .call(
-                    "session/set_model",
-                    json!({ "sessionId": live.session_id, "modelId": resolved }),
-                    Some(CONTROL_TIMEOUT),
-                )
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    ProviderError::Process(redact_mcp_secrets(
-                        &format!("ACP 切换模型 `{resolved}` 失败: {err}"),
-                        &self.mcp_servers,
-                    ))
-                })
-        }
-    }
-
-    pub(super) async fn sync_model_to(
-        &self,
-        live: &LiveConn,
-        desired: &DesiredModel,
-    ) -> Result<SyncOutcome, ProviderError> {
-        let mut applied = live.applied_model.lock().await;
-        let req_trimmed = desired.model.trim();
-        let is_default_req = req_trimmed.is_empty() || req_trimmed == "default";
-        if is_default_req && desired.effort.is_none() {
-            if matches!(*applied, AppliedModel::ServerDefault) {
-                return Ok(SyncOutcome::Applied);
-            }
-        } else if matches!(&*applied, AppliedModel::Explicit(cur) if cur == desired) {
-            return Ok(SyncOutcome::Applied);
-        }
-        let parameterized = live.model_config_id.is_some();
-        let probed_catalog = if !parameterized && live.available_models.is_empty() {
-            self.resolve_legacy_catalog().await
-        } else {
-            Vec::new()
-        };
-        let catalog = if !live.available_models.is_empty() {
-            live.available_models.as_slice()
-        } else {
-            probed_catalog.as_slice()
-        };
-        if is_default_req {
-            if let Some(default_model) = live.default_model.as_ref() {
-                let effort = desired
-                    .effort
-                    .as_deref()
-                    .or(default_model.effort.as_deref());
-                let (resolved_def, eff_def) = if parameterized {
-                    (default_model.model.clone(), effort.map(str::to_owned))
-                } else {
-                    resolve_model(&default_model.model, effort, catalog, false).unwrap_or_else(
-                        || legacy_fallback_model(&default_model.model, effort, false),
-                    )
-                };
-                *applied = AppliedModel::Unknown;
-                self.apply_remote_model(live, &resolved_def, eff_def.as_deref())
-                    .await?;
-                *applied = if desired.effort.is_some() {
-                    AppliedModel::Explicit(desired.clone())
-                } else {
-                    AppliedModel::ServerDefault
-                };
-                return Ok(SyncOutcome::Applied);
-            }
-            return if matches!(*applied, AppliedModel::ServerDefault) {
-                Ok(SyncOutcome::Applied)
-            } else {
-                Ok(SyncOutcome::NeedsReconnect)
-            };
-        }
-        let resolved = resolve_model(
-            req_trimmed,
-            desired.effort.as_deref(),
-            catalog,
-            parameterized,
-        )
-        .or_else(|| {
-            catalog.is_empty().then(|| {
-                legacy_fallback_model(req_trimmed, desired.effort.as_deref(), parameterized)
-            })
-        });
-        let Some((resolved, effective_effort)) = resolved else {
-            return Err(ProviderError::InvalidInput(format!(
-                "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
-            )));
-        };
-        // 切换可能只完成部分选项，发起远端同步前统一先标脏，失败时绝不继续信任旧缓存。
-        *applied = AppliedModel::Unknown;
-        self.apply_remote_model(live, &resolved, effective_effort.as_deref())
-            .await?;
-        *applied = AppliedModel::Explicit(desired.clone());
-        Ok(SyncOutcome::Applied)
     }
 
     fn spawn_guarded_pump(
@@ -518,6 +432,7 @@ impl AcpState {
         }
         self.flags.mark_stopped();
         let _ = self.stopped_tx.send(true);
+        self.abort_warm_task();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(self);
             handle.spawn(async move {
@@ -534,6 +449,16 @@ impl AcpState {
         for item in self
             .approvals
             .drain_matching(rpc, |item, target| Arc::ptr_eq(&item.rpc, target))
+            .await
+        {
+            let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
+        }
+    }
+
+    pub(super) async fn cancel_pending_approvals_for_turn(&self, turn_gen: u64) {
+        for item in self
+            .approvals
+            .drain_if(|item| item.turn_gen == Some(turn_gen))
             .await
         {
             let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
@@ -581,6 +506,7 @@ impl AcpState {
             model_seq: AtomicU64::new(0),
             desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
+            last_parameterized: Mutex::new(None),
             probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(permission),
             conn: ConnSlot::default(),
@@ -589,6 +515,7 @@ impl AcpState {
             questions: PendingMap::default(),
             flags: TurnFlags::default(),
             stopped_tx,
+            warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),

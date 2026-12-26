@@ -50,23 +50,51 @@ pub(crate) fn detect_resume_capability(init_result: &Value) -> bool {
         .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
 }
 
-/// 解析 `X.Y.Z` 语义版本号（兼容 `v1.5.26`、`agy_acp_server_1.5.26` 等前缀）。
+/// 解析 `X.Y.Z` 语义版本号（跳过名称内无关数字如 `antigravity2 1.4.0` 或 `(v2) 1.5.30`）。
 pub(crate) fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("agy_acp_server_")
-        .or_else(|| trimmed.strip_prefix('v'))
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let start = stripped.find(|c: char| c.is_ascii_digit())?;
-    let mut parts = stripped[start..].split(|c: char| !c.is_ascii_digit());
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '/')
+    }) {
+        if token.is_empty() {
+            continue;
+        }
+        let candidate = token
+            .strip_prefix("agy_acp_server_")
+            .or_else(|| token.strip_prefix('v'))
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        // 必须包含 `.` 且以数字开头，避免把 `antigravity2` 或 `(v2)` 误判为主版本号。
+        if !candidate.contains('.') || !candidate.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let mut parts = candidate.split('.');
+        let Ok(major) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        let Some(minor_raw) = parts.next() else {
+            continue;
+        };
+        let minor_digits: String = minor_raw
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(minor) = minor_digits.parse::<u32>() else {
+            continue;
+        };
+        let patch = parts
+            .next()
+            .map(|p| {
+                p.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(0);
+        return Some((major, minor, patch));
+    }
+    None
 }
 
 /// 判断版本字符串是否达到指定最低版本。
@@ -254,7 +282,8 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     } else {
         raw_input.max(cached_total)
     };
-    let total_tokens = explicit_total.unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let computed_total = input_tokens.saturating_add(output_tokens);
+    let total_tokens = explicit_total.unwrap_or(computed_total).max(computed_total);
     if total_tokens == 0 && input_tokens == 0 && output_tokens == 0 {
         return None;
     }
@@ -268,14 +297,34 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     })
 }
 
+/// 裁剪、滤空并按首次出现名称去重外部 MCP 服务列表（供 ACP `mcpServers` 与 Agy `_meta` 共享）。
+pub(crate) fn sanitize_mcp_servers(servers: &[ExternalMcpServer]) -> Vec<ExternalMcpServer> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(servers.len());
+    for server in servers {
+        let name = server.name.trim();
+        let command = server.command.trim();
+        if name.is_empty() || command.is_empty() || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        out.push(ExternalMcpServer {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            args: server.args.clone(),
+            env: server.env.clone(),
+        });
+    }
+    out
+}
+
 /// 将外部 MCP 服务清单转为 ACP `mcpServers` 参数格式。
 pub(crate) fn map_mcp_servers(servers: &[ExternalMcpServer]) -> Value {
-    let items: Vec<Value> = servers
-        .iter()
+    let items: Vec<Value> = sanitize_mcp_servers(servers)
+        .into_iter()
         .map(|server| {
             let env: Vec<Value> = server
                 .env
-                .iter()
+                .into_iter()
                 .map(|(name, value)| json!({ "name": name, "value": value }))
                 .collect();
             json!({
@@ -347,10 +396,17 @@ pub(super) fn extract_tool_input_summary(update: &Value) -> Option<String> {
         })
 }
 
+pub(super) fn normalize_tool_call_id(update: &Value) -> String {
+    match update.get("toolCallId") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => "call".to_owned(),
+    }
+}
+
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
-    let call_id = str_field(update, "toolCallId")
-        .unwrap_or("call")
-        .to_string();
+    let call_id = normalize_tool_call_id(update);
     let kind = str_field(update, "kind")
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
@@ -364,21 +420,27 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     }]
 }
 
-fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
-    let exit_code = update
-        .get("rawOutput")
-        .and_then(|out| out.get("exitCode").or_else(|| out.get("exit_code")))
-        .and_then(Value::as_i64);
+pub(super) fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
+    let raw_output = update.get("rawOutput");
+    let exit_code = raw_output.and_then(|out| {
+        ["exitCode", "exit_code"]
+            .into_iter()
+            .find_map(|key| out.get(key).and_then(Value::as_i64))
+    });
+    let is_mcp_error = raw_output
+        .and_then(|out| {
+            ["isError", "is_error"]
+                .into_iter()
+                .find_map(|key| out.get(key).and_then(Value::as_bool))
+        })
+        .unwrap_or(false);
     let ok = match str_field(update, "status").unwrap_or("") {
-        // agy run_command 在非零退出码时仍可能上报 completed，必须以 exitCode 为准判败。
-        "completed" => exit_code.is_none_or(|code| code == 0),
+        // agy run_command 非零退出码或 MCP rawOutput.isError=true 时仍可能上报 completed，必须判败。
+        "completed" => exit_code.is_none_or(|code| code == 0) && !is_mcp_error,
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };
-    let call_id = str_field(update, "toolCallId")
-        .unwrap_or("call")
-        .to_string();
-    let raw_output = update.get("rawOutput");
+    let call_id = normalize_tool_call_id(update);
     let raw_text = raw_output.and_then(extract_raw_output_text);
     let content_text = extract_tool_content_text(update);
     let diff_content = ok
@@ -417,6 +479,35 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     events
 }
 
+/// 在总字符预算内保留尾部错误诊断，避免超长 stdout/chunk 把 stderr 100% 截断丢失。
+fn join_with_budget(primary: &str, err: &str, max_chars: usize) -> String {
+    let p_len = primary.chars().count();
+    let e_len = err.chars().count();
+    if p_len + 1 + e_len <= max_chars {
+        return format!("{primary}\n{err}");
+    }
+    let err_cap = e_len.min(max_chars / 2);
+    let e_trunc = e_len > err_cap;
+    let e_budget = if e_trunc {
+        err_cap.saturating_sub(1)
+    } else {
+        err_cap
+    };
+    let e_actual = if e_trunc { e_budget + 1 } else { e_len };
+    let pri_room = max_chars.saturating_sub(e_actual + 1);
+    let p_part = if p_len > pri_room {
+        truncate_chars(primary, pri_room.saturating_sub(1))
+    } else {
+        primary.to_owned()
+    };
+    let e_part = if e_trunc {
+        truncate_chars(err, e_budget)
+    } else {
+        err.to_owned()
+    };
+    format!("{p_part}\n{e_part}")
+}
+
 fn extract_raw_output_text(raw_output: &Value) -> Option<String> {
     if let Some(s) = raw_output.as_str() {
         return trim_non_empty(Some(s));
@@ -427,11 +518,14 @@ fn extract_raw_output_text(raw_output: &Value) -> Option<String> {
         }
     }
     let primary = trim_non_empty(raw_output.get("stdout").and_then(Value::as_str))
-        .or_else(|| trim_non_empty(raw_output.get("output").and_then(Value::as_str)));
+        .or_else(|| trim_non_empty(raw_output.get("output").and_then(Value::as_str)))
+        .or_else(|| extract_tool_content_text(raw_output));
     let err_out = trim_non_empty(raw_output.get("stderr").and_then(Value::as_str))
         .or_else(|| trim_non_empty(raw_output.get("error").and_then(Value::as_str)));
     match (primary, err_out) {
-        (Some(out), Some(err)) if !out.contains(&err) => Some(format!("{out}\n{err}")),
+        (Some(out), Some(err)) if !out.contains(&err) => {
+            Some(join_with_budget(&out, &err, TOOL_PAYLOAD_GUARD_CHARS))
+        }
         (Some(out), _) => Some(out),
         (None, Some(err)) => Some(err),
         (None, None) => brief_json_text(raw_output, ACP_BRIEF_KEYS),
@@ -453,7 +547,7 @@ fn merge_streamed_stdout_with_stderr(
         && !streamed.contains(&raw)
         && !raw.contains(&streamed)
     {
-        return format!("{streamed}\n{raw}");
+        return join_with_budget(&streamed, &raw, TOOL_PAYLOAD_GUARD_CHARS);
     }
     raw
 }

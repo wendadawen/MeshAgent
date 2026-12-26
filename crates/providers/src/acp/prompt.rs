@@ -7,7 +7,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::map::{is_forwarded_child_tool_update, map_session_update_with_state};
+use super::map::{
+    is_forwarded_child_tool_update, map_session_update_with_state, map_tool_update,
+    normalize_tool_call_id,
+};
 use crate::json_util::str_field;
 use crate::process::TOOL_PAYLOAD_GUARD_CHARS;
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
@@ -31,6 +34,8 @@ struct ToolCallAcc {
     locations: Vec<Value>,
     diff_blocks: Vec<Value>,
     content_items: Vec<Value>,
+    /// 记录当前 `content_items` 是否来自终态 `tool_call_update`，防止前置占位文本吞掉后续流式 chunk。
+    content_from_terminal_update: bool,
     text_chunks: String,
     text_chunk_chars: usize,
     text_chunks_truncated: bool,
@@ -38,6 +43,10 @@ struct ToolCallAcc {
 
 impl ToolCallAcc {
     fn absorb_update(&mut self, update: &Value) {
+        self.absorb_update_with_terminal(update, is_terminal_status(update));
+    }
+
+    fn absorb_update_with_terminal(&mut self, update: &Value, is_terminal: bool) {
         if let Some(k) = str_field(update, "kind").filter(|s| !s.is_empty()) {
             self.kind = Some(k.to_owned());
         }
@@ -100,6 +109,9 @@ impl ToolCallAcc {
                 let existing_has_text = self.content_items.iter().any(content_item_has_text);
                 if incoming_has_text || !existing_has_text {
                     self.content_items = new_texts;
+                    if incoming_has_text && is_terminal {
+                        self.content_from_terminal_update = true;
+                    }
                 }
             }
         }
@@ -183,11 +195,14 @@ impl ToolCallAcc {
             obj.insert("locations".into(), Value::Array(self.locations.clone()));
         }
         let mut content = self.diff_blocks.clone();
-        content.extend(self.content_items.iter().cloned());
-        // 仅当 `content_items` 含非空文本时才视为已有最终文本，避免 `terminal`/图片等非文本项吞掉流式 `text_chunks`。
-        let has_content_text = self.content_items.iter().any(content_item_has_text);
-        if !self.text_chunks.trim().is_empty() && !has_content_text {
+        // 仅当 `content_items` 来自终态更新且含非空文本时才优先于流式 chunk，避免前置占位 content 吞掉流式输出。
+        let has_chunk_text = !self.text_chunks.trim().is_empty();
+        let has_terminal_text = self.content_from_terminal_update
+            && self.content_items.iter().any(content_item_has_text);
+        if has_chunk_text && !has_terminal_text {
             content.push(json!({ "type": "text", "text": self.text_chunks }));
+        } else {
+            content.extend(self.content_items.iter().cloned());
         }
         if !content.is_empty() {
             obj.insert("content".into(), Value::Array(content));
@@ -271,15 +286,16 @@ impl ActivePrompt {
             return;
         };
         let session_update = str_field(update, "sessionUpdate");
-        let call_id = str_field(update, "toolCallId");
-        match (session_update, call_id) {
-            (Some("tool_call"), Some(id)) => {
-                if self.completed_tools.contains(id) {
+        match session_update {
+            Some("tool_call") => {
+                let id = normalize_tool_call_id(update);
+                if self.completed_tools.contains(&id) {
                     return;
                 }
+                let terminal = is_terminal_status(update);
                 let (first, merged_update, merged) = {
-                    let acc = self.tools.entry(id.to_owned()).or_default();
-                    acc.absorb_update(update);
+                    let acc = self.tools.entry(id.clone()).or_default();
+                    acc.absorb_update_with_terminal(update, terminal);
                     let first = !acc.started_emitted;
                     acc.started_emitted = true;
                     (
@@ -288,60 +304,57 @@ impl ActivePrompt {
                         acc.build_merged_params(params, update),
                     )
                 };
-                if is_ask_question_tool(&merged_update) {
-                    self.record_pending_ask(id, &merged_update);
-                } else if first {
+                if first && !is_ask_question_tool(&merged_update) {
                     // 只认首次 tool_call，终态回填的 ToolStarted 不代表刚启动。
                     self.rpc.observe_tool_start().await;
                 }
-                if !first {
-                    return;
+                if first {
+                    for event in map_session_update_with_state(&merged, true) {
+                        self.forward(event);
+                    }
                 }
-                for event in map_session_update_with_state(&merged, true) {
-                    self.forward(event);
+                if terminal {
+                    self.completed_tools.insert(id.clone());
+                    self.tools.remove(&id);
+                    self.pending_asks.remove(&id);
+                    for event in map_tool_update(&merged_update, true) {
+                        self.forward(event);
+                    }
+                } else if is_ask_question_tool(&merged_update) {
+                    self.record_pending_ask(&id, &merged_update);
                 }
                 return;
             }
-            (Some("tool_call_content_chunk"), Some(id)) => {
-                if !self.completed_tools.contains(id) {
-                    self.tools
-                        .entry(id.to_owned())
-                        .or_default()
-                        .absorb_chunk(update);
+            Some("tool_call_content_chunk") => {
+                let id = normalize_tool_call_id(update);
+                if !self.completed_tools.contains(&id) {
+                    self.tools.entry(id).or_default().absorb_chunk(update);
                 }
                 return;
             }
-            (Some("tool_call_update"), id) => {
-                let terminal = matches!(
-                    str_field(update, "status"),
-                    Some("completed" | "failed" | "cancelled" | "error")
-                );
+            Some("tool_call_update") => {
+                let id = normalize_tool_call_id(update);
+                let terminal = is_terminal_status(update);
                 if !terminal {
-                    if let Some(id) = id
-                        && !self.completed_tools.contains(id)
-                    {
+                    if !self.completed_tools.contains(&id) {
                         let merged_update = {
-                            let acc = self.tools.entry(id.to_owned()).or_default();
-                            acc.absorb_update(update);
+                            let acc = self.tools.entry(id.clone()).or_default();
+                            acc.absorb_update_with_terminal(update, false);
                             acc.build_merged_update(update)
                         };
                         if is_ask_question_tool(&merged_update) {
-                            self.record_pending_ask(id, &merged_update);
+                            self.record_pending_ask(&id, &merged_update);
                         }
                     }
                     return;
                 }
-                if let Some(id) = id
-                    && !self.completed_tools.insert(id.to_owned())
-                {
+                if !self.completed_tools.insert(id.clone()) {
                     return;
                 }
-                let mut acc = id.and_then(|id| self.tools.remove(id)).unwrap_or_default();
+                let mut acc = self.tools.remove(&id).unwrap_or_default();
                 let already_started = acc.started_emitted;
-                acc.absorb_update(update);
-                if let Some(id) = id {
-                    self.pending_asks.remove(id);
-                }
+                acc.absorb_update_with_terminal(update, true);
+                self.pending_asks.remove(&id);
                 let merged = acc.build_merged_params(params, update);
                 for event in map_session_update_with_state(&merged, already_started) {
                     self.forward(event);
@@ -400,6 +413,13 @@ impl ActivePrompt {
             }
         }
     }
+}
+
+fn is_terminal_status(update: &Value) -> bool {
+    matches!(
+        str_field(update, "status"),
+        Some("completed" | "failed" | "cancelled" | "error")
+    )
 }
 
 fn is_ask_question_tool(update: &Value) -> bool {

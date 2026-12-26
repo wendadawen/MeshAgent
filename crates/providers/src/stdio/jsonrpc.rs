@@ -366,6 +366,10 @@ impl JsonRpcClient {
         self.closed.load(Ordering::SeqCst) || self.channel.is_closed()
     }
 
+    pub(crate) fn is_writable(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.channel.is_writable()
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         (!self.is_closed()).then(|| self.channel.pid()).flatten()
     }

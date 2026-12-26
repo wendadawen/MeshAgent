@@ -153,6 +153,7 @@ pub(super) async fn handle_permission(
         allow_option_id: parsed.allow_option_id,
         allow_is_always: parsed.allow_is_always,
         deny_option_id: parsed.deny_option_id,
+        turn_gen: state.flags.current(),
     };
     let Some(approval_id) = state
         .approvals

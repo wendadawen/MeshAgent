@@ -8,6 +8,7 @@ pub(crate) mod elicitation;
 mod elicitation_match;
 mod inbound;
 pub(crate) mod map;
+mod model_sync;
 pub(crate) mod models;
 mod open_session;
 mod parameters;
@@ -16,6 +17,7 @@ mod prompt;
 mod question_flow;
 pub(crate) mod session;
 mod turn_drain;
+mod turn_runner;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +37,8 @@ mod elicitation_tests;
 #[cfg(test)]
 mod inbound_tests;
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod upgrade_tests;
 
 pub(crate) use models::AcpModel;
@@ -50,6 +54,8 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 强制刷新前清空驱动私有冷却/节流缓存。
     async fn invalidate_probe_caches(&self) {}
+    /// 仅清空额度探测缓存而不作废模型探测缓存或失败冷却。
+    async fn invalidate_quota_caches(&self) {}
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表，同时返回原始 ACP 模型清单供冷恢复回退缓存。
     async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>);
     /// 探测本机官方额度快照（默认空快照，各 ACP 厂商按需覆盖）。
@@ -106,6 +112,10 @@ impl SessionDriver for AcpDriver {
             *epoch = epoch.wrapping_add(1);
         }
         self.adapter.invalidate_probe_caches().await;
+    }
+
+    async fn invalidate_quota_caches(&self) {
+        self.adapter.invalidate_quota_caches().await;
     }
 
     async fn probe(&self) -> ProviderInfo {

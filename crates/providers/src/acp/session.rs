@@ -5,41 +5,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode, TurnUsage};
-use serde_json::{Value, json};
+use mesh_protocol::{ApprovalDecision, PermissionMode};
+use serde_json::json;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::{AcpState, DesiredModel, LiveConn, SteerHandle, SyncOutcome};
-use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
+use crate::acp::conn::{AcpState, DesiredModel, SyncOutcome};
+use crate::acp::map::build_prompt_blocks;
 use crate::acp::models::AcpModel;
-use crate::acp::permission::permission_outcome;
-use crate::acp::prompt::ActivePrompt;
-use crate::acp::question_flow::{cancel_pending_questions, respond_pending_question};
-use crate::acp::turn_drain::{SteerNext, cancel_and_drain, merge_turn_usage, next_steered_waiter};
-use crate::redact::redact_mcp_secrets;
-use crate::session_kit::{
-    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, classify_driver_error, redacted_error,
-    trim_non_empty,
+use crate::acp::permission::{cancelled_outcome, permission_outcome};
+use crate::acp::question_flow::{
+    cancel_pending_questions, cancel_pending_questions_for_turn, respond_pending_question,
 };
-use crate::stdio::jsonrpc::RpcFailure;
+use crate::acp::turn_runner::{CANCEL_NOTIFY_TIMEOUT, run_turn};
+use crate::redact::redact_mcp_secrets;
+use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
-
-const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1500);
-
-enum AcpTurnError {
-    Driver(ProviderError),
-    RemoteRpc(ProviderError),
-}
-
-impl From<ProviderError> for AcpTurnError {
-    fn from(err: ProviderError) -> Self {
-        Self::Driver(err)
-    }
-}
 
 /// 对外暴露的 ACP 常驻会话句柄。
 pub(crate) struct AcpSession {
@@ -70,6 +54,7 @@ impl AcpSession {
             model_seq: AtomicU64::new(0),
             desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
+            last_parameterized: Mutex::new(None),
             probed_legacy_catalog: AtomicBool::new(false),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
@@ -78,13 +63,14 @@ impl AcpSession {
             questions: PendingMap::default(),
             flags: TurnFlags::default(),
             stopped_tx,
+            warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(1),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
 
         let warm = Arc::downgrade(&state);
-        tokio::spawn(async move {
+        let warm_handle = tokio::spawn(async move {
             let Some(warm) = warm.upgrade() else {
                 return;
             };
@@ -98,6 +84,10 @@ impl AcpSession {
                 );
             }
         });
+        *state
+            .warm_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(warm_handle.abort_handle());
 
         Ok((
             Self {
@@ -221,6 +211,18 @@ impl DriverSession for AcpSession {
             .approvals
             .take(approval_id, "未找到待处理的审批请求")
             .await?;
+        let still_active = self.state.flags.is_active_uncancelled()
+            && pending.turn_gen.is_none_or(|g| self.state.flags.running(g));
+        if !still_active {
+            // 并发 interrupt/stop 后严禁向子进程下发 allow-once，回发取消态防止挂起。
+            let _ = pending
+                .rpc
+                .reply_ok(pending.rpc_id, cancelled_outcome())
+                .await;
+            return Err(ProviderError::Process(
+                "当前轮次已打断或结束，已拒绝审批回包".into(),
+            ));
+        }
         let outcome = permission_outcome(
             decision,
             pending.allow_option_id.as_deref(),
@@ -252,10 +254,15 @@ impl DriverSession for AcpSession {
                 return Ok(());
             }
         }
-        self.state.active_steer.lock().await.take();
+        {
+            let mut steer = self.state.active_steer.lock().await;
+            if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
+                steer.take();
+            }
+        }
         let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
-            self.state.cancel_pending_approvals(None).await;
-            cancel_pending_questions(&self.state, None).await;
+            self.state.cancel_pending_approvals_for_turn(turn_gen).await;
+            cancel_pending_questions_for_turn(&self.state, turn_gen).await;
         })
         .await;
         if let Some(live) = self
@@ -348,6 +355,7 @@ impl DriverSession for AcpSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.flags.mark_stopped();
         let _ = self.state.stopped_tx.send(true);
+        self.state.abort_warm_task();
         // 先关闭底层连接立即唤醒 `shutdown_tx` 中止在途阻塞写帧，再清理待决状态。
         self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
@@ -365,224 +373,6 @@ impl Drop for AcpSession {
     fn drop(&mut self) {
         self.state.on_session_drop();
     }
-}
-
-async fn run_turn(state: Arc<AcpState>, input: TurnInput, turn_gen: u64, cancel_grace: Duration) {
-    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
-    state.active_steer.lock().await.take();
-    let prompt = state.active_prompt.lock().await.take();
-    let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, async {
-        state.cancel_pending_approvals(None).await;
-        cancel_pending_questions(&state, None).await;
-    })
-    .await;
-
-    let cancelled = state.flags.was_cancelled(turn_gen);
-    let (ok, interrupted, error, usage) = match outcome {
-        Ok((stop_reason, usage)) if stop_reason == "cancelled" || cancelled => {
-            (false, true, None, usage)
-        }
-        Ok((stop_reason, usage)) => match stop_reason_error(&stop_reason) {
-            Some(err) => (false, false, Some(err), usage),
-            None => {
-                if let Some(p) = prompt {
-                    p.finish();
-                }
-                (true, false, None, usage)
-            }
-        },
-        Err(_) if cancelled => (false, true, None, None),
-        Err(AcpTurnError::RemoteRpc(err)) => {
-            let error = redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers);
-            (false, false, Some(error), None)
-        }
-        Err(AcpTurnError::Driver(err)) => {
-            let conn_closed = match prompt.as_ref() {
-                Some(p) => p.connection_closed(),
-                None => {
-                    matches!(err, ProviderError::Process(_))
-                        && state.conn.get_alive().await.is_none()
-                }
-            };
-            let stderr = match prompt.as_ref() {
-                Some(p) if conn_closed => p.stderr_snapshot().await,
-                _ => String::new(),
-            };
-            let error = classify_driver_error(
-                &err,
-                conn_closed,
-                &stderr,
-                ErrorCode::TurnFailed,
-                &state.mcp_servers,
-            );
-            (false, false, Some(error), None)
-        }
-    };
-    // 若本轮在 Ask 模式下批准过 `allow_always`，或轮中从 Auto 切回 Ask，必须在释放 turn_active 前关闭连接清除永久放行缓存。
-    state.reset_allow_always_conn().await;
-    state.finish_turn(turn_gen, ok, interrupted, error, usage);
-}
-
-async fn prepare_live_for_turn(
-    state: &Arc<AcpState>,
-    turn_gen: u64,
-) -> Result<Option<Arc<LiveConn>>, ProviderError> {
-    state.reset_allow_always_conn().await;
-    if !state.flags.running(turn_gen) {
-        return Ok(None);
-    }
-    let mut live = state.ensure_ready().await?;
-    if !state.flags.running(turn_gen) {
-        return Ok(None);
-    }
-    if matches!(state.sync_model(&live).await?, SyncOutcome::NeedsReconnect) {
-        {
-            let _ready = state.ready_gate.lock().await;
-            state
-                .conn
-                .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &state.events, &state.flags)
-                .await;
-        }
-        live = state.ensure_ready().await?;
-        if !state.flags.running(turn_gen) {
-            return Ok(None);
-        }
-    }
-    // 复用常驻连接开始新一轮前，先排空上一轮迟到或空闲期间的入站帧，防止串入本轮。
-    live.rpc.flush_inbound().await?;
-    live.rpc.begin_turn().await;
-    if state
-        .conn
-        .bind_turn(&live, &state.flags, turn_gen)
-        .await
-        .is_none()
-    {
-        if !state.flags.running(turn_gen) {
-            return Ok(None);
-        }
-        return Err(ProviderError::Process("底层常驻进程意外退出".into()));
-    }
-    Ok(Some(live))
-}
-
-async fn execute_turn(
-    state: &Arc<AcpState>,
-    input: &TurnInput,
-    turn_gen: u64,
-    cancel_grace: Duration,
-) -> Result<(String, Option<TurnUsage>), AcpTurnError> {
-    let live = tokio::select! {
-        biased;
-        _ = state.flags.wait_cancelled(turn_gen) => {
-            return Ok(("cancelled".into(), None));
-        }
-        res = prepare_live_for_turn(state, turn_gen) => match res? {
-            Some(live) => live,
-            None => return Ok(("cancelled".into(), None)),
-        },
-    };
-    *state.active_prompt.lock().await = Some(ActivePrompt::new(
-        Arc::clone(&live.rpc),
-        live.session_id.clone(),
-        state.events.clone(),
-    ));
-    let blocks = build_prompt_blocks(input);
-    if !state.flags.running(turn_gen) {
-        return Ok(("cancelled".into(), None));
-    }
-    let mut current_waiter = live
-        .rpc
-        .start_call(
-            "session/prompt",
-            json!({ "sessionId": live.session_id, "prompt": blocks }),
-        )
-        .await?;
-    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
-    if live.native_steer {
-        let mut guard = state.active_steer.lock().await;
-        if state.flags.running(turn_gen) {
-            *guard = Some(SteerHandle {
-                turn_gen,
-                rpc: Arc::clone(&live.rpc),
-                session_id: live.session_id.clone(),
-                tx: steer_tx,
-            });
-        }
-    }
-    if !state.flags.running(turn_gen) && !state.flags.is_stopped() && !live.rpc.is_closed() {
-        let _ = tokio::time::timeout(
-            CANCEL_NOTIFY_TIMEOUT,
-            live.rpc
-                .notify("session/cancel", json!({ "sessionId": live.session_id })),
-        )
-        .await;
-    }
-    let mut total_usage: Option<TurnUsage> = None;
-    let (reason, usage) = loop {
-        // 正常推理不限时；仅打断后等待全部在途 prompt（含已派发插话）在 cancel_grace 内收敛，超时断连重建。
-        let mut wait_fut = std::pin::pin!(current_waiter.wait());
-        let result = tokio::select! {
-            biased;
-            _ = state.flags.wait_cancelled(turn_gen) => {
-                cancel_and_drain(
-                    state,
-                    &live.rpc,
-                    cancel_grace,
-                    async { (&mut wait_fut).await.ok() },
-                    &mut steer_rx,
-                    &mut total_usage,
-                )
-                .await;
-                return Ok(("cancelled".into(), total_usage));
-            }
-            res = &mut wait_fut => res,
-        };
-        // 无论管道是否刚 EOF，必须先排空已入队的尾部通知，杜绝最后一段回复被吞。
-        let drained = live.rpc.drain_inbound_on_turn_end().await;
-        if result.is_ok() {
-            drained?;
-        }
-        let res = match result {
-            Ok(v) => v,
-            Err(failure) => {
-                state.active_steer.lock().await.take();
-                // 若已有并发插话被派发到同一连接，断连重建避免悬挂 prompt 污染下一轮。
-                if steer_rx.try_recv().is_ok() {
-                    live.rpc.shutdown().await;
-                }
-                return Err(match failure {
-                    RpcFailure::Remote(err) => AcpTurnError::RemoteRpc(err),
-                    RpcFailure::Local(err) => AcpTurnError::Driver(err),
-                });
-            }
-        };
-        merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
-        // 锁内只摘队列项，锁外等待写帧结果并响应取消/超时。
-        match next_steered_waiter(
-            state,
-            &live.rpc,
-            turn_gen,
-            cancel_grace,
-            &mut steer_rx,
-            &mut total_usage,
-        )
-        .await
-        {
-            SteerNext::Waiter(waiter) => {
-                current_waiter = waiter;
-                continue;
-            }
-            SteerNext::Cancelled => return Ok(("cancelled".into(), total_usage)),
-            SteerNext::None => {}
-        }
-        let reason = res
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .unwrap_or("end_turn")
-            .to_string();
-        break (reason, total_usage);
-    };
-    Ok((reason, usage))
 }
 
 #[cfg(test)]

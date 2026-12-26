@@ -65,6 +65,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
         allow_option_id: None,
         allow_is_always: false,
         deny_option_id: None,
+        turn_gen: None,
     };
     let _ = state
         .approvals
@@ -82,6 +83,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
                 options: vec![("a".into(), "A".into())],
+                turn_gen: None,
             },
         )
         .await;
@@ -104,6 +106,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
                 rpc: Arc::clone(&old_rpc),
                 rpc_id: json!(4),
                 parsed,
+                turn_gen: None,
             },
         )
         .await;

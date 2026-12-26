@@ -79,7 +79,7 @@ async fn try_existing_session(
         .await
     {
         Ok(res) => {
-            if let Some(actual) = res.get("sessionId")
+            if let Some(actual) = res.get("sessionId").filter(|v| !v.is_null())
                 && actual.as_str() != Some(existing_id)
             {
                 return Err(ProviderError::Process(

@@ -20,11 +20,13 @@ pub(super) enum PendingQuestion {
         rpc: Arc<JsonRpcClient>,
         rpc_id: Value,
         parsed: ParsedElicitation,
+        turn_gen: Option<u64>,
     },
     Interaction {
         rpc: Arc<JsonRpcClient>,
         rpc_id: Value,
         options: Vec<(String, String)>,
+        turn_gen: Option<u64>,
     },
 }
 
@@ -62,6 +64,7 @@ pub(super) async fn handle_elicitation(
     params: &Value,
     envelope: ElicitationEnvelope,
 ) {
+    let turn_gen = state.flags.current();
     let prepared = state
         .flags
         .is_active_uncancelled()
@@ -73,6 +76,7 @@ pub(super) async fn handle_elicitation(
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
                 parsed,
+                turn_gen,
             };
             (items, pending)
         });
@@ -93,6 +97,7 @@ pub(super) async fn handle_interaction_question(
     rpc_id: Value,
     params: &Value,
 ) {
+    let turn_gen = state.flags.current();
     let prepared = state
         .flags
         .is_active_uncancelled()
@@ -103,13 +108,14 @@ pub(super) async fn handle_interaction_question(
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
                 options: parsed.options,
+                turn_gen,
             };
             (parsed.items, pending)
         });
     enqueue_question(state, rpc, rpc_id, prepared, cancelled_outcome()).await;
 }
 
-/// 将用户回答回传给挂起的同步 ACP 提问。
+/// 将用户回答回传给挂起的同步 ACP 提问；若轮次已打断/结束则回发取消态并报错。
 pub(super) async fn respond_pending_question(
     state: &AcpState,
     question_id: &str,
@@ -119,11 +125,34 @@ pub(super) async fn respond_pending_question(
         .questions
         .take(question_id, "未找到待回答的提问")
         .await?;
+    let still_active = state.flags.is_active_uncancelled()
+        && pending.turn_gen().is_none_or(|g| state.flags.running(g));
+    if !still_active {
+        match pending {
+            PendingQuestion::Elicitation {
+                rpc,
+                rpc_id,
+                parsed,
+                ..
+            } => {
+                let _ = rpc
+                    .reply_ok(rpc_id, elicitation_cancel_response(parsed.envelope))
+                    .await;
+            }
+            PendingQuestion::Interaction { rpc, rpc_id, .. } => {
+                let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+            }
+        }
+        return Err(ProviderError::Process(
+            "当前轮次已打断或结束，已取消提问回答".into(),
+        ));
+    }
     match pending {
         PendingQuestion::Elicitation {
             rpc,
             rpc_id,
             parsed,
+            ..
         } => {
             let reply = parsed.encode_response(answer);
             rpc.reply_ok(rpc_id, reply).await
@@ -132,6 +161,7 @@ pub(super) async fn respond_pending_question(
             rpc,
             rpc_id,
             options,
+            ..
         } => {
             let reply = encode_interaction_outcome(&options, answer);
             rpc.reply_ok(rpc_id, reply).await
@@ -145,6 +175,12 @@ impl PendingQuestion {
             Self::Elicitation { rpc, .. } | Self::Interaction { rpc, .. } => rpc,
         }
     }
+
+    fn turn_gen(&self) -> Option<u64> {
+        match self {
+            Self::Elicitation { turn_gen, .. } | Self::Interaction { turn_gen, .. } => *turn_gen,
+        }
+    }
 }
 
 /// 取消挂起的同步提问；`rpc` 为 `Some` 时仅取消归属该连接的提问，为 `None` 时全量取消。
@@ -153,12 +189,26 @@ pub(super) async fn cancel_pending_questions(state: &AcpState, rpc: Option<&Arc<
         .questions
         .drain_matching(rpc, |item, target| Arc::ptr_eq(item.rpc(), target))
         .await;
+    reply_cancelled_questions(items).await;
+}
+
+/// 仅取消归属指定 `turn_gen` 的挂起同步提问，防延迟中断误撤新轮提问。
+pub(super) async fn cancel_pending_questions_for_turn(state: &AcpState, turn_gen: u64) {
+    let items = state
+        .questions
+        .drain_if(|item| item.turn_gen() == Some(turn_gen))
+        .await;
+    reply_cancelled_questions(items).await;
+}
+
+async fn reply_cancelled_questions(items: Vec<PendingQuestion>) {
     for pending in items {
         match pending {
             PendingQuestion::Elicitation {
                 rpc,
                 rpc_id,
                 parsed,
+                ..
             } => {
                 let _ = rpc
                     .reply_ok(rpc_id, elicitation_cancel_response(parsed.envelope))
