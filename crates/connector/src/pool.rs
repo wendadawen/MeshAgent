@@ -117,8 +117,19 @@ impl HubPool {
     pub async fn pair(&self, code: &str, link_name: &str) -> Result<HubConfig, ConnectorError> {
         let payload = PairingPayload::decode(code)
             .map_err(|err| ConnectorError::InvalidPairingCode(err.to_string()))?;
+        let node_id = payload.node_id.trim().to_owned();
+        if node_id.is_empty() {
+            return Err(ConnectorError::InvalidPairingCode(
+                "配对码缺少 Hub ID".into(),
+            ));
+        }
+        if payload.secret.trim().is_empty() {
+            return Err(ConnectorError::InvalidPairingCode(
+                "配对码缺少一次性配对密钥".into(),
+            ));
+        }
         if matches!(
-            self.state(&payload.node_id).await,
+            self.state(&node_id).await,
             Some(ConnectionState::Connected { .. })
         ) {
             return Err(ConnectorError::Remote(ErrorPayload::new(
@@ -128,13 +139,20 @@ impl HubPool {
         }
         let pub_key = payload.hub_pub_key.trim().to_owned();
         let sanitized_relay = match payload.relay_url.as_deref() {
-            Some(raw) => normalize_relay_url(raw).map_err(|err| {
-                ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
-            })?,
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return Err(ConnectorError::InvalidPairingCode(
+                        "配对码中的中继地址不能为空".into(),
+                    ));
+                }
+                normalize_relay_url(raw).map_err(|err| {
+                    ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
+                })?
+            }
             None => None,
         };
         let mut hub = HubConfig {
-            hub_id: payload.node_id,
+            hub_id: node_id,
             name: payload.name,
             lan_urls: payload.lan_addrs.iter().map(|addr| lan_url(addr)).collect(),
             relay_url: sanitized_relay,
@@ -200,8 +218,9 @@ impl HubPool {
             };
             if slot.config.same_connection_target(&next)
                 || matches!(
-                    slot.state_rx.borrow().0,
-                    ConnectionState::Disconnected { .. }
+                    &slot.state_rx.borrow().0,
+                    ConnectionState::Disconnected { reason }
+                        if !matches!(reason, Some(err) if err.code == ErrorCode::InvalidInput)
                 )
             {
                 return;
@@ -230,7 +249,15 @@ impl HubPool {
             }
         }
         let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        lock(&self.active_gens).insert(hub_id.clone(), conn_gen);
+        let prev_gen = lock(&self.active_gens).insert(hub_id.clone(), conn_gen);
+        let had_existing = prev_gen.is_some() || lock(&self.hubs).contains_key(&hub_id);
+        let mut connect_guard = ConnectGuard {
+            pool: self,
+            hub_id: &hub_id,
+            conn_gen,
+            had_existing,
+            committed: false,
+        };
         self.stop_hub_locked(&hub_id, false).await;
         let (initial_seq, initial_synced) = lock(&self.cursors)
             .get(&hub_id)
@@ -255,7 +282,7 @@ impl HubPool {
         };
         let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx, wake_rx);
         lock(&self.hubs).insert(
-            hub_id,
+            hub_id.clone(),
             HubSlot {
                 config,
                 cancel_tx,
@@ -265,6 +292,7 @@ impl HubPool {
                 join,
             },
         );
+        connect_guard.committed = true;
     }
 
     /// 断开并移除指定 Hub。
@@ -351,24 +379,42 @@ impl HubPool {
             (slot.rpc_tx.clone(), slot.state_rx.clone())
         };
         let epoch = wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
+        if !epoch_is_live(&state_rx, epoch) {
+            return Err(ConnectorError::Disconnected(hub_id.to_owned()));
+        }
         let deadline = tokio::time::Instant::now() + self.timing.request_timeout;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tokio::time::timeout_at(
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let pending = PendingRpc {
+            session_epoch: epoch,
+            command,
             deadline,
-            rpc_tx.send(PendingRpc {
-                session_epoch: epoch,
-                command,
-                deadline,
-                reply_tx,
-            }),
-        )
-        .await
-        .map_err(|_| ConnectorError::Timeout(hub_id.to_owned()))?
-        .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
-        match tokio::time::timeout_at(deadline, reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
-            Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
+            reply_tx,
+        };
+        let mut send_state_rx = state_rx.clone();
+        let send_res = tokio::select! {
+            biased;
+            res = tokio::time::timeout_at(deadline, rpc_tx.send(pending)) => res,
+            _ = wait_epoch_ended(&mut send_state_rx, epoch) => {
+                return Err(ConnectorError::Disconnected(hub_id.to_owned()));
+            }
+        };
+        send_res
+            .map_err(|_| ConnectorError::Timeout(hub_id.to_owned()))?
+            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout_at(deadline, &mut reply_rx) => match res {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
+                Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
+            },
+            _ = wait_epoch_ended(&mut state_rx, epoch) => {
+                // 断线与响应可能同轮就绪，优先兑现已抵达的响应。
+                match reply_rx.try_recv() {
+                    Ok(result) => result,
+                    Err(_) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
+                }
+            }
         }
     }
 
@@ -384,39 +430,123 @@ impl HubPool {
 
     pub(crate) async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
         let old_gen = if clear_cursor {
-            lock(&self.active_gens).remove(hub_id).unwrap_or(0)
+            lock(&self.active_gens).remove(hub_id)
         } else {
-            0
+            None
         };
         let slot = lock(&self.hubs).remove(hub_id);
-        let existed = slot.is_some();
-        if let Some(mut slot) = slot {
+        let existed = slot.is_some() || old_gen.is_some();
+        let mut guard = StopSlotGuard {
+            pool: self,
+            hub_id,
+            clear_cursor,
+            old_gen: old_gen.unwrap_or(0),
+            existed,
+            slot,
+            finished: false,
+        };
+        if let Some(slot) = guard.slot.as_mut() {
             let _ = slot.cancel_tx.send(true);
             if tokio::time::timeout(Duration::from_secs(2), &mut slot.join)
                 .await
                 .is_err()
             {
                 slot.join.abort();
-                let _ = slot.join.await;
+                let _ = (&mut slot.join).await;
             }
+            guard.slot = None;
         }
-        self.frames.disconnect(hub_id);
-        // 旧任务不再写游标后才清除；新槽位必须等本 Hub 生命周期锁释放后才能注册。
-        if clear_cursor {
-            lock(&self.cursors).remove(hub_id);
-            lock(&self.hub_names).remove(hub_id);
-            if existed {
-                self.events_tx.send(
-                    old_gen,
+        guard.finish();
+        existed
+    }
+}
+
+/// 保证 `connect_locked` 在等待旧槽位退出期间被取消时，不会遗留僵尸 `active_gens` 或令 UI 卡死 `Connected`。
+struct ConnectGuard<'a> {
+    pool: &'a HubPool,
+    hub_id: &'a str,
+    conn_gen: u64,
+    had_existing: bool,
+    committed: bool,
+}
+
+impl Drop for ConnectGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut gens = lock(&self.pool.active_gens);
+        if gens.get(self.hub_id).copied() == Some(self.conn_gen) {
+            gens.remove(self.hub_id);
+        }
+        drop(gens);
+        self.pool.frames.disconnect(self.hub_id);
+        if self.had_existing {
+            self.pool.events_tx.send(
+                self.conn_gen,
+                HubEvent::StateChanged {
+                    hub_id: self.hub_id.to_owned(),
+                    state: ConnectionState::Disconnected { reason: None },
+                },
+            );
+        }
+    }
+}
+
+/// 保证 `stop_hub_locked` 在等待旧任务退出期间被取消时，仍能中止旧任务、清游标并补发 `Disconnected`。
+struct StopSlotGuard<'a> {
+    pool: &'a HubPool,
+    hub_id: &'a str,
+    clear_cursor: bool,
+    old_gen: u64,
+    existed: bool,
+    slot: Option<HubSlot>,
+    finished: bool,
+}
+
+impl StopSlotGuard<'_> {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(slot) = self.slot.take() {
+            slot.join.abort();
+        }
+        self.pool.frames.disconnect(self.hub_id);
+        if self.clear_cursor {
+            lock(&self.pool.cursors).remove(self.hub_id);
+            lock(&self.pool.hub_names).remove(self.hub_id);
+            if self.existed {
+                self.pool.events_tx.send(
+                    self.old_gen,
                     HubEvent::StateChanged {
-                        hub_id: hub_id.to_owned(),
+                        hub_id: self.hub_id.to_owned(),
                         state: ConnectionState::Disconnected { reason: None },
                     },
                 );
             }
         }
-        existed
     }
+}
+
+impl Drop for StopSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn epoch_is_live(state_rx: &watch::Receiver<(ConnectionState, u64)>, epoch: u64) -> bool {
+    let snap = state_rx.borrow();
+    matches!(snap.0, ConnectionState::Connected { .. }) && snap.1 == epoch
+}
+
+async fn wait_epoch_ended(state_rx: &mut watch::Receiver<(ConnectionState, u64)>, epoch: u64) {
+    let _ = state_rx
+        .wait_for(|(state, cur)| {
+            !matches!(state, ConnectionState::Connected { .. }) || *cur != epoch
+        })
+        .await;
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {

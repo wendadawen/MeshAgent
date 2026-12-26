@@ -34,14 +34,18 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
         })
     );
     assert_eq!(
-        serde_json::to_value(BridgeEventDto::StreamLagged { hub_id: None })?,
+        serde_json::to_value(BridgeEventDto::StreamLagged {
+            hub_id: None,
+            latest_seq: None,
+        })?,
         json!({ "kind": "stream_lagged" })
     );
     assert_eq!(
         serde_json::to_value(BridgeEventDto::StreamLagged {
-            hub_id: Some("hub-1".into())
+            hub_id: Some("hub-1".into()),
+            latest_seq: Some(42),
         })?,
-        json!({ "kind": "stream_lagged", "hubId": "hub-1" })
+        json!({ "kind": "stream_lagged", "hubId": "hub-1", "latestSeq": 42 })
     );
 
     let entry = HubEntry {
@@ -301,7 +305,10 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(ev) = out_rx.recv().await {
             match ev {
-                BridgeEventDto::StreamLagged { hub_id: None } => saw_lag = true,
+                BridgeEventDto::StreamLagged {
+                    hub_id: None,
+                    latest_seq: None,
+                } => saw_lag = true,
                 BridgeEventDto::StateChanged {
                     hub_id,
                     connection: ConnectionState::Connected { latest_seq: 9, .. },

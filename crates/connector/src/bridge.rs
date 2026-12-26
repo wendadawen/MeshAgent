@@ -44,6 +44,8 @@ pub enum BridgeEventDto {
     StreamLagged {
         #[serde(skip_serializing_if = "Option::is_none")]
         hub_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        latest_seq: Option<u64>,
     },
 }
 
@@ -122,14 +124,22 @@ impl HubClient {
 
     pub async fn remove_hub(&self, hub_id: &str) -> Result<(), ErrorPayload> {
         let guard = self.pool.lock_hub(hub_id).await;
-        self.pool.stop_hub_locked(hub_id, true).await;
+        let pool = Arc::clone(&self.pool);
+        let store = Arc::clone(&self.hubs);
         let id = hub_id.to_owned();
-        // 即使调用方取消等待，也要持锁到阻塞线程完成删除，不能让后续连接读到旧配置。
-        self.run_store(move |store| {
+        // 即使调用方取消等待，也由后台任务持锁完成停槽与删除，防止连接池与磁盘分裂。
+        tokio::spawn(async move {
             let _guard = guard;
-            store.remove(&id)
+            pool.stop_hub_locked(&id, true).await;
+            tokio::task::spawn_blocking(move || store.remove(&id))
+                .await
+                .map_err(|err| {
+                    ErrorPayload::new(ErrorCode::HubStore, format!("存储任务异常: {err}"))
+                })?
+                .map_err(Into::into)
         })
         .await
+        .map_err(|err| ErrorPayload::new(ErrorCode::HubStore, format!("删除任务异常: {err}")))?
     }
 
     pub async fn update_hub_network(
@@ -137,13 +147,23 @@ impl HubClient {
         hub_id: &str,
         patch: HubNetworkPatch,
     ) -> Result<HubEntry, ErrorPayload> {
-        let _guard = self.pool.lock_hub(hub_id).await;
+        let guard = self.pool.lock_hub(hub_id).await;
+        let pool = Arc::clone(&self.pool);
+        let store = Arc::clone(&self.hubs);
         let id = hub_id.to_owned();
-        let entry = self
-            .run_store(move |store| store.update_network(&id, patch))
-            .await?;
-        self.pool.update_network_locked(&entry).await;
-        Ok(entry)
+        // 即使调用方在 spawn_blocking 挂起点被取消，也由后台任务持锁完成落盘与连接池热更新。
+        tokio::spawn(async move {
+            let _guard = guard;
+            let entry = tokio::task::spawn_blocking(move || store.update_network(&id, patch))
+                .await
+                .map_err(|err| {
+                    ErrorPayload::new(ErrorCode::HubStore, format!("存储任务异常: {err}"))
+                })??;
+            pool.update_network_locked(&entry).await;
+            Ok(entry)
+        })
+        .await
+        .map_err(|err| ErrorPayload::new(ErrorCode::HubStore, format!("更新任务异常: {err}")))?
     }
 
     pub async fn connect(&self, hub_id: &str) -> Result<(), ErrorPayload> {
@@ -344,7 +364,10 @@ where
                     let Some(pool) = owner.upgrade() else { break };
                     // 先建立新的广播接收边界再拍快照，杜绝快照前积压的旧 Connected(旧seq) 晚到覆写新快照触发误清空。
                     input = batch::BridgeInput::new(pool.subscribe_stamped());
-                    emit(BridgeEventDto::StreamLagged { hub_id: None });
+                    emit(BridgeEventDto::StreamLagged {
+                        hub_id: None,
+                        latest_seq: None,
+                    });
                     let snapshots = pool.snapshot_states();
                     let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
                     let vanished: Vec<String> = active_hubs
@@ -418,7 +441,7 @@ where
                 }
                 emit(input.batch(hub_id, slot_gen, envelope).await);
             }
-            HubEvent::StreamLagged { hub_id, .. } => {
+            HubEvent::StreamLagged { hub_id, latest_seq } => {
                 if !owner
                     .upgrade()
                     .is_some_and(|pool| pool.is_event_current(&hub_id, slot_gen, false))
@@ -427,6 +450,7 @@ where
                 }
                 emit(BridgeEventDto::StreamLagged {
                     hub_id: Some(hub_id),
+                    latest_seq: Some(latest_seq),
                 });
             }
         }
