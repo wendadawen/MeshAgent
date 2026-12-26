@@ -170,13 +170,16 @@
 }
 
 .errorText {
+  max-width: 100%;
   font-size: var(--fs-sm);
   color: var(--color-err);
+  overflow-wrap: anywhere;
 }
 
 .stageError {
   position: absolute;
   inset: 0;
+  z-index: var(--z-top);
   background: var(--color-surface);
 }
 
@@ -211,18 +214,20 @@
 
 @media (max-width: 959px) {
   .navBar {
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-    padding: var(--space-2) var(--space-3);
+    flex-wrap: nowrap;
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-2);
   }
 
   .urlForm {
-    order: -1;
-    flex: 1 0 100%;
+    order: 0;
+    flex: 1;
+    min-width: 0;
   }
 
   .navBar > button {
-    min-width: 32px;
-    min-height: 32px;
+    flex: none;
+    min-width: 30px;
+    min-height: 30px;
   }
 }

@@ -1,6 +1,8 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
+import { useMesh } from "../../state/store";
 import type { WebCdpInputEvent } from "../../protocol";
+import { detachCdp } from "../../state/workspace";
 import { isNarrowViewport } from "../../lib/format";
 
 interface WebViewportSpec {
@@ -368,17 +370,25 @@ export function isBlankBrowserUrl(url: string): boolean {
 }
 
 const HOST_PORT_RE = /^[^/\s:@]+:\d+(?:[/?#]|$)/;
+const NON_HTTP_SCHEME_RE =
+  /^(?:javascript|data|vbscript|file|blob|about|chrome|edge|view-source|ws|wss|ftp|mailto|tel|sms|intent|filesystem):/i;
 const LOOPBACK_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
+const FORBIDDEN_WEB_URL_CHARS_RE =
+  /[\u0000-\u001f\u007f\s\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+const MAX_WEB_URL_LEN = 2048;
 
-/** 补全并严格校验用户输入地址：仅放行合法 http(s) URL，拒绝 `http:`/`https://`/`http:javascript:` 等畸形输入，本机回环补 http://。 */
+/** 补全并严格校验用户输入地址：仅放行无凭据、无 BiDi/零宽控制符且长度受限的 http(s) URL。 */
 export function normalizeWebUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > MAX_WEB_URL_LEN || FORBIDDEN_WEB_URL_CHARS_RE.test(trimmed)) {
+    return null;
+  }
   let candidate: string;
   if (/^https?:/i.test(trimmed)) {
     if (!/^https?:\/\//i.test(trimmed)) return null;
     candidate = trimmed;
   } else {
+    if (NON_HTTP_SCHEME_RE.test(trimmed)) return null;
     const scheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed);
     // `localhost:5173` 的冒号是端口，不能当成协议，否则后面的回环分支永远走不到。
     if (scheme && !HOST_PORT_RE.test(trimmed)) return null;
@@ -387,10 +397,59 @@ export function normalizeWebUrl(raw: string): string | null {
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (!parsed.hostname.trim()) return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname.replace(/\.$/, "").trim()) return null;
     return candidate;
   } catch {
     return null;
+  }
+}
+
+const detachQueues = new Map<string, Promise<void>>();
+
+function isHubOnline(hubId: string | null): boolean {
+  if (!hubId) return false;
+  const s = useMesh.getState();
+  return s.hubId === hubId && s.connection.state === "connected";
+}
+
+export function enqueueDetachIds(
+  ownerHubId: string | null,
+  ownerSessionId: string | null,
+  ids: string[],
+): Promise<void> {
+  if (!ownerHubId || !ownerSessionId) return Promise.resolve();
+  const key = `${ownerHubId}\0${ownerSessionId}`;
+  const prev = detachQueues.get(key) ?? null;
+  if (!isHubOnline(ownerHubId) || ids.length === 0) return prev ?? Promise.resolve();
+  const run = async () => {
+    for (const id of ids) {
+      if (!isHubOnline(ownerHubId)) break;
+      await detachCdp(id).catch(() => undefined);
+    }
+  };
+  const next = prev ? prev.then(run) : run();
+  const settled = next
+    .catch(() => undefined)
+    .finally(() => {
+      if (detachQueues.get(key) === settled) detachQueues.delete(key);
+    });
+  detachQueues.set(key, settled);
+  return settled;
+}
+
+/** 同源且路径匹配才算已抵达导航目标，防止 `https://example.com.evil.com` 同前缀欺骗提前解锁地址栏。 */
+export function matchesNavGoalUrl(actualUrl: string, goalUrl: string): boolean {
+  if (actualUrl === goalUrl) return true;
+  try {
+    const actual = new URL(actualUrl);
+    const goal = new URL(goalUrl);
+    if (actual.origin !== goal.origin) return false;
+    if (actual.pathname === goal.pathname) return true;
+    const prefix = goal.pathname.endsWith("/") ? goal.pathname : `${goal.pathname}/`;
+    return actual.pathname.startsWith(prefix);
+  } catch {
+    return false;
   }
 }
 

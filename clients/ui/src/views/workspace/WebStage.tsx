@@ -96,8 +96,12 @@ export function WebStage(props: WebStageProps) {
       const canvas = canvasRef.current;
       const frame = latestImgRef.current;
       if (!canvas || !frame) return;
-      const w = Math.max(1, frame.width);
-      const h = Math.max(1, frame.height);
+      const w =
+        Number.isFinite(frame.width) && frame.width > 0 ? frame.width : DEFAULT_FRAME_SIZE.width;
+      const h =
+        Number.isFinite(frame.height) && frame.height > 0
+          ? frame.height
+          : DEFAULT_FRAME_SIZE.height;
       // 仅在帧尺寸真实变化时写入 CSS 变量，避免每帧无谓样式脏标记触发强制回流。
       const prevDims = appliedFrameVarsRef.current;
       if (prevDims.w !== w || prevDims.h !== h) {
@@ -112,7 +116,12 @@ export function WebStage(props: WebStageProps) {
         cachedSize: canvasSizeRef.current,
       });
       if (!zoom) return;
-      if (frame.width > 0 && frame.height > 0) {
+      if (
+        Number.isFinite(frame.width) &&
+        frame.width > 0 &&
+        Number.isFinite(frame.height) &&
+        frame.height > 0
+      ) {
         frameSizeRef.current = { width: frame.width, height: frame.height };
       }
       zoomRef.current = zoom;

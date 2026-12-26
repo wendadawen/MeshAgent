@@ -1,4 +1,4 @@
-// 无头 Chrome 弹窗/<select>/文件选择代理与 AI 光标波纹状态钩子。
+// 无头 Chrome 弹窗/<select>/文件选择代理与 AI 光标波纹状态钩子（FIFO 队列防并发覆盖）。
 
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import type { EventEnvelope } from "../../protocol";
@@ -27,10 +27,14 @@ export function useWebOverlays(opts: {
     targetId,
     agentPointerSinkRef,
   } = opts;
-  const [dialog, setDialog] = useState<ActiveWebDialog | null>(null);
-  const [selectMenu, setSelectMenu] = useState<ActiveWebSelect | null>(null);
-  const [fileChooser, setFileChooser] = useState<ActiveWebFileChooser | null>(null);
+  const [dialogQueue, setDialogQueue] = useState<ActiveWebDialog[]>([]);
+  const [selectQueue, setSelectQueue] = useState<ActiveWebSelect[]>([]);
+  const [fileChooserQueue, setFileChooserQueue] = useState<ActiveWebFileChooser[]>([]);
   const [busy, setBusy] = useState(false);
+
+  const dialog = dialogQueue[0] ?? null;
+  const selectMenu = selectQueue[0] ?? null;
+  const fileChooser = fileChooserQueue[0] ?? null;
 
   const mountedRef = useRef(true);
   const overlayGenRef = useRef(0);
@@ -54,9 +58,9 @@ export function useWebOverlays(opts: {
     overlayGenRef.current += 1;
     busyRef.current = false;
     setBusy(false);
-    setDialog(null);
-    setSelectMenu(null);
-    setFileChooser(null);
+    setDialogQueue([]);
+    setSelectQueue([]);
+    setFileChooserQueue([]);
   }, []);
 
   useEffect(() => {
@@ -67,9 +71,11 @@ export function useWebOverlays(opts: {
     (env: EventEnvelope): boolean => {
       const ev = env.event;
       if (ev.type === "web_agent_pointer") {
+        // 严格要求会话与目标 ID 双双命中，防止缺字段事件跨会话/跨标签串台绘制波纹。
         const sameSession =
-          !env.session_id || env.session_id === rootOwnerId || env.session_id === sessionId;
-        const sameTarget = !ev.target_id || ev.target_id === targetId;
+          Boolean(env.session_id) &&
+          (env.session_id === rootOwnerId || env.session_id === sessionId);
+        const sameTarget = Boolean(targetId) && Boolean(ev.target_id) && ev.target_id === targetId;
         if (sameSession && sameTarget) {
           agentPointerSinkRef.current?.({
             x: ev.x,
@@ -88,34 +94,43 @@ export function useWebOverlays(opts: {
           tabId === pendingTabIdRef?.current);
       if (ev.type === "web_dialog_opening") {
         if (matchesTab(ev.tab_id)) {
-          setDialog({
-            tabId: ev.tab_id,
-            dialogType: ev.dialog_type,
-            message: ev.message,
-            defaultPrompt: ev.default_prompt ?? "",
-          });
+          setDialogQueue((prev) => [
+            ...prev,
+            {
+              tabId: ev.tab_id,
+              dialogType: ev.dialog_type,
+              message: ev.message,
+              defaultPrompt: ev.default_prompt ?? "",
+            },
+          ]);
         }
         return true;
       }
       if (ev.type === "web_select_menu") {
         if (matchesTab(ev.tab_id)) {
-          setSelectMenu({
-            tabId: ev.tab_id,
-            selectorId: ev.selector_id,
-            multiple: ev.multiple,
-            options: ev.options,
-          });
+          setSelectQueue((prev) => [
+            ...prev,
+            {
+              tabId: ev.tab_id,
+              selectorId: ev.selector_id,
+              multiple: ev.multiple,
+              options: ev.options,
+            },
+          ]);
         }
         return true;
       }
       if (ev.type === "web_file_chooser") {
         if (matchesTab(ev.tab_id)) {
-          setFileChooser({
-            tabId: ev.tab_id,
-            backendNodeId: ev.backend_node_id,
-            mode: ev.mode,
-            accept: ev.accept,
-          });
+          setFileChooserQueue((prev) => [
+            ...prev,
+            {
+              tabId: ev.tab_id,
+              backendNodeId: ev.backend_node_id,
+              mode: ev.mode,
+              accept: ev.accept,
+            },
+          ]);
         }
         return true;
       }
@@ -124,7 +139,7 @@ export function useWebOverlays(opts: {
     [rootOwnerId, sessionId, targetId, attachedTabRef, pendingTabIdRef, agentPointerSinkRef],
   );
 
-  // 浮层 RPC 失败时保留浮层与用户输入状态不闪关，待后端成功响应后再收起。
+  // 浮层 RPC 失败时保留浮层与用户输入状态不闪关，待后端成功响应后再收起队头。
   const runOverlayRpc = useCallback(async (task: () => Promise<void>, onSuccess: () => void) => {
     if (busyRef.current) return;
     const gen = overlayGenRef.current;
@@ -147,7 +162,7 @@ export function useWebOverlays(opts: {
       if (!cur) return;
       void runOverlayRpc(
         () => handleCdpDialog(cur.tabId, accept, promptText),
-        () => setDialog((prev) => (prev === cur ? null : prev)),
+        () => setDialogQueue((prev) => prev.filter((item) => item !== cur)),
       );
     },
     [runOverlayRpc],
@@ -159,7 +174,7 @@ export function useWebOverlays(opts: {
       if (!cur) return;
       void runOverlayRpc(
         () => selectCdpOption(cur.tabId, cur.selectorId, indices),
-        () => setSelectMenu((prev) => (prev === cur ? null : prev)),
+        () => setSelectQueue((prev) => prev.filter((item) => item !== cur)),
       );
     },
     [runOverlayRpc],
@@ -171,7 +186,7 @@ export function useWebOverlays(opts: {
       if (!cur) return;
       void runOverlayRpc(
         () => setCdpFileInput(cur.tabId, sessionId, cur.backendNodeId, paths),
-        () => setFileChooser((prev) => (prev === cur ? null : prev)),
+        () => setFileChooserQueue((prev) => prev.filter((item) => item !== cur)),
       );
     },
     [runOverlayRpc, sessionId],
@@ -179,12 +194,16 @@ export function useWebOverlays(opts: {
 
   const closeSelect = useCallback(() => {
     if (busyRef.current) return;
-    setSelectMenu(null);
+    const cur = selectMenuRef.current;
+    if (!cur) return;
+    setSelectQueue((prev) => prev.filter((item) => item !== cur));
   }, []);
 
   const cancelFiles = useCallback(() => {
     if (busyRef.current) return;
-    setFileChooser(null);
+    const cur = fileChooserRef.current;
+    if (!cur) return;
+    setFileChooserQueue((prev) => prev.filter((item) => item !== cur));
   }, []);
 
   return {

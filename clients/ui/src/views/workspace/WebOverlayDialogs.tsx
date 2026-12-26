@@ -1,6 +1,6 @@
 // 无头 Chrome 交互盲区代理浮层：单浮层队列依次呈现 JS 弹窗（alert/confirm/prompt）、文件选择器与 <select> 下拉菜单。
 
-import { useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
@@ -51,6 +51,18 @@ function parseFilePaths(raw: string, multiple: boolean): string[] {
     .split(",")
     .map((p) => p.trim())
     .filter(Boolean);
+}
+
+function isOccludedByLaterModal(el: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+  if (dialogs.length === 0) return false;
+  if (!el) return true;
+  for (const dlg of dialogs) {
+    if (dlg === el || dlg.contains(el)) continue;
+    if (el.compareDocumentPosition(dlg) & Node.DOCUMENT_POSITION_FOLLOWING) return true;
+  }
+  return false;
 }
 
 const DIALOG_LABELS: Record<WebDialogKind, string> = {
@@ -108,7 +120,9 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
 
   useEffect(() => {
     if (!active || !activeKind) return;
+    const isModal = activeKind === "dialog" || activeKind === "fileChooser";
     const dismiss = () => {
+      if (isOccludedByLaterModal(overlayRef.current)) return false;
       if (busyRef.current) return true;
       if (activeKind === "dialog") {
         handlersRef.current.onRespondDialog(dialogType === "alert");
@@ -121,8 +135,12 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
       handlersRef.current.onCloseSelect();
       return true;
     };
-    const offEscape = registerEscapeHandler(dismiss, 2);
-    const offBack = registerBackHandler(dismiss, BACK_PRIORITY.overlay);
+    // 模态弹窗高于前景普通 Dialog 的返回栈；非模态下拉菜单使用最低 Escape 优先级并检查遮挡。
+    const offEscape = registerEscapeHandler(dismiss, isModal ? 2 : 0);
+    const offBack = registerBackHandler(
+      dismiss,
+      isModal ? BACK_PRIORITY.modal : BACK_PRIORITY.overlay,
+    );
     return () => {
       offEscape();
       offBack();
@@ -155,7 +173,11 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
               if (busy || ime.shouldIgnoreKeyDown(e)) return;
-              if (e.key === "Enter") onRespondDialog(true, promptValue);
+              if (e.key === "Enter") {
+                if (e.repeat) return;
+                e.preventDefault();
+                onRespondDialog(true, promptValue);
+              }
             }}
           />
         ) : null}
@@ -217,7 +239,11 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
           onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
             if (busy || ime.shouldIgnoreKeyDown(e)) return;
-            if (e.key === "Enter" && validFilePaths.length > 0) onSubmitFiles(validFilePaths);
+            if (e.key === "Enter" && validFilePaths.length > 0) {
+              if (e.repeat) return;
+              e.preventDefault();
+              onSubmitFiles(validFilePaths);
+            }
           }}
         />
         <div className={chrome.actionsEnd}>
@@ -240,15 +266,36 @@ export function WebOverlayDialogs(props: WebOverlayDialogsProps) {
   }
 
   if (selectMenu) {
+    const moveOptionFocus = (e: KeyboardEvent<HTMLDivElement>) => {
+      const { key } = e;
+      if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
+      const items = Array.from(
+        e.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="option"]:not(:disabled)'),
+      );
+      if (items.length === 0) return;
+      e.preventDefault();
+      const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIdx = 0;
+      if (key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+      else if (key === "ArrowUp") nextIdx = curIdx <= 0 ? items.length - 1 : curIdx - 1;
+      else if (key === "End") nextIdx = items.length - 1;
+      items[nextIdx]?.focus();
+    };
     return (
-      <div className={styles.overlayBar} role="listbox" aria-label="下拉选项">
+      <div ref={overlayRef} className={styles.overlayBar}>
         <div className={styles.headerRow}>
           <span className={styles.badge}>{selectMenu.multiple ? "多选列表" : "下拉菜单"}</span>
           <Button size="sm" variant="ghost" disabled={busy} onClick={onCloseSelect}>
             关闭
           </Button>
         </div>
-        <div className={styles.optionList}>
+        <div
+          className={styles.optionList}
+          role="listbox"
+          aria-label="下拉选项"
+          aria-multiselectable={selectMenu.multiple ? "true" : undefined}
+          onKeyDown={moveOptionFocus}
+        >
           {selectMenu.options.map((opt) => {
             const checked = selectedSet.includes(opt.index);
             return (

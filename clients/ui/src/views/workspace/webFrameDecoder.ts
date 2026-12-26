@@ -108,15 +108,30 @@ export function paintAiCursorPulse(
   frameSize: { width: number; height: number },
   now: number,
 ): boolean {
-  if (!pulse || rect.width <= 0 || rect.height <= 0) return false;
+  if (
+    !pulse ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(frameSize.width) ||
+    !Number.isFinite(frameSize.height) ||
+    !Number.isFinite(pulse.x) ||
+    !Number.isFinite(pulse.y) ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    frameSize.width <= 0 ||
+    frameSize.height <= 0
+  ) {
+    return false;
+  }
   const elapsed = now - pulse.startedAt;
-  if (elapsed < 0 || elapsed >= AI_CURSOR_DURATION_MS) return false;
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= AI_CURSOR_DURATION_MS) return false;
   const ctx = canvas.getContext("2d");
   if (!ctx) return false;
   const progress = elapsed / AI_CURSOR_DURATION_MS;
   const alpha = Math.max(0, 1 - progress);
-  const cx = (pulse.x / Math.max(1, frameSize.width)) * rect.width;
-  const cy = (pulse.y / Math.max(1, frameSize.height)) * rect.height;
+  const cx = (pulse.x / frameSize.width) * rect.width;
+  const cy = (pulse.y / frameSize.height) * rect.height;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return false;
   const isClick = pulse.action === "click";
   const radius = isClick ? 8 + progress * 20 : 6 + progress * 6;
   const color = resolveAccentColor(canvas);

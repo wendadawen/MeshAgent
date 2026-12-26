@@ -4,12 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { capabilities } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
-import { useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session, WebCdpNavAction } from "../../state/types";
 import { getWebSyncGen, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
-  detachCdp,
   getWebBrowserStatus,
   listCdpTargets,
   navigateCdp,
@@ -23,7 +22,9 @@ import {
   clearTimerList,
   computeWebViewport,
   emptyAttachMeta,
+  enqueueDetachIds,
   isBlankBrowserUrl,
+  matchesNavGoalUrl,
   matchesWebTabEvent,
   mimeForFrame,
   normalizeWebUrl,
@@ -35,39 +36,7 @@ import {
 } from "./webViewport";
 
 const FIRST_FRAME_TIMEOUT_MS = 12000;
-const detachQueues = new Map<string, Promise<void>>();
 let nextCdpTabSeq = 0;
-
-function isHubOnline(hubId: string | null): boolean {
-  if (!hubId) return false;
-  const s = useMesh.getState();
-  return s.hubId === hubId && s.connection.state === "connected";
-}
-
-function enqueueDetachIds(
-  ownerHubId: string | null,
-  ownerSessionId: string | null,
-  ids: string[],
-): Promise<void> {
-  if (!ownerHubId || !ownerSessionId) return Promise.resolve();
-  const key = `${ownerHubId}\0${ownerSessionId}`;
-  const prev = detachQueues.get(key) ?? null;
-  if (!isHubOnline(ownerHubId) || ids.length === 0) return prev ?? Promise.resolve();
-  const run = async () => {
-    for (const id of ids) {
-      if (!isHubOnline(ownerHubId)) break;
-      await detachCdp(id).catch(() => undefined);
-    }
-  };
-  const next = prev ? prev.then(run) : run();
-  const settled = next
-    .catch(() => undefined)
-    .finally(() => {
-      if (detachQueues.get(key) === settled) detachQueues.delete(key);
-    });
-  detachQueues.set(key, settled);
-  return settled;
-}
 
 export function useWebCdpSession(opts: {
   session: Session;
@@ -95,8 +64,11 @@ export function useWebCdpSession(opts: {
   const urlEditingRef = useRef(false);
   const attachedTabRef = useRef<string | null>(null);
   const pendingTabIdRef = useRef<string | null>(null);
+  const detachedIdsRef = useRef<Set<string>>(new Set());
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const navTargetUrlRef = useRef<{ url: string; until: number } | null>(null);
+  const navBusyRef = useRef(false);
+  const navGenRef = useRef(0);
   const prevScopeIdentityRef = useRef(`${hubId ?? ""}\0${session.id}\0${target?.id ?? ""}`);
   const frameWatchdogRef = useRef<number | null>(null);
   const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
@@ -166,8 +138,12 @@ export function useWebCdpSession(opts: {
       metaRef.current = emptyAttachMeta();
       frameSinkRef.current?.(null);
       const ids: string[] = [];
-      if (readyId) ids.push(readyId);
-      if (inflightId && inflightId !== readyId) ids.push(inflightId);
+      for (const candidate of [readyId, inflightId]) {
+        if (!candidate || detachedIdsRef.current.has(candidate)) continue;
+        if (detachedIdsRef.current.size > 64) detachedIdsRef.current.clear();
+        detachedIdsRef.current.add(candidate);
+        ids.push(candidate);
+      }
       const ownDetach = enqueueDetachIds(ownerHubId, ownerSessionId, ids);
       const targetWait = waitScope
         ? enqueueDetachIds(waitScope.hubId, waitScope.sessionId, [])
@@ -222,6 +198,8 @@ export function useWebCdpSession(opts: {
     (preserveUrlEditing = false) => {
       lifeRef.current.scopeSeq += 1;
       pendingNavRef.current = null;
+      navBusyRef.current = false;
+      navGenRef.current += 1;
       if (!preserveUrlEditing) {
         urlEditingRef.current = false;
         navTargetUrlRef.current = null;
@@ -316,7 +294,11 @@ export function useWebCdpSession(opts: {
         if (!scope.isCurrent() || lifeRef.current.attachSeq !== seq) {
           if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
           if (pendingTabIdRef.current === tabId) pendingTabIdRef.current = null;
-          void enqueueDetachIds(scope.hubId, scope.sessionId, [tabId]);
+          if (!detachedIdsRef.current.has(tabId)) {
+            if (detachedIdsRef.current.size > 64) detachedIdsRef.current.clear();
+            detachedIdsRef.current.add(tabId);
+            void enqueueDetachIds(scope.hubId, scope.sessionId, [tabId]);
+          }
           return null;
         }
         metaRef.current.pendingTabId = null;
@@ -328,6 +310,7 @@ export function useWebCdpSession(opts: {
       } catch (err) {
         if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
         if (pendingTabIdRef.current === tabId) pendingTabIdRef.current = null;
+        if (pendingNavRef.current?.targetId === nextTarget.id) pendingNavRef.current = null;
         if (scope.isCurrent() && lifeRef.current.attachSeq === seq) {
           resetOverlays();
           setError(errorLine(err));
@@ -345,7 +328,14 @@ export function useWebCdpSession(opts: {
             scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
           }
         } catch (err) {
-          if (scope.isCurrent() && attachedTabRef.current === tabId) reportError(err);
+          if (scope.isCurrent() && attachedTabRef.current === tabId) {
+            if (navTargetUrlRef.current?.url === queued.url) navTargetUrlRef.current = null;
+            if (!urlEditingRef.current) {
+              const prevUrl = metaRef.current.lastSyncedUrl;
+              setUrlInput(prevUrl && !isBlankBrowserUrl(prevUrl) ? prevUrl : "");
+            }
+            reportError(err);
+          }
         }
       }
       return tabId;
@@ -408,8 +398,12 @@ export function useWebCdpSession(opts: {
         setError(event.detail);
         return;
       }
-      const nextWidth = event.width > 0 ? event.width : frameSizeRef.current.width;
-      const nextHeight = event.height > 0 ? event.height : frameSizeRef.current.height;
+      const nextWidth =
+        Number.isFinite(event.width) && event.width > 0 ? event.width : frameSizeRef.current.width;
+      const nextHeight =
+        Number.isFinite(event.height) && event.height > 0
+          ? event.height
+          : frameSizeRef.current.height;
       frameSizeRef.current = { width: nextWidth, height: nextHeight };
       // 帧数据直推送入画布解码槽并附带 tabId，确保首帧在 attach 落定前也能及时回传 ACK。
       frameSinkRef.current?.({
@@ -421,13 +415,12 @@ export function useWebCdpSession(opts: {
         ...(event.frame_id !== undefined ? { frameId: event.frame_id } : {}),
       });
       if (event.target_url && event.target_url !== "about:blank") {
-        // 新 URL 导航在途期间拒绝旧帧将地址栏回滚覆盖。
+        // 新 URL 导航在途期间拒绝旧帧将地址栏回滚覆盖；同源校验避免前缀钓鱼域提前解锁。
         const navGoal = navTargetUrlRef.current;
         const holdingNavUrl =
           navGoal !== null &&
           Date.now() < navGoal.until &&
-          event.target_url !== navGoal.url &&
-          !event.target_url.startsWith(navGoal.url);
+          !matchesNavGoalUrl(event.target_url, navGoal.url);
         if (navGoal && !holdingNavUrl) navTargetUrlRef.current = null;
         if (!urlEditingRef.current && !holdingNavUrl) setUrlInput(event.target_url);
         if (event.target_url !== metaRef.current.lastSyncedUrl) {
@@ -460,6 +453,7 @@ export function useWebCdpSession(opts: {
       return;
     }
     if (!active) {
+      pendingNavRef.current = null;
       void detachCurrent();
       return;
     }
@@ -505,8 +499,15 @@ export function useWebCdpSession(opts: {
   const goToUrl = useCallback(async () => {
     const scope = captureScope();
     if (!scope) return;
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
     const url = normalizeWebUrl(urlInput);
-    if (!url) return;
+    if (!url) {
+      toast("仅支持打开有效的 http:// 或 https:// 网址", "alert", "", "error");
+      return;
+    }
+    const prevUrlInput = urlInput;
+    const prevNavGoal = navTargetUrlRef.current;
     setUrlInput(url);
     navTargetUrlRef.current = { url, until: Date.now() + 5000 };
     const curTarget = liveRef.current.target;
@@ -532,16 +533,23 @@ export function useWebCdpSession(opts: {
       pendingNavRef.current = { targetId: curTarget.id, url };
       if (!metaRef.current.pendingTabId) void connectTarget(curTarget);
     } catch (err) {
-      if (scope.isCurrent()) reportError(err);
+      if (navTargetUrlRef.current?.url === url) navTargetUrlRef.current = prevNavGoal;
+      if (scope.isCurrent()) {
+        if (!urlEditingRef.current) {
+          const synced = metaRef.current.lastSyncedUrl;
+          setUrlInput(synced && !isBlankBrowserUrl(synced) ? synced : prevUrlInput);
+        }
+        reportError(err);
+      }
     }
   }, [captureScope, connectTarget, refreshTargets, urlInput]);
 
-  const navBusyRef = useRef(false);
   const runNavAction = useCallback(
     async (action: Extract<WebCdpNavAction, { kind: "back" | "forward" | "reload" }>) => {
       if (navBusyRef.current) return;
       const scope = captureScope();
       if (!scope || !target) return;
+      const gen = (navGenRef.current += 1);
       navBusyRef.current = true;
       try {
         const id =
@@ -554,7 +562,7 @@ export function useWebCdpSession(opts: {
       } catch (err) {
         if (scope.isCurrent()) reportError(err);
       } finally {
-        navBusyRef.current = false;
+        if (navGenRef.current === gen) navBusyRef.current = false;
       }
     },
     [captureScope, connectTarget, refreshTargets, target],
