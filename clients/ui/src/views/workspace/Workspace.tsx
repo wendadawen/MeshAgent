@@ -1,10 +1,11 @@
 // 右侧工作区（每个会话独立）：文件、Git、任务与宿主机真实浏览器实况（单层统一顶栏）。
 
 import { memo, useEffect, useRef, useState } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { reportError } from "../../state/errors";
+import { reportError, toError } from "../../state/errors";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -81,6 +82,7 @@ const Panel = memo(
     const maxShortcut = capabilities().platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
     const rootOwnerId = session.parent_id ?? session.id;
     const activeDynRef = useRef<HTMLDivElement | null>(null);
+    const tabStripRef = useRef<HTMLDivElement | null>(null);
     const panelRef = useRef(panel);
     panelRef.current = panel;
     const knownPortRef = useRef<number | null>(null);
@@ -129,8 +131,14 @@ const Panel = memo(
     const visited = visitedRef.current;
 
     useEffect(() => {
-      activeDynRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-    }, [tab]);
+      const alignActive = () => {
+        activeDynRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      };
+      alignActive();
+      const strip = tabStripRef.current;
+      if (!strip) return;
+      return observeElementResize(strip, alignActive);
+    }, [tab, panel.tabs.length]);
 
     // 以宿主机 Chrome 为唯一真源：首载、切会话与收到变更广播时只读同步，绝不隐式启动浏览器。
     useEffect(() => {
@@ -271,7 +279,9 @@ const Panel = memo(
         let created: CdpTargetInfo;
         try {
           created = await createWebTab(port, expectedSession, null);
-        } catch {
+        } catch (err) {
+          const code = toError(err).code;
+          if (code === "forbidden" || code === "unauthorized") throw err;
           if (!genOk()) return;
           const info = await ensureWebBrowser(expectedSession);
           if (!genOk()) return;
@@ -307,19 +317,21 @@ const Panel = memo(
               <Icon name="back" size={15} />
             </IconButton>
           ) : null}
-          <div className={styles.tabStrip}>
-            <div className={styles.fixedTabs}>
-              {fixed.map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
-                  onClick={() => selectTab(session.id, id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          <div className={styles.fixedTabs} role="tablist" aria-label="工作区标签页">
+            {fixed.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+                onClick={() => selectTab(session.id, id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div ref={tabStripRef} className={styles.tabStrip}>
             {panel.tabs.length > 0 ? (
               <div className={styles.dynTabs}>
                 {panel.tabs.map((t) => {
@@ -357,28 +369,28 @@ const Panel = memo(
                 })}
               </div>
             ) : null}
-            <div className={styles.addTabWrap}>
-              <button
-                type="button"
-                className={styles.addWebBtn}
-                title={archived ? "会话已归档" : "新建网页标签"}
-                aria-label="新建网页标签"
-                disabled={!connected || archived || creatingWeb}
-                onClick={() => void handleNewWebTab()}
+          </div>
+          <div className={styles.addTabWrap}>
+            <button
+              type="button"
+              className={styles.addWebBtn}
+              title={archived ? "会话已归档" : "新建网页标签"}
+              aria-label="新建网页标签"
+              disabled={!connected || archived || creatingWeb}
+              onClick={() => void handleNewWebTab()}
+            >
+              <Icon name="globe" size={13} />
+              <Icon name="plus" size={11} />
+            </button>
+            {panel.tabs.length > 0 ? (
+              <IconButton
+                title="关闭全部网页并退出浏览器"
+                disabled={!connected || creatingWeb}
+                onClick={() => void handleCloseBrowser()}
               >
-                <Icon name="globe" size={13} />
-                <Icon name="plus" size={11} />
-              </button>
-              {panel.tabs.length > 0 ? (
-                <IconButton
-                  title="关闭全部网页并退出浏览器"
-                  disabled={!connected || creatingWeb}
-                  onClick={() => void handleCloseBrowser()}
-                >
-                  <Icon name="power" size={13} />
-                </IconButton>
-              ) : null}
-            </div>
+                <Icon name="power" size={13} />
+              </IconButton>
+            ) : null}
           </div>
           {props.narrow ? null : (
             <div className={styles.panelActions}>
@@ -435,16 +447,16 @@ const Panel = memo(
               />
             </div>
           ) : null}
-          {dynamic ? (
-            <div key="web" className={styles.tabPane}>
+          {panel.tabs.map((t) => (
+            <div key={`web-${t.id}`} hidden={tab !== t.id} className={styles.tabPane}>
               <WebTab
-                key={`${hubId ?? ""}\0${session.id}\0${dynamic.id}`}
+                key={`${hubId ?? ""}\0${session.id}\0${t.id}`}
                 session={session}
-                tab={dynamic}
-                active={panelActive}
+                tab={t}
+                active={panelActive && tab === t.id}
               />
             </div>
-          ) : null}
+          ))}
         </div>
       </div>
     );

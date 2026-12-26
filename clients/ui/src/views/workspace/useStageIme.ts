@@ -151,8 +151,9 @@ export function useStageIme(opts: {
   const onPaste = useCallback(
     (e: ClipboardEvent<HTMLInputElement>) => {
       const id = attachedTabRef.current;
+      if (!id || overlayOpen || imeComposingRef.current) return;
       const text = e.clipboardData.getData("text");
-      if (!id || overlayOpen || !text) return;
+      if (!text) return;
       e.preventDefault();
       void sendInput(id, { kind: "text", text });
     },

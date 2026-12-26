@@ -90,7 +90,7 @@
 }
 
 .dotTimer {
-  background: var(--color-warn);
+  background: var(--color-warn-fg);
 }
 
 .dotDone {
@@ -154,7 +154,7 @@
 
 .actionDanger {
   background: var(--color-err-soft);
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .taskSub {
@@ -186,7 +186,7 @@
 
 .statusErr {
   flex: none;
-  color: var(--color-err);
+  color: var(--color-err-fg);
 }
 
 .cmdSnippet {
@@ -401,6 +401,21 @@
   color: var(--color-text-3);
 }
 
+@media (max-width: 480px) {
+  .taskRow {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .taskName {
+    flex: 1 1 60%;
+  }
+
+  .actions {
+    margin-left: auto;
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .actionBtn:hover:not(:disabled) {
     background: var(--color-hover);
@@ -409,7 +424,7 @@
 
   .actionDanger:hover:not(:disabled) {
     background: var(--color-err-soft);
-    color: var(--color-err);
+    color: var(--color-err-fg);
   }
 
   .treeToggle:hover,

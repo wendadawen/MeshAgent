@@ -293,7 +293,7 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
 
     // 启用假定时器验证任务日志轮询与离屏零后台消耗
     vi.useFakeTimers();
-    fireEvent.click(screen.getByRole("button", { name: "任务" }));
+    fireEvent.click(screen.getByRole("tab", { name: "任务" }));
     await act(() => flushMicrotasks(3));
     fireEvent.click(screen.getByText("日志"));
     await act(() => flushMicrotasks(3));

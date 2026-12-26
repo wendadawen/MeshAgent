@@ -1,7 +1,7 @@
 // 每个展开的任务独占日志状态；按任务稳定字段与刷新信号触发读取，轮询与补读串行，卸载后不再发起后续读取。
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../components/controls";
-import { reportError } from "../../state/errors";
+import { errorLine } from "../../state/errors";
 import type { BgTaskInfo } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
 import { FilterInput, filterLogLines } from "../../components/FilterInput";
@@ -37,7 +37,7 @@ export function TaskLog({
     if (!active) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = async (silent: boolean) => {
+    const read = async () => {
       try {
         const res = await readBgTaskLog(owner, id);
         if (!disposed) {
@@ -50,26 +50,25 @@ export function TaskLog({
         }
       } catch (err) {
         if (!disposed) {
-          setError("日志读取失败，请点击刷新重试");
-          if (!silent) reportError(err);
+          setError(errorLine(err) || "日志读取失败，请点击刷新重试");
         }
       } finally {
         if (!disposed) {
           setLoading(false);
-          if (status === "running") timer = setTimeout(() => schedule(true), LOG_POLL_INTERVAL_MS);
+          if (status === "running") timer = setTimeout(schedule, LOG_POLL_INTERVAL_MS);
         }
       }
     };
-    const schedule = (silent: boolean) => {
+    const schedule = () => {
       // 任务快照变更需补读终态；等待上次读取结束，仅最后一代继续。
-      const next = () => (disposed ? undefined : read(silent));
-      const pending = inFlight.current ? inFlight.current.then(next) : read(silent);
+      const next = () => (disposed ? undefined : read());
+      const pending = inFlight.current ? inFlight.current.then(next) : read();
       inFlight.current = pending;
       void pending.then(() => {
         if (inFlight.current === pending) inFlight.current = null;
       });
     };
-    schedule(false);
+    schedule();
     return () => {
       disposed = true;
       clearTimeout(timer);
@@ -102,6 +101,11 @@ export function TaskLog({
         clearLabel="清空筛选"
         onChange={setLogFilter}
       />
+      {error && log.text ? (
+        <div className={styles.statusErr} role="alert">
+          刷新失败：{error}
+        </div>
+      ) : null}
       <pre className={styles.logPre}>
         {error && !log.text
           ? error

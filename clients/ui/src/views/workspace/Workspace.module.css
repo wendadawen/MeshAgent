@@ -209,18 +209,19 @@
   .tabBar {
     height: var(--top-h);
     padding: 0 8px 0 6px;
+    gap: 4px;
     background: var(--color-bg);
   }
 
   .tab {
     height: 34px;
-    padding: 0 12px;
+    padding: 0 9px;
     font-size: var(--fs-body);
   }
 
   .addWebBtn {
     height: 32px;
-    padding: 0 8px;
+    padding: 0 6px;
   }
 
   .dynTab {

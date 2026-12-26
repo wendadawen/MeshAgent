@@ -6,7 +6,7 @@ import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
-import { reportError, toError } from "../../state/errors";
+import { errorLine, fail, reportError, toError } from "../../state/errors";
 import { titleOf } from "../../lib/format";
 import { useTaskOwnerIds } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -96,12 +96,19 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const runningBgCount = runningTasks.length;
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
-  // 若用户正在查看某条运行中任务日志，它结束归入历史时自动展开历史卡，避免日志突然被收起。
+  // 仅在正在查看的运行中任务结束归入历史时自动展开历史卡，不覆盖用户随后手动折叠的选择。
+  const openLogInHistory = Boolean(openLogKey && historyTasks.some((t) => t.key === openLogKey));
+  const prevOpenLogRef = useRef<{ key: string | null; inHistory: boolean }>({
+    key: null,
+    inHistory: false,
+  });
   useEffect(() => {
-    if (openLogKey && historyTasks.some((t) => t.key === openLogKey)) {
+    const prev = prevOpenLogRef.current;
+    prevOpenLogRef.current = { key: openLogKey, inHistory: openLogInHistory };
+    if (openLogKey && openLogInHistory && prev.key === openLogKey && !prev.inHistory) {
       setShowHistory(true);
     }
-  }, [openLogKey, historyTasks]);
+  }, [openLogKey, openLogInHistory]);
 
   const guard = useSlotGuard();
   const activeRef = useRef(active);
@@ -180,7 +187,13 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         alive,
       );
       if (!alive()) return;
-      for (const err of errors) reportError(err);
+      if (errors.length === 1) {
+        reportError(errors[0]);
+      } else if (errors.length > 1) {
+        reportError(
+          fail("unknown", `${errors.length} 个会话任务刷新失败：${errorLine(errors[0])}`),
+        );
+      }
       const prev = snapshotRef.current;
       const next: OwnedBgTask[] = [];
       for (const owner of targetOwners) {
