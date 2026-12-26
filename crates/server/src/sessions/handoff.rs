@@ -11,10 +11,12 @@ use crate::sessions::continuity::{
 use crate::sessions::engine::Engine;
 use crate::storage::AgentProfile;
 
-const MAX_SCAN_EVENTS: u32 = 512;
+const SCAN_PAGE_SIZE: u32 = 512;
+const MAX_SCAN_PAGES: usize = 16;
 const MAX_HANDOFF_BYTES: usize = 24 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 256;
 const MAX_TOOL_OUTPUT_BYTES: usize = 1024;
+const RESET_SCAN_PAGE_SIZE: u32 = 64;
 
 enum HandoffMode {
     CrossAgentInitial,
@@ -169,23 +171,70 @@ pub(super) async fn prepare_cross_agent_handoff(
         return (None, commit);
     }
 
-    let mut delta = match engine
-        .store
-        .list_session_events_range_by_types_desc(
-            session_id,
-            Some(delta_start.saturating_add(1)),
-            Some(delta_end.saturating_sub(1)),
-            SUMMARY_EVENT_TYPES,
-            MAX_SCAN_EVENTS,
-        )
-        .await
-    {
-        Ok(events) => events,
-        Err(err) => {
-            tracing::warn!(session_id, "读取交接增量历史失败，跳过交接摘要: {err}");
-            return (None, commit);
+    let mut delta: Vec<EventEnvelope> = Vec::new();
+    let min_seq = delta_start.saturating_add(1);
+    let mut upper_seq = delta_end.saturating_sub(1);
+    let mut approx_bytes = 0usize;
+    let mut saw_user = false;
+    for _ in 0..MAX_SCAN_PAGES {
+        if upper_seq < min_seq {
+            break;
         }
-    };
+        let page = match engine
+            .store
+            .list_session_events_range_by_types_desc(
+                session_id,
+                Some(min_seq),
+                Some(upper_seq),
+                SUMMARY_EVENT_TYPES,
+                SCAN_PAGE_SIZE,
+            )
+            .await
+        {
+            Ok(events) => events,
+            Err(err) => {
+                tracing::warn!(session_id, "读取交接增量历史失败，跳过交接摘要: {err}");
+                return (None, commit);
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        let count = page.len();
+        let next_upper = page.last().map(|env| env.seq);
+        for env in page {
+            match &env.event {
+                Event::TextDelta { text } => approx_bytes = approx_bytes.saturating_add(text.len()),
+                Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
+                    saw_user = true;
+                    approx_bytes = approx_bytes.saturating_add(text.len() + images.len() * 24 + 16);
+                }
+                Event::ToolStarted {
+                    name,
+                    input_summary,
+                    ..
+                } => {
+                    approx_bytes = approx_bytes.saturating_add(
+                        name.len() + input_summary.len().min(MAX_TOOL_INPUT_BYTES) + 16,
+                    );
+                }
+                Event::ToolFinished { output_summary, .. } => {
+                    approx_bytes = approx_bytes
+                        .saturating_add(output_summary.len().min(MAX_TOOL_OUTPUT_BYTES) + 24);
+                }
+                _ => {}
+            }
+            delta.push(env);
+        }
+        // 按字节预算回扫而非固定 512 条事件：确保 512 条短 text_delta 不会挤掉前序关键轮次。
+        if count < SCAN_PAGE_SIZE as usize || (saw_user && approx_bytes >= MAX_HANDOFF_BYTES * 2) {
+            break;
+        }
+        match next_upper {
+            Some(seq) if seq > min_seq => upper_seq = seq - 1,
+            _ => break,
+        }
+    }
     delta.reverse();
     let refs: Vec<&EventEnvelope> = delta.iter().collect();
     let body = render_handoff_delta(&refs);
@@ -207,36 +256,59 @@ pub(super) async fn prepare_cross_agent_handoff(
     (Some(format!("{header}\n{body}")), commit)
 }
 
-/// 查询在 `after_seq` 之后由 `SessionReset` 写入的最新 `ContextUpdated { reset: Switch }` 序号。
+/// 分页倒序查询在 `after_seq` 之后由 `SessionReset` 写入的最新 `ContextUpdated { reset: Switch }` 序号，
+/// 避免大量常规水位上报把重置边界挤出固定小窗口。
 async fn latest_session_reset_seq(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
 ) -> Option<u64> {
-    let rows = match engine
-        .store
-        .list_session_events_range_by_types_desc(
-            session_id,
-            Some(after_seq.saturating_add(1)),
-            None,
-            &["context_updated"],
-            16,
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(session_id, "扫描原生线程重置边界失败: {err}");
-            return None;
+    let min_seq = after_seq.saturating_add(1);
+    let mut upper_seq: Option<u64> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        if upper_seq.is_some_and(|u| u < min_seq) {
+            break;
         }
-    };
-    rows.into_iter().find_map(|env| match env.event {
-        Event::ContextUpdated {
-            reset: Some(ContextResetKind::Switch),
-            ..
-        } => Some(env.seq),
-        _ => None,
-    })
+        let rows = match engine
+            .store
+            .list_session_events_range_by_types_desc(
+                session_id,
+                Some(min_seq),
+                upper_seq,
+                &["context_updated"],
+                RESET_SCAN_PAGE_SIZE,
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(session_id, "扫描原生线程重置边界失败: {err}");
+                return None;
+            }
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let count = rows.len();
+        let next_upper = rows.last().map(|env| env.seq);
+        if let Some(found) = rows.into_iter().find_map(|env| match env.event {
+            Event::ContextUpdated {
+                reset: Some(ContextResetKind::Switch),
+                ..
+            } => Some(env.seq),
+            _ => None,
+        }) {
+            return Some(found);
+        }
+        if count < RESET_SCAN_PAGE_SIZE as usize {
+            break;
+        }
+        match next_upper {
+            Some(seq) if seq > min_seq => upper_seq = Some(seq - 1),
+            _ => break,
+        }
+    }
+    None
 }
 
 async fn advance_profile_last_seq(

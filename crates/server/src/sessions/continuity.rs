@@ -65,16 +65,131 @@ fn truncate_block_tail(block: &str, max_bytes: usize) -> String {
     if block.len() <= max_bytes {
         return block.to_owned();
     }
+    const ELLIPSIS: &str = "…";
     if let Some(nl) = block.find('\n') {
         let prefix_len = nl + 1;
-        if prefix_len < max_bytes {
-            let (tail, _) = truncate_utf8_tail(&block[prefix_len..], max_bytes - prefix_len);
+        if prefix_len + ELLIPSIS.len() < max_bytes {
+            let (tail, _) = truncate_utf8_tail(
+                &block[prefix_len..],
+                max_bytes - prefix_len - ELLIPSIS.len(),
+            );
             if !tail.is_empty() {
-                return format!("{}{tail}", &block[..prefix_len]);
+                return format!("{}{ELLIPSIS}{tail}", &block[..prefix_len]);
             }
         }
     }
+    if max_bytes > ELLIPSIS.len() {
+        let (tail, _) = truncate_utf8_tail(block, max_bytes - ELLIPSIS.len());
+        if !tail.is_empty() {
+            return format!("{ELLIPSIS}{tail}");
+        }
+    }
     truncate_utf8(block, max_bytes).to_owned()
+}
+
+/// 剥离历史续聊/交接前缀，防止连续强杀或回显触发 O(2^N) 指数膨胀。
+fn strip_continuity_preamble(mut text: &str) -> &str {
+    const HEADERS: &[&str] = &[
+        "[本会话上一轮因连接或进程异常未完成",
+        "[本会话已切换至当前 Agent",
+        "[本会话已切回当前 Agent",
+        "[本会话底层原生线程已重置",
+    ];
+    const SPLIT_MARKERS: &[&str] = &["\n[用户最新消息]\n", "\n[本轮最新输入]\n"];
+    loop {
+        let trimmed = text.trim_start();
+        let has_header = HEADERS.iter().any(|h| trimmed.starts_with(h));
+        if !has_header {
+            break;
+        }
+        let next = SPLIT_MARKERS
+            .iter()
+            .filter_map(|m| trimmed.rfind(m).map(|pos| &trimmed[pos + m.len()..]))
+            .max_by_key(|s| usize::MAX - s.len());
+        match next {
+            Some(rest) if rest.len() < text.len() => text = rest,
+            _ => break,
+        }
+    }
+    text
+}
+
+/// 清洗摘要文本：移除 NUL、ANSI 转义序列、控制字符（保留 `\n`/`\t`），并转义伪造段落边界标记。
+fn sanitize_summary_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            // 跳过 ANSI CSI (`\x1b[...<letter>`) 或 OSC (`\x1b]...(\x07|\x1b\\)`) 序列。
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            cleaned.push('\n');
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    const MARKER_PREFIXES: &[&str] = &[
+        "[用户消息]",
+        "[用户最新消息]",
+        "[用户未完成请求]",
+        "[助手回复]",
+        "[已输出部分回复]",
+        "[调用工具]",
+        "[已调用工具]",
+        "[工具结果",
+        "[已执行工具结果",
+        "[本轮最新输入]",
+        "[本会话",
+    ];
+    let mut out = String::with_capacity(cleaned.len());
+    for (idx, line) in cleaned.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let escaped_inline = line
+            .replace("[用户最新消息]", "\\[用户最新消息]")
+            .replace("[本轮最新输入]", "\\[本轮最新输入]");
+        let trimmed = escaped_inline.trim_start();
+        if MARKER_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+            && let Some(bracket) = escaped_inline.find('[')
+        {
+            out.push_str(&escaped_inline[..bracket]);
+            out.push('\\');
+            out.push_str(&escaped_inline[bracket..]);
+        } else {
+            out.push_str(&escaped_inline);
+        }
+    }
+    out
 }
 
 /// 尾部优先拼装摘要块：最新轮次与最新工具结果保底，按时间顺序输出，且杜绝 `remaining == 1` 粘字符边界。
@@ -111,21 +226,32 @@ fn join_tail_bounded(blocks: Vec<String>, max_bytes: usize) -> String {
     selected.join("\n")
 }
 
-/// 将一段持久化事件渲染为尾部优先的有界 UTF-8 简洁摘要（正确处理 `StreamRollback` 草稿撤回）。
+/// 将一段持久化事件渲染为尾部优先的有界 UTF-8 简洁摘要（正确处理跨工具 `StreamRollback`、图片与标记转义）。
 pub(super) fn render_event_summary<'a>(
     events: impl IntoIterator<Item = &'a EventEnvelope>,
     opts: SummaryRenderOptions,
 ) -> String {
     let mut blocks: Vec<String> = Vec::new();
+    // 记录已刷入 blocks 的助手回复 `(block_idx, prefix_len, body_chars)`，支持跨 ToolStarted 的 StreamRollback。
+    let mut flushed_replies: Vec<(usize, usize, usize)> = Vec::new();
     let mut reply = String::new();
     let mut reply_chars = 0usize;
     let reply_cap = opts.max_bytes.max(1);
-    let flush_reply = |blocks: &mut Vec<String>, reply: &mut String, chars: &mut usize| {
-        let trimmed = reply.trim();
+    let reply_prefix_len = opts.reply_label.len() + 1;
+    let flush_reply = |blocks: &mut Vec<String>,
+                       flushed: &mut Vec<(usize, usize, usize)>,
+                       reply: &mut String,
+                       chars: &mut usize| {
+        let stripped = strip_continuity_preamble(reply.trim());
+        let cleaned = sanitize_summary_text(stripped);
+        let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
             let (tail, _) = truncate_utf8_tail(trimmed, reply_cap);
             if !tail.is_empty() {
+                let body_chars = tail.chars().count();
+                let idx = blocks.len();
                 blocks.push(format!("{}\n{tail}", opts.reply_label));
+                flushed.push((idx, reply_prefix_len, body_chars));
             }
         }
         reply.clear();
@@ -142,19 +268,67 @@ pub(super) fn render_event_summary<'a>(
                 channel: StreamChannel::Text,
                 chars,
             } => {
-                let drop_chars = usize::try_from(*chars).unwrap_or(usize::MAX);
-                reply_chars = reply_chars.saturating_sub(drop_chars);
+                let mut drop_chars = usize::try_from(*chars).unwrap_or(usize::MAX);
+                let drop_live = drop_chars.min(reply_chars);
+                reply_chars = reply_chars.saturating_sub(drop_live);
                 truncate_to_chars(&mut reply, reply_chars);
+                drop_chars = drop_chars.saturating_sub(drop_live);
+                // 若回滚跨过了已刷入 `blocks` 的助手草稿（如先 `ToolStarted` 再 `StreamRollback`），继续回退已刷入回复块。
+                while drop_chars > 0 {
+                    let Some((idx, prefix_len, body_chars)) = flushed_replies.pop() else {
+                        break;
+                    };
+                    if drop_chars >= body_chars {
+                        drop_chars -= body_chars;
+                        blocks[idx].clear();
+                    } else {
+                        let keep = body_chars - drop_chars;
+                        let mut body = blocks[idx][prefix_len..].to_owned();
+                        truncate_to_chars(&mut body, keep);
+                        blocks[idx].truncate(prefix_len);
+                        blocks[idx].push_str(&body);
+                        flushed_replies.push((idx, prefix_len, keep));
+                        break;
+                    }
+                }
             }
-            Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-                flush_reply(&mut blocks, &mut reply, &mut reply_chars);
-                let shown = if opts.trim_user_text {
-                    text.trim()
+            Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
+                flush_reply(
+                    &mut blocks,
+                    &mut flushed_replies,
+                    &mut reply,
+                    &mut reply_chars,
+                );
+                let stripped = strip_continuity_preamble(text.as_str());
+                let raw_shown = if opts.trim_user_text {
+                    stripped.trim()
                 } else {
-                    text.as_str()
+                    stripped
                 };
-                if !text.trim().is_empty() {
-                    blocks.push(format!("{}\n{shown}", opts.user_label));
+                let shown = sanitize_summary_text(raw_shown);
+                let mut body = String::new();
+                if !shown.trim().is_empty() {
+                    body.push_str(&shown);
+                }
+                if !images.is_empty() {
+                    let names: Vec<String> = images
+                        .iter()
+                        .map(|img| {
+                            let name = sanitize_summary_text(img.name.trim());
+                            if name.is_empty() {
+                                "image".to_owned()
+                            } else {
+                                truncate_utf8(&name, 64).to_owned()
+                            }
+                        })
+                        .collect();
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!("[图片附件: {}]", names.join(", ")));
+                }
+                if !body.is_empty() {
+                    blocks.push(format!("{}\n{body}", opts.user_label));
                 }
             }
             Event::ToolStarted {
@@ -162,32 +336,57 @@ pub(super) fn render_event_summary<'a>(
                 input_summary,
                 ..
             } => {
-                flush_reply(&mut blocks, &mut reply, &mut reply_chars);
+                flush_reply(
+                    &mut blocks,
+                    &mut flushed_replies,
+                    &mut reply,
+                    &mut reply_chars,
+                );
                 let input = if opts.trim_user_text {
                     input_summary.trim()
                 } else {
                     input_summary.as_str()
                 };
+                let safe_name = sanitize_summary_text(name);
+                let safe_input =
+                    sanitize_summary_text(truncate_utf8(input, opts.max_tool_input_bytes));
                 blocks.push(format!(
-                    "{} {name}: {}",
-                    opts.tool_call_label,
-                    truncate_utf8(input, opts.max_tool_input_bytes)
+                    "{} {safe_name}: {safe_input}",
+                    opts.tool_call_label
                 ));
             }
             Event::ToolFinished {
                 ok, output_summary, ..
             } => {
-                flush_reply(&mut blocks, &mut reply, &mut reply_chars);
+                flush_reply(
+                    &mut blocks,
+                    &mut flushed_replies,
+                    &mut reply,
+                    &mut reply_chars,
+                );
                 let status = if *ok { "成功" } else { "失败" };
-                let out = truncate_utf8(output_summary.trim(), opts.max_tool_output_bytes);
+                let out = sanitize_summary_text(truncate_utf8(
+                    output_summary.trim(),
+                    opts.max_tool_output_bytes,
+                ));
                 if !out.is_empty() {
                     blocks.push(format!("{}({status})]\n{out}", opts.tool_result_label));
+                } else if !*ok {
+                    blocks.push(format!(
+                        "{}({status})]\n（无错误输出）",
+                        opts.tool_result_label
+                    ));
                 }
             }
             _ => {}
         }
     }
-    flush_reply(&mut blocks, &mut reply, &mut reply_chars);
+    flush_reply(
+        &mut blocks,
+        &mut flushed_replies,
+        &mut reply,
+        &mut reply_chars,
+    );
     join_tail_bounded(blocks, opts.max_bytes)
 }
 
@@ -357,165 +556,5 @@ fn render_disconnected_tail(tail: &[EventEnvelope]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn env(seq: u64, event: Event) -> EventEnvelope {
-        EventEnvelope {
-            seq,
-            ts: seq as i64 * 1000,
-            session_id: Some("s1".into()),
-            event,
-        }
-    }
-
-    #[test]
-    fn only_chat_turns_keep_the_user_label() {
-        assert_eq!(latest_label(TurnKind::Chat), "[用户最新消息]");
-        assert_eq!(latest_label(TurnKind::System), "[本轮最新输入]");
-    }
-
-    #[test]
-    fn disconnect_error_codes_include_provider_unavailable() {
-        assert!(is_disconnect_error(ErrorCode::AgentConnection));
-        assert!(is_disconnect_error(ErrorCode::AgentExited));
-        assert!(is_disconnect_error(ErrorCode::ProviderUnavailable));
-        assert!(!is_disconnect_error(ErrorCode::TurnFailed));
-    }
-
-    #[test]
-    fn disconnected_tail_drops_rolled_back_draft_and_keeps_committed_and_retried_text() {
-        let tail = vec![
-            env(
-                1,
-                Event::UserMessage {
-                    text: "查一下日志".into(),
-                    images: vec![],
-                },
-            ),
-            env(
-                2,
-                Event::TextDelta {
-                    text: "先查一下。".into(),
-                },
-            ),
-            env(
-                3,
-                Event::TextDelta {
-                    text: "废稿⭐🚀".into(),
-                },
-            ),
-            env(
-                4,
-                Event::StreamRollback {
-                    channel: StreamChannel::Text,
-                    chars: 4,
-                },
-            ),
-            env(
-                5,
-                Event::TextDelta {
-                    text: "重试正文".into(),
-                },
-            ),
-        ];
-        let rendered = render_disconnected_tail(&tail);
-        assert!(rendered.contains("先查一下。重试正文"));
-        assert!(!rendered.contains("废稿"));
-    }
-
-    #[test]
-    fn tail_first_summary_preserves_newest_turn_and_never_glues_at_one_byte_remaining() {
-        let events = vec![
-            env(
-                1,
-                Event::UserMessage {
-                    text: "OLD-TURN-".repeat(20),
-                    images: vec![],
-                },
-            ),
-            env(
-                2,
-                Event::ToolFinished {
-                    call_id: "t1".into(),
-                    ok: true,
-                    output_summary: "LATEST-TOOL-OK".into(),
-                    input_summary: None,
-                },
-            ),
-            env(
-                3,
-                Event::TextDelta {
-                    text: "NEWEST-REPLY".into(),
-                },
-            ),
-        ];
-        let rendered = render_event_summary(
-            &events,
-            SummaryRenderOptions {
-                max_bytes: 96,
-                max_tool_input_bytes: 64,
-                max_tool_output_bytes: 64,
-                reply_label: "[助手回复]",
-                user_label: "[用户消息]",
-                tool_call_label: "[调用工具]",
-                tool_result_label: "[工具结果",
-                trim_user_text: true,
-            },
-        );
-        assert!(rendered.len() <= 96);
-        assert!(rendered.contains("LATEST-TOOL-OK"));
-        assert!(rendered.contains("NEWEST-REPLY"));
-        assert!(!rendered.contains("OLD-TURN-"));
-
-        // remaining == 1 边界绝不省略换行直接粘字符。
-        let glued = join_tail_bounded(vec!["older".into(), "abc".into()], 4);
-        assert_eq!(glued, "abc");
-    }
-
-    #[test]
-    fn long_reply_preserves_tail_conclusion_and_applies_late_rollback() {
-        let head = "A".repeat(26 * 1024);
-        let tail_conclusion = format!("{}FINAL-CONCLUSION-4K", "结".repeat(1400));
-        let events = vec![
-            env(1, Event::TextDelta { text: head }),
-            env(
-                2,
-                Event::TextDelta {
-                    text: tail_conclusion.clone(),
-                },
-            ),
-            env(
-                3,
-                Event::TextDelta {
-                    text: "废稿尾部".into(),
-                },
-            ),
-            env(
-                4,
-                Event::StreamRollback {
-                    channel: StreamChannel::Text,
-                    chars: 4,
-                },
-            ),
-        ];
-        let rendered = render_event_summary(
-            &events,
-            SummaryRenderOptions {
-                max_bytes: 4096,
-                max_tool_input_bytes: 256,
-                max_tool_output_bytes: 1024,
-                reply_label: "[助手回复]",
-                user_label: "[用户消息]",
-                tool_call_label: "[调用工具]",
-                tool_result_label: "[工具结果",
-                trim_user_text: true,
-            },
-        );
-        assert!(rendered.len() <= 4096);
-        assert!(rendered.starts_with("[助手回复]\n"));
-        assert!(rendered.ends_with("FINAL-CONCLUSION-4K"));
-        assert!(!rendered.contains("废稿尾部"));
-        assert!(!rendered.contains("AAAA"));
-    }
-}
+#[path = "continuity_tests.rs"]
+mod tests;
