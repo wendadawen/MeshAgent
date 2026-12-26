@@ -76,7 +76,7 @@ function removeHubCache(
   hubDrafts: Record<string, HubDraftCache>,
   hubId: string,
 ): Record<string, HubDraftCache> {
-  if (!(hubId in hubDrafts)) return hubDrafts;
+  if (!Object.prototype.hasOwnProperty.call(hubDrafts, hubId)) return hubDrafts;
   const { [hubId]: _removed, ...rest } = hubDrafts;
   return rest;
 }
@@ -188,6 +188,8 @@ export function switchHubDrafts(
           ? prevNew
           : null;
     if (prevNew && savedNewChat && prevNew.key !== savedNewChat.key) {
+      // 同步清理存储层中被覆盖的旧新建草稿，防止残留孤儿条目。
+      persistHubDraft(prevHubId, prevNew.key, "");
       delete saved[prevNew.key];
     }
     hubDrafts = setHubCache(hubDrafts, prevHubId, { drafts: saved, newChat: savedNewChat });

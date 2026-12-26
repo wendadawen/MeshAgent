@@ -16,16 +16,33 @@ interface PersistedDraftEntry {
 }
 type PersistedHubBuckets = Record<string, Record<string, PersistedDraftEntry>>;
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
 let cachedBuckets: PersistedHubBuckets | null = null;
 let lastRawStorage: string | null = null;
 let lastFlushAt = 0;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let dirtyPersist = false;
+let priorityPersistKey: string | undefined;
 const dirtyWrites = new Set<string>();
 const pendingDeletes = new Map<string, number>();
+const listeners = new Set<() => void>();
 let unloadBound = false;
+let storageBound = false;
 
 const delKey = (hub: string, sid: string) => `${hub}\0${sid}`;
+const emit = () => listeners.forEach((fn) => fn());
+
+/** 订阅跨标签页草稿变更（供已挂载输入框同步外部修改或清空）。 */
+export function subscribePersistedDrafts(fn: () => void): () => void {
+  ensureWindowListeners();
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
 
 function clearTimer(): void {
   if (persistTimer === null) return;
@@ -33,21 +50,46 @@ function clearTimer(): void {
   persistTimer = null;
 }
 
+function ensureWindowListeners(): void {
+  if (typeof window === "undefined") return;
+  if (!unloadBound) {
+    unloadBound = true;
+    const onUnload = () => flushPersistedDrafts();
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+  }
+  if (!storageBound) {
+    storageBound = true;
+    window.addEventListener("storage", (event: StorageEvent) => {
+      if (event.key !== null && event.key !== DRAFTS_STORAGE_KEY) return;
+      const before = lastRawStorage;
+      getPersistedBuckets();
+      if (lastRawStorage !== before) emit();
+    });
+  }
+}
+
 function parsePersistedBuckets(raw: string | null): PersistedHubBuckets {
   const parsed = parseLocalRecord(raw);
-  if (!parsed) return {};
-  const out: PersistedHubBuckets = {};
+  if (!parsed) return nullRecord<Record<string, PersistedDraftEntry>>();
+  const out = nullRecord<Record<string, PersistedDraftEntry>>();
   for (const [hub, sessions] of Object.entries(parsed)) {
-    if (!sessions || typeof sessions !== "object") continue;
-    const bucket: Record<string, PersistedDraftEntry> = {};
+    if (!isSafeKey(hub) || !sessions || typeof sessions !== "object" || Array.isArray(sessions)) {
+      continue;
+    }
+    const bucket = nullRecord<PersistedDraftEntry>();
     for (const [sid, entry] of Object.entries(sessions as Record<string, unknown>)) {
-      if (!entry || typeof entry !== "object") continue;
+      if (!isSafeKey(sid) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const e = entry as Record<string, unknown>;
       if (typeof e.text === "string" && e.text.length > 0) {
-        bucket[sid] = {
-          text: sliceUtf16Safe(e.text, MAX_PERSISTED_TEXT_CHARS),
-          updatedAt: typeof e.updatedAt === "number" ? e.updatedAt : 0,
-        };
+        const text = sliceUtf16Safe(e.text, MAX_PERSISTED_TEXT_CHARS);
+        if (!text) continue;
+        // 拒绝 JSON 溢出数（Infinity/NaN/负数），防止覆写最新草稿或阻断 LRU 淘汰。
+        const updatedAt =
+          typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) && e.updatedAt >= 0
+            ? e.updatedAt
+            : 0;
+        bucket[sid] = { text, updatedAt };
       }
     }
     if (Object.keys(bucket).length > 0) out[hub] = bucket;
@@ -60,15 +102,18 @@ function mergePersistedBuckets(
   external: PersistedHubBuckets,
   local: PersistedHubBuckets,
 ): PersistedHubBuckets {
-  const out: PersistedHubBuckets = {};
+  const out = nullRecord<Record<string, PersistedDraftEntry>>();
   for (const hub of new Set([...Object.keys(external), ...Object.keys(local)])) {
-    const extB = external[hub] ?? {};
-    const locB = local[hub] ?? {};
-    const merged: Record<string, PersistedDraftEntry> = {};
-    for (const sid of new Set([...Object.keys(extB), ...Object.keys(locB)])) {
+    if (!isSafeKey(hub)) continue;
+    const extB = external[hub];
+    const locB = local[hub];
+    const merged = nullRecord<PersistedDraftEntry>();
+    const sids = new Set([...Object.keys(extB ?? {}), ...Object.keys(locB ?? {})]);
+    for (const sid of sids) {
+      if (!isSafeKey(sid)) continue;
       const key = delKey(hub, sid);
-      const extE = extB[sid];
-      const locE = locB[sid];
+      const extE = extB?.[sid];
+      const locE = locB?.[sid];
       const delTs = pendingDeletes.get(key);
       if (dirtyWrites.has(key) && locE) {
         merged[sid] = !extE || locE.updatedAt >= extE.updatedAt ? locE : extE;
@@ -82,6 +127,7 @@ function mergePersistedBuckets(
 }
 
 function getPersistedBuckets(): PersistedHubBuckets {
+  ensureWindowListeners();
   const raw = readLocalRaw(DRAFTS_STORAGE_KEY);
   if (cachedBuckets !== null && raw === lastRawStorage) return cachedBuckets;
   const external = parsePersistedBuckets(raw);
@@ -93,6 +139,7 @@ function getPersistedBuckets(): PersistedHubBuckets {
       clearTimer();
       dirtyPersist = false;
       pendingDeletes.clear();
+      priorityPersistKey = undefined;
       lastFlushAt = 0;
     }
   } else {
@@ -100,6 +147,7 @@ function getPersistedBuckets(): PersistedHubBuckets {
     dirtyPersist = false;
     dirtyWrites.clear();
     pendingDeletes.clear();
+    priorityPersistKey = undefined;
     if (raw === null) lastFlushAt = 0;
     cachedBuckets = external;
   }
@@ -107,19 +155,32 @@ function getPersistedBuckets(): PersistedHubBuckets {
   return cachedBuckets;
 }
 
-function pruneBuckets(buckets: PersistedHubBuckets): PersistedHubBuckets {
+function pruneBuckets(buckets: PersistedHubBuckets, priorityKey?: string): PersistedHubBuckets {
   const hubStats: Array<{ hub: string; latest: number }> = [];
   let total = 0;
-  const all: Array<{ hub: string; sid: string; updatedAt: number; len: number }> = [];
+  const all: Array<{
+    hub: string;
+    sid: string;
+    updatedAt: number;
+    len: number;
+    protected: boolean;
+  }> = [];
   for (const [hub, sessions] of Object.entries(buckets)) {
     const kept = Object.entries(sessions)
-      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .sort((a, b) => {
+        const ap = priorityKey && delKey(hub, a[0]) === priorityKey ? 1 : 0;
+        const bp = priorityKey && delKey(hub, b[0]) === priorityKey ? 1 : 0;
+        if (ap !== bp) return bp - ap;
+        return b[1].updatedAt - a[1].updatedAt;
+      })
       .slice(0, MAX_PERSISTED_SESSIONS_PER_HUB);
     if (kept.length === 0) {
       delete buckets[hub];
       continue;
     }
-    buckets[hub] = Object.fromEntries(kept);
+    const nextBucket = nullRecord<PersistedDraftEntry>();
+    for (const [sid, entry] of kept) nextBucket[sid] = entry;
+    buckets[hub] = nextBucket;
     hubStats.push({ hub, latest: kept[0]?.[1].updatedAt ?? 0 });
   }
   if (hubStats.length > MAX_PERSISTED_HUBS) {
@@ -129,11 +190,20 @@ function pruneBuckets(buckets: PersistedHubBuckets): PersistedHubBuckets {
   for (const [hub, sessions] of Object.entries(buckets)) {
     for (const [sid, entry] of Object.entries(sessions)) {
       total += entry.text.length;
-      all.push({ hub, sid, updatedAt: entry.updatedAt, len: entry.text.length });
+      all.push({
+        hub,
+        sid,
+        updatedAt: entry.updatedAt,
+        len: entry.text.length,
+        protected: Boolean(priorityKey && delKey(hub, sid) === priorityKey),
+      });
     }
   }
   if (total > MAX_PERSISTED_TOTAL_CHARS) {
-    all.sort((a, b) => a.updatedAt - b.updatedAt);
+    all.sort((a, b) => {
+      if (a.protected !== b.protected) return a.protected ? 1 : -1;
+      return a.updatedAt - b.updatedAt;
+    });
     for (const item of all) {
       if (total <= MAX_PERSISTED_TOTAL_CHARS) break;
       const bucket = buckets[item.hub];
@@ -152,10 +222,12 @@ function countDrafts(buckets: PersistedHubBuckets): number {
   return count;
 }
 
-function dropOldestDraft(buckets: PersistedHubBuckets): boolean {
+function dropOldestDraft(buckets: PersistedHubBuckets, priorityKey?: string): boolean {
   let oldest: { hub: string; sid: string; updatedAt: number } | null = null;
   for (const [hub, sessions] of Object.entries(buckets)) {
     for (const [sid, entry] of Object.entries(sessions)) {
+      // 配额淘汰保护刚编辑的草稿，同毫秒时间戳下绝不误清当前输入。
+      if (priorityKey && delKey(hub, sid) === priorityKey) continue;
       if (!oldest || entry.updatedAt < oldest.updatedAt) {
         oldest = { hub, sid, updatedAt: entry.updatedAt };
       }
@@ -169,8 +241,8 @@ function dropOldestDraft(buckets: PersistedHubBuckets): boolean {
   return true;
 }
 
-function writePersistedBuckets(buckets: PersistedHubBuckets): void {
-  const pruned = pruneBuckets(buckets);
+function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: string): void {
+  const pruned = pruneBuckets(buckets, priorityKey);
   cachedBuckets = pruned;
   let written = writeLocalJson(
     DRAFTS_STORAGE_KEY,
@@ -178,9 +250,11 @@ function writePersistedBuckets(buckets: PersistedHubBuckets): void {
   );
   if (written === false && countDrafts(pruned) > 0) {
     // 写盘失败（常见于配额不足）时在副本上按 updatedAt 由旧到新淘汰旧草稿并重试，尽量保住最新输入。
-    const shrink: PersistedHubBuckets = {};
-    for (const [hub, sessions] of Object.entries(pruned)) shrink[hub] = { ...sessions };
-    while (countDrafts(shrink) > 1 && dropOldestDraft(shrink)) {
+    const shrink = nullRecord<Record<string, PersistedDraftEntry>>();
+    for (const [hub, sessions] of Object.entries(pruned)) {
+      shrink[hub] = Object.assign(nullRecord<PersistedDraftEntry>(), sessions);
+    }
+    while (countDrafts(shrink) > 1 && dropOldestDraft(shrink, priorityKey)) {
       written = writeLocalJson(DRAFTS_STORAGE_KEY, shrink);
       if (written !== false) {
         cachedBuckets = shrink;
@@ -215,6 +289,7 @@ function writePersistedBuckets(buckets: PersistedHubBuckets): void {
   dirtyPersist = false;
   dirtyWrites.clear();
   pendingDeletes.clear();
+  priorityPersistKey = undefined;
 }
 
 /** 立即刷空防抖合并队列，将最新内存镜像写入 localStorage；无本窗脏变更时直接返回，绝不复活他窗已删草稿。 */
@@ -226,21 +301,16 @@ export function flushPersistedDrafts(): void {
     cachedBuckets = mergePersistedBuckets(parsePersistedBuckets(raw), cachedBuckets);
     lastRawStorage = raw;
   }
-  writePersistedBuckets(cachedBuckets);
+  writePersistedBuckets(cachedBuckets, priorityPersistKey);
 }
 
 function schedulePersistFlush(): void {
   if (typeof window === "undefined") return;
-  if (!unloadBound) {
-    unloadBound = true;
-    const onUnload = () => flushPersistedDrafts();
-    window.addEventListener("pagehide", onUnload);
-    window.addEventListener("beforeunload", onUnload);
-  }
+  ensureWindowListeners();
   const now = Date.now();
   const elapsed = now >= lastFlushAt ? now - lastFlushAt : PERSIST_DEBOUNCE_MS;
   if (persistTimer === null && (lastFlushAt === 0 || elapsed >= PERSIST_DEBOUNCE_MS)) {
-    if (cachedBuckets) writePersistedBuckets(cachedBuckets);
+    if (cachedBuckets) writePersistedBuckets(cachedBuckets, priorityPersistKey);
     return;
   }
   clearTimer();
@@ -251,7 +321,7 @@ function schedulePersistFlush(): void {
 }
 
 export function persistHubDraft(hubId: string | null, sessionId: string, text: string): void {
-  if (!hubId || !sessionId) return;
+  if (!hubId || !sessionId || !isSafeKey(hubId) || !isSafeKey(sessionId)) return;
   const buckets = getPersistedBuckets();
   const key = delKey(hubId, sessionId);
   if (!text) {
@@ -261,26 +331,31 @@ export function persistHubDraft(hubId: string | null, sessionId: string, text: s
     if (Object.keys(bucket).length === 0) delete buckets[hubId];
     dirtyWrites.delete(key);
     pendingDeletes.set(key, Date.now());
+    if (priorityPersistKey === key) priorityPersistKey = undefined;
   } else {
-    const bucket = buckets[hubId] ?? {};
+    const safeText = sliceUtf16Safe(text, MAX_PERSISTED_TEXT_CHARS);
+    if (!safeText) return;
+    const bucket = buckets[hubId] ?? nullRecord<PersistedDraftEntry>();
     bucket[sessionId] = {
-      text: sliceUtf16Safe(text, MAX_PERSISTED_TEXT_CHARS),
+      text: safeText,
       updatedAt: Date.now(),
     };
     buckets[hubId] = bucket;
     dirtyWrites.add(key);
     pendingDeletes.delete(key);
+    priorityPersistKey = key;
   }
   dirtyPersist = true;
   schedulePersistFlush();
 }
 
 export function loadPersistedHubDraft(hubId: string | null, sessionId: string): string {
-  return hubId && sessionId ? (getPersistedBuckets()[hubId]?.[sessionId]?.text ?? "") : "";
+  if (!hubId || !sessionId || !isSafeKey(hubId) || !isSafeKey(sessionId)) return "";
+  return getPersistedBuckets()[hubId]?.[sessionId]?.text ?? "";
 }
 
 export function clearPersistedDraftsForHub(hubId: string): void {
-  if (!hubId) return;
+  if (!hubId || !isSafeKey(hubId)) return;
   const buckets = getPersistedBuckets();
   const existing = buckets[hubId];
   if (!existing) return;
@@ -290,10 +365,11 @@ export function clearPersistedDraftsForHub(hubId: string): void {
     const key = delKey(hubId, sid);
     dirtyWrites.delete(key);
     pendingDeletes.set(key, now);
+    if (priorityPersistKey === key) priorityPersistKey = undefined;
   }
   delete buckets[hubId];
   dirtyPersist = true;
-  writePersistedBuckets(buckets);
+  writePersistedBuckets(buckets, priorityPersistKey);
 }
 
 /** 仅供测试清理内存脏态与持久化存储，避免用例间残留未刷盘草稿串扰。 */
@@ -303,6 +379,7 @@ export function resetPersistedDraftsForTest(): void {
   lastRawStorage = null;
   lastFlushAt = 0;
   dirtyPersist = false;
+  priorityPersistKey = undefined;
   dirtyWrites.clear();
   pendingDeletes.clear();
   removeLocalRaw(DRAFTS_STORAGE_KEY);

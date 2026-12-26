@@ -2,13 +2,7 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import { sliceUtf16Safe } from "../lib/format";
-import {
-  parseLocalRecord,
-  pruneByUpdatedAt,
-  readLocalRaw,
-  removeLocalRaw,
-  writeLocalJson,
-} from "./boundedStorage";
+import { parseLocalRecord, readLocalRaw, removeLocalRaw, writeLocalJson } from "./boundedStorage";
 
 interface QuestionDraftValue {
   step: number;
@@ -19,14 +13,17 @@ interface QuestionDraftValue {
 
 const EMPTY_QUESTION_DRAFT: QuestionDraftValue = {
   step: 0,
-  picked: {},
-  customs: {},
+  picked: Object.create(null) as Record<string, string[]>,
+  customs: Object.create(null) as Record<string, string>,
   singleDraft: "",
 };
 const STORAGE_KEY = "meshagent:question_drafts:v1";
 const PERSIST_DEBOUNCE_MS = 200;
 const MAX_ENTRIES = 50;
 const MAX_TEXT_CHARS = 8_000;
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 interface StoredEntry {
   value: QuestionDraftValue;
@@ -43,6 +40,7 @@ let dirtyPersist = false;
 let priorityPersistKey: string | undefined;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let unloadBound = false;
+let storageBound = false;
 
 const draftKey = (hubId: string | null, sessionId: string, requestId: string) =>
   JSON.stringify([hubId ?? "", sessionId, requestId]);
@@ -59,10 +57,41 @@ function clearTimer(): void {
   persistTimer = null;
 }
 
-function sanitizeCustoms(raw: unknown): Record<string, string> {
-  const customs: Record<string, string> = {};
-  if (!raw || typeof raw !== "object") return customs;
+function pruneEntriesPreserving(
+  map: Map<string, StoredEntry>,
+  maxEntries: number,
+  protectedKey?: string,
+): void {
+  if (map.size <= maxEntries) return;
+  // 时钟回拨或同毫秒写入时优先保留当前编辑键，绝不淘汰刚录入的回答。
+  const sorted = [...map.entries()].sort((a, b) => {
+    const ap = a[0] === protectedKey ? 1 : 0;
+    const bp = b[0] === protectedKey ? 1 : 0;
+    if (ap !== bp) return ap - bp;
+    return a[1].updatedAt - b[1].updatedAt;
+  });
+  for (let i = 0; i < sorted.length - maxEntries; i += 1) {
+    const item = sorted[i];
+    if (item) map.delete(item[0]);
+  }
+}
+
+function sanitizePicked(raw: unknown): Record<string, string[]> {
+  const picked = nullRecord<string[]>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return picked;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeKey(k) || !Array.isArray(v)) continue;
+    const ids = v.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (ids.length > 0) picked[k] = ids;
+  }
+  return picked;
+}
+
+function sanitizeCustoms(raw: unknown): Record<string, string> {
+  const customs = nullRecord<string>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return customs;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeKey(k)) continue;
     if (typeof v === "string" && v.length > 0) {
       const safe = sliceUtf16Safe(v, MAX_TEXT_CHARS);
       if (safe.length > 0) customs[k] = safe;
@@ -72,20 +101,13 @@ function sanitizeCustoms(raw: unknown): Record<string, string> {
 }
 
 function sanitizeDraft(raw: unknown): QuestionDraftValue | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const step =
     typeof obj.step === "number" && Number.isFinite(obj.step) && obj.step >= 0
       ? Math.floor(obj.step)
       : 0;
-  const picked: Record<string, string[]> = {};
-  if (obj.picked && typeof obj.picked === "object") {
-    for (const [k, v] of Object.entries(obj.picked as Record<string, unknown>)) {
-      if (!Array.isArray(v)) continue;
-      const ids = v.filter((x): x is string => typeof x === "string" && x.length > 0);
-      if (ids.length > 0) picked[k] = ids;
-    }
-  }
+  const picked = sanitizePicked(obj.picked);
   const customs = sanitizeCustoms(obj.customs);
   const singleDraft =
     typeof obj.singleDraft === "string" ? sliceUtf16Safe(obj.singleDraft, MAX_TEXT_CHARS) : "";
@@ -98,18 +120,20 @@ function parseEntries(raw: string | null): Map<string, StoredEntry> {
   const parsed = parseLocalRecord(raw);
   if (!parsed) return out;
   for (const [k, entry] of Object.entries(parsed)) {
-    if (!entry || typeof entry !== "object") continue;
+    if (!isSafeKey(k) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const e = entry as Record<string, unknown>;
     const value = sanitizeDraft(e.value);
     if (value) {
       out.set(k, {
         value,
         updatedAt:
-          typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) ? e.updatedAt : 0,
+          typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) && e.updatedAt >= 0
+            ? e.updatedAt
+            : 0,
       });
     }
   }
-  pruneByUpdatedAt(out, MAX_ENTRIES);
+  pruneEntriesPreserving(out, MAX_ENTRIES);
   return out;
 }
 
@@ -134,7 +158,7 @@ function mergeExternalIntoMemory(raw: string | null): void {
       merged.set(k, ext);
     }
   }
-  pruneByUpdatedAt(merged, MAX_ENTRIES);
+  pruneEntriesPreserving(merged, MAX_ENTRIES, priorityPersistKey);
   memory.clear();
   for (const [k, v] of merged) memory.set(k, v);
   if (raw === null && dirtyWrites.size === 0) {
@@ -146,7 +170,29 @@ function mergeExternalIntoMemory(raw: string | null): void {
   lastRawStorage = raw;
 }
 
+function ensureWindowListeners(): void {
+  if (typeof window === "undefined") return;
+  if (!unloadBound) {
+    unloadBound = true;
+    const onUnload = () => flushQuestionDrafts();
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+  }
+  if (!storageBound) {
+    storageBound = true;
+    window.addEventListener("storage", (event: StorageEvent) => {
+      if (event.key !== null && event.key !== STORAGE_KEY) return;
+      const raw = readLocalRaw(STORAGE_KEY);
+      if (hydrated && raw === lastRawStorage) return;
+      hydrated = true;
+      mergeExternalIntoMemory(raw);
+      emit();
+    });
+  }
+}
+
 function ensureSynced(): void {
+  ensureWindowListeners();
   const raw = readLocalRaw(STORAGE_KEY);
   if (hydrated && raw === lastRawStorage) return;
   hydrated = true;
@@ -157,9 +203,11 @@ const emit = () => listeners.forEach((fn) => fn());
 const subscribe = (fn: () => void) => (listeners.add(fn), () => listeners.delete(fn));
 
 function writeMemoryWithQuotaFallback(priorityKey?: string): void {
-  pruneByUpdatedAt(memory, MAX_ENTRIES);
+  pruneEntriesPreserving(memory, MAX_ENTRIES, priorityKey);
   let written = writeLocalJson(STORAGE_KEY, memory.size === 0 ? null : Object.fromEntries(memory));
+  let degraded = false;
   if (written === false && memory.size > 0) {
+    // 配额不足时仅对落盘副本淘汰/折半截断，绝不反向覆写活内存，保住用户当前完整回答。
     const shrink = new Map(memory);
     const sorted = [...shrink.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
     for (const [k] of sorted) {
@@ -168,8 +216,7 @@ function writeMemoryWithQuotaFallback(priorityKey?: string): void {
       shrink.delete(k);
       written = writeLocalJson(STORAGE_KEY, Object.fromEntries(shrink));
       if (written !== false) {
-        memory.clear();
-        for (const [sk, sv] of shrink) memory.set(sk, sv);
+        degraded = true;
         break;
       }
     }
@@ -183,21 +230,22 @@ function writeMemoryWithQuotaFallback(priorityKey?: string): void {
         );
         let limit = Math.floor(maxLen / 2);
         while (limit >= 1) {
+          const trimmedCustoms = nullRecord<string>();
+          for (const [ck, cv] of Object.entries(onlyEntry.value.customs)) {
+            const safe = sliceUtf16Safe(cv, limit);
+            if (safe.length > 0) trimmedCustoms[ck] = safe;
+          }
           const trimmedValue: QuestionDraftValue = {
             ...onlyEntry.value,
             singleDraft: sliceUtf16Safe(onlyEntry.value.singleDraft, limit),
-            customs: Object.fromEntries(
-              Object.entries(onlyEntry.value.customs).map(([ck, cv]) => [
-                ck,
-                sliceUtf16Safe(cv, limit),
-              ]),
-            ),
+            customs: trimmedCustoms,
           };
+          // 跳过折半截断代理对后变成空串的僵尸条目。
+          if (!hasContent(trimmedValue)) break;
           shrink.set(onlyKey, { ...onlyEntry, value: trimmedValue });
           written = writeLocalJson(STORAGE_KEY, Object.fromEntries(shrink));
           if (written !== false) {
-            memory.clear();
-            memory.set(onlyKey, { ...onlyEntry, value: trimmedValue });
+            degraded = true;
             break;
           }
           limit = Math.floor(limit / 2);
@@ -207,6 +255,7 @@ function writeMemoryWithQuotaFallback(priorityKey?: string): void {
   }
   if (written === false) return;
   lastRawStorage = written;
+  if (degraded) return;
   dirtyPersist = false;
   dirtyWrites.clear();
   pendingDeletes.clear();
@@ -228,12 +277,7 @@ function schedulePersist(priorityKey?: string): void {
     flushQuestionDrafts();
     return;
   }
-  if (!unloadBound) {
-    unloadBound = true;
-    const onUnload = () => flushQuestionDrafts();
-    window.addEventListener("pagehide", onUnload);
-    window.addEventListener("beforeunload", onUnload);
-  }
+  ensureWindowListeners();
   clearTimer();
   persistTimer = setTimeout(() => {
     persistTimer = null;
@@ -264,7 +308,7 @@ export function patchQuestionDraft(
       patch.step !== undefined && Number.isFinite(patch.step)
         ? Math.max(0, Math.floor(patch.step))
         : prev.step,
-    picked: patch.picked !== undefined ? patch.picked : prev.picked,
+    picked: patch.picked !== undefined ? sanitizePicked(patch.picked) : prev.picked,
     customs: patch.customs !== undefined ? sanitizeCustoms(patch.customs) : prev.customs,
     singleDraft:
       patch.singleDraft !== undefined
@@ -280,7 +324,7 @@ export function patchQuestionDraft(
     memory.set(key, { value: next, updatedAt: Date.now() });
     dirtyWrites.add(key);
     pendingDeletes.delete(key);
-    pruneByUpdatedAt(memory, MAX_ENTRIES);
+    pruneEntriesPreserving(memory, MAX_ENTRIES, key);
   }
   dirtyPersist = true;
   schedulePersist(key);
