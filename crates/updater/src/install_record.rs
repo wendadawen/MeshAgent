@@ -164,7 +164,8 @@ async fn load_install_record(path: &Path) -> Option<InstallRecord> {
     }
 }
 
-/// 原子写入安装记录；入口严格校验目标版本为合法 SemVer 2.0.0，与现有记录同版本时累加尝试次数并保留 `resume_local_hub`。
+/// 原子写入安装记录；入口严格校验 `from_version` 与 `target_version` 为合法 SemVer 2.0.0 且目标版本严格高于当前版本，
+/// 与现有记录同目标版本时累加尝试次数并保留 `resume_local_hub`。
 async fn record_install_attempt(
     path: &Path,
     from_version: &str,
@@ -172,7 +173,16 @@ async fn record_install_attempt(
     now_ms: u64,
     resume_local_hub: bool,
 ) -> Result<InstallRecord, String> {
-    parse_semver(target_version).map_err(|err| format!("安装记录目标版本无效: {err}"))?;
+    let from_ver =
+        parse_semver(from_version).map_err(|err| format!("安装记录当前版本无效: {err}"))?;
+    let target_ver =
+        parse_semver(target_version).map_err(|err| format!("安装记录目标版本无效: {err}"))?;
+    if !target_ver.cmp_precedence(&from_ver).is_gt() {
+        return Err(format!(
+            "安装记录目标版本 `{target_version}` 必须高于当前版本 `{from_version}`"
+        ));
+    }
+    let normalized_from = strip_v_prefix(from_version).to_owned();
     let normalized_target = strip_v_prefix(target_version).to_owned();
     let prev = load_install_record(path).await;
     let (attempts, prev_resume) = match prev {
@@ -188,7 +198,7 @@ async fn record_install_attempt(
         _ => (1, false),
     };
     let record = InstallRecord {
-        from_version: from_version.trim().to_owned(),
+        from_version: normalized_from,
         target_version: normalized_target,
         attempts,
         last_attempt_ms: now_ms,
@@ -236,7 +246,11 @@ async fn evaluate_install_record(
         return InstallRecordOutcome::None;
     };
     let Some(ord) = compare_semver(current_version, &record.target_version) else {
-        let _ = tokio::fs::remove_file(path).await;
+        tracing::warn!(
+            current_version,
+            target_version = %record.target_version,
+            "当前运行版本号不是合法 SemVer，保留磁盘安装记录等待下次核对"
+        );
         return InstallRecordOutcome::None;
     };
     let resume_local_hub = record.resume_local_hub;
@@ -394,6 +408,33 @@ mod tests {
                 "必须拒绝非法目标版本: {bad:?}"
             );
         }
+
+        // 非法当前版本、相等版本或降级目标版本都不得写入或覆盖既有抑制记录
+        let suppressed = record_install_attempt(&path, "0.7.0", "0.9.0", t0, true)
+            .await
+            .unwrap();
+        for (from, target) in [
+            ("not-semver", "0.9.0"),
+            ("", "0.9.0"),
+            ("0.8.0", "0.8.0"),
+            ("0.8.0", "0.7.0"),
+            ("0.8.0+build.1", "0.8.0+build.2"),
+        ] {
+            assert!(
+                record_install_attempt(&path, from, target, t0 + 1, false)
+                    .await
+                    .is_err(),
+                "必须拒绝非法或非升级安装记录: {from:?} -> {target:?}"
+            );
+        }
+        assert_eq!(load_install_record(&path).await, Some(suppressed.clone()));
+
+        // 调用方传非 SemVer current_version 时，严禁删除磁盘上合法的安装记录（含 resume_local_hub）
+        assert_eq!(
+            evaluate_install_record(&path, "not-semver", t0 + 2).await,
+            InstallRecordOutcome::None
+        );
+        assert_eq!(load_install_record(&path).await, Some(suppressed));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

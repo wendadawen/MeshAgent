@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, SystemTime};
 
 use semver::Version;
 use serde::Serialize;
@@ -35,12 +36,19 @@ pub fn is_same_version(a: &str, b: &str) -> bool {
     compare_semver(a, b).is_some_and(Ordering::is_eq)
 }
 
-/// 计算下载进度百分比（`0..=100`）；未知总大小（`total == 0`）时返回 `None`。
+/// 跨进程 `.tmp` 临时文件最小存活宽限期：仅清理修改时间早于该阈值的陈旧残片，防止误删活跃对端在途写入。
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// 计算下载进度百分比（`0..=100`）；未知总大小（`total == 0`）时返回 `None`，全程使用 `u128` 避免大数值溢出截断。
 pub fn download_progress_pct(downloaded: u64, total: u64) -> Option<u64> {
-    downloaded
-        .saturating_mul(100)
-        .checked_div(total)
-        .map(|v| v.min(100))
+    if total == 0 {
+        return None;
+    }
+    if downloaded >= total {
+        return Some(100);
+    }
+    let pct = (u128::from(downloaded) * 100) / u128::from(total);
+    Some(u64::try_from(pct).unwrap_or(100).min(100))
 }
 
 /// 判断远端版本是否严格高于当前版本。
@@ -51,7 +59,7 @@ pub(crate) fn is_newer_version(current: &str, remote: &str) -> Result<bool, Stri
     Ok(rem.cmp_precedence(&cur).is_gt())
 }
 
-/// 清理崩溃进程遗留的同目录 `.{name}.{pid}.{seq}.tmp` 残留（保留当前进程在途写入，防并发互删）。
+/// 清理崩溃进程遗留的陈旧 `.{name}.{pid}.{seq}.tmp` 残留（保留当前进程及近期修改的活跃对端在途写入，防并发互删）。
 pub(crate) async fn cleanup_stale_tmps(path: &Path) {
     let (Some(parent), Some(base_name)) =
         (path.parent(), path.file_name().and_then(|n| n.to_str()))
@@ -63,6 +71,7 @@ pub(crate) async fn cleanup_stale_tmps(path: &Path) {
     };
     let my_pid = std::process::id().to_string();
     let prefix = format!(".{base_name}.");
+    let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name
@@ -71,8 +80,24 @@ pub(crate) async fn cleanup_stale_tmps(path: &Path) {
         else {
             continue;
         };
-        let pid_part = rest.split('.').next().unwrap_or("");
-        if pid_part != my_pid {
+        let Some((pid_part, seq_part)) = rest.split_once('.') else {
+            continue;
+        };
+        let looks_owned_pattern = !pid_part.is_empty()
+            && pid_part.bytes().all(|b| b.is_ascii_digit())
+            && !seq_part.is_empty()
+            && seq_part.bytes().all(|b| b.is_ascii_digit());
+        if !looks_owned_pattern || pid_part == my_pid {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= STALE_TMP_MAX_AGE);
+        if is_stale {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
     }
@@ -192,25 +217,43 @@ mod tests {
         assert_eq!(download_progress_pct(50, 0), None);
         assert_eq!(download_progress_pct(50, 200), Some(25));
         assert_eq!(download_progress_pct(300, 200), Some(100));
+        assert_eq!(download_progress_pct(u64::MAX, u64::MAX), Some(100));
+        assert_eq!(download_progress_pct(u64::MAX / 2, u64::MAX), Some(49));
+        assert_eq!(download_progress_pct(u64::MAX - 1, u64::MAX), Some(99));
     }
 
     #[tokio::test]
-    async fn save_json_atomic_cleans_stale_other_pid_tmp_and_persists() {
+    async fn save_json_atomic_cleans_stale_other_pid_tmp_and_keeps_active_peer() {
         let dir = std::env::temp_dir().join(format!(
             "mesh-updater-util-atomic-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
+            SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let target = dir.join("updater.json");
         let stale = dir.join(".updater.json.0.99.tmp");
+        let fresh_peer = dir.join(".updater.json.999999.1.tmp");
         tokio::fs::write(&stale, b"stale").await.unwrap();
+        tokio::fs::write(&fresh_peer, b"in-flight").await.unwrap();
+        let old_mtime = SystemTime::now()
+            .checked_sub(STALE_TMP_MAX_AGE + Duration::from_secs(60))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
         save_json_atomic(&target, &serde_json::json!({"ok": true}), "测试")
             .await
             .unwrap();
-        assert!(!stale.exists(), "其他进程残留的 .tmp 必须自动清理");
+        assert!(!stale.exists(), "其他进程超期残留的 .tmp 必须自动清理");
+        assert!(
+            fresh_peer.exists(),
+            "其他进程近期修改的在途 .tmp 绝不能被并发误删"
+        );
         assert!(target.exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
