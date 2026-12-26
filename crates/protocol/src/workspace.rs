@@ -224,7 +224,7 @@ pub struct WebBrowserInfo {
 }
 
 /// Hub 本机 CDP 浏览器可附着页面目标。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct CdpTargetInfo {
     pub id: String,
