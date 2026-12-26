@@ -117,7 +117,7 @@ jobs:
           fi
 
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes
+            gh release create "$tag" --draft --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes
           fi
 
           {
@@ -423,3 +423,26 @@ jobs:
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
           rm -rf dist-apk "$GEN_DIR/app/build" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental
+
+  publish:
+    name: 正式发布 Release
+    needs: [prepare, release-macos, release-relay, release-android]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped') &&
+      (needs.release-relay.result == 'success' || needs.release-relay.result == 'skipped') &&
+      (needs.release-android.result == 'success' || needs.release-android.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 校验草稿并原子公开为 Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          is_draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+          fi
