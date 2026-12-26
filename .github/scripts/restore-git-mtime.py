@@ -13,6 +13,62 @@ import subprocess
 import sys
 
 
+def parse_git_log_entries(raw: bytes):
+    """状态机解析 `git log --first-parent -m --format=%x01%ct --name-status --no-renames -z`。
+
+    每次状态码后无条件读取 1 个原始路径 token，避免以 `\\x01` 或 `\\n` 开头的文件名被误判或跳过。
+    """
+    tokens = raw.split(b"\0")
+    i = 0
+    n = len(tokens)
+    ts: int | None = None
+    expect_status = False
+
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if not expect_status or tok.startswith(b"\x01") or tok.startswith(b"\n\x01"):
+            stripped = tok.lstrip(b"\n")
+            if stripped.startswith(b"\x01"):
+                try:
+                    ts = int(stripped[1:])
+                except ValueError:
+                    ts = None
+                expect_status = True
+                continue
+        if ts is None:
+            continue
+        status = tok.lstrip(b"\n")
+        if status and status[:1] in (b"A", b"M", b"D", b"T", b"U", b"X", b"B", b"R", b"C"):
+            if status[:1] in (b"R", b"C") and i + 1 < n:
+                i += 1  # 跳过旧路径（正常已传 --no-renames，仅作防御）
+            if i < n:
+                path_bytes = tokens[i]
+                i += 1
+                if path_bytes:
+                    yield ts, path_bytes
+            expect_status = True
+
+
+def apply_mtime(path_bytes: bytes, ts: int) -> bool:
+    """设置文件或符号链接自身 mtime；跨平台不支持 `follow_symlinks=False` 时安全回退。"""
+    try:
+        os.utime(path_bytes, (ts, ts), follow_symlinks=False)
+        return True
+    except NotImplementedError:
+        if os.path.islink(path_bytes):
+            return False
+        try:
+            os.utime(path_bytes, (ts, ts))
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def main() -> int:
     tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0"))
     tracked.discard(b"")
@@ -20,27 +76,26 @@ def main() -> int:
         return 0
     remaining = set(tracked)
 
-    # `-m` 同步展开合并提交的文件列表，避免极少数手解冲突的合并提交漏记时间。
+    # `--first-parent -m` 仅相对主线第一父提交展开合并提交，防止篡改未改动分支文件的 mtime。
     raw = subprocess.check_output(
-        ["git", "log", "-m", "--format=%x01%ct", "--name-only", "-z"]
+        [
+            "git",
+            "log",
+            "--first-parent",
+            "-m",
+            "--format=%x01%ct",
+            "--name-status",
+            "--no-renames",
+            "-z",
+        ]
     )
 
-    ts: int | None = None
     restored = 0
-    for token in raw.split(b"\0"):
-        token = token.lstrip(b"\n")
-        if not token:
-            continue
-        if token.startswith(b"\x01"):
-            ts = int(token[1:])
-            continue
-        if ts is not None and token in remaining:
-            remaining.discard(token)
-            try:
-                os.utime(token, (ts, ts), follow_symlinks=False)
+    for ts, path_bytes in parse_git_log_entries(raw):
+        if path_bytes in remaining:
+            remaining.discard(path_bytes)
+            if apply_mtime(path_bytes, ts):
                 restored += 1
-            except OSError:
-                pass
             if not remaining:
                 break
 

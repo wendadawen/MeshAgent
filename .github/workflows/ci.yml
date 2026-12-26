@@ -32,9 +32,9 @@ jobs:
       - name: 架构守卫与前端全检
         run: |
           npm --prefix clients ci
-          node --test tests/arch/arch.test.mjs
+          node --test tests/arch/*.test.mjs
           node tests/arch/check.mjs
-          node --test clients/mobile/scripts/patch-android-manifest.test.mjs
+          node --test clients/mobile/scripts/*.test.mjs
           make test-ui
           npm --prefix clients/ui run bundle
 

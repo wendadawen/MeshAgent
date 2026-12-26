@@ -5,19 +5,21 @@ SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
 _SQ := '
-ROOT_DIR := $(shell ml=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value MAKEFILE_LIST))$(_SQ); if [ ! -e "$$ml" ]; then ml=$$(printf "%s" "$$ml" | sed "s/^ //"); fi; d=$$(dirname -- "$$ml"); cd -- "$$d" && pwd -P)
-TARGET_DIR := $(shell t=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value CARGO_TARGET_DIR))$(_SQ); r=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ); if [ -z "$$t" ]; then printf "%s/target" "$$r"; elif [ -d "$$t" ]; then cd -- "$$t" && pwd -P; else d=$$(dirname -- "$$t"); b=$$(basename -- "$$t"); if cd -- "$$d" 2>/dev/null; then p=$$(pwd -P); if [ "$$p" = "/" ]; then printf "/%s" "$$b"; else printf "%s/%s" "$$p" "$$b"; fi; else printf "%s" "$$t"; fi; fi)
+_HASH := \#
+ROOT_DIR := $(shell ml=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value MAKEFILE_LIST))$(_SQ); if [ "$$(printf '%s' "$$ml" | wc -l | tr -d ' ')" != "0" ]; then printf '__MESH_NL_ERR__'; exit 0; fi; if [ ! -e "$$ml" ]; then ml=$$(printf "%s" "$$ml" | sed "s/^ //"); fi; d=$$(dirname -- "$$ml"); cd -- "$$d" && pwd -P)
+_TARGET_ASSIGN = $(if $(filter environment%,$(origin CARGO_TARGET_DIR)),t="$$CARGO_TARGET_DIR",t=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value CARGO_TARGET_DIR))$(_SQ))
+TARGET_DIR := $(shell $(_TARGET_ASSIGN); r=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ); if [ "$$(printf '%s' "$$t" | wc -l | tr -d ' ')" != "0" ]; then printf '__MESH_NL_ERR__'; exit 0; fi; if [ -z "$$t" ]; then printf "%s/target" "$$r"; else cur="$$t"; suffix=""; while [ ! -d "$$cur" ]; do b=$$(basename -- "$$cur"); p=$$(dirname -- "$$cur"); if [ "$$p" = "$$cur" ]; then break; fi; suffix="/$$b$$suffix"; cur="$$p"; done; if [ -d "$$cur" ] && base=$$(cd -- "$$cur" 2>/dev/null && pwd -P); then if [ "$$base" = "/" ]; then printf "%s" "$$suffix"; else printf "%s%s" "$$base" "$$suffix"; fi; else printf "%s" "$$t"; fi; fi)
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
 export ROOT_DIR TARGET_DIR BUNDLE_BIN
 
 UNAME_S := $(shell uname -s)
 HOST = $(shell rustc --print host-tuple)
-VERSION = $(shell sed -n '/^\[workspace\.metadata\.meshagent\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' $(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ)/Cargo.toml | head -n 1)
+VERSION = $(shell awk '/^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*($(_HASH).*)?$$/{s=1;next} /^[[:space:]]*\[/{s=0;next} (s && /^[[:space:]]*version[[:space:]]*=/) || /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/{v=$$0;sub(/^[^=]*=[[:space:]]*/,"",v); if(v ~ /^"[^"]*"([[:space:]]*($(_HASH).*)?)?$$/){sub(/^"/,"",v);sub(/".*$$/,"",v);print v;exit} if(v ~ /^\047[^\047]*\047([[:space:]]*($(_HASH).*)?)?$$/){sub(/^\047/,"",v);sub(/\047.*$$/,"",v);print v;exit}}' $(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ)/Cargo.toml)
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
 SCCACHE := $(shell command -v sccache 2>/dev/null)
-RELEASE_WRAPPER := $(if $(RUSTC_WRAPPER),$(RUSTC_WRAPPER),$(SCCACHE))
+RELEASE_WRAPPER := $(if $(strip $(RUSTC_WRAPPER)),$(RUSTC_WRAPPER),$(SCCACHE))
 ifneq ($(RELEASE_WRAPPER),)
 build release: export RUSTC_WRAPPER := $(RELEASE_WRAPPER)
 endif
@@ -67,7 +69,7 @@ build release: export HOST := $(HOST)
 # 本地打包独立的 macOS .app 应用（并行编译后台与前端，跳过 Tauri 二次构建前端）
 build:
 	$(REQUIRE_DARWIN)
-	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
+	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	@set -e; \
 		cargo build --release -p mesh-server & p1=$$!; \
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
@@ -83,7 +85,7 @@ build:
 # 正式发版打包 macOS 安装包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新包与签名）
 release:
 	$(REQUIRE_DARWIN)
-	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
+	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	rm -rf "$$TARGET_DIR/release/bundle"
 	@set -e; \
 		cargo build --release $(RELEASE_CARGO_FLAGS) -p mesh-server & p1=$$!; \
@@ -114,9 +116,9 @@ test-ui:
 # 完整验收：快速失败门禁 -> 协议导出校验 -> 前端与全工作区后端两路并行（统一特性集合，避免缓存互相覆盖）
 # 前端构建校验输出到 target/ui-dist-check，避免刷新 clients/ui/dist 触发 tauri-build 重编双端原生壳
 test:
-	node --test tests/arch/arch.test.mjs
+	node --test tests/arch/*.test.mjs
 	node tests/arch/check.mjs
-	node --test clients/mobile/scripts/patch-android-manifest.test.mjs
+	node --test clients/mobile/scripts/*.test.mjs
 	cargo fmt --all -- --check
 	npm --prefix clients/ui run fmt:check
 	@mkdir -p clients/ui/dist
@@ -135,5 +137,5 @@ test:
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 
 clean:
-	@test -n "$$ROOT_DIR" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
+	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	rm -rf "$$TARGET_DIR" "$$ROOT_DIR/clients/ui/dist" "$$ROOT_DIR/clients/ui/target"
