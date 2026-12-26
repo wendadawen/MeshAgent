@@ -221,7 +221,7 @@ impl StartupRollback {
             proxy.cleanup_all_tokens();
         }
         if let Some(store) = self.store.take() {
-            store.shutdown_search().await;
+            store.close().await;
             drop(store);
         }
         if let Some(lock) = self.data_lock.take() {
@@ -446,7 +446,7 @@ async fn start_server_inner(
     tokio::spawn(async move {
         let _lock = data_lock;
         let _ = inner_done.await;
-        store_for_shutdown.shutdown_search().await;
+        store_for_shutdown.close().await;
         drop(store_for_shutdown);
         logging::detach_log_file(&data_dir);
         drop(_lock);

@@ -419,9 +419,10 @@ pub(super) async fn dispatch_as(
 }
 
 pub(super) async fn pair_link(state: &AppState, name: &str) -> (mesh_protocol::LinkInfo, String) {
+    let lan = ["127.0.0.1:39771".to_owned()];
     let (code, _) = state
         .auth
-        .create_pairing_code("Hub", &[], None)
+        .create_pairing_code("Hub", &lan, None)
         .await
         .unwrap();
     let peer = "127.0.0.1:41001";

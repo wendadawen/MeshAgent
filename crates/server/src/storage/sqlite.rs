@@ -273,8 +273,14 @@ impl SqliteStore {
         self.search.flush(false).await;
     }
 
-    /// 停机收尾：暂停后续历史回填分片并冲刷在途实时索引，随后关闭连接池并释放数据库实例锁。
+    /// 停机收尾：暂停后续历史回填分片并冲刷在途实时索引，供单测停索引后继续查库校验。
+    #[cfg(test)]
     pub(crate) async fn shutdown_search(&self) {
+        self.search.shutdown().await;
+    }
+
+    /// 服务彻底停机时调用：先结束搜索索引再关闭连接池并释放数据库实例锁。
+    pub(crate) async fn close(&self) {
         self.search.shutdown().await;
         self.pool.close().await;
         let _ = crate::util::lock_unpoisoned(&self.db_lock).take();

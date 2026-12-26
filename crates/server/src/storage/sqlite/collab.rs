@@ -59,6 +59,7 @@ async fn verify_collab_ownership(
     tx: &mut Transaction<'_, Sqlite>,
     parent_id: &str,
     child_id: &str,
+    allow_archived: bool,
 ) -> Result<(), StoreError> {
     let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
         "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
@@ -72,12 +73,12 @@ async fn verify_collab_ownership(
     let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
         return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
     };
-    if p_parent.is_some() || p_archived != 0 {
+    if p_parent.is_some() || (!allow_archived && p_archived != 0) {
         return Err(StoreError::Conflict(
             "协作轮次的父会话必须为未归档顶层会话".into(),
         ));
     }
-    if c_parent.as_deref() != Some(parent_id) || c_archived != 0 {
+    if c_parent.as_deref() != Some(parent_id) || (!allow_archived && c_archived != 0) {
         return Err(StoreError::Conflict(
             "协作轮次的子会话不属于该父会话或已归档".into(),
         ));
@@ -181,7 +182,7 @@ impl SqliteStore {
 
         let saved = match existing {
             None => {
-                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id).await?;
+                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id, false).await?;
                 sqlx::query(
                     "INSERT INTO collab_turns (
                         turn_id, parent_id, child_id, round, status, start_seq, end_seq,
@@ -245,8 +246,11 @@ impl SqliteStore {
                         ..existing
                     });
                 }
-                // 更新既有 Running 轮次时复核父子归属与归档态，防止归档或换父后继续写入（V50-963）。
-                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id).await?;
+                // 更新既有 Running 轮次时复核父子归属与归档态，防止归档或换父后继续写入（V50-963）；
+                // 仅允许归档/停机收尾链路把运行中轮次闭合为 Interrupted。
+                let allow_archived = turn.status == CollabTurnStatus::Interrupted;
+                verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id, allow_archived)
+                    .await?;
                 if let (Some(prev), Some(next)) = (existing.start_seq, turn.start_seq)
                     && prev != next
                 {

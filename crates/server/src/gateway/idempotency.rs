@@ -198,9 +198,10 @@ mod tests {
         };
 
         let (_dir, state) = test_app_state().await.unwrap();
+        let lan = ["127.0.0.1:39771".to_owned()];
         let (code, _) = state
             .auth
-            .create_pairing_code("Hub", &[], None)
+            .create_pairing_code("Hub", &lan, None)
             .await
             .unwrap();
         let (link, _) = state
@@ -307,7 +308,7 @@ mod tests {
         // 3. RedeemPairingCode 断连取消后后台仍持久化新 Link 并广播更新。
         let (code2, _) = state
             .auth
-            .create_pairing_code("Hub", &[], None)
+            .create_pairing_code("Hub", &lan, None)
             .await
             .unwrap();
         {

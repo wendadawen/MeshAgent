@@ -486,13 +486,18 @@ fn failure_limiter_keeps_active_attacker_and_unwraps_ipv4_mapped_v6() {
 async fn pairing_rejects_control_bidi_names_tampered_pub_key_and_short_circuits_lan() -> TestResult
 {
     let (auth, _, dir) = setup().await?;
+    let lan = ["127.0.0.1:39771".to_owned()];
     for bad_name in ["a\0b", "a\r\nb", "a\x1b[31mb", "a\u{202e}b"] {
-        assert!(auth.create_pairing_code(bad_name, &[], None).await.is_err());
+        assert!(
+            auth.create_pairing_code(bad_name, &lan, None)
+                .await
+                .is_err()
+        );
         assert!(matches!(valid_name(bad_name), Err(AuthError::Invalid(_))));
     }
 
     // 篡改 hub_pub_key 的配对码必须被拒绝。
-    let (code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    let (code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
     let mut tampered = PairingPayload::decode(&code)?;
     tampered.hub_pub_key = NoiseKeypair::generate()?.public_base64();
     let bad_code = tampered.encode()?;
@@ -503,7 +508,7 @@ async fn pairing_rejects_control_bidi_names_tampered_pub_key_and_short_circuits_
     ));
 
     // 非法 link_name 必须计数并触发限流；LAN 桶满后即使携带合法配对码也短路返回 RateLimited。
-    let (valid_code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    let (valid_code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
     for _ in 0..AUTH_FAIL_LIMIT {
         let _ = auth
             .redeem_pairing_code("10.0.0.5:1111", &valid_code, "bad\nname")
@@ -521,9 +526,10 @@ async fn pairing_rejects_control_bidi_names_tampered_pub_key_and_short_circuits_
 #[tokio::test]
 async fn redeeming_regular_code_clears_first_code_and_blocks_invisible_names() -> TestResult {
     let (auth, _, dir) = setup().await?;
-    auth.issue_first_code("Hub", &[], None).await?;
+    let lan = ["127.0.0.1:39771".to_owned()];
+    auth.issue_first_code("Hub", &lan, None).await?;
     let first_code = std::fs::read_to_string(dir.join(FIRST_PAIRING_FILE))?;
-    let (other_code, _) = auth.create_pairing_code("Hub", &[], None).await?;
+    let (other_code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
     let _ = auth
         .redeem_pairing_code("127.0.0.1:1001", &other_code, "Normal")
         .await?;
