@@ -1,22 +1,26 @@
-// Markdown 流式增量分块与跨块风险探测：单源行状态机 O(L) 扫描围栏、块级公式与 `<details>`，支持已定稿前缀缓存复用。
+// Markdown 流式增量分块与跨块风险探测：单源行状态机 O(L) 扫描围栏、块级公式、HTML 注释与 `<details>`/`<pre>`，支持已定稿前缀缓存复用。
 
 import {
-  countPrecedingBackslashes,
-  matchFenceOpen,
+  advanceBlockFence,
+  inspectContainerLine,
   normalizeMathDelimiters,
+  openBlockFence,
   scanInlineCodeSpan,
+  stripBlockquotePrefix,
+  type BlockFence,
 } from "./remarkSafeMath";
 
-type MathBlockState = "none" | "dollar" | "bracket";
+type MathBracketState = { quoteDepth: number } | null;
 
-const DOLLAR_FENCE_RE = /^[ \t]*(?:>[ \t]*)*\$\$[ \t]*$/;
 const INDENTED_CONTINUATION_RE = /^(?: {2,}|\t)/;
 const THEMATIC_BREAK_RE = /^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const LIST_ITEM_RE = /^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/;
-const CROSS_BLOCK_DEF_LINE_RE = /^[ \t]{0,3}\[(?:\^[^\]]+|[^\]]+)\]:/;
+const CROSS_BLOCK_DEF_LINE_RE =
+  /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?\[(?:\^[^\]]+|[^\]]+)\]:/;
 
 function isListItemLine(clean: string): boolean {
-  return !THEMATIC_BREAK_RE.test(clean) && LIST_ITEM_RE.test(clean);
+  const { rest } = stripBlockquotePrefix(clean);
+  return !THEMATIC_BREAK_RE.test(rest) && LIST_ITEM_RE.test(rest);
 }
 
 function shouldKeepAcrossBlank(clean: string, inList: boolean): boolean {
@@ -30,54 +34,80 @@ function nextListContext(clean: string, prevInList: boolean, afterBlank: boolean
   return false;
 }
 
-/** 扫描单行在非行内代码区域的块级公式开闭状态（兼容 `$$`、引用内 `> $$` 与跨行 `\[...\]`）。 */
-function advanceMathBlockState(clean: string, state: MathBlockState): MathBlockState {
-  if (state === "dollar") return DOLLAR_FENCE_RE.test(clean) ? "none" : "dollar";
-  if (state === "none" && DOLLAR_FENCE_RE.test(clean)) return "dollar";
-  if (!clean.includes("\\[") && !clean.includes("\\]")) return state;
+/** 扫描单行在非行内代码区域的 `\[...\]` 跨行公式开闭状态。 */
+function advanceBracketMathState(
+  clean: string,
+  state: MathBracketState,
+): { state: MathBracketState; exited: boolean } {
+  if (
+    state !== null &&
+    stripBlockquotePrefix(clean).depth < state.quoteDepth &&
+    clean.trim() !== ""
+  ) {
+    return { state: null, exited: true };
+  }
+  if (!clean.includes("\\[") && !clean.includes("\\]")) return { state, exited: false };
 
-  let cur: MathBlockState = state;
+  let cur: MathBracketState = state;
   const len = clean.length;
+  let escaped = false;
   let i = 0;
   while (i < len) {
     const ch = clean.charCodeAt(i);
-    // 块外复用单源反引号扫描器跳过行内代码，避免把 `` `\[` `` 误判为跨行公式起始。
-    if (cur === "none" && ch === 96) {
+    if (cur === null && ch === 96 && !escaped) {
       const { ticks, closeEnd } = scanInlineCodeSpan(clean, i);
       i = closeEnd !== -1 ? closeEnd : i + ticks;
+      escaped = false;
       continue;
     }
-    if (ch === 92 && i + 1 < len && countPrecedingBackslashes(clean, i) % 2 === 0) {
-      const next = clean.charCodeAt(i + 1);
-      if (cur === "none" && next === 91) {
-        cur = "bracket";
-        i += 2;
-        continue;
+    if (ch === 92) {
+      if (!escaped && i + 1 < len) {
+        const next = clean.charCodeAt(i + 1);
+        if (cur === null && next === 91) {
+          cur = { quoteDepth: stripBlockquotePrefix(clean).depth };
+          i += 2;
+          escaped = false;
+          continue;
+        }
+        if (cur !== null && next === 93) {
+          cur = null;
+          i += 2;
+          escaped = false;
+          continue;
+        }
       }
-      if (cur === "bracket" && next === 93) {
-        cur = "none";
-        i += 2;
-        continue;
-      }
+      escaped = !escaped;
+      i += 1;
+      continue;
     }
+    escaped = false;
     i += 1;
   }
-  return cur;
+  return { state: cur, exited: false };
 }
 
-interface DetailsScanState {
+interface TagScanState {
   depth: number;
   inOpenTag: boolean;
   quote: number;
   lastNonSpace: number;
 }
 
+interface HtmlBlockState {
+  details: TagScanState;
+  pre: TagScanState;
+  inComment: boolean;
+}
+
+function createTagState(): TagScanState {
+  return { depth: 0, inOpenTag: false, quote: 0, lastNonSpace: 0 };
+}
+
 function isTagSpace(ch: number): boolean {
   return ch === 32 || ch === 9 || ch === 10 || ch === 13;
 }
 
-/** 在 `<details ...>` 未闭合起始标签内推进至闭合 `>`，精确识别自闭合 `/>` 与跨行属性边界。 */
-function consumeDetailsOpenTag(lower: string, from: number, state: DetailsScanState): number {
+function consumeOpenTag(lower: string, from: number, state: TagScanState): number {
   const len = lower.length;
   for (let i = from; i < len; i += 1) {
     const ch = lower.charCodeAt(i);
@@ -92,7 +122,6 @@ function consumeDetailsOpenTag(lower: string, from: number, state: DetailsScanSt
       continue;
     }
     if (ch === 62) {
-      // `<details/>` / `<details open />` 为自闭合标签，不得增加嵌套深度。
       if (state.lastNonSpace !== 47) state.depth += 1;
       state.inOpenTag = false;
       state.quote = 0;
@@ -104,16 +133,57 @@ function consumeDetailsOpenTag(lower: string, from: number, state: DetailsScanSt
   return len;
 }
 
-function scanDetailsLine(line: string, state: DetailsScanState): void {
-  if (!state.inOpenTag && !line.includes("<")) return;
+function scanTrackedTag(
+  lower: string,
+  nextLt: number,
+  tagName: string,
+  state: TagScanState,
+): number | -1 {
+  const len = lower.length;
+  const openPrefix = `<${tagName}`;
+  const closePrefix = `</${tagName}`;
+  if (lower.startsWith(openPrefix, nextLt)) {
+    const after = nextLt + openPrefix.length;
+    const ch = after < len ? lower.charCodeAt(after) : -1;
+    if (after === len || isTagSpace(ch) || ch === 62 || ch === 47) {
+      state.inOpenTag = true;
+      state.quote = 0;
+      state.lastNonSpace = 0;
+      return consumeOpenTag(lower, after, state);
+    }
+  } else if (lower.startsWith(closePrefix, nextLt)) {
+    let closeIdx = nextLt + closePrefix.length;
+    while (closeIdx < len && isTagSpace(lower.charCodeAt(closeIdx))) closeIdx += 1;
+    if (closeIdx < len && lower.charCodeAt(closeIdx) === 62) {
+      state.depth = Math.max(0, state.depth - 1);
+      return closeIdx + 1;
+    }
+  }
+  return -1;
+}
+
+function scanHtmlBlockLine(line: string, html: HtmlBlockState): void {
+  if (!html.inComment && !html.details.inOpenTag && !html.pre.inOpenTag && !line.includes("<")) {
+    return;
+  }
   const lower = line.toLowerCase();
   const len = lower.length;
   let i = 0;
-  if (state.inOpenTag) {
-    i = consumeDetailsOpenTag(lower, 0, state);
+  if (html.details.inOpenTag) {
+    i = consumeOpenTag(lower, 0, html.details);
+    if (i >= len) return;
+  } else if (html.pre.inOpenTag) {
+    i = consumeOpenTag(lower, 0, html.pre);
     if (i >= len) return;
   }
   while (i < len) {
+    if (html.inComment) {
+      const endIdx = lower.indexOf("-->", i);
+      if (endIdx < 0) return;
+      html.inComment = false;
+      i = endIdx + 3;
+      continue;
+    }
     const nextTick = lower.indexOf("`", i);
     const nextLt = lower.indexOf("<", i);
     if (nextLt < 0) return;
@@ -122,24 +192,24 @@ function scanDetailsLine(line: string, state: DetailsScanState): void {
       i = closeEnd !== -1 ? closeEnd : nextTick + ticks;
       continue;
     }
-    if (lower.startsWith("<details", nextLt)) {
-      const after = nextLt + 8;
-      const ch = after < len ? lower.charCodeAt(after) : -1;
-      if (after === len || isTagSpace(ch) || ch === 62 || ch === 47) {
-        state.inOpenTag = true;
-        state.quote = 0;
-        state.lastNonSpace = 0;
-        i = consumeDetailsOpenTag(lower, after, state);
+    if (lower.startsWith("<!--", nextLt)) {
+      if (lower.startsWith("<!-->", nextLt) || lower.startsWith("<!--->", nextLt)) {
+        i = nextLt + (lower[nextLt + 4] === ">" ? 5 : 6);
         continue;
       }
-    } else if (lower.startsWith("</details", nextLt)) {
-      let closeIdx = nextLt + 9;
-      while (closeIdx < len && isTagSpace(lower.charCodeAt(closeIdx))) closeIdx += 1;
-      if (closeIdx < len && lower.charCodeAt(closeIdx) === 62) {
-        state.depth = Math.max(0, state.depth - 1);
-        i = closeIdx + 1;
-        continue;
-      }
+      html.inComment = true;
+      i = nextLt + 4;
+      continue;
+    }
+    const afterDetails = scanTrackedTag(lower, nextLt, "details", html.details);
+    if (afterDetails !== -1) {
+      i = afterDetails;
+      continue;
+    }
+    const afterPre = scanTrackedTag(lower, nextLt, "pre", html.pre);
+    if (afterPre !== -1) {
+      i = afterPre;
+      continue;
     }
     i = nextLt + 1;
   }
@@ -147,27 +217,45 @@ function scanDetailsLine(line: string, state: DetailsScanState): void {
 
 /** O(L) 统计一行里真实的 `<details>` 开闭深度（忽略自闭合 `<details/>` 与行内反引号）。 */
 export function scanDetailsDepth(line: string, depth: number): number {
-  const state: DetailsScanState = { depth, inOpenTag: false, quote: 0, lastNonSpace: 0 };
-  scanDetailsLine(line, state);
-  return state.depth;
+  const html: HtmlBlockState = {
+    details: { depth, inOpenTag: false, quote: 0, lastNonSpace: 0 },
+    pre: createTagState(),
+    inComment: false,
+  };
+  scanHtmlBlockLine(line, html);
+  return html.details.depth;
+}
+
+function insideProtectedHtml(html: HtmlBlockState): boolean {
+  return (
+    html.inComment ||
+    html.details.depth > 0 ||
+    html.details.inOpenTag ||
+    html.pre.depth > 0 ||
+    html.pre.inOpenTag
+  );
 }
 
 interface LineWalkCallbacks {
   onLine?: (line: string, lineEnd: number, hasNewline: boolean) => void;
   onBlank?: (line: string, lineEnd: number, hasNewline: boolean, seenContent: boolean) => void;
-  /** 顶层非空行出现在空行之后时触发；返回 `true` 提前中止整篇扫描。 */
   onAfterBlank?: (keep: boolean, lineEnd: number, hasNewline: boolean) => boolean | void;
-  /** 顶层普通正文行（非围栏/块公式内部）；返回 `true` 提前中止整篇扫描。 */
   onTopContent?: (clean: string) => boolean | void;
 }
 
-/** 单源顶层行状态机：统一驱动跨块定义检测、整篇分块与流式增量分块，消除 3 份重复扫描逻辑。 */
+/** 单源顶层行状态机：统一驱动跨块定义检测、整篇分块与流式增量分块。 */
 function walkMarkdownLines(text: string, callbacks: LineWalkCallbacks): void {
   const lines = text.split("\n");
-  let fenceCloseRe: RegExp | null = null;
-  let mathBlock: MathBlockState = "none";
-  const details: DetailsScanState = { depth: 0, inOpenTag: false, quote: 0, lastNonSpace: 0 };
+  let fence: BlockFence | null = null;
+  let bracketMath: MathBracketState = null;
+  const html: HtmlBlockState = {
+    details: createTagState(),
+    pre: createTagState(),
+    inComment: false,
+  };
   let inList = false;
+  let listContentIndent = 0;
+  let inIndentedCode = false;
   let seenContent = false;
   let hasPendingBlank = false;
   let cursor = 0;
@@ -179,17 +267,25 @@ function walkMarkdownLines(text: string, callbacks: LineWalkCallbacks): void {
     const lineEnd = cursor + line.length + (hasNewline ? 1 : 0);
     cursor = lineEnd;
 
-    if (fenceCloseRe) {
-      callbacks.onLine?.(line, lineEnd, hasNewline);
-      if (fenceCloseRe.test(clean)) fenceCloseRe = null;
-      continue;
+    if (fence) {
+      const step = advanceBlockFence(clean, fence);
+      if (step !== "exited") {
+        callbacks.onLine?.(line, lineEnd, hasNewline);
+        if (step === "closed") fence = null;
+        continue;
+      }
+      fence = null;
     }
-    if (mathBlock !== "none") {
-      callbacks.onLine?.(line, lineEnd, hasNewline);
-      mathBlock = advanceMathBlockState(clean, mathBlock);
-      continue;
+    if (bracketMath !== null) {
+      const step = advanceBracketMathState(clean, bracketMath);
+      if (!step.exited) {
+        callbacks.onLine?.(line, lineEnd, hasNewline);
+        bracketMath = step.state;
+        continue;
+      }
+      bracketMath = null;
     }
-    if (details.depth === 0 && !details.inOpenTag && clean.trim() === "") {
+    if (!insideProtectedHtml(html) && clean.trim() === "") {
       callbacks.onBlank?.(line, lineEnd, hasNewline, seenContent);
       if (seenContent) hasPendingBlank = true;
       continue;
@@ -199,21 +295,42 @@ function walkMarkdownLines(text: string, callbacks: LineWalkCallbacks): void {
     if (afterBlank) {
       const keep = shouldKeepAcrossBlank(clean, inList);
       hasPendingBlank = false;
-      if (!keep) inList = false;
+      if (!keep) {
+        inList = false;
+        listContentIndent = 0;
+      }
       if (callbacks.onAfterBlank?.(keep, lineEnd, hasNewline) === true) return;
     }
 
-    const closeRe = matchFenceOpen(clean);
-    if (closeRe) {
-      fenceCloseRe = closeRe;
+    const info = inspectContainerLine(clean, listContentIndent);
+    if (info.isList) {
+      listContentIndent = info.markerW;
+      inIndentedCode = false;
+    } else if ((afterBlank || !seenContent) && info.isCode) {
+      inIndentedCode = true;
+    } else if (inIndentedCode && info.isCode) {
+      inIndentedCode = true;
+    } else {
+      inIndentedCode = false;
+    }
+
+    if (inIndentedCode) {
+      seenContent = true;
+      callbacks.onLine?.(line, lineEnd, hasNewline);
+      continue;
+    }
+
+    const nextFence = openBlockFence(clean, listContentIndent);
+    if (nextFence) {
+      fence = nextFence;
       inList = nextListContext(clean, inList, afterBlank);
       seenContent = true;
       callbacks.onLine?.(line, lineEnd, hasNewline);
       continue;
     }
-    const nextMath = advanceMathBlockState(clean, "none");
-    if (nextMath !== "none") {
-      mathBlock = nextMath;
+    const nextMath = advanceBracketMathState(clean, null);
+    if (nextMath.state !== null) {
+      bracketMath = nextMath.state;
       inList = nextListContext(clean, inList, afterBlank);
       seenContent = true;
       callbacks.onLine?.(line, lineEnd, hasNewline);
@@ -221,18 +338,23 @@ function walkMarkdownLines(text: string, callbacks: LineWalkCallbacks): void {
     }
 
     if (callbacks.onTopContent?.(clean) === true) return;
-    scanDetailsLine(clean, details);
+    scanHtmlBlockLine(clean, html);
     inList = nextListContext(clean, inList, afterBlank);
     seenContent = true;
     callbacks.onLine?.(line, lineEnd, hasNewline);
   }
 }
 
-/** 检测整篇文本是否含跨块链接/脚注定义（跳过围栏代码块）、松散列表或缩进续段；命中时流式结束需收敛单树定稿。 */
+/** 检测整篇文本是否含跨块链接/脚注定义（含引用/列表/多行标签）、松散列表或缩进续段。 */
 export function hasCrossBlockDefinitions(source: string): boolean {
   let found = false;
+  let openBracket = false;
   walkMarkdownLines(source, {
+    onBlank: () => {
+      openBracket = false;
+    },
     onAfterBlank: (keep) => {
+      openBracket = false;
       if (keep) {
         found = true;
         return true;
@@ -240,17 +362,26 @@ export function hasCrossBlockDefinitions(source: string): boolean {
       return undefined;
     },
     onTopContent: (clean) => {
-      if (clean.includes("]:") && CROSS_BLOCK_DEF_LINE_RE.test(clean)) {
-        found = true;
-        return true;
+      if (clean.includes("]:")) {
+        if (
+          CROSS_BLOCK_DEF_LINE_RE.test(clean) ||
+          (openBracket && /[^\]]*\]:(?:\s|$)/.test(clean))
+        ) {
+          found = true;
+          return true;
+        }
       }
+      const { rest } = stripBlockquotePrefix(clean);
+      const lastOpen = rest.lastIndexOf("[");
+      const lastClose = rest.lastIndexOf("]");
+      openBracket = lastOpen > lastClose;
       return undefined;
     },
   });
   return found;
 }
 
-/** 流式分块器：按顶层空行切分独立块（保护围栏代码块、`$$`/`\[...\]` 公式块、`<details>` 及松散列表/缩进续段）。 */
+/** 流式分块器：按顶层空行切分独立块（保护围栏、`$$`/`$$$`/`\[...\]`、`<details>`/`<pre>`/HTML 注释与松散列表）。 */
 export function splitStreamingBlocks(source: string): string[] {
   const blocks: string[] = [];
   let buf: string[] = [];
@@ -281,16 +412,11 @@ export function splitStreamingBlocks(source: string): string[] {
 
 interface StreamingBlockCache {
   rawSource: string;
-  /** 已定稿前缀在原始 `text` 中的字符偏移（不含后续正在生长的尾块）。 */
   stableOffset: number;
-  /** 已完成规范化且不会再变的稳定块数组。 */
   stableBlocks: string[];
-  /** 当前输出块列表（稳定块引用不变，仅末尾块随流式生长）。 */
   blocks: string[];
-  /** 上次归一化后的尾块文本（无变化时直接复用）。 */
   lastTailRaw: string;
   lastTailNormalized: string;
-  /** 最近一次更新是否命中纯前缀追加（非重写）。 */
   lastCanAppend: boolean;
 }
 
@@ -306,7 +432,6 @@ export function createStreamingBlockCache(): StreamingBlockCache {
   };
 }
 
-/** 零分配前缀相等校验，避免流式热路径每次调用 `.slice(0, stableOffset)` 分配大串。 */
 function samePrefix(a: string, b: string, len: number): boolean {
   if (len <= 0) return true;
   if (a.length < len || b.length < len) return false;
@@ -317,10 +442,7 @@ function samePrefix(a: string, b: string, len: number): boolean {
   return true;
 }
 
-/**
- * 增量流式分块与公式预处理：
- * 仅对未定稿尾段重新切分和运行 `normalizeMathDelimiters`，已定稿块零重扫且保持字符串引用稳定。
- */
+/** 增量流式分块与公式预处理：仅对未定稿尾段重新切分和归一化。 */
 export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: string): string[] {
   const canAppend =
     cache.rawSource.length > 0 &&
@@ -337,7 +459,6 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
     return cache.blocks;
   }
 
-  // 延迟空行切块确认至读到下一非空行：保护松散列表、缩进续段及单换行结尾分片。
   const newlyStable: string[] = [];
   const volatileBlocks: string[] = [];
   let buf: string[] = [];
