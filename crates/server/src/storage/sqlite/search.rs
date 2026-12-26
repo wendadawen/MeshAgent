@@ -26,19 +26,11 @@ pub(super) const BACKFILL_DONE_KEY: &str = "fts_backfill_v2_done";
 pub(super) const BACKFILL_CURSOR_KEY: &str = "fts_backfill_v2_cursor";
 
 const CREATE_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(\
-    session_id UNINDEXED, \
-    source_key UNINDEXED, \
-    raw_text UNINDEXED, \
-    tokens, \
-    tokenize='unicode61 remove_diacritics 2'\
-)";
-
+    session_id UNINDEXED, source_key UNINDEXED, raw_text UNINDEXED, tokens, \
+    tokenize='unicode61 remove_diacritics 2')";
 const CREATE_DOCS_SQL: &str = "CREATE TABLE IF NOT EXISTS session_search_docs (\
-    doc_id INTEGER PRIMARY KEY AUTOINCREMENT, \
-    session_id TEXT NOT NULL, \
-    source_key TEXT NOT NULL, \
-    UNIQUE(session_id, source_key)\
-)";
+    doc_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, source_key TEXT NOT NULL, \
+    UNIQUE(session_id, source_key))";
 
 /// 毫秒级初始化 FTS5 虚表与 `rowid` 映射表；历史回填由 `SearchIndexer` 在后台分页渐进执行，绝不阻塞启动。
 pub(super) async fn ensure_search_fts(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -65,29 +57,22 @@ pub(super) async fn search_sessions(
     let Some(fts_query) = build_fts_query(trimmed) else {
         return Ok(Vec::new());
     };
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     let cap = limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT) as i64;
     let rows = sqlx::query(
         "WITH matched AS MATERIALIZED ( \
-             SELECT f.rowid AS doc_rowid, f.session_id, s.updated_at, \
-                    bm25(session_search_fts) AS rank \
-             FROM session_search_fts f \
-             JOIN sessions s ON s.id = f.session_id \
-             WHERE session_search_fts MATCH ?1 \
-               AND s.parent_id IS NULL \
-               AND (?2 <> 0 OR s.archived = 0) \
-         ), \
+             SELECT f.rowid AS doc_rowid, f.session_id, s.updated_at, bm25(session_search_fts) AS rank \
+             FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
+             WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0)), \
          top_hits AS ( \
              SELECT doc_rowid, session_id, updated_at, MIN(rank) AS best_rank \
-             FROM matched \
-             GROUP BY session_id \
-             ORDER BY best_rank ASC, updated_at DESC \
-             LIMIT ?3 \
-         ) \
+             FROM matched GROUP BY session_id ORDER BY best_rank ASC, updated_at DESC LIMIT ?3) \
          SELECT top_hits.session_id, s.title, s.cwd, s.archived, f.raw_text, top_hits.updated_at \
-         FROM top_hits \
-         JOIN sessions s ON s.id = top_hits.session_id \
+         FROM top_hits JOIN sessions s ON s.id = top_hits.session_id \
          JOIN session_search_fts f ON f.rowid = top_hits.doc_rowid \
          ORDER BY top_hits.best_rank ASC, top_hits.updated_at DESC",
     )
@@ -100,20 +85,23 @@ pub(super) async fn search_sessions(
 
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
-        let session_id: String = row.try_get("session_id").map_err(query_err)?;
-        let title: String = row.try_get("title").map_err(query_err)?;
-        let cwd_raw: String = row.try_get("cwd").map_err(query_err)?;
-        let archived: i64 = row.try_get("archived").map_err(query_err)?;
-        let raw_text: String = row.try_get("raw_text").map_err(query_err)?;
-        let updated_at: i64 = row.try_get("updated_at").map_err(query_err)?;
-        hits.push(SessionSearchHit {
-            session_id,
-            title,
-            cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
-            archived: archived != 0,
-            snippet: extract_snippet(&raw_text, trimmed),
-            updated_at,
-        });
+        // 逐行容错解码，单条损坏会话记录不得拖垮健康会话检索（BUG-357）。
+        let decoded = (|| -> Result<SessionSearchHit, sqlx::Error> {
+            let cwd_raw: String = row.try_get("cwd")?;
+            let raw_text: String = row.try_get("raw_text")?;
+            Ok(SessionSearchHit {
+                session_id: row.try_get("session_id")?,
+                title: row.try_get("title")?,
+                cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
+                archived: row.try_get::<i64, _>("archived")? != 0,
+                snippet: extract_snippet(&raw_text, trimmed),
+                updated_at: row.try_get("updated_at")?,
+            })
+        })();
+        match decoded {
+            Ok(hit) => hits.push(hit),
+            Err(err) => tracing::warn!("跳过损坏的搜索命中行：{err}"),
+        }
     }
     Ok(hits)
 }
@@ -154,26 +142,12 @@ pub(super) async fn collect_turn_text(
     let mut scanned = 0usize;
     while scanned < TURN_SCAN_MAX_ROWS {
         let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT seq, event_type, payload_json FROM events \
-             WHERE seq IN ( \
+            "SELECT seq, event_type, payload_json FROM events WHERE seq IN ( \
                  SELECT seq FROM ( \
-                     SELECT seq FROM ( \
-                         SELECT seq FROM events \
-                         WHERE session_id = ?1 AND event_type = 'text_delta' \
-                           AND seq > ?2 AND seq < ?3 \
-                         ORDER BY seq ASC LIMIT ?4 \
-                     ) \
+                     SELECT seq FROM (SELECT seq FROM events WHERE session_id = ?1 AND event_type = 'text_delta' AND seq > ?2 AND seq < ?3 ORDER BY seq ASC LIMIT ?4) \
                      UNION ALL \
-                     SELECT seq FROM ( \
-                         SELECT seq FROM events \
-                         WHERE session_id = ?1 AND event_type = 'stream_rollback' \
-                           AND seq > ?2 AND seq < ?3 \
-                         ORDER BY seq ASC LIMIT ?4 \
-                     ) \
-                 ) \
-                 ORDER BY seq ASC LIMIT ?4 \
-             ) \
-             ORDER BY seq ASC",
+                     SELECT seq FROM (SELECT seq FROM events WHERE session_id = ?1 AND event_type = 'stream_rollback' AND seq > ?2 AND seq < ?3 ORDER BY seq ASC LIMIT ?4) \
+                 ) ORDER BY seq ASC LIMIT ?4) ORDER BY seq ASC",
         )
         .bind(session_id)
         .bind(cursor)
@@ -382,32 +356,56 @@ pub(super) fn format_session_meta(title: &str, cwd: &str) -> String {
 }
 
 fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0x3040..=0x30FF
-            | 0xAC00..=0xD7AF
-    )
+    let c = ch as u32;
+    if matches!(c, 0x3099 | 0x309A) {
+        return false;
+    }
+    (0x3040..=0x30FF).contains(&c)
+        || (0x31F0..=0x31FF).contains(&c)
+        || (0x3400..=0x4DBF).contains(&c)
+        || (0x4E00..=0x9FFF).contains(&c)
+        || (0xAC00..=0xD7AF).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFF65..=0xFF9F).contains(&c)
+        || (0x20000..=0x2A6DF).contains(&c)
+        || (0x2A700..=0x2EE5F).contains(&c)
+        || (0x2F800..=0x2FA1F).contains(&c)
+        || (0x30000..=0x323AF).contains(&c)
 }
 
-/// 常见 Unicode 组合变音符号（Mn），供 NFD 分解文本保留在所属词元内，由 FTS5 `remove_diacritics 2` 归并。
 fn is_combining_diacritic(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
+    let c = ch as u32;
+    (0x0300..=0x036F).contains(&c)
+        || (0x1AB0..=0x1AFF).contains(&c)
+        || (0x1DC0..=0x1DFF).contains(&c)
+        || (0x20D0..=0x20FF).contains(&c)
+        || (0x3099..=0x309A).contains(&c)
+        || (0xFE20..=0xFE2F).contains(&c)
 }
 
-/// 将连续中日韩字符拆成空格分隔单字，保留英文/数字及附着组合音标的完整词元，供 FTS5 `unicode61` 索引。
+/// 将日文 NFD 假名 + 组合浊音/半浊音（`U+3099/309A`）归一化为 NFC 单字（BUG-075）。
+fn compose_kana_mark(prev: char, mark: char) -> Option<char> {
+    let (c, voiced, semi) = (prev as u32, mark == '\u{3099}', mark == '\u{309A}');
+    let step = u32::from(voiced) + 2 * u32::from(semi);
+    let out = match c {
+        0x304B..=0x3061 | 0x30AB..=0x30C1 if voiced && c % 2 == 1 => c + 1,
+        0x3064..=0x3068 | 0x30C4..=0x30C8 if voiced && c % 2 == 0 => c + 1,
+        0x309D | 0x30FD if voiced => c + 1,
+        0x306F..=0x307B if step > 0 && (c - 0x306F) % 3 == 0 => c + step,
+        0x30CF..=0x30DB if step > 0 && (c - 0x30CF) % 3 == 0 => c + step,
+        0x3046 if voiced => 0x3094,
+        0x30A6 if voiced => 0x30F4,
+        0x30EF..=0x30F2 if voiced => c + 8,
+        _ => return None,
+    };
+    char::from_u32(out)
+}
+
+/// 将连续中日韩字符（含 Ext-B..I 与假名 `・`）拆成空格分隔单字，合并 NFD 组合浊音与音标。
 pub(super) fn tokenize_for_fts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 4);
     let mut prev_space = true;
+    let mut last_cjk: Option<char> = None;
     for ch in text.chars() {
         if is_cjk(ch) {
             if !prev_space {
@@ -415,17 +413,32 @@ pub(super) fn tokenize_for_fts(text: &str) -> String {
             }
             out.push(ch);
             out.push(' ');
-            prev_space = true;
+            (prev_space, last_cjk) = (true, Some(ch));
         } else if ch.is_alphanumeric() {
             out.push(ch);
-            prev_space = false;
+            (prev_space, last_cjk) = (false, None);
         } else if is_combining_diacritic(ch) {
-            if !prev_space {
+            if let Some(prev) = last_cjk {
+                if let Some(composed) = compose_kana_mark(prev, ch) {
+                    let sp = out.ends_with(' ');
+                    if sp {
+                        out.pop();
+                    }
+                    out.pop();
+                    out.push(composed);
+                    if sp {
+                        out.push(' ');
+                    }
+                    last_cjk = Some(composed);
+                }
+            } else if !prev_space {
                 out.push(ch);
             }
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
+        } else {
+            if !prev_space {
+                out.push(' ');
+            }
+            (prev_space, last_cjk) = (true, None);
         }
     }
     out.trim().to_owned()
@@ -466,7 +479,13 @@ pub(super) fn build_fts_query(raw: &str) -> Option<String> {
                 flush_cjk(&mut cjk_run, &mut clauses);
                 word_run.push(ch);
             } else if is_combining_diacritic(ch) {
-                if !word_run.is_empty() {
+                if let Some(prev) = cjk_run.last().copied() {
+                    if let Some(composed) = compose_kana_mark(prev, ch)
+                        && let Some(slot) = cjk_run.last_mut()
+                    {
+                        *slot = composed;
+                    }
+                } else if !word_run.is_empty() {
                     word_run.push(ch);
                 }
             } else {
@@ -502,8 +521,12 @@ fn first_snippet_term(query: &str) -> String {
                 break;
             }
             term.push(ch);
-        } else if is_combining_diacritic(ch) {
-            if !term.is_empty() && !is_cjk_term {
+        } else if is_combining_diacritic(ch) && !term.is_empty() {
+            if is_cjk_term {
+                if let Some(c) = term.pop().and_then(|p| compose_kana_mark(p, ch)) {
+                    term.push(c);
+                }
+            } else {
                 term.push(ch);
             }
         } else if !term.is_empty() {
@@ -513,44 +536,43 @@ fn first_snippet_term(query: &str) -> String {
     term
 }
 
-/// 在原文中围绕首个命中词裁剪一段单行摘要：把小写展开后的匹配下标映射回原文字符索引并钳制边界，
-/// 杜绝 `İ`(U+0130) 等小写膨胀字符导致切片越界崩溃。
+/// 在原文中围绕首个命中词裁剪单行摘要（将小写展开下标映射回原文字符索引）。
 pub(super) fn extract_snippet(raw: &str, query: &str) -> String {
-    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = compact.chars().collect();
     if chars.len() <= 120 {
         return compact;
     }
-    let mut lower_chars = Vec::with_capacity(chars.len());
-    let mut lower_to_orig = Vec::with_capacity(chars.len());
+    let (mut lower_chars, mut lower_to_orig) = (
+        Vec::with_capacity(chars.len()),
+        Vec::with_capacity(chars.len()),
+    );
     for (orig_idx, &ch) in chars.iter().enumerate() {
         for lc in ch.to_lowercase() {
             lower_chars.push(lc);
             lower_to_orig.push(orig_idx);
         }
     }
-    let needle_chars: Vec<char> = first_snippet_term(query)
+    let needle: Vec<char> = first_snippet_term(query)
         .chars()
         .flat_map(char::to_lowercase)
         .collect();
-    let match_pos = if !needle_chars.is_empty() && needle_chars.len() <= lower_chars.len() {
-        lower_chars
-            .windows(needle_chars.len())
-            .position(|w| w == needle_chars.as_slice())
-            .and_then(|pos| lower_to_orig.get(pos).copied())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let match_pos = (!needle.is_empty() && needle.len() <= lower_chars.len())
+        .then(|| {
+            lower_chars
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+                .and_then(|pos| lower_to_orig.get(pos).copied())
+        })
+        .flatten()
+        .unwrap_or(0);
     let start = match_pos.saturating_sub(32).min(chars.len());
     let end = start.saturating_add(120).min(chars.len());
-    let mut out = String::new();
+    let mut out = String::with_capacity(124);
     if start > 0 {
         out.push('…');
     }
-    if let Some(slice) = chars.get(start..end) {
-        out.extend(slice.iter().copied());
-    }
+    out.extend(chars.get(start..end).unwrap_or(&[]));
     if end < chars.len() {
         out.push('…');
     }

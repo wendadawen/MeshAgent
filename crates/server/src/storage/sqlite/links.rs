@@ -1,9 +1,10 @@
 //! Link 凭证哈希与外部 MCP 持久化（已配对 Link 一律平等，不区分旧等级列）。
 
 use mesh_protocol::{ExternalMcpServer, LinkInfo};
+use sqlx::Row;
 
 use super::SqliteStore;
-use super::codec::{LINK_COLS, LINK_INFO_COLS, LinkInfoRow, LinkRow, codec_err, query_err};
+use super::codec::{LINK_COLS, LINK_INFO_COLS, LinkRow, codec_err, query_err};
 use crate::storage::{StoreError, StoredLink};
 
 impl SqliteStore {
@@ -25,7 +26,7 @@ impl SqliteStore {
 
     pub async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
         let sql = format!("SELECT {LINK_INFO_COLS} FROM links WHERE id = ?");
-        let row: Option<LinkInfoRow> = sqlx::query_as(&sql)
+        let row: Option<super::codec::LinkInfoRow> = sqlx::query_as(&sql)
             .bind(link_id)
             .fetch_optional(&self.pool)
             .await
@@ -48,19 +49,47 @@ impl SqliteStore {
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
         let sql = format!("SELECT {LINK_INFO_COLS} FROM links ORDER BY paired_at ASC");
-        let rows: Vec<LinkInfoRow> = sqlx::query_as(&sql)
+        let rows = sqlx::query(&sql)
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        Ok(rows.into_iter().map(LinkInfo::from).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            // 逐行容错解码，单条损坏记录不得拖垮整表（BUG-356）。
+            let decoded = (|| {
+                Ok::<_, sqlx::Error>(LinkInfo {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                })
+            })();
+            match decoded {
+                Ok(info) => out.push(info),
+                Err(err) => tracing::warn!("跳过损坏的 Link 记录：{err}"),
+            }
+        }
+        Ok(out)
     }
 
-    /// 返回全部未撤销 Link 的 `(link_id, token_hash)` 列表，供鉴权层构建常驻哈希索引。
+    /// 返回全部未撤销 Link 的 `(link_id, token_hash)` 列表，供鉴权层构建常驻哈希索引（逐行容错）。
     pub async fn list_link_token_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
-        sqlx::query_as("SELECT id, token_hash FROM links ORDER BY paired_at ASC")
+        let rows = sqlx::query("SELECT id, token_hash FROM links ORDER BY paired_at ASC")
             .fetch_all(&self.pool)
             .await
-            .map_err(query_err)
+            .map_err(query_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            match (
+                row.try_get::<String, _>("id"),
+                row.try_get::<String, _>("token_hash"),
+            ) {
+                (Ok(id), Ok(hash)) => out.push((id, hash)),
+                (Err(err), _) | (_, Err(err)) => {
+                    tracing::warn!("跳过损坏的 Link 鉴权哈希记录：{err}");
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
@@ -99,36 +128,66 @@ impl SqliteStore {
         Ok(result.rows_affected() > 0)
     }
 
-    /// 逐行容错反序列化外部 MCP 配置：单行损坏仅记录告警并跳过，不阻断全会话启动。
+    /// 逐行容错反序列化外部 MCP 配置：单行类型损坏或 JSON 损坏仅记录告警并跳过（BUG-356）。
     pub async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT name, payload_json FROM external_mcps ORDER BY name ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(name, payload)| match serde_json::from_str(&payload) {
-                Ok(server) => Some(server),
+        let rows = sqlx::query("SELECT name, payload_json FROM external_mcps ORDER BY name ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (name, payload) = match (
+                row.try_get::<String, _>("name"),
+                row.try_get::<String, _>("payload_json"),
+            ) {
+                (Ok(n), Ok(p)) => (n, p),
+                (Err(err), _) | (_, Err(err)) => {
+                    tracing::warn!("跳过列类型损坏的外部 MCP 记录：{err}");
+                    continue;
+                }
+            };
+            match serde_json::from_str(&payload) {
+                Ok(server) => out.push(server),
                 Err(err) => {
                     tracing::warn!(mcp_name = %name, "跳过无法解码的外部 MCP 配置：{err}");
-                    None
                 }
-            })
-            .collect())
+            }
+        }
+        Ok(out)
     }
 
     pub async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
         let payload = serde_json::to_string(mcp).map_err(codec_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        // 驱动与提示词匹配均大小写不敏感，禁止同时落盘仅大小写不同的重名 MCP（BUG-921）。
+        let conflict: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM external_mcps WHERE LOWER(name) = LOWER(?) AND name != ? LIMIT 1",
+        )
+        .bind(&mcp.name)
+        .bind(&mcp.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(query_err)?;
+        if let Some(existing) = conflict {
+            return Err(StoreError::Query(format!(
+                "外部 MCP 名称 {} 与已有项 {} 仅大小写不同，存在冲突",
+                mcp.name, existing
+            )));
+        }
         sqlx::query(
             "INSERT INTO external_mcps (name, payload_json) VALUES (?, ?) \
              ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
         )
         .bind(&mcp.name)
         .bind(payload)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(query_err)?;
+        tx.commit().await.map_err(query_err)?;
         Ok(())
     }
 

@@ -2,8 +2,26 @@
 
 use std::path::Path;
 
-use super::codec::{EVENT_COLS, EventRow, as_i64, as_u64, query_err};
-use super::{EventEnvelope, SqliteStore, StoreError, attachments, codec};
+use mesh_protocol::Event;
+use sqlx::Row;
+
+use super::codec::{EVENT_COLS, EventRow, as_u64, query_err};
+use super::{EventEnvelope, SqliteStore, StoreError, attachments};
+
+/// 超过该类型数时改用 `IN (...)` 查询，避免触及 SQLite `SQLITE_MAX_COMPOUND_SELECT`（500）上限（BUG-362）。
+const MAX_UNION_EVENT_TYPES: usize = 64;
+/// 遇尾部连续退役/坏行时内部拉取批上限（消除 `limit=1` 逐行扫退化为 O(N^2)，BUG-770）。
+const MAX_SKIP_SCAN_BATCH: usize = 512;
+
+fn before_seq_end(before_seq: Option<u64>) -> Option<i64> {
+    let Some(cursor) = before_seq else {
+        return Some(i64::MAX);
+    };
+    if cursor == 0 {
+        return None;
+    }
+    Some(i64::try_from(cursor - 1).unwrap_or(i64::MAX))
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Order {
@@ -25,7 +43,10 @@ impl SqliteStore {
         since_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let Some(start) = as_i64(since_seq, "since_seq")?.checked_add(1) else {
+        let Ok(seq_i64) = i64::try_from(since_seq) else {
+            return Ok(Vec::new());
+        };
+        let Some(start) = seq_i64.checked_add(1) else {
             return Ok(Vec::new());
         };
         self.event_page(
@@ -47,9 +68,8 @@ impl SqliteStore {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = match before_seq {
-            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
-            None => i64::MAX,
+        let Some(end) = before_seq_end(before_seq) else {
+            return Ok(Vec::new());
         };
         self.event_page(
             None,
@@ -71,7 +91,9 @@ impl SqliteStore {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = codec::opt_i64(before_seq, "before_seq")?.map_or(i64::MAX, |seq| seq - 1);
+        let Some(end) = before_seq_end(before_seq) else {
+            return Ok(Vec::new());
+        };
         let mut page = self
             .event_page(
                 Some(session_id),
@@ -106,9 +128,8 @@ impl SqliteStore {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let end = match before_seq {
-            Some(cursor) => as_i64(cursor, "before_seq")? - 1,
-            None => i64::MAX,
+        let Some(end) = before_seq_end(before_seq) else {
+            return Ok(Vec::new());
         };
         let mut page = self
             .event_page(
@@ -193,7 +214,7 @@ impl SqliteStore {
     }
 
     pub async fn latest_seq(&self) -> Result<u64, StoreError> {
-        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
+        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events WHERE seq >= 0")
             .fetch_one(&self.pool)
             .await
             .map_err(query_err)?;
@@ -227,7 +248,10 @@ impl SqliteStore {
             None
         };
         let order_sql = if backwards { "DESC" } else { "ASC" };
-        let use_covering_union = session_id.is_some() && unique_types.len() >= 2;
+        let use_covering_union = session_id.is_some()
+            && unique_types.len() >= 2
+            && unique_types.len() <= MAX_UNION_EVENT_TYPES;
+        let use_in_filter = !use_covering_union && unique_types.len() >= 2;
         let sql = if use_covering_union {
             build_covering_union_sql(unique_types.len(), order_sql)
         } else {
@@ -237,9 +261,14 @@ impl SqliteStore {
                 ""
             };
             let type_filter = if unique_types.is_empty() {
-                ""
+                String::new()
+            } else if use_in_filter {
+                let marks = std::iter::repeat_n("?", unique_types.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("AND event_type IN ({marks})")
             } else {
-                "AND event_type = ?"
+                "AND event_type = ?".to_owned()
             };
             format!(
                 "SELECT {EVENT_COLS} FROM events \
@@ -248,39 +277,81 @@ impl SqliteStore {
             )
         };
         let mut page = Vec::new();
+        let mut fetch_batch = opts.limit as usize;
         while start <= end && page.len() < opts.limit as usize {
             let remaining = opts.limit as usize - page.len();
-            let rows = if use_covering_union {
-                let mut query = sqlx::query_as::<_, EventRow>(&sql)
+            let batch_limit = fetch_batch.max(remaining).min(MAX_SKIP_SCAN_BATCH);
+            let raw_rows = if use_covering_union {
+                let mut query = sqlx::query(&sql)
                     .bind(session_id.unwrap_or_default())
                     .bind(start)
                     .bind(end)
-                    .bind(remaining as i64);
+                    .bind(batch_limit as i64);
                 for &ty in &unique_types {
                     query = query.bind(ty);
                 }
                 query.fetch_all(&self.pool).await.map_err(query_err)?
             } else {
-                let mut query = sqlx::query_as::<_, EventRow>(&sql).bind(start).bind(end);
+                let mut query = sqlx::query(&sql).bind(start).bind(end);
                 if let Some(id) = session_id {
                     query = query.bind(id);
                 }
-                if let Some(&ty) = unique_types.first() {
+                for &ty in &unique_types {
                     query = query.bind(ty);
                 }
                 query
-                    .bind(remaining as i64)
+                    .bind(batch_limit as i64)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(query_err)?
             };
-            let last = rows.last().map(|row| row.seq);
-            let exhausted = rows.len() < remaining;
-            page.extend(rows.into_iter().filter_map(EventRow::decode));
-            if exhausted {
+            let exhausted = raw_rows.len() < batch_limit;
+            let mut last_seq: Option<i64> = None;
+            let prev_len = page.len();
+            for row in raw_rows {
+                let seq = match row.try_get::<i64, _>("seq") {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::warn!("跳过 seq 列类型损坏的事件行：{err}");
+                        continue;
+                    }
+                };
+                last_seq = Some(seq);
+                let decoded = (|| {
+                    let ts: i64 = row.try_get("ts")?;
+                    let session_id: Option<String> = row.try_get("session_id")?;
+                    let payload_json: String = row.try_get("payload_json")?;
+                    Ok::<_, sqlx::Error>(EventRow {
+                        seq,
+                        ts,
+                        session_id,
+                        payload_json,
+                    })
+                })();
+                match decoded {
+                    Ok(event_row) => {
+                        if let Some(env) = event_row.decode() {
+                            page.push(env);
+                            if page.len() >= opts.limit as usize {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(seq, "跳过列类型损坏的事件行：{err}");
+                    }
+                }
+            }
+            if page.len() >= opts.limit as usize || exhausted {
                 break;
             }
-            match last {
+            // 整批均为退役/坏行时指数放大探测批，避免尾部退化为 O(N^2)（BUG-770）。
+            if page.len() == prev_len {
+                fetch_batch = (batch_limit * 2).min(MAX_SKIP_SCAN_BATCH);
+            } else {
+                fetch_batch = opts.limit as usize - page.len();
+            }
+            match last_seq {
                 Some(seq) if backwards => end = seq - 1,
                 Some(seq) if seq < end => start = seq + 1,
                 _ => break,
@@ -316,18 +387,26 @@ impl SqliteStore {
         {
             return Ok(Vec::new());
         }
-        let start = as_i64(start_seq.unwrap_or(0), "start_seq")?;
-        let end = codec::opt_i64(end_seq, "end_seq")?.unwrap_or(i64::MAX);
+        let Ok(start) = i64::try_from(start_seq.unwrap_or(0)) else {
+            return Ok(Vec::new());
+        };
+        let end = end_seq
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
+            .unwrap_or(i64::MAX);
         self.event_page(Some(session_id), start, end, opts).await
     }
 }
 
-/// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进。
+/// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进，
+/// 且不把最新回合的 `UserMessage`（含大图）从该回合头部截断丢弃（BUG-891）。
 pub(super) fn trim_history_bytes(
     dir: Option<&Path>,
     events: &mut Vec<EventEnvelope>,
     budget: usize,
 ) -> Result<bool, StoreError> {
+    let last_user_idx = events
+        .iter()
+        .rposition(|e| matches!(e.event, Event::UserMessage { .. }));
     let mut bytes = crate::util::CountingWriter(2); // 数组方括号
     for (idx, event) in events.iter().enumerate().rev() {
         let newest = idx + 1 == events.len();
@@ -347,7 +426,11 @@ pub(super) fn trim_history_bytes(
             });
         }
         if bytes.0 > budget {
-            let cut = idx + usize::from(!newest);
+            let cut = if Some(idx) == last_user_idx {
+                idx
+            } else {
+                idx + usize::from(!newest)
+            };
             events.drain(..cut);
             return Ok(cut > 0);
         }

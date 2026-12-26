@@ -521,3 +521,39 @@ async fn search_worker_bounds_flush_aborts_stuck_shutdown_and_resets_backfill_on
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn fts_handles_ext_b_nfd_japanese_voicing_and_zero_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    // BUG-075: CJK Ext-B character and macOS NFD Japanese dakuten / handakuten + middle dot.
+    assert_eq!(tokenize_for_fts("𠀀"), "𠀀");
+    assert_eq!(tokenize_for_fts("か\u{3099}き\u{3099}"), "が ぎ");
+    assert_eq!(
+        tokenize_for_fts("テスト・コート\u{3099}"),
+        "テ ス ト ・ コ ー ド"
+    );
+    assert_eq!(
+        build_fts_query("か\u{3099}は\u{309A}"),
+        Some("\"が ぱ\"".to_owned())
+    );
+
+    // BUG-362: search_sessions(limit=Some(0)) must return empty instead of silently widening to 1.
+    let store = SqliteStore::open_in_memory().await?;
+    store
+        .save_session(&sample_session("s1", "hello world", "", 1, false))
+        .await?;
+    let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    upsert_doc_tx(&mut tx, "s1", "meta", "hello world").await?;
+    tx.commit().await?;
+    assert!(
+        store
+            .search_sessions("hello", true, Some(0))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        store.search_sessions("hello", true, Some(1)).await?.len(),
+        1
+    );
+    Ok(())
+}

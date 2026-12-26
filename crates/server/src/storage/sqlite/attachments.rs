@@ -54,45 +54,40 @@ pub(super) struct BlobRefGuard {
 
 impl Drop for BlobRefGuard {
     fn drop(&mut self) {
-        let mut state = crate::util::lock_unpoisoned(&self.tracker.0);
-        state.commit_gen = state.commit_gen.wrapping_add(1);
-        if let Some(count) = state.in_flight.get_mut(&self.digest) {
-            if *count <= 1 {
-                state.in_flight.remove(&self.digest);
+        let mut s = crate::util::lock_unpoisoned(&self.tracker.0);
+        s.commit_gen = s.commit_gen.wrapping_add(1);
+        if let Some(c) = s.in_flight.get_mut(&self.digest) {
+            if *c <= 1 {
+                s.in_flight.remove(&self.digest);
             } else {
-                *count -= 1;
+                *c -= 1;
             }
         }
     }
 }
 
-/// 在同一把锁下校验 `in_flight == 0 && commit_gen == seen_gen` 及逐级非软链后再删除磁盘文件，
-/// 彻底封堵“查库—并发提交—释放守卫—删文件”TOCTOU 与软链删除风险。
 fn remove_blob_if_inactive(
     tracker: &BlobTracker,
-    attachments_dir: &Path,
+    dir: &Path,
     digest: &str,
     path: &Path,
     seen_gen: u64,
 ) -> Result<bool, std::io::Error> {
-    let state = crate::util::lock_unpoisoned(&tracker.0);
-    if state.commit_gen != seen_gen || state.in_flight.get(digest).copied().unwrap_or(0) > 0 {
+    let s = crate::util::lock_unpoisoned(&tracker.0);
+    if s.commit_gen != seen_gen || s.in_flight.get(digest).copied().unwrap_or(0) > 0 {
         return Ok(false);
     }
-    if verify_blob_file(attachments_dir, path)?.is_none() {
+    if verify_blob_file(dir, path)?.is_none() {
         return Ok(false);
     }
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-/// 本次新建的外置附件记录：`(blob_ref, 磁盘路径)`。
 pub(super) type CreatedBlob = (String, PathBuf);
-
-/// 事务前预编码好的持久化事件（含本次新建的附件路径及全部引用的在途守卫）。
 pub(super) struct PreparedEvent {
     pub(super) event: Event,
     pub(super) event_type: &'static str,
@@ -101,11 +96,8 @@ pub(super) struct PreparedEvent {
     pub(super) blob_guards: Vec<BlobRefGuard>,
 }
 
-fn is_hex_digest(hex_digest: &str) -> bool {
-    hex_digest.len() == 64
-        && hex_digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn is_hex_digest(d: &str) -> bool {
+    d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(super) fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
@@ -120,37 +112,43 @@ fn is_blob_ref(data_base64: &str) -> bool {
     data_base64.trim_start().starts_with(BLOB_REF_PREFIX)
 }
 
-fn verify_real_dir_or_missing(dir: &Path) -> std::io::Result<bool> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(true),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("附件目录为符号链接或非目录: {}", dir.display()),
-        )),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+fn strip_ascii_ws(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(raw.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
     }
 }
 
-/// 逐级使用 `symlink_metadata` 核实附件根目录、分桶目录与目标文件均非软链；
-/// 存在合法普通文件时返回 `Ok(Some(len))`，缺失返回 `Ok(None)`，遇软链或非法类型返回错误。
-fn verify_blob_file(attachments_dir: &Path, path: &Path) -> std::io::Result<Option<u64>> {
-    if !verify_real_dir_or_missing(attachments_dir)? {
+fn verify_real_dir_or_missing(dir: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("附件目录为软链或非目录: {}", dir.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn verify_blob_file(dir: &Path, path: &Path) -> std::io::Result<Option<u64>> {
+    if !verify_real_dir_or_missing(dir)? {
         return Ok(None);
     }
-    if let Some(bucket) = path.parent()
-        && !verify_real_dir_or_missing(bucket)?
+    if let Some(b) = path.parent()
+        && !verify_real_dir_or_missing(b)?
     {
         return Ok(None);
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(Some(meta.len())),
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => Ok(Some(m.len())),
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("附件路径为符号链接或非普通文件: {}", path.display()),
+            format!("附件路径为软链或非普通文件: {}", path.display()),
         )),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -245,10 +243,14 @@ fn externalize_slice(
                 "拒绝写入包含内部附件引用前缀的图片数据".into(),
             ));
         }
-        // 空串或非标准 base64（如单测合成短串）解码为空/失败时保留原样，不阻断写入。
-        let Ok(raw) = STANDARD.decode(img.data_base64.trim()) else {
+        let compact = strip_ascii_ws(&img.data_base64);
+        if compact.is_empty() {
             continue;
-        };
+        }
+        // 拒绝非法 Base64（BUG-915），并兼容折行 Base64 避免绕过外置写爆 SQLite（BUG-333）。
+        let raw = STANDARD
+            .decode(compact.as_ref())
+            .map_err(|_| StoreError::Codec("图片附件 Base64 编码无效".into()))?;
         if raw.is_empty() {
             continue;
         }
@@ -333,34 +335,27 @@ pub(super) async fn encode_for_storage(
     if let Some(dir) = dir
         && event_has_image(&event, |img| !img.data_base64.is_empty())
     {
-        let dir_bg = dir.to_owned();
-        let tracker_bg = tracker.clone();
+        let (dir_bg, tracker_bg) = (dir.to_owned(), tracker.clone());
         let res = tokio::task::spawn_blocking(move || {
             let mut slim = event.clone();
-            let (mut created_blobs, mut blob_guards) = (Vec::new(), Vec::new());
+            let (mut created, mut guards) = (Vec::new(), Vec::new());
             let changed = visit_event_images_mut(&mut slim, |imgs| {
-                externalize_slice(
-                    &tracker_bg,
-                    &dir_bg,
-                    imgs,
-                    &mut created_blobs,
-                    &mut blob_guards,
-                )
+                externalize_slice(&tracker_bg, &dir_bg, imgs, &mut created, &mut guards)
             });
             let target = match changed {
                 Ok(true) => &slim,
                 Ok(false) => &event,
-                Err(err) => return Err((err, created_blobs)),
+                Err(err) => return Err((err, created)),
             };
             match serde_json::to_string(target) {
                 Ok(payload) => Ok(PreparedEvent {
                     event,
                     event_type,
                     payload,
-                    created_blobs,
-                    blob_guards,
+                    created_blobs: created,
+                    blob_guards: guards,
                 }),
-                Err(err) => Err((codec_err(err), created_blobs)),
+                Err(err) => Err((codec_err(err), created)),
             }
         })
         .await
@@ -383,7 +378,7 @@ pub(super) async fn encode_for_storage(
     })
 }
 
-/// 走 `idx_events_blob_refs` 部分索引单次查询库内全部仍被引用的附件摘要集合。
+/// 走 `idx_events_blob_refs` 部分索引单次查询库内全部仍被引用的附件摘要集合（仅解析 `images[*].data_base64`）。
 async fn load_referenced_blob_digests(pool: &SqlitePool) -> Result<HashSet<String>, StoreError> {
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT payload_json FROM events \
@@ -395,12 +390,15 @@ async fn load_referenced_blob_digests(pool: &SqlitePool) -> Result<HashSet<Strin
     .map_err(query_err)?;
     let mut referenced = HashSet::new();
     for payload in &payloads {
-        for (idx, _) in payload.match_indices(BLOB_REF_PREFIX) {
-            if let Some(digest) = payload[idx + BLOB_REF_PREFIX.len()..].get(..64)
-                && is_hex_digest(digest)
-            {
-                referenced.insert(digest.to_owned());
-            }
+        // 仅从真实图片字段提取引用，避免正文中提及前缀永久钉死孤儿 Blob（BUG-920）。
+        if let Ok(event) = serde_json::from_str::<Event>(payload) {
+            for_each_event_image(&event, |img| {
+                if let Some(d) = img.data_base64.trim_start().strip_prefix(BLOB_REF_PREFIX)
+                    && is_hex_digest(d)
+                {
+                    referenced.insert(d.to_owned());
+                }
+            });
         }
     }
     Ok(referenced)
@@ -447,63 +445,71 @@ pub(super) async fn cleanup_unreferenced_blobs(
     .await;
 }
 
-type DiskBlobs = (Vec<(String, PathBuf)>, Vec<PathBuf>);
+type DiskBlobs = (Vec<(String, PathBuf)>, Vec<PathBuf>, Vec<PathBuf>);
 
 fn list_disk_blobs(root: &Path) -> Result<DiskBlobs, StoreError> {
     if !verify_real_dir_or_missing(root).map_err(fs_err)? {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let buckets = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         Err(err) => return Err(StoreError::Query(format!("读取附件目录失败：{err}"))),
     };
-    let (mut blobs, mut dirs) = (Vec::new(), Vec::new());
+    let mut blobs = Vec::new();
+    let mut tmps = Vec::new();
+    let mut dirs = Vec::new();
     for bucket in buckets.flatten() {
-        let bucket_path = bucket.path();
-        if !matches!(verify_real_dir_or_missing(&bucket_path), Ok(true)) {
+        let bp = bucket.path();
+        if !matches!(verify_real_dir_or_missing(&bp), Ok(true)) {
             continue;
         }
-        let Ok(files) = fs::read_dir(&bucket_path) else {
+        let Ok(files) = fs::read_dir(&bp) else {
             continue;
         };
-        dirs.push(bucket_path);
+        dirs.push(bp);
         for entry in files.flatten() {
-            let file_path = entry.path();
-            if matches!(
-                crate::fs_util::verify_regular_file_or_missing(&file_path),
+            let fp = entry.path();
+            if !matches!(
+                crate::fs_util::verify_regular_file_or_missing(&fp),
                 Ok(true)
-            ) && let Some(digest) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".bin"))
-                .filter(|d| is_hex_digest(d))
-            {
-                blobs.push((digest.to_owned(), file_path));
+            ) {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(d) = name.strip_suffix(".bin").filter(|d| is_hex_digest(d)) {
+                    blobs.push((d.to_owned(), fp));
+                } else if name.starts_with('.') && name.ends_with(".tmp") {
+                    tmps.push(fp);
+                }
             }
         }
     }
-    Ok((blobs, dirs))
+    Ok((blobs, tmps, dirs))
 }
 
-/// 扫描并删除磁盘中不再被任何已提交事件引用的孤儿附件（跳过软链），返回删除文件数。
-/// 先检查 `attachments/` 是否有 `.bin` 文件，空目录直接返回 `Ok(0)` 避免全表扫 `events`。
+/// 扫描并删除磁盘中不再被引用的孤儿 `.bin` 与遗留 `.*.tmp` 临时文件（跳过软链），返回删除文件数。
 pub(super) async fn prune_orphan_blobs(
     pool: &SqlitePool,
     tracker: &BlobTracker,
     attachments_dir: &Path,
 ) -> Result<usize, StoreError> {
     let root = attachments_dir.to_owned();
-    let (disk_blobs, bucket_dirs) = tokio::task::spawn_blocking(move || list_disk_blobs(&root))
-        .await
-        .map_err(|err| StoreError::Query(format!("检查附件目录失败：{err}")))??;
-    if disk_blobs.is_empty() {
+    let (disk_blobs, stale_tmps, bucket_dirs) =
+        tokio::task::spawn_blocking(move || list_disk_blobs(&root))
+            .await
+            .map_err(|err| StoreError::Query(format!("检查附件目录失败：{err}")))??;
+    if disk_blobs.is_empty() && stale_tmps.is_empty() {
         return Ok(0);
     }
     let seen_gen = tracker.commit_gen();
-    let referenced = load_referenced_blob_digests(pool).await?;
+    let referenced = if disk_blobs.is_empty() {
+        HashSet::new()
+    } else {
+        load_referenced_blob_digests(pool).await?
+    };
     let tracker_bg = tracker.clone();
     let root_bg = attachments_dir.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -516,6 +522,19 @@ pub(super) async fn prune_orphan_blobs(
                 Ok(true) => removed += 1,
                 Ok(false) => {}
                 Err(err) => warn!(path = %path.display(), "删除孤儿附件失败: {err}"),
+            }
+        }
+        // 仅在无在途写入且代际未变化时回收崩溃遗留的 `.*.tmp` 文件（BUG-338）。
+        if !stale_tmps.is_empty() {
+            let state = crate::util::lock_unpoisoned(&tracker_bg.0);
+            if state.commit_gen == seen_gen && state.in_flight.is_empty() {
+                for tmp in stale_tmps {
+                    if matches!(verify_blob_file(&root_bg, &tmp), Ok(Some(_)))
+                        && fs::remove_file(&tmp).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
             }
         }
         for dir in bucket_dirs {
