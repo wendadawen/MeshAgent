@@ -9,7 +9,9 @@ import type { Session } from "../src/state/types";
 import {
   HtmlDoubleBuffer,
   sanitizeExternalPreviewUrl,
+  sanitizeLocalPreviewHref,
 } from "../src/views/workspace/HtmlDoubleBuffer";
+import { openHtmlPreviewLocalLink } from "../src/state/linkRouter";
 import {
   ImageZoomView,
   MAX_IMAGE_ZOOM,
@@ -202,6 +204,79 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     expect(onOpenExternal).not.toHaveBeenCalled();
     fireEvent.click(view.getByRole("button", { name: "打开链接" }));
     expect(onOpenExternal).toHaveBeenCalledWith("https://mesh.dev/docs");
+  });
+
+  it("放行站内相对链接直达工作区文件，同时严拦协议、绝对路径与越界穿越", async () => {
+    expect(sanitizeLocalPreviewHref("架构图.html")).toBe("架构图.html");
+    expect(sanitizeLocalPreviewHref("../index.html#top")).toBe("../index.html#top");
+    expect(sanitizeLocalPreviewHref("javascript:alert(1)")).toBeNull();
+    expect(sanitizeLocalPreviewHref("file:///etc/passwd")).toBeNull();
+    expect(sanitizeLocalPreviewHref("/etc/passwd")).toBeNull();
+    expect(sanitizeLocalPreviewHref("//evil.com/a.html")).toBeNull();
+    expect(sanitizeLocalPreviewHref("~/.ssh/id_rsa")).toBeNull();
+
+    useMesh.setState({ fileOpenRequest: null });
+    expect(openHtmlPreviewLocalLink("s1", "架构图.html", "docs/计算核架构图.html")).toBe(true);
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("docs/架构图.html");
+
+    expect(
+      openHtmlPreviewLocalLink(
+        "s1",
+        "%E6%9E%B6%E6%9E%84%E5%9B%BE.html#sec",
+        "docs/计算核架构图.html",
+      ),
+    ).toBe(true);
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("docs/架构图.html");
+
+    // 越出工作区根目录或编码绝对路径一律拒绝
+    expect(openHtmlPreviewLocalLink("s1", "../../etc/passwd", "docs/计算核架构图.html")).toBe(
+      false,
+    );
+    expect(openHtmlPreviewLocalLink("s1", "%2fetc%2fpasswd", "docs/计算核架构图.html")).toBe(false);
+    expect(openHtmlPreviewLocalLink("s1", "../secret.txt", "/Users/demo/Desktop/a.html")).toBe(
+      false,
+    );
+    expect(openHtmlPreviewLocalLink("s1", "sibling.html", "/Users/demo/Desktop/a.html")).toBe(true);
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("/Users/demo/Desktop/sibling.html");
+
+    const onOpenLocal = vi.fn((href: string) =>
+      openHtmlPreviewLocalLink("s1", href, "docs/计算核架构图.html"),
+    );
+    const view = render(
+      <HtmlDoubleBuffer
+        title="docs/计算核架构图.html"
+        html="<!doctype html><a href='架构图.html'>整片架构图</a>"
+        onOpenExternal={vi.fn()}
+        onCopyLink={vi.fn()}
+        onOpenLocal={onOpenLocal}
+      />,
+    );
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWin = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(frame, "contentWindow", { value: frameWin, configurable: true });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: frameWin,
+          data: { type: "mesh-preview-local-link", href: "架构图.html" },
+        }),
+      );
+    });
+    expect(onOpenLocal).toHaveBeenCalledWith("架构图.html");
+    expect(view.queryByText(/已阻止不安全链接/)).toBeNull();
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("docs/架构图.html");
+
+    // 伪造越界相对链接仍弹出阻止提示
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: frameWin,
+          data: { type: "mesh-preview-local-link", href: "../../etc/passwd" },
+        }),
+      );
+    });
+    expect(view.getByText(/已阻止不安全链接/)).toBeTruthy();
   });
 });
 

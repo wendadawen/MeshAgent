@@ -131,7 +131,9 @@ fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch(
     }
 
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-external-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-local-link"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-blocked-link"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("e.isTrusted"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("composedPath"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("xlink:href"));

@@ -12,6 +12,7 @@ import {
   canOpenDownloadOnClient,
   handleMarkdownLink,
   isAbsoluteFilePath,
+  openHtmlPreviewLocalLink,
 } from "../../state/linkRouter";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent } from "../../state/types";
@@ -243,6 +244,11 @@ export function FilePreviewPane(props: {
     openExternalUrl(url);
   }, []);
 
+  const handleOpenPreviewLocal = useCallback(
+    (href: string) => openHtmlPreviewLocalLink(sessionId, href, file.path),
+    [sessionId, file.path],
+  );
+
   return (
     <div
       ref={rootRef}
@@ -387,6 +393,7 @@ export function FilePreviewPane(props: {
             html={file.content}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
+            onOpenLocal={handleOpenPreviewLocal}
           />
         )
       ) : isMarkdown && viewMode === "preview" ? (

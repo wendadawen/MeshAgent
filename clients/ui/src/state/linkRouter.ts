@@ -244,6 +244,44 @@ export function resolveWorkspaceImageRef(src: string, baseFilePath?: string): st
     : resolveDecodedRelativePath(path, baseFilePath);
 }
 
+/** 解析并打开 HTML 沙箱预览内的安全相对本地链接（严禁协议、绝对路径、协议相对路径与越界穿越）。 */
+export function openHtmlPreviewLocalLink(
+  sessionId: string,
+  rawHref: string,
+  baseFilePath: string,
+): boolean {
+  const href = rawHref.trim();
+  if (
+    !href ||
+    CONTROL_CHAR_RE.test(href) ||
+    href.startsWith("#") ||
+    /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[/\\~])/.test(href)
+  ) {
+    return false;
+  }
+  const stripped = href.split(/[?#]/)[0] ?? "";
+  if (!stripped) return false;
+  const decoded = safeDecode(stripped);
+  if (!decoded) return false;
+  const normalized = decoded.replace(/\\/g, "/").trim();
+  if (
+    !normalized ||
+    normalized.startsWith("//") ||
+    isAbsoluteFilePath(normalized) ||
+    /^[a-zA-Z]:/.test(normalized)
+  ) {
+    return false;
+  }
+  // 项目外单文件预览仅放行同目录及子目录相对跳转，禁止经 `..` 漫游宿主机任意上级目录。
+  if (isAbsoluteFilePath(baseFilePath) && !normalizeRelativePath(normalized.split("/"))) {
+    return false;
+  }
+  const resolved = resolveDecodedRelativePath(normalized, baseFilePath);
+  if (!resolved) return false;
+  openWorkspaceFile(sessionId, resolved);
+  return true;
+}
+
 function parseFileTarget(rawHref: string): {
   path: string;
   line?: number;

@@ -33,7 +33,7 @@ const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 /// 注入到 `meshpreview://` 沙箱 HTML 文档内的轻量桥接脚本：
 /// - 同步主应用深浅色 `data-theme` 与 `color-scheme`（零特异性 `:where(...)` 不覆盖文档自有背景）
 /// - 上报并恢复滚动位置，配合宿主双缓冲零白屏热重载
-/// - 白名单拦截 `click` 与中键 `auxclick` 导航（仅放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；其余全部含 `//`、`<area>`、SVG `xlink:href` 彻底阻断）
+/// - 白名单拦截 `click` 与中键 `auxclick` 导航（放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；受信任点击下的站内相对链接交宿主校验后跳转；其余协议/绝对路径/脚本伪造点击与 `window.open` 全部阻断）
 /// - 以不可写不可配置的 `Object.defineProperty` 锁定 `window.open`
 /// - 说明：预览 iframe 运行于 `sandbox="allow-scripts"` 不透明源，无法指定精确 `targetOrigin`，
 ///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors` 仅放行本应用 Tauri 宿主源，外泄面仅限于本应用宿主窗口。
@@ -42,6 +42,7 @@ const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,
     r##"var p=window.parent,raf=0,lastX=-1,lastY=-1;"##,
     r##"var EXT=/^https?:\/\//i;"##,
+    r##"var BAD_LOCAL=/^(?:[a-z][a-z0-9+.-]*:|[/\\~])/i;"##,
     r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f]/g,"").trim();}"##,
     r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;if(!d)return;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
     r##"function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}"##,
@@ -54,7 +55,7 @@ const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
     r##"function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}"##,
     r##"function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}"##,
     r##"function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}"##,
-    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
+    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(raw.charAt(0)==="#")return;if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
     r##"window.addEventListener("click",interceptNav,true);"##,
     r##"window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);"##,
     r##"var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,

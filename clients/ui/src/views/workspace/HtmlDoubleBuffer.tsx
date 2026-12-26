@@ -57,6 +57,21 @@ export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
   }
 }
 
+/** 仅放行无协议、非绝对路径、非控制字符且长度受限的相对本地链接候选，最终边界由宿主路径路由复核。 */
+export function sanitizeLocalPreviewHref(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(CONTROL_CHAR_RE, "").trim();
+  if (
+    !cleaned ||
+    cleaned.length > MAX_PREVIEW_HREF_LEN ||
+    cleaned.startsWith("#") ||
+    /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[/\\~])/.test(cleaned)
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
 function clampBlockedHref(raw: unknown): string {
   const cleaned = String(raw ?? "")
     .replace(CONTROL_CHAR_RE, "")
@@ -79,8 +94,9 @@ export function HtmlDoubleBuffer(props: {
   html: string;
   onOpenExternal: (url: string) => void;
   onCopyLink: (url: string) => void;
+  onOpenLocal?: (href: string) => boolean;
 }) {
-  const { title, html, onOpenExternal, onCopyLink } = props;
+  const { title, html, onOpenExternal, onCopyLink, onOpenLocal } = props;
   const [slots, setSlots] = useState<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const [activeIdx, setActiveIdx] = useState<0 | 1>(0);
   const [linkPrompt, setLinkPrompt] = useState<LinkPrompt | null>(null);
@@ -98,6 +114,8 @@ export function HtmlDoubleBuffer(props: {
   const theme = useDocumentTheme();
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const onOpenLocalRef = useRef(onOpenLocal);
+  onOpenLocalRef.current = onOpenLocal;
 
   const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
     slotsRef.current = next;
@@ -331,6 +349,16 @@ export function HtmlDoubleBuffer(props: {
         const safeUrl = sanitizeExternalPreviewUrl(data.href);
         if (safeUrl) {
           setLinkPrompt({ kind: "external", url: safeUrl });
+        } else {
+          setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
+        }
+        return;
+      }
+
+      if (type === "mesh-preview-local-link") {
+        const safeHref = sanitizeLocalPreviewHref(data.href);
+        if (safeHref && onOpenLocalRef.current?.(safeHref)) {
+          setLinkPrompt(null);
         } else {
           setLinkPrompt({ kind: "blocked", url: clampBlockedHref(data.href) });
         }
