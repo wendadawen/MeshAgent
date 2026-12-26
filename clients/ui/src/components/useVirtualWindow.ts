@@ -43,48 +43,65 @@ export function useVirtualWindow({
   spacerCssVar,
   resetKey,
 }: UseVirtualWindowOptions) {
-  const virtualized = count > threshold;
-  const useOffsets = Boolean(offsets && offsets.length === count + 1);
+  const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  const safeThreshold = Number.isFinite(threshold) && threshold >= 0 ? Math.floor(threshold) : 0;
+  const safeOverscan = Number.isFinite(overscan) && overscan >= 0 ? Math.floor(overscan) : 0;
+  const useOffsets = Boolean(offsets && offsets.length === safeCount + 1);
+  const validRowHeight = Number.isFinite(rowHeight) && rowHeight > 0;
+  const virtualized = safeCount > safeThreshold && (useOffsets || validRowHeight);
+  const defaultEnd = Math.min(safeCount - 1, Math.max(0, safeThreshold - 1));
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
   const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
   const resolveRef = useRef(resolveScroller);
   resolveRef.current = resolveScroller;
   const [win, setWin] = useState({
     start: 0,
-    end: Math.min(count - 1, threshold - 1),
+    end: defaultEnd,
   });
 
   useEffect(() => {
-    if (!virtualized) return;
+    if (!virtualized) {
+      setWin((prev) =>
+        prev.start === 0 && prev.end === defaultEnd ? prev : { start: 0, end: defaultEnd },
+      );
+      return;
+    }
     const scroller = resolveRef.current();
-    if (!scroller) return;
+    if (!scroller) {
+      setWin((prev) => (prev.end < 0 ? { start: 0, end: defaultEnd } : prev));
+      return;
+    }
     let raf: number | null = null;
     const update = () => {
       const vh = scroller.clientHeight;
-      if (vh <= 0) {
-        setWin((prev) => {
-          const end = Math.min(count - 1, threshold - 1);
-          return prev.start === 0 && prev.end === end ? prev : { start: 0, end };
-        });
+      if (!Number.isFinite(vh) || vh <= 0) {
+        setWin((prev) =>
+          prev.start === 0 && prev.end === defaultEnd ? prev : { start: 0, end: defaultEnd },
+        );
         return;
       }
       const anchor = anchorRef?.current;
-      const relTop =
+      const rawRelTop =
         anchor && scroller !== anchor
           ? Math.max(0, scroller.getBoundingClientRect().top - anchor.getBoundingClientRect().top)
           : Math.max(0, scroller.scrollTop);
+      const relTop = Number.isFinite(rawRelTop) ? rawRelTop : 0;
       let start: number;
       let end: number;
       if (useOffsets && offsets) {
-        const first = findIndexByOffset(offsets, count, relTop);
-        const last = findIndexByOffset(offsets, count, relTop + vh);
-        start = Math.max(0, first - overscan);
-        end = Math.min(count - 1, last + overscan);
+        const totalHeight = Math.max(0, offsets[safeCount] ?? 0);
+        const clampedRelTop = Math.min(relTop, Math.max(0, totalHeight - vh));
+        const first = findIndexByOffset(offsets, safeCount, clampedRelTop);
+        const last = findIndexByOffset(offsets, safeCount, clampedRelTop + vh);
+        start = Math.max(0, first - safeOverscan);
+        end = Math.min(safeCount - 1, last + safeOverscan);
       } else {
-        const first = Math.floor(relTop / rowHeight);
+        const totalHeight = safeCount * rowHeight;
+        const clampedRelTop = Math.min(relTop, Math.max(0, totalHeight - vh));
+        const first = Math.min(safeCount - 1, Math.max(0, Math.floor(clampedRelTop / rowHeight)));
         const visible = Math.ceil(vh / rowHeight);
-        start = Math.max(0, first - overscan);
-        end = Math.min(count - 1, first + visible + overscan);
+        start = Math.max(0, first - safeOverscan);
+        end = Math.min(safeCount - 1, first + visible + safeOverscan);
       }
       setWin((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
     };
@@ -111,38 +128,40 @@ export function useVirtualWindow({
     };
   }, [
     virtualized,
-    count,
+    safeCount,
     rowHeight,
     offsets,
     useOffsets,
-    threshold,
-    overscan,
+    safeOverscan,
+    defaultEnd,
     anchorRef,
     resetKey,
   ]);
 
-  const start = virtualized ? Math.min(win.start, Math.max(0, count - 1)) : 0;
-  const end = virtualized ? Math.min(Math.max(start, win.end), count - 1) : count - 1;
+  const rawStart = win.end < 0 ? 0 : win.start;
+  const rawEnd = win.end < 0 ? defaultEnd : win.end;
+  const start = virtualized ? Math.min(Math.max(0, rawStart), Math.max(0, safeCount - 1)) : 0;
+  const end = virtualized ? Math.min(Math.max(start, rawEnd), safeCount - 1) : safeCount - 1;
   const topPx = virtualized
     ? useOffsets && offsets
-      ? (offsets[start] ?? 0)
+      ? Math.max(0, offsets[start] ?? 0)
       : start * rowHeight
     : 0;
   const bottomPx = virtualized
     ? useOffsets && offsets
-      ? Math.max(0, (offsets[count] ?? 0) - (offsets[end + 1] ?? 0))
-      : Math.max(0, (count - 1 - end) * rowHeight)
+      ? Math.max(0, (offsets[safeCount] ?? 0) - (offsets[end + 1] ?? 0))
+      : Math.max(0, (safeCount - 1 - end) * rowHeight)
     : 0;
 
   useLayoutEffect(() => {
-    if (!virtualized) return;
     const apply = (el: HTMLDivElement | null, px: number) => {
       if (!el) return;
-      if (spacerCssVar) el.style.setProperty(spacerCssVar, `${px}px`);
-      else el.style.height = `${px}px`;
+      const safePx = Number.isFinite(px) && px > 0 ? px : 0;
+      if (spacerCssVar) el.style.setProperty(spacerCssVar, `${safePx}px`);
+      else el.style.height = `${safePx}px`;
     };
-    apply(topSpacerRef.current, topPx);
-    apply(bottomSpacerRef.current, bottomPx);
+    apply(topSpacerRef.current, virtualized ? topPx : 0);
+    apply(bottomSpacerRef.current, virtualized ? bottomPx : 0);
   }, [virtualized, topPx, bottomPx, spacerCssVar]);
 
   return { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef };

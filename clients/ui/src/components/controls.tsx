@@ -1,6 +1,6 @@
 // 基础控件：按钮、图标按钮、开关、分段选择、下拉选择、输入框、标签、状态点、进度条。
 
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
+import { useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import styles from "./controls.module.css";
 
@@ -63,17 +63,45 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   disabled?: boolean;
 }) {
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  btnRefs.current.length = props.options.length;
+  const checkedIdx = props.options.findIndex(([v]) => v === props.value);
+  const tabbableIdx = checkedIdx >= 0 ? checkedIdx : 0;
+
   return (
     <div className={styles.seg} role="radiogroup">
-      {props.options.map(([value, label]) => (
+      {props.options.map(([value, label], idx) => (
         <button
           key={value}
+          ref={(el) => {
+            btnRefs.current[idx] = el;
+          }}
           type="button"
           role="radio"
           disabled={props.disabled}
+          tabIndex={idx === tabbableIdx ? 0 : -1}
           aria-checked={value === props.value}
           className={cx(styles.segBtn, value === props.value && styles.segOn)}
           onClick={() => props.onChange(value)}
+          onKeyDown={(e) => {
+            if (props.disabled || props.options.length === 0) return;
+            let nextIdx: number | null = null;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+              nextIdx = (idx + 1) % props.options.length;
+            } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              nextIdx = (idx - 1 + props.options.length) % props.options.length;
+            } else if (e.key === "Home") {
+              nextIdx = 0;
+            } else if (e.key === "End") {
+              nextIdx = props.options.length - 1;
+            }
+            if (nextIdx === null) return;
+            e.preventDefault();
+            const nextOpt = props.options[nextIdx];
+            if (!nextOpt) return;
+            btnRefs.current[nextIdx]?.focus({ preventScroll: true });
+            if (nextOpt[0] !== props.value) props.onChange(nextOpt[0]);
+          }}
         >
           {label}
         </button>
@@ -145,7 +173,7 @@ export function ProgressBar(props: {
   errAt?: number;
   tone?: "used" | "remaining";
 }) {
-  const pct = Math.max(0, Math.min(100, props.percent));
+  const pct = Number.isFinite(props.percent) ? Math.max(0, Math.min(100, props.percent)) : 0;
   const errAt = props.errAt ?? 5;
   const fillClass =
     props.tone === "remaining"

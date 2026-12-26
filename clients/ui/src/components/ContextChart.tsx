@@ -28,10 +28,26 @@ const RESET_LABEL: Record<ContextResetKind, string> = {
   switch: "线程切换",
 };
 
+function safePositiveFinite(n: number): number {
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
-  return String(Math.round(n));
+  if (!Number.isFinite(n)) return "0";
+  const safe = Math.max(0, n);
+  if (safe >= 999_500) {
+    const m = safe / 1_000_000;
+    return `${m >= 10 ? Math.round(m) : m.toFixed(1)}M`;
+  }
+  if (safe >= 1000) {
+    const k = safe / 1000;
+    if (k >= 100) {
+      const rounded = Math.round(k);
+      return rounded >= 1000 ? "1.0M" : `${rounded}k`;
+    }
+    return `${k.toFixed(1)}k`;
+  }
+  return String(Math.round(safe));
 }
 
 function isMeasured(point: ContextSample): boolean {
@@ -65,61 +81,91 @@ export const ContextChart = memo(function ContextChart({
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   if (points.length === 0) return null;
 
-  const effectiveLimit = limit > 0 ? limit : (points[points.length - 1]?.limit ?? 0);
+  const maxPointUsed = points.reduce(
+    (acc, pt) => (isMeasured(pt) ? Math.max(acc, safePositiveFinite(pt.used)) : acc),
+    0,
+  );
+  const effectivePeak = Math.max(safePositiveFinite(peak), maxPointUsed);
+  const safeCompactions = Number.isFinite(compactions) && compactions > 0 ? compactions : 0;
+  const lastPointLimit = safePositiveFinite(points[points.length - 1]?.limit ?? 0);
+  const effectiveLimit =
+    safePositiveFinite(limit) ||
+    lastPointLimit ||
+    points.reduce((acc, pt) => Math.max(acc, safePositiveFinite(pt.limit)), 0);
+  const safeThreshold = autoCompactThreshold != null ? safePositiveFinite(autoCompactThreshold) : 0;
   const validThreshold =
-    autoCompactThreshold != null &&
-    autoCompactThreshold > 0 &&
-    effectiveLimit > 0 &&
-    autoCompactThreshold < effectiveLimit
-      ? autoCompactThreshold
+    safeThreshold > 0 && effectiveLimit > 0 && safeThreshold < effectiveLimit
+      ? safeThreshold
       : null;
   // 仅在曲线已逼近红线（≥ 55%）时抬高纵轴囊括红线，防止小会话曲线被压成贴底直线。
   const rawScale =
-    validThreshold !== null && peak >= validThreshold * 0.55
-      ? Math.max(peak, validThreshold * 1.05, 1000)
-      : Math.max(peak, 1000);
-  const step = 10 ** (Math.floor(Math.log10(rawScale)) - 1);
-  const yMax = Math.ceil(rawScale / step) * step;
+    validThreshold !== null && effectivePeak >= validThreshold * 0.55
+      ? Math.max(effectivePeak, validThreshold * 1.05, 1000)
+      : Math.max(effectivePeak, 1000);
+  const safeRawScale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1000;
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(safeRawScale)) - 1);
+  const candidateYMax = Math.ceil(safeRawScale / step) * step;
+  const yMax = Number.isFinite(candidateYMax) && candidateYMax > 0 ? candidateYMax : safeRawScale;
   const thresholdY =
     validThreshold !== null && validThreshold <= yMax
-      ? PAD_T + (1 - Math.min(1, validThreshold / yMax)) * (BASELINE_Y - PAD_T)
+      ? PAD_T + (1 - Math.max(0, Math.min(1, validThreshold / yMax))) * (BASELINE_Y - PAD_T)
       : null;
   const start = points[0]!.ts;
   const end = points[points.length - 1]!.ts;
   const span = Math.max(1, points.length - 1);
   // 按采样顺序均匀展开横轴，避免跨天休眠空窗挤扁近期活跃波动；悬停仍显示真实时间。
-  const coords = points.map((pt, idx): Point => ({
-    x: PAD_L + (points.length === 1 ? 0.5 : idx / span) * PLOT_W,
-    y: PAD_T + (1 - Math.min(1, pt.used / yMax)) * (BASELINE_Y - PAD_T),
-    pt,
-    measured: isMeasured(pt),
-  }));
+  const coords = points.map((pt, idx): Point => {
+    const usedRatio = Math.max(0, Math.min(1, safePositiveFinite(pt.used) / yMax));
+    return {
+      x: PAD_L + (points.length === 1 ? 0.5 : idx / span) * PLOT_W,
+      y: PAD_T + (1 - usedRatio) * (BASELINE_Y - PAD_T),
+      pt,
+      measured: isMeasured(pt),
+    };
+  });
   const found = coords.findIndex((point) => point.pt.seq === selectedSeq);
   const activeIdx = found >= 0 ? found : coords.length - 1;
   const active = coords[activeIdx]!;
   const activePt = active.pt;
+  const activePointLimit = safePositiveFinite(activePt.limit) || effectiveLimit;
   const activePct =
-    active.measured && activePt.limit > 0
-      ? Math.round((activePt.used / activePt.limit) * 100)
+    active.measured && activePointLimit > 0
+      ? Math.round((safePositiveFinite(activePt.used) / activePointLimit) * 100)
       : null;
-  const date = new Date(activePt.ts);
-  const time = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-  const multiDay = new Date(start).toDateString() !== new Date(end).toDateString();
-  const shownTime = multiDay ? `${date.getMonth() + 1}/${date.getDate()} ${time}` : time;
+  const date = Number.isFinite(activePt.ts) ? new Date(activePt.ts) : null;
+  const validDate = date && Number.isFinite(date.getTime()) ? date : null;
+  const startDate = Number.isFinite(start) ? new Date(start) : null;
+  const endDate = Number.isFinite(end) ? new Date(end) : null;
+  const validRange = Boolean(
+    startDate &&
+    endDate &&
+    Number.isFinite(startDate.getTime()) &&
+    Number.isFinite(endDate.getTime()),
+  );
+  const shownTime = validDate
+    ? (() => {
+        const time = validDate.toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        const multiDay = validRange ? startDate!.toDateString() !== endDate!.toDateString() : false;
+        return multiDay ? `${validDate.getMonth() + 1}/${validDate.getDate()} ${time}` : time;
+      })()
+    : "—";
 
   return (
     <div className={styles.wrap} onMouseLeave={() => setSelectedSeq(null)}>
       <div className={styles.head}>
         <span className={styles.title}>上下文变化</span>
         <span className={styles.stats}>
-          {peak > 0 ? <span>峰值 {formatCompactTokens(peak)}</span> : null}
-          {compactions > 0 ? (
-            <span className={styles.compactBadge}>压缩 {compactions} 次</span>
+          {effectivePeak > 0 ? <span>峰值 {formatCompactTokens(effectivePeak)}</span> : null}
+          {safeCompactions > 0 ? (
+            <span className={styles.compactBadge}>压缩 {safeCompactions} 次</span>
           ) : null}
         </span>
       </div>
 
-      {validThreshold !== null || peak > 0 ? (
+      {validThreshold !== null || effectivePeak > 0 ? (
         <div className={styles.meta}>
           {validThreshold !== null ? (
             <span className={thresholdY !== null ? styles.thresholdLegend : styles.thresholdHint}>
@@ -129,7 +175,7 @@ export const ContextChart = memo(function ContextChart({
               压缩 {formatCompactTokens(validThreshold)}
             </span>
           ) : null}
-          {peak > 0 ? (
+          {effectivePeak > 0 ? (
             <span
               className={styles.yMaxLabel}
               title={`纵轴刻度上限 ${formatCompactTokens(yMax)} tokens`}

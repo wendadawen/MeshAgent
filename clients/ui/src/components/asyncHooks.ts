@@ -54,6 +54,7 @@ export function useSubmitLock(onError?: (err: unknown) => void) {
       busyRef.current = true;
       setBusy(true);
       const report = (err: unknown) => {
+        if (!mountedRef.current) return;
         if (onErrorRef.current) onErrorRef.current(err);
         else console.error(err);
       };
@@ -113,6 +114,7 @@ export function useKeyedLock(onError?: (err: unknown) => void) {
         if (mountedRef.current) setBusyKeys(new Set(busyRef.current));
       };
       const report = (err: unknown) => {
+        if (!mountedRef.current || genRef.current !== gen) return;
         if (onErrorRef.current) onErrorRef.current(err);
         else console.error(err);
       };
