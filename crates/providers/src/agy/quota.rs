@@ -7,9 +7,10 @@ use serde_json::Value;
 
 use crate::agy::epoch_cache::{CacheAction, EpochTtlCache};
 use crate::agy::find_agy_bin;
+use crate::json_util::find_json_object;
 use crate::process::run_short;
 use crate::quota::{
-    FIVE_HOUR_MINS, SEVEN_DAY_MINS, fraction_to_remaining, logged_out_quota, now_epoch_ms,
+    FIVE_HOUR_MINS, SEVEN_DAY_MINS, fraction_to_remaining_opt, logged_out_quota, now_epoch_ms,
     parse_reset_timestamp, quota_bucket, slugify, transient_quota_failure,
 };
 use crate::traits::ProviderQuotaSnapshot;
@@ -102,26 +103,26 @@ async fn fetch_agy_quota() -> ProviderQuotaSnapshot {
 
 fn extract_agy_json_value(cleaned: &str) -> Option<Value> {
     let trimmed = cleaned.trim();
+    let is_usage_payload = |val: &Value| {
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+        status.eq_ignore_ascii_case("UNAUTHENTICATED")
+            || (status.eq_ignore_ascii_case("SUCCESS")
+                && val
+                    .pointer("/command/data/groups")
+                    .is_some_and(Value::is_array))
+    };
     if let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && val.is_object()
+        && is_usage_payload(&val)
     {
         return Some(val);
     }
-    let mut fallback = None;
-    for (idx, _) in trimmed.match_indices('{') {
-        let mut stream = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
-        if let Some(Ok(val)) = stream.next()
-            && val.is_object()
-        {
-            if val.get("status").is_some() {
-                return Some(val);
-            }
-            if fallback.is_none() {
-                fallback = Some(val);
-            }
-        }
+    // 使用 O(N) 单遍括号匹配提取真正的 usage 载荷，跳过前置 banner（如 `{"status":"ok"}`），
+    // 同时杜绝重复 `{` 触发 O(N²) CPU DoS。
+    if let Some(found) = find_json_object(trimmed, is_usage_payload) {
+        return Some(found);
     }
-    fallback
+    find_json_object(trimmed, |val| val.get("status").is_some())
 }
 
 pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
@@ -138,6 +139,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
         .pointer("/command/data/groups")
         .and_then(Value::as_array)?;
     let mut buckets = Vec::new();
+    let mut id_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for group in groups {
         let raw_group = group.get("name").and_then(Value::as_str).unwrap_or("");
         let (scope, group_name) = normalize_group(raw_group);
@@ -149,10 +151,17 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                 item.get("window").and_then(Value::as_str),
                 item.get("name").and_then(Value::as_str),
             );
-            let bucket_id = if scope == "global" {
+            let base_id = if scope == "global" {
                 window_key.to_owned()
             } else {
                 format!("{scope}_{window_key}")
+            };
+            let count = id_counts.entry(base_id.clone()).or_insert(0);
+            *count += 1;
+            let bucket_id = if *count == 1 {
+                base_id
+            } else {
+                format!("{base_id}_{count}")
             };
             let label = if group_name.is_empty() {
                 window_label.to_owned()
@@ -169,7 +178,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                 item.get("remaining_fraction")
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                    .map(fraction_to_remaining)
+                    .and_then(fraction_to_remaining_opt)
             };
             // 未触碰过的额度桶会上报 Unix Epoch（<= 0），由公共解析器过滤避免前端显示 1970 年重置时间。
             let resets_at = parse_reset_timestamp(item.get("reset_time"));
@@ -184,6 +193,10 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                 detail,
             ));
         }
+    }
+    // 空 groups / 空 buckets 视作瞬态异常，防止空快照覆盖抹除注册表有效额度缓存。
+    if buckets.is_empty() {
+        return None;
     }
     Some(ProviderQuotaSnapshot {
         logged_in: true,
@@ -218,22 +231,39 @@ fn normalize_group(raw: &str) -> (String, String) {
     }
 }
 
+fn contains_token_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + nbytes.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 fn normalize_window(
     window: Option<&str>,
     name: Option<&str>,
 ) -> (&'static str, Option<u64>, &'static str) {
-    match window.unwrap_or("").to_ascii_lowercase().as_str() {
+    match window.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "5h" => ("5h", Some(FIVE_HOUR_MINS), "5 小时"),
         "weekly" | "7d" => ("7d", Some(SEVEN_DAY_MINS), "7 天"),
         _ => {
-            let n = name.unwrap_or("").to_ascii_lowercase();
-            // 先匹配周窗，避免 "GPT-5 Weekly" 被裸数字 "5" 误归为 5 小时。
-            if n.contains("week") || n.contains("7d") {
+            let n = name.unwrap_or("").trim().to_ascii_lowercase();
+            // 先匹配周窗并要求词边界，避免 "GPT-5 Weekly" 或 "15h quota" 误归为 5 小时。
+            if n.contains("week") || contains_token_word(&n, "7d") {
                 ("7d", Some(SEVEN_DAY_MINS), "7 天")
             } else if n.contains("five")
-                || n.contains("5h")
-                || n.contains("5 hour")
-                || n.contains("5-hour")
+                || contains_token_word(&n, "5h")
+                || contains_token_word(&n, "5 hour")
+                || contains_token_word(&n, "5-hour")
             {
                 ("5h", Some(FIVE_HOUR_MINS), "5 小时")
             } else {
@@ -523,5 +553,33 @@ mod tests {
         assert_eq!(snap.buckets[0].remaining_percent, None);
         assert_eq!(snap.buckets[1].window_duration_mins, Some(FIVE_HOUR_MINS));
         assert_eq!(snap.buckets[1].remaining_percent, Some(40));
+    }
+
+    #[test]
+    fn v50_629_647_104_105_650_106_agy_quota_guards() {
+        // V50-629: 200 KiB 恶意未闭合 { 载荷 O(N) 快速返回 None。
+        let payload = "{\"a\":".repeat(40_000);
+        let t0 = Instant::now();
+        assert!(parse_agy_usage_json(&payload).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // V50-647: 空 groups 返回 None 触发 transient_failure 保旧。
+        assert!(
+            parse_agy_usage_json(r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#)
+                .is_none()
+        );
+
+        // V50-104: 跳过前置 {"status":"ok"} banner 提取真实 usage 载荷。
+        let with_banner = r#"{"status":"ok","msg":"boot"}
+{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":" 5h ","remaining_fraction":0.5},{"window":"5h","remaining_fraction":0.6},{"name":"15h quota","remaining_fraction":0.7}]}]}}}"#;
+        let snap = parse_agy_usage_json(with_banner).expect("skip banner");
+        assert_eq!(snap.buckets.len(), 3);
+        // V50-106 + V50-105: " 5h " trim 并去重为 gemini_5h / gemini_5h_2。
+        assert_eq!(snap.buckets[0].id.as_deref(), Some("gemini_5h"));
+        assert_eq!(snap.buckets[0].window_duration_mins, Some(FIVE_HOUR_MINS));
+        assert_eq!(snap.buckets[1].id.as_deref(), Some("gemini_5h_2"));
+        // V50-650: "15h quota" 不误判为 5h。
+        assert_eq!(snap.buckets[2].window_duration_mins, None);
+        assert_eq!(snap.buckets[2].id.as_deref(), Some("gemini_window"));
     }
 }
