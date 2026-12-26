@@ -54,7 +54,7 @@ export function getCompactNoteTurnId(entry: Entry): string | undefined {
 export function finalizeEntry(turn: TurnEntry): Entry {
   if (turn.state === "live") return turn;
   const hasMeaningfulParts = turn.parts.some(
-    (p) => (p.kind !== "text" && p.kind !== "think") || p.text.length > 0,
+    (p) => (p.kind !== "text" && p.kind !== "think") || p.text.trim().length > 0,
   );
   if (turn.compactFrom !== null && turn.state === "done" && !hasMeaningfulParts) {
     const after = turn.measuredContext;
@@ -251,11 +251,14 @@ export function prependOlderPage(
       first.compactTo !== undefined &&
       old.context !== null
     ) {
-      old.entries.push({
+      const stitched: Entry = {
         ...first,
         text: compactText(old.context, first.compactTo),
         compactTo: undefined,
-      });
+      };
+      const origTurnId = compactNoteTurnIds.get(first);
+      if (origTurnId) compactNoteTurnIds.set(stitched, origTurnId);
+      old.entries.push(stitched);
       currentTail = current.entries.slice(1);
     } else if (
       firstRealIdx === 0 &&

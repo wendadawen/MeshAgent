@@ -11,6 +11,7 @@ import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
 import {
   clearAllPendingSends,
+  computePendingImageDigest,
   consumePendingSend,
   hasPendingSends,
   onPendingSendRemoved,
@@ -225,8 +226,17 @@ export function toast(
   tone: ToastTone = "info",
   action?: Toast["action"],
 ) {
+  const cleanDetail = detail.trim() ? detail : "";
+  if (!action) {
+    const existing = useMesh
+      .getState()
+      .toasts.find(
+        (t) => !t.action && t.text === text && t.detail === cleanDetail && t.tone === tone,
+      );
+    if (existing) return existing.id;
+  }
   const id = (toastSeq += 1);
-  const item = { id, text, icon, tone, detail, action };
+  const item = { id, text, icon, tone, detail: cleanDetail, action };
   useMesh.setState((s) => {
     const next = appendCappedToast(s.toasts, item);
     if (toastTimers.size > 0) {
@@ -237,7 +247,7 @@ export function toast(
     }
     return { toasts: next };
   });
-  if (!detail && !action) {
+  if (!cleanDetail && !action) {
     const timer = window.setTimeout(
       () => {
         toastTimers.delete(id);
@@ -313,7 +323,13 @@ onPendingSendRemoved((sid, item) => {
     deferredPendingConsumes.delete(sid);
     return;
   }
-  const idx = list.findIndex((x) => x.text === item.text && x.imageCount === item.images.length);
+  const digest = computePendingImageDigest(item.images);
+  const idx = list.findIndex(
+    (x) =>
+      x.text === item.text &&
+      x.imageCount === item.images.length &&
+      (x.imageDigest === undefined || x.imageDigest === digest),
+  );
   if (idx >= 0) {
     list.splice(idx, 1);
     if (list.length === 0) deferredPendingConsumes.delete(sid);
@@ -336,7 +352,9 @@ useMesh.subscribe((s, prev) => {
         }
         if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
         deferredPendingConsumes.delete(sid);
-        for (const item of list) consumePendingSend(sid, item.text, item.imageCount);
+        for (const item of list) {
+          consumePendingSend(sid, item.text, item.imageCount, undefined, item.imageDigest);
+        }
       }
     }
     if (

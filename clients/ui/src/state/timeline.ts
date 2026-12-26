@@ -77,8 +77,35 @@ export function cacheCollabPage(
   collabPages.set(events, foldEvents(extra, base));
 }
 interface StreamDraft {
+  turnKey?: string;
   parts?: Part[];
+  cardSlots?: Map<string, number>;
   samples?: TurnEntry["streamSamples"];
+  seenTurnIds?: Set<string>;
+}
+function ensureTurnSlots(turn: TurnEntry, stream: StreamDraft): Map<string, number> {
+  if (stream.turnKey !== turn.key || !stream.cardSlots) {
+    stream.turnKey = turn.key;
+    stream.cardSlots = new Map();
+    for (let i = 0; i < turn.parts.length; i += 1) {
+      const p = turn.parts[i];
+      if (p && (p.kind === "tool" || p.kind === "approval" || p.kind === "question")) {
+        stream.cardSlots.set(`${p.kind}:${p.id}`, i);
+      }
+    }
+  }
+  return stream.cardSlots;
+}
+function hasSeenTurnId(entries: readonly Entry[], turnId: string, stream: StreamDraft): boolean {
+  if (!stream.seenTurnIds) {
+    stream.seenTurnIds = new Set();
+    for (const e of entries) {
+      const id =
+        e.kind === "turn" ? e.turnId : e.kind === "note" ? getCompactNoteTurnId(e) : undefined;
+      if (id) stream.seenTurnIds.add(id);
+    }
+  }
+  return stream.seenTurnIds.has(turnId);
 }
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
   const hit = base === EMPTY_TIMELINE ? collabPages.get(events) : undefined;
@@ -149,20 +176,32 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
     case "user_steered": {
       const current = openTurn(t);
       if (current?.turnId && current.turnId !== ev.turn_id) return t;
-      return withOpenTurn(t, env, (turn) => ({
-        ...turn,
-        turnId: ev.turn_id,
-        lastStreamAt: null,
-        timing: markPreBlocked(turn.timing),
-        parts: [
-          ...turn.parts,
-          { kind: "steer", id: `steer:${env.seq}`, text: ev.text, images: ev.images, ts: env.ts },
-        ],
-      }));
+      // 已闭合回合收到迟到 user_steered 时不再新建同 turnId 的重复 live 回合。
+      if (!current && ev.turn_id && hasSeenTurnId(t.entries, ev.turn_id, stream)) return t;
+      const images = ev.images ?? [];
+      return withOpenTurn(t, env, (turn) => {
+        const nextParts = turn.parts === stream.parts ? turn.parts : turn.parts.slice();
+        nextParts.push({
+          kind: "steer",
+          id: `steer:${env.seq}`,
+          text: ev.text,
+          images,
+          ts: env.ts,
+        });
+        stream.parts = nextParts;
+        return {
+          ...turn,
+          turnId: ev.turn_id,
+          lastStreamAt: null,
+          timing: markPreBlocked(turn.timing),
+          parts: nextParts,
+        };
+      });
     }
     case "turn_started": {
       const c = closeOpen(t);
       const turn = newTurn(c, env, ev.kind === "compact");
+      if (turn.turnId) stream.seenTurnIds?.add(turn.turnId);
       c.open = c.entries.length;
       c.userPending = false;
       return push(c, turn);
@@ -172,59 +211,84 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
     case "text_delta":
       return withOpenStream(t, env, "text", ev.text, stream);
     case "stream_rollback":
-      return withOpenTurn(t, env, (turn) =>
-        rollbackTurn(turn, ev.channel === "thinking" ? "think" : "text", ev.chars),
-      );
+      return withOpenTurn(t, env, (turn) => {
+        const rolled = rollbackTurn(turn, ev.channel === "thinking" ? "think" : "text", ev.chars);
+        stream.parts = undefined;
+        stream.cardSlots = undefined;
+        return rolled;
+      });
     case "tool_started":
-      return withOpenTurn(t, env, (turn) => ({
-        ...turn,
-        lastStreamAt: null,
-        timing: markPreBlocked(turn.timing),
-        parts: upsertToolStarted(turn.parts, ev.call_id, ev.name, ev.input_summary, env.ts),
-      }));
+      return withOpenTurn(t, env, (turn) => {
+        const slots = ensureTurnSlots(turn, stream);
+        const parts = upsertToolStarted(
+          turn.parts,
+          ev.call_id,
+          ev.name,
+          ev.input_summary,
+          env.ts,
+          stream.parts,
+          slots,
+        );
+        stream.parts = parts;
+        return { ...turn, lastStreamAt: null, timing: markPreBlocked(turn.timing), parts };
+      });
     case "tool_finished":
       return withOpenTurn(t, env, (turn) => {
-        for (let i = turn.parts.length - 1; i >= 0; i -= 1) {
-          const p = turn.parts[i];
-          if (p && p.kind === "tool" && p.id === ev.call_id) {
-            const next = turn.parts.slice();
-            const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
-            next[i] = {
-              ...p,
-              input: nextInput,
-              ok: ev.ok,
-              output: ev.output_summary,
-              durationMs: Math.max(0, env.ts - p.startedAt),
-            };
-            return { ...turn, parts: next };
+        const slots = ensureTurnSlots(turn, stream);
+        const key = `tool:${ev.call_id}`;
+        const hinted = slots.get(key);
+        let idx = -1;
+        if (
+          hinted !== undefined &&
+          turn.parts[hinted]?.kind === "tool" &&
+          turn.parts[hinted].id === ev.call_id
+        ) {
+          idx = hinted;
+        } else {
+          for (let i = turn.parts.length - 1; i >= 0; i -= 1) {
+            const p = turn.parts[i];
+            if (p && p.kind === "tool" && p.id === ev.call_id) {
+              idx = i;
+              slots.set(key, i);
+              break;
+            }
           }
         }
+        const next = turn.parts === stream.parts ? turn.parts : turn.parts.slice();
+        stream.parts = next;
+        if (idx >= 0) {
+          const p = next[idx] as Extract<Part, { kind: "tool" }>;
+          const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
+          next[idx] = {
+            ...p,
+            input: nextInput,
+            ok: ev.ok,
+            output: ev.output_summary,
+            durationMs: Math.max(0, env.ts - p.startedAt),
+          };
+          return { ...turn, parts: next };
+        }
         // 跨页切分在 tool_started 与 tool_finished 之间时暂存终态，等待向上翻页缝合。
-        return {
-          ...turn,
-          timing: markPreBlocked(turn.timing),
-          parts: [
-            ...turn.parts,
-            {
-              kind: "tool",
-              id: ev.call_id,
-              name: "",
-              input: ev.input_summary ?? "",
-              output: ev.output_summary,
-              ok: ev.ok,
-              startedAt: env.ts,
-              durationMs: null,
-            },
-          ],
-        };
+        slots.set(key, next.length);
+        next.push({
+          kind: "tool",
+          id: ev.call_id,
+          name: "",
+          input: ev.input_summary ?? "",
+          output: ev.output_summary,
+          ok: ev.ok,
+          startedAt: env.ts,
+          durationMs: null,
+        });
+        return { ...turn, timing: markPreBlocked(turn.timing), parts: next };
       });
     case "approval_requested":
-      return withOpenTurn(t, env, (turn) => ({
-        ...turn,
-        lastStreamAt: null,
-        timing: markPreBlocked(turn.timing),
-        parts: upsertApprovalPart(turn.parts, ev.request, env.ts),
-      }));
+      return withOpenTurn(t, env, (turn) => {
+        const slots = ensureTurnSlots(turn, stream);
+        const parts = upsertApprovalPart(turn.parts, ev.request, env.ts, stream.parts, slots);
+        stream.parts = parts;
+        return { ...turn, lastStreamAt: null, timing: markPreBlocked(turn.timing), parts };
+      });
     case "approval_resolved":
       return resolveOrStash(t, ev.approval_id, {
         kind: "approval",
@@ -233,12 +297,12 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
         resolvedAt: env.ts,
       });
     case "question_requested":
-      return withOpenTurn(t, env, (turn) => ({
-        ...turn,
-        lastStreamAt: null,
-        timing: markPreBlocked(turn.timing),
-        parts: upsertQuestionPart(turn.parts, ev.request, env.ts),
-      }));
+      return withOpenTurn(t, env, (turn) => {
+        const slots = ensureTurnSlots(turn, stream);
+        const parts = upsertQuestionPart(turn.parts, ev.request, env.ts, stream.parts, slots);
+        stream.parts = parts;
+        return { ...turn, lastStreamAt: null, timing: markPreBlocked(turn.timing), parts };
+      });
     case "question_resolved":
       return resolveOrStash(t, ev.question_id, {
         kind: "question",
@@ -283,10 +347,11 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
       };
     }
     case "turn_finished":
-      return finishTurn(t, env, ev);
+      return finishTurn(t, env, ev, stream);
     case "agent_switched": {
       const c = closeOpen(t);
-      const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
+      const vendorLabel = VENDOR_NAME[ev.to_provider] ?? ev.to_provider ?? "未知";
+      const target = `${vendorLabel} · ${ev.to_model}`;
       const nextHistory =
         env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {
@@ -399,30 +464,16 @@ function finishTurn(
   t: Timeline,
   env: EventEnvelope,
   ev: Extract<Event, { type: "turn_finished" }>,
+  stream: StreamDraft,
 ): Timeline {
   const turn = openTurn(t);
   // 已存在同 turnId 的历史回合（含已折叠成 compact note 的回合）幂等返回，避免重复记账或误将时间线标旧。
-  if (
-    ev.turn_id &&
-    t.entries.some(
-      (e) =>
-        e !== turn &&
-        ((e.kind === "turn" && e.turnId === ev.turn_id) ||
-          (e.kind === "note" && getCompactNoteTurnId(e) === ev.turn_id)),
-    )
-  )
+  if (ev.turn_id && turn?.turnId !== ev.turn_id && hasSeenTurnId(t.entries, ev.turn_id, stream)) {
     return t;
-  const mismatchedOpen = Boolean(turn?.turnId && ev.turn_id && turn.turnId !== ev.turn_id);
-  if (isValidSeq(env.seq) && env.seq > t.statsSeq) {
-    t.turnCount++;
-    if (ev.usage) {
-      t.totalUsage = addUsage(t.totalUsage, ev.usage);
-      t.hasUsage = true;
-    }
-    t.statsSeq = env.seq;
   }
+  const mismatchedOpen = Boolean(turn?.turnId && ev.turn_id && turn.turnId !== ev.turn_id);
   if (mismatchedOpen) {
-    // 迟到或错配 turnId 的 turn_finished 绝不能误杀当前活跃回合。
+    // 迟到或错配 turnId 的 turn_finished 绝不能误杀当前活跃回合，也不得提前累加统计。
     if (ev.error) {
       return push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error });
     }
@@ -432,16 +483,37 @@ function finishTurn(
     if (ev.error) {
       return push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error });
     }
-    // 已加载会话收到无匹配进行中回合的正常 TurnFinished，说明此前漏掉了回合事件，标脏触发静默对账自愈。
-    if (t.loaded && !ev.interrupted) {
-      return { ...t, loaded: false, loadingMore: false, userPending: false };
+    // 已加载或带权威基线的时间线收到无匹配进行中回合的新 turn_finished（seq > statsSeq），累加一次统计；已加载时标脏对账。
+    if (!ev.interrupted && (t.loaded || t.statsAuthoritative)) {
+      if (isValidSeq(env.seq) && env.seq > t.statsSeq) {
+        t.turnCount++;
+        if (ev.usage) {
+          t.totalUsage = addUsage(t.totalUsage, ev.usage);
+          t.hasUsage = true;
+        }
+        t.statsSeq = env.seq;
+        if (ev.turn_id) stream.seenTurnIds?.add(ev.turn_id);
+      }
+      if (t.loaded) {
+        return { ...t, loaded: false, loadingMore: false, userPending: false };
+      }
     }
     return t;
   }
+  if (isValidSeq(env.seq) && env.seq > t.statsSeq) {
+    t.turnCount++;
+    if (ev.usage) {
+      t.totalUsage = addUsage(t.totalUsage, ev.usage);
+      t.hasUsage = true;
+    }
+    t.statsSeq = env.seq;
+  }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
+  const resolvedTurnId = turn?.turnId ?? ev.turn_id;
+  if (resolvedTurnId) stream.seenTurnIds?.add(resolvedTurnId);
   const finished: TurnEntry = {
     ...(turn ?? newTurn(t, env, false)),
-    turnId: turn?.turnId ?? ev.turn_id,
+    turnId: resolvedTurnId,
     state,
     endSeq: env.seq,
     error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
@@ -460,5 +532,7 @@ function finishTurn(
   }
   const index = t.open ?? t.entries.length;
   t.open = null;
+  stream.parts = undefined;
+  stream.cardSlots = undefined;
   return replaceAt(t, index, finalizeEntry(finished));
 }

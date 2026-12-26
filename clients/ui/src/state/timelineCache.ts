@@ -77,44 +77,45 @@ export function invalidateAllHydrations() {
 
 /** 保守估算字符串与事件对象开销；不重新序列化图片或扫描历史。 */
 function estimate(env: EventEnvelope) {
-  const e = env.event;
+  const e = env?.event;
+  if (!e) return 192;
   let chars = 0;
   switch (e.type) {
     case "user_message":
     case "user_steered":
-      chars = e.text.length;
-      for (const image of e.images) chars += image.data_base64.length;
+      chars = e.text?.length ?? 0;
+      for (const image of e.images ?? []) chars += image?.data_base64?.length ?? 0;
       break;
     case "text_delta":
     case "thinking_delta":
-      chars = e.text.length;
+      chars = e.text?.length ?? 0;
       break;
     case "tool_started":
-      chars = e.input_summary.length;
+      chars = e.input_summary?.length ?? 0;
       break;
     case "tool_finished":
-      chars = e.output_summary.length + (e.input_summary?.length ?? 0);
+      chars = (e.output_summary?.length ?? 0) + (e.input_summary?.length ?? 0);
       break;
     case "approval_requested":
-      chars = e.request.summary.length + (e.request.detail?.length ?? 0);
+      chars = (e.request?.summary?.length ?? 0) + (e.request?.detail?.length ?? 0);
       break;
     case "question_requested":
-      for (const item of e.request.items) chars += item.prompt.length;
+      for (const item of e.request?.items ?? []) chars += item?.prompt?.length ?? 0;
       break;
     case "question_resolved":
-      chars = e.answer.length;
+      chars = e.answer?.length ?? 0;
       break;
     case "turn_finished":
       chars = e.error?.detail?.length ?? 0;
       break;
     case "queue_updated":
-      for (const q of e.queue) {
-        chars += q.text.length;
-        for (const image of q.images) chars += image.data_base64.length;
+      for (const q of e.queue ?? []) {
+        chars += q?.text?.length ?? 0;
+        for (const image of q?.images ?? []) chars += image?.data_base64?.length ?? 0;
       }
       break;
     case "session_updated":
-      chars = 512 + e.session.title.length + (e.session.cwd?.length ?? 0);
+      chars = 512 + (e.session?.title?.length ?? 0) + (e.session?.cwd?.length ?? 0);
       break;
     default:
       break;
@@ -262,6 +263,7 @@ export function hasUnwatchedBodyGapRisk(
       return true;
     }
     if (turnOpen && !sawBodyInTurn) {
+      if (!decision(env) && type !== "agent_switched") continue;
       if (allowInitialTurnControl && freshTurnInBatch && decision(env)) continue;
       return true;
     }
@@ -344,14 +346,21 @@ export function applyTimelineBatch(
   if (visible) {
     if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
     const pendingFresh = entry.pending.filter((env) => env.seq > tl.lastSeq);
-    const minSeq = pendingFresh.at(-1)?.seq ?? tl.lastSeq;
-    const incomingFresh = events.filter((env) => env.seq > minSeq);
+    const pendingSeqs =
+      pendingFresh.length > 0 ? new Set(pendingFresh.map((env) => env.seq)) : null;
+    // 以 tl.lastSeq 为下界并按 seq 去重，保留介于 lastSeq 与 pending 尾部之间的乱序事件。
+    const incomingFresh = events.filter(
+      (env) => env.seq > tl.lastSeq && !(pendingSeqs && pendingSeqs.has(env.seq)),
+    );
     if (pendingFresh.length === 0 && incomingFresh.length === 0) {
       entry.pending = [];
       entry.pendingBytes = 0;
       return tl;
     }
     const combined = pendingFresh.length > 0 ? [...pendingFresh, ...incomingFresh] : incomingFresh;
+    if (combined.some((e, i) => i > 0 && e.seq < combined[i - 1]!.seq)) {
+      combined.sort((a, b) => a.seq - b.seq);
+    }
     if (!watched && hasUnwatchedBodyGapRisk(tl, combined)) {
       return markEntryStale(entry, tl);
     }

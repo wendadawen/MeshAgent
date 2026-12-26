@@ -103,13 +103,15 @@ export const EMPTY_USAGE: TurnUsage = {
   cache_creation_tokens: 0,
 };
 
+const safeCount = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
 export function addUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
   return {
-    input_tokens: a.input_tokens + b.input_tokens,
-    output_tokens: a.output_tokens + b.output_tokens,
-    total_tokens: a.total_tokens + b.total_tokens,
-    cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-    cache_creation_tokens: a.cache_creation_tokens + b.cache_creation_tokens,
+    input_tokens: safeCount(a.input_tokens) + safeCount(b.input_tokens),
+    output_tokens: safeCount(a.output_tokens) + safeCount(b.output_tokens),
+    total_tokens: safeCount(a.total_tokens) + safeCount(b.total_tokens),
+    cache_read_tokens: safeCount(a.cache_read_tokens) + safeCount(b.cache_read_tokens),
+    cache_creation_tokens: safeCount(a.cache_creation_tokens) + safeCount(b.cache_creation_tokens),
   };
 }
 
@@ -196,6 +198,27 @@ function rollbackParts(
   return { parts: next, remaining };
 }
 
+function findCardSlot(
+  parts: Part[],
+  kind: "tool" | "approval" | "question",
+  id: string,
+  slotMap?: Map<string, number>,
+): number {
+  const key = `${kind}:${id}`;
+  const hinted = slotMap?.get(key);
+  if (hinted !== undefined && parts[hinted]?.kind === kind && parts[hinted].id === id) {
+    return hinted;
+  }
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i];
+    if (p && p.kind === kind && p.id === id) {
+      slotMap?.set(key, i);
+      return i;
+    }
+  }
+  return -1;
+}
+
 /** 按 `call_id` 幂等插入或原地更新工具调用卡片，防止底层 CLI 刷新参数重复推送双卡片。 */
 export function upsertToolStarted(
   parts: Part[],
@@ -203,32 +226,28 @@ export function upsertToolStarted(
   name: string,
   inputSummary: string,
   ts: number,
+  owned?: Part[],
+  slotMap?: Map<string, number>,
 ): Part[] {
-  for (let i = parts.length - 1; i >= 0; i -= 1) {
-    const p = parts[i];
-    if (p && p.kind === "tool" && p.id === callId) {
-      const next = parts.slice();
-      next[i] = {
-        ...p,
-        name: name || p.name,
-        input: inputSummary.trim() ? inputSummary : p.input,
-      };
-      return next;
-    }
+  const idx = findCardSlot(parts, "tool", callId, slotMap);
+  const next = parts === owned ? parts : parts.slice();
+  if (idx >= 0) {
+    const p = next[idx] as Extract<Part, { kind: "tool" }>;
+    next[idx] = { ...p, name: name || p.name, input: inputSummary.trim() ? inputSummary : p.input };
+    return next;
   }
-  return [
-    ...parts,
-    {
-      kind: "tool",
-      id: callId,
-      name,
-      input: inputSummary,
-      output: null,
-      ok: null,
-      startedAt: ts,
-      durationMs: null,
-    },
-  ];
+  slotMap?.set(`tool:${callId}`, next.length);
+  next.push({
+    kind: "tool",
+    id: callId,
+    name,
+    input: inputSummary,
+    output: null,
+    ok: null,
+    startedAt: ts,
+    durationMs: null,
+  });
+  return next;
 }
 
 /** 回滚仅在尚未找到起点且没有遇到边界时结转；下一页按原事件顺序重放。 */
@@ -283,14 +302,51 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     if (i !== undefined) {
       const prev = merged[i];
       if (prev?.kind === "tool" && part.kind === "tool") {
-        const end = part.durationMs === null ? part.startedAt : part.startedAt + part.durationMs;
-        merged[i] = {
-          ...part,
-          name: part.name || prev.name,
-          input: part.input.trim() ? part.input : prev.input,
-          startedAt: prev.startedAt,
-          durationMs: part.ok === null ? null : Math.max(0, end - prev.startedAt),
-        };
+        // 已完成的工具卡片不得被重放的 tool_started（ok=null）覆写回未完成态。
+        if (prev.ok !== null && part.ok === null) {
+          merged[i] = {
+            ...prev,
+            name: prev.name || part.name,
+            input: prev.input.trim() ? prev.input : part.input,
+            startedAt: part.startedAt < prev.startedAt ? part.startedAt : prev.startedAt,
+          };
+        } else {
+          const end = part.durationMs === null ? part.startedAt : part.startedAt + part.durationMs;
+          merged[i] = {
+            ...part,
+            name: part.name || prev.name,
+            input: part.input.trim() ? part.input : prev.input,
+            startedAt: prev.startedAt,
+            durationMs: part.ok === null ? null : Math.max(0, end - prev.startedAt),
+          };
+        }
+      } else if (prev?.kind === "approval" && part.kind === "approval") {
+        // 已决审批不得被重放的 approval_requested（decision=null）覆写回未决态。
+        merged[i] =
+          prev.decision !== null && part.decision === null
+            ? {
+                ...part,
+                decision: prev.decision,
+                by: prev.by,
+                resolvedAt: prev.resolvedAt,
+                cancelled: prev.cancelled,
+              }
+            : part;
+      } else if (prev?.kind === "question" && part.kind === "question") {
+        // 已答提问或已升级提问不得被重放的 question_requested 覆写回未决态。
+        merged[i] =
+          prev.answer !== null && part.answer === null
+            ? {
+                ...part,
+                answer: prev.answer,
+                by: prev.by,
+                resolvedAt: prev.resolvedAt,
+                awaitingParent: prev.awaitingParent,
+                cancelled: prev.cancelled,
+              }
+            : prev.awaitingParent === false && part.awaitingParent
+              ? { ...part, awaitingParent: false }
+              : part;
       } else merged[i] = part;
     } else if ((part.kind === "think" || part.kind === "text") && last?.kind === part.kind) {
       merged[merged.length - 1] = { ...last, text: last.text + part.text };
@@ -476,11 +532,21 @@ function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart)
 }
 
 /** 按 `id` 幂等插入或原地更新待审批卡片，杜绝加载窗口与实时推送竞态产生双卡片。 */
-export function upsertApprovalPart(parts: Part[], req: ApprovalRequest, ts: number): Part[] {
-  const index = parts.findIndex((p) => p.kind === "approval" && p.id === req.id);
-  const previous = parts[index];
-  if (previous?.kind !== "approval") return [...parts, approvalPart(req, ts)];
-  const next = parts.slice();
+export function upsertApprovalPart(
+  parts: Part[],
+  req: ApprovalRequest,
+  ts: number,
+  owned?: Part[],
+  slotMap?: Map<string, number>,
+): Part[] {
+  const index = findCardSlot(parts, "approval", req.id, slotMap);
+  const next = parts === owned ? parts : parts.slice();
+  const previous = index >= 0 ? next[index] : undefined;
+  if (previous?.kind !== "approval") {
+    slotMap?.set(`approval:${req.id}`, next.length);
+    next.push(approvalPart(req, ts));
+    return next;
+  }
   next[index] = approvalPart(req, ts, previous);
   return next;
 }
@@ -490,7 +556,7 @@ function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "
     kind: "question",
     id: req.id,
     ts,
-    items: req.items,
+    items: req.items ?? [],
     deferred: Boolean(req.deferred),
     answer: null,
     by: "human",
@@ -501,14 +567,24 @@ function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "
 }
 
 /** 按 `id` 幂等插入或原地更新待提问卡片。 */
-export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: number): Part[] {
-  const index = parts.findIndex((p) => p.kind === "question" && p.id === req.id);
-  const previous = parts[index];
-  if (previous?.kind !== "question") return [...parts, questionPart(req, ts)];
-  const next = parts.slice();
+export function upsertQuestionPart(
+  parts: Part[],
+  req: QuestionRequest,
+  ts: number,
+  owned?: Part[],
+  slotMap?: Map<string, number>,
+): Part[] {
+  const index = findCardSlot(parts, "question", req.id, slotMap);
+  const next = parts === owned ? parts : parts.slice();
+  const previous = index >= 0 ? next[index] : undefined;
+  if (previous?.kind !== "question") {
+    slotMap?.set(`question:${req.id}`, next.length);
+    next.push(questionPart(req, ts));
+    return next;
+  }
   next[index] = {
     ...previous,
-    items: req.items,
+    items: req.items ?? [],
     deferred: Boolean(req.deferred),
     awaitingParent: req.awaiting_parent,
   };

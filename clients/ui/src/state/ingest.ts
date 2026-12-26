@@ -11,7 +11,7 @@ import {
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import { consumePendingSend, hasPendingSends } from "./pendingSends";
+import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
 import { applyQueueHeldUpdates, isFreshQueueSeq, isQueueHeld, recordQueueSeq } from "./queueMeta";
 import {
   applyContextWatermark,
@@ -95,6 +95,7 @@ function hasBusyDispatchedChild(
 export interface DeferredPendingItem {
   text: string;
   imageCount: number;
+  imageDigest?: string;
 }
 
 type ViewingCheck = (
@@ -185,13 +186,20 @@ export function runIngest(
   }
   if (regular.length === 0) return alerts;
   const activeHubId = store.getState().hubId;
-  const consumedPending: Array<{ sid: string; text: string; imageCount: number }> = [];
+  const consumedPending: Array<{
+    sid: string;
+    text: string;
+    imageCount: number;
+    imageDigest: string;
+  }> = [];
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
+  const heldBySid = new Map<string, boolean>();
   const settledTimelines: string[] = [];
   let sessionsChanged = false;
   for (const env of regular) {
     if (
-      env.event.type === "session_updated" &&
+      env?.event?.type === "session_updated" &&
+      env.event.session &&
       (env.event.session.status === "waiting_approval" || env.event.session.archived)
     ) {
       invalidateSessionHydration(activeHubId, env.event.session.id);
@@ -228,11 +236,14 @@ export function runIngest(
       });
     };
     for (const env of regular) {
+      if (!env?.event) continue;
       if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
       const sid = env.session_id;
       if (ev.type === "session_updated") {
+        if (!ev.session) continue;
         const prevSess = batchSessions.get(ev.session.id);
+        const isStaleUpdate = prevSess !== undefined && prevSess.updated_at > ev.session.updated_at;
         if (batchSessions.upsert(ev.session)) {
           recordLocalSessionCreated(ev.session.id);
         }
@@ -246,30 +257,26 @@ export function runIngest(
         );
         collabs = patched.collabs;
         collabTurnEvents = patched.collabTurnEvents;
-        if (ev.session.archived) {
+        if (ev.session.archived && !isStaleUpdate) {
+          heldBySid.set(ev.session.id, false);
           heldUpdates.push({ sid: ev.session.id, held: false });
           dispatchedChildrenByParent.delete(ev.session.id);
           if (ev.session.parent_id) clearDispatchedChild(ev.session.parent_id, ev.session.id);
           if (queues[ev.session.id]?.length) {
-            const { [ev.session.id]: _cleared, ...restQueues } = queues;
-            queues = restQueues;
+            if (queues === s.queues) queues = { ...queues };
+            delete queues[ev.session.id];
           }
-        } else if (ev.session.parent_id) {
-          const isStaleUpdate =
-            prevSess !== undefined && prevSess.updated_at > ev.session.updated_at;
-          if (!isStaleUpdate) {
-            const wasBusy = Boolean(
-              prevSess && !prevSess.archived && isStatusBusy(prevSess.status),
-            );
-            if (!wasBusy && ev.session.status === "running") {
-              recordDispatchedChild(ev.session.parent_id, ev.session.id);
-            } else if (!isStatusBusy(ev.session.status)) {
-              clearDispatchedChild(ev.session.parent_id, ev.session.id);
-            }
+        } else if (ev.session.parent_id && !isStaleUpdate) {
+          const wasBusy = Boolean(prevSess && !prevSess.archived && isStatusBusy(prevSess.status));
+          if (!wasBusy && ev.session.status === "running") {
+            recordDispatchedChild(ev.session.parent_id, ev.session.id);
+          } else if (!isStatusBusy(ev.session.status)) {
+            clearDispatchedChild(ev.session.parent_id, ev.session.id);
           }
         }
       }
       if (ev.type === "collab_turn_updated") {
+        if (!ev.turn) continue;
         if (sid) loadingBuffers.get(sid)?.events.push(env);
         const updated = applyCollabTurnUpdated(
           {
@@ -315,17 +322,24 @@ export function runIngest(
         else bySession.set(sid, [env]);
       }
       if (ev.type === "user_message") {
-        if (tl?.loaded) consumedPending.push({ sid, text: ev.text, imageCount: ev.images.length });
-        else if (hasPendingSends(sid)) {
-          deferPendingConsume(sid, { text: ev.text, imageCount: ev.images.length });
+        const images = ev.images ?? [];
+        const imageDigest = computePendingImageDigest(images);
+        if (tl?.loaded) {
+          consumedPending.push({ sid, text: ev.text, imageCount: images.length, imageDigest });
+        } else if (hasPendingSends(sid)) {
+          deferPendingConsume(sid, { text: ev.text, imageCount: images.length, imageDigest });
         }
       } else if (ev.type === "queue_updated") {
+        if (batchSessions.get(sid)?.archived) continue;
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
-          const isHeld = Boolean(ev.held && ev.queue.length > 0);
-          if (isHeld) heldQueues.add(ev.queue);
-          else heldQueues.delete(ev.queue);
-          queues = { ...queues, [sid]: ev.queue };
+          const qItems = ev.queue ?? [];
+          const isHeld = Boolean(ev.held && qItems.length > 0);
+          if (isHeld) heldQueues.add(qItems);
+          else heldQueues.delete(qItems);
+          if (queues === s.queues) queues = { ...queues };
+          queues[sid] = qItems;
+          heldBySid.set(sid, isHeld);
           heldUpdates.push({ sid, held: isHeld });
         }
       } else if (ev.type === "context_updated") {
@@ -333,22 +347,20 @@ export function runIngest(
         if (session) batchSessions.upsert(applyContextWatermark(session, ev));
       } else if (ev.type === "turn_started") {
         if (!(tl?.loaded && env.seq > 0 && env.seq <= tl.lastSeq)) {
-          runStartedAt = { ...runStartedAt, [sid]: env.ts };
+          if (runStartedAt === s.runStartedAt) runStartedAt = { ...runStartedAt };
+          runStartedAt[sid] = env.ts;
           // 新回合开始时清空上一轮协作派发记录，确保独立运行的旧子会话不会静默本轮完成通知。
           dispatchedChildrenByParent.delete(sid);
         }
       } else if (ev.type === "turn_finished") {
-        const { [sid]: _done, ...rest } = runStartedAt;
-        runStartedAt = rest;
+        if (tl?.loaded && env.seq > 0 && env.seq <= tl.lastSeq) continue;
+        if (sid in runStartedAt) {
+          if (runStartedAt === s.runStartedAt) runStartedAt = { ...runStartedAt };
+          delete runStartedAt[sid];
+        }
         pendingVersion += 1;
         const queue = queues[sid];
-        let latestHeld: boolean | undefined;
-        for (let i = heldUpdates.length - 1; i >= 0; i -= 1) {
-          if (heldUpdates[i]?.sid === sid) {
-            latestHeld = heldUpdates[i]?.held;
-            break;
-          }
-        }
+        const latestHeld = heldBySid.get(sid);
         const queueIsHeld =
           latestHeld !== undefined
             ? latestHeld
@@ -364,10 +376,12 @@ export function runIngest(
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
       } else if (ev.type === "approval_requested") {
+        if (!ev.request) continue;
         collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
         pendingVersion += 1;
         pushAlert(sid, "approval", null, { requestId: ev.request.id });
       } else if (ev.type === "question_requested") {
+        if (!ev.request) continue;
         pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
           pushAlert(sid, "question", null, { requestId: ev.request.id });
@@ -433,7 +447,7 @@ export function runIngest(
   });
   applyQueueHeldUpdates(heldUpdates);
   for (const item of consumedPending) {
-    consumePendingSend(item.sid, item.text, item.imageCount);
+    consumePendingSend(item.sid, item.text, item.imageCount, undefined, item.imageDigest);
   }
   const after = store.getState();
   if (after.hubId && after.hubId === activeHubId) {

@@ -96,8 +96,21 @@ export function shouldMarkUnwatchedStale(
   events: readonly EventEnvelope[],
 ): boolean {
   if (isSessionStreamWatched(sessionId)) return false;
+  let needsSort = false;
+  let prevSeq = -Infinity;
+  for (let i = 0; i < events.length; i += 1) {
+    const seq = events[i]!.seq;
+    if (typeof seq === "number" && Number.isFinite(seq)) {
+      if (seq < prevSeq) {
+        needsSort = true;
+        break;
+      }
+      prevSeq = seq;
+    }
+  }
+  const ordered = needsSort ? [...events].sort((a, b) => a.seq - b.seq) : events;
   let sawBodyInTurn = false;
-  for (const env of events) {
+  for (const env of ordered) {
     const type = env.event.type;
     if (isStreamBodyEventType(type)) {
       sawBodyInTurn = true;

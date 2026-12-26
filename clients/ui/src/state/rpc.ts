@@ -36,7 +36,6 @@ let hubGenBase = 0;
 const hubGen = new Map<string, number>();
 const hubNetworkSeq = new Map<string, number>();
 const hubNetworkCommittedSeq = new Map<string, number>();
-const hubNetworkQueues = new Map<string, Promise<void>>();
 const epochListeners = new Set<() => void>();
 
 export const getBridge = () => bridge;
@@ -166,41 +165,29 @@ export async function runEpoch<T>(
   }
 }
 
-export function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
+export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
   const b = requireBridge();
   const gen = generation;
   const seq = (hubNetworkSeq.get(hubId) ?? 0) + 1;
   hubNetworkSeq.set(hubId, seq);
-  const prev = hubNetworkQueues.get(hubId);
-  const task = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(async () => {
-    const updated = await b.updateHubNetwork(hubId, patch);
-    if (gen === generation && seq >= (hubNetworkCommittedSeq.get(hubId) ?? 0)) {
-      hubNetworkCommittedSeq.set(hubId, seq);
-      // 仅合并网络字段，避免乱序旧回包或整对象覆写抹掉在途期间同步的新主机名；失败的后续请求不得丢弃已成功的回包。
-      useMesh.setState((s) => ({
-        hubs: s.hubs.map((item) =>
-          item.hubId === hubId
-            ? {
-                ...item,
-                lanUrls: updated.lanUrls,
-                relayUrl: updated.relayUrl,
-                networkMode: updated.networkMode,
-              }
-            : item,
-        ),
-      }));
-    }
-    return updated;
-  });
-  const tail = task.then(
-    () => undefined,
-    () => undefined,
-  );
-  hubNetworkQueues.set(hubId, tail);
-  void tail.finally(() => {
-    if (hubNetworkQueues.get(hubId) === tail) hubNetworkQueues.delete(hubId);
-  });
-  return task;
+  const updated = await b.updateHubNetwork(hubId, patch);
+  if (gen === generation && seq >= (hubNetworkCommittedSeq.get(hubId) ?? 0)) {
+    hubNetworkCommittedSeq.set(hubId, seq);
+    // 仅合并网络字段，避免乱序旧回包抹掉新主机名，也避免后续失败请求丢弃已成功的先发回包。
+    useMesh.setState((s) => ({
+      hubs: s.hubs.map((item) =>
+        item.hubId === hubId
+          ? {
+              ...item,
+              lanUrls: updated.lanUrls,
+              relayUrl: updated.relayUrl,
+              networkMode: updated.networkMode,
+            }
+          : item,
+      ),
+    }));
+  }
+  return updated;
 }
 
 export const isIgnoringBatteryOptimizations = () =>
