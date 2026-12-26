@@ -51,9 +51,7 @@ impl WebPreviewManager {
         self.proxy_port.store(port, Ordering::Relaxed);
     }
 
-    /// 汇总当前已知禁止浏览器页面访问的 Hub 内部回环端口（上游 Chrome CDP 端口、`WebCdpProxy` 端口与默认 Hub 网关端口 39771）。
     pub(in crate::workspace) fn blocked_loopback_ports(&self) -> Vec<u16> {
-        const DEFAULT_HUB_GATEWAY_PORT: u16 = 39771;
         let mut ports = Vec::with_capacity(3);
         let chrome = self.last_port.load(Ordering::Relaxed);
         if chrome > 0 {
@@ -63,8 +61,8 @@ impl WebPreviewManager {
         if proxy > 0 && !ports.contains(&proxy) {
             ports.push(proxy);
         }
-        if !ports.contains(&DEFAULT_HUB_GATEWAY_PORT) {
-            ports.push(DEFAULT_HUB_GATEWAY_PORT);
+        if !ports.contains(&39771) {
+            ports.push(39771);
         }
         ports
     }

@@ -17,7 +17,6 @@ use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-#[cfg(test)]
 pub(super) use parse::parse_status_files_z;
 use parse::{parse_commits, parse_track_counts};
 

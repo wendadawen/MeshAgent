@@ -405,7 +405,11 @@ mod edge_tests {
         let decoded = decode_nul_records(raw, &["show", "--numstat", "-z"]);
         assert_eq!(
             decoded,
-            "1\t2\tfoo\t\03\t4\tbar.rs\01\t1\t\0old.rs\0new.rs\0"
+            concat!(
+                "1\t2\tfoo\t\0",
+                "3\t4\tbar.rs\0",
+                "1\t1\t\0old.rs\0new.rs\0"
+            )
         );
     }
 
