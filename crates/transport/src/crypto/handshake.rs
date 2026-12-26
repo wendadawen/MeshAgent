@@ -63,9 +63,14 @@ async fn recv_handshake_step(
             "Noise 握手第 {step} 步帧超出上限"
         )));
     }
-    state
+    let n = state
         .read_message(&msg, buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 {step} 步读取失败: {e}")))?;
+    if n != 0 {
+        return Err(TransportError::Codec(format!(
+            "Noise 握手第 {step} 步包含未预期的附加载荷（{n} 字节）"
+        )));
+    }
     Ok(())
 }
 

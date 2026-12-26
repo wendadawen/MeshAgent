@@ -426,3 +426,37 @@ async fn recv_is_cancel_safe_across_offloaded_zstd_frames_and_poisons_on_corrupt
     assert!(matches!(s2.recv().await, Err(TransportError::Closed)));
     assert!(!s_closed.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn noise_responder_rejects_unexpected_plaintext_junk_payload_in_msg1() {
+    let hub_kp = NoiseKeypair::generate().expect("hub kp");
+    let cli_kp = NoiseKeypair::generate().expect("cli kp");
+    let MemPair {
+        client: client_raw,
+        server: server_raw,
+        ..
+    } = mem_pair();
+
+    let mut initiator = noise_builder()
+        .expect("builder")
+        .local_private_key(&cli_kp.private)
+        .build_initiator()
+        .expect("initiator");
+    let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
+    let junk = vec![0x41u8; 992];
+    let n1 = initiator.write_message(&junk, &mut buf).expect("write msg1");
+    client_raw.send(buf[..n1].to_vec()).await.expect("send msg1");
+
+    let err = match handshake_responder(server_raw, &hub_kp).await {
+        Ok(_) => panic!("必须拒绝携带 992 字节未预期载荷的 msg1"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, TransportError::Codec(_)) && err.to_string().contains("未预期的附加载荷"),
+        "实际错误: {err:?}"
+    );
+    assert!(
+        client_raw.recv().await.expect("no msg2").is_none(),
+        "响应方不得回复 msg2"
+    );
+}

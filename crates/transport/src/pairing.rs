@@ -1,7 +1,9 @@
 //! 一次性 Link 配对码数据结构与编解码（无相机扫码依赖，纯文本粘贴即可配对）。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -24,6 +26,7 @@ const MAX_PAIRING_CLEAN_BYTES: usize = 8 * 1024;
 
 /// 一次性配对码载荷。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PairingPayload {
     pub version: u8,
     pub node_id: String,
@@ -73,6 +76,24 @@ pub enum PairingError {
     InvalidHubPubKey(String),
 }
 
+fn contains_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+fn current_unix_secs() -> Result<i64, PairingError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| PairingError::InvalidJson("系统时钟早于 Unix 纪元".into()))?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| PairingError::InvalidJson("系统时间超出表示范围".into()))
+}
+
 impl PairingPayload {
     /// 编码为便于复制粘贴的 `ma1-...` 配对码字符串，并校验候选地址数量与总长度上限。
     pub fn encode(&self) -> Result<String, PairingError> {
@@ -115,8 +136,18 @@ impl PairingPayload {
                 "配对码节点 ID 不能为空且须为合法 ASCII 标识符".into(),
             ));
         }
-        if payload.secret.trim().is_empty() {
-            return Err(PairingError::InvalidJson("配对码密钥不能为空".into()));
+        if contains_control_or_bidi(&payload.name) {
+            return Err(PairingError::InvalidJson(
+                "配对码设备名称不允许包含控制字符或双向文本控制符".into(),
+            ));
+        }
+        if payload.secret.trim().is_empty() || contains_control_or_bidi(&payload.secret) {
+            return Err(PairingError::InvalidJson(
+                "配对码密钥不能为空且不得包含控制字符或双向文本控制符".into(),
+            ));
+        }
+        if payload.expires_at <= 0 || payload.expires_at <= current_unix_secs()? {
+            return Err(PairingError::InvalidJson("配对码已过期或过期时间无效".into()));
         }
         if let Some(ref url) = payload.relay_url {
             validate_relay_url(url)
@@ -127,11 +158,17 @@ impl PairingPayload {
         }
         decode_public_key(&payload.hub_pub_key)
             .map_err(|err| PairingError::InvalidHubPubKey(err.to_string()))?;
+        if payload.lan_addrs.is_empty() && payload.relay_url.is_none() {
+            return Err(PairingError::InvalidJson(
+                "配对码至少需包含一个局域网地址或中继地址".into(),
+            ));
+        }
         if payload.lan_addrs.len() > MAX_PAIRING_LAN_ADDRS {
             return Err(PairingError::InvalidJson(format!(
                 "局域网候选地址过多（上限 {MAX_PAIRING_LAN_ADDRS}）"
             )));
         }
+        let mut seen_addrs = HashSet::with_capacity(payload.lan_addrs.len());
         for addr in &payload.lan_addrs {
             let sock: SocketAddr = addr.parse().map_err(|_| {
                 PairingError::InvalidJson(format!("配对码包含非法局域网地址: {addr}"))
@@ -139,6 +176,11 @@ impl PairingPayload {
             if !is_allowed_lan_addr(sock) {
                 return Err(PairingError::InvalidJson(format!(
                     "配对码局域网地址不在允许范围: {addr}"
+                )));
+            }
+            if !seen_addrs.insert(sock) {
+                return Err(PairingError::InvalidJson(format!(
+                    "配对码包含重复局域网地址: {addr}"
                 )));
             }
         }
@@ -309,5 +351,65 @@ mod tests {
         assert!(!dbg.contains("topsecret"));
         assert!(!dbg.contains("secret-once"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn decode_rejects_dup_addrs_unknown_fields_control_bidi_empty_endpoints_and_expired() {
+        let valid = sample_payload();
+
+        // 1. 重复局域网地址（含不同 IPv6 写法归一化到同一 SocketAddr）
+        let mut dup = valid.clone();
+        dup.lan_addrs = vec!["192.168.1.8:39771".into(), "192.168.1.8:39771".into()];
+        assert!(matches!(
+            PairingPayload::decode(&dup.encode().expect("encode")),
+            Err(PairingError::InvalidJson(_))
+        ));
+
+        // 2. 未知 JSON 字段
+        let mut unknown = serde_json::to_value(&valid).expect("to value");
+        unknown["evil_extra"] = serde_json::json!(true);
+        let unknown_code = format!(
+            "{PAIRING_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&unknown).expect("json"))
+        );
+        assert!(matches!(
+            PairingPayload::decode(&unknown_code),
+            Err(PairingError::InvalidJson(_))
+        ));
+
+        // 3. name / secret 包含控制字符或 BiDi 控制符
+        for bad_text in ["Hub\nFake", "Hub\x00", "Hub\u{202E}txt", "Hub\u{2066}x"] {
+            let mut bad_name = valid.clone();
+            bad_name.name = bad_text.into();
+            assert!(
+                PairingPayload::decode(&bad_name.encode().expect("encode")).is_err(),
+                "必须拒绝非法 name: {bad_text:?}"
+            );
+            let mut bad_secret = valid.clone();
+            bad_secret.secret = bad_text.into();
+            assert!(
+                PairingPayload::decode(&bad_secret.encode().expect("encode")).is_err(),
+                "必须拒绝非法 secret: {bad_text:?}"
+            );
+        }
+
+        // 4. 空端点（既无 lan_addrs 又无 relay_url）
+        let mut empty_ep = valid.clone();
+        empty_ep.lan_addrs.clear();
+        empty_ep.relay_url = None;
+        assert!(matches!(
+            PairingPayload::decode(&empty_ep.encode().expect("encode")),
+            Err(PairingError::InvalidJson(_))
+        ));
+
+        // 5. 已过期 expires_at
+        for bad_exp in [0, -1, 1_000_000] {
+            let mut expired = valid.clone();
+            expired.expires_at = bad_exp;
+            assert!(
+                PairingPayload::decode(&expired.encode().expect("encode")).is_err(),
+                "必须拒绝已过期或无效 expires_at: {bad_exp}"
+            );
+        }
     }
 }
