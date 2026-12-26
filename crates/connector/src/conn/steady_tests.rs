@@ -33,6 +33,7 @@ fn pending_beat(deadline: Instant, token_ts: i64, sent_at: Instant, is_probe: bo
         is_probe,
         race_at: None,
         fresh_after: None,
+        deadline_cap: None,
     })
 }
 
@@ -195,6 +196,7 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
         is_probe: true,
         race_at: Some(probe_started + Duration::from_millis(250)),
         fresh_after: Some(probe_started),
+        deadline_cap: None,
     });
     let mut replacement = None;
 
@@ -465,4 +467,121 @@ async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_con
 
     let _ = cancel_tx.send(true);
     let _ = join.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
+    use super::super::beat::{BeatSpec, ProbeState};
+    use async_trait::async_trait;
+    use mesh_transport::{Channel, TransportError};
+
+    // BUG-398: 更早心跳卡在发送时，休眠重发新 seq=2 仍须命中 is_writing_hb 准时判死。
+    let (_g1, g1_rx) = oneshot::channel();
+    let (ch, mut peer) = mock_pair("hb-seq-bypass");
+    let io = ConnIo::start(
+        Box::new(ch.with_send_gate(SendGateMode::Heartbeat, g1_rx, None)),
+        Arc::new(FrameSlots::default()),
+        "h-hb2".into(),
+    );
+    send_heartbeat(&io.heartbeat, 300, 1).expect("旧心跳");
+    assert!(matches!(
+        peer.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    tokio::task::yield_now().await;
+    send_heartbeat(&io.heartbeat, 301, 2).expect("新心跳");
+    assert!(io.is_writing_hb(2));
+    let (t0, hb_t, probe_t) = (
+        Instant::now(),
+        Duration::from_secs(15),
+        Duration::from_secs(4),
+    );
+    let mut b = Beat::Pending(PendingBeat {
+        deadline: t0 + probe_t,
+        token_ts: 301,
+        hb_seq: 2,
+        sent_at: t0,
+        progress_mark: t0,
+        stalled_extended: false,
+        wired: false,
+        is_probe: true,
+        race_at: Some(t0 + Duration::from_millis(250)),
+        fresh_after: Some(t0),
+        deadline_cap: None,
+    });
+    tokio::time::advance(probe_t).await;
+    assert!(advance_beat_on_timeout(&mut b, &io, Instant::now(), hb_t, probe_t).is_err());
+    io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-hb2")
+        .await;
+
+    // BUG-670 + BUG-673: wake_active 必须设 fresh_after，且不得击穿原常规心跳 deadline_cap。
+    let (ch2, mut peer2) = mock_pair("wake-cap");
+    let io2 = ConnIo::start(ch2, Arc::new(FrameSlots::default()), "h-cap".into());
+    let s = Instant::now();
+    let mut probe = ProbeState::new(s);
+    probe
+        .send_beat(
+            &io2,
+            BeatSpec {
+                sent_at: s,
+                deadline: s + hb_t,
+                is_probe: false,
+                race_at: None,
+                fresh_after: None,
+            },
+        )
+        .expect("常规心跳");
+    assert!(matches!(
+        peer2.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let wake_at = Instant::now();
+    probe
+        .enter_wake_probe(&io2, wake_at, probe_t, Duration::from_millis(250), false)
+        .expect("唤醒探活");
+    assert!(matches!(
+        peer2.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        probe.beat,
+        Beat::Pending(p) if p.fresh_after == Some(wake_at) && p.deadline_cap == Some(s + hb_t)
+    ));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(advance_beat_on_timeout(&mut probe.beat, &io2, Instant::now(), hb_t, probe_t).is_err());
+    io2.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-cap")
+        .await;
+
+    // BUG-669: writer send() 报错必须立即通过 incoming 上报 SessionEnd::Lost。
+    struct FailWrite;
+    #[async_trait]
+    impl Channel for FailWrite {
+        async fn send(&self, _: Vec<u8>) -> Result<(), TransportError> {
+            Err(TransportError::Connect("broken".into()))
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn peer_label(&self) -> String {
+            "fail-write".into()
+        }
+    }
+    let mut io3 = ConnIo::start(
+        Box::new(FailWrite),
+        Arc::new(FrameSlots::default()),
+        "h-wf".into(),
+    );
+    send_heartbeat(&io3.heartbeat, 1, 1).expect("入队心跳");
+    let got = timeout(Duration::from_secs(1), io3.incoming.recv())
+        .await
+        .expect("即时唤醒")
+        .expect("结果");
+    assert!(matches!(got, Err(SessionEnd::Lost(_))));
+    io3.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-wf")
+        .await;
 }

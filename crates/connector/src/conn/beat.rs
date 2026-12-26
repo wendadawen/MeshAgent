@@ -28,14 +28,20 @@ pub(super) struct PendingBeat {
     pub(super) is_probe: bool,
     /// 唤醒/休眠恢复后的替代建连竞速触发时刻；在途静默探活或已收到确认新帧时为 `None`。
     pub(super) race_at: Option<Instant>,
-    /// 休眠唤醒后标记的探活起点：早于或等于该时刻到达的滞留入站帧禁止提前撤防 `race_at`。
+    /// 唤醒或休眠恢复后标记的探活起点：早于或等于该时刻到达的滞留入站帧禁止提前撤防 `race_at`。
     pub(super) fresh_after: Option<Instant>,
+    /// `enter_wake_probe`/`promote_to_probe` 设定的硬截止上限：防止 `!p.wired` 重算 RTT 时击穿钳位给死链续命。
+    pub(super) deadline_cap: Option<Instant>,
 }
 
 impl PendingBeat {
     pub(super) fn promote_to_probe(&mut self, deadline_cap: Instant, race_at: Option<Instant>) {
         self.is_probe = true;
         self.deadline = self.deadline.min(deadline_cap);
+        self.deadline_cap = Some(match self.deadline_cap {
+            Some(prev) => prev.min(self.deadline),
+            None => self.deadline,
+        });
         self.race_at = race_at;
         self.fresh_after = None;
     }
@@ -74,6 +80,7 @@ impl Beat {
             is_probe: spec.is_probe,
             race_at: spec.race_at,
             fresh_after: spec.fresh_after,
+            deadline_cap: None,
         }))
     }
     pub(super) fn is_probe(&self) -> bool {
@@ -104,7 +111,10 @@ pub(super) fn advance_beat_on_timeout(
         return Ok(());
     }
     if let Some(actual_sent_at) = io.hb_sent_at(p.hb_seq) {
-        let rtt_deadline = actual_sent_at + window;
+        let rtt_deadline = match p.deadline_cap {
+            Some(cap) => (actual_sent_at + window).min(cap),
+            None => actual_sent_at + window,
+        };
         if !p.wired && rtt_deadline > tick {
             p.wired = true;
             p.sent_at = actual_sent_at;
@@ -134,7 +144,10 @@ pub(super) fn advance_beat_on_timeout(
     if !p.stalled_extended
         && let Some(started_at) = io.write_started_at()
     {
-        let cap = (tick + step_limit).min(started_at + WS_WRITE_TIMEOUT);
+        let mut cap = (tick + step_limit).min(started_at + WS_WRITE_TIMEOUT);
+        if let Some(dc) = p.deadline_cap {
+            cap = cap.min(dc);
+        }
         if cap > tick {
             p.stalled_extended = true;
             p.deadline = cap;
@@ -257,16 +270,19 @@ impl ProbeState {
             }
             if io.hb_sent_at(p.hb_seq).is_none() {
                 p.promote_to_probe(now + probe_limit, Some(now + race_delay));
+                p.fresh_after = Some(now);
                 return Ok(());
             }
         }
         let sent_at = Instant::now();
-        let next_deadline = if force_refresh {
-            sent_at + probe_limit
+        let (next_deadline, deadline_cap) = if force_refresh {
+            (sent_at + probe_limit, None)
         } else {
             match self.beat {
-                Beat::Pending(p) if !p.is_probe => p.deadline.min(sent_at + probe_limit),
-                _ => sent_at + probe_limit,
+                Beat::Pending(p) if !p.is_probe && p.deadline < sent_at + probe_limit => {
+                    (p.deadline, Some(p.deadline))
+                }
+                _ => (sent_at + probe_limit, None),
             }
         };
         self.send_beat(
@@ -276,9 +292,13 @@ impl ProbeState {
                 deadline: next_deadline,
                 is_probe: true,
                 race_at: Some(sent_at + race_delay),
-                fresh_after: force_refresh.then_some(sent_at),
+                fresh_after: Some(sent_at),
             },
-        )
+        )?;
+        if let Beat::Pending(p) = &mut self.beat {
+            p.deadline_cap = deadline_cap;
+        }
+        Ok(())
     }
 
     pub(super) fn send_beat(&mut self, io: &ConnIo, spec: BeatSpec) -> Result<(), SessionEnd> {

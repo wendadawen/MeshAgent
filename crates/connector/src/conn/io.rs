@@ -147,9 +147,27 @@ impl ConnIo {
         let frame_gen = Arc::new(AtomicU64::new(0));
         let frame_gen_reader = Arc::clone(&frame_gen);
 
+        // 写任务遇发送失败时立即通知读任务注入 SessionEnd::Lost，避免半开连接在握手/稳态假活等待超时。
+        let (write_fail_tx, mut write_fail_rx) = oneshot::channel::<SessionEnd>();
+
         let reader = tokio::spawn(async move {
+            let mut write_failed = false;
             loop {
-                let item = match reader_ch.recv().await {
+                let recv_res = tokio::select! {
+                    biased;
+                    res = &mut write_fail_rx, if !write_failed => match res {
+                        Ok(end) => {
+                            let _ = in_tx.send(Err(end)).await;
+                            break;
+                        }
+                        Err(_) => {
+                            write_failed = true;
+                            continue;
+                        }
+                    },
+                    res = reader_ch.recv() => res,
+                };
+                let item = match recv_res {
                     Ok(Some(bytes)) => {
                         let received_at = Instant::now();
                         let conn_gen = frame_gen_reader.load(Ordering::Acquire);
@@ -232,7 +250,9 @@ impl ConnIo {
                 }
                 write_started_writer.store(elapsed_us(base), Ordering::Release);
                 let send_res = writer_ch.send(payload).await;
-                if send_res.is_err() {
+                if let Err(err) = send_res {
+                    let _ = write_fail_tx.send(SessionEnd::Lost(format!("发送失败: {err}")));
+                    out_rx.close();
                     break;
                 }
                 let now_us = elapsed_us(base);
@@ -250,6 +270,7 @@ impl ConnIo {
             write_started_writer.store(0, Ordering::Release);
             writing_hb_writer.store(0, Ordering::Release);
             hb_writer.close();
+            out_rx.close();
             let _ = writer_ch.close().await;
         });
 
@@ -283,9 +304,10 @@ impl ConnIo {
         (us > 0).then(|| self.base + Duration::from_micros(us))
     }
 
-    /// 当前写任务是否正在发送 `seq` 号心跳本身（用于区分「心跳卡在发送」与「前序大帧排队」）。
+    /// 当前写任务是否正在发送心跳（含更早发出但仍卡在底层发送中的心跳，防止休眠重发新 `hb_seq` 绕过判定导致超时翻倍）。
     pub(super) fn is_writing_hb(&self, seq: u64) -> bool {
-        seq > 0 && self.writing_hb_seq.load(Ordering::Acquire) == seq
+        let writing = self.writing_hb_seq.load(Ordering::Acquire);
+        seq > 0 && writing > 0 && writing <= seq
     }
 
     /// 若 `seq` 号心跳已实际写上底层连接，返回其精确单调上线时刻。

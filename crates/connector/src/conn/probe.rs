@@ -190,6 +190,13 @@ pub(super) fn spawn_drain_healthy_conn(
         return;
     }
 
+    let mut base_name_rev = ctx
+        .hub_names
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&ctx.hub_id)
+        .map(|(rev, _)| *rev);
+
     drain_tasks.spawn(async move {
         let now = Instant::now();
         let deadline = now + drain_timeout;
@@ -213,7 +220,11 @@ pub(super) fn spawn_drain_healthy_conn(
                             if let RpcResult::Ok(ref reply) = result
                                 && let Reply::HubSettings(ref settings) = **reply
                             {
-                                sync_drained_settings_name(&ctx, &settings.name);
+                                sync_drained_settings_name(
+                                    &ctx,
+                                    &settings.name,
+                                    &mut base_name_rev,
+                                );
                             }
                             settle_rpc_response(&mut old_pending, &ctx.frames, &ctx.hub_id, id, result);
                         }
@@ -235,7 +246,7 @@ pub(super) fn spawn_drain_healthy_conn(
     });
 }
 
-fn sync_drained_settings_name(ctx: &DrainContext, raw_name: &str) {
+fn sync_drained_settings_name(ctx: &DrainContext, raw_name: &str, base_name_rev: &mut Option<u64>) {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         return;
@@ -248,11 +259,15 @@ fn sync_drained_settings_name(ctx: &DrainContext, raw_name: &str) {
     if gens.get(&ctx.hub_id).copied() != Some(ctx.conn_gen) {
         return;
     }
+    let mut names = ctx.hub_names.lock().unwrap_or_else(PoisonError::into_inner);
+    // 切链后若新连接已完成改名推进修订号，排空旧连接滞后返回的 HubSettings 严禁铸造更高修订号回滚新名。
+    if names.get(&ctx.hub_id).map(|(rev, _)| *rev) != *base_name_rev {
+        return;
+    }
     let rev = crate::store::next_name_rev();
-    ctx.hub_names
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(ctx.hub_id.clone(), (rev, trimmed.to_owned()));
+    names.insert(ctx.hub_id.clone(), (rev, trimmed.to_owned()));
+    *base_name_rev = Some(rev);
+    drop(names);
     drop(gens);
     ctx.state_tx.send_modify(|(state, _)| {
         if let ConnectionState::Connected { server, .. } = state {

@@ -320,3 +320,92 @@ async fn switchback_stale_welcome_keeps_concurrent_rename_and_cancel_joins_drain
         "steady 退出前必须回收全部 drain_tasks"
     );
 }
+
+#[tokio::test]
+async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
+    let (ch, peer) = mock_pair("drain-rev-guard");
+    let frames = Arc::new(FrameSlots::default());
+    let io = ConnIo::start(ch, Arc::clone(&frames), "h-rev".into());
+    let (tx, rx) = oneshot::channel();
+    let pending = Pending::from([(
+        21,
+        PendingWaiter {
+            reply_tx: tx,
+            submitted_at: Instant::now(),
+        },
+    )]);
+    let rev_old = crate::store::next_name_rev();
+    let hub_names = Arc::new(StdMutex::new(HashMap::from([(
+        "h-rev".into(),
+        (rev_old, "切链前旧名".into()),
+    )])));
+    let active_gens = Arc::new(StdMutex::new(HashMap::from([("h-rev".into(), 1u64)])));
+    let (state_tx, state_rx) = watch::channel((
+        ConnectionState::Connected {
+            server: Box::new(ServerInfo {
+                node_id: "h-rev".into(),
+                name: "新连接已改名".into(),
+                version: "0.8.0".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            }),
+            latest_seq: 1,
+            latency_ms: Some(1),
+            via: ConnectionVia::Lan,
+            link: None,
+            conn_gen: 2,
+        },
+        1,
+    ));
+    let mut drain_tasks = JoinSet::new();
+    spawn_drain_healthy_conn(
+        &mut drain_tasks,
+        io,
+        pending,
+        DrainContext {
+            frames,
+            hub_names: Arc::clone(&hub_names),
+            active_gens,
+            state_tx,
+            conn_gen: 1,
+            hub_id: "h-rev".into(),
+        },
+        Duration::from_secs(5),
+    );
+    // 排空开始后，新连接已完成改名并推进修订号。
+    let rev_new = crate::store::next_name_rev();
+    hub_names
+        .lock()
+        .unwrap()
+        .insert("h-rev".into(), (rev_new, "新连接已改名".into()));
+
+    peer.send(&ServerFrame::Response {
+        id: 21,
+        result: RpcResult::Ok(Box::new(Reply::HubSettings(HubSettings {
+            name: "滞后旧名".into(),
+            idle_minutes: 30,
+            delegated_models: Default::default(),
+            relay_url: None,
+            auto_compact: Default::default(),
+            browser_mcp_enabled: true,
+            model_prefs: Default::default(),
+        }))),
+    });
+    assert!(matches!(
+        timeout(Duration::from_secs(2), rx).await,
+        Ok(Ok(Ok(Reply::HubSettings(_))))
+    ));
+    let (got_rev, got_name) = hub_names.lock().unwrap().get("h-rev").cloned().unwrap();
+    assert_eq!(got_rev, rev_new, "严禁铸造更高修订号击穿守卫");
+    assert_eq!(got_name, "新连接已改名");
+    assert!(matches!(
+        &state_rx.borrow().0,
+        ConnectionState::Connected { server, .. } if server.name == "新连接已改名"
+    ));
+    timeout(Duration::from_secs(2), async {
+        drain_tasks.join_next().await;
+    })
+    .await
+    .expect("排空应退出");
+}
