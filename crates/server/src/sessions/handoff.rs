@@ -61,7 +61,7 @@ impl HandoffCommit {
 /// 准备跨 Agent 或单 Agent 原生线程重置的交接摘要段落与待提交游标，绝不在 `send_turn` 成功前推进 `last_seq`。
 /// - 存在未提交的跨 Agent 切入边界：扫描 `(after_seq, upper_seq)`（与断流续聊共存时截断至 `switch_seq`）；
 /// - 尚未建立原生线程且切换后首轮断流：重新提取切换前摘要以与断流尾部组合交付；
-/// - 单 Agent 发生 `SessionReset`（`ContextUpdated { reset: Switch }` 且无原生线程）：按尾部优先补入此前有界历史。
+/// - 单 Agent 发生 `SessionReset`（`after_seq` 之后存在未消费的 `ContextUpdated { reset: Switch }`，即便新驱动已随即分配新 `ExternalId`）：按尾部优先补入此前有界历史。
 pub(super) async fn prepare_cross_agent_handoff(
     engine: &Engine,
     session_id: &str,
@@ -83,11 +83,9 @@ pub(super) async fn prepare_cross_agent_handoff(
         .find(|p| p.provider == provider)
         .map_or(0, |p| p.last_seq);
 
-    let reset_seq = if !has_native_thread {
-        latest_session_reset_seq(engine, session_id, after_seq).await
-    } else {
-        None
-    };
+    // 只要 `after_seq` 之后存在尚未消费的原生线程重置边界，即便新驱动在 `warm_up()` 阶段已紧接着分配了新 `ExternalId`
+    // （`has_native_thread == true`），首次投递也必须执行历史交接，防止丢上下文。
+    let reset_seq = latest_session_reset_seq(engine, session_id, after_seq).await;
 
     let mut mode: Option<HandoffMode> = None;
     let mut commit_seq: Option<u64> = None;
@@ -114,13 +112,16 @@ pub(super) async fn prepare_cross_agent_handoff(
                 return (None, None);
             }
         };
-        let switched_to_me = switches.first().is_some_and(|env| {
+        if let Some(switch_env) = switches.first().filter(|env| {
             matches!(
                 env.event,
                 Event::AgentSwitched { to_provider, .. } if to_provider == provider
             )
-        });
-        if switched_to_me {
+        }) {
+            // 若切入当前 Agent 后又发生了原生线程重置（例如驱动直接替换了旧 `ExternalId`），旧线程历史已失，需从头补全。
+            if reset_seq.is_some_and(|rseq| rseq > switch_env.seq) {
+                delta_start = 0;
+            }
             mode = Some(if delta_start == 0 {
                 HandoffMode::CrossAgentInitial
             } else {

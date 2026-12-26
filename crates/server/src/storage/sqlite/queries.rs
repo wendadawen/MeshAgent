@@ -2,10 +2,13 @@
 
 use futures_util::TryStreamExt;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, EventEnvelope, Session};
+use sqlx::FromRow;
 
 use super::SqliteStore;
 use super::attachments::{PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage};
-use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session};
+use super::codec::{
+    EventRow, SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err, write_session,
+};
 use super::collab::close_running_turns;
 use crate::storage::{AgentProfile, StoreError};
 
@@ -225,7 +228,8 @@ impl SqliteStore {
             .await
     }
 
-    /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件并闭合运行中协作轮次。
+    /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、为每个被复位会话落盘中断收尾事件、
+    /// 同步落库 `SessionUpdated(Idle)`（以及曾残留非空/暂停队列时的 `QueueUpdated` 清空事件）并闭合运行中协作轮次。
     /// 任一步失败整体回滚，保证“状态已复位但缺收尾事件”的中间态不会落盘；重复调用无忙碌会话时为空操作。
     pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
         let mut tx = self
@@ -233,18 +237,28 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-        let ids: Vec<String> = sqlx::query_scalar(
+        let update_sql = format!(
             "UPDATE sessions SET status = 'idle', updated_at = ? \
-             WHERE status IN ('running', 'waiting_approval') RETURNING id",
-        )
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；TurnFinished 无附件，纯内存编码。
-        let mut envelopes = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let event = Event::TurnFinished {
+             WHERE status IN ('running', 'waiting_approval') RETURNING {SESSION_COLS}"
+        );
+        let rows = sqlx::query(&update_sql)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        let mut recovered = Vec::with_capacity(rows.len());
+        for row in rows {
+            let session = SessionRow::from_row(&row)
+                .map_err(query_err)?
+                .into_session()?;
+            recovered.push(session);
+        }
+        // 先写事件再闭合协作轮次，使被中断轮次的 end_seq 覆盖到该收尾事件；恢复事件均无附件，纯内存编码。
+        let mut envelopes = Vec::with_capacity(recovered.len());
+        let mut ids = Vec::with_capacity(recovered.len());
+        for session in recovered {
+            let id = session.id.clone();
+            let finish_event = Event::TurnFinished {
                 turn_id: format!("recovered-{now}"),
                 ok: false,
                 interrupted: true,
@@ -261,14 +275,63 @@ impl SqliteStore {
                 git_base_sha: None,
                 git_head_sha: None,
             };
-            let prepared = encode_for_storage(&self.pool, &self.blob_tracker, None, event).await?;
-            let envelope = insert_prepared_event(&mut *tx, Some(id), prepared).await?;
-            envelopes.push((id.as_str(), envelope));
+            let prepared_finish =
+                encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
+            let finish_env = insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
+
+            // 若崩溃前该会话曾广播过非空或暂停中的内存队列，补发清空事件让增量重连端同步清零。
+            let latest_queue_json: Option<String> = sqlx::query_scalar(
+                "SELECT payload_json FROM events \
+                 WHERE session_id = ? AND event_type = 'queue_updated' \
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(query_err)?;
+            let needs_queue_clear = latest_queue_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Event>(raw).ok())
+                .is_some_and(|ev| {
+                    matches!(
+                        ev,
+                        Event::QueueUpdated { queue, held } if !queue.is_empty() || held
+                    )
+                });
+            if needs_queue_clear {
+                let clear_queue = encode_for_storage(
+                    &self.pool,
+                    &self.blob_tracker,
+                    None,
+                    Event::QueueUpdated {
+                        queue: Vec::new(),
+                        held: false,
+                    },
+                )
+                .await?;
+                insert_prepared_event(&mut *tx, Some(&id), clear_queue).await?;
+            }
+
+            // 以全局作用域落库最新 `Idle` 会话快照：所有按 `since_seq` 增量补齐的 Link 与通知缓存立即可收敛至 `Idle`，
+            // 且不侵入单会话对话时间线历史页。
+            let prepared_session = encode_for_storage(
+                &self.pool,
+                &self.blob_tracker,
+                None,
+                Event::SessionUpdated {
+                    session: Box::new(session),
+                },
+            )
+            .await?;
+            insert_prepared_event(&mut *tx, None, prepared_session).await?;
+
+            envelopes.push((id.clone(), finish_env));
+            ids.push(id);
         }
         close_running_turns(&mut tx, None, now).await?;
         tx.commit().await.map_err(query_err)?;
         for (id, env) in envelopes {
-            self.search.enqueue_event(Some(id), env.seq, &env.event);
+            self.search.enqueue_event(Some(&id), env.seq, &env.event);
         }
         Ok(ids)
     }
@@ -331,6 +394,76 @@ mod tests {
             .scan_session_telemetry_events("s", before.seq, last.seq, &mut |event| seen.push(event))
             .await?;
         assert_eq!(seen, [first, last]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_busy_sessions_writes_idle_session_updated_and_clears_stale_queue()
+    -> Result<(), StoreError> {
+        use mesh_protocol::{PermissionMode, ProviderKind, QueuedMessage, SessionStatus};
+        use std::collections::BTreeMap;
+
+        let store = SqliteStore::open_in_memory().await?;
+        let mk = |id: &str, parent_id: Option<&str>| Session {
+            id: id.into(),
+            title: id.into(),
+            provider: ProviderKind::Mock,
+            model: "mock".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            agent_models: BTreeMap::new(),
+            cwd: None,
+            permission: PermissionMode::Auto,
+            status: SessionStatus::Running,
+            external_id: None,
+            parent_id: parent_id.map(str::to_owned),
+            archived: false,
+            unread: false,
+            pinned_at: None,
+            context_used: None,
+            context_limit: 0,
+            auto_compact_threshold: None,
+            process_alive: true,
+            pending_summary: None,
+            created_at: 10,
+            updated_at: 10,
+        };
+        store.save_session(&mk("p1", None)).await?;
+        store.save_session(&mk("c1", Some("p1"))).await?;
+        store
+            .append_event(
+                Some("p1"),
+                Event::QueueUpdated {
+                    queue: vec![QueuedMessage {
+                        id: "q1".into(),
+                        text: "queued".into(),
+                        images: vec![],
+                        queued_at: 12,
+                    }],
+                    held: true,
+                },
+            )
+            .await?;
+
+        let since = store.latest_seq().await?;
+        let mut ids = store.reset_busy_sessions(600).await?;
+        ids.sort();
+        assert_eq!(ids, ["c1", "p1"]);
+
+        let catchup = store.list_events_since(since, 100).await?;
+        for id in ["p1", "c1"] {
+            assert!(catchup.iter().any(|env| matches!(
+                &env.event,
+                Event::SessionUpdated { session }
+                    if session.id == id && session.status == SessionStatus::Idle && !session.process_alive
+            )));
+        }
+        assert!(catchup.iter().any(|env| {
+            env.session_id.as_deref() == Some("p1")
+                && matches!(&env.event, Event::QueueUpdated { queue, held } if queue.is_empty() && !*held)
+        }));
         Ok(())
     }
 }

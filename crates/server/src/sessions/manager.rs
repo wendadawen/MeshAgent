@@ -11,7 +11,8 @@ use mesh_protocol::{
     QueuedMessage, Session, SessionStats,
 };
 use mesh_providers::ProviderRegistry;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::task::JoinHandle;
 
 use crate::sessions::SessionError;
 use crate::sessions::collab::clean_delegated_models;
@@ -54,7 +55,16 @@ pub struct SessionManager {
     pub(super) archive_locks: crate::util::KeyedLocks,
     idle_minutes: Arc<AtomicU32>,
     awake_sessions: Arc<StdMutex<HashMap<String, KeepAwakeGuard>>>,
+    bg_stop: watch::Sender<bool>,
+    bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
     stats: history::StatsCache,
+}
+
+impl Drop for SessionManager {
+    fn drop(&mut self) {
+        self.engine.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.bg_stop.send(true);
+    }
 }
 
 impl SessionManager {
@@ -80,23 +90,33 @@ impl SessionManager {
         let lives = Arc::new(Mutex::new(HashMap::new()));
         let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
         let awake_sessions = Arc::new(StdMutex::new(HashMap::new()));
-        background::spawn_idle_reaper(
+        let (bg_stop, bg_stop_rx) = watch::channel(false);
+        let mut bg_tasks = Vec::with_capacity(2);
+        if let Some(handle) = background::spawn_idle_reaper(
             Arc::downgrade(&lives),
             engine.clone(),
             Arc::clone(&idle_minutes),
-        );
-        background::spawn_keep_awake_watcher(
+            bg_stop_rx.clone(),
+        ) {
+            bg_tasks.push(handle);
+        }
+        if let Some(handle) = background::spawn_keep_awake_watcher(
             Arc::downgrade(&lives),
             engine.events.subscribe(),
             Arc::downgrade(&awake_sessions),
             Arc::clone(&engine.shutting_down),
-        );
+            bg_stop_rx,
+        ) {
+            bg_tasks.push(handle);
+        }
         Self {
             engine,
             lives,
             archive_locks: crate::util::KeyedLocks::default(),
             idle_minutes,
             awake_sessions,
+            bg_stop,
+            bg_tasks: StdMutex::new(bg_tasks),
             stats: history::StatsCache::default(),
         }
     }
@@ -137,9 +157,10 @@ impl SessionManager {
         self.engine.resolve_working_dir(&session).await
     }
 
-    /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程）。
+    /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程与后台守护协程）。
     pub async fn shutdown_all(&self) {
         self.engine.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.bg_stop.send(true);
         let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
         if !snapshot.is_empty() {
             let mut tasks = tokio::task::JoinSet::new();
@@ -158,6 +179,16 @@ impl SessionManager {
         }
         crate::util::lock_unpoisoned(&self.awake_sessions).clear();
         KeepAwake::global().flush_if_idle();
+        let bg_handles: Vec<JoinHandle<()>> =
+            std::mem::take(&mut *crate::util::lock_unpoisoned(&self.bg_tasks));
+        for mut handle in bg_handles {
+            if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
     }
 
     /// 订阅全局带序号实时事件流。

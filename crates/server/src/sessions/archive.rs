@@ -233,6 +233,26 @@ impl SessionManager {
                 }
             }
         }
+        let affected_turn_ids: HashSet<String> = match self
+            .engine
+            .store
+            .list_collab_turns(session_id, None, false)
+            .await
+            .map_err(engine::map_store)
+        {
+            Ok(turns) => turns
+                .into_iter()
+                .filter(|t| t.status == CollabTurnStatus::Running || t.handled_at.is_none())
+                .map(|t| t.turn_id)
+                .collect(),
+            Err(err) => {
+                tracing::warn!(session_id, "读取归档前协作轮次列表失败: {err}");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                HashSet::new()
+            }
+        };
         if let Err(err) = self
             .engine
             .store
@@ -243,6 +263,31 @@ impl SessionManager {
             tracing::warn!(session_id, "归档闭合协作轮次失败: {err}");
             if first_err.is_none() {
                 first_err = Some(err);
+            }
+        } else if !affected_turn_ids.is_empty() {
+            match self
+                .engine
+                .store
+                .list_collab_turns(session_id, None, false)
+                .await
+                .map_err(engine::map_store)
+            {
+                Ok(turns) => {
+                    let guard = self.engine.publish_lock.lock().await;
+                    for turn in turns
+                        .into_iter()
+                        .filter(|t| affected_turn_ids.contains(&t.turn_id))
+                    {
+                        if let Err(err) =
+                            publish_collab_turn_locked(&self.engine, &guard, turn).await
+                        {
+                            tracing::warn!(session_id, "广播父会话归档后的协作状态更新失败: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(session_id, "读取归档后协作轮次以广播失败: {err}");
+                }
             }
         }
         if let Some(err) = first_err {

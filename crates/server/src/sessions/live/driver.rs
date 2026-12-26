@@ -203,10 +203,12 @@ impl LiveSession {
             Err(err) => return Err(provider_err(err)),
         };
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+        let mut driver_guard = UninstalledDriverGuard::new(Arc::clone(&driver));
         if force_warm_up || session.external_id.is_some() {
             // 装入驱动前先完成预热确认：失败立即回收不留死句柄；启动期事件留在 rx 内交事件泵顺序处理。
             if let Err(err) = driver.warm_up().await {
                 stop_driver(driver).await;
+                driver_guard.disarm();
                 return Err(provider_err(err));
             }
         }
@@ -241,6 +243,7 @@ impl LiveSession {
                 state.driver_gen = state.driver_gen.saturating_add(1);
                 let generation = state.driver_gen;
                 state.driver = Some(Arc::clone(&driver));
+                driver_guard.disarm();
                 state.applied_auto_compact = auto_compact;
                 state.mark_active(now);
                 if alive_now {
@@ -259,25 +262,27 @@ impl LiveSession {
             Ok(installed) => installed,
             Err(outcome) => {
                 stop_driver(driver).await;
+                driver_guard.disarm();
                 return outcome;
             }
         };
-        if let Some((rev, session)) = session_to_emit
-            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
-        {
-            tracing::warn!(session_id = %session.id, "持久化驱动上线快照失败: {err}");
-        }
         let (startup_tx, startup_rx) = if expected_turn_id.is_some() && !rx.is_empty() {
             let (tx, wait_rx) = tokio::sync::oneshot::channel();
             (Some(tx), Some(wait_rx))
         } else {
             (None, None)
         };
+        // 驱动已装入 `LiveState` 后立即启动事件泵，避免在后续 `persist_snapshot().await` 取消时丢失 `rx`。
         let pump_engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
             pump::run_pump(rx, pump_engine, live, generation, startup_tx).await;
         });
+        if let Some((rev, session)) = session_to_emit
+            && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await
+        {
+            tracing::warn!(session_id = %session.id, "持久化驱动上线快照失败: {err}");
+        }
         drop(_init);
         if let Some(wait_rx) = startup_rx {
             let _ = wait_rx.await;
@@ -308,6 +313,42 @@ fn launch_obsolete(
         || s.archived
         || !same_session
         || latest_auto_compact != expected_auto_compact
+}
+
+/// 驱动尚未装入 `LiveState` 前的取消安全守卫：
+/// 若 `ensure_driver_once` 在 `warm_up()`、`process_status()` 等任意挂起点被取消，
+/// 析构时异步派发 `stop_driver` 回收子进程与临时资源，避免句柄与进程泄漏。
+struct UninstalledDriverGuard {
+    driver: Option<Arc<dyn DriverSession>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl UninstalledDriverGuard {
+    fn new(driver: Arc<dyn DriverSession>) -> Self {
+        Self {
+            driver: Some(driver),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.driver = None;
+    }
+}
+
+impl Drop for UninstalledDriverGuard {
+    fn drop(&mut self) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        let handle = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
+            handle.spawn(stop_driver(driver));
+        }
+    }
 }
 
 fn shutting_down_err() -> SessionError {

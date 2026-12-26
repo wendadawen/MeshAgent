@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use mesh_protocol::{Event, EventEnvelope};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio::task::JoinHandle;
 
 use crate::sessions::engine::Engine;
 use crate::sessions::live::{LiveSession, is_busy};
@@ -20,19 +21,33 @@ pub(super) fn spawn_keep_awake_watcher(
     mut rx: broadcast::Receiver<EventEnvelope>,
     awake_sessions: Weak<StdMutex<HashMap<String, KeepAwakeGuard>>>,
     shutting_down: Arc<AtomicBool>,
-) {
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
+        return None;
     };
-    handle.spawn(async move {
+    Some(handle.spawn(async move {
         loop {
-            if shutting_down.load(Ordering::SeqCst) {
+            if shutting_down.load(Ordering::SeqCst) || *stop_rx.borrow() {
                 if let Some(map_arc) = awake_sessions.upgrade() {
                     crate::util::lock_unpoisoned(&map_arc).clear();
                 }
                 break;
             }
-            match rx.recv().await {
+            let recv_res = tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        if let Some(map_arc) = awake_sessions.upgrade() {
+                            crate::util::lock_unpoisoned(&map_arc).clear();
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                res = rx.recv() => res,
+            };
+            match recv_res {
                 Ok(env) => {
                     let Event::SessionUpdated { session } = env.event else {
                         continue;
@@ -89,22 +104,38 @@ pub(super) fn spawn_keep_awake_watcher(
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-    });
+    }))
 }
 
 pub(super) fn spawn_idle_reaper(
     lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
     engine: Engine,
     idle_minutes: Arc<AtomicU32>,
-) {
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
+        return None;
     };
-    handle.spawn(async move {
+    Some(handle.spawn(async move {
+        if *stop_rx.borrow() || engine.is_shutting_down() {
+            return;
+        }
         let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
         ticker.tick().await;
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = ticker.tick() => {}
+            }
+            if engine.is_shutting_down() {
+                break;
+            }
             let Some(map) = lives.upgrade() else {
                 break;
             };
@@ -118,7 +149,7 @@ pub(super) fn spawn_idle_reaper(
                 tracing::info!("已空闲休眠 {reaped} 个常驻会话进程");
             }
         }
-    });
+    }))
 }
 
 pub(super) async fn sweep_idle(

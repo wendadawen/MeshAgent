@@ -14,6 +14,23 @@ pub(in crate::sessions) struct ResolvedModel {
     pub context_tier: Option<String>,
 }
 
+/// 校验传入底层 CLI 的模型/推理强度/档位参数：拒绝以 `-` 开头或含任意控制字符的取值，防止 CLI 选项注入。
+fn is_safe_cli_token(value: &str) -> bool {
+    !value.starts_with('-') && !value.chars().any(char::is_control)
+}
+
+fn validate_optional_cli_token(label: &str, raw: Option<&str>) -> Result<(), SessionError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    if raw.chars().any(char::is_control) || raw.trim().starts_with('-') {
+        return Err(SessionError::InvalidInput(format!(
+            "{label}参数不能以 '-' 开头或包含控制字符"
+        )));
+    }
+    Ok(())
+}
+
 /// 探测厂商可用性并解析规范化后的模型参数，供新建会话与切换 Agent 共享。
 pub(in crate::sessions) async fn resolve_provider_model(
     providers: &ProviderRegistry,
@@ -27,6 +44,9 @@ pub(in crate::sessions) async fn resolve_provider_model(
         thinking,
         context_tier,
     } = selection;
+    validate_optional_cli_token("模型", model.as_deref())?;
+    validate_optional_cli_token("推理强度", effort.as_deref())?;
+    validate_optional_cli_token("上下文档位", context_tier.as_deref())?;
     let probe = providers
         .probe_one(provider)
         .await
@@ -47,6 +67,7 @@ pub(in crate::sessions) async fn resolve_provider_model(
             .clone()
             .unwrap_or_else(|| "default".to_owned()),
     };
+    validate_optional_cli_token("模型", Some(&model))?;
     let (effort, fast, thinking, context_tier) = normalize_model_params(
         &probe,
         &model,
@@ -126,10 +147,57 @@ pub(in crate::sessions) fn normalize_model_params(
         return normalize_model_options(info, effort, fast, thinking, context_tier, model_explicit);
     }
     let cleaned_effort = effort
+        .filter(|e| !e.chars().any(char::is_control))
         .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty());
+        .filter(|e| !e.is_empty() && is_safe_cli_token(e));
     let cleaned_tier = context_tier
+        .filter(|t| !t.chars().any(char::is_control))
         .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty() && is_safe_cli_token(t));
     (cleaned_effort, fast, thinking, cleaned_tier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_dash_prefixed_and_control_char_cli_tokens() {
+        for bad in ["--flag", " -p", "model\n--evil", "high\x00", "\tlow"] {
+            assert!(validate_optional_cli_token("模型", Some(bad)).is_err());
+        }
+        for good in ["claude-sonnet-4-5", "  gpt-5  ", "high", "200k", "   "] {
+            assert!(validate_optional_cli_token("模型", Some(good)).is_ok());
+        }
+    }
+
+    #[test]
+    fn normalize_unknown_model_drops_unsafe_effort_and_tier() {
+        let probe = ProviderInfo {
+            kind: ProviderKind::Claude,
+            label: "Claude".into(),
+            available: true,
+            version: None,
+            protocol: "test".into(),
+            models: vec![],
+            default_model: None,
+            auto_compact: mesh_protocol::AutoCompactSpec::FixedDefault {
+                default_label: String::new(),
+            },
+            native_steer: false,
+            native_compact: false,
+            stale: None,
+            checked_at: None,
+        };
+        let (eff, _, _, tier) = normalize_model_params(
+            &probe,
+            "custom-model",
+            Some("--effort-flag".into()),
+            false,
+            false,
+            Some("1m\n--bad".into()),
+            true,
+        );
+        assert_eq!((eff, tier), (None, None));
+    }
 }

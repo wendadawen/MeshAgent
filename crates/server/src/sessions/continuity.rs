@@ -198,6 +198,27 @@ fn is_disconnect_error(code: ErrorCode) -> bool {
     )
 }
 
+/// 判定某条 `TurnFinished` 是否属于可断尾续聊的异常中断（网络/进程异常或 Hub 重启启动恢复）：
+/// 用户主动打断（`interrupted: true, error: None`）不视为断流，仍作为断尾续聊的硬边界。
+fn is_disconnect_turn_finish(event: &Event) -> bool {
+    match event {
+        Event::TurnFinished {
+            ok: false,
+            interrupted: false,
+            error: Some(err),
+            ..
+        } => is_disconnect_error(err.code),
+        Event::TurnFinished {
+            turn_id,
+            ok: false,
+            interrupted: true,
+            error: Some(err),
+            ..
+        } => turn_id.starts_with("recovered-") && is_disconnect_error(err.code),
+        _ => false,
+    }
+}
+
 /// 提取本会话在 `before_seq` 之前未确认的断流尾部段落（不含 `[用户最新消息]`）。
 pub(super) async fn recover_disconnected_tail(
     engine: &Engine,
@@ -230,19 +251,8 @@ pub(super) async fn recover_disconnected_tail(
     events.reverse();
 
     let boundary = events.iter().rposition(|env| match &env.event {
-        Event::AgentSwitched { .. }
-        | Event::TurnFinished { ok: true, .. }
-        | Event::TurnFinished {
-            interrupted: true, ..
-        } => true,
-        Event::TurnFinished {
-            ok: false,
-            interrupted: false,
-            error,
-            ..
-        } => !error
-            .as_ref()
-            .is_some_and(|err| is_disconnect_error(err.code)),
+        Event::AgentSwitched { .. } | Event::TurnFinished { ok: true, .. } => true,
+        ev @ Event::TurnFinished { .. } => !is_disconnect_turn_finish(ev),
         _ => false,
     });
     let switch_boundary = boundary.and_then(|idx| match &events[idx].event {
@@ -254,17 +264,7 @@ pub(super) async fn recover_disconnected_tail(
             Some(idx) => &events[idx + 1..],
             None => &events[..],
         };
-        tail.iter().any(|env| {
-            matches!(
-                &env.event,
-                Event::TurnFinished {
-                    ok: false,
-                    interrupted: false,
-                    error: Some(err),
-                    ..
-                } if is_disconnect_error(err.code)
-            )
-        })
+        tail.iter().any(|env| is_disconnect_turn_finish(&env.event))
     };
     if !has_disconnect {
         return None;
