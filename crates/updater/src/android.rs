@@ -15,10 +15,10 @@ use url::Url;
 
 use crate::mirror::{
     ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, is_github_host, probe_check_attempts, system_proxy_url,
+    build_download_attempts, env_no_proxy, is_github_host, probe_check_attempts, system_proxy_url,
 };
 use crate::util::{download_progress_pct, parse_semver, sync_parent_dir};
-use crate::verify::{verify_android_manifest, verify_existing_file_sha256};
+use crate::verify::{is_valid_sha256_hex, verify_android_manifest, verify_existing_file_sha256};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
@@ -146,6 +146,13 @@ where
     F: FnMut(u64),
 {
     static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+    let expected_sha256 = release.sha256.trim();
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err("更新清单缺少有效的 SHA-256 校验值".into());
+    }
+    if release.size > MAX_APK_BYTES {
+        return Err("安装包超出安全大小上限".into());
+    }
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|err| format!("创建更新缓存目录失败: {err}"))?;
@@ -153,7 +160,15 @@ where
 
     let final_path = dest_dir.join(format!("MeshAgent-{}.apk", release.version));
     if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
-        if verify_existing_file_sha256(&final_path, &release.sha256).await {
+        let cached_size_ok = if release.size > 0 {
+            tokio::fs::metadata(&final_path)
+                .await
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == release.size)
+        } else {
+            true
+        };
+        if cached_size_ok && verify_existing_file_sha256(&final_path, expected_sha256).await {
             on_progress(100);
             return Ok(final_path);
         }
@@ -202,7 +217,7 @@ where
         match stream_download_and_hash(&client, &url, &part_path, release.size, &mut emit_progress)
             .await
         {
-            Ok(actual_sha256) if actual_sha256.eq_ignore_ascii_case(&release.sha256) => {
+            Ok(actual_sha256) if actual_sha256.eq_ignore_ascii_case(expected_sha256) => {
                 if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(format!("落盘安装包失败: {err}"));
@@ -263,27 +278,25 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     }
 }
 
-/// 判定 `.part` 临时包是否属于陈旧残留：形如 `MeshAgent-{ver}.{pid}.{seq}.apk.part` 且 PID 等于本进程时保留。
+/// 判定 `.part` 临时包是否属于陈旧残留：仅匹配 `MeshAgent-*.apk.part`，保留本进程在途唯一命名分片，绝不误删无关 `.part` 文件。
 fn is_stale_part_file(name: &str, my_pid: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".apk.part") else {
-        return true;
+    let Some(stem) = name
+        .strip_prefix("MeshAgent-")
+        .and_then(|rest| rest.strip_suffix(".apk.part"))
+    else {
+        return false;
     };
     let mut parts = stem.rsplitn(3, '.');
-    let Some(seq) = parts.next() else {
+    let (Some(seq), Some(pid), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
         return true;
     };
-    let Some(pid) = parts.next() else {
-        return true;
-    };
-    let Some(prefix) = parts.next() else {
-        return true;
-    };
-    let looks_unique = prefix.starts_with("MeshAgent-")
+    let is_my_active = parse_semver(ver).is_ok()
         && !pid.is_empty()
         && pid.bytes().all(|b| b.is_ascii_digit())
         && !seq.is_empty()
-        && seq.bytes().all(|b| b.is_ascii_digit());
-    !(looks_unique && pid == my_pid)
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && pid == my_pid;
+    !is_my_active
 }
 
 fn decide_redirect(
@@ -316,9 +329,31 @@ fn decide_redirect(
     Ok(())
 }
 
+fn build_proxy(proxy_url: &Url, no_proxy_raw: Option<&str>) -> Result<Proxy, String> {
+    let proxy = Proxy::all(proxy_url.as_str()).map_err(|err| format!("代理配置无效: {err}"))?;
+    let no_proxy = no_proxy_raw.and_then(reqwest::NoProxy::from_string);
+    Ok(proxy.no_proxy(no_proxy))
+}
+
 fn build_client(
     mirror_prefix: Option<&str>,
     proxy_url: Option<&Url>,
+    total_timeout: Option<Duration>,
+    current_version: &str,
+) -> Result<Client, String> {
+    build_client_with_no_proxy(
+        mirror_prefix,
+        proxy_url,
+        env_no_proxy().as_deref(),
+        total_timeout,
+        current_version,
+    )
+}
+
+fn build_client_with_no_proxy(
+    mirror_prefix: Option<&str>,
+    proxy_url: Option<&Url>,
+    no_proxy_raw: Option<&str>,
     total_timeout: Option<Duration>,
     current_version: &str,
 ) -> Result<Client, String> {
@@ -348,8 +383,7 @@ fn build_client(
         builder = builder.timeout(timeout);
     }
     if let Some(proxy) = proxy_url {
-        let p = Proxy::all(proxy.as_str()).map_err(|err| format!("代理配置无效: {err}"))?;
-        builder = builder.proxy(p);
+        builder = builder.proxy(build_proxy(proxy, no_proxy_raw)?);
     } else {
         builder = builder.no_proxy();
     }
@@ -414,21 +448,42 @@ async fn stream_download_and_hash<F>(
 where
     F: FnMut(u64),
 {
+    if expected_size > MAX_APK_BYTES {
+        return Err("安装包超出安全大小上限".into());
+    }
     let resp = tokio::time::timeout(DOWNLOAD_READ_TIMEOUT, client.get(url.clone()).send())
         .await
         .map_err(|_| "下载响应头超时".to_owned())?
         .map_err(|err| format!("下载请求失败: {err}"))?;
     let status = resp.status();
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(format!("下载源返回 HTTP {}", status.as_u16()));
     }
-    let total = resp
-        .content_length()
-        .filter(|&n| n > 0)
-        .unwrap_or(expected_size);
+    let content_length = resp.content_length();
+    if content_length == Some(0) {
+        return Err("下载的安装包内容为空".into());
+    }
+    if expected_size > 0
+        && let Some(len) = content_length
+        && len != expected_size
+    {
+        return Err(format!(
+            "安装包大小与签名清单不匹配（预期 {expected_size} 字节，响应 {len} 字节）"
+        ));
+    }
+    let total = if expected_size > 0 {
+        expected_size
+    } else {
+        content_length.unwrap_or(0)
+    };
     if total > MAX_APK_BYTES {
         return Err("安装包超出安全大小上限".into());
     }
+    let max_allowed = if expected_size > 0 {
+        expected_size
+    } else {
+        MAX_APK_BYTES
+    };
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -455,8 +510,12 @@ where
         };
         let chunk = chunk.map_err(|err| format!("读取安装包数据失败: {err}"))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_APK_BYTES {
-            return Err("安装包超出安全大小上限".into());
+        if downloaded > max_allowed {
+            return Err(if expected_size > 0 {
+                format!("安装包大小超出签名清单预期（预期 {expected_size} 字节）")
+            } else {
+                "安装包超出安全大小上限".into()
+            });
         }
         hasher.update(&chunk);
         file.write_all(&chunk)
@@ -470,6 +529,14 @@ where
                 on_progress(bounded);
             }
         }
+    }
+    if downloaded == 0 {
+        return Err("下载的安装包内容为空".into());
+    }
+    if expected_size > 0 && downloaded != expected_size {
+        return Err(format!(
+            "安装包下载不完整（预期 {expected_size} 字节，实际 {downloaded} 字节）"
+        ));
     }
     file.sync_all()
         .await

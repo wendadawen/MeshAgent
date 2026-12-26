@@ -9,6 +9,8 @@ async fn cleanup_compares_apks_without_build_metadata() {
     let other_pid_part = dir.join("MeshAgent-1.2.4.0.1.apk.part");
     let active_part = dir.join(format!("MeshAgent-1.2.4.{}.1.apk.part", std::process::id()));
     let unrelated = dir.join("keep-me.txt");
+    let unrelated_part = dir.join("backup.part");
+    let other_apk_part = dir.join("OtherApp-1.2.4.apk.part");
     tokio::fs::create_dir(&dir).await.expect("创建测试目录");
     tokio::fs::write(&same, b"same")
         .await
@@ -28,6 +30,12 @@ async fn cleanup_compares_apks_without_build_metadata() {
     tokio::fs::write(&unrelated, b"note")
         .await
         .expect("写入无关文件");
+    tokio::fs::write(&unrelated_part, b"keep")
+        .await
+        .expect("写入无关 .part 文件");
+    tokio::fs::write(&other_apk_part, b"keep")
+        .await
+        .expect("写入非 MeshAgent 前缀 .apk.part 文件");
     cleanup_stale_apks(&dir, "1.2.3+build.1").await;
     assert!(!same.exists(), "仅构建号更高的同版本安装包应清理");
     assert!(!part.exists(), "旧格式未完成 .part 文件应清理");
@@ -38,6 +46,11 @@ async fn cleanup_compares_apks_without_build_metadata() {
     );
     assert!(newer.exists(), "更高版本的预发布包应保留");
     assert!(unrelated.exists(), "非安装包无关文件不应被清理");
+    assert!(unrelated_part.exists(), "非 MeshAgent 前缀 .part 不得误删");
+    assert!(
+        other_apk_part.exists(),
+        "非 MeshAgent 前缀 .apk.part 不得误删"
+    );
     tokio::fs::remove_dir_all(dir).await.expect("清理测试目录");
 }
 
@@ -220,4 +233,151 @@ fn shared_rustls_config_is_cached_across_calls() {
         Arc::ptr_eq(first.crypto_provider(), second.crypto_provider()),
         "共享 ClientConfig 必须经 OnceLock 缓存复用而非每次重建"
     );
+}
+
+#[tokio::test]
+async fn rejects_size_mismatch_204_empty_body_and_trims_sha256_cache() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-updater-guards-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    // 1. 0 字节文件即使哈希等于空串 SHA-256 也必须被拒绝。
+    let empty_path = dir.join("empty.apk");
+    let empty_sha = hex::encode(Sha256::digest(b""));
+    tokio::fs::write(&empty_path, b"").await.unwrap();
+    assert!(!verify_existing_file_sha256(&empty_path, &empty_sha).await);
+
+    // 2. sha256 带尾部换行/空白时仍应命中本地合法缓存，不得驱逐重下。
+    let cached_data = b"valid-apk-payload";
+    let cached_sha = hex::encode(Sha256::digest(cached_data));
+    let cached_path = dir.join("MeshAgent-2.0.0.apk");
+    tokio::fs::write(&cached_path, cached_data).await.unwrap();
+    let cached_release = VerifiedAndroidRelease {
+        version: "2.0.0".into(),
+        url: Url::parse("file:///MeshAgent-2.0.0.apk").unwrap(),
+        sha256: format!("  {cached_sha}\n"),
+        size: cached_data.len() as u64,
+        notes: None,
+        winning_prefix: None,
+    };
+    let mut cache_progress = Vec::new();
+    let reused = download_verified_apk(
+        &cached_release,
+        "1.0.0",
+        &UpdaterConfig::default(),
+        &dir,
+        |pct| cache_progress.push(pct),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reused, cached_path);
+    assert_eq!(cache_progress, [100]);
+
+    // 3. Content-Length 与签名清单 size 不匹配（16B 错误页 vs 50MB）必须快速拒绝且不得上报 99%。
+    async fn serve_once(response: &'static [u8]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut lines = BufReader::new(&mut socket).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let _ = socket.write_all(response).await;
+            }
+        });
+        addr
+    }
+    use std::net::SocketAddr;
+
+    let err_page_addr =
+        serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n<html>err</html>").await;
+    let mismatch_release = VerifiedAndroidRelease {
+        version: "2.0.1".into(),
+        url: Url::parse(&format!("http://{err_page_addr}/2.0.1.apk")).unwrap(),
+        sha256: hex::encode(Sha256::digest(b"expected")),
+        size: 50_000_000,
+        notes: None,
+        winning_prefix: None,
+    };
+    let mut mismatch_progress = Vec::new();
+    let mismatch_err = download_verified_apk(
+        &mismatch_release,
+        "1.0.0",
+        &UpdaterConfig::default(),
+        &dir,
+        |pct| mismatch_progress.push(pct),
+    )
+    .await
+    .unwrap_err();
+    assert!(mismatch_err.contains("不匹配"));
+    assert!(!mismatch_progress.contains(&99));
+
+    // 4. HTTP 204 No Content 与 chunked 0 字节响应体都必须被拒绝。
+    let no_content_addr = serve_once(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+    let no_content_release = VerifiedAndroidRelease {
+        version: "2.0.2".into(),
+        url: Url::parse(&format!("http://{no_content_addr}/2.0.2.apk")).unwrap(),
+        sha256: empty_sha.clone(),
+        size: 0,
+        notes: None,
+        winning_prefix: None,
+    };
+    assert!(
+        download_verified_apk(
+            &no_content_release,
+            "1.0.0",
+            &UpdaterConfig::default(),
+            &dir,
+            |_| {},
+        )
+        .await
+        .unwrap_err()
+        .contains("204")
+    );
+
+    let empty_chunked_addr =
+        serve_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").await;
+    let empty_chunked_release = VerifiedAndroidRelease {
+        version: "2.0.3".into(),
+        url: Url::parse(&format!("http://{empty_chunked_addr}/2.0.3.apk")).unwrap(),
+        sha256: empty_sha,
+        size: 0,
+        notes: None,
+        winning_prefix: None,
+    };
+    assert!(
+        download_verified_apk(
+            &empty_chunked_release,
+            "1.0.0",
+            &UpdaterConfig::default(),
+            &dir,
+            |_| {},
+        )
+        .await
+        .unwrap_err()
+        .contains("为空")
+    );
+
+    // 5. NO_PROXY 必须生效：死代理下命中 127.0.0.1 时直连本地回环服务应成功。
+    let ok_addr = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let dead_proxy = Url::parse("http://127.0.0.1:1").unwrap();
+    let bypassed_client =
+        build_client_with_no_proxy(None, Some(&dead_proxy), Some("127.0.0.1"), None, "1.0.0")
+            .unwrap();
+    let ok_url = Url::parse(&format!("http://{ok_addr}/ok")).unwrap();
+    let body = fetch_bounded(&bypassed_client, &ok_url, 64).await.unwrap();
+    assert_eq!(body, b"ok");
+
+    tokio::fs::remove_dir_all(&dir).await.unwrap();
 }

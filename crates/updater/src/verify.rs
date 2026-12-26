@@ -105,21 +105,29 @@ pub(crate) fn verify_android_manifest(
     }))
 }
 
-/// 流式校验本地已落盘文件的 SHA-256（堆上缓冲区避免增大 Android IPC Future 栈帧）。
+/// 流式校验本地已落盘非空文件的 SHA-256（堆上缓冲区避免增大 Android IPC Future 栈帧）。
 pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let normalized_expected = expected_hex.trim();
+    if !is_valid_sha256_hex(normalized_expected) {
+        return false;
+    }
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return false;
     };
     let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match file.read(&mut buf).await {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                hasher.update(&buf[..n]);
+            }
             Err(_) => return false,
         }
     }
-    hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_hex)
+    total_bytes > 0 && hex::encode(hasher.finalize()).eq_ignore_ascii_case(normalized_expected)
 }
 
 #[cfg(test)]
