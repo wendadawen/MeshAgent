@@ -248,3 +248,159 @@ async fn blocked_control_write_exits_immediately_on_shutdown() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn unlock_before_bridge_is_rejected_and_preserves_budget_and_unauth_lease() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(serve(listener, RelayConfig::default()));
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (mut hub_ctrl, _) = connect_async(format!("ws://{addr}/hub?node_id=pre-bridge-hub"))
+            .await
+            .expect("hub connect");
+        let (mut link_ws, _) = connect_async(format!("ws://{addr}/link?node_id=pre-bridge-hub"))
+            .await
+            .expect("link connect");
+        let notice = hub_ctrl.next().await.expect("notice").expect("ok");
+        let cid = serde_json::from_str::<serde_json::Value>(notice.to_text().expect("text"))
+            .expect("json")["conn_id"]
+            .as_str()
+            .expect("cid")
+            .to_owned();
+
+        // /bridge 尚未建立时提前发送 unlock：必须返回 ok=false，且不得放开 48 KiB 预建桥读限额。
+        let cmd = serde_json::json!({"type": "unlock", "conn_id": cid});
+        hub_ctrl
+            .send(Message::Text(cmd.to_string().into()))
+            .await
+            .expect("send early unlock");
+        let ack = hub_ctrl.next().await.expect("ack").expect("ok");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(ack.to_text().expect("text")).expect("json"),
+            serde_json::json!({"type": "unlock_ack", "conn_id": cid, "ok": false})
+        );
+
+        // 验证预建桥 48 KiB 限额仍生效：向尚未建桥的 /link 灌入 96 KiB 必须被断开。
+        let _ = link_ws.send(Message::binary(vec![0x5Au8; 96 * 1024])).await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), link_ws.next())
+            .await
+            .expect("超限 Link 应被立即断开");
+        assert!(
+            matches!(ended, None | Some(Err(_) | Ok(Message::Close(_)))),
+            "预建桥超限 Link 不应继续存活: {ended:?}"
+        );
+
+        // 再建一条正常 Link 并先完成 /bridge，此时 unlock 必须返回 ok=true。
+        let (mut link2, _) = connect_async(format!("ws://{addr}/link?node_id=pre-bridge-hub"))
+            .await
+            .expect("link2");
+        let notice2 = hub_ctrl.next().await.expect("notice2").expect("ok");
+        let cid2 = serde_json::from_str::<serde_json::Value>(notice2.to_text().expect("text"))
+            .expect("json")["conn_id"]
+            .as_str()
+            .expect("cid2")
+            .to_owned();
+        let (mut bridge2, _) = connect_async(format!("ws://{addr}/bridge?conn_id={cid2}"))
+            .await
+            .expect("bridge2");
+        hub_ctrl
+            .send(Message::Text(
+                serde_json::json!({"type": "unlock", "conn_id": cid2})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send unlock after bridge");
+        let ack2 = hub_ctrl.next().await.expect("ack2").expect("ok");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(ack2.to_text().expect("text")).expect("json"),
+            serde_json::json!({"type": "unlock_ack", "conn_id": cid2, "ok": true})
+        );
+        // 放行后 96 KiB 载荷应经标准 64 KiB 分片正常透传。
+        let payload = vec![0xA5u8; 96 * 1024];
+        mesh_transport::shared::send_fragmented(
+            &mut link2,
+            payload.clone().into(),
+            tokio_tungstenite::tungstenite::protocol::frame::coding::Data::Binary,
+        )
+        .await
+        .expect("send large");
+        assert_eq!(
+            bridge2.next().await.transpose().expect("recv large"),
+            Some(Message::binary(payload))
+        );
+    })
+    .await
+    .expect("预建桥提前解锁回归超时");
+    server.abort();
+}
+
+#[tokio::test]
+async fn unlock_from_stale_hub_generation_is_rejected() {
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let state = Arc::new(RelayState::new(RelayConfig::default()));
+    let (h1_io, h1_peer) = tokio::io::duplex(4096);
+    let h1_ws = WebSocketStream::from_raw_socket(h1_io, Role::Server, None).await;
+    let mut h1_client = WebSocketStream::from_raw_socket(h1_peer, Role::Client, None).await;
+    let h1_slot = Arc::clone(&state.hub_control_slots)
+        .try_acquire_owned()
+        .expect("slot1");
+    let (_tx1, rx1) = mpsc::channel(4);
+    let h1_gen = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
+    let h2_gen = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
+
+    // hubs 中当前活跃代际已是 h2_gen，同时存在一条属于 h2_gen 且已建桥的活跃 Link。
+    let (h2_tx, _h2_rx) = mpsc::channel(4);
+    let (h2_stop, _h2_stop_rx) = oneshot::channel();
+    state.lock_hubs().insert(
+        "gen-unlock-hub".into(),
+        HubEntry {
+            generation: h2_gen,
+            slot: h1_slot,
+            stop: h2_stop,
+            tx: h2_tx,
+        },
+    );
+    let budget = Arc::new(AtomicUsize::new(1024));
+    let guard = Arc::new(IpGuard::default());
+    let ip_permit = guard
+        .try_enter_link("198.51.100.12".parse().expect("ip"))
+        .expect("ip permit");
+    state.lock_links().insert(
+        "link-on-h2".into(),
+        ActiveLink {
+            node_id: "gen-unlock-hub".into(),
+            hub_gen: h2_gen,
+            waiter: None,
+            budget: Arc::clone(&budget),
+            unauth: ip_permit.unauth_lease(),
+        },
+    );
+
+    // 旧代际 h1_gen 的 hub_control 试图 unlock 新代际 h2_gen 的活跃 Link，必须被拒绝。
+    let ctrl_state = Arc::clone(&state);
+    let ctrl_task = tokio::spawn(async move {
+        handlers::hub_control(h1_ws, "gen-unlock-hub", h1_gen, &ctrl_state, rx1).await;
+    });
+    h1_client
+        .send(Message::Text(
+            r#"{"type":"unlock","conn_id":"link-on-h2"}"#.into(),
+        ))
+        .await
+        .expect("send stale unlock");
+    let ack = tokio::time::timeout(Duration::from_secs(2), h1_client.next())
+        .await
+        .expect("ack timeout")
+        .expect("ack frame")
+        .expect("ok");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(ack.to_text().expect("text")).expect("json"),
+        serde_json::json!({"type": "unlock_ack", "conn_id": "link-on-h2", "ok": false})
+    );
+    assert_eq!(budget.load(Ordering::Acquire), 1024, "预算不得被旧代际放开");
+    drop(h1_client);
+    let _ = tokio::time::timeout(Duration::from_secs(1), ctrl_task).await;
+}

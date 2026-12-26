@@ -104,7 +104,7 @@ pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         _ = replaced => return Ok(()),
-        _ = hub_control(ws, &node_id, &state, rx) => {}
+        _ = hub_control(ws, &node_id, generation, &state, rx) => {}
     }
     cleanup_hub_on_exit(&state, &node_id, generation, owner);
     Ok(())
@@ -129,9 +129,10 @@ fn cleanup_hub_on_exit(
     }
 }
 
-async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     node_id: &str,
+    generation: u64,
     state: &RelayState,
     mut rx: mpsc::Receiver<String>,
 ) {
@@ -170,9 +171,16 @@ async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                                 continue;
                             }
                             let ok = {
+                                // 严格按 hubs -> active_links 顺序加锁：仅允许当前活跃代际的 Hub 解锁已完成 /bridge 建桥的同代际 Link。
+                                let hubs = state.lock_hubs();
                                 let links = state.lock_links();
-                                if let Some(active) = links.get(&conn_id)
+                                if hubs
+                                    .get(node_id)
+                                    .is_some_and(|entry| entry.generation == generation)
+                                    && let Some(active) = links.get(&conn_id)
                                     && active.node_id == node_id
+                                    && active.hub_gen == generation
+                                    && active.waiter.is_none()
                                 {
                                     active.budget.store(usize::MAX, Ordering::Release);
                                     active.unauth.release();
