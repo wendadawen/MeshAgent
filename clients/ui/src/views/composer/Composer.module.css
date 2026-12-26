@@ -15,6 +15,10 @@
   border-top-right-radius: 0;
 }
 
+.boxWithQueue .grow {
+  border-radius: 0;
+}
+
 .focus {
   box-shadow:
     var(--shadow-float),
@@ -63,9 +67,17 @@
   }
 }
 
+@media (hover: none) and (pointer: coarse) {
+  .grip::after {
+    opacity: 0.7;
+  }
+}
+
 /* 自动增高：rAF 测算 scrollHeight 写入局部 --ta-h，消除 attr() 双份排版镜像。 */
 .grow {
   display: block;
+  overflow: hidden;
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
 }
 
 .grow > textarea {
@@ -75,6 +87,7 @@
   min-height: max(calc(var(--lh-input) + 14px), var(--input-min));
   max-height: max(calc(var(--lh-input) * 8 + 17px), var(--input-min));
   padding: 11px 16px 4px;
+  scroll-padding-top: 11px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   resize: none;
@@ -367,7 +380,8 @@
   .grow > textarea {
     min-height: calc(var(--lh-input) + 14px);
     max-height: min(calc(var(--lh-input) * 6 + 14px), 26dvh);
-    padding: 11px 14px 4px;
+    padding: 12px 14px 4px;
+    scroll-padding-top: 12px;
     font-size: var(--fs-body);
   }
 

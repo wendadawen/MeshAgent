@@ -1,6 +1,6 @@
 // 会话模型选择。跨 Agent 切换先选好目标配置，确认后一次提交。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, Segmented, Switch } from "../../components/controls";
@@ -73,21 +73,45 @@ export function ModelMenu({
     });
   }, [models, query, showSearch]);
 
+  const tablistId = useId();
+  const tabRefs = useRef<Map<ProviderKind, HTMLButtonElement>>(new Map());
+  const availableProviders = useMemo(() => providers.filter((p) => p.available), [providers]);
+  const showAgentTabs = availableProviders.length > 1;
+  const isProviderDisabled = (p: (typeof providers)[number]) =>
+    submitting ||
+    (p.models.length > 0 &&
+      !filterVisibleModels(p.models, undefined, {
+        hiddenIds: modelPrefs.hidden_models?.[p.kind],
+        pinnedIds: modelPrefs.pinned_models?.[p.kind],
+      }).length &&
+      p.kind !== session.provider);
+  const draftProviderInfo = draft
+    ? availableProviders.find((entry) => entry.kind === draft.provider)
+    : undefined;
+  const draftProviderAvailable = Boolean(
+    draftProviderInfo && !isProviderDisabled(draftProviderInfo),
+  );
+
   const update = (change: Partial<Selection>) => {
     if (submittingRef.current || submitting || offlineLock) return;
     if (draft) {
-      setDraft({ ...draft, ...change });
+      const merged = { ...draft, ...change };
+      const targetModel = models.find((m) => m.id === merged.model) ?? current;
+      const clamped = targetModel ? selectModel(targetModel, merged) : merged;
+      setDraft({ provider: draft.provider, ...clamped });
     } else {
-      const next = { ...activeSession, ...change };
-      if (onChoose) onChoose(next);
+      const merged = { ...activeSession, ...change };
+      const targetModel = models.find((m) => m.id === merged.model) ?? current;
+      const clamped = targetModel ? selectModel(targetModel, merged) : merged;
+      if (onChoose) onChoose({ provider: activeSession.provider, ...clamped });
       else
         void setModel(
           session.id,
-          next.model,
-          next.effort,
-          next.fast,
-          next.thinking,
-          next.context_tier,
+          clamped.model,
+          clamped.effort,
+          clamped.fast,
+          clamped.thinking,
+          clamped.context_tier,
         );
     }
   };
@@ -111,8 +135,35 @@ export function ModelMenu({
     setDraft({ provider, ...selection });
   };
 
+  const onTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    const enabled = availableProviders.filter((p) => !isProviderDisabled(p));
+    if (enabled.length === 0) return;
+    const curIdx = enabled.findIndex((p) => p.kind === choice.provider);
+    let nextIdx = curIdx < 0 ? 0 : curIdx;
+    if (e.key === "ArrowRight") nextIdx = (nextIdx + 1) % enabled.length;
+    else if (e.key === "ArrowLeft") nextIdx = (nextIdx - 1 + enabled.length) % enabled.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else nextIdx = enabled.length - 1;
+    const target = enabled[nextIdx];
+    if (!target) return;
+    e.preventDefault();
+    chooseAgent(target.kind);
+    tabRefs.current.get(target.kind)?.focus({ preventScroll: true });
+  };
+
   const confirm = () => {
-    if (!draft || busy || submittingRef.current || offlineLock) return;
+    if (
+      !draft ||
+      !draftProviderAvailable ||
+      !current ||
+      busy ||
+      submittingRef.current ||
+      offlineLock
+    )
+      return;
     if (onChoose) {
       onChoose(draft);
       onClose?.();
@@ -136,8 +187,8 @@ export function ModelMenu({
     });
   };
 
-  const availableProviders = useMemo(() => providers.filter((p) => p.available), [providers]);
-  const showAgentTabs = availableProviders.length > 1;
+  const panelId = `${tablistId}-panel`;
+  const activeTabId = `${tablistId}-tab-${choice.provider}`;
 
   return (
     <Popover
@@ -148,33 +199,42 @@ export function ModelMenu({
       className={styles.mpop}
     >
       {showAgentTabs ? (
-        <div className={styles.agents} role="tablist" aria-label="选择 Agent">
-          {availableProviders.map((p) => (
-            <button
-              key={p.kind}
-              type="button"
-              role="tab"
-              aria-selected={choice.provider === p.kind}
-              disabled={
-                submitting ||
-                (p.models.length > 0 &&
-                  !filterVisibleModels(p.models, undefined, {
-                    hiddenIds: modelPrefs.hidden_models?.[p.kind],
-                    pinnedIds: modelPrefs.pinned_models?.[p.kind],
-                  }).length &&
-                  p.kind !== session.provider)
-              }
-              onClick={() => chooseAgent(p.kind)}
-            >
-              {VENDOR_NAME[p.kind]}
-            </button>
-          ))}
+        <div
+          className={styles.agents}
+          role="tablist"
+          aria-label="选择 Agent"
+          onKeyDown={onTabKeyDown}
+        >
+          {availableProviders.map((p) => {
+            const tabId = `${tablistId}-tab-${p.kind}`;
+            const selected = choice.provider === p.kind;
+            return (
+              <button
+                key={p.kind}
+                id={tabId}
+                ref={(el) => {
+                  if (el) tabRefs.current.set(p.kind, el);
+                  else tabRefs.current.delete(p.kind);
+                }}
+                type="button"
+                role="tab"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected}
+                aria-controls={panelId}
+                disabled={isProviderDisabled(p)}
+                onClick={() => chooseAgent(p.kind)}
+              >
+                {VENDOR_NAME[p.kind]}
+              </button>
+            );
+          })}
         </div>
       ) : null}
       <div
+        id={showAgentTabs ? panelId : undefined}
         className={styles.mpanel}
         role={showAgentTabs ? "tabpanel" : undefined}
-        aria-label={showAgentTabs ? VENDOR_NAME[choice.provider] : undefined}
+        aria-labelledby={showAgentTabs ? activeTabId : undefined}
       >
         {showSearch ? (
           <div className={styles.msearch}>
@@ -188,7 +248,13 @@ export function ModelMenu({
               onCompositionStart={ime.onCompositionStart}
               onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(event) => {
-                if (ime.shouldIgnoreKeyDown(event)) return;
+                if (ime.shouldIgnoreKeyDown(event)) {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                  return;
+                }
                 if (event.key === "Escape" && query) {
                   event.preventDefault();
                   event.stopPropagation();
@@ -320,18 +386,20 @@ export function ModelMenu({
           <Button
             size="xs"
             variant="primary"
-            disabled={busy || submitting || offlineLock || !current}
+            disabled={busy || submitting || offlineLock || !current || !draftProviderAvailable}
             onClick={() => void confirm()}
           >
             {offlineLock
               ? "离线不可切换"
-              : busy
-                ? "空闲后可切换"
-                : submitting
-                  ? "切换中…"
-                  : onChoose
-                    ? "使用此模型"
-                    : "确认切换"}
+              : !draftProviderAvailable
+                ? "厂商不可用"
+                : busy
+                  ? "空闲后可切换"
+                  : submitting
+                    ? "切换中…"
+                    : onChoose
+                      ? "使用此模型"
+                      : "确认切换"}
           </Button>
         ) : busy ? (
           <span>下一轮生效</span>

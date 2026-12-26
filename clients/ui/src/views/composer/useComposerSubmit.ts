@@ -106,6 +106,7 @@ export function useComposerSubmit(opts: {
       !archived && interactive && ready && liveInput && (imagesOk || current.images.length === 0);
     if (!canSubmit) return;
     closeMention();
+    closeModel();
     if (onStartSend) {
       if (sendingRef.current) return;
       sendingRef.current = true;
@@ -182,19 +183,30 @@ export function useComposerSubmit(opts: {
       }
       return;
     }
-    if (
-      showMention &&
-      mention &&
-      mentionResultQuery === mention.query &&
-      handleMentionKeyDown(
-        e,
-        mentionMatches,
-        mentionActiveIndex,
-        setMentionActiveIndex,
-        pickMention,
-      )
-    ) {
-      return;
+    if (showMention && mention) {
+      if (mentionResultQuery === mention.query) {
+        if (
+          handleMentionKeyDown(
+            e,
+            mentionMatches,
+            mentionActiveIndex,
+            setMentionActiveIndex,
+            pickMention,
+          )
+        ) {
+          return;
+        }
+      } else if (
+        (e.key === "Enter" || e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        // 防抖或检索未完成时拦截回车/Tab/方向键，避免未补全的 @query 被误发给 Agent。
+        e.preventDefault();
+        return;
+      }
     }
     // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
     syncDraftFromDom(e.currentTarget.value);

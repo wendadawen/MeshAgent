@@ -13,10 +13,16 @@ export interface MentionMatch {
   query: string;
 }
 
-const VALID_PREFIX_RE = /(?:^|[\s([{"'，。；：、,!！?？])$/;
+const VALID_PREFIX_RE =
+  /(?:^|[\s([{"'（【《「『“‘—，。；：、,!！?？\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af])$/;
+const TOKEN_TAIL_STOP_RE = /[\s)\]}"'）】》」『”’，。；：、,!！?？]/;
 const MENTION_DEBOUNCE_MS = 120;
 const MAX_RESULTS = 8;
 const EMPTY_MATCHES: FileSearchMatch[] = [];
+
+export function mentionOptionId(listboxId: string, index: number): string {
+  return `${listboxId}-opt-${index}`;
+}
 
 /** 解析光标前正在输入的 `@路径` 片段；忽略邮箱等中间带字符的 `@`。 */
 export function detectAtMention(text: string, cursor: number): MentionMatch | null {
@@ -31,14 +37,18 @@ export function detectAtMention(text: string, cursor: number): MentionMatch | nu
   return { start: atIdx, end: cursor, query };
 }
 
-/** 用选中相对路径替换光标前的 `@query`，并在末尾补一个空格方便继续输入。 */
+/** 用选中相对路径替换光标处的 `@query`（连带吞掉中段替换时残留的旧路径尾段），并在末尾补空格。 */
 export function applyAtMention(
   text: string,
   mention: MentionMatch,
   path: string,
 ): { nextText: string; nextCursor: number } {
+  let replaceEnd = mention.end;
+  while (replaceEnd < text.length && !TOKEN_TAIL_STOP_RE.test(text[replaceEnd]!)) {
+    replaceEnd += 1;
+  }
   const inserted = `@${path} `;
-  const nextText = text.slice(0, mention.start) + inserted + text.slice(mention.end);
+  const nextText = text.slice(0, mention.start) + inserted + text.slice(replaceEnd);
   return { nextText, nextCursor: mention.start + inserted.length };
 }
 
@@ -162,6 +172,7 @@ function splitPath(path: string): { name: string; dir: string } {
 }
 
 export const FileMentionPopover = memo(function FileMentionPopover(props: {
+  listboxId?: string;
   query: string;
   matches: FileSearchMatch[];
   loading: boolean;
@@ -172,6 +183,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   onInteractStart?: () => void;
 }) {
   const {
+    listboxId = "file-mention-listbox",
     query,
     matches,
     loading,
@@ -243,6 +255,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   return (
     <div
       ref={popRef}
+      id={listboxId}
       tabIndex={-1}
       className={styles.popover}
       role="listbox"
@@ -251,14 +264,14 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
       onPointerDownCapture={onInteractStart}
       onTouchStartCapture={onInteractStart}
       onPointerDown={(e) => {
-        // 桌面端点击弹层头部/选项保持输入框焦点；触屏与滚动条保持原生交互不吞点击。
-        if (
-          e.pointerType !== "touch" &&
-          e.target instanceof Element &&
-          e.target.closest('[role="option"]')
-        ) {
-          e.preventDefault();
+        // 桌面端点击弹层头部/空白/选项均保持输入框焦点；触屏与列表原生滚动条不阻断默认行为。
+        if (e.pointerType === "touch") return;
+        const listEl = listRef.current;
+        if (listEl && e.target === listEl) {
+          const rect = listEl.getBoundingClientRect();
+          if (e.clientX >= rect.left + listEl.clientWidth) return;
         }
+        e.preventDefault();
       }}
       onBlur={(e) => {
         const next = e.relatedTarget;
@@ -287,6 +300,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
             return (
               <button
                 key={`${match.path}:${match.line ?? ""}`}
+                id={mentionOptionId(listboxId, idx)}
                 type="button"
                 role="option"
                 aria-selected={selected}

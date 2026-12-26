@@ -76,7 +76,24 @@ function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
   });
 }
 
-/** 处理混合剪贴板（富文本/文字 + 图片）：保留纯文本插入光标处并附加图片，防误吞文字。 */
+function isSessionArchived(sessionId: string): boolean {
+  return useMesh.getState().sessions.some((s) => s.id === sessionId && s.archived);
+}
+
+/** 处理混合剪贴板（富文本/文字 + 图片）：保留纯文本插入光标处并附加图片，兼容仅提供 items 的 WebView。 */
+function extractClipboardFiles(clipboardData: DataTransfer): File[] {
+  const direct = Array.from(clipboardData.files ?? []);
+  if (direct.some((f) => resolveImageMime(f).kind !== "ignore")) return direct;
+  const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+  const fromItems: File[] = [];
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    const f = item.getAsFile();
+    if (f) fromItems.push(f);
+  }
+  return fromItems.length > 0 ? fromItems : direct;
+}
+
 function insertClipboardTextAndImages(opts: {
   clipboardData: DataTransfer;
   target: HTMLTextAreaElement;
@@ -84,7 +101,7 @@ function insertClipboardTextAndImages(opts: {
   onFiles: (files: File[]) => void;
   preventDefault: () => void;
 }): void {
-  const files = Array.from(opts.clipboardData.files);
+  const files = extractClipboardFiles(opts.clipboardData);
   if (!files.some((f) => resolveImageMime(f).kind !== "ignore")) return;
   const plainText =
     typeof opts.clipboardData.getData === "function"
@@ -115,7 +132,11 @@ function addComposerImages(opts: {
   const originHubId = useMesh.getState().hubId;
   const queueKey = `${originHubId ?? ""}:${sessionId}`;
   enqueueImageAdd(queueKey, async () => {
-    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) return;
+    const stillValid = () =>
+      isHubEpoch(epoch) &&
+      useMesh.getState().hubId === originHubId &&
+      !isSessionArchived(sessionId);
+    if (!stillValid()) return;
     const resolved = files.map((f) => ({ file: f, info: resolveImageMime(f) }));
     const supported = resolved.filter(
       (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
@@ -130,9 +151,14 @@ function addComposerImages(opts: {
       toast(`${modelName} 不支持图片`, "alert");
       return;
     }
+    let emptyCount = 0;
     let rawExceeded = false;
     let singleExceeded = false;
     const valid = supported.filter(({ file, info }) => {
+      if (file.size === 0) {
+        emptyCount += 1;
+        return false;
+      }
       // 可压缩原图先仅按 50 MB 防解码 OOM 拦截，压缩后再按实际字节做 10 MB / 20 MB 精确校验；
       // 不可压缩格式（GIF 或无 createImageBitmap 环境）原图大小即最终大小，直接提前拦截省内存。
       if (canCompressImage(info.mime)) {
@@ -148,6 +174,9 @@ function addComposerImages(opts: {
       }
       return true;
     });
+    if (emptyCount > 0) {
+      toast("图片文件为空，无法添加", "alert");
+    }
     if (rawExceeded) {
       toast("单张原图不能超过 50 MB", "alert");
     }
@@ -156,76 +185,114 @@ function addComposerImages(opts: {
     }
     if (valid.length === 0) return;
     const existingImages = draftOf(sessionId).images;
-    const currentCount = existingImages.length;
-    if (currentCount + valid.length > MAX_IMAGES) {
+    if (existingImages.length >= MAX_IMAGES) {
       toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
+      return;
     }
-    const withinCount = valid.slice(0, Math.max(0, MAX_IMAGES - currentCount));
-    let usedBytes = existingImages.reduce((sum, img) => sum + imageByteSize(img), 0);
-    const accepted: typeof withinCount = [];
+    const remainingSlots = MAX_IMAGES - existingImages.length;
+    const seen = new Set(existingImages.map(imageFingerprint));
+    const added: ImageAttachment[] = [];
+    const existingBytes = existingImages.reduce((sum, img) => sum + imageByteSize(img), 0);
+    let preBytes = existingBytes;
+    let usedBytes = existingBytes;
     let totalExceeded = false;
-    for (const item of withinCount) {
+    let postSingleExceeded = false;
+    let failedCount = 0;
+    let duplicateCount = 0;
+    let countOverflow = false;
+    const candidates: typeof valid = [];
+    for (const item of valid) {
       if (!canCompressImage(item.info.mime)) {
-        if (usedBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
+        if (preBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
           totalExceeded = true;
           continue;
         }
-        usedBytes += item.file.size;
+        preBytes += item.file.size;
       }
-      accepted.push(item);
+      candidates.push(item);
     }
     if (totalExceeded) {
       toast("图片总大小不能超过 20 MB", "alert");
     }
-    if (accepted.length === 0) return;
-    const read: Array<ImageAttachment | null> = new Array(accepted.length).fill(null);
-    const indexed = accepted.map((item, idx) => ({ item, idx }));
-    await runWithConcurrency(
-      indexed,
-      2,
-      async ({ item, idx }) => {
-        read[idx] = await readImage(item.file, item.info.mime);
-      },
-      () => isHubEpoch(epoch) && useMesh.getState().hubId === originHubId,
-    );
-    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) return;
-    let postSingleExceeded = false;
-    let failedCount = 0;
-    const added = read.filter((x): x is ImageAttachment => {
-      if (x === null) {
-        failedCount += 1;
-        return false;
+    if (candidates.length === 0) return;
+
+    // 按并发上限 2 分批解码并即时去重：混含重复图时继续顺延读取有效新图，一旦填满剩余槽位立即停止。
+    for (let cursor = 0; cursor < candidates.length; cursor += 2) {
+      if (!stillValid()) return;
+      if (added.length >= remainingSlots) {
+        countOverflow = true;
+        break;
       }
-      if (imageByteSize(x) > MAX_IMAGE_BYTES) {
-        postSingleExceeded = true;
-        return false;
+      const wave = candidates.slice(cursor, cursor + 2);
+      const waveResults: Array<ImageAttachment | null> = new Array(wave.length).fill(null);
+      await runWithConcurrency(
+        wave.map((item, idx) => ({ item, idx })),
+        2,
+        async ({ item, idx }) => {
+          waveResults[idx] = await readImage(item.file, item.info.mime);
+        },
+        stillValid,
+      );
+      if (!stillValid()) return;
+      for (const img of waveResults) {
+        if (img === null || imageByteSize(img) === 0) {
+          failedCount += 1;
+          continue;
+        }
+        const size = imageByteSize(img);
+        if (size > MAX_IMAGE_BYTES) {
+          postSingleExceeded = true;
+          continue;
+        }
+        const fp = imageFingerprint(img);
+        if (seen.has(fp)) {
+          duplicateCount += 1;
+          continue;
+        }
+        if (added.length >= remainingSlots) {
+          countOverflow = true;
+          continue;
+        }
+        if (usedBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+          totalExceeded = true;
+          continue;
+        }
+        seen.add(fp);
+        usedBytes += size;
+        added.push(img);
       }
-      return true;
-    });
+    }
     if (failedCount > 0) {
       toast("部分图片读取失败，请重试", "alert");
     }
     if (postSingleExceeded && !singleExceeded) {
       toast("单张图片不能超过 10 MB", "alert");
     }
-    if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId) {
+    if (added.length === 0 || !stillValid()) {
+      if (duplicateCount > 0) toast(`已跳过 ${duplicateCount} 张重复图片`, "alert");
+      if (countOverflow) toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
       return;
     }
     let latestOverflow = false;
-    let duplicateCount = 0;
+    let latestDup = 0;
+    let latestCountOverflow = false;
     updateDraftImages(sessionId, (currentImages) => {
       const seenFingerprints = new Set(currentImages.map(imageFingerprint));
       let latestBytes = currentImages.reduce((sum, img) => sum + imageByteSize(img), 0);
       const merged = [...currentImages];
       latestOverflow = false;
-      duplicateCount = 0;
+      latestDup = 0;
+      latestCountOverflow = false;
       for (const img of added) {
         const fp = imageFingerprint(img);
         if (seenFingerprints.has(fp)) {
-          duplicateCount += 1;
+          latestDup += 1;
           continue;
         }
-        if (merged.length >= MAX_IMAGES) break;
+        if (merged.length >= MAX_IMAGES) {
+          latestCountOverflow = true;
+          continue;
+        }
         const size = imageByteSize(img);
         if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
           latestOverflow = true;
@@ -237,8 +304,12 @@ function addComposerImages(opts: {
       }
       return merged.length !== currentImages.length ? merged : currentImages;
     });
-    if (duplicateCount > 0) {
-      toast(`已跳过 ${duplicateCount} 张重复图片`, "alert");
+    const totalDup = duplicateCount + latestDup;
+    if (totalDup > 0) {
+      toast(`已跳过 ${totalDup} 张重复图片`, "alert");
+    }
+    if (countOverflow || latestCountOverflow) {
+      toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
     }
     if (latestOverflow && !totalExceeded) {
       toast("图片总大小不能超过 20 MB", "alert");
@@ -253,6 +324,7 @@ const PICKER_FOCUS_SETTLE_MS = 300;
 export function useSingleImagePicker(
   inputRef: RefObject<HTMLInputElement | null>,
   onPickFiles: (files: File[]) => void,
+  scope?: { sid: string; hubId: string | null; archived: boolean },
 ) {
   const [picking, setPicking] = useState(false);
   const busyRef = useRef(false);
@@ -260,8 +332,11 @@ export function useSingleImagePicker(
   const noBlurTimerRef = useRef<number | null>(null);
   const settleTimerRef = useRef<number | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
+  const originRef = useRef<{ sid: string; hubId: string | null; epoch: number } | null>(null);
   const onPickRef = useRef(onPickFiles);
   onPickRef.current = onPickFiles;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
 
   const release = useCallback(() => {
     if (noBlurTimerRef.current !== null) {
@@ -275,6 +350,7 @@ export function useSingleImagePicker(
     cleanupRef.current?.();
     cleanupRef.current = null;
     sawBackgroundRef.current = false;
+    originRef.current = null;
     if (busyRef.current) {
       busyRef.current = false;
       setPicking(false);
@@ -283,11 +359,23 @@ export function useSingleImagePicker(
 
   useEffect(() => release, [release]);
 
+  useEffect(() => {
+    release();
+    if (inputRef.current) inputRef.current.value = "";
+  }, [scope?.sid, scope?.hubId, scope?.archived, inputRef, release]);
+
   const openPicker = useCallback(() => {
     const el = inputRef.current;
-    if (busyRef.current || !el) return;
+    if (busyRef.current || !el || scopeRef.current?.archived) return;
     busyRef.current = true;
     sawBackgroundRef.current = false;
+    if (scopeRef.current) {
+      originRef.current = {
+        sid: scopeRef.current.sid,
+        hubId: scopeRef.current.hubId,
+        epoch: currentHubEpoch(),
+      };
+    }
     setPicking(true);
 
     const markBackground = () => {
@@ -331,10 +419,24 @@ export function useSingleImagePicker(
 
   const onInputChange = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
+      const origin = originRef.current;
+      const cur = scopeRef.current;
       release();
       const files = Array.from(e.target.files ?? []);
       e.target.value = "";
-      if (files.length > 0) onPickRef.current(files);
+      if (files.length === 0) return;
+      if (cur?.archived) return;
+      if (origin && cur) {
+        if (
+          origin.sid !== cur.sid ||
+          origin.hubId !== cur.hubId ||
+          !isHubEpoch(origin.epoch) ||
+          isSessionArchived(origin.sid)
+        ) {
+          return;
+        }
+      }
+      onPickRef.current(files);
     },
     [release],
   );
@@ -369,19 +471,31 @@ export function useComposerAttachments(opts: {
   } = opts;
   const [dropping, setDropping] = useState(false);
 
-  // 拖拽取消（如按 Escape 或切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
+  // 拖拽取消（如按 Escape 或失焦切窗口）可能不触发目标元素的 dragleave/drop，全局监听确保高亮态复位。
   useEffect(() => {
     if (!dropping) return;
     const clearDrop = () => setDropping(false);
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") clearDrop();
+    };
     window.addEventListener("dragend", clearDrop);
     window.addEventListener("drop", clearDrop);
+    window.addEventListener("blur", clearDrop);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("dragend", clearDrop);
       window.removeEventListener("drop", clearDrop);
+      window.removeEventListener("blur", clearDrop);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [dropping]);
 
+  useEffect(() => {
+    if (archived) setDropping(false);
+  }, [archived, sid]);
+
   const addImages = (files: File[]) => {
+    if (archived) return;
     flushText(sid, inputRef.current?.value ?? textRef.current, hubId);
     addComposerImages({
       sessionId: sid,
@@ -390,7 +504,11 @@ export function useComposerAttachments(opts: {
       modelName,
     });
   };
-  const { picking, openPicker, onInputChange } = useSingleImagePicker(fileRef, addImages);
+  const { picking, openPicker, onInputChange } = useSingleImagePicker(fileRef, addImages, {
+    sid,
+    hubId,
+    archived,
+  });
 
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (archived) return;
@@ -404,6 +522,7 @@ export function useComposerAttachments(opts: {
   };
 
   const onDragOver = (e: DragEvent) => {
+    if (archived) return;
     if (
       e.dataTransfer.types.includes("Files") ||
       e.dataTransfer.types.includes(FILE_MENTION_DRAG_MIME)
@@ -431,9 +550,10 @@ export function useComposerAttachments(opts: {
 
   const removeImage = useCallback(
     (index: number) => {
+      if (archived) return;
       updateDraftImages(sid, (images) => images.filter((_, j) => j !== index));
     },
-    [sid],
+    [sid, archived],
   );
 
   return {

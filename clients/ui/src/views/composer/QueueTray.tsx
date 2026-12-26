@@ -37,7 +37,7 @@ export const QueueTray = memo(function QueueTray(props: {
   } = props;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [savingId, setSavingId] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const trayRef = useRef<HTMLDivElement>(null);
@@ -54,12 +54,14 @@ export const QueueTray = memo(function QueueTray(props: {
   sessionIdRef.current = sessionId;
   const editingIdRef = useRef<string | null>(editingId);
   editingIdRef.current = editingId;
+  const savingIdRef = useRef<string | null>(savingId);
+  savingIdRef.current = savingId;
   const ime = useCompositionGuard();
 
   useEffect(() => {
     setEditingId(null);
     setDraftText("");
-    setSaving(false);
+    setSavingId(null);
     setResuming(false);
     setMobileExpanded(false);
   }, [sessionId]);
@@ -69,7 +71,7 @@ export const QueueTray = memo(function QueueTray(props: {
     if (editingId && !queue.some((it) => it.id === editingId)) {
       setEditingId(null);
       setDraftText("");
-      setSaving(false);
+      setSavingId((prev) => (prev === editingId ? null : prev));
     }
   }, [editingId, queue]);
 
@@ -151,8 +153,10 @@ export const QueueTray = memo(function QueueTray(props: {
   const showHeader = held || queue.length > 1;
   const collapseMobile = queue.length > 1 && !mobileExpanded && editingId === null;
 
+  const saving = savingId !== null && savingId === editingId;
+
   const beginEdit = (item: QueuedMessage) => {
-    if (!canMutate || isBusy?.(item.id)) return;
+    if (!canMutate || isBusy?.(item.id) || savingIdRef.current !== null) return;
     setEditingId(item.id);
     setDraftText(item.text);
     setMobileExpanded(true);
@@ -161,11 +165,11 @@ export const QueueTray = memo(function QueueTray(props: {
   const cancelEdit = () => {
     setEditingId(null);
     setDraftText("");
-    setSaving(false);
+    setSavingId(null);
   };
 
   const commitEdit = async (item: QueuedMessage) => {
-    if (saving || !canMutate || isBusy?.(item.id)) return;
+    if (savingIdRef.current !== null || !canMutate || isBusy?.(item.id)) return;
     const trimmed = draftText.trim();
     if (!trimmed && item.images.length === 0) return;
     if (trimmed === item.text.trim()) {
@@ -174,7 +178,7 @@ export const QueueTray = memo(function QueueTray(props: {
     }
     const expectedSid = sessionId;
     const expectedEditId = item.id;
-    setSaving(true);
+    setSavingId(expectedEditId);
     try {
       const ok = await onEdit(item.id, trimmed);
       if (
@@ -189,9 +193,9 @@ export const QueueTray = memo(function QueueTray(props: {
       if (
         mountedRef.current &&
         sessionIdRef.current === expectedSid &&
-        editingIdRef.current === expectedEditId
+        savingIdRef.current === expectedEditId
       ) {
-        setSaving(false);
+        setSavingId(null);
       }
     }
   };
@@ -264,7 +268,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   rows={1}
                   className={styles.editInput}
                   value={draftText}
-                  disabled={saving || itemBusy}
+                  disabled={!canMutate || saving || itemBusy}
                   aria-label="编辑排队消息"
                   placeholder={hasImages ? "补充文字说明…" : "输入消息内容…"}
                   onChange={(e) => setDraftText(e.target.value)}
@@ -292,7 +296,7 @@ export const QueueTray = memo(function QueueTray(props: {
                   size="row"
                   title="保存"
                   aria-label="保存"
-                  disabled={saving || itemBusy || (!draftText.trim() && !hasImages)}
+                  disabled={!canMutate || saving || itemBusy || (!draftText.trim() && !hasImages)}
                   onClick={() => void commitEdit(item)}
                 >
                   <Icon name="check" size={13} />

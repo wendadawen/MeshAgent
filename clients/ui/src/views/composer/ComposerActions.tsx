@@ -9,6 +9,30 @@ import styles from "./Composer.module.css";
 
 export const ACTION_GUARD_MS = 500;
 
+function sameAgentModels(a: Session["agent_models"], b: Session["agent_models"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aKeys = Object.keys(a) as Array<keyof typeof a>;
+  const bKeys = Object.keys(b) as Array<keyof typeof b>;
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    const x = a[key];
+    const y = b[key];
+    if (x === y) continue;
+    if (!x || !y) return false;
+    if (
+      x.model !== y.model ||
+      x.effort !== y.effort ||
+      x.fast !== y.fast ||
+      x.thinking !== y.thinking ||
+      x.context_tier !== y.context_tier
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function sameComposerSession(a: Session | undefined, b: Session | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -23,7 +47,8 @@ export function sameComposerSession(a: Session | undefined, b: Session | undefin
     a.cwd === b.cwd &&
     a.permission === b.permission &&
     a.status === b.status &&
-    a.archived === b.archived
+    a.archived === b.archived &&
+    sameAgentModels(a.agent_models, b.agent_models)
   );
 }
 

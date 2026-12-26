@@ -1,6 +1,6 @@
 // 输入舱：排队胶囊、待发图片、自动增高的输入框、@ 文件提及与底部工具栏。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { ImageAttachments } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { setPermission } from "../../state/actions";
@@ -23,6 +23,7 @@ import {
   detectAtMention,
   FileMentionPopover,
   type MentionMatch,
+  mentionOptionId,
   useFileMentionResults,
 } from "./FileMentionPopover";
 import { type AgentSelection } from "./ModelMenu";
@@ -108,6 +109,9 @@ export const Composer = memo(
     const input = useRef<HTMLTextAreaElement>(null);
     const file = useRef<HTMLInputElement>(null);
     const modelRef = useRef<HTMLDivElement>(null);
+    const modelBtnRef = useRef<HTMLButtonElement>(null);
+    const mentionListId = useId();
+    const prevModelOpenRef = useRef(false);
     const clearMentionPointer = useCallback(() => {
       mentionPointerRef.current = false;
       if (mentionPointerTimerRef.current !== null) {
@@ -180,16 +184,32 @@ export const Composer = memo(
     }, [sid, ime.reset, closeMention, clearMentionPointer]);
 
     useEffect(() => {
+      const wasOpen = prevModelOpenRef.current;
+      prevModelOpenRef.current = modelOpen;
+      if (wasOpen && !modelOpen && hasKeyboard && !archived) {
+        const active = document.activeElement;
+        if (!active || active === document.body) {
+          modelBtnRef.current?.focus({ preventScroll: true });
+        }
+      }
+    }, [modelOpen, hasKeyboard, archived]);
+
+    useEffect(() => {
       if (!composerInsert || composerInsert.sessionId !== sid) return;
+      if (archived) {
+        clearComposerInsert(composerInsert.tick);
+        return;
+      }
       flushText(sid, input.current?.value ?? textRef.current, hubId);
       const latest = draftOf(sid);
       const sep = latest.text && !/\s$/.test(latest.text) ? " " : "";
       const next = { ...latest, text: `${latest.text}${sep}${composerInsert.text}` };
       setDraft(sid, next);
       clearComposerInsert(composerInsert.tick);
-    }, [composerInsert, sid, hubId, flushText]);
+    }, [composerInsert, sid, hubId, archived, flushText]);
 
     const prevFocusTickRef = useRef(focusTick);
+    const pendingFocusRafRef = useRef<number | null>(null);
 
     // 桌面端切会话自动聚焦：避开弹窗、搜索框、其他输入框、侧栏与展开态决策停靠卡。
     useEffect(() => {
@@ -199,13 +219,39 @@ export const Composer = memo(
       focusInput();
     }, [sid, hasKeyboard, archived, focusInput]);
 
-    // 用户显式触发聚焦（快捷填充 / 引用到输入框）：跳过首次挂载，桌面与移动端均生效。
+    // 用户显式触发聚焦（快捷填充 / 引用到输入框）：若预览全屏浮层尚未卸载完则短暂延迟到关闭后补焦。
     useEffect(() => {
+      if (pendingFocusRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingFocusRafRef.current);
+        pendingFocusRafRef.current = null;
+      }
       if (focusTick === prevFocusTickRef.current) return;
       prevFocusTickRef.current = focusTick;
-      if (archived || isBlockingOverlayOpen()) return;
-      focusInput();
-    }, [focusTick, archived, focusInput]);
+      if (archived) return;
+      if (!isBlockingOverlayOpen()) {
+        focusInput();
+        return;
+      }
+      let attempts = 0;
+      const waitForOverlayClose = () => {
+        pendingFocusRafRef.current = null;
+        if (!isBlockingOverlayOpen()) {
+          focusInput();
+          return;
+        }
+        attempts += 1;
+        if (attempts < 12) {
+          pendingFocusRafRef.current = window.requestAnimationFrame(waitForOverlayClose);
+        }
+      };
+      pendingFocusRafRef.current = window.requestAnimationFrame(waitForOverlayClose);
+      return () => {
+        if (pendingFocusRafRef.current !== null) {
+          window.cancelAnimationFrame(pendingFocusRafRef.current);
+          pendingFocusRafRef.current = null;
+        }
+      };
+    }, [focusTick, sid, archived, focusInput]);
 
     const returnFocusFromQueue = useCallback(() => {
       if (!hasKeyboard || archived) return;
@@ -347,6 +393,7 @@ export const Composer = memo(
         >
           {showMention && mention ? (
             <FileMentionPopover
+              listboxId={mentionListId}
               query={mention.query}
               matches={mentionState.matches}
               loading={mentionState.loading}
@@ -369,6 +416,14 @@ export const Composer = memo(
               ref={input}
               rows={1}
               disabled={archived}
+              aria-expanded={canMention ? showMention : undefined}
+              aria-controls={showMention ? mentionListId : undefined}
+              aria-autocomplete={canMention ? "list" : undefined}
+              aria-activedescendant={
+                showMention && mentionState.matches[mentionState.activeIndex]
+                  ? mentionOptionId(mentionListId, mentionState.activeIndex)
+                  : undefined
+              }
               enterKeyHint={hasKeyboard && sendKey === "enter" ? "send" : "enter"}
               defaultValue={textRef.current}
               placeholder={
@@ -440,6 +495,7 @@ export const Composer = memo(
             inputRef={input}
             fileRef={file}
             modelRef={modelRef}
+            modelBtnRef={modelBtnRef}
             onOpenPicker={() => {
               closeMention();
               openPicker();

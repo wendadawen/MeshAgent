@@ -45,14 +45,18 @@ export async function readImage(
   file: File,
   mimeOverride?: string,
 ): Promise<ImageAttachment | null> {
+  if (file.size === 0) return null;
   const sourceMime = mimeOverride || file.type || "image/png";
   const { blob, mime } = await compressImageIfNeeded(file, sourceMime);
+  if (blob.size === 0) return null;
   const url = await blobToDataUrl(blob);
   const comma = url.indexOf(",");
   if (comma < 0) return null;
+  const data_base64 = url.slice(comma + 1);
+  if (!data_base64) return null;
   return {
     name: file.name || "粘贴的图片.png",
     mime_type: mime,
-    data_base64: url.slice(comma + 1),
+    data_base64,
   };
 }

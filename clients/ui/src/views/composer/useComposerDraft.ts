@@ -219,16 +219,23 @@ export function useComposerDraft(opts: {
       useMesh.getState().hubId === hubId ? useMesh.getState().drafts[sid] : storeDraft;
     const effectiveDraft = storeDraft === lastSyncedStoreRef.current ? storeDraft : liveDraft;
     if (effectiveDraft === lastSyncedStoreRef.current) return;
-    const prevSynced = lastSyncedStoreRef.current?.text ?? "";
+    const prevDraft = lastSyncedStoreRef.current;
+    const prevSynced = prevDraft?.text ?? "";
     const storeText = effectiveDraft?.text ?? "";
     const localText = textRef.current;
-    // 仅图片列表变更（草稿文本未变化）时绝不覆盖 DOM 中尚未落盘的防抖输入。
-    if (storeText === prevSynced) {
+    // 仅在非脏态或确实仅图片列表变更时跳过同步；防抖窗口内外部 fillComposer 同文本重置必须回写覆盖。
+    const onlyImagesChanged =
+      storeText === prevSynced &&
+      effectiveDraft !== undefined &&
+      (prevDraft === undefined
+        ? effectiveDraft.images.length > 0
+        : effectiveDraft.images !== prevDraft.images);
+    if (storeText === prevSynced && (!dirtyRef.current || onlyImagesChanged)) {
       lastSyncedStoreRef.current = effectiveDraft;
       return;
     }
     // 异步发送失败触发 prependHubDraft 时，若本地仍有 200ms 内未落库的输入，保留前置回填并拼接本地尾巴。
-    if (dirtyRef.current && prevSynced.trim().length > 0 && storeText.endsWith(`\n${prevSynced}`)) {
+    if (dirtyRef.current && prevSynced.length > 0 && storeText.endsWith(`\n${prevSynced}`)) {
       const prefix = storeText.slice(0, storeText.length - prevSynced.length);
       const merged = prefix + localText;
       applyDomText(merged, true);
@@ -242,6 +249,29 @@ export function useComposerDraft(opts: {
       applyDomText(storeText, true);
     }
   }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef, scheduleResize]);
+
+  // 多标签页修改或清空持久化草稿时同步当前已挂载的输入框，避免滞留旧草稿。
+  useEffect(() => {
+    if (!hubId || typeof window === "undefined") return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== "meshagent:drafts:v1") return;
+      if (useMesh.getState().hubId !== hubId) return;
+      const remoteText = loadPersistedHubDraft(hubId, sid);
+      if (
+        remoteText === textRef.current &&
+        remoteText === (lastSyncedStoreRef.current?.text ?? "")
+      ) {
+        return;
+      }
+      clearDraftTimer();
+      dirtyRef.current = false;
+      syncDraftText(sid, remoteText);
+      lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
+      applyDomText(remoteText, true);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [hubId, sid, clearDraftTimer, applyDomText]);
 
   // 容器宽度变化（缩放窗口、收起侧栏、开关工作区）时重算自适应高度，避免换行裁切或底部留白。
   useEffect(() => {

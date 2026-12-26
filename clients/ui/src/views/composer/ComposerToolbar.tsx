@@ -39,6 +39,7 @@ export function ComposerToolbar(props: {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   fileRef: RefObject<HTMLInputElement | null>;
   modelRef: RefObject<HTMLDivElement | null>;
+  modelBtnRef: RefObject<HTMLButtonElement | null>;
   onOpenPicker: () => void;
   onInputChange: (e: ChangeEvent<HTMLInputElement>) => void;
   onToggleModel: () => void;
@@ -71,8 +72,11 @@ export function ComposerToolbar(props: {
         />
         <div className={styles.modelAnchor} ref={props.modelRef}>
           <button
+            ref={props.modelBtnRef}
             type="button"
             disabled={archived}
+            aria-expanded={modelOpen}
+            aria-haspopup="dialog"
             className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
             onClick={props.onToggleModel}
           >
