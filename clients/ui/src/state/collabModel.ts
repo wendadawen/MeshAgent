@@ -78,13 +78,18 @@ function mergeCollabTurn(prev: CollabTurn | undefined, next: CollabTurn): Collab
     : merged;
 }
 
-/** 实时与快照统一：迟到的 running / waiting_approval 不能复活已收尾的同一轮；非归档 waiting_approval 始终保留。 */
-function withTurns(child: CollabChild, turns: CollabTurn[], snapshot = false): CollabChild {
+/** 实时与快照统一：迟到的 running / waiting_approval 不能复活已收尾的同一轮；非归档且非已终态回退的 waiting_approval 始终保留。 */
+function withTurns(
+  child: CollabChild,
+  turns: CollabTurn[],
+  snapshot = false,
+  staleWaiting = false,
+): CollabChild {
   let status = child.status;
   if (!child.archived && turns.length) {
     if (turns.some((t) => t.status === "running"))
       status = status === "waiting_approval" ? status : "running";
-    else if (status !== "waiting_approval" && (!snapshot || isStatusBusy(status)))
+    else if ((status !== "waiting_approval" || staleWaiting) && (!snapshot || isStatusBusy(status)))
       status = turns.at(-1)?.status === "error" ? "error" : "idle";
   }
   return { ...child, status, turns };
@@ -101,7 +106,15 @@ export function mergeCollabSnapshot(
     const prevTurns = new Map((prev?.turns ?? []).map((t) => [t.turn_id, t]));
     const incomingTurns = Array.isArray(child.turns) ? child.turns : [];
     const turns = sortTurns(incomingTurns.map((t) => mergeCollabTurn(prevTurns.get(t.turn_id), t)));
-    return withTurns(child, turns, true);
+    const prevSettled = Boolean(
+      prev &&
+      !isStatusBusy(prev.status) &&
+      prev.turns.length > 0 &&
+      prev.turns.every((t) => t.status !== "running"),
+    );
+    const incomingStillRunning = incomingTurns.some((t) => t.status === "running");
+    const staleWaiting = child.status === "waiting_approval" && prevSettled && incomingStillRunning;
+    return withTurns(child, turns, true, staleWaiting);
   });
 }
 
