@@ -1,9 +1,8 @@
-// 回合内联性能摘要与逐次推理明细表：核心耗时、模型、TTFT/TPS、输入/输出与缓存命中率直接可见，免点击展开。
+// 回合内联性能摘要与逐次推理明细表：双端统一精简直出耗时、TPS、输入/输出与缓存命中率，多步明细按需展开。
 
 import { memo, useCallback, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
 import {
-  compactDuration,
   formatCacheSummary,
   formatTokRate,
   fullTime,
@@ -13,13 +12,7 @@ import {
   tokens,
 } from "../../lib/format";
 import { calcFinishedTokRate } from "../../state/timing";
-import {
-  MAX_TURN_INFERENCES,
-  calcTurnInferences,
-  calcTurnTiming,
-  formatStreamMs,
-  formatTtft,
-} from "../../state/timing";
+import { MAX_TURN_INFERENCES, calcTurnInferences, formatStreamMs } from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import { useScheduledText } from "../hooks";
 import styles from "./TurnTiming.module.css";
@@ -34,7 +27,6 @@ export const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active
 
 export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   turn: TurnEntry;
-  modelLabel?: string | null;
   finishedAt: number;
   active?: boolean;
   statusText?: string;
@@ -45,7 +37,6 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   onToggleSteps: (e: MouseEvent<HTMLButtonElement>) => void;
 }) {
   const { turn } = props;
-  const { ttft } = calcTurnTiming(turn);
   const rate = calcFinishedTokRate(turn);
   const inferences = calcTurnInferences(turn);
   const usage = turn.usage;
@@ -56,7 +47,6 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
     usage && usage.input_tokens > 0 && usage.cache_read_tokens > 0
       ? Math.min(100, Math.round((usage.cache_read_tokens / usage.input_tokens) * 100))
       : null;
-  const modelDisplay = props.modelLabel || turn.model;
   const rateText = rate ? formatTokRate(rate.rate, rate.estimated) : null;
   const absTime = props.leadingTitle ?? fullTime(props.finishedAt);
   const timeAriaLabel = [
@@ -88,28 +78,10 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
           <RelativeAgo ts={props.finishedAt} active={props.active} />
         </span>
         {props.statusText ? <span>{props.statusText}</span> : null}
-        <span>{props.durationText}</span>
+        <span className={props.tone === "error" ? undefined : styles.duration}>
+          {props.durationText}
+        </span>
       </span>
-
-      {modelDisplay ? (
-        <span className={`${styles.model} ${styles.desktopOnly}`} title={turn.model ?? undefined}>
-          {modelDisplay}
-        </span>
-      ) : null}
-
-      {turn.waitMs > 1000 ? (
-        <span className={`${styles.item} ${styles.desktopOnly}`}>
-          <span className={styles.label}>等待</span>
-          <span className={styles.val}>{compactDuration(turn.waitMs)}</span>
-        </span>
-      ) : null}
-
-      {ttft.value !== null ? (
-        <span className={`${styles.item} ${styles.desktopOnly}`}>
-          <span className={styles.label}>TTFT</span>
-          <span className={styles.val}>{formatTtft(ttft)}</span>
-        </span>
-      ) : null}
 
       {rateText ? (
         <span className={`${styles.val} ${styles.accent}`} title={`生成速率 ${rateText}`}>
@@ -120,13 +92,19 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       {usage ? (
         <>
           <span className={styles.tokenPair}>
-            <span className={styles.val} title={`输入 ${tokens(usage.input_tokens)}`}>
+            <span
+              className={`${styles.val} ${styles.tokIn}`}
+              title={`输入 ${tokens(usage.input_tokens)}`}
+            >
               <span className={styles.arrow} aria-hidden="true">
                 ↑
               </span>
               {tokens(usage.input_tokens)}
             </span>
-            <span className={styles.val} title={`输出 ${tokens(usage.output_tokens)}`}>
+            <span
+              className={`${styles.val} ${styles.tokOut}`}
+              title={`输出 ${tokens(usage.output_tokens)}`}
+            >
               <span className={styles.arrow} aria-hidden="true">
                 ↓
               </span>
@@ -137,14 +115,9 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
             <span className={styles.item} title={`缓存：${cacheText}`}>
               {cacheHitPct !== null ? (
                 <span className={styles.hitBadge}>{cacheHitPct}%</span>
-              ) : null}
-              {cacheHitPct === null ? (
+              ) : (
                 <span className={styles.val}>{cacheText}</span>
-              ) : usage.cache_creation_tokens > 0 ? (
-                <span className={`${styles.val} ${styles.desktopOnly}`}>
-                  写 {tokens(usage.cache_creation_tokens)}
-                </span>
-              ) : null}
+              )}
             </span>
           ) : null}
         </>
@@ -160,9 +133,7 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
           aria-label={`逐次推理明细：${inferences.steps.length} 步`}
           onClick={props.onToggleSteps}
         >
-          <span>
-            {inferences.steps.length} 步<span className={styles.desktopOnly}>推理</span>
-          </span>
+          <span>{inferences.steps.length} 步</span>
           <Icon name={props.stepsOpen ? "chevD" : "chevR"} size={11} className={styles.chev} />
         </button>
       ) : null}

@@ -408,13 +408,13 @@ describe("核心页面与状态机运行时防回归", () => {
           })}
         />,
       );
-      // 无需点击展开：页脚直接展示模型、TPS、紧凑输入/输出与缓存命中率
-      expect(container.textContent).toContain("Claude 4");
+      // 无需点击展开：页脚双端统一精简直出耗时、TPS、紧凑输入/输出与缓存命中率
+      expect(container.textContent).not.toContain("Claude 4");
       expect(container.textContent).toContain("410t/s");
       expect(container.textContent).toContain("↑16.2k");
       expect(container.textContent).toContain("↓820");
       expect(container.textContent).toContain("79%");
-      expect(container.textContent).toContain("写 900");
+      expect(container.textContent).not.toContain("写 900");
       expect(container.querySelector('[title="缓存：读 12.8k · 写 900"]')).not.toBeNull();
     } finally {
       stop();

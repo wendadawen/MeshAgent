@@ -1,4 +1,4 @@
-/* 回合内联性能条与逐次推理明细表：桌面紧凑单行全显，移动端精简为核心性能数字，永不折两行。 */
+/* 回合内联性能条与逐次推理明细表：桌面端与移动端统一精简核心数字，语义分色，永不折两行。 */
 
 .strip {
   display: flex;
@@ -36,21 +36,16 @@
   flex: none;
   align-items: center;
   gap: 3px;
+  color: var(--color-text-4);
+}
+
+.duration {
+  font-weight: 540;
+  color: var(--color-warn-fg);
 }
 
 .timeErr {
   color: var(--color-err-fg);
-}
-
-.model {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 520;
-  color: var(--color-text-3);
 }
 
 .item {
@@ -71,11 +66,7 @@
 
 .arrow {
   margin-right: 1px;
-  color: var(--color-text-4);
-}
-
-.label {
-  color: var(--color-text-4);
+  opacity: 0.72;
 }
 
 .val {
@@ -88,6 +79,16 @@
 .accent {
   font-weight: 560;
   color: var(--color-accent);
+}
+
+.tokIn {
+  font-weight: 540;
+  color: var(--git-violet);
+}
+
+.tokOut {
+  font-weight: 540;
+  color: var(--git-teal);
 }
 
 .hitBadge {
@@ -240,10 +241,6 @@
 }
 
 @media (max-width: 959px) {
-  .desktopOnly {
-    display: none;
-  }
-
   .strip {
     min-height: 30px;
     gap: 6px;

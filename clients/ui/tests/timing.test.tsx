@@ -59,7 +59,7 @@ describe("turn timing", () => {
     expect(compactDuration(3_720_000)).toBe("1h02m");
   });
 
-  it("页脚免点击直出耗时、模型、TTFT/TPS 与令牌/缓存命中率，无啰嗦前缀与多余卡片", () => {
+  it("页脚双端统一精简直出耗时、TPS 与令牌/缓存命中率，无冗余桌面文字与多余卡片", () => {
     const chunk = "abcdefghij".repeat(4);
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
@@ -83,17 +83,16 @@ describe("turn timing", () => {
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const strip = screen.getByRole("group", { name: "本轮性能摘要" });
     expect(strip.textContent).toContain("4m14s");
-    // 展示紧凑相对时间符号，完整相对与绝对时间保留于 aria-label，无「完成于」「用时」「TPOT」等啰嗦前缀
+    // 展示紧凑相对时间符号，完整相对与绝对时间保留于 aria-label，双端统一无冗余文字前缀
     expect(strip.textContent).toMatch(/(<1m|\d+(m|h|d|mo))/);
     const timeEl = container.querySelector("[data-turn-time]");
     expect(timeEl?.getAttribute("aria-label")).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
-    expect(strip.textContent).toContain("claude-4");
-    expect(strip.textContent).toContain("TTFT");
-    expect(strip.textContent).toContain("600ms");
+    expect(strip.textContent).not.toContain("claude-4");
+    expect(strip.textContent).not.toContain("TTFT");
+    expect(strip.textContent).not.toContain("写 500");
     expect(strip.textContent).toContain("↑12.0k");
     expect(strip.textContent).toContain("↓40");
     expect(strip.textContent).toContain("67%");
-    expect(strip.textContent).toContain("写 500");
     expect(container.querySelector('[title="输入 12.0k"]')).not.toBeNull();
     expect(container.querySelector('[title="输出 40"]')).not.toBeNull();
     expect(container.querySelector('[title="缓存：读 8.0k · 写 500"]')).not.toBeNull();

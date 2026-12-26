@@ -1,12 +1,11 @@
-// 回合页脚：免点击直出复制、耗时、模型、TTFT/TPS 与令牌/缓存命中率，多步推理明细按需展开。
+// 回合页脚：双端统一精简直出复制、耗时、TPS 与令牌/缓存命中率，多步推理明细按需展开。
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import { compactDuration, describeModel, fullTime, relAgo, tick } from "../../lib/format";
-import { useModels } from "../../state/selectors";
+import { compactDuration, fullTime, relAgo, tick } from "../../lib/format";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
@@ -16,7 +15,7 @@ import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./TurnFooter.module.css";
-import { releaseChatStick } from "./chatScrollInput";
+import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import { RelativeAgo, TurnInferenceTable, TurnMetricsInline } from "./TurnTiming";
 
 const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; active?: boolean }) {
@@ -82,9 +81,11 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const live = turn.state === "live";
   const [stepsOpen, setStepsOpen] = useState(false);
   const [errOpen, setErrOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const toggleSteps = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      if (!stepsOpen) releaseChatStick(e.currentTarget);
+      if (stepsOpen) anchorChatCollapse(e.currentTarget, wrapRef.current);
+      else releaseChatStick(e.currentTarget, wrapRef.current);
       setStepsOpen((v) => !v);
     },
     [stepsOpen],
@@ -109,18 +110,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
     };
   }, [props.sessionId, props.isLast, turn.key]);
 
-  const storeProvider = useMesh((s) =>
-    props.sessionProvider === undefined && !turn.provider
-      ? s.sessions.find((x) => x.id === props.sessionId)?.provider
-      : undefined,
-  );
   const canRetryOnline = useMesh((s) =>
     turn.state === "error" && props.isLast ? isInteractive(s) : true,
-  );
-  const models = useModels(turn.provider ?? props.sessionProvider ?? storeProvider);
-  const modelText = useMemo(
-    () => (turn.model ? describeModel(models, turn.model) : null),
-    [models, turn.model],
   );
   const hasCopyText = useMemo(
     () =>
@@ -152,7 +143,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   ) : null;
 
   const renderSummaryFooter = (statusText?: string) => (
-    <div className={styles.footWrap}>
+    <div ref={wrapRef} className={styles.footWrap}>
       <div
         className={
           quiet ? `${styles.foot} ${styles.footQuiet}` : `${styles.foot} ${styles.footLatest}`
@@ -162,7 +153,6 @@ export const TurnFooter = memo(function TurnFooter(props: {
         {copy}
         <TurnMetricsInline
           turn={turn}
-          modelLabel={modelText}
           finishedAt={fin}
           active={props.active}
           statusText={statusText}
@@ -189,12 +179,11 @@ export const TurnFooter = memo(function TurnFooter(props: {
       turn.timing?.firstOutputAt != null || turn.usage !== null || Boolean(turn.model);
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
-      <div className={styles.footWrap}>
+      <div ref={wrapRef} className={styles.footWrap} data-turn-error="">
         <div className={`${styles.foot} ${styles.footErr}`}>
           {hasPartialTiming ? (
             <TurnMetricsInline
               turn={turn}
-              modelLabel={modelText}
               finishedAt={fin}
               active={props.active}
               statusText="失败"
@@ -226,7 +215,8 @@ export const TurnFooter = memo(function TurnFooter(props: {
               aria-expanded={errOpen}
               title={errMsg}
               onClick={(e) => {
-                if (!errOpen) releaseChatStick(e.currentTarget);
+                if (errOpen) anchorChatCollapse(e.currentTarget, wrapRef.current);
+                else releaseChatStick(e.currentTarget, wrapRef.current);
                 setErrOpen((v) => !v);
               }}
             >
@@ -263,7 +253,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
           <details
             className={styles.errorDetail}
             onToggle={(e) => {
-              if (e.currentTarget.open) releaseChatStick(e.currentTarget);
+              if (e.currentTarget.open) releaseChatStick(e.currentTarget, e.currentTarget);
             }}
           >
             <summary>连接详情</summary>
