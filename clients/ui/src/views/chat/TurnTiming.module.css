@@ -25,10 +25,17 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   font-family: var(--font-mono);
   color: var(--color-text-3);
   white-space: nowrap;
+}
+
+.ago {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
 }
 
 .timeErr {
@@ -241,6 +248,10 @@
     min-height: 30px;
     gap: 6px;
     font-size: var(--fs-sm);
+  }
+
+  .time {
+    gap: 6px;
   }
 
   .tokenPair {

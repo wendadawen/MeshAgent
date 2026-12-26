@@ -155,7 +155,9 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
 
     const { container, rerender } = render(<TurnFooter sessionId="s1" turn={turn} isLast active />);
     const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
-    expect(timeEl().textContent).toBe("<1m · 11s");
+    const timeParts = () => Array.from(timeEl().children).map((el) => el.textContent);
+    expect(timeParts()).toEqual(["<1m", "11s"]);
+    expect(timeEl().textContent).not.toContain("·");
     expect(timeEl().querySelector("svg")).not.toBeNull();
     expect(timeEl().getAttribute("title")).toBe(format.fullTime(base));
     expect(timeEl().getAttribute("aria-label")).toContain(format.fullTime(base));
@@ -163,28 +165,28 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     act(() => {
       vi.advanceTimersByTime(61_000);
     });
-    expect(timeEl().textContent).toBe("1m · 11s");
+    expect(timeParts()).toEqual(["1m", "11s"]);
 
     act(() => {
       vi.advanceTimersByTime(60 * 60_000);
     });
-    expect(timeEl().textContent).toBe("1h · 11s");
+    expect(timeParts()).toEqual(["1h", "11s"]);
 
     act(() => {
       vi.advanceTimersByTime(3 * 60 * 60_000);
     });
-    expect(timeEl().textContent).toBe("4h · 11s");
+    expect(timeParts()).toEqual(["4h", "11s"]);
 
     // 切离屏 active=false 时冻结当前文案，绝不回跳到挂载时的「<1m」
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active={false} />);
-    expect(timeEl().textContent).toBe("4h · 11s");
+    expect(timeParts()).toEqual(["4h", "11s"]);
 
     // 切回前台且时间已推进 1 小时时立刻校准为「5h」
     act(() => {
       vi.setSystemTime(base + 5 * 60 * 60_000 + 5_000);
     });
     rerender(<TurnFooter sessionId="s1" turn={turn} isLast active />);
-    expect(timeEl().textContent).toBe("5h · 11s");
+    expect(timeParts()).toEqual(["5h", "11s"]);
   });
 
   it("时间跳变与无关会话元数据变更不触发 Flow 整条消息流重绘", () => {
@@ -232,7 +234,8 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     const initialReplyCalls = replySpy.mock.calls.length;
     const initialSliceCalls = sliceSpy.mock.calls.length;
     const timeEl = () => container.querySelector("[data-turn-time]") as HTMLElement;
-    expect(timeEl().textContent).toBe("<1m · 11s");
+    const timeParts = () => Array.from(timeEl().children).map((el) => el.textContent);
+    expect(timeParts()).toEqual(["<1m", "11s"]);
 
     // 推进 4 小时：相对时间从「<1m」逐级跳变到「4h」，仅叶节点文本更新，Flow / TurnView / TurnFooter 全程零重绘
     for (const stepMs of [61_000, 60_000, 60 * 60_000, 3 * 60 * 60_000]) {
@@ -240,7 +243,7 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
         vi.advanceTimersByTime(stepMs);
       });
     }
-    expect(timeEl().textContent).toBe("4h · 11s");
+    expect(timeParts()).toEqual(["4h", "11s"]);
     expect(sliceSpy).toHaveBeenCalledTimes(initialSliceCalls);
     expect(replySpy).toHaveBeenCalledTimes(initialReplyCalls);
     expect(compactSpy).toHaveBeenCalledTimes(initialCompactCalls);

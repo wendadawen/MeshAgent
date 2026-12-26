@@ -203,9 +203,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
               aria-label={`${relAgo(fin, Date.now())} · ${fullTime(fin)} · 失败 · ${dur}`}
               data-turn-time=""
             >
-              <Icon name="alert" size={12} />
-              <RelativeAgo ts={fin} active={props.active} />
-              {` · 失败 · ${dur}`}
+              <span className={styles.footErrAgo}>
+                <Icon name="alert" size={12} />
+                <RelativeAgo ts={fin} active={props.active} />
+              </span>
+              <span>失败</span>
+              <span>{dur}</span>
             </span>
           )}
           {errMsg ? (

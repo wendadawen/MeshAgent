@@ -123,7 +123,11 @@ describe("turn timing", () => {
       ),
     ]);
     const stopView = render(<TurnFooter sessionId="s1" turn={stopped} isLast />);
-    expect(stopView.container.textContent).toContain("已停止 · 12s");
+    const stopParts = Array.from(
+      stopView.container.querySelector("[data-turn-time]")?.children ?? [],
+    ).map((el) => el.textContent);
+    expect(stopParts.slice(-2)).toEqual(["已停止", "12s"]);
+    expect(stopView.container.textContent).not.toContain("·");
     expect(stopView.container.textContent).not.toContain("用时");
 
     cleanup();
@@ -141,7 +145,11 @@ describe("turn timing", () => {
       ),
     ]);
     const errView = render(<TurnFooter sessionId="s1" turn={failed} isLast />);
-    expect(errView.container.textContent).toContain("失败 · 12s");
+    const errParts = Array.from(
+      errView.container.querySelector("[data-turn-time]")?.children ?? [],
+    ).map((el) => el.textContent);
+    expect(errParts.slice(-2)).toEqual(["失败", "12s"]);
+    expect(errView.container.textContent).not.toContain("·");
     expect(errView.container.textContent).not.toContain("用时");
 
     // 思考切换正文不拆分独立请求，TTFT 仍按首思考计算

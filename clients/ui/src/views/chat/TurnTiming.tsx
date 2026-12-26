@@ -80,14 +80,15 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
         aria-label={timeAriaLabel}
         data-turn-time=""
       >
-        <Icon
-          name={props.tone === "error" ? "alert" : "clock"}
-          size={props.tone === "error" ? 12 : 11}
-        />
-        <RelativeAgo ts={props.finishedAt} active={props.active} />
-        {" · "}
-        {props.statusText ? `${props.statusText} · ` : null}
-        {props.durationText}
+        <span className={styles.ago}>
+          <Icon
+            name={props.tone === "error" ? "alert" : "clock"}
+            size={props.tone === "error" ? 12 : 11}
+          />
+          <RelativeAgo ts={props.finishedAt} active={props.active} />
+        </span>
+        {props.statusText ? <span>{props.statusText}</span> : null}
+        <span>{props.durationText}</span>
       </span>
 
       {modelDisplay ? (
