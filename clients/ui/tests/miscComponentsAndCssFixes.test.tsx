@@ -60,13 +60,13 @@ describe("IME 取消组词 Escape 阻断冒泡 (BUG-098 / BUG-367)", () => {
       expect(esc.defaultPrevented).toBe(true);
       expect(onGlobalClose).not.toHaveBeenCalled();
 
-      // 下一枚真实 Escape 正常穿透至全局栈
+      // 超出 24ms 伴随窗口后的下一枚真实 Escape 正常穿透至全局栈
       const realEsc = new KeyboardEvent("keydown", {
         key: "Escape",
         bubbles: true,
         cancelable: true,
       });
-      Object.defineProperty(realEsc, "timeStamp", { value: compEnd.timeStamp + 12 });
+      Object.defineProperty(realEsc, "timeStamp", { value: compEnd.timeStamp + 40 });
       fireEvent(input, realEsc);
       expect(onGlobalClose).toHaveBeenCalledTimes(1);
     } finally {

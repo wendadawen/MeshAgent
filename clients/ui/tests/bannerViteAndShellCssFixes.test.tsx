@@ -417,7 +417,7 @@ describe("选择器回归", () => {
         providers: PROVIDERS.map((p) => (p.kind === "claude" ? { ...p, available: false } : p)),
       });
     });
-    expect(screen.getByRole("button", { name: "确认切换" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "厂商不可用" })).toHaveProperty("disabled", true);
   });
 
   it("BUG-508: 正式版高于同号预发布版，localOutdated 正确检出落后本机 Hub", async () => {
