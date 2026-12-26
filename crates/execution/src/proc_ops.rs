@@ -110,14 +110,22 @@ pub(crate) async fn query_ps(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// 查询单个进程的进程组、僵尸标记与 UTC 启动标识（供安全终止核验僵尸组长身份复用）。
+#[cfg(unix)]
+pub(crate) async fn process_identity_raw(pid: u32) -> Option<(u32, bool, String)> {
+    validate_pid(pid).ok()?;
+    parse_single_identity_record(
+        &query_ps(&["-o", "pgid=,stat=,lstart=", "-p", &pid.to_string()]).await?,
+    )
+}
+
 /// 查询单个进程的进程组与 UTC 启动标识（自动过滤 `stat=Z` 僵尸进程，避免误判已退出进程仍存活）。
 pub async fn process_identity(pid: u32) -> Option<(u32, String)> {
     validate_pid(pid).ok()?;
     #[cfg(unix)]
     {
-        parse_single_identity_with_stat(
-            &query_ps(&["-o", "pgid=,stat=,lstart=", "-p", &pid.to_string()]).await?,
-        )
+        let (pgid, zombie, started) = process_identity_raw(pid).await?;
+        (!zombie).then_some((pgid, started))
     }
     #[cfg(not(unix))]
     {
@@ -271,18 +279,23 @@ fn parse_record_line(line: &str, has_stat: bool) -> Option<ProcessRecord> {
     })
 }
 
-/// 解析 `ps -o pgid=,stat=,lstart=` 单行输出为 `(pgid, normalized_lstart)`；僵尸进程（`stat` 以 `Z` 开头）返回 `None`。
+/// 解析 `ps -o pgid=,stat=,lstart=` 单行输出为 `(pgid, zombie, normalized_lstart)`。
 #[cfg(any(unix, test))]
-fn parse_single_identity_with_stat(text: &str) -> Option<(u32, String)> {
+pub(crate) fn parse_single_identity_record(text: &str) -> Option<(u32, bool, String)> {
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     let mut parts = line.split_ascii_whitespace();
     let pgid: u32 = parts.next()?.parse().ok()?;
     let stat = parts.next()?;
-    if is_zombie_stat(stat) {
-        return None;
-    }
+    let zombie = is_zombie_stat(stat);
     let started = normalize_lstart(parts)?;
-    Some((pgid, started))
+    Some((pgid, zombie, started))
+}
+
+/// 解析 `ps -o pgid=,stat=,lstart=` 单行输出为 `(pgid, normalized_lstart)`；僵尸进程（`stat` 以 `Z` 开头）返回 `None`。
+#[cfg(test)]
+fn parse_single_identity_with_stat(text: &str) -> Option<(u32, String)> {
+    let (pgid, zombie, started) = parse_single_identity_record(text)?;
+    (!zombie).then_some((pgid, started))
 }
 
 /// 解析 `ps -ww -eo pid=,ppid=,pgid=,%cpu=,rss=,etime=,lstart=,command=` 输出。

@@ -85,6 +85,11 @@ mod imp {
     pub(super) trait TreeKillOps {
         async fn snapshot(&self) -> Option<Vec<ProcessRecord>>;
         async fn identity(&self, pid: u32) -> Option<(u32, String)>;
+        async fn identity_raw(&self, pid: u32) -> Option<(u32, bool, String)> {
+            self.identity(pid)
+                .await
+                .map(|(pgid, started)| (pgid, false, started))
+        }
         fn send_pid(&self, pid: u32, signal: ProcessSignal) -> io::Result<()>;
         fn send_group(&self, pgid: u32, signal: ProcessSignal) -> io::Result<()>;
     }
@@ -100,6 +105,10 @@ mod imp {
 
         async fn identity(&self, pid: u32) -> Option<(u32, String)> {
             crate::process_identity(pid).await
+        }
+
+        async fn identity_raw(&self, pid: u32) -> Option<(u32, bool, String)> {
+            crate::proc_ops::process_identity_raw(pid).await
         }
 
         fn send_pid(&self, pid: u32, signal: ProcessSignal) -> io::Result<()> {
@@ -149,13 +158,23 @@ mod imp {
             TreeContext::from_snapshot(owner, root_pid, target, &initial_snapshot, &initial_pids)
                 .ok_or_else(|| not_found_error(target_pid))?;
 
-        // 发首个信号前再次复核目标身份，防止快照到发信号之间发生 PID 复用。
-        if ops
-            .identity(target_pid)
-            .await
-            .is_none_or(|(_, started)| started != ctx.target.started)
-        {
+        // 发首个信号前再次复核目标身份，防止快照到发信号之间发生 PID 复用；
+        // 若目标为僵尸组长（stat=Z）但下挂存活同组孤儿/后代，仍须复核未复用身份并继续清理存活后代。
+        let has_live_descendant = initial_subtree.iter().any(|rec| !rec.zombie);
+        if ctx.target.zombie && !has_live_descendant {
             return Err(not_found_error(target_pid));
+        }
+        match ops.identity_raw(target_pid).await {
+            Some((cur_pgid, cur_zombie, cur_started)) => {
+                if cur_started != ctx.target.started
+                    || (ctx.target.pgid == ctx.target.pid && cur_pgid != ctx.target.pgid)
+                    || (cur_zombie && !has_live_descendant)
+                {
+                    return Err(not_found_error(target_pid));
+                }
+            }
+            None if !ctx.target.zombie => return Err(not_found_error(target_pid)),
+            None => {}
         }
 
         let mut tracked: HashMap<u32, ProcessRecord> = initial_subtree

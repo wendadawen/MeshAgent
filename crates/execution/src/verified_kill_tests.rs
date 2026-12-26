@@ -81,15 +81,20 @@ impl TreeKillOps for MockOps {
     }
 
     async fn identity(&self, pid: u32) -> Option<(u32, String)> {
-        if let Some(ov) = self.identity_override.get(&pid) {
-            return Some(ov.clone());
+        let (pgid, zombie, started) = self.identity_raw(pid).await?;
+        (!zombie).then_some((pgid, started))
+    }
+
+    async fn identity_raw(&self, pid: u32) -> Option<(u32, bool, String)> {
+        if let Some((pgid, started)) = self.identity_override.get(&pid) {
+            return Some((*pgid, false, started.clone()));
         }
         self.last_snapshot
             .lock()
             .expect("last lock")
             .iter()
-            .find(|r| r.pid == pid && !r.zombie)
-            .map(|r| (r.pgid, r.started.clone()))
+            .find(|r| r.pid == pid)
+            .map(|r| (r.pgid, r.zombie, r.started.clone()))
     }
 
     fn send_pid(&self, pid: u32, signal: ProcessSignal) -> io::Result<()> {

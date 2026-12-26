@@ -120,6 +120,130 @@ async fn zombie_target_returning_eperm_on_killpg_is_treated_as_exited() {
     );
 }
 
+#[tokio::test]
+async fn zombie_setsid_leader_with_live_same_group_orphan_still_reaps_orphan() {
+    struct ZombieLeaderOps {
+        snaps: std::sync::Mutex<std::collections::VecDeque<Vec<ProcessRecord>>>,
+        last: std::sync::Mutex<Vec<ProcessRecord>>,
+        calls: std::sync::Mutex<Vec<(u32, ProcessSignal)>>,
+        reaped_before_check: bool,
+        reused_override: Option<(u32, bool, String)>,
+    }
+
+    impl TreeKillOps for ZombieLeaderOps {
+        async fn snapshot(&self) -> Option<Vec<ProcessRecord>> {
+            let next = self.snaps.lock().expect("snaps").pop_front();
+            match next {
+                Some(rows) => {
+                    *self.last.lock().expect("last") = rows.clone();
+                    Some(rows)
+                }
+                None => Some(self.last.lock().expect("last").clone()),
+            }
+        }
+
+        async fn identity(&self, pid: u32) -> Option<(u32, String)> {
+            let (pgid, zombie, started) = self.identity_raw(pid).await?;
+            (!zombie).then_some((pgid, started))
+        }
+
+        async fn identity_raw(&self, pid: u32) -> Option<(u32, bool, String)> {
+            if pid == 101 {
+                if self.reaped_before_check {
+                    return None;
+                }
+                if let Some(ov) = &self.reused_override {
+                    return Some(ov.clone());
+                }
+            }
+            self.last
+                .lock()
+                .expect("last")
+                .iter()
+                .find(|r| r.pid == pid)
+                .map(|r| (r.pgid, r.zombie, r.started.clone()))
+        }
+
+        fn send_pid(&self, pid: u32, signal: ProcessSignal) -> io::Result<()> {
+            self.calls.lock().expect("calls").push((pid, signal));
+            if signal == ProcessSignal::Kill {
+                self.last.lock().expect("last").retain(|r| r.pid != pid);
+            }
+            Ok(())
+        }
+
+        fn send_group(&self, _pgid: u32, _signal: ProcessSignal) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let snap0 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 101 Z Mon Dec 5 10:00:02 2026\n\
+         102 1 101 S Mon Dec 5 10:00:03 2026\n",
+    );
+    let snap_cleared = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 101 Z Mon Dec 5 10:00:02 2026\n",
+    );
+
+    // 1. 僵尸 setsid 组长身份未复用时，必须跳过 101 并清理存活同组孤儿 102。
+    let ops = ZombieLeaderOps {
+        last: std::sync::Mutex::new(snap0.clone()),
+        snaps: std::sync::Mutex::new(std::collections::VecDeque::from([
+            snap0.clone(),
+            snap0.clone(),
+            snap_cleared.clone(),
+        ])),
+        calls: std::sync::Mutex::new(Vec::new()),
+        reaped_before_check: false,
+        reused_override: None,
+    };
+    kill_process_tree_with(&ops, 50, 100, 101, ZERO_POLICY)
+        .await
+        .expect("僵尸组长挂有存活孤儿时不得返回 NotFound");
+    assert_eq!(
+        *ops.calls.lock().expect("calls"),
+        vec![(102, ProcessSignal::Term), (102, ProcessSignal::Kill)]
+    );
+
+    // 2. 快照后至发信号前僵尸组长恰好被回收（identity_raw=None），仍须继续清理存活孤儿 102。
+    let ops_reaped = ZombieLeaderOps {
+        last: std::sync::Mutex::new(snap0.clone()),
+        snaps: std::sync::Mutex::new(std::collections::VecDeque::from([
+            snap0.clone(),
+            snap0.clone(),
+            snap_cleared,
+        ])),
+        calls: std::sync::Mutex::new(Vec::new()),
+        reaped_before_check: true,
+        reused_override: None,
+    };
+    kill_process_tree_with(&ops_reaped, 50, 100, 101, ZERO_POLICY)
+        .await
+        .expect("僵尸组长刚被回收时仍须清理存活孤儿");
+    assert_eq!(
+        *ops_reaped.calls.lock().expect("calls"),
+        vec![(102, ProcessSignal::Term), (102, ProcessSignal::Kill)]
+    );
+
+    // 3. 若僵尸组长 PID 在发信号前被新进程复用（started 不匹配），必须拒绝发信号返回 NotFound。
+    let ops_reused = ZombieLeaderOps {
+        last: std::sync::Mutex::new(snap0.clone()),
+        snaps: std::sync::Mutex::new(std::collections::VecDeque::from([snap0])),
+        calls: std::sync::Mutex::new(Vec::new()),
+        reaped_before_check: false,
+        reused_override: Some((101, false, "Mon Dec 5 10:00:09 2026".to_owned())),
+    };
+    let err = kill_process_tree_with(&ops_reused, 50, 100, 101, ZERO_POLICY)
+        .await
+        .expect_err("PID 复用时必须返回 NotFound");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(ops_reused.calls.lock().expect("calls").is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelling_kill_process_tree_verified_during_sigterm_grace_still_escalates_sigkill()
