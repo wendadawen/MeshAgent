@@ -68,7 +68,7 @@ pub enum Command {
         idle_minutes: Option<u32>,
         /// 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
+        #[cfg_attr(test, ts(optional = nullable))]
         delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,11 +76,11 @@ pub enum Command {
         relay_url: Option<String>,
         /// 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
+        #[cfg_attr(test, ts(optional = nullable))]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
         /// 开关内置隔离浏览器 MCP（省略保持不变）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
+        #[cfg_attr(test, ts(optional = nullable))]
         browser_mcp_enabled: Option<bool>,
         /// 更新各厂商隐藏模型黑名单（省略保持不变；显式传空表清空全部隐藏）。
         #[serde(default, skip_serializing_if = "Option::is_none")]

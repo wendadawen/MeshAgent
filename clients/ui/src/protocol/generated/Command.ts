@@ -16,7 +16,7 @@ export type Command = { "type": "stop_hub" } | { "type": "get_hub_settings" } | 
 /**
  * 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
  */
-delegated_models?: { [key in ProviderKind]?: Array<string> }, 
+delegated_models?: { [key in ProviderKind]?: Array<string> } | null, 
 /**
  * 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
  */
@@ -24,11 +24,11 @@ relay_url?: string | null,
 /**
  * 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
  */
-auto_compact?: { [key in ProviderKind]?: string }, 
+auto_compact?: { [key in ProviderKind]?: string } | null, 
 /**
  * 开关内置隔离浏览器 MCP（省略保持不变）。
  */
-browser_mcp_enabled?: boolean, 
+browser_mcp_enabled?: boolean | null, 
 /**
  * 更新各厂商隐藏模型黑名单（省略保持不变；显式传空表清空全部隐藏）。
  */
