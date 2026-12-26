@@ -19,7 +19,6 @@
 @keyframes chat-stage-in {
   from {
     opacity: 0;
-    transform: translateY(5px);
   }
 }
 
@@ -89,7 +88,7 @@
   bottom: 0;
   left: 0;
   z-index: 1;
-  height: 28px;
+  height: 16px;
   background: linear-gradient(to bottom, transparent, var(--color-bg));
   pointer-events: none;
 }
@@ -117,7 +116,7 @@
   width: 100%;
   max-width: var(--read-w);
   margin: 0 auto;
-  padding: var(--space-6) 28px var(--space-5);
+  padding: var(--space-6) 28px calc(var(--space-8) + var(--space-4));
 }
 
 .dock {
@@ -136,8 +135,9 @@
 
 .jump {
   position: absolute;
+  right: var(--space-4);
   bottom: calc(100% + 10px);
-  left: 50%;
+  left: auto;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -150,7 +150,7 @@
     0 0 0 1px var(--color-line-strong);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
-  transform: translateX(-50%);
+  transform: none;
   animation: jump-in 0.18s var(--ease);
 }
 
@@ -165,7 +165,7 @@
 @keyframes jump-in {
   from {
     opacity: 0;
-    transform: translateX(-50%) scale(0.92);
+    transform: scale(0.92);
   }
 }
 
@@ -175,7 +175,7 @@
   }
 
   .flow {
-    padding: var(--space-4) var(--space-5) var(--space-3);
+    padding: var(--space-4) var(--space-5) calc(var(--space-7) + var(--space-3));
   }
 
   .dock {
@@ -183,6 +183,7 @@
   }
 
   .jump {
+    right: var(--space-3);
     bottom: calc(100% + 12px);
     justify-content: center;
     min-width: 34px;

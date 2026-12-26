@@ -92,8 +92,9 @@
 .list {
   display: flex;
   flex-direction: column;
-  max-height: 152px;
+  max-height: min(120px, 22dvh);
   overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 .row {

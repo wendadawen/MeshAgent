@@ -76,6 +76,7 @@
   max-height: max(calc(var(--lh-input) * 8 + 17px), var(--input-min));
   padding: 11px 16px 4px;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   resize: none;
   font-size: var(--fs-body);
   line-height: var(--lh-input);

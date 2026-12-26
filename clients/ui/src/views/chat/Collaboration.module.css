@@ -78,8 +78,10 @@
 }
 
 .scrollBody {
-  max-height: min(52dvh, 420px);
+  max-height: min(52svh, 420px);
   overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
 }
 
 .list {
@@ -385,7 +387,7 @@
   }
 
   .scrollBody {
-    max-height: min(32dvh, 240px);
+    max-height: min(32svh, 240px);
   }
 
   .childBtn {

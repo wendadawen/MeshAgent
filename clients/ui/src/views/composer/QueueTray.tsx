@@ -20,6 +20,7 @@ export const QueueTray = memo(function QueueTray(props: {
   onEdit: (queueId: string, text: string) => Promise<boolean>;
   onDelete: (item: QueuedMessage) => void;
   onResume: () => Promise<boolean>;
+  onReturnFocus?: () => void;
 }) {
   const {
     sessionId,
@@ -32,13 +33,22 @@ export const QueueTray = memo(function QueueTray(props: {
     onEdit,
     onDelete,
     onResume,
+    onReturnFocus,
   } = props;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
+  const trayRef = useRef<HTMLDivElement>(null);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
+  const prevMeasuredIdRef = useRef<string | null>(null);
+  const prevEditLenRef = useRef(0);
+  const lastTaHRef = useRef(0);
+  const prevEditStateRef = useRef<{ sessionId: string; editingId: string | null }>({
+    sessionId,
+    editingId: null,
+  });
   const mountedRef = useMountedRef();
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -71,14 +81,68 @@ export const QueueTray = memo(function QueueTray(props: {
     el.setSelectionRange(el.value.length, el.value.length);
   }, [editingId]);
 
-  // 多行编辑框按内容自动增高，保留换行符并避免单行挤压。
+  // 退出原地编辑后在桌面端安全归还焦点（仅当焦点落回 body 且无模态浮层时生效）。
+  useEffect(() => {
+    const prev = prevEditStateRef.current;
+    prevEditStateRef.current = { sessionId, editingId };
+    if (prev.sessionId !== sessionId || !prev.editingId || editingId !== null) return;
+    if (!capabilities().hasHardwareKeyboard) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    if (
+      document.querySelector('[data-fullscreen-overlay], [role="dialog"], [role="alertdialog"]')
+    ) {
+      return;
+    }
+    if (onReturnFocus) {
+      onReturnFocus();
+    } else {
+      const fallback = trayRef.current?.querySelector<HTMLElement>(
+        'button[aria-label="编辑排队消息"]:not(:disabled)',
+      );
+      fallback?.focus({ preventScroll: true });
+    }
+  }, [sessionId, editingId, onReturnFocus]);
+
+  // 多行编辑框按内容自动增高：仅在文本缩短时重置 0px 探测，同行或正向输入零回流。
   useLayoutEffect(() => {
     const el = editInputRef.current;
-    if (!editingId || !el) return;
+    if (!editingId || !el) {
+      prevMeasuredIdRef.current = null;
+      prevEditLenRef.current = 0;
+      lastTaHRef.current = 0;
+      return;
+    }
+    const switchedItem = prevMeasuredIdRef.current !== editingId;
+    const shrank = !switchedItem && draftText.length < prevEditLenRef.current;
+    prevMeasuredIdRef.current = editingId;
+    prevEditLenRef.current = draftText.length;
+    if (switchedItem) lastTaHRef.current = 0;
+    if (!draftText) {
+      if (lastTaHRef.current !== 0) {
+        lastTaHRef.current = 0;
+        el.style.removeProperty("--q-ta-h");
+      }
+      return;
+    }
+    if (!shrank || lastTaHRef.current === 0) {
+      const sh = el.scrollHeight;
+      if (sh <= el.clientHeight + 1) return;
+      if (sh > 0 && sh !== lastTaHRef.current) {
+        lastTaHRef.current = sh;
+        el.style.setProperty("--q-ta-h", `${sh}px`);
+      }
+      return;
+    }
     el.style.setProperty("--q-ta-h", "0px");
-    const sh = el.scrollHeight;
-    if (sh > 0) el.style.setProperty("--q-ta-h", `${sh}px`);
-    else el.style.removeProperty("--q-ta-h");
+    const nextH = Math.max(0, el.scrollHeight);
+    if (nextH > 0) {
+      lastTaHRef.current = nextH;
+      el.style.setProperty("--q-ta-h", `${nextH}px`);
+    } else {
+      lastTaHRef.current = 0;
+      el.style.removeProperty("--q-ta-h");
+    }
   }, [editingId, draftText]);
 
   if (queue.length === 0) return null;
@@ -146,7 +210,11 @@ export const QueueTray = memo(function QueueTray(props: {
   };
 
   return (
-    <div className={held ? `${styles.tray} ${styles.trayHeld}` : styles.tray} data-queue-tray>
+    <div
+      ref={trayRef}
+      className={held ? `${styles.tray} ${styles.trayHeld}` : styles.tray}
+      data-queue-tray
+    >
       {showHeader ? (
         <div className={styles.head}>
           <span className={styles.headLeft}>

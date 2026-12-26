@@ -185,9 +185,16 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const el = listRef.current?.children[activeIndex];
-    if (el instanceof HTMLElement) {
-      el.scrollIntoView?.({ block: "nearest" });
+    const list = listRef.current;
+    const el = list?.children[activeIndex];
+    if (!list || !(el instanceof HTMLElement)) return;
+    const listRect = list.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    if (listRect.height <= 0 || elRect.height <= 0) return;
+    if (elRect.top < listRect.top) {
+      list.scrollTop -= listRect.top - elRect.top;
+    } else if (elRect.bottom > listRect.bottom) {
+      list.scrollTop += elRect.bottom - listRect.bottom;
     }
   }, [activeIndex]);
 

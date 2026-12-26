@@ -249,7 +249,7 @@
   margin: 0;
   border-left: 0;
   overflow-y: auto;
-  overscroll-behavior-y: contain;
+  overflow-anchor: none;
 }
 
 /* 展开的整轮执行过程：左侧 1.5px 导轨线 + 限高渐隐滚动遮罩，避免刷屏。 */
@@ -264,9 +264,9 @@
 }
 
 .stepsBody {
-  max-height: min(280px, 45dvh);
+  max-height: min(280px, 45svh);
   overflow-y: auto;
-  overscroll-behavior-y: contain;
+  overflow-anchor: none;
 }
 
 .stepsBody[data-fade="top"] {

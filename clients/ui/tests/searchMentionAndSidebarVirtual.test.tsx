@@ -303,7 +303,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
     });
     expect(screen.queryByRole("listbox", { name: "提及工作区文件" })).toBeNull();
 
-    // 4) FileMentionPopover activeIndex 切换时对高亮项调用 scrollIntoView({ block: "nearest" })
+    // 4) FileMentionPopover activeIndex 切换时仅在列表容器内夹紧 scrollTop，不调用 scrollIntoView 避免连带滚动祖先
     const scrollIntoViewSpy = vi.fn();
     HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
     const pop = render(
@@ -319,6 +319,11 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
         onSelect={() => undefined}
       />,
     );
+    const listEl = pop.container.querySelector('[role="listbox"] > div:last-child') as HTMLElement;
+    const item1 = listEl.children[1] as HTMLElement;
+    vi.spyOn(listEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 260, 80));
+    vi.spyOn(item1, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 190, 260, 32));
+    listEl.scrollTop = 0;
     scrollIntoViewSpy.mockClear();
     pop.rerender(
       <FileMentionPopover
@@ -333,7 +338,8 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
         onSelect={() => undefined}
       />,
     );
-    expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    expect(listEl.scrollTop).toBe(42);
   });
 
   it("SessionRow 固定盒高真源与 CSS 零外边距严格对齐，超 40 条搜索与归档虚拟列表行高 1:1 匹配", () => {

@@ -85,7 +85,7 @@ export function FilterInput(props: {
           aria-label={props.clearLabel ?? "清空"}
           onClick={() => {
             props.onChange("");
-            props.inputRef?.current?.focus();
+            props.inputRef?.current?.focus({ preventScroll: true });
           }}
         >
           <Icon name="x" size={variant === "compact" ? 11 : 12} />

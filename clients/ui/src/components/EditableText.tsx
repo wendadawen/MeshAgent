@@ -15,11 +15,20 @@ export function EditableText(props: {
 }) {
   const { onEditingChange } = props;
   const [draft, setDraft] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const initialRef = useRef("");
   const editingRef = useRef(false);
   const prevCancelTickRef = useRef(props.cancelTick);
   const ime = useCompositionGuard();
   const editing = draft !== null && !props.disabled;
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.select();
+  }, [editing]);
 
   useEffect(() => {
     onEditingChange?.(editing);
@@ -71,9 +80,9 @@ export function EditableText(props: {
   if (editing) {
     return (
       <input
+        ref={inputRef}
         className={props.inputClassName}
         value={draft}
-        autoFocus
         onFocus={(e) => e.target.select()}
         onChange={(e) => setDraft(e.target.value)}
         onCompositionStart={ime.onCompositionStart}

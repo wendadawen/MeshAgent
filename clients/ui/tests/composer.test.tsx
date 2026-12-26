@@ -4,6 +4,7 @@ import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
+import { insertToComposer } from "../src/state/ui";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
@@ -12,6 +13,15 @@ import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
+const imageFile = (name: string, size = 32) =>
+  Object.defineProperty(new File(["x"], name, { type: "image/png" }), "size", { value: size });
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -315,13 +325,8 @@ it("Mac 停止不抢焦点且焦点回归输入框，切换不串草稿，弹窗
 });
 
 it("在途发送期间重输相同文案不被旧回包误清；异步读图切 Hub 绝不写入另一主机同名会话", async () => {
-  let finishSend: (reply: Reply) => void = () => undefined;
-  vi.mocked(connection.invoke).mockImplementationOnce(
-    () =>
-      new Promise<Reply>((resolve) => {
-        finishSend = resolve;
-      }),
-  );
+  const send = deferred<Reply>();
+  vi.mocked(connection.invoke).mockReturnValueOnce(send.promise);
   render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
   fireEvent.change(input, { target: { value: "同样内容" } });
@@ -329,22 +334,16 @@ it("在途发送期间重输相同文案不被旧回包误清；异步读图切 
   fireEvent.change(input, { target: { value: "" } });
   fireEvent.change(input, { target: { value: "同样内容" } });
   const freshSnapshot = useMesh.getState().drafts[session.id];
-  finishSend({ type: "ok" });
+  send.resolve({ type: "ok" });
   await waitFor(() => expect(screen.getByTitle("发送").hasAttribute("disabled")).toBe(false));
   expect(useMesh.getState().drafts[session.id]).toBe(freshSnapshot);
   expect(useMesh.getState().drafts[session.id]?.text).toBe("同样内容");
 
-  let finishRead: (img: ImageAttachment | null) => void = () => undefined;
-  vi.spyOn(ComposerParts, "readImage").mockImplementationOnce(
-    () =>
-      new Promise<ImageAttachment | null>((resolve) => {
-        finishRead = resolve;
-      }),
-  );
-  const file = new File(["png"], "a.png", { type: "image/png" });
-  fireEvent.paste(input, { clipboardData: { files: [file] } });
+  const imgRead = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValueOnce(imgRead.promise);
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
   act(() => useMesh.setState({ hubId: "hub-b", drafts: {} }));
-  finishRead({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" });
+  imgRead.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" });
   await Promise.resolve();
   await Promise.resolve();
   expect(useMesh.getState().drafts[session.id]).toBeUndefined();
@@ -387,13 +386,8 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
 
   // 4. 上一条 send_message RPC 仍在途时，乐观清空后继续输入并按 Enter 立即发出第二条。
   vi.mocked(connection.invoke).mockClear();
-  let finishFirst: (reply: Reply) => void = () => undefined;
-  vi.mocked(connection.invoke).mockImplementationOnce(
-    () =>
-      new Promise<Reply>((resolve) => {
-        finishFirst = resolve;
-      }),
-  );
+  const first = deferred<Reply>();
+  vi.mocked(connection.invoke).mockReturnValueOnce(first.promise);
   fireEvent.change(input, { target: { value: "第一句在途" } });
   fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
   expect(useMesh.getState().drafts[session.id]?.text).toBe("");
@@ -404,7 +398,7 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
     2,
     expect.objectContaining({ type: "send_message", text: "紧接第二句" }),
   );
-  finishFirst({ type: "ok" });
+  first.resolve({ type: "ok" });
 });
 
 it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时弹出中文提示", async () => {
@@ -417,20 +411,13 @@ it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时�
   render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
 
-  const smallFiles = Array.from(
-    { length: 21 },
-    (_, i) => new File(["x"], `img-${i}.png`, { type: "image/png" }),
-  );
+  const smallFiles = Array.from({ length: 21 }, (_, i) => imageFile(`img-${i}.png`));
   fireEvent.paste(input, { clipboardData: { files: smallFiles } });
   await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20));
   expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
 
   act(() => useMesh.setState({ drafts: {}, toasts: [] }));
-  const largeFiles = [0, 1, 2].map((i) => {
-    const f = new File(["x"], `big-${i}.png`, { type: "image/png" });
-    Object.defineProperty(f, "size", { value: 8 * 1024 * 1024 });
-    return f;
-  });
+  const largeFiles = [0, 1, 2].map((i) => imageFile(`big-${i}.png`, 8 * 1024 * 1024));
   fireEvent.paste(input, { clipboardData: { files: largeFiles } });
   await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(2));
   expect(useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB"))).toBe(
@@ -438,35 +425,29 @@ it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时�
   );
 });
 
-async function until(ready: () => boolean) {
+const until = async (ready: () => boolean) => {
   for (let i = 0; i < 20 && !ready(); i += 1) await Promise.resolve();
-}
-
-function imageFile(name: string, size: number): File {
-  const file = new File(["x"], name, { type: "image/png" });
-  Object.defineProperty(file, "size", { value: size });
-  return file;
-}
+};
 
 it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数与 20 MB", async () => {
   const pending: Array<() => void> = [];
-  const small = (file: File, mime?: string): ImageAttachment => ({
-    name: file.name,
-    mime_type: mime || "image/png",
-    data_base64: btoa(file.name),
-  });
   vi.spyOn(ComposerParts, "readImage").mockImplementation(
     (file, mime) =>
       new Promise((resolve) => {
-        pending.push(() => resolve(small(file, mime)));
+        pending.push(() =>
+          resolve({
+            name: file.name,
+            mime_type: mime || "image/png",
+            data_base64: btoa(file.name),
+          }),
+        );
       }),
   );
   useMesh.setState({ toasts: [] });
   const view = render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
   const drain = async (expectedTotal: number) => {
-    let done = 0;
-    while (done < expectedTotal) {
+    for (let done = 0; done < expectedTotal;) {
       await until(() => pending.length > 0);
       expect(pending.length).toBeLessThanOrEqual(2);
       const batch = pending.splice(0);
@@ -482,7 +463,6 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   });
   // 单批内部并发解码上限为 2，且第二批排队等待第一批落盘后才校验剩余张数。
   expect(pending).toHaveLength(2);
-
   await drain(18);
   await until(() => pending.length === 2);
   expect(pending).toHaveLength(2);
@@ -574,4 +554,39 @@ it("鼠标按下发送或权限切换按钮时阻止默认失焦，不打断输�
   expect(fireEvent.mouseDown(permBtn)).toBe(false);
   expect(fireEvent.mouseDown(sendBtn)).toBe(false);
   expect(document.activeElement).toBe(input);
+});
+
+it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移动端 focusTick 可聚焦且权限钮不收键盘", () => {
+  const other = makeSession({ id: "s2", title: "会话二", provider: "codex", model: "mock" });
+  useMesh.setState({ sessions: [session, other], activeId: session.id });
+  const dock = document.createElement("div");
+  dock.setAttribute("data-decision-dock", "");
+  const search = document.createElement("input");
+  search.setAttribute("role", "searchbox");
+  document.body.append(dock, search);
+  try {
+    const view = render(<Composer session={session} />);
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+    expect(document.activeElement).not.toBe(input);
+
+    dock.remove();
+    search.focus();
+    view.rerender(<Composer session={other} />);
+    expect(document.activeElement).toBe(search);
+    view.unmount();
+  } finally {
+    dock.remove();
+    search.remove();
+  }
+
+  vi.spyOn(connection, "capabilities").mockReturnValue(
+    testCaps({ platform: "ios", hasHardwareKeyboard: false }),
+  );
+  render(<Composer session={session} />);
+  const mobileInput = screen.getByRole<HTMLTextAreaElement>("textbox");
+  expect(document.activeElement).not.toBe(mobileInput);
+  act(() => insertToComposer(session.id, "@src/main.ts:1"));
+  expect(document.activeElement).toBe(mobileInput);
+  expect(fireEvent.mouseDown(screen.getByRole("button", { name: /当前权限/ }))).toBe(false);
+  expect(document.activeElement).toBe(mobileInput);
 });

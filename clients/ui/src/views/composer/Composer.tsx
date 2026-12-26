@@ -40,6 +40,41 @@ type FirstMessage = {
   onSend: (draft: Draft) => Promise<boolean>;
 };
 
+function isBlockingOverlayOpen(): boolean {
+  const state = useMesh.getState();
+  return Boolean(
+    state.dialog ||
+    state.lightbox ||
+    document.querySelector('[data-fullscreen-overlay], [role="dialog"], [role="alertdialog"]'),
+  );
+}
+
+function hasVisibleDecisionDock(): boolean {
+  const dock = document.querySelector("[data-decision-dock]");
+  if (!(dock instanceof HTMLElement)) return false;
+  if (dock.hidden || dock.closest("[hidden], [inert]")) return false;
+  const cs = window.getComputedStyle(dock);
+  return cs.display !== "none" && cs.visibility !== "hidden";
+}
+
+function shouldKeepCurrentFocus(inputEl: HTMLTextAreaElement | null): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body || active === inputEl) {
+    return false;
+  }
+  if (
+    active.matches('input, textarea, [role="searchbox"], [contenteditable="true"]') ||
+    active.isContentEditable
+  ) {
+    return true;
+  }
+  return Boolean(
+    active.closest(
+      'aside, [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
+    ),
+  );
+}
+
 export const Composer = memo(
   function Composer(
     props:
@@ -154,13 +189,29 @@ export const Composer = memo(
       clearComposerInsert(composerInsert.tick);
     }, [composerInsert, sid, hubId, flushText]);
 
+    const prevFocusTickRef = useRef(focusTick);
+
+    // 桌面端切会话自动聚焦：避开弹窗、搜索框、其他输入框、侧栏与展开态决策停靠卡。
     useEffect(() => {
       if (!hasKeyboard || archived) return;
-      const state = useMesh.getState();
-      if (state.dialog || state.lightbox) return;
-      if (document.querySelector("[data-fullscreen-overlay]")) return;
+      if (isBlockingOverlayOpen() || hasVisibleDecisionDock()) return;
+      if (shouldKeepCurrentFocus(input.current)) return;
       focusInput();
-    }, [sid, focusTick, hasKeyboard, archived, focusInput]);
+    }, [sid, hasKeyboard, archived, focusInput]);
+
+    // 用户显式触发聚焦（快捷填充 / 引用到输入框）：跳过首次挂载，桌面与移动端均生效。
+    useEffect(() => {
+      if (focusTick === prevFocusTickRef.current) return;
+      prevFocusTickRef.current = focusTick;
+      if (archived || isBlockingOverlayOpen()) return;
+      focusInput();
+    }, [focusTick, archived, focusInput]);
+
+    const returnFocusFromQueue = useCallback(() => {
+      if (!hasKeyboard || archived) return;
+      if (isBlockingOverlayOpen() || hasVisibleDecisionDock()) return;
+      focusInput();
+    }, [hasKeyboard, archived, focusInput]);
 
     const syncDraftFromDom = (value: string, forceFlush = false) => {
       if (value !== textRef.current) {
@@ -284,6 +335,7 @@ export const Composer = memo(
           onEdit={editQueuedItem}
           onDelete={deleteQueuedItem}
           onResume={resumeHeldQueue}
+          onReturnFocus={returnFocusFromQueue}
         />
         <div
           ref={boxRef}
@@ -385,6 +437,7 @@ export const Composer = memo(
             hasKeyboard={hasKeyboard}
             permDisabled={permDisabled}
             modelOpen={modelOpen}
+            inputRef={input}
             fileRef={file}
             modelRef={modelRef}
             onOpenPicker={() => {

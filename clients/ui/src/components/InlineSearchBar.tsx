@@ -29,7 +29,7 @@ export function InlineSearchBar(props: {
   const boxed = props.variant === "boxed";
 
   useEffect(() => {
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
     inputRef.current?.select();
   }, []);
 
@@ -83,7 +83,7 @@ export function InlineSearchBar(props: {
             aria-label="清空"
             onClick={() => {
               props.onChange("");
-              inputRef.current?.focus();
+              inputRef.current?.focus({ preventScroll: true });
             }}
           >
             <Icon name="x" size={12} />

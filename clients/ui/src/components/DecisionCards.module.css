@@ -6,6 +6,7 @@
 .docked {
   max-height: min(46dvh, 360px);
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   box-shadow:
     var(--shadow-float),
     0 0 0 1px var(--color-line);
@@ -216,6 +217,10 @@
 }
 
 @media (max-width: 959px) {
+  .docked {
+    max-height: min(36dvh, 260px);
+  }
+
   .actionsDocked {
     flex-direction: column;
     align-items: stretch;
@@ -225,6 +230,12 @@
     width: 100%;
     min-height: var(--touch-target);
     justify-content: center;
+  }
+}
+
+@media (max-height: 520px) {
+  .docked {
+    max-height: min(30dvh, 180px);
   }
 }
 

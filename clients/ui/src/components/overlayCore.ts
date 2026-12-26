@@ -248,11 +248,11 @@ export function useFocusTrap(
       if (e.shiftKey) {
         if (cur === first || !container.contains(cur) || cur === container) {
           e.preventDefault();
-          last.focus();
+          last.focus({ preventScroll: true });
         }
       } else if (cur === last || !container.contains(cur)) {
         e.preventDefault();
-        first.focus();
+        first.focus({ preventScroll: true });
       }
     };
     document.addEventListener("keydown", onKeyDown);

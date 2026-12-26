@@ -36,6 +36,7 @@ export function ComposerToolbar(props: {
   hasKeyboard: boolean;
   permDisabled: boolean;
   modelOpen: boolean;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
   fileRef: RefObject<HTMLInputElement | null>;
   modelRef: RefObject<HTMLDivElement | null>;
   onOpenPicker: () => void;
@@ -113,7 +114,9 @@ export function ComposerToolbar(props: {
           }
           title={session.permission === "ask" ? "需审批" : "全自动"}
           onMouseDown={(e) => {
-            if (props.hasKeyboard) e.preventDefault();
+            if (props.hasKeyboard || document.activeElement === props.inputRef.current) {
+              e.preventDefault();
+            }
           }}
           onClick={() => props.onTogglePermission(session.permission === "ask" ? "auto" : "ask")}
         >

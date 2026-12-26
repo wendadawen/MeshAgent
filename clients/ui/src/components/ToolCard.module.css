@@ -126,6 +126,7 @@
   margin: 0;
   padding: var(--space-1) 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   line-height: 1.55;
@@ -200,7 +201,7 @@
   max-height: 260px;
   margin: var(--space-1) 0 var(--space-2) var(--space-6);
   overflow: auto;
-  overscroll-behavior-y: contain;
+  overflow-anchor: none;
   border-radius: var(--radius-md);
   background: var(--color-term-bg);
   box-shadow: 0 0 0 1px var(--color-line);
@@ -216,9 +217,9 @@
 }
 
 .diffWrap {
-  max-height: min(300px, 40dvh);
+  max-height: min(300px, 40svh);
   overflow: auto;
-  overscroll-behavior-y: contain;
+  overflow-anchor: none;
   border-top: 1px solid var(--color-line);
   background: var(--color-surface);
 }
@@ -312,9 +313,9 @@
 }
 
 .groupScroll {
-  max-height: min(280px, 45dvh);
+  max-height: min(280px, 45svh);
   overflow-y: auto;
-  overscroll-behavior-y: contain;
+  overflow-anchor: none;
 }
 
 .groupScroll[data-fade="top"] {

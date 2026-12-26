@@ -128,7 +128,9 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
     switchedRef.current = false;
     setQuery("");
     setActiveIdx(0);
-    const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+    const raf = window.requestAnimationFrame(() =>
+      inputRef.current?.focus({ preventScroll: true }),
+    );
     const unregEsc = registerEscapeHandler(() => {
       onCloseRef.current();
       return true;

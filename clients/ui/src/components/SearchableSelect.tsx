@@ -89,7 +89,9 @@ export function SearchableSelect(props: {
     if (!open) return;
     const isCoarsePointer =
       typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
-    const raf = isCoarsePointer ? 0 : window.requestAnimationFrame(() => inputRef.current?.focus());
+    const raf = isCoarsePointer
+      ? 0
+      : window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target;
       if (!(target instanceof Node)) return;
@@ -246,7 +248,7 @@ export function SearchableSelect(props: {
                     onClick={() => {
                       setQuery("");
                       setActiveIdx(0);
-                      inputRef.current?.focus();
+                      inputRef.current?.focus({ preventScroll: true });
                     }}
                   >
                     <Icon name="x" size={12} />
