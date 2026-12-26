@@ -3,6 +3,7 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -13,21 +14,36 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// 拒绝读写或覆盖软链目标（含悬空软链），防止写入逃逸到原生工程目录外。
+function assertSafeEntry(targetPath, kind) {
+  let stat;
+  try {
+    stat = lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`patch-android-manifest: 拒绝跟随软链路径 ${targetPath}`);
+  }
+  if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) {
+    const label = kind === "file" ? "普通文件" : "目录";
+    throw new Error(`patch-android-manifest: 目标路径不是${label} ${targetPath}`);
+  }
+}
+const assertNotSymlink = (p) => assertSafeEntry(p, "file");
+const assertDirNotSymlink = (p) => assertSafeEntry(p, "dir");
+
 // 内容未变时不重写文件，保留原有 mtime 以便 Gradle 与 Cargo 复用增量缓存。
 function writeTextIfChanged(filePath, content) {
-  if (existsSync(filePath) && readFileSync(filePath, "utf8") === content) {
-    return;
-  }
+  assertNotSymlink(filePath);
+  if (existsSync(filePath) && readFileSync(filePath, "utf8") === content) return;
   writeFileSync(filePath, content);
 }
 
 function copyFileIfChanged(srcPath, destPath) {
-  if (
-    existsSync(destPath) &&
-    readFileSync(destPath).equals(readFileSync(srcPath))
-  ) {
-    return;
-  }
+  assertNotSymlink(destPath);
+  if (existsSync(destPath) && readFileSync(destPath).equals(readFileSync(srcPath))) return;
   copyFileSync(srcPath, destPath);
 }
 
@@ -61,52 +77,16 @@ if (providers.environmentVariable("MESH_SKIP_GRADLE_RUST_BUILD").orNull == "1") 
 ${SKIP_DUP_RUST_END}`;
 
 const REQUIRED_PERMISSIONS = [
-  {
-    tag: "uses-permission",
-    name: "android.permission.INTERNET",
-    xml: '<uses-permission android:name="android.permission.INTERNET" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.ACCESS_NETWORK_STATE",
-    xml: '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.CAMERA",
-    xml: '<uses-permission android:name="android.permission.CAMERA" />',
-  },
-  {
-    tag: "uses-feature",
-    name: "android.hardware.camera",
-    xml: '<uses-feature android:name="android.hardware.camera" android:required="false" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.REQUEST_INSTALL_PACKAGES",
-    xml: '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.FOREGROUND_SERVICE",
-    xml: '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
-    xml: '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.POST_NOTIFICATIONS",
-    xml: '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
-  },
-  {
-    tag: "uses-permission",
-    name: "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-    xml: '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
-  },
-];
+  ["uses-permission", "android.permission.INTERNET"],
+  ["uses-permission", "android.permission.ACCESS_NETWORK_STATE"],
+  ["uses-permission", "android.permission.CAMERA"],
+  ["uses-feature", "android.hardware.camera", ' android:required="false"'],
+  ["uses-permission", "android.permission.REQUEST_INSTALL_PACKAGES"],
+  ["uses-permission", "android.permission.FOREGROUND_SERVICE"],
+  ["uses-permission", "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"],
+  ["uses-permission", "android.permission.POST_NOTIFICATIONS"],
+  ["uses-permission", "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"],
+].map(([tag, name, extra = ""]) => ({ tag, name, xml: `<${tag} android:name="${name}"${extra} />` }));
 
 const KEEP_ALIVE_SERVICE_XML = `        <service
             android:name=".KeepAliveService"
@@ -122,6 +102,25 @@ const FILE_PROVIDER_XML = `        <provider
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/apk_update_paths" />
         </provider>`;
+
+const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
+`;
 
 const XML_NON_CODE_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>/g;
 
@@ -146,23 +145,62 @@ function parseTagAttrs(tagText) {
   return attrs;
 }
 
-function findOpeningTag(codeXml, tagName, predicate = () => true) {
-  const tagRe = new RegExp(`<${tagName}(?=[\\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>`, "gs");
-  for (const match of codeXml.matchAll(tagRe)) {
-    if (predicate(parseTagAttrs(match[0]))) {
-      return { start: match.index, end: match.index + match[0].length, text: match[0] };
+// 词法级扫描 XML 标签边界，跳过引号内属性值，防止属性值中的伪标签或 `</application>` 误导匹配。
+function scanXmlTags(codeXml) {
+  const tags = [];
+  for (let i = 0, n = codeXml.length; i < n; ) {
+    const start = codeXml.indexOf("<", i);
+    if (start === -1) break;
+    if (codeXml[start + 1] === "/") {
+      const m = /^<\/([A-Za-z_][\w:.-]*)\s*>/.exec(codeXml.slice(start));
+      if (m) {
+        const end = start + m[0].length;
+        tags.push({ kind: "close", name: m[1], start, end, text: m[0], attrs: {} });
+        i = end;
+      } else i = start + 1;
+      continue;
     }
+    const open = /^<([A-Za-z_][\w:.-]*)(?=[\s/>])/.exec(codeXml.slice(start));
+    if (!open) {
+      i = start + 1;
+      continue;
+    }
+    let j = start + open[0].length;
+    while (j < n) {
+      const ch = codeXml[j];
+      if (ch === '"' || ch === "'") {
+        const q = codeXml.indexOf(ch, j + 1);
+        j = q === -1 ? n : q + 1;
+        continue;
+      }
+      if (ch === ">") {
+        const end = j + 1;
+        const text = codeXml.slice(start, end);
+        let k = j - 1;
+        while (k > start && /\s/.test(codeXml[k])) k -= 1;
+        tags.push({ kind: codeXml[k] === "/" ? "self" : "open", name: open[1], start, end, text, attrs: parseTagAttrs(text) });
+        i = end;
+        break;
+      }
+      j += 1;
+    }
+    if (j >= n) break;
   }
-  return null;
+  return tags;
+}
+
+const isRemovedNode = (attrs) => attrs["tools:node"] === "remove" || attrs["tools:node"] === "removeAll";
+
+function findOpeningTag(codeXml, tagName, predicate = () => true) {
+  return scanXmlTags(codeXml).find((t) => t.kind !== "close" && t.name === tagName && predicate(t.attrs)) ?? null;
 }
 
 function findClosingTag(codeXml, tagName) {
-  const match = new RegExp(`</${tagName}\\s*>`, "g").exec(codeXml);
-  return match ? { start: match.index, end: match.index + match[0].length, text: match[0] } : null;
+  return scanXmlTags(codeXml).find((t) => t.kind === "close" && t.name === tagName) ?? null;
 }
 
 function hasNamedTag(codeXml, tagName, nameValue) {
-  return findOpeningTag(codeXml, tagName, (attrs) => attrs["android:name"] === nameValue) !== null;
+  return findOpeningTag(codeXml, tagName, (a) => a["android:name"] === nameValue && !isRemovedNode(a)) !== null;
 }
 
 function upsertTagAttr(tag, tagName, attr, value, indent) {
@@ -192,17 +230,37 @@ export function patchManifestXml(rawXml) {
       "patch-android-manifest: AndroidManifest.xml 缺少 <application> 标签",
     );
   }
-  const additions = REQUIRED_PERMISSIONS.filter(
-    (item) => !hasNamedTag(codeXml, item.tag, item.name),
-  );
-  if (additions.length > 0) {
-    const inserted = additions.map((item) => `    ${item.xml}`).join("\n");
+  const missingPermissions = [];
+  for (const item of REQUIRED_PERMISSIONS) {
+    if (hasNamedTag(codeXml, item.tag, item.name)) continue;
+    const removed = findOpeningTag(
+      codeXml,
+      item.tag,
+      (attrs) => attrs["android:name"] === item.name && isRemovedNode(attrs),
+    );
+    if (removed && removed.kind === "self") {
+      xml = `${xml.slice(0, removed.start)}${item.xml}${xml.slice(removed.end)}`;
+      codeXml = maskXmlNonCode(xml);
+    } else {
+      missingPermissions.push(item);
+    }
+  }
+  if (missingPermissions.length > 0) {
+    appOpen = findOpeningTag(codeXml, "application");
+    const inserted = missingPermissions.map((item) => `    ${item.xml}`).join("\n");
     xml = `${xml.slice(0, appOpen.start)}${inserted}\n    ${xml.slice(appOpen.start)}`;
     codeXml = maskXmlNonCode(xml);
-    appOpen = findOpeningTag(codeXml, "application");
   }
+  appOpen = findOpeningTag(codeXml, "application");
   let nextApp = upsertTagAttr(appOpen.text, "application", "android:allowBackup", "false", "        ");
   nextApp = upsertTagAttr(nextApp, "application", "android:fullBackupContent", "false", "        ");
+  nextApp = upsertTagAttr(
+    nextApp,
+    "application",
+    "android:dataExtractionRules",
+    "@xml/data_extraction_rules",
+    "        ",
+  );
   xml = `${xml.slice(0, appOpen.start)}${nextApp}${xml.slice(appOpen.end)}`;
 
   codeXml = maskXmlNonCode(xml);
@@ -234,11 +292,22 @@ export function patchManifestXml(rawXml) {
 
   codeXml = maskXmlNonCode(xml);
   const appComponents = [];
-  if (!hasNamedTag(codeXml, "provider", ".ApkUpdateFileProvider")) {
-    appComponents.push(FILE_PROVIDER_XML);
-  }
-  if (!hasNamedTag(codeXml, "service", ".KeepAliveService")) {
-    appComponents.push(KEEP_ALIVE_SERVICE_XML);
+  for (const [tagName, compName, snippet] of [
+    ["provider", ".ApkUpdateFileProvider", FILE_PROVIDER_XML],
+    ["service", ".KeepAliveService", KEEP_ALIVE_SERVICE_XML],
+  ]) {
+    if (hasNamedTag(codeXml, tagName, compName)) continue;
+    const removed = findOpeningTag(
+      codeXml,
+      tagName,
+      (attrs) => attrs["android:name"] === compName && isRemovedNode(attrs),
+    );
+    if (removed && removed.kind === "self") {
+      xml = `${xml.slice(0, removed.start)}${snippet.trim()}${xml.slice(removed.end)}`;
+      codeXml = maskXmlNonCode(xml);
+    } else {
+      appComponents.push(snippet);
+    }
   }
   if (appComponents.length > 0) {
     const appClose = findClosingTag(codeXml, "application");
@@ -247,18 +316,125 @@ export function patchManifestXml(rawXml) {
   return xml;
 }
 
+// 等长遮罩 Kotlin 行注释与嵌套块注释，并跳过字符串字面量，保留原始字符偏移。
+function maskKotlinComments(source) {
+  const out = source.split("");
+  const blank = (a, b) => {
+    for (let k = a; k < b; k += 1) if (out[k] !== "\n" && out[k] !== "\r") out[k] = " ";
+  };
+  for (let i = 0, n = source.length; i < n; ) {
+    const ch = source[i];
+    const nxt = source[i + 1];
+    if (ch === "/" && nxt === "/") {
+      const start = i;
+      i += 2;
+      while (i < n && source[i] !== "\n") i += 1;
+      blank(start, i);
+    } else if (ch === "/" && nxt === "*") {
+      const start = i;
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      blank(start, i);
+    } else if (source.startsWith('"""', i)) {
+      const end = source.indexOf('"""', i + 3);
+      i = end === -1 ? n : end + 3;
+    } else if (ch === '"') {
+      i += 1;
+      while (i < n && source[i] !== '"') i += source[i] === "\\" ? 2 : 1;
+      if (i < n) i += 1;
+    } else if (ch === "'") {
+      i += 1;
+      while (i < n && source[i] !== "'") i += source[i] === "\\" ? 2 : 1;
+      if (i < n) i += 1;
+    } else {
+      i += 1;
+    }
+  }
+  return out.join("");
+}
+
+function findMatchingBrace(masked, openIdx) {
+  let depth = 1;
+  for (let i = openIdx + 1, n = masked.length; i < n; i += 1) {
+    const ch = masked[i];
+    if (masked.startsWith('"""', i)) {
+      const end = masked.indexOf('"""', i + 3);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < n && masked[i] !== '"') i += masked[i] === "\\" ? 2 : 1;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findBlockRange(masked, headerRe, start = 0, end = masked.length) {
+  const slice = masked.slice(start, end);
+  headerRe.lastIndex = 0;
+  let match;
+  while ((match = headerRe.exec(slice)) !== null) {
+    const braceOpen = start + match.index + match[0].length - 1;
+    const braceClose = findMatchingBrace(masked, braceOpen);
+    if (braceClose !== -1 && braceClose < end) {
+      return { start: braceOpen + 1, end: braceClose };
+    }
+  }
+  return null;
+}
+
 export function patchBuildGradleKts(rawSource) {
   // 业务逻辑全部在 Rust 与 WebView 中，默认关闭 R8 全量字节码裁剪（节省约 40-50s），需要时可通过 MESH_ANDROID_MINIFY=1 开启。
-  const optimizationRe = /optimization\s*\{\s*enable\s*=\s*true\s*\}/;
   let source = rawSource;
-  if (optimizationRe.test(source)) {
-    source = source.replace(
-      optimizationRe,
-      `optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }`,
-    );
-  } else if (!source.includes(RELEASE_MINIFY_EXPR)) {
+  const masked = maskKotlinComments(source);
+  const buildTypes = findBlockRange(masked, /\bbuildTypes\s*\{/g);
+  const releaseBlock = buildTypes
+    ? findBlockRange(
+        masked,
+        /(?:\b(?:getByName|named|create)\s*\(\s*"release"\s*\)|\brelease)\s*\{/g,
+        buildTypes.start,
+        buildTypes.end,
+      )
+    : null;
+  if (!releaseBlock) {
     throw new Error(
-      "patch-android-manifest: build.gradle.kts 缺少预期的 optimization { enable = true } 配置块",
+      "patch-android-manifest: build.gradle.kts 缺少预期的 buildTypes release 配置块",
+    );
+  }
+  const relMasked = masked.slice(releaseBlock.start, releaseBlock.end);
+  const optimizationRe = /\boptimization\s*\{\s*enable\s*=\s*true\s*\}/;
+  const isMinifyRe = /\bisMinifyEnabled\s*=\s*true\b/;
+  const optMatch = optimizationRe.exec(relMasked);
+  const minifyMatch = isMinifyRe.exec(relMasked);
+  if (optMatch) {
+    const absStart = releaseBlock.start + optMatch.index;
+    const absEnd = absStart + optMatch[0].length;
+    source = `${source.slice(0, absStart)}optimization {\n               enable = ${RELEASE_MINIFY_EXPR}\n            }${source.slice(absEnd)}`;
+  } else if (minifyMatch) {
+    const absStart = releaseBlock.start + minifyMatch.index;
+    const absEnd = absStart + minifyMatch[0].length;
+    source = `${source.slice(0, absStart)}isMinifyEnabled = ${RELEASE_MINIFY_EXPR}${source.slice(absEnd)}`;
+  } else if (!relMasked.includes(RELEASE_MINIFY_EXPR)) {
+    throw new Error(
+      "patch-android-manifest: build.gradle.kts 的 release 块缺少预期的 optimization { enable = true } 配置块（或 isMinifyEnabled = true）",
     );
   }
   const startMatch = SKIP_DUP_RUST_START_RE.exec(source);
@@ -282,8 +458,13 @@ export function patchBuildGradleKts(rawSource) {
 export function applyAndroidPatches(androidGenRoot, opts = {}) {
   const srcDir =
     opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
-  const mainDir = path.join(androidGenRoot, "app", "src", "main");
+  const appDir = path.join(androidGenRoot, "app");
+  const mainDir = path.join(appDir, "src", "main");
+  assertDirNotSymlink(appDir);
+  assertDirNotSymlink(path.join(appDir, "src"));
+  assertDirNotSymlink(mainDir);
   const manifestPath = path.join(mainDir, "AndroidManifest.xml");
+  assertNotSymlink(manifestPath);
   if (!existsSync(manifestPath)) {
     throw new Error(`patch-android-manifest: 找不到 ${manifestPath}`);
   }
@@ -292,14 +473,22 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
     patchManifestXml(readFileSync(manifestPath, "utf8")),
   );
 
-  const xmlDir = path.join(mainDir, "res", "xml");
+  const resDir = path.join(mainDir, "res");
+  const xmlDir = path.join(resDir, "xml");
+  assertDirNotSymlink(resDir);
+  assertDirNotSymlink(xmlDir);
   mkdirSync(xmlDir, { recursive: true });
   copyFileIfChanged(
     path.join(srcDir, "apk_update_paths.xml"),
     path.join(xmlDir, "apk_update_paths.xml"),
   );
+  writeTextIfChanged(
+    path.join(xmlDir, "data_extraction_rules.xml"),
+    DATA_EXTRACTION_RULES_XML,
+  );
 
-  const drawableDir = path.join(mainDir, "res", "drawable");
+  const drawableDir = path.join(resDir, "drawable");
+  assertDirNotSymlink(drawableDir);
   mkdirSync(drawableDir, { recursive: true });
   copyFileIfChanged(
     path.join(srcDir, "ic_stat_meshagent.xml"),
@@ -307,19 +496,23 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   );
 
   const pkgDir = path.join(mainDir, "java", "dev", "meshagent", "mobile");
+  let cur = mainDir;
+  for (const part of ["java", "dev", "meshagent", "mobile"]) {
+    cur = path.join(cur, part);
+    assertDirNotSymlink(cur);
+  }
   mkdirSync(pkgDir, { recursive: true });
-  const kotlinFiles = readdirSync(srcDir)
-    .filter((name) => name.endsWith(".kt"))
+  const kotlinFiles = readdirSync(srcDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".kt"))
+    .map((entry) => entry.name)
     .sort();
   if (!kotlinFiles.includes("MainActivity.kt")) {
-    throw new Error(
-      `patch-android-manifest: ${srcDir} 缺少入口文件 MainActivity.kt`,
-    );
+    throw new Error(`patch-android-manifest: ${srcDir} 缺少入口文件 MainActivity.kt`);
   }
   const expectedKotlin = new Set(kotlinFiles);
-  for (const existing of readdirSync(pkgDir)) {
-    if (existing.endsWith(".kt") && !expectedKotlin.has(existing)) {
-      unlinkSync(path.join(pkgDir, existing));
+  for (const entry of readdirSync(pkgDir, { withFileTypes: true })) {
+    if ((entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".kt") && !expectedKotlin.has(entry.name)) {
+      unlinkSync(path.join(pkgDir, entry.name));
     }
   }
   for (const name of kotlinFiles) {
@@ -327,7 +520,8 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   }
   const mainActivityPath = path.join(pkgDir, "MainActivity.kt");
 
-  const buildGradlePath = path.join(androidGenRoot, "app", "build.gradle.kts");
+  const buildGradlePath = path.join(appDir, "build.gradle.kts");
+  assertNotSymlink(buildGradlePath);
   if (!existsSync(buildGradlePath)) {
     throw new Error(`patch-android-manifest: 找不到 ${buildGradlePath}`);
   }
