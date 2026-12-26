@@ -13,38 +13,15 @@ use crate::registry_cache::{
     CachedProbe, CachedQuota, build_disk_cache, cache_file_path, load_warm_caches,
     write_disk_cache_atomic,
 };
-use crate::registry_probe::{apply_model_probe, apply_quota_probe};
+use crate::registry_probe::{
+    InflightGuard, InflightMap, apply_model_probe, apply_quota_probe, strip_checked_at, wait_flight,
+};
 use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 
 /// 单厂商成功探测（可用且模型非空）的新鲜缓存时长，避免短时间内重复拉起外部 CLI。
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
-
-type InflightMap<T> =
-    Arc<std::sync::Mutex<HashMap<ProviderKind, (u64, watch::Receiver<Option<T>>)>>>;
-
-/// RAII 守卫：确保探测任务退出、取消或 panic 时同步移除对应 `flight_id` 占位，防止永久锁死后续探测。
-struct InflightGuard<T> {
-    map: InflightMap<T>,
-    kind: ProviderKind,
-    id: u64,
-}
-
-impl<T> InflightGuard<T> {
-    fn clear(&self) {
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.get(&self.kind).is_some_and(|(id, _)| *id == self.id) {
-            guard.remove(&self.kind);
-        }
-    }
-}
-
-impl<T> Drop for InflightGuard<T> {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
 
 struct Singleflight<T> {
     inflight: InflightMap<T>,
@@ -124,6 +101,7 @@ struct SnapshotState {
 struct RegistryState {
     cache_path: Option<PathBuf>,
     write_lock: Mutex<()>,
+    io_gate: Arc<std::sync::Mutex<()>>,
     persist_seq: AtomicU64,
     persisted_seq: watch::Sender<u64>,
     next_flight_id: AtomicU64,
@@ -149,6 +127,7 @@ impl RegistryState {
         Self {
             cache_path,
             write_lock: Mutex::new(()),
+            io_gate: Arc::new(std::sync::Mutex::new(())),
             persist_seq: AtomicU64::new(0),
             persisted_seq,
             next_flight_id: AtomicU64::new(1),
@@ -194,13 +173,14 @@ impl RegistryState {
 
     fn shutdown_all(&self) {
         self.shutdown.send_replace(true);
+        // 与 spawn_blocking 写盘临界区互斥等待退出，保证 Drop 返回后绝不再创建或改写缓存文件。
+        let _io = self.io_gate.lock().unwrap_or_else(|e| e.into_inner());
         let handles = std::mem::take(&mut *self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in handles {
             handle.abort();
         }
     }
 
-    /// 异步调度串行化磁盘落盘，不阻塞并发探测等待者；同一时刻的多次变更自动合并为最新快照。
     fn schedule_persist(self: &Arc<Self>) {
         if self.cache_path.is_none() || self.is_shutdown() {
             return;
@@ -228,7 +208,9 @@ impl RegistryState {
         };
         let path_for_log = path.clone();
         let shutdown_check = self.shutdown.subscribe();
+        let io_gate = Arc::clone(&self.io_gate);
         match tokio::task::spawn_blocking(move || {
+            let _io = io_gate.lock().unwrap_or_else(|e| e.into_inner());
             if *shutdown_check.borrow() {
                 return Ok(false);
             }
@@ -237,7 +219,6 @@ impl RegistryState {
         .await
         {
             Ok(Ok(true)) => {
-                // 仅在写盘真正成功后推进 `persisted_seq`，失败批次交由后续变更或 `flush_persist()` 重试（无自旋）。
                 self.persisted_seq.send_replace(current_seq);
             }
             Ok(Ok(false)) => {}
@@ -435,11 +416,19 @@ impl ProviderRegistry {
         };
 
         if force_refresh {
+            let mut inv = tokio::task::JoinSet::new();
             for kind in &self.order {
                 if let Some(driver) = self.drivers.get(kind).cloned() {
-                    driver.invalidate_probe_caches().await;
+                    inv.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            MODEL_PROBE_TIMEOUT,
+                            driver.invalidate_probe_caches(),
+                        )
+                        .await;
+                    });
                 }
             }
+            while inv.join_next().await.is_some() {}
         }
         // 须在所有 invalidate_probe_caches().await 之后再分配快照序号，避免并发刷新序号与航班号倒挂。
         let snapshot_seq =
@@ -505,23 +494,6 @@ impl ProviderRegistry {
     }
 }
 
-fn strip_checked_at(providers: &[ProviderInfo]) -> Vec<ProviderInfo> {
-    providers
-        .iter()
-        .cloned()
-        .map(|mut info| {
-            info.checked_at = None;
-            info.stale = None;
-            info
-        })
-        .collect()
-}
-
-async fn wait_flight<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> Option<T> {
-    let _ = rx.wait_for(Option::is_some).await;
-    rx.borrow().clone()
-}
-
 fn ensure_model_flight(
     state: Arc<RegistryState>,
     kind: ProviderKind,
@@ -566,10 +538,13 @@ fn ensure_quota_flight(
         kind,
         force_new,
         move |task_state, id| async move {
-            if invalidate_caches {
-                driver.invalidate_quota_caches().await;
-            }
-            let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota()).await;
+            let probed = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, async {
+                if invalidate_caches {
+                    driver.invalidate_quota_caches().await;
+                }
+                driver.probe_quota().await
+            })
+            .await;
             let mut cache = task_state.quota_cache.lock().await;
             let is_stale = task_state.quota_flight.is_stale(kind, id);
             apply_quota_probe(&mut cache, kind, probed, is_stale)

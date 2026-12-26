@@ -128,6 +128,7 @@ pub(crate) fn cache_file_path(data_dir: &Path) -> PathBuf {
 }
 
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
 #[cfg(unix)]
 fn unix_safe_read_flags() -> i32 {
@@ -194,6 +195,14 @@ fn read_regular_cache_file(path: &Path) -> Option<Vec<u8>> {
     if !opened_meta.is_file() || opened_meta.len() > MAX_CACHE_BYTES {
         return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // 拒绝硬链接到外部文件的缓存与组/其他用户可写的不安全缓存文件。
+        if opened_meta.nlink() != 1 || (opened_meta.permissions().mode() & 0o022) != 0 {
+            return None;
+        }
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(MAX_CACHE_BYTES + 1)
@@ -202,10 +211,19 @@ fn read_regular_cache_file(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_CACHE_BYTES).then_some(bytes)
 }
 
-/// 容错加载磁盘缓存：缺失、版本不匹配、软链、非普通文件（如 FIFO）或脏数据时安静返回有效子集，不阻断服务启动。
+/// 容错加载磁盘缓存：缺失、版本不匹配、软链、硬链、不安全权限、非普通文件（如 FIFO）或脏数据时安静返回有效子集，不阻断服务启动。
 pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
     if reject_symlink_dir(path.parent()).is_err() || reject_symlink_target(path).is_err() {
         return DiskProviderCache::default();
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return DiskProviderCache::default();
+        }
     }
     let Some(bytes) = read_regular_cache_file(path) else {
         return DiskProviderCache::default();
@@ -216,13 +234,15 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
     if root.get("schema_version").and_then(Value::as_u64) != Some(CACHE_SCHEMA_VERSION) {
         return DiskProviderCache::default();
     }
+    let now_ms = crate::quota::now_epoch_ms();
+    let max_checked_at = now_ms.saturating_add(MAX_CLOCK_SKEW_MS);
     let mut cache = DiskProviderCache::default();
     if let Some(items) = root.get("providers").and_then(Value::as_array) {
         for item in items {
             let Some(checked_at) = item
                 .get("checked_at")
                 .and_then(Value::as_i64)
-                .filter(|&ts| ts >= 0)
+                .filter(|&ts| ts >= 0 && ts <= max_checked_at)
             else {
                 continue;
             };
@@ -230,7 +250,15 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
                 continue;
             };
             if let Ok(mut info) = serde_json::from_value::<ProviderInfo>(info_val.clone()) {
-                info.models.retain(|m| !m.id.trim().is_empty());
+                let mut seen_ids = std::collections::HashSet::new();
+                info.models.retain_mut(|m| {
+                    let trimmed = m.id.trim().to_owned();
+                    if trimmed.is_empty() || !seen_ids.insert(trimmed.clone()) {
+                        return false;
+                    }
+                    m.id = trimmed;
+                    true
+                });
                 if info.available && !info.models.is_empty() {
                     cache.providers.insert(info.kind, (checked_at, info));
                 }
@@ -242,7 +270,7 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
             let Some(checked_at) = item
                 .get("checked_at")
                 .and_then(Value::as_i64)
-                .filter(|&ts| ts >= 0)
+                .filter(|&ts| ts >= 0 && ts <= max_checked_at)
             else {
                 continue;
             };
@@ -258,10 +286,15 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
                         .is_none_or(|p| p <= 100)
                 });
             }
-            if let Ok(quota) = serde_json::from_value::<ProviderQuota>(sanitized)
-                && quota.logged_in
-            {
-                cache.quotas.insert(quota.provider, (checked_at, quota));
+            if let Ok(mut quota) = serde_json::from_value::<ProviderQuota>(sanitized) {
+                quota.buckets.retain(|b| {
+                    b.remaining_percent.is_none_or(|p| p <= 100)
+                        && b.resets_at
+                            .is_none_or(|ts| ts > now_ms && ts <= crate::quota::MAX_JS_EPOCH_MS)
+                });
+                if quota.logged_in {
+                    cache.quotas.insert(quota.provider, (checked_at, quota));
+                }
             }
         }
     }
@@ -328,8 +361,14 @@ fn reject_symlink_dir(parent: Option<&Path>) -> std::io::Result<()> {
     let Some(parent) = parent else {
         return Ok(());
     };
-    for candidate in [parent.parent(), Some(parent)].into_iter().flatten() {
-        if candidate.as_os_str().is_empty() {
+    // 校验全部已存在祖先目录（仅跳过根路径与 macOS 系统根级只读符号链接 `/var` `/tmp` `/etc`），
+    // 防止更深层祖先软链在 create_dir_all 时越界写盘。
+    for candidate in parent.ancestors() {
+        if candidate.as_os_str().is_empty() || candidate == Path::new("/") {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(candidate.to_str(), Some("/var" | "/tmp" | "/etc")) {
             continue;
         }
         match std::fs::symlink_metadata(candidate) {
@@ -469,121 +508,5 @@ fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    use super::*;
-
-    #[test]
-    fn write_disk_cache_sets_0700_runtime_dir_and_rejects_symlinks() {
-        let base = std::env::temp_dir().join(format!("mesh-cache-sec-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("mesh-cache-out-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).expect("create base");
-        std::fs::create_dir_all(&outside).expect("create outside");
-
-        // 1. 正常写入创建 0o700 runtime 目录与 0o600 缓存文件。
-        let path = cache_file_path(&base);
-        write_disk_cache_atomic(&path, &DiskProviderCache::default()).expect("write cache");
-        let dir_mode = std::fs::symlink_metadata(base.join("runtime"))
-            .expect("runtime meta")
-            .permissions()
-            .mode()
-            & 0o777;
-        let file_mode = std::fs::symlink_metadata(&path)
-            .expect("file meta")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700, "runtime 目录权限必须收紧至 0o700");
-        assert_eq!(file_mode, 0o600, "缓存文件权限必须为 0o600");
-
-        // 2. 目标文件为符号链接时必须拒绝写盘，不修改链接指向的外部文件。
-        let victim = outside.join("victim.json");
-        std::fs::write(&victim, "keep").expect("write victim");
-        std::fs::remove_file(&path).expect("remove regular cache");
-        symlink(&victim, &path).expect("symlink target");
-        let err = write_disk_cache_atomic(&path, &DiskProviderCache::default())
-            .expect_err("软链目标必须拒绝写盘");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep");
-
-        // 3. runtime 目录为符号链接时必须拒绝写盘。
-        let sym_base =
-            std::env::temp_dir().join(format!("mesh-cache-symdir-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&sym_base).expect("create sym_base");
-        symlink(&outside, sym_base.join("runtime")).expect("symlink runtime");
-        let err =
-            write_disk_cache_atomic(&cache_file_path(&sym_base), &DiskProviderCache::default())
-                .expect_err("软链 runtime 目录必须拒绝写盘");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(!outside.join("provider-cache.json").exists());
-
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&sym_base);
-        let _ = std::fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn load_disk_cache_validates_entries_and_rejects_fifo_without_blocking() {
-        let dir = std::env::temp_dir().join(format!("mesh-cache-val-{}", uuid::Uuid::new_v4()));
-        let rt_dir = dir.join("runtime");
-        std::fs::create_dir_all(&rt_dir).expect("create runtime");
-        let path = cache_file_path(&dir);
-        let auto_compact =
-            serde_json::to_value(crate::auto_compact::auto_compact_spec(ProviderKind::Agy))
-                .expect("serialize auto_compact");
-        let payload = serde_json::json!({
-            "schema_version": CACHE_SCHEMA_VERSION,
-            "providers": [
-                {
-                    "checked_at": -1,
-                    "info": {
-                        "kind": "codex", "label": "Codex", "protocol": "rpc",
-                        "available": true, "models": [{ "id": "m1", "label": "M1" }],
-                        "auto_compact": auto_compact
-                    }
-                },
-                {
-                    "checked_at": 1000,
-                    "info": {
-                        "kind": "claude", "label": "Claude", "protocol": "stream",
-                        "available": true,
-                        "models": [{ "id": "   ", "label": "bad" }, { "id": "ok-m", "label": "OK" }],
-                        "auto_compact": auto_compact
-                    }
-                }
-            ],
-            "quotas": [
-                {
-                    "checked_at": 1000,
-                    "quota": {
-                        "provider": "claude", "logged_in": true,
-                        "buckets": [
-                            { "label": "bad", "remaining_percent": 150 },
-                            { "label": "ok", "remaining_percent": 42 }
-                        ]
-                    }
-                }
-            ]
-        });
-        std::fs::write(&path, payload.to_string()).expect("write json");
-        let loaded = load_disk_cache(&path);
-        assert!(!loaded.providers.contains_key(&ProviderKind::Codex));
-        let claude = &loaded.providers[&ProviderKind::Claude].1;
-        assert_eq!(claude.models.len(), 1);
-        assert_eq!(claude.models[0].id, "ok-m");
-        let buckets = &loaded.quotas[&ProviderKind::Claude].1.buckets;
-        assert_eq!(buckets.len(), 1);
-        assert_eq!(buckets[0].remaining_percent, Some(42));
-
-        // FIFO 必须立刻拒绝而不挂死。
-        let fifo_path = rt_dir.join("fifo-cache.json");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .expect("mkfifo");
-        assert!(status.success());
-        assert!(read_regular_cache_file(&fifo_path).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "registry_cache_tests.rs"]
+mod tests;

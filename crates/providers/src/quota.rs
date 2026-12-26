@@ -31,22 +31,33 @@ pub(crate) fn logged_out_quota() -> ProviderQuotaSnapshot {
     }
 }
 
-/// 将已用百分比（0..=100）换算为整数剩余百分比。
-pub(crate) fn used_to_remaining(used_pct: f64) -> u8 {
-    (100.0 - used_pct).round().clamp(0.0, 100.0) as u8
+/// 将已用百分比（0..=100）换算为整数剩余百分比；非有限数返回 `None`，避免把损坏数据误报为 0%。
+pub(crate) fn used_to_remaining_opt(used_pct: f64) -> Option<u8> {
+    used_pct
+        .is_finite()
+        .then(|| (100.0 - used_pct).round().clamp(0.0, 100.0) as u8)
 }
 
-/// 将剩余比例（0.0..=1.0）换算为整数剩余百分比。
-pub(crate) fn fraction_to_remaining(remaining_fraction: f64) -> u8 {
-    (remaining_fraction * 100.0).round().clamp(0.0, 100.0) as u8
+/// 将剩余比例（0.0..=1.0）换算为整数剩余百分比；非有限数返回 `None`，避免把损坏数据误报为 0%。
+pub(crate) fn fraction_to_remaining_opt(remaining_fraction: f64) -> Option<u8> {
+    remaining_fraction
+        .is_finite()
+        .then(|| (remaining_fraction * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// 将已用百分比（0..=100）换算为整数剩余百分比（保留兼容 `claude/` 签名的薄包装，新调用优先使用 `used_to_remaining_opt`）。
+pub(crate) fn used_to_remaining(used_pct: f64) -> u8 {
+    used_to_remaining_opt(used_pct).unwrap_or(0)
 }
 
 /// JS `Date` 可安全表示的最大正毫秒时间戳（`±8.64e15`）。
-const MAX_JS_EPOCH_MS: i64 = 8_640_000_000_000_000;
+pub(crate) const MAX_JS_EPOCH_MS: i64 = 8_640_000_000_000_000;
+/// 区分 Unix 秒与毫秒时间戳的统一阈值（`10^11`：秒侧覆盖至 5138 年，毫秒侧从 1973-03-03 起算，杜绝 `10^10` 边界回跳 316 年）。
+const EPOCH_MS_THRESHOLD: i64 = 100_000_000_000;
 
 /// 将 Unix 秒或毫秒时间戳统一归一为毫秒（超 JS `Date` 上限返回 `None`）。
 pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 10_000_000_000 {
+    if ts > 0 && ts < EPOCH_MS_THRESHOLD {
         ts.saturating_mul(1000)
     } else {
         ts
@@ -65,7 +76,7 @@ fn parse_float_epoch_ms(val: f64) -> Option<i64> {
     if !val.is_finite() || val <= 0.0 {
         return None;
     }
-    let ms = if val < 10_000_000_000.0 {
+    let ms = if val < EPOCH_MS_THRESHOLD as f64 {
         val * 1000.0
     } else {
         val
@@ -116,6 +127,18 @@ pub(crate) fn slugify(name: &str) -> String {
     while out.ends_with('_') {
         out.pop();
     }
+    if out.is_empty() {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            // 纯非 ASCII 名称（如中文模型桶名）使用稳定 FNV-1a 短哈希防全部碰撞为同一 ID。
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in trimmed.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            return format!("u_{:08x}", hash & 0xffff_ffff);
+        }
+    }
     out
 }
 
@@ -163,5 +186,24 @@ mod tests {
         );
         assert_eq!(parse_reset_timestamp(Some(&json!(0))), None);
         assert_eq!(parse_reset_timestamp(Some(&json!(-10))), None);
+    }
+
+    #[test]
+    fn v50_082_096_098_slugify_nan_and_epoch_threshold_guards() {
+        // V50-082: 纯非 ASCII 名称产出非空且彼此不碰撞的稳定 slug。
+        let a = slugify("混元模型");
+        let b = slugify("通义模型");
+        assert!(!a.is_empty() && !b.is_empty() && a != b);
+        assert_eq!(a, slugify("混元模型"));
+
+        // V50-096: NaN / Infinity 返回 None，避免误报 0% 耗尽。
+        assert_eq!(used_to_remaining_opt(f64::NAN), None);
+        assert_eq!(fraction_to_remaining_opt(f64::NAN), None);
+        assert_eq!(used_to_remaining_opt(f64::INFINITY), None);
+        assert_eq!(used_to_remaining_opt(25.0), Some(75));
+
+        // V50-098: 10^10 边界不再跳变 316 年。
+        assert_eq!(normalize_epoch_ms(9_999_999_999), 9_999_999_999_000);
+        assert_eq!(normalize_epoch_ms(10_000_000_000), 10_000_000_000_000);
     }
 }

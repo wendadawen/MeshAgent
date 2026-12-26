@@ -1,9 +1,53 @@
 //! 厂商模型与额度探测结果的归并逻辑：维护过期航班丢弃与瞬态失败保旧标 `stale`。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mesh_protocol::{ProviderInfo, ProviderKind};
+use tokio::sync::watch;
+
+pub(super) type InflightMap<T> =
+    Arc<std::sync::Mutex<HashMap<ProviderKind, (u64, watch::Receiver<Option<T>>)>>>;
+
+/// RAII 守卫：确保探测任务退出、取消或 panic 时同步移除对应 `flight_id` 占位，防止永久锁死后续探测。
+pub(super) struct InflightGuard<T> {
+    pub map: InflightMap<T>,
+    pub kind: ProviderKind,
+    pub id: u64,
+}
+
+impl<T> InflightGuard<T> {
+    pub fn clear(&self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&self.kind).is_some_and(|(id, _)| *id == self.id) {
+            guard.remove(&self.kind);
+        }
+    }
+}
+
+impl<T> Drop for InflightGuard<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub(super) fn strip_checked_at(providers: &[ProviderInfo]) -> Vec<ProviderInfo> {
+    providers
+        .iter()
+        .cloned()
+        .map(|mut info| {
+            info.checked_at = None;
+            info.stale = None;
+            info
+        })
+        .collect()
+}
+
+pub(super) async fn wait_flight<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> Option<T> {
+    let _ = rx.wait_for(Option::is_some).await;
+    rx.borrow().clone()
+}
 
 use crate::quota::now_epoch_ms;
 use crate::registry_cache::{CachedProbe, CachedQuota};
@@ -74,7 +118,7 @@ pub(super) fn apply_model_probe(
             }
             let info = match transient {
                 Ok(mut info) => {
-                    info.stale = None;
+                    info.stale = Some(true);
                     info.checked_at = Some(now_ms);
                     info
                 }
@@ -142,7 +186,9 @@ pub(super) fn apply_quota_probe(
                 // 流式回退已超新鲜窗：命中缓存无条件清 `disk_warm`，若回退更新则仅刷新内存不落盘。
                 if let Some(prev) = cache.get_mut(&kind) {
                     prev.disk_warm = false;
-                    if snap.checked_at.is_none_or(|ts| prev.checked_at >= ts) {
+                    // 磁盘缓存若携带超未来异常时间戳，视为失效不阻断合法流式回退快照更新。
+                    let prev_in_future = prev.checked_at > now_ms.saturating_add(5 * 60 * 1000);
+                    if !prev_in_future && snap.checked_at.is_none_or(|ts| prev.checked_at >= ts) {
                         let mut out = prev.snapshot.clone();
                         out.stale = Some(true);
                         out.checked_at = Some(prev.checked_at);
