@@ -87,9 +87,9 @@ function syncTracked() {
   ensureToastWatcher();
 }
 
-function pruneOverflow() {
+function pruneOverflow(maxKeep = MAX_NOTIFY_TOASTS) {
   syncTracked();
-  while (tracked.size > MAX_NOTIFY_TOASTS) {
+  while (tracked.size > maxKeep) {
     // 优先淘汰已结束的 done/failed 通知，保留尚未决定的审批/提问入口。
     let victim: string | undefined;
     for (const [key, entry] of tracked) {
@@ -113,8 +113,9 @@ export function showNotifyToast(alert: Alert, bodyText: string): number | null {
   const key = buildToastKey(target);
   if (!hubId || !sessionId || !key) return null;
 
-  // 若同 dedup key 已存在通知条，先撤回旧条再发新条避免重复堆叠。
+  // 若同 dedup key 已存在通知条，先撤回旧条再发新条；入队前先按优先级腾出槽位，防 appendCappedToast 按插入序误淘汰活审批。
   removeEntry(key);
+  pruneOverflow(MAX_NOTIFY_TOASTS - 1);
 
   const label = `${alert.title} · ${bodyText}`;
   const icon = alert.kind === "failed" || alert.kind === "approval" ? "alert" : "check";
