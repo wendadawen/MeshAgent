@@ -34,6 +34,14 @@ const STATE_VIEW: Record<ChildState | CollabTurnStatus, [string, BadgeTone]> = {
   interrupted: ["已中断", "warn"],
 };
 
+const UNKNOWN_STATE_VIEW: [string, BadgeTone] = ["未知", "warn"];
+
+function resolveStateView(status: string): [string, BadgeTone] {
+  return Object.prototype.hasOwnProperty.call(STATE_VIEW, status)
+    ? (STATE_VIEW[status as ChildState | CollabTurnStatus] ?? UNKNOWN_STATE_VIEW)
+    : UNKNOWN_STATE_VIEW;
+}
+
 const BADGE_TONE_CLASS: Record<BadgeTone, string | undefined> = {
   active: styles.active,
   ok: styles.ok,
@@ -73,8 +81,15 @@ const ChildElapsed = memo(function ChildElapsed(props: {
   let label: string | null = null;
   if (isLive) {
     label =
-      lastTurn.created_at > 0 ? compactDuration(Math.max(0, now - lastTurn.created_at)) : null;
-  } else if (lastTurn.finished_at && lastTurn.finished_at >= lastTurn.created_at) {
+      Number.isFinite(lastTurn.created_at) && lastTurn.created_at > 0
+        ? compactDuration(Math.max(0, now - lastTurn.created_at))
+        : null;
+  } else if (
+    lastTurn.finished_at &&
+    Number.isFinite(lastTurn.finished_at) &&
+    Number.isFinite(lastTurn.created_at) &&
+    lastTurn.finished_at >= lastTurn.created_at
+  ) {
     label = compactDuration(lastTurn.finished_at - lastTurn.created_at);
   }
   return label ? <span className={styles.elapsed}>{label}</span> : null;
@@ -101,7 +116,7 @@ export const ChildRow = memo(function ChildRow(props: {
   const models = useModels(child.provider);
   const unread = useMesh((s) => Boolean(sessionById(s.sessions, child.child_id)?.unread));
   const state = resolveChildState(child, props.metadataOnly);
-  const [badgeText, badgeTone] = STATE_VIEW[state];
+  const [badgeText, badgeTone] = resolveStateView(state);
   const modelText = modelLabel(models, child.model, null, false);
   const titleText = child.title || "未命名协作";
   const preview = childPreview(child);
@@ -225,7 +240,7 @@ const TurnRow = memo(function TurnRow(props: {
   const awaitRevealRef = useRef(false);
   const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
   const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
-  const [statusText, statusTone] = STATE_VIEW[turn.status];
+  const [statusText, statusTone] = resolveStateView(turn.status);
   const preview = turn.summary?.trim() || turn.error?.trim() || "";
 
   // 取消 !state?.error 永锁：依赖展开/重连/失效边沿触发拉取，不依赖 error/loading 防止失败死循环。
@@ -245,12 +260,15 @@ const TurnRow = memo(function TurnRow(props: {
     state?.loaded,
   ]);
 
-  // 展开期间若用户手动滚走，则取消异步回放落位后的自动露出。
+  // 展开且仍在等待加载/回放落位时监听用户手动滚走；已 loaded 且非 loading 时不常驻 window 监听器。
+  const trackReveal =
+    props.open && (Boolean(state?.loading) || (props.connected && !state?.loaded));
   useEffect(() => {
     if (!props.open) {
       awaitRevealRef.current = false;
       return;
     }
+    if (!trackReveal) return;
     const cancel = () => {
       awaitRevealRef.current = false;
     };
@@ -260,7 +278,7 @@ const TurnRow = memo(function TurnRow(props: {
       window.removeEventListener("wheel", cancel, true);
       window.removeEventListener("touchmove", cancel, true);
     };
-  }, [props.open]);
+  }, [props.open, trackReveal]);
 
   const events = state?.events ?? EMPTY_TURN_EVENTS;
 

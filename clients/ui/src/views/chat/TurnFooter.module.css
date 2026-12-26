@@ -14,16 +14,16 @@
   min-width: 0;
   min-height: 22px;
   font-size: var(--fs-2xs);
-  color: var(--color-text-4);
+  color: var(--color-text-3);
 }
 
 .footLatest {
-  opacity: 0.88;
+  opacity: 1;
   transition: opacity 0.16s var(--ease);
 }
 
 .footQuiet {
-  opacity: 0.58;
+  opacity: 0.88;
   transition: opacity 0.16s var(--ease);
 }
 
@@ -142,7 +142,7 @@
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .footQuiet,
   .footLatest {
-    opacity: 0.72;
+    opacity: 0.92;
   }
 }
 

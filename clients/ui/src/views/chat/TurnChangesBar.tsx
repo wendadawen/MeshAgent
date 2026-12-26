@@ -1,6 +1,6 @@
 // 回合变更文件汇总卡片：完整提取 Claude / Codex / Antigravity 本轮编辑的全部文件与增删统计，点击直达工作区 Diff 审阅页。
 
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { parseUnifiedDiff, type DiffFileBlock } from "../../components/diffParser";
 import { Icon } from "../../components/Icon";
 import {
@@ -50,10 +50,46 @@ const KNOWN_EXTENSIONLESS_FILES = new Set([
 ]);
 const LINE_NOTE_RE = /\s+(?:starting at line|at line|lines?|第\s*\d+).*$/i;
 const OUTPUT_PROSE_PREFIX_RE =
-  /^(?:Made\s+\d+|Applied\s+\d+|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited|Modified|Deleted|Saved)\s+/i;
+  /^(?:Made\s+\d+|Applied\s+\d+|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated(?:\s+file)?|Edited|Modified|Deleted|Saved)\s+/i;
 const FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,12}$/;
 const SENTENCE_END_RE = /[。.!?]$/;
 const BAD_PATH_CHAR_RE = /[|;&<>`"'*?]/;
+const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const MAX_STAT_COUNT = 999_999_999;
+
+const safeDisplayText = (s: string): string => s.replace(BIDI_DISPLAY_RE, "");
+
+function parseLineStat(raw: string | undefined): number {
+  if (!raw) return 0;
+  if (raw.length > 9) return MAX_STAT_COUNT;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(n, MAX_STAT_COUNT);
+}
+
+function formatLineCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= MAX_STAT_COUNT) return "999M+";
+  if (n >= 1_000_000) return `${Math.round(n / 100_000) / 10}M`;
+  return String(Math.floor(n));
+}
+
+/** 代理对安全截断，避免在 UTF-16 高低代理之间劈裂字符。 */
+function safeSlice(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let end = limit;
+  const prev = text.charCodeAt(end - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+function safeSliceFromEnd(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return text.slice(start);
+}
 
 function isKnownExtensionless(name: string): boolean {
   const base = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
@@ -108,8 +144,19 @@ function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string
   if (BAD_PATH_CHAR_RE.test(s) || s.includes("$(")) return null;
   if (SENTENCE_END_RE.test(s)) return null;
   const hasSlash = s.includes("/");
-  const hasExt = FILE_EXT_RE.test(s) && !s.startsWith(".");
-  const isDotfile = !hasSlash && s.startsWith(".") && s.length > 1 && !/\s/.test(s);
+  const base = hasSlash ? s.slice(s.lastIndexOf("/") + 1) : s;
+  const hasExt = FILE_EXT_RE.test(base) && !base.startsWith(".");
+  const isDotfile = base.startsWith(".") && base.length > 1 && !/\s/.test(base);
+  const isAbsOrExplicitRel =
+    s.startsWith("./") || s.startsWith("../") || s.startsWith("~/") || isAbsoluteFilePath(s);
+  const isLikelyProseSlash =
+    hasSlash &&
+    !isAbsOrExplicitRel &&
+    !hasExt &&
+    !isDotfile &&
+    !isKnownExtensionless(s) &&
+    (/\s/.test(s) || s.split("/").length <= 2);
+  if (isLikelyProseSlash) return null;
   if (!hasSlash && !hasExt && !isDotfile && !isKnownExtensionless(s)) return null;
   if (!hasSlash && /\s/.test(s)) return null;
 
@@ -130,12 +177,16 @@ function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string
   return s;
 }
 
-/** 从编辑工具的输入摘要中提取全部候选文件路径（支持多文件顿号/逗号/换行与 apply_patch 头）。 */
+/** 从编辑工具的输入摘要中提取全部候选文件路径（O(F) 去重，支持多行/顿号/逗号与 apply_patch 头）。 */
 function extractPathsFromInput(input: string, sessionCwd?: string | null): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   const push = (raw: string) => {
     const cleaned = normalizeCandidatePath(raw, sessionCwd);
-    if (cleaned && !out.includes(cleaned)) out.push(cleaned);
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
   };
 
   for (const match of input.matchAll(APPLY_PATCH_FILE_RE)) {
@@ -143,30 +194,32 @@ function extractPathsFromInput(input: string, sessionCwd?: string | null): strin
   }
   if (out.length > 0) return out;
 
-  const firstLine = input.trim().split("\n")[0]?.trim() ?? "";
-  if (!firstLine) return out;
-  const stripped = firstLine
-    .replace(INPUT_VERB_RE, "")
-    .replace(/\s+等\s+\d+\s+个文件$/, "")
-    .replace(LINE_NOTE_RE, "")
-    .trim();
-
-  // Codex file_change_summary 用中文顿号「、」拼接多文件路径。
-  for (const part of stripped.split(/[、,]/)) {
-    push(part);
-  }
-  if (out.length > 0) return out;
-
-  // 若仍无结果，取首个含 `/` 或有效后缀的片段。
-  for (const token of stripped.split(/\s+/)) {
-    const candidate = token.replace(/[,:;。.]$/, "");
-    if (candidate.includes("/") || FILE_EXT_RE.test(candidate)) {
-      push(candidate);
-      break;
+  for (const rawLine of input.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("@@") || line.startsWith("diff --git ")) continue;
+    const stripped = line
+      .replace(INPUT_VERB_RE, "")
+      .replace(/\s+等\s+\d+\s+个文件$/, "")
+      .replace(LINE_NOTE_RE, "")
+      .trim();
+    const beforeCount = out.length;
+    // Codex file_change_summary 用中文顿号「、」拼接多文件路径。
+    for (const part of stripped.split(/[、,]/)) {
+      push(part);
+    }
+    if (out.length > beforeCount) continue;
+    for (const token of stripped.split(/\s+/)) {
+      const candidate = token.replace(/[,:;。.]$/, "");
+      if (candidate.includes("/") || FILE_EXT_RE.test(candidate)) {
+        push(candidate);
+        break;
+      }
     }
   }
   return out;
 }
+
+const OUTPUT_PATH_GLOBAL_RE = new RegExp(OUTPUT_PATH_RE.source, "gi");
 
 /** 从非 unified-diff 格式的编辑工具输出提取文件路径与 `(+A/-D)` 行数统计（线性 O(n) 无回溯）。 */
 function extractOutputHint(
@@ -174,36 +227,41 @@ function extractOutputHint(
   sessionCwd?: string | null,
 ): { path: string; added: number; removed: number }[] {
   const results: { path: string; added: number; removed: number }[] = [];
-  const head = output.length > 8192 ? output.slice(0, 8192) : output;
-  const pairMatch = EDIT_STATS_PAIR_RE.exec(head);
-  if (pairMatch) {
-    const sliceStart = Math.max(0, pairMatch.index - 160);
-    const before = head.slice(sliceStart, pairMatch.index).trimEnd();
-    const prefixMatch = STATS_PREFIX_RE.exec(before);
-    const rawCandidate = prefixMatch?.[1]?.replace(LINE_NOTE_RE, "").trim() ?? "";
-    const p = rawCandidate ? normalizeCandidatePath(rawCandidate, sessionCwd) : null;
-    if (p) {
-      results.push({
-        path: p,
-        added: Number.parseInt(pairMatch[1] ?? "0", 10) || 0,
-        removed: Number.parseInt(pairMatch[2] ?? "0", 10) || 0,
-      });
-      return results;
+  const seen = new Set<string>();
+  const addResult = (path: string, added: number, removed: number) => {
+    if (seen.has(path)) return;
+    seen.add(path);
+    results.push({ path, added, removed });
+  };
+  // 代理对安全扫描首尾窗口（总上限 64KB），兼顾大输出尾部的编辑记录且杜绝截断劈裂代理对。
+  const chunks =
+    output.length > 65_536
+      ? [safeSlice(output, 32_768), safeSliceFromEnd(output, 32_768)]
+      : [output];
+  for (const chunk of chunks) {
+    const pairMatch = EDIT_STATS_PAIR_RE.exec(chunk);
+    if (pairMatch) {
+      const sliceStart = Math.max(0, pairMatch.index - 160);
+      const before = chunk.slice(sliceStart, pairMatch.index).trimEnd();
+      const prefixMatch = STATS_PREFIX_RE.exec(before);
+      const rawCandidate = prefixMatch?.[1]?.replace(LINE_NOTE_RE, "").trim() ?? "";
+      const p = rawCandidate ? normalizeCandidatePath(rawCandidate, sessionCwd) : null;
+      if (p) {
+        addResult(p, parseLineStat(pairMatch[1]), parseLineStat(pairMatch[2]));
+      }
     }
-  }
-  const pathMatch = OUTPUT_PATH_RE.exec(head);
-  if (pathMatch?.[1]) {
-    const p = normalizeCandidatePath(pathMatch[1], sessionCwd);
-    if (p) results.push({ path: p, added: 0, removed: 0 });
-  }
-  // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落（跳过状态短句与已匹配正文句子）。
-  for (const seg of head.split(/\n{2,}/)) {
-    const trimmed = seg.trim();
-    if (!trimmed || trimmed.includes("\n")) continue;
-    if (OUTPUT_PROSE_PREFIX_RE.test(trimmed)) continue;
-    const p = normalizeCandidatePath(trimmed, sessionCwd);
-    if (p && !results.some((r) => r.path === p)) {
-      results.push({ path: p, added: 0, removed: 0 });
+    for (const pathMatch of chunk.matchAll(OUTPUT_PATH_GLOBAL_RE)) {
+      if (!pathMatch[1]) continue;
+      const p = normalizeCandidatePath(pathMatch[1], sessionCwd);
+      if (p) addResult(p, 0, 0);
+    }
+    // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落（跳过状态短句与已匹配正文句子）。
+    for (const seg of chunk.split(/\n{2,}/)) {
+      const trimmed = seg.trim();
+      if (!trimmed || trimmed.includes("\n")) continue;
+      if (OUTPUT_PROSE_PREFIX_RE.test(trimmed)) continue;
+      const p = normalizeCandidatePath(trimmed, sessionCwd);
+      if (p) addResult(p, 0, 0);
     }
   }
   return results;
@@ -319,6 +377,9 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   const { sessionId, parts, gitBaseSha, gitHeadSha } = props;
   const sessionCwd = useMesh((s) => sessionById(s.sessions, sessionId)?.cwd ?? null);
   const [localOpen, setLocalOpen] = useState(false);
+  useEffect(() => {
+    setLocalOpen(false);
+  }, [sessionId]);
   const open = props.onToggle ? Boolean(props.open) : localOpen;
   const wrapRef = useRef<HTMLDivElement>(null);
   const summary = useMemo(() => collectTurnFileChanges(parts, sessionCwd), [parts, sessionCwd]);
@@ -345,10 +406,10 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         {hasStats ? (
           <span className={styles.stats}>
             {summary.totalAdded > 0 ? (
-              <span className={styles.add}>+{summary.totalAdded}</span>
+              <span className={styles.add}>+{formatLineCount(summary.totalAdded)}</span>
             ) : null}
             {summary.totalRemoved > 0 ? (
-              <span className={styles.del}>-{summary.totalRemoved}</span>
+              <span className={styles.del}>-{formatLineCount(summary.totalRemoved)}</span>
             ) : null}
           </span>
         ) : null}
@@ -361,6 +422,9 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         <div className={styles.list}>
           {summary.files.map((file, idx) => {
             const { dir, name } = splitFileLabel(file.path);
+            const displayPath = safeDisplayText(file.path);
+            const displayName = safeDisplayText(name);
+            const displayDir = safeDisplayText(dir);
             const external = isAbsoluteFilePath(file.path);
             const openDiffFirst = !external || Boolean(file.diff);
             const sharedOpts = {
@@ -375,7 +439,9 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                 <button
                   type="button"
                   className={styles.row}
-                  title={openDiffFirst ? `审阅 ${file.path} 的代码变更` : `打开文件 ${file.path}`}
+                  title={
+                    openDiffFirst ? `审阅 ${displayPath} 的代码变更` : `打开文件 ${displayPath}`
+                  }
                   onClick={() =>
                     openWorkspaceFile(sessionId, file.path, undefined, undefined, {
                       ...sharedOpts,
@@ -384,15 +450,17 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                   }
                 >
                   <span className={styles.fileText}>
-                    <span className={styles.name}>{name}</span>
-                    {dir ? <span className={styles.dir}>{dir}</span> : null}
+                    <bdi className={styles.name}>{displayName}</bdi>
+                    {displayDir ? <bdi className={styles.dir}>{displayDir}</bdi> : null}
                   </span>
                   <span className={styles.rowRight}>
                     {file.added > 0 || file.removed > 0 ? (
                       <span className={styles.stats}>
-                        {file.added > 0 ? <span className={styles.add}>+{file.added}</span> : null}
+                        {file.added > 0 ? (
+                          <span className={styles.add}>+{formatLineCount(file.added)}</span>
+                        ) : null}
                         {file.removed > 0 ? (
-                          <span className={styles.del}>-{file.removed}</span>
+                          <span className={styles.del}>-{formatLineCount(file.removed)}</span>
                         ) : null}
                       </span>
                     ) : null}
@@ -403,8 +471,8 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                   <button
                     type="button"
                     className={styles.srcBtn}
-                    title={`查看源文件 ${file.path}`}
-                    aria-label={`查看源文件 ${file.path}`}
+                    title={`查看源文件 ${displayPath}`}
+                    aria-label={`查看源文件 ${displayPath}`}
                     onClick={() =>
                       openWorkspaceFile(sessionId, file.path, undefined, undefined, sharedOpts)
                     }

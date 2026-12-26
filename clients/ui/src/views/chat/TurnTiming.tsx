@@ -88,15 +88,18 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
     rawCacheText && inTok === 0 && cacheRead > 0 && !/[\u4e00-\u9fa5]/.test(rawCacheText)
       ? `缓存 ${rawCacheText}`
       : rawCacheText;
-  const rawHitPct = inTok > 0 && cacheRead > 0 ? (cacheRead / inTok) * 100 : null;
+  // Anthropic 口径下 input_tokens 不含 cache_read_tokens，需并入总输入基数避免 900/(900+100)=90% 被误夹为 100%。
+  const hitDenom = cacheRead > inTok ? inTok + cacheRead + cacheCreate : inTok;
+  const rawHitPct = hitDenom > 0 && cacheRead > 0 ? (cacheRead / hitDenom) * 100 : null;
   const cacheHitLabel =
     rawHitPct === null
       ? null
       : rawHitPct < 0.5
         ? "<1%"
         : `${Math.min(100, Math.round(rawHitPct))}%`;
+  const validDur = Number.isFinite(turn.durationMs) && turn.durationMs > 0;
   const rateText =
-    rate && Number.isFinite(rate.rate) && rate.rate > 0
+    validDur && rate && Number.isFinite(rate.rate) && rate.rate > 0
       ? formatTokRate(rate.rate, rate.estimated)
       : null;
   const absTime = props.leadingTitle ?? fullTime(props.finishedAt);
@@ -178,7 +181,7 @@ export const TurnInferenceTable = memo(function TurnInferenceTable(props: {
   if (inferences.steps.length === 0) return null;
 
   return (
-    <div className={styles.stepsCard} role="region" aria-label="逐次推理明细">
+    <div className={styles.stepsCard} role="region" aria-label="逐次推理">
       <div className={styles.stepsHead}>
         <span>逐次推理 · {inferences.steps.length}</span>
         {inferences.capped ? <span className={styles.cap}>前 {MAX_TURN_INFERENCES} 步</span> : null}

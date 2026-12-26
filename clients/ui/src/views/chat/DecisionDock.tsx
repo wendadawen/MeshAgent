@@ -23,8 +23,11 @@ import { useMesh } from "../../state/store";
 import type { PendingItem, QuestionPart, Session } from "../../state/types";
 import {
   EMPTY_STRING_SET,
+  encodeChildDigest,
   inspectTimelineDecisions,
+  parseChildDigest,
   pendingItemToDocked,
+  type ChildDigestEntry,
   type DockedDecisionItem,
 } from "./decisionDockModel";
 import { forgetScrollPosition } from "./scrollMemory";
@@ -35,6 +38,7 @@ let sourceTargetSeq = 1_000_000;
 const DockedQuestionItem = memo(function DockedQuestionItem(props: {
   hubId: string | null;
   item: DockedDecisionItem & { part: QuestionPart };
+  disabled: boolean;
   enableHotkeys: boolean;
   altKeyLabel: string;
   onOpenSource?: () => void;
@@ -46,8 +50,16 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
     text: string,
   ) => Promise<boolean>;
 }) {
-  const { hubId, item, enableHotkeys, altKeyLabel, onOpenSource, onCollapse, onSubmitAnswer } =
-    props;
+  const {
+    hubId,
+    item,
+    disabled,
+    enableHotkeys,
+    altKeyLabel,
+    onOpenSource,
+    onCollapse,
+    onSubmitAnswer,
+  } = props;
   const [draft, patchDraft, clearDraft] = useQuestionDraft(hubId, item.sessionId, item.requestId);
   return (
     <QuestionCard
@@ -63,6 +75,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
       onCollapse={onCollapse}
       draft={draft}
       onDraftChange={patchDraft}
+      disabled={disabled}
       enableHotkeys={enableHotkeys}
       altKeyLabel={altKeyLabel}
       onAnswer={async (text) => {
@@ -95,11 +108,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     if ((!list || list.length === 0) && (!liveIds || liveIds.length === 0)) return "";
     const seen =
       list && list.length > 0 && liveIds && liveIds.length > 0 ? new Set<string>() : null;
-    let out = "";
-    const append = (id: string, waiting: boolean, title: string) => {
-      if (out) out += "\n";
-      out += `${id}\0${waiting ? "1" : "0"}\0${title}`;
-    };
+    const rows: ChildDigestEntry[] = [];
     if (list) {
       for (const c of list) {
         seen?.add(c.child_id);
@@ -108,7 +117,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
           ? !live.archived && live.status === "waiting_approval"
           : !c.archived && c.status === "waiting_approval";
         const title = live?.title || c.title || "子会话";
-        append(c.child_id, waiting, title);
+        rows.push({ id: c.child_id, waiting, title });
       }
     }
     if (liveIds) {
@@ -116,29 +125,20 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
         if (seen?.has(id)) continue;
         const x = sessionById(s.sessions, id);
         if (!x) continue;
-        append(x.id, !x.archived && x.status === "waiting_approval", x.title || "子会话");
+        rows.push({
+          id: x.id,
+          waiting: !x.archived && x.status === "waiting_approval",
+          title: x.title || "子会话",
+        });
       }
     }
-    return out;
+    return encodeChildDigest(rows);
   });
 
-  const { childTitleMap, waitingChildIds, waitingChildIdSet } = useMemo(() => {
-    const titleMap = new Map<string, string>();
-    const waiting: string[] = [];
-    if (childDigest) {
-      for (const line of childDigest.split("\n")) {
-        const [id, waitFlag, ...titleParts] = line.split("\0");
-        if (!id) continue;
-        titleMap.set(id, titleParts.join("\0") || "子会话");
-        if (waitFlag === "1") waiting.push(id);
-      }
-    }
-    return {
-      childTitleMap: titleMap,
-      waitingChildIds: waiting.join(","),
-      waitingChildIdSet: new Set(waiting),
-    };
-  }, [childDigest]);
+  const { childTitleMap, waitingChildIds, waitingChildIdSet } = useMemo(
+    () => parseChildDigest(childDigest),
+    [childDigest],
+  );
   const childTitleMapRef = useRef(childTitleMap);
   childTitleMapRef.current = childTitleMap;
   const scopeRef = useRef({ hubId, sessionId: session.id });
@@ -164,8 +164,10 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   // 乐观已决集合 + 在途提交锁：统一拦截本会话与子会话提交成功至事件回推间的重复提交，并阻止在途 loadPending 复活已决项。
   const [optimisticResolved, setOptimisticResolved] =
     useState<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const [submittingKeys, setSubmittingKeys] = useState<ReadonlySet<string>>(EMPTY_STRING_SET);
   const optimisticResolvedRef = useRef<Set<string>>(new Set());
   const submittingKeysRef = useRef<Set<string>>(new Set());
+  const submitGenRef = useRef(0);
   const refreshKey = `${hubId ?? ""}|${session.id}|${pendingVersion}|${waitingChildIds}`;
 
   const [collapsed, setCollapsed] = useState(false);
@@ -173,12 +175,14 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   const seenKeysRef = useRef<Set<string>>(new Set());
   const pendingFocusReqRef = useRef<{ sessionId: string | null; requestId: string } | null>(null);
 
-  // 切 Hub 或切主会话立即清空待决、乐观已决与折叠/焦点状态，防跨 Hub 同 ID 误折叠或残影。
+  // 切 Hub 或切主会话立即递增代次并清空待决、乐观已决、在途锁与折叠/焦点状态，防止旧请求 finally 误释放新锁。
   useEffect(() => {
+    submitGenRef.current += 1;
     setChildPending([]);
     optimisticResolvedRef.current.clear();
     setOptimisticResolved(EMPTY_STRING_SET);
     submittingKeysRef.current.clear();
+    setSubmittingKeys(EMPTY_STRING_SET);
     setCollapsed(false);
     setActiveKey(null);
     seenKeysRef.current.clear();
@@ -224,11 +228,19 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
         return false;
       }
       const expected = scopeRef.current;
+      const gen = submitGenRef.current;
       submittingKeysRef.current.add(key);
+      setSubmittingKeys((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
       try {
         const ok = await action();
         if (
           ok &&
+          submitGenRef.current === gen &&
           scopeRef.current.hubId === expected.hubId &&
           scopeRef.current.sessionId === expected.sessionId
         ) {
@@ -236,7 +248,15 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
         }
         return ok;
       } finally {
-        submittingKeysRef.current.delete(key);
+        if (submitGenRef.current === gen) {
+          submittingKeysRef.current.delete(key);
+          setSubmittingKeys((prev) => {
+            if (!prev.has(key)) return prev;
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
+          });
+        }
       }
     },
     [markResolved],
@@ -347,8 +367,9 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     }
   }, [items, activeKey]);
 
-  // 出现新的待决请求时自动展开停靠区，避免用户错过新审批/新提问。
+  // 出现新的待决请求时自动展开停靠区；短暂断连期间保留 seenKeysRef，重连回拉同项不丢失折叠态。
   useEffect(() => {
+    if (!connected) return;
     let hasNew = false;
     const nextSeen = new Set<string>();
     for (const item of items) {
@@ -357,7 +378,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     }
     seenKeysRef.current = nextSeen;
     if (hasNew) setCollapsed(false);
-  }, [items]);
+  }, [items, connected]);
 
   // 在父级 useChatScroll 消费 notificationTarget 之前先行锁存 { sessionId, requestId }，待待决列表就绪即展开并切到对应项。
   useLayoutEffect(() => {
@@ -490,9 +511,9 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   return (
     <section className={styles.dock} aria-label="待处理决策" data-decision-dock="">
       {items.length > 1 ? (
-        <div className={styles.switcher} role="tablist" aria-label="待处理项切换">
+        <div className={styles.switcher}>
           <span className={styles.switcherTitle}>{labelText}</span>
-          <div className={styles.tabs}>
+          <div className={styles.tabs} role="tablist" aria-label="待处理项切换">
             {items.map((item, idx) => {
               const selected = item.key === active.key;
               const title = item.sourceTitle
@@ -537,6 +558,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             by={active.part.by}
             isChild={active.isChild}
             cancelled={active.part.cancelled}
+            disabled={!connected || submittingKeys.has(active.key)}
             sourceTitle={active.sourceTitle}
             onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             docked
@@ -552,7 +574,8 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             key={active.key}
             hubId={hubId}
             item={active as DockedDecisionItem & { part: QuestionPart }}
-            enableHotkeys={connected}
+            disabled={!connected || submittingKeys.has(active.key)}
+            enableHotkeys={connected && !submittingKeys.has(active.key)}
             altKeyLabel={altKeyLabel}
             onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             onCollapse={() => setCollapsed(true)}

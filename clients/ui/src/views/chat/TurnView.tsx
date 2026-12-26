@@ -151,25 +151,6 @@ export const TurnView = memo(function TurnView(props: {
   const justFinished = !keyChanged && wasLiveRef.current && turn.state === "done";
   const effectiveExpanded = keyChanged ? false : expanded || justFinished;
 
-  useLayoutEffect(() => {
-    if (prevKeyRef.current !== scopedKey) {
-      prevKeyRef.current = scopedKey;
-      wasLiveRef.current = live;
-      setLocalExpanded(false);
-      setOpenThinks(new Set());
-      return;
-    }
-    if (live) {
-      wasLiveRef.current = true;
-    } else if (wasLiveRef.current) {
-      wasLiveRef.current = false;
-      if (turn.state === "done") {
-        if (props.onToggleSteps && !props.stepsOpen) props.onToggleSteps(turn.key);
-        else setLocalExpanded(true);
-      }
-    }
-  }, [scopedKey, live, turn.state, turn.key, props.onToggleSteps, props.stepsOpen]);
-
   // 只折叠已有正式答复的成功轮次，保留失败现场，且不把插话后的步骤抽提到插话上方。
   const tail = turn.parts.at(-1);
   const answered =
@@ -182,6 +163,25 @@ export const TurnView = memo(function TurnView(props: {
   );
   const foldEnd = firstSteerIdx >= 0 ? firstSteerIdx : turn.parts.length - 1;
   const foldable = answered && foldEnd > 0 && !turn.parts.some(pending);
+
+  useLayoutEffect(() => {
+    if (prevKeyRef.current !== scopedKey) {
+      prevKeyRef.current = scopedKey;
+      wasLiveRef.current = live;
+      setLocalExpanded(false);
+      setOpenThinks(new Set());
+      return;
+    }
+    if (live) {
+      wasLiveRef.current = true;
+    } else if (wasLiveRef.current) {
+      wasLiveRef.current = false;
+      if (turn.state === "done" && foldable) {
+        if (props.onToggleSteps && !props.stepsOpen) props.onToggleSteps(turn.key);
+        else setLocalExpanded(true);
+      }
+    }
+  }, [scopedKey, live, turn.state, foldable, turn.key, props.onToggleSteps, props.stepsOpen]);
   const activeSearchPartId = props.activeSearchPartId ?? null;
   const searchInSteps = Boolean(
     foldable &&
@@ -310,14 +310,14 @@ export const TurnView = memo(function TurnView(props: {
       {blocks.map((block) =>
         block.kind === "tool_group" ? (
           <ToolGroupBlock
-            key={block.key}
+            key={`${props.sessionId}\0${block.key}`}
             parts={block.items}
             live={live && block.isTail}
             activeSearchPartId={activeSearchPartId}
           />
         ) : (
           <div
-            key={block.part.id}
+            key={`${props.sessionId}\0${block.part.id}`}
             data-needs-input={pending(block.part) || undefined}
             data-request-id={
               block.part.kind === "approval" || block.part.kind === "question"
@@ -387,17 +387,24 @@ const ToolGroupBlock = memo(function ToolGroupBlock(props: {
         input: item.input,
         output: item.output,
         ok: item.ok,
-        duration: item.durationMs === null ? null : toolDuration(item.durationMs),
+        duration:
+          item.durationMs !== null && Number.isFinite(item.durationMs) && item.durationMs >= 0
+            ? toolDuration(item.durationMs)
+            : null,
       })),
     [parts],
   );
-  const totalDuration = useMemo(
-    () =>
-      parts.some((item) => item.durationMs !== null)
-        ? toolDuration(parts.reduce((sum, item) => sum + (item.durationMs ?? 0), 0))
-        : null,
-    [parts],
-  );
+  const totalDuration = useMemo(() => {
+    let total = 0;
+    let count = 0;
+    for (const item of parts) {
+      if (item.durationMs !== null && Number.isFinite(item.durationMs) && item.durationMs >= 0) {
+        total += item.durationMs;
+        count += 1;
+      }
+    }
+    return count > 0 ? toolDuration(total) : null;
+  }, [parts]);
   return (
     <ToolGroup
       items={items}
@@ -446,11 +453,16 @@ const PartView = memo(function PartView(props: {
     case "tool":
       return (
         <ToolCard
+          key={`${sessionId}\0${part.id}`}
           name={part.name}
           input={part.input}
           output={part.output}
           ok={part.ok}
-          duration={part.durationMs === null ? null : toolDuration(part.durationMs)}
+          duration={
+            part.durationMs !== null && Number.isFinite(part.durationMs) && part.durationMs >= 0
+              ? toolDuration(part.durationMs)
+              : null
+          }
           forceOpen={props.searchHit}
           searchHit={props.searchHit}
           onCopy={writeClipboard}

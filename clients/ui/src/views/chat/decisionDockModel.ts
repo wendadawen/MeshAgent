@@ -111,6 +111,49 @@ function lookupCachedPart(sessionId: string, requestId: string): DecisionPart | 
   return null;
 }
 
+export interface ChildDigestEntry {
+  id: string;
+  waiting: boolean;
+  title: string;
+}
+
+/** 安全编码子会话摘要（JSON 序列化，根治标题含 \\n / \\0 伪造子会话 ID 注入）。 */
+export function encodeChildDigest(rows: readonly ChildDigestEntry[]): string {
+  return rows.length > 0 ? JSON.stringify(rows.map((r) => [r.id, r.waiting ? 1 : 0, r.title])) : "";
+}
+
+export function parseChildDigest(digest: string): {
+  childTitleMap: Map<string, string>;
+  waitingChildIds: string;
+  waitingChildIdSet: Set<string>;
+} {
+  const titleMap = new Map<string, string>();
+  const waiting: string[] = [];
+  if (digest) {
+    try {
+      const parsed: unknown = JSON.parse(digest);
+      if (Array.isArray(parsed)) {
+        for (const row of parsed) {
+          if (!Array.isArray(row) || row.length < 3) continue;
+          const id = typeof row[0] === "string" ? row[0] : "";
+          const waitFlag = row[1] === 1;
+          const title = typeof row[2] === "string" ? row[2] : "";
+          if (!id) continue;
+          titleMap.set(id, title || "子会话");
+          if (waitFlag) waiting.push(id);
+        }
+      }
+    } catch {
+      // 忽略异常格式，绝不崩溃或注入伪造条目。
+    }
+  }
+  return {
+    childTitleMap: titleMap,
+    waitingChildIds: waiting.join(","),
+    waitingChildIdSet: new Set(waiting),
+  };
+}
+
 export function pendingItemToDocked(item: PendingItem, sourceTitle: string): DockedDecisionItem {
   const cached = lookupCachedPart(item.sessionId, item.id);
   if (item.kind === "approval") {

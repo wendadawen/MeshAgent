@@ -51,7 +51,7 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
   const waiting = turn.parts.find(
     (p) =>
       (p.kind === "approval" && !p.cancelled && p.decision === null) ||
-      (p.kind === "question" && !p.cancelled && p.answer === null),
+      (p.kind === "question" && !p.cancelled && !p.deferred && p.answer === null),
   );
   if (waiting && (waiting.kind === "approval" || waiting.kind === "question")) {
     return (
@@ -161,7 +161,10 @@ export const TurnFooter = memo(function TurnFooter(props: {
   if (turn.finishedAt === null) return null;
 
   const fin = turn.finishedAt;
-  const dur = compactDuration(turn.durationMs);
+  const dur =
+    Number.isFinite(turn.durationMs) && turn.durationMs >= 0
+      ? compactDuration(turn.durationMs)
+      : "—";
   const quiet = !props.isLast && turn.state === "done";
   const inferences = stepsOpen ? calcTurnInferences(turn) : null;
   const copy = hasCopyText ? (
@@ -266,11 +269,13 @@ export const TurnFooter = memo(function TurnFooter(props: {
                 const req = continueTurn
                   ? send(props.sessionId, resumeText, [])
                   : send(props.sessionId, retry.text, retry.images);
-                void Promise.resolve(req).finally(() => {
-                  if (retryTokenRef.current !== token) return;
-                  retryingRef.current = false;
-                  setRetrying(false);
-                });
+                void Promise.resolve(req)
+                  .catch(() => undefined)
+                  .finally(() => {
+                    if (retryTokenRef.current !== token) return;
+                    retryingRef.current = false;
+                    setRetrying(false);
+                  });
               }}
             >
               <Icon name="refresh" size={12} />
@@ -281,6 +286,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
         {inferences ? <TurnInferenceTable inferences={inferences} /> : null}
         {disconnected && turn.error?.detail ? (
           <details
+            key={`${props.sessionId}\0${turn.key}`}
             className={styles.errorDetail}
             onToggle={(e) => {
               if (e.currentTarget.open) releaseChatStick(e.currentTarget, e.currentTarget);

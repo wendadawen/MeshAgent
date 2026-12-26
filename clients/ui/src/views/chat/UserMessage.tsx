@@ -62,6 +62,10 @@ export const UserMessage = memo(function UserMessage({
   const [localExpanded, setLocalExpanded] = useState(false);
   const [searchCollapsed, setSearchCollapsed] = useState(false);
   const bubbleWrapRef = useRef<HTMLDivElement>(null);
+  const localScopeKey = userKey ?? String(entry.ts);
+  useEffect(() => {
+    setLocalExpanded(false);
+  }, [localScopeKey]);
   useEffect(() => {
     if (!searching) setSearchCollapsed(false);
   }, [searching]);
@@ -161,6 +165,10 @@ function SystemWakeCard(props: {
   const [localOpen, setLocalOpen] = useState(false);
   const [searchCollapsed, setSearchCollapsed] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
+  const localScopeKey = wakeKey ?? `${wake.kind}:${wake.taskId}:${ts}`;
+  useEffect(() => {
+    setLocalOpen(false);
+  }, [localScopeKey]);
   useEffect(() => {
     if (!forceOpen) setSearchCollapsed(false);
   }, [forceOpen]);
