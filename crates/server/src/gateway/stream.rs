@@ -54,30 +54,24 @@ pub(crate) async fn handle_connection_with_cancel(
         }
     };
     let conn_id = uuid::Uuid::new_v4();
-    let (superseded_rx, inflight, emergency_inflight) =
-        if let Some(principal) = hs.principal.as_ref() {
-            match state.focus.register_conn(conn_id, &principal.link_id) {
-                Some(reg) => (
-                    Some(reg.superseded_rx),
-                    reg.inflight,
-                    reg.emergency_inflight,
-                ),
-                None => {
-                    reject(
-                        channel.as_ref(),
-                        ErrorPayload::new(ErrorCode::RateLimited, "同一设备并发连接数已达上限"),
-                    )
-                    .await;
-                    return;
-                }
+    let (inflight, emergency_inflight) = if let Some(principal) = hs.principal.as_ref() {
+        match state.focus.register_conn(conn_id, &principal.link_id) {
+            Some(reg) => (reg.inflight, reg.emergency_inflight),
+            None => {
+                reject(
+                    channel.as_ref(),
+                    ErrorPayload::new(ErrorCode::RateLimited, "同一设备并发连接数已达上限"),
+                )
+                .await;
+                return;
             }
-        } else {
-            (
-                None,
-                Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
-                Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
-            )
-        };
+        }
+    } else {
+        (
+            Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
+            Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
+        )
+    };
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
     if !writer.send_and_wait(true, hs.welcome).await {
         state.focus.remove(conn_id);
@@ -106,7 +100,6 @@ pub(crate) async fn handle_connection_with_cancel(
         child_cache: hs.child_cache,
         sync: hs.sync,
         emergency_inflight,
-        superseded_rx,
         extra_cancel,
     };
     run_loop(conn, loop_ctx).await;
@@ -145,7 +138,6 @@ struct LoopContext {
     child_cache: ChildSessionCache,
     sync: SyncCursor,
     emergency_inflight: Arc<Semaphore>,
-    superseded_rx: Option<watch::Receiver<bool>>,
     extra_cancel: Option<watch::Receiver<bool>>,
 }
 
@@ -157,7 +149,6 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         mut child_cache,
         mut sync,
         emergency_inflight,
-        mut superseded_rx,
         mut extra_cancel,
     } = ctx;
     let (channel, writer, state, peer, principal) = (
@@ -185,10 +176,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
     }
 
     loop {
-        if *shutdown_rx.borrow()
-            || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow())
-            || superseded_rx.as_ref().is_some_and(|rx| *rx.borrow())
-        {
+        if *shutdown_rx.borrow() || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             writer.abort();
             break;
         }
@@ -213,15 +201,6 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
             }
             _ = wait_watch_true(&mut extra_cancel) => {
                 writer.abort();
-                break;
-            }
-            _ = wait_watch_true(&mut superseded_rx) => {
-                state.focus.remove(conn.conn_id);
-                reject_with_timeout(
-                    writer,
-                    ErrorPayload::new(ErrorCode::Disconnected, "同设备已在其他连接上线"),
-                )
-                .await;
                 break;
             }
             _ = &mut revoked => {

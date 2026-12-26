@@ -487,8 +487,14 @@ pub(super) fn request_id(bytes: &[u8]) -> Option<u64> {
     (header.frame == "request").then_some(header.id)
 }
 
-/// 区分已知指令的参数错误（`InvalidInput`）与未知指令（`Unsupported`）。
-pub(super) fn classify_decode_error(bytes: &[u8]) -> (mesh_protocol::ErrorCode, &'static str) {
+/// 区分已知指令的参数错误（`InvalidInput`）与未知指令/已退役字段（`Unsupported`）。
+pub(super) fn classify_decode_error(
+    bytes: &[u8],
+    err_msg: &str,
+) -> (mesh_protocol::ErrorCode, &'static str) {
+    if err_msg.contains("unknown variant") || err_msg.contains("unknown field") {
+        return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
+    }
     let Ok(header) = serde_json::from_slice::<RequestCommandHeader<'_>>(bytes) else {
         return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
     };

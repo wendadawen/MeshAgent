@@ -249,13 +249,19 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
             let Some(quota_val) = item.get("quota") else {
                 continue;
             };
-            if let Ok(mut quota) = serde_json::from_value::<ProviderQuota>(quota_val.clone()) {
-                quota
-                    .buckets
-                    .retain(|b| b.remaining_percent.is_none_or(|p| p <= 100));
-                if quota.logged_in {
-                    cache.quotas.insert(quota.provider, (checked_at, quota));
-                }
+            let mut sanitized = quota_val.clone();
+            if let Some(buckets) = sanitized.get_mut("buckets").and_then(Value::as_array_mut) {
+                buckets.retain(|bucket| {
+                    bucket
+                        .get("remaining_percent")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|p| p <= 100)
+                });
+            }
+            if let Ok(quota) = serde_json::from_value::<ProviderQuota>(sanitized)
+                && quota.logged_in
+            {
+                cache.quotas.insert(quota.provider, (checked_at, quota));
             }
         }
     }

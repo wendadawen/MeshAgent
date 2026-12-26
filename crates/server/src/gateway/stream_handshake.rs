@@ -68,7 +68,9 @@ impl UnauthGuard {
             Ok(frame) => frame,
             Err(err) => {
                 if authenticated && let Some(id) = request_id(bytes) {
-                    let (code, detail) = crate::gateway::stream_sync::classify_decode_error(bytes);
+                    let err_msg = err.to_string();
+                    let (code, detail) =
+                        crate::gateway::stream_sync::classify_decode_error(bytes, &err_msg);
                     tracing::warn!(?code, "请求帧解析失败: {err}");
                     let result = RpcResult::Err(ErrorPayload::new(code, detail));
                     if matches!(
@@ -360,8 +362,20 @@ mod tests {
             r#"{{"frame":"request","id":42,"command":{{"type":"no_such_cmd","pad":"{pad}"}}}}"#
         );
         assert_eq!(request_id(unknown.as_bytes()), Some(42));
+        let unknown_err = serde_json::from_slice::<ClientFrame>(unknown.as_bytes())
+            .expect_err("unknown command must fail")
+            .to_string();
         assert_eq!(
-            classify_decode_error(unknown.as_bytes()).0,
+            classify_decode_error(unknown.as_bytes(), &unknown_err).0,
+            ErrorCode::Unsupported
+        );
+
+        let retired = br#"{"frame":"request","id":44,"command":{"type":"create_pairing_code","level":"write"}}"#;
+        let retired_err = serde_json::from_slice::<ClientFrame>(retired)
+            .expect_err("retired field must fail")
+            .to_string();
+        assert_eq!(
+            classify_decode_error(retired, &retired_err).0,
             ErrorCode::Unsupported
         );
 
@@ -369,8 +383,11 @@ mod tests {
             r#"{{"frame":"request","id":43,"command":{{"type":"send_message","session_id":123,"pad":"{pad}"}}}}"#
         );
         assert_eq!(request_id(bad_arg.as_bytes()), Some(43));
+        let bad_err = serde_json::from_slice::<ClientFrame>(bad_arg.as_bytes())
+            .expect_err("bad arg must fail")
+            .to_string();
         assert_eq!(
-            classify_decode_error(bad_arg.as_bytes()).0,
+            classify_decode_error(bad_arg.as_bytes(), &bad_err).0,
             ErrorCode::InvalidInput
         );
     }

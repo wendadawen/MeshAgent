@@ -8,14 +8,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{Event, EventEnvelope, StreamFilter};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// 同一 Link 共享的常规在途请求上限（防止多连接倍增并发）。
 pub(super) const LINK_MAX_INFLIGHT_RPCS: usize = 64;
 /// 同一 Link 共享的紧急控制指令在途上限。
 pub(super) const LINK_MAX_EMERGENCY_INFLIGHT_RPCS: usize = 16;
-/// 同一 Link 允许同时存活（含待踢下线旧连接）的最大连接数上限。
+/// 同一 Link 允许同时存活（含平滑切链排空中旧连接）的最大连接数上限。
 pub(super) const MAX_CONNS_PER_LINK: usize = 4;
 
 struct LinkQuota {
@@ -36,12 +36,10 @@ struct FocusState {
 struct ConnMeta {
     link_id: String,
     superseded: bool,
-    kick_tx: watch::Sender<bool>,
 }
 
-/// 新认证连接注册成功后的共享配额与被取代通知句柄。
+/// 新认证连接注册成功后的共享并发配额句柄。
 pub(super) struct RegisteredConn {
-    pub(super) superseded_rx: watch::Receiver<bool>,
     pub(super) inflight: Arc<Semaphore>,
     pub(super) emergency_inflight: Arc<Semaphore>,
 }
@@ -55,33 +53,37 @@ struct FocusInner {
 }
 
 impl FocusInner {
-    /// 将 `conn_id` 激活为该 Link 当前唯一有效连接，立即驱逐并向旧连接广播踢下线信号。
-    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) -> Option<watch::Receiver<bool>> {
+    /// 将 `conn_id` 激活为该 Link 当前最新连接：清空旧连接的焦点归属并标记 `superseded`，
+    /// 但保留其已声明的 `stream` 过滤策略且不断开在途排空连接（保障客户端无感切链与探优排空）。
+    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) {
         if let Some(prev_id) = self.link_latest.insert(link_id.to_owned(), conn_id)
             && prev_id != conn_id
         {
-            self.conns.remove(&prev_id);
+            if let Some(prev_state) = self.conns.get_mut(&prev_id) {
+                prev_state.active = false;
+                prev_state.session_id = None;
+            }
             if let Some(prev_meta) = self.conn_meta.get_mut(&prev_id) {
                 prev_meta.superseded = true;
-                let _ = prev_meta.kick_tx.send(true);
             }
         }
-        self.conns
-            .retain(|id, state| *id == conn_id || state.link_id.as_deref() != Some(link_id));
+        for (id, state) in &mut self.conns {
+            if *id != conn_id && state.link_id.as_deref() == Some(link_id) {
+                state.active = false;
+                state.session_id = None;
+            }
+        }
         if let Some(meta) = self.conn_meta.get_mut(&conn_id) {
             meta.superseded = false;
-            return None;
+            return;
         }
-        let (kick_tx, kick_rx) = watch::channel(false);
         self.conn_meta.insert(
             conn_id,
             ConnMeta {
                 link_id: link_id.to_owned(),
                 superseded: false,
-                kick_tx,
             },
         );
-        Some(kick_rx)
     }
 }
 
@@ -107,7 +109,7 @@ fn normalize_stream(stream: StreamFilter) -> StreamFilter {
 }
 
 impl FocusRegistry {
-    /// 新认证连接上线时登记其所属 Link：校验单 Link 最大连接数、分配共享并发信号量，并踢下线同 Link 旧连接。
+    /// 新认证连接上线时登记其所属 Link：校验单 Link 最大连接数、分配共享并发信号量，并驱逐同 Link 旧连接焦点。
     pub(super) fn register_conn(&self, conn_id: Uuid, link_id: &str) -> Option<RegisteredConn> {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
         let quota = inner
@@ -124,11 +126,8 @@ impl FocusRegistry {
         quota.active_conns += 1;
         let inflight = Arc::clone(&quota.inflight);
         let emergency_inflight = Arc::clone(&quota.emergency_inflight);
-        let superseded_rx = inner
-            .activate_conn(conn_id, link_id)
-            .unwrap_or_else(|| watch::channel(false).1);
+        inner.activate_conn(conn_id, link_id);
         Some(RegisteredConn {
-            superseded_rx,
             inflight,
             emergency_inflight,
         })
@@ -158,7 +157,7 @@ impl FocusRegistry {
                 }
             }
             _ => {
-                let _ = inner.activate_conn(conn_id, link_id);
+                inner.activate_conn(conn_id, link_id);
             }
         }
         let cleaned = session_id
@@ -273,12 +272,22 @@ impl FocusRegistry {
         }
     }
 
-    /// 按连接声明的 `StreamFilter` 判断是否应跳过该会话的高频正文与工具事件。
+    /// 按连接声明的 `StreamFilter` 与取代态判断是否应跳过该会话的高频正文与工具事件。
     pub(crate) fn should_skip_body_stream(&self, conn_id: Uuid, session_id: Option<&str>) -> bool {
         let Some(sid) = session_id else {
             return false;
         };
         let inner = crate::util::lock_unpoisoned(&self.inner);
+        // 若同 Link 已有更新的活跃连接，对排空中的旧连接静默正文流，避免重复推送与带宽浪费。
+        if let Some(meta) = inner.conn_meta.get(&conn_id)
+            && meta.superseded
+            && inner
+                .link_latest
+                .get(&meta.link_id)
+                .is_some_and(|latest| *latest != conn_id)
+        {
+            return true;
+        }
         let Some(state) = inner.conns.get(&conn_id) else {
             return false;
         };
@@ -434,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn register_conn_kicks_old_conn_shares_quota_and_caps_conns_per_link() {
+    fn register_conn_supersedes_focus_silences_body_stream_and_caps_conns_per_link() {
         let reg = FocusRegistry::default();
         let c1 = Uuid::new_v4();
         let c2 = Uuid::new_v4();
@@ -445,10 +454,14 @@ mod tests {
             Some("s1".into()),
             true,
             true,
-            StreamFilter::All
+            StreamFilter::Session {
+                session_id: "s1".into()
+            }
         ));
         let r2 = reg.register_conn(c2, "link-a").expect("c2 registered");
-        assert!(*r1.superseded_rx.borrow(), "旧连接必须收到被取代断开信号");
+        // 新连接在线期间，旧连接既失去焦点也不再接收任何会话正文流。
+        assert!(reg.should_skip_body_stream(c1, Some("s1")));
+        assert!(reg.should_skip_body_stream(c1, Some("s2")));
         assert!(
             !reg.set_for_link(
                 c1,
@@ -469,9 +482,20 @@ mod tests {
             extra.push(cid);
         }
         assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_none());
-        for cid in extra {
-            reg.remove(cid);
+        // 即使新连接断开，旧连接保留其原有 StreamFilter（不得反向泄露 s2），且仍不可复活焦点。
+        for cid in extra.iter().skip(1) {
+            reg.remove(*cid);
         }
+        assert!(reg.should_skip_body_stream(c1, Some("s2")));
+        assert!(!reg.set_for_link(
+            c1,
+            "link-a",
+            Some("s1".into()),
+            true,
+            true,
+            StreamFilter::All
+        ));
+        reg.remove(c1);
         assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_some());
     }
 }
