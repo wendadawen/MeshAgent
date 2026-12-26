@@ -1,12 +1,20 @@
 // 有界 localStorage JSON 存储工具：安全读写、移除、对象解析与按 updatedAt 的 LRU 淘汰。
 
-export function readLocalRaw(key: string): string | null {
-  if (typeof window === "undefined") return null;
+export type LocalReadResult = { ok: true; value: string | null } | { ok: false };
+
+/** 读取 localStorage 原始字符串，明确区分「键不存在（value: null）」与「瞬态读取异常（ok: false）」。 */
+export function readLocalRawResult(key: string): LocalReadResult {
+  if (typeof window === "undefined") return { ok: true, value: null };
   try {
-    return window.localStorage.getItem(key);
+    return { ok: true, value: window.localStorage.getItem(key) };
   } catch {
-    return null;
+    return { ok: false };
   }
+}
+
+export function readLocalRaw(key: string): string | null {
+  const res = readLocalRawResult(key);
+  return res.ok ? res.value : null;
 }
 
 export function removeLocalRaw(key: string): void {
@@ -38,7 +46,9 @@ export function parseLocalRecord(raw: string | null): Record<string, unknown> | 
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }

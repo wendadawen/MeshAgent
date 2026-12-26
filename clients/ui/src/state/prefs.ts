@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { readLocalRawResult } from "./boundedStorage";
 import type { PermissionMode } from "./types";
 
 export type ThemePref = "system" | "light" | "dark";
@@ -57,6 +58,8 @@ const PANEL_WIDTH_MAX = 1600;
 const INPUT_MIN_MAX = 800;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
 const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 const DEFAULT_NOTIFY: NotifyPrefs = {
@@ -145,7 +148,10 @@ function sanitizePersistedFields(raw: unknown, base: PersistedPrefs): PersistedP
     panelWidth: clampPositive(src.panelWidth, SIZE.panel.def, SIZE.panel.min, PANEL_WIDTH_MAX),
     panelExpanded: typeof src.panelExpanded === "boolean" ? src.panelExpanded : false,
     inputMin: clampNonNeg(src.inputMin, 0, INPUT_MIN_MAX),
-    lastHubId: typeof src.lastHubId === "string" && src.lastHubId.trim() ? src.lastHubId : null,
+    lastHubId:
+      typeof src.lastHubId === "string" && src.lastHubId.trim() && isSafeKey(src.lastHubId)
+        ? src.lastHubId
+        : null,
     notify: sanitizeNotify(src.notify),
     last: mergeChoice(src.last as Partial<LastChoice> | undefined, DEFAULT_LAST),
     lastByHub: toSafeLastByHub(src.lastByHub),
@@ -196,7 +202,7 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
   return {
     ...current,
     ...clean,
-    panelMaximized: false,
+    panelMaximized: current.panelMaximized,
   };
 }
 
@@ -207,9 +213,11 @@ function parseEnvelope(raw: string | null): { state: PersistedPrefs; version: nu
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const env = parsed as Record<string, unknown>;
     if (!env.state || typeof env.state !== "object" || Array.isArray(env.state)) return null;
+    const version = env.version === undefined ? 0 : env.version;
+    if (typeof version !== "number" || !Number.isFinite(version) || version !== 0) return null;
     return {
       state: sanitizePersistedFields(env.state, DEFAULT_PERSISTED),
-      version: typeof env.version === "number" ? env.version : 0,
+      version,
     };
   } catch {
     return null;
@@ -242,11 +250,19 @@ function mergeIncrementalPrefs(
   const allHubs = new Set([...Object.keys(disk.lastByHub), ...Object.keys(next.lastByHub)]);
   for (const id of allHubs) {
     if (!isSafeKey(id)) continue;
-    const inDisk = Object.prototype.hasOwnProperty.call(disk.lastByHub, id);
-    const inNext = Object.prototype.hasOwnProperty.call(next.lastByHub, id);
-    const inBase = Object.prototype.hasOwnProperty.call(baseline.lastByHub, id);
+    const inDisk = hasOwn(disk.lastByHub, id);
+    const inNext = hasOwn(next.lastByHub, id);
+    const inBase = hasOwn(baseline.lastByHub, id);
     if (inDisk && !inNext && !inBase) {
       lastByHub[id] = disk.lastByHub[id]!;
+    } else if (
+      !inDisk &&
+      inNext &&
+      inBase &&
+      sameChoice(next.lastByHub[id], baseline.lastByHub[id])
+    ) {
+      // 其他标签页已删除该 Hub 偏好且本页未改动，不复活已删条目。
+      continue;
     } else if (
       inDisk &&
       inNext &&
@@ -268,42 +284,51 @@ function mergeIncrementalPrefs(
 }
 
 let lastPersistedSnapshot: PersistedPrefs | null = null;
+let suppressPersistWrite = false;
 
-/** 捕获 localStorage 异常（隐私模式/配额不足）并在写入前按字段增量合并多标签页变更。 */
+/** 捕获 localStorage 异常（隐私模式/配额不足）并在写入成功后再提交基线快照，避免失败污染基线。 */
 const safePrefsStorage = createJSONStorage(() => ({
   getItem: (name) => {
-    if (typeof window === "undefined") return null;
-    try {
-      const raw = window.localStorage.getItem(name);
-      lastPersistedSnapshot = parseEnvelope(raw)?.state ?? null;
-      return raw;
-    } catch {
+    const read = readLocalRawResult(name);
+    if (!read.ok) return null;
+    if (read.value === null) {
+      // 键已被删除（含他窗删键后直接触发 rehydrate()）：返回默认态以同步清空内存，不反写磁盘。
+      lastPersistedSnapshot = null;
+      return JSON.stringify({ state: DEFAULT_PERSISTED, version: 0 });
+    }
+    const parsed = parseEnvelope(read.value);
+    if (!parsed) {
+      lastPersistedSnapshot = null;
       return null;
     }
+    lastPersistedSnapshot = parsed.state;
+    return read.value;
   },
   setItem: (name, value) => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || suppressPersistWrite) return;
     try {
       const incoming = parseEnvelope(value);
       const disk = parseEnvelope(window.localStorage.getItem(name));
       let serialized = value;
-      if (incoming && disk && lastPersistedSnapshot) {
-        const merged = mergeIncrementalPrefs(incoming.state, disk.state, lastPersistedSnapshot);
-        lastPersistedSnapshot = merged;
+      let nextSnapshot = incoming?.state ?? null;
+      if (incoming && disk) {
+        const baseline = lastPersistedSnapshot ?? DEFAULT_PERSISTED;
+        const merged = mergeIncrementalPrefs(incoming.state, disk.state, baseline);
+        nextSnapshot = merged;
         serialized = JSON.stringify({ state: merged, version: incoming.version });
-      } else if (incoming) {
-        lastPersistedSnapshot = incoming.state;
       }
       window.localStorage.setItem(name, serialized);
+      // 仅在底层写入成功后更新基线快照，配额失败绝不污染后续增量合并。
+      if (nextSnapshot) lastPersistedSnapshot = nextSnapshot;
     } catch {
       // 隐私模式或配额不足时静默降级为内存态，不中断业务操作
     }
   },
   removeItem: (name) => {
     if (typeof window === "undefined") return;
-    lastPersistedSnapshot = null;
     try {
       window.localStorage.removeItem(name);
+      lastPersistedSnapshot = null;
     } catch {
       // 隐私模式或禁写时静默忽略
     }
@@ -326,7 +351,22 @@ export const usePrefs = create<Prefs>()(
       notify: { ...DEFAULT_NOTIFY },
       last: { ...DEFAULT_LAST },
       lastByHub: nullRecord<LastChoice>(),
-      set: (patch) => set(patch),
+      set: (patch) =>
+        set((s) => {
+          const safePatch = { ...patch };
+          if (hasOwn(patch, "lastHubId")) {
+            safePatch.lastHubId =
+              typeof patch.lastHubId === "string" &&
+              patch.lastHubId.trim() &&
+              isSafeKey(patch.lastHubId)
+                ? patch.lastHubId
+                : null;
+          }
+          if (hasOwn(patch, "lastByHub")) {
+            safePatch.lastByHub = toSafeLastByHub(patch.lastByHub);
+          }
+          return { ...s, ...safePatch };
+        }),
       setNotify: (patch) =>
         set((s) => ({ notify: sanitizeNotify({ ...s.notify, ...patch }, s.notify) })),
       setLastForHub: (hubId, next) =>
@@ -365,6 +405,25 @@ export const usePrefs = create<Prefs>()(
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event: StorageEvent) => {
     if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
+    const read = readLocalRawResult(PREFS_STORAGE_KEY);
+    if (!read.ok) return;
+    if (read.value === null) {
+      // 其他标签页删除了偏好键，静默重置内存态但不反写 localStorage。
+      lastPersistedSnapshot = null;
+      suppressPersistWrite = true;
+      try {
+        usePrefs.setState({
+          ...DEFAULT_PERSISTED,
+          notify: { ...DEFAULT_NOTIFY },
+          last: { ...DEFAULT_LAST },
+          lastByHub: nullRecord<LastChoice>(),
+          panelMaximized: usePrefs.getState().panelMaximized,
+        });
+      } finally {
+        suppressPersistWrite = false;
+      }
+      return;
+    }
     void usePrefs.persist.rehydrate();
   });
 }

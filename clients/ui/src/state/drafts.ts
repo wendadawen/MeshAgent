@@ -28,6 +28,16 @@ interface DraftSlice {
 type DraftPatch = Partial<Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">>;
 type NewChatOpts = { dir?: string | null; noDir?: boolean; initialDraft?: string };
 
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+const ownGet = <T>(
+  record: Record<string, T> | undefined,
+  key: string | null | undefined,
+): T | undefined =>
+  record && key && isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
+
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
 const draftSendKeys = new WeakMap<Draft, string>();
@@ -76,7 +86,7 @@ function removeHubCache(
   hubDrafts: Record<string, HubDraftCache>,
   hubId: string,
 ): Record<string, HubDraftCache> {
-  if (!Object.prototype.hasOwnProperty.call(hubDrafts, hubId)) return hubDrafts;
+  if (!hasOwn(hubDrafts, hubId)) return hubDrafts;
   const { [hubId]: _removed, ...rest } = hubDrafts;
   return rest;
 }
@@ -95,6 +105,7 @@ function setHubCache(
   hubId: string,
   cache: HubDraftCache,
 ): Record<string, HubDraftCache> {
+  if (!isSafeKey(hubId)) return hubDrafts;
   return Object.keys(cache.drafts).length === 0 && !cache.newChat
     ? removeHubCache(hubDrafts, hubId)
     : { ...hubDrafts, [hubId]: cache };
@@ -105,7 +116,7 @@ function clearStashedKey(
   hubId: string | null,
   key: string,
 ): Record<string, HubDraftCache> {
-  const cache = hubId ? hubDrafts[hubId] : undefined;
+  const cache = ownGet(hubDrafts, hubId);
   return cache?.newChat?.key === key
     ? setHubCache(hubDrafts, hubId!, { ...cache, newChat: null })
     : hubDrafts;
@@ -117,15 +128,15 @@ export function stashCurrentNewChat(
 ): DraftPatch {
   if (!s.newChat) return {};
   const { key } = s.newChat;
-  if (!s.hubId || !hasDraft(s.drafts[key])) {
+  if (!s.hubId || !hasDraft(ownGet(s.drafts, key))) {
     if (s.hubId) persistHubDraft(s.hubId, key, "");
-    if (!(key in s.drafts)) return {};
+    if (!hasOwn(s.drafts, key)) return {};
     const { [key]: _empty, ...drafts } = s.drafts;
     return { drafts };
   }
-  const prev = s.hubDrafts[s.hubId];
+  const prev = ownGet(s.hubDrafts, s.hubId);
   let drafts = s.drafts;
-  if (prev?.newChat && prev.newChat.key !== key && prev.newChat.key in drafts) {
+  if (prev?.newChat && prev.newChat.key !== key && hasOwn(drafts, prev.newChat.key)) {
     persistHubDraft(s.hubId, prev.newChat.key, "");
     const { [prev.newChat.key]: _stale, ...rest } = drafts;
     drafts = rest;
@@ -152,8 +163,12 @@ export function prepareNewChatState(
   makeKey: () => string,
 ): DraftPatch {
   if (s.newChat && matchesNewChat(s.newChat, options, dir, noDir)) return {};
-  const stashed = s.hubId ? (s.hubDrafts[s.hubId]?.newChat ?? null) : null;
-  if (stashed && hasDraft(s.drafts[stashed.key]) && matchesNewChat(stashed, options, dir, noDir)) {
+  const stashed = ownGet(s.hubDrafts, s.hubId)?.newChat ?? null;
+  if (
+    stashed &&
+    hasDraft(ownGet(s.drafts, stashed.key)) &&
+    matchesNewChat(stashed, options, dir, noDir)
+  ) {
     return { newChat: stashed, hubDrafts: clearStashedKey(s.hubDrafts, s.hubId, stashed.key) };
   }
   const prev = stashCurrentNewChat(s);
@@ -177,14 +192,17 @@ export function switchHubDrafts(
   prevHubId: string | null,
   nextHubId: string | null,
 ): Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts"> {
+  if (prevHubId === nextHubId) {
+    return { drafts: s.drafts, newChat: s.newChat, hubDrafts: s.hubDrafts };
+  }
   let hubDrafts = s.hubDrafts;
   if (prevHubId) {
     const saved = pruneDrafts(s.drafts);
-    const prevNew = hubDrafts[prevHubId]?.newChat ?? null;
+    const prevNew = ownGet(hubDrafts, prevHubId)?.newChat ?? null;
     const savedNewChat =
-      s.newChat && hasDraft(saved[s.newChat.key])
+      s.newChat && hasDraft(ownGet(saved, s.newChat.key))
         ? s.newChat
-        : prevNew && hasDraft(saved[prevNew.key])
+        : prevNew && hasDraft(ownGet(saved, prevNew.key))
           ? prevNew
           : null;
     if (prevNew && savedNewChat && prevNew.key !== savedNewChat.key) {
@@ -195,10 +213,10 @@ export function switchHubDrafts(
     hubDrafts = setHubCache(hubDrafts, prevHubId, { drafts: saved, newChat: savedNewChat });
   }
   if (!nextHubId) return { drafts: {}, newChat: null, hubDrafts };
-  const target = hubDrafts[nextHubId];
+  const target = ownGet(hubDrafts, nextHubId);
   const drafts = target ? pruneDrafts(target.drafts) : {};
   const restoredNewChat =
-    target?.newChat && hasDraft(drafts[target.newChat.key]) ? target.newChat : null;
+    target?.newChat && hasDraft(ownGet(drafts, target.newChat.key)) ? target.newChat : null;
   hubDrafts = setHubCache(hubDrafts, nextHubId, { drafts: {}, newChat: restoredNewChat });
   return { drafts, newChat: null, hubDrafts };
 }
@@ -214,7 +232,7 @@ function patchTargetHub(
   ) => { drafts: Record<string, Draft>; clearKey?: string } | null,
 ): DraftPatch {
   if (s.hubId === targetHubId) {
-    const res = edit(s.drafts, true, targetHubId ? s.hubDrafts[targetHubId] : undefined);
+    const res = edit(s.drafts, true, ownGet(s.hubDrafts, targetHubId));
     if (!res) return {};
     return {
       drafts: res.drafts,
@@ -223,8 +241,10 @@ function patchTargetHub(
         : {}),
     };
   }
-  if (!targetHubId || !s.hubs.some((h) => h.hubId === targetHubId)) return {};
-  const cache = s.hubDrafts[targetHubId];
+  if (!targetHubId || !isSafeKey(targetHubId) || !s.hubs.some((h) => h.hubId === targetHubId)) {
+    return {};
+  }
+  const cache = ownGet(s.hubDrafts, targetHubId);
   const res = edit(cache?.drafts ?? {}, false, cache);
   if (!res) return {};
   const newChat =
@@ -239,8 +259,9 @@ export function clearSentDraft(
   sessionId: string,
   expected: Draft,
 ): DraftPatch {
+  if (!isSafeKey(sessionId)) return {};
   return patchTargetHub(s, targetHubId, (drafts, isCurrent) => {
-    if (drafts[sessionId] !== expected) return null;
+    if (ownGet(drafts, sessionId) !== expected) return null;
     persistHubDraft(targetHubId, sessionId, "");
     if (isCurrent) return { drafts: { ...drafts, [sessionId]: { text: "", images: [] } } };
     const { [sessionId]: _done, ...rest } = drafts;
@@ -309,13 +330,16 @@ export function restoreFailedNewChatDraft(
   draft: Draft,
 ): DraftPatch {
   const key = savedNewChat.key;
+  if (!isSafeKey(key)) return {};
   if (s.hubId === targetHubId) {
-    const merged = mergeDrafts(draft, s.drafts[key]);
+    const merged = mergeDrafts(draft, ownGet(s.drafts, key));
     persistHubDraft(targetHubId, key, merged.text);
     const drafts = { ...s.drafts, [key]: merged };
-    if (s.newChat?.key === key || !targetHubId) return { drafts };
-    const prev = s.hubDrafts[targetHubId];
-    if (prev?.newChat && hasDraft(drafts[prev.newChat.key])) return { drafts };
+    if (s.newChat?.key === key || !targetHubId || !isSafeKey(targetHubId)) return { drafts };
+    // 当前已激活另一非空新建草稿页时不覆盖暂存槽，避免后续 stashCurrentNewChat 误删失败草稿。
+    if (s.newChat && hasDraft(ownGet(drafts, s.newChat.key))) return { drafts };
+    const prev = ownGet(s.hubDrafts, targetHubId);
+    if (prev?.newChat && hasDraft(ownGet(drafts, prev.newChat.key))) return { drafts };
     return {
       drafts,
       hubDrafts: setHubCache(s.hubDrafts, targetHubId, {
@@ -324,13 +348,15 @@ export function restoreFailedNewChatDraft(
       }),
     };
   }
-  if (!targetHubId || !s.hubs.some((h) => h.hubId === targetHubId)) return {};
-  const cache = s.hubDrafts[targetHubId];
-  const merged = mergeDrafts(draft, cache?.drafts[key]);
+  if (!targetHubId || !isSafeKey(targetHubId) || !s.hubs.some((h) => h.hubId === targetHubId)) {
+    return {};
+  }
+  const cache = ownGet(s.hubDrafts, targetHubId);
+  const merged = mergeDrafts(draft, ownGet(cache?.drafts, key));
   persistHubDraft(targetHubId, key, merged.text);
   const drafts = { ...(cache?.drafts ?? {}), [key]: merged };
   const newChat =
-    cache?.newChat && hasDraft(drafts[cache.newChat.key]) ? cache.newChat : savedNewChat;
+    cache?.newChat && hasDraft(ownGet(drafts, cache.newChat.key)) ? cache.newChat : savedNewChat;
   return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts, newChat }) };
 }
 
@@ -341,8 +367,9 @@ export function syncHubDraftText(
   sessionId: string,
   text: string,
 ): DraftPatch {
+  if (!isSafeKey(sessionId)) return {};
   return patchTargetHub(s, targetHubId, (drafts, isCurrent) => {
-    const cur = drafts[sessionId];
+    const cur = ownGet(drafts, sessionId);
     if ((cur?.text ?? "") === text) return null;
     persistHubDraft(targetHubId, sessionId, text);
     const images = cur?.images ?? EMPTY_DRAFT.images;
@@ -362,8 +389,9 @@ export function prependHubDraft(
   draft: Draft,
   maxImages?: number,
 ): DraftPatch {
+  if (!isSafeKey(sessionId)) return {};
   return patchTargetHub(s, targetHubId, (drafts) => {
-    const merged = mergeDrafts(draft, drafts[sessionId], maxImages);
+    const merged = mergeDrafts(draft, ownGet(drafts, sessionId), maxImages);
     persistHubDraft(targetHubId, sessionId, merged.text);
     return { drafts: { ...drafts, [sessionId]: merged } };
   });

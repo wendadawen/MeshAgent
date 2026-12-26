@@ -220,13 +220,13 @@ describe("Fix-R2-E 状态层 P0/P1/P2 与热路径回归", () => {
     flushPersistedDrafts();
     expect(window.localStorage.getItem("meshagent:drafts:v1")).toBeNull();
 
-    // 2. 仅 dirtyWrites 覆盖本地，他窗删除的干净键不复活
+    // 2. 仅新建未上盘的 dirtyWrites 覆盖本地，他窗删除的已落盘键（含 s1 与已被外部清空的旧 s2）不复活
     vi.setSystemTime(10_300);
     persistHubDraft("hub-a", "s1", "旧草稿 1");
-    vi.setSystemTime(10_600);
+    vi.setSystemTime(10_400);
     persistHubDraft("hub-a", "s2", "本地未落盘编辑 2");
-    // 模拟另一窗口删掉 s1，同时本窗对 s2 做防抖内改动
-    vi.setSystemTime(10_650);
+    // 模拟另一窗口删掉 s1，同时本窗对 s2 做防抖内改动（s2 尚未落盘过）
+    vi.setSystemTime(10_420);
     persistHubDraft("hub-a", "s2", "本地新编辑 2");
     window.localStorage.setItem("meshagent:drafts:v1", JSON.stringify({}));
     flushPersistedDrafts();
@@ -251,9 +251,14 @@ describe("Fix-R2-E 状态层 P0/P1/P2 与热路径回归", () => {
     vi.setSystemTime(11_000);
     persistHubDraft("hub-a", "s-big", "A".repeat(400));
     flushPersistedDrafts();
-    const saved = loadPersistedHubDraft("hub-a", "s-big");
-    expect(saved.length).toBeGreaterThan(0);
-    expect(saved.length).toBeLessThan(400);
+    // 落盘副本被折半截断以保住前缀，但内存中的活草稿保持完整不丢失（V50-021）。
+    expect(loadPersistedHubDraft("hub-a", "s-big")).toHaveLength(400);
+    const persisted = JSON.parse(window.localStorage.getItem("meshagent:drafts:v1") ?? "{}") as {
+      "hub-a"?: { "s-big"?: { text: string } };
+    };
+    const savedLen = persisted["hub-a"]?.["s-big"]?.text.length ?? 0;
+    expect(savedLen).toBeGreaterThan(0);
+    expect(savedLen).toBeLessThan(400);
     vi.restoreAllMocks();
 
     // 4. questionDrafts: 非有限 step 校验、customs 截断、200ms 尾防抖与 pagehide 刷盘

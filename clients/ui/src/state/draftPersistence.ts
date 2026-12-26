@@ -1,7 +1,12 @@
 // 按 Hub 分桶的草稿文本持久化：仅存文字、有容量/条目上限、多窗增量合并与配额降级。
 
 import { sliceUtf16Safe } from "../lib/format";
-import { parseLocalRecord, readLocalRaw, removeLocalRaw, writeLocalJson } from "./boundedStorage";
+import {
+  parseLocalRecord,
+  readLocalRawResult,
+  removeLocalRaw,
+  writeLocalJson,
+} from "./boundedStorage";
 
 const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
 const PERSIST_DEBOUNCE_MS = 150;
@@ -9,6 +14,7 @@ const MAX_PERSISTED_HUBS = 10;
 const MAX_PERSISTED_SESSIONS_PER_HUB = 30;
 const MAX_PERSISTED_TEXT_CHARS = 64_000;
 const MAX_PERSISTED_TOTAL_CHARS = 400_000;
+const MAX_FUTURE_SKEW_MS = 86_400_000;
 
 interface PersistedDraftEntry {
   text: string;
@@ -32,7 +38,11 @@ const listeners = new Set<() => void>();
 let unloadBound = false;
 let storageBound = false;
 
-const delKey = (hub: string, sid: string) => `${hub}\0${sid}`;
+const delKey = (hub: string, sid: string) => JSON.stringify([hub, sid]);
+const sanitizeUpdatedAt = (raw: unknown): number => {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return 0;
+  return raw <= Date.now() + MAX_FUTURE_SKEW_MS ? raw : 0;
+};
 const emit = () => listeners.forEach((fn) => fn());
 
 /** 订阅跨标签页草稿变更（供已挂载输入框同步外部修改或清空）。 */
@@ -84,11 +94,8 @@ function parsePersistedBuckets(raw: string | null): PersistedHubBuckets {
       if (typeof e.text === "string" && e.text.length > 0) {
         const text = sliceUtf16Safe(e.text, MAX_PERSISTED_TEXT_CHARS);
         if (!text) continue;
-        // 拒绝 JSON 溢出数（Infinity/NaN/负数），防止覆写最新草稿或阻断 LRU 淘汰。
-        const updatedAt =
-          typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) && e.updatedAt >= 0
-            ? e.updatedAt
-            : 0;
+        // 拒绝 JSON 溢出数（Infinity/NaN/负数/远未来时间戳），防止覆写最新草稿或阻断 LRU 淘汰。
+        const updatedAt = sanitizeUpdatedAt(e.updatedAt);
         bucket[sid] = { text, updatedAt };
       }
     }
@@ -97,16 +104,18 @@ function parsePersistedBuckets(raw: string | null): PersistedHubBuckets {
   return out;
 }
 
-/** 仅对本窗未落盘的 dirtyWrites 执行本地覆盖，绝不复活其他窗口已删除的干净草稿。 */
+/** 仅对本窗未落盘的 dirtyWrites 执行本地覆盖，且若上一份磁盘快照已存在而外部明确删掉了该键则不复活旧草稿。 */
 function mergePersistedBuckets(
   external: PersistedHubBuckets,
   local: PersistedHubBuckets,
+  prevDisk: PersistedHubBuckets,
 ): PersistedHubBuckets {
   const out = nullRecord<Record<string, PersistedDraftEntry>>();
   for (const hub of new Set([...Object.keys(external), ...Object.keys(local)])) {
     if (!isSafeKey(hub)) continue;
     const extB = external[hub];
     const locB = local[hub];
+    const prevB = prevDisk[hub];
     const merged = nullRecord<PersistedDraftEntry>();
     const sids = new Set([...Object.keys(extB ?? {}), ...Object.keys(locB ?? {})]);
     for (const sid of sids) {
@@ -114,8 +123,14 @@ function mergePersistedBuckets(
       const key = delKey(hub, sid);
       const extE = extB?.[sid];
       const locE = locB?.[sid];
+      const prevE = prevB?.[sid];
       const delTs = pendingDeletes.get(key);
       if (dirtyWrites.has(key) && locE) {
+        if (!extE && prevE) {
+          // 磁盘先前存在该草稿、而外部快照现已将其移除（如另一标签页已发送或清空），不凭旧防抖写复活。
+          dirtyWrites.delete(key);
+          continue;
+        }
         merged[sid] = !extE || locE.updatedAt >= extE.updatedAt ? locE : extE;
       } else if (extE && (delTs === undefined || extE.updatedAt > delTs)) {
         merged[sid] = extE;
@@ -128,12 +143,21 @@ function mergePersistedBuckets(
 
 function getPersistedBuckets(): PersistedHubBuckets {
   ensureWindowListeners();
-  const raw = readLocalRaw(DRAFTS_STORAGE_KEY);
+  const read = readLocalRawResult(DRAFTS_STORAGE_KEY);
+  // 瞬态读取异常（如 SecurityError）绝不能折叠为 null 清空内存草稿。
+  if (!read.ok) {
+    return (cachedBuckets ??= nullRecord<Record<string, PersistedDraftEntry>>());
+  }
+  const raw = read.value;
   if (cachedBuckets !== null && raw === lastRawStorage) return cachedBuckets;
   const external = parsePersistedBuckets(raw);
   if (cachedBuckets !== null && dirtyPersist) {
-    // 外部删除或清空键（raw === null）时按 {} 与本地未落盘编辑合并，仅保住本窗 dirtyWrites。
-    cachedBuckets = mergePersistedBuckets(external, cachedBuckets);
+    // 外部删除或清空键（raw === null）时按 {} 与本地未落盘编辑合并，仅保住本窗新建未上盘的 dirtyWrites。
+    cachedBuckets = mergePersistedBuckets(
+      external,
+      cachedBuckets,
+      parsePersistedBuckets(lastRawStorage),
+    );
     if (raw === null && dirtyWrites.size === 0) {
       // 存储已为空且本窗仅剩待删标记时无需再刷盘，同步归零防抖基线避免单测清库后残留脏态。
       clearTimer();
@@ -248,8 +272,9 @@ function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: strin
     DRAFTS_STORAGE_KEY,
     Object.keys(pruned).length === 0 ? null : pruned,
   );
+  let degraded = false;
   if (written === false && countDrafts(pruned) > 0) {
-    // 写盘失败（常见于配额不足）时在副本上按 updatedAt 由旧到新淘汰旧草稿并重试，尽量保住最新输入。
+    // 写盘失败（常见于配额不足）时仅在落盘副本上淘汰旧草稿/折半截断，绝不反向覆写活内存中的草稿。
     const shrink = nullRecord<Record<string, PersistedDraftEntry>>();
     for (const [hub, sessions] of Object.entries(pruned)) {
       shrink[hub] = Object.assign(nullRecord<PersistedDraftEntry>(), sessions);
@@ -257,7 +282,7 @@ function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: strin
     while (countDrafts(shrink) > 1 && dropOldestDraft(shrink, priorityKey)) {
       written = writeLocalJson(DRAFTS_STORAGE_KEY, shrink);
       if (written !== false) {
-        cachedBuckets = shrink;
+        degraded = true;
         break;
       }
     }
@@ -274,7 +299,7 @@ function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: strin
           shrink[hub]![sid] = { ...entry, text: safeText };
           written = writeLocalJson(DRAFTS_STORAGE_KEY, shrink);
           if (written !== false) {
-            cachedBuckets = shrink;
+            degraded = true;
             break;
           }
           limit = Math.floor(limit / 2);
@@ -286,6 +311,7 @@ function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: strin
   lastFlushAt = Date.now();
   if (written === false) return;
   lastRawStorage = written;
+  if (degraded) return;
   dirtyPersist = false;
   dirtyWrites.clear();
   pendingDeletes.clear();
@@ -296,10 +322,14 @@ function writePersistedBuckets(buckets: PersistedHubBuckets, priorityKey?: strin
 export function flushPersistedDrafts(): void {
   clearTimer();
   if (!dirtyPersist || !cachedBuckets) return;
-  const raw = readLocalRaw(DRAFTS_STORAGE_KEY);
-  if (raw !== lastRawStorage) {
-    cachedBuckets = mergePersistedBuckets(parsePersistedBuckets(raw), cachedBuckets);
-    lastRawStorage = raw;
+  const read = readLocalRawResult(DRAFTS_STORAGE_KEY);
+  if (read.ok && read.value !== lastRawStorage) {
+    cachedBuckets = mergePersistedBuckets(
+      parsePersistedBuckets(read.value),
+      cachedBuckets,
+      parsePersistedBuckets(lastRawStorage),
+    );
+    lastRawStorage = read.value;
   }
   writePersistedBuckets(cachedBuckets, priorityPersistKey);
 }

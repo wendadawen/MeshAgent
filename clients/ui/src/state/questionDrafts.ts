@@ -2,7 +2,12 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import { sliceUtf16Safe } from "../lib/format";
-import { parseLocalRecord, readLocalRaw, removeLocalRaw, writeLocalJson } from "./boundedStorage";
+import {
+  parseLocalRecord,
+  readLocalRawResult,
+  removeLocalRaw,
+  writeLocalJson,
+} from "./boundedStorage";
 
 interface QuestionDraftValue {
   step: number;
@@ -21,6 +26,10 @@ const STORAGE_KEY = "meshagent:question_drafts:v1";
 const PERSIST_DEBOUNCE_MS = 200;
 const MAX_ENTRIES = 50;
 const MAX_TEXT_CHARS = 8_000;
+const MAX_PICKED_KEYS = 50;
+const MAX_PICKED_IDS = 50;
+const MAX_PICKED_ID_CHARS = 256;
+const MAX_FUTURE_SKEW_MS = 86_400_000;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
 const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
@@ -79,10 +88,20 @@ function pruneEntriesPreserving(
 function sanitizePicked(raw: unknown): Record<string, string[]> {
   const picked = nullRecord<string[]>();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return picked;
+  let keyCount = 0;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (keyCount >= MAX_PICKED_KEYS) break;
     if (!isSafeKey(k) || !Array.isArray(v)) continue;
-    const ids = v.filter((x): x is string => typeof x === "string" && x.length > 0);
-    if (ids.length > 0) picked[k] = ids;
+    const ids = v
+      .filter(
+        (x): x is string =>
+          typeof x === "string" && x.length > 0 && x.length <= MAX_PICKED_ID_CHARS,
+      )
+      .slice(0, MAX_PICKED_IDS);
+    if (ids.length > 0) {
+      picked[k] = ids;
+      keyCount += 1;
+    }
   }
   return picked;
 }
@@ -124,13 +143,14 @@ function parseEntries(raw: string | null): Map<string, StoredEntry> {
     const e = entry as Record<string, unknown>;
     const value = sanitizeDraft(e.value);
     if (value) {
-      out.set(k, {
-        value,
-        updatedAt:
-          typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) && e.updatedAt >= 0
-            ? e.updatedAt
-            : 0,
-      });
+      const updatedAt =
+        typeof e.updatedAt === "number" &&
+        Number.isFinite(e.updatedAt) &&
+        e.updatedAt >= 0 &&
+        e.updatedAt <= Date.now() + MAX_FUTURE_SKEW_MS
+          ? e.updatedAt
+          : 0;
+      out.set(k, { value, updatedAt });
     }
   }
   pruneEntriesPreserving(out, MAX_ENTRIES);
@@ -182,10 +202,11 @@ function ensureWindowListeners(): void {
     storageBound = true;
     window.addEventListener("storage", (event: StorageEvent) => {
       if (event.key !== null && event.key !== STORAGE_KEY) return;
-      const raw = readLocalRaw(STORAGE_KEY);
-      if (hydrated && raw === lastRawStorage) return;
+      const read = readLocalRawResult(STORAGE_KEY);
+      if (!read.ok) return;
+      if (hydrated && read.value === lastRawStorage) return;
       hydrated = true;
-      mergeExternalIntoMemory(raw);
+      mergeExternalIntoMemory(read.value);
       emit();
     });
   }
@@ -193,10 +214,12 @@ function ensureWindowListeners(): void {
 
 function ensureSynced(): void {
   ensureWindowListeners();
-  const raw = readLocalRaw(STORAGE_KEY);
-  if (hydrated && raw === lastRawStorage) return;
+  const read = readLocalRawResult(STORAGE_KEY);
+  // 瞬态读取异常绝不能折叠为 null 清空内存中的提问草稿。
+  if (!read.ok) return;
+  if (hydrated && read.value === lastRawStorage) return;
   hydrated = true;
-  mergeExternalIntoMemory(raw);
+  mergeExternalIntoMemory(read.value);
 }
 
 const emit = () => listeners.forEach((fn) => fn());
@@ -266,8 +289,8 @@ function writeMemoryWithQuotaFallback(priorityKey?: string): void {
 export function flushQuestionDrafts(): void {
   clearTimer();
   if (!dirtyPersist) return;
-  const raw = readLocalRaw(STORAGE_KEY);
-  if (raw !== lastRawStorage) mergeExternalIntoMemory(raw);
+  const read = readLocalRawResult(STORAGE_KEY);
+  if (read.ok && read.value !== lastRawStorage) mergeExternalIntoMemory(read.value);
   writeMemoryWithQuotaFallback(priorityPersistKey);
 }
 
