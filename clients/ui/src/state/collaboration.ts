@@ -1,13 +1,17 @@
 // 对话内协作按轮只读回放与全量中断动作（纯域归约位于 collabModel.ts，避免与 store.ts 形成循环依赖）。
 
-import { collabTurnKey, EMPTY_TURN_EVENTS, type CollabTurnEventsState } from "./collabModel";
+import {
+  collabTurnKey,
+  EMPTY_TURN_EVENTS,
+  nextCollabTurnReqId,
+  type CollabTurnEventsState,
+} from "./collabModel";
 import { errorText, reportError, toError } from "./errors";
 import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { useMesh } from "./store";
 import { cacheCollabPage } from "./timeline";
 
 const MAX_COLLAB_TURN_EVENTS = 32;
-let reqSeq = 0;
 let accessClock = 0;
 const accessSeq = new Map<string, number>();
 
@@ -71,7 +75,7 @@ export async function loadCollabTurnEvents(
     return;
   }
 
-  const reqId = (reqSeq += 1);
+  const reqId = nextCollabTurnReqId();
   useMesh.setState((s) => {
     const cur = s.collabTurnEvents[key];
     return {
@@ -101,8 +105,8 @@ export async function loadCollabTurnEvents(
       const cur = s.collabTurnEvents[key];
       if (cur?.reqId !== reqId) return s;
       const previous = appendMode ? cur.events : EMPTY_TURN_EVENTS;
-      const cursor = previous.at(-1)?.seq ?? 0;
-      // Hub 按序返回增量；仅在新页自身乱序时做局部排序。重复游标不重放。
+      const cursor = previous.at(-1)?.seq ?? -Infinity;
+      // Hub 按序返回增量；仅在新页自身乱序时做局部排序。重复游标不重放，同时允许合法的 seq === 0。
       if (owned.some((e, i) => i > 0 && e.seq < owned[i - 1]!.seq))
         owned.sort((a, b) => a.seq - b.seq);
       const extra = owned.filter((e, i) => e.seq > cursor && e.seq !== owned[i - 1]?.seq);
@@ -119,7 +123,7 @@ export async function loadCollabTurnEvents(
           loaded: !cur.stale,
           error: null,
           reqId,
-          stale: false,
+          stale: cur.stale,
         }),
       };
     });

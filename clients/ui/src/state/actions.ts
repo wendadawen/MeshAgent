@@ -4,7 +4,7 @@ import type { ApprovalDecision, Command, PermissionMode, ProviderKind } from "..
 import { refreshCollabIfDirty } from "./collabRefresh";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { stashCurrentNewChat } from "./drafts";
-import { fail, reportError, toError, unexpected } from "./errors";
+import { fail, reportActionError, toError, unexpected } from "./errors";
 import { isNarrowViewport } from "../lib/format";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
@@ -36,7 +36,10 @@ export {
   startChat,
 };
 
-const run = (task: (epoch: number) => Promise<unknown>) => runEpoch(task, undefined);
+const run = (task: (epoch: number) => Promise<unknown>) =>
+  runEpoch(task, undefined, (err, epoch) => {
+    if (isHubEpoch(epoch)) reportActionError(err);
+  });
 
 async function mutate(command: Command, retryOnDisconnect = false): Promise<void> {
   const reply = await invokeWithQuietWait(command, retryOnDisconnect, invoke);
@@ -207,7 +210,7 @@ export function archive(sessionId: string, archived: boolean) {
     (err, epoch) => {
       if (!isHubEpoch(epoch)) return;
       const error = toError(err);
-      if (!archived || error.code !== "workspace") return reportError(error);
+      if (!archived || error.code !== "workspace") return reportActionError(error);
       const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
       const kindLabel = session?.parent_id ? "子会话" : "会话";
       toast(

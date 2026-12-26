@@ -2,7 +2,7 @@
 
 import type { LocalHostErrorPayload } from "../bridge/interface";
 import { ERROR_MESSAGES, type ErrorCode, type ErrorPayload, type Reply } from "../protocol";
-import { toast } from "./store";
+import { toast, useMesh } from "./store";
 
 /** 当前 Hub 的连接类错误（含 Hub 拒绝连接的原因）只体现在横幅与侧栏状态里，不弹提示。 */
 const SILENT: ReadonlySet<ErrorCode> = new Set([
@@ -37,8 +37,9 @@ export function fail(code: ErrorCode, detail = ""): ErrorPayload {
 }
 
 /** Hub 返回了与指令不对应的结果。 */
-export function unexpected(reply: Reply): ErrorPayload {
-  return fail("unknown", `意外的返回：${reply.type}`);
+export function unexpected(reply: Reply | null | undefined): ErrorPayload {
+  const kind = reply && typeof reply === "object" && "type" in reply ? reply.type : String(reply);
+  return fail("unknown", `意外的返回：${kind}`);
 }
 
 function formatUnknownErrorDetail(err: unknown): string {
@@ -54,7 +55,8 @@ function formatUnknownErrorDetail(err: unknown): string {
     if (message) return message;
     if (code) return code;
     try {
-      return JSON.stringify(err) ?? "未知错误";
+      const json = JSON.stringify(err);
+      return !json || json === "{}" ? "" : json;
     } catch {
       return "未知错误";
     }
@@ -62,9 +64,19 @@ function formatUnknownErrorDetail(err: unknown): string {
   return err == null ? "" : String(err);
 }
 
-/** 把任意异常归一为错误载荷；非协议错误按不认识的错误处理，保留可读详情并避免无原型对象抛错。 */
+/** 把任意异常归一为错误载荷；保留已知协议错误码即使 detail 缺失或非字符串。 */
 export function toError(err: unknown): ErrorPayload {
   if (isErrorPayload(err)) return err;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof err.code === "string" &&
+    Object.hasOwn(ERROR_MESSAGES, err.code)
+  ) {
+    const rawDetail = "detail" in err ? err.detail : "";
+    return fail(err.code as ErrorCode, typeof rawDetail === "string" ? rawDetail : "");
+  }
   return fail("unknown", formatUnknownErrorDetail(err));
 }
 
@@ -91,4 +103,10 @@ export function alertError(err: unknown) {
 /** 同 `alertError`，但当前 Hub 的连接类错误静默（本地宿主桥接错误一律如实提示，不走 Hub 断线静默）。 */
 export function reportError(err: unknown) {
   if (isLocalHostError(err) || !SILENT.has(toError(err).code)) alertError(err);
+}
+
+/** 显式用户操作失败提示：在线态横幅已隐藏时即使命中连接类 SILENT 错误码也须如实弹 Toast 反馈。 */
+export function reportActionError(err: unknown) {
+  if (useMesh.getState().connection.state === "connected") alertError(err);
+  else reportError(err);
 }

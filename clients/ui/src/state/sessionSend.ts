@@ -17,7 +17,7 @@ import {
   readDraftSendKey,
   restoreFailedNewChatDraft,
 } from "./drafts";
-import { reportError, toError, unexpected } from "./errors";
+import { reportActionError, toError, unexpected } from "./errors";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
@@ -236,7 +236,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         if (cleared && isHubGen(targetHubId, hubGen)) {
           useMesh.setState((s) => restoreFailedNewChatDraft(s, targetHubId, savedNewChat, draft));
         }
-        if (isHubEpoch(epoch)) reportError(err);
+        if (isHubEpoch(epoch)) reportActionError(err);
       },
     );
   });
@@ -307,7 +307,7 @@ async function sendMessageWithKey(
     } catch (err) {
       const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
       restoreDraft(uncertain);
-      if (isHubEpoch(epoch)) reportError(err);
+      if (isHubEpoch(epoch)) reportActionError(err);
       return { ok: false, uncertain };
     } finally {
       // 同 Hub 重连递增 epoch 不清空 pendingSends，故仅校验 hubId 仍为目标主机并兜底排程清理防气泡永久卡死。

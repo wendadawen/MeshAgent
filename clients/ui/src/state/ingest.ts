@@ -281,6 +281,9 @@ export function runIngest(
         );
         collabs = patched.collabs;
         collabTurnEvents = patched.collabTurnEvents;
+        if (patched.markDirty) {
+          collabDirty = { ...collabDirty, [patched.markDirty]: true };
+        }
         if (ev.session.archived && !isStaleUpdate) {
           heldBySid.set(ev.session.id, false);
           heldUpdates.push({ sid: ev.session.id, held: false });

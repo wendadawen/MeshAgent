@@ -246,7 +246,7 @@ function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetr
 export function calcTurnInferences(turn: TurnEntry): TurnInferencesSummary {
   const raw = turn.usage?.inferences;
   if (!raw?.length) return { steps: [], capped: false };
-  const capped = raw.length >= MAX_TURN_INFERENCES;
+  const capped = raw.length > MAX_TURN_INFERENCES;
   const steps = raw
     .slice(0, MAX_TURN_INFERENCES)
     .map((inf, idx) => calcInferenceStep(inf, idx + 1));
@@ -287,7 +287,7 @@ function overlapMs(a: TimeRange[], b: TimeRange[]): number {
 
 /** 计算本轮模型推理/生成耗时：从已扣人工等待的 `durationMs` 中再扣除并发合并后的工具执行时间（不重复扣审批等待）。 */
 export function calcTurnLlmMs(turn: TurnEntry): number {
-  if (turn.durationMs < 300) return 0;
+  if (!Number.isFinite(turn.durationMs) || turn.durationMs < 300) return 0;
   const toolRanges: TimeRange[] = [];
   const waitRanges: TimeRange[] = [];
   for (const p of turn.parts) {
@@ -338,10 +338,10 @@ export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated:
         allTimed = false;
       }
     }
-    // 若 inferences 仅含 output_tokens === 0 的步骤，回退读取整轮 usage.output_tokens。
-    if (allTimed && validOut > 0 && validMs > 0) {
+    // 若 inferences 仅含 output_tokens === 0、耗时过短或溢出 Infinity，回退读取整轮 usage.output_tokens。
+    if (allTimed && validOut > 0 && validMs >= 300) {
       const rate = calcInferenceTps(validOut, validMs);
-      return rate !== null ? { rate, estimated: false } : null;
+      if (rate !== null) return { rate, estimated: false };
     }
   }
   if (turn.usage && Number.isFinite(turn.usage.output_tokens) && turn.usage.output_tokens > 0) {

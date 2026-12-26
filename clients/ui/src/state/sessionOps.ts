@@ -1,7 +1,7 @@
 // 排队消息原地编辑、搁置队列一键恢复与跨会话 SQLite FTS5 全文搜索 RPC。
 
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
-import { reportError } from "./errors";
+import { reportActionError } from "./errors";
 import { getQueueSeq, setQueueHeld } from "./queueMeta";
 import { expectReply, invokeWithQuietWait, runEpoch, withLock } from "./rpc";
 import { upsertFreshSession } from "./sessionIndex";
@@ -131,7 +131,7 @@ export function reorderPinned(sessionIds: string[]) {
           }),
         }));
       }
-      reportError(err);
+      reportActionError(err);
     },
   );
 }

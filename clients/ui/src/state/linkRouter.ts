@@ -7,6 +7,7 @@ import { toast, useMesh } from "./store";
 import { copyText, openWorkspaceFile } from "./ui";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const BIDI_CHAR_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
 const BARE_FILE_LINE_RE =
@@ -16,19 +17,25 @@ const UTF8_PERCENT_UNIT_RE =
 
 function safeDecode(raw: string): string | null {
   let decoded = raw;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    // 同时包含中文/空格百分比编码与字面 `%` 时，按合法 UTF-8 序列逐段解码。
-    decoded = raw.replace(UTF8_PERCENT_UNIT_RE, (seq) => {
-      try {
-        return decodeURIComponent(seq);
-      } catch {
-        return seq;
-      }
-    });
+  // 最多迭代 4 轮解码以拦截 %252e%252e 或 javascript%253a 等多重编码绕过。
+  for (let round = 0; round < 4; round += 1) {
+    let next = decoded;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      // 同时包含中文/空格百分比编码与字面 `%` 时，按合法 UTF-8 序列逐段解码。
+      next = decoded.replace(UTF8_PERCENT_UNIT_RE, (seq) => {
+        try {
+          return decodeURIComponent(seq);
+        } catch {
+          return seq;
+        }
+      });
+    }
+    if (CONTROL_CHAR_RE.test(next) || BIDI_CHAR_RE.test(next)) return null;
+    if (next === decoded) break;
+    decoded = next;
   }
-  if (CONTROL_CHAR_RE.test(decoded)) return null;
   return decoded;
 }
 
@@ -126,18 +133,20 @@ export function canOpenDownloadOnClient(raw: string): boolean {
   return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
 }
 
-/** 规范化相对路径（解析 `.` 与 `..`）；若向上越出工作区根目录则返回 null。 */
+/** 规范化相对路径（按 `/` 与 `\` 拆分并解析 `.` 与 `..`）；若向上越出工作区根目录则返回 null。 */
 export function normalizeRelativePath(parts: string[]): string | null {
   const stack: string[] = [];
-  for (const raw of parts) {
-    const seg = raw.trim();
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (stack.length === 0) return null;
-      stack.pop();
-      continue;
+  for (const rawPart of parts) {
+    for (const raw of rawPart.split(/[\\/]/)) {
+      const seg = raw.trim();
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (stack.length === 0) return null;
+        stack.pop();
+        continue;
+      }
+      stack.push(seg);
     }
-    stack.push(seg);
   }
   return stack.length > 0 ? stack.join("/") : null;
 }
@@ -151,23 +160,29 @@ function trimTrailingDirSlashes(dir: string): string {
   return norm.replace(/\/+$/, "");
 }
 
-/** 判断路径是否为宿主机绝对路径或 `~/` 主目录路径（拦截协议相对路径 `//host` 与 Windows UNC `\\host`）。 */
+/** 剥离 Windows 扩展长度前缀 `\\?\C:\...`（统一转为 `C:/...`）。 */
+function stripWinExtendedPrefix(norm: string): string {
+  return /^\/\/\?\/[a-zA-Z]:\//.test(norm) ? norm.slice(4) : norm;
+}
+
+/** 判断路径是否为宿主机绝对路径或 `~/` 主目录路径（拦截协议相对路径 `//host` 与 Windows UNC `\\host`，放行 `\\?\C:\`）。 */
 export function isAbsoluteFilePath(path: string): boolean {
-  const s = path.replace(/\\/g, "/").trim();
+  const s = stripWinExtendedPrefix(path.replace(/\\/g, "/").trim());
   if (s.startsWith("//")) return false;
   return s.startsWith("/") || s.startsWith("~/") || /^[a-zA-Z]:\//.test(s);
 }
 
 function splitAbsoluteBase(absNorm: string): { prefix: string; body: string } {
-  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(absNorm);
+  const clean = stripWinExtendedPrefix(absNorm);
+  const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(clean);
   if (driveMatch) return { prefix: `${driveMatch[1]!}/`, body: driveMatch[2]! };
-  if (absNorm.startsWith("~/")) return { prefix: "~/", body: absNorm.slice(2) };
-  return { prefix: "/", body: absNorm.slice(1) };
+  if (clean.startsWith("~/")) return { prefix: "~/", body: clean.slice(2) };
+  return { prefix: "/", body: clean.slice(1) };
 }
 
 /** 规范化绝对/主目录路径并拦截越出 `/`、`~/` 或盘符根的 `..` 逃逸。 */
 function normalizeAbsoluteFilePath(rawPath: string): string | null {
-  const norm = rawPath.replace(/\\/g, "/").trim();
+  const norm = stripWinExtendedPrefix(rawPath.replace(/\\/g, "/").trim());
   if (!isAbsoluteFilePath(norm)) return null;
   const { prefix, body } = splitAbsoluteBase(norm);
   const resolved = normalizeRelativePath(body ? body.split("/") : []);
@@ -235,7 +250,7 @@ function decodeLocalPath(text: string): string | null {
 
   const decodedPath = safeDecode(text);
   if (decodedPath === null) return null;
-  let normalized = decodedPath.replace(/\\/g, "/");
+  let normalized = stripWinExtendedPrefix(decodedPath.replace(/\\/g, "/"));
   // 在 safeDecode 之后剥离 file:// 产生的 Windows 盘符前导 `/`（兼容 file:///C%3A/a.ts）。
   if (isFileUrl && /^\/[a-zA-Z]:\//.test(normalized)) {
     normalized = normalized.slice(1);
@@ -355,10 +370,15 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   if (
     !href ||
     CONTROL_CHAR_RE.test(href) ||
+    BIDI_CHAR_RE.test(href) ||
     DANGEROUS_SCHEME_RE.test(href) ||
-    /^(?:\/\/|\\\\)/.test(href)
+    (/^(?:\/\/|\\\\)/.test(href) && !/^\\\\\?\\[a-zA-Z]:\\/.test(href))
   )
     return;
+
+  // 解码后复检危险协议与 BiDi 控制符，防止 javascript%3aalert(1) 落入本地文件分支。
+  const preDecoded = safeDecode(href);
+  if (preDecoded === null || DANGEROUS_SCHEME_RE.test(preDecoded.trim())) return;
 
   // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
   if (href.startsWith("#")) return;
@@ -411,8 +431,7 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
       if (
         /^[a-zA-Z]:\//.test(abs) &&
         /^[a-zA-Z]:\//.test(prefix) &&
-        abs[0]!.toLowerCase() === prefix[0]!.toLowerCase() &&
-        abs.slice(1).startsWith(prefix.slice(1))
+        abs.toLowerCase().startsWith(prefix.toLowerCase())
       ) {
         return abs.slice(prefix.length);
       }
