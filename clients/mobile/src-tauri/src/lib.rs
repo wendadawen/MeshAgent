@@ -117,12 +117,38 @@ fn spawn_network_wake_listener(
     cache_dir: &Path,
     pool: Arc<HubPool>,
 ) -> std::io::Result<tauri::async_runtime::JoinHandle<()>> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    std::fs::create_dir_all(cache_dir)?;
+    match std::fs::symlink_metadata(cache_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "缓存目录不能是符号链接或非目录",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(cache_dir)?;
+        }
+        Err(err) => return Err(err),
+    }
     let sock_path = cache_dir.join(NET_WAKE_SOCK_NAME);
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
+    // 必须使用 symlink_metadata 检测并清理旧文件或悬空软链，防止 bind() 跟随悬空软链落盘。
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "唤醒套接字路径已被目录占用",
+            ));
+        }
+        Ok(_) => {
+            std::fs::remove_file(&sock_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
@@ -364,7 +390,7 @@ mod tests {
             std::env::temp_dir().join(format!("mesh-mobile-wake-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
-        let task = spawn_network_wake_listener(&dir, pool).expect("绑定唤醒套接字");
+        let task = spawn_network_wake_listener(&dir, Arc::clone(&pool)).expect("绑定唤醒套接字");
         let sock_path = dir.join(NET_WAKE_SOCK_NAME);
         let meta = std::fs::metadata(&sock_path).expect("读取套接字权限");
         use std::os::unix::fs::PermissionsExt;
@@ -374,6 +400,32 @@ mod tests {
             .expect("连接唤醒套接字");
         drop(stream);
         task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 悬空符号链接必须被清理且绝不穿透创建目标套接字。
+        let dangling_target =
+            std::env::temp_dir().join(format!("mesh-mobile-wake-target-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dangling_target);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        std::os::unix::fs::symlink(&dangling_target, &sock_path).expect("创建悬空软链");
+        let task2 = spawn_network_wake_listener(&dir, Arc::clone(&pool)).expect("覆盖悬空软链");
+        assert!(!dangling_target.exists(), "不得跟随悬空软链创建目标文件");
+        assert!(
+            !std::fs::symlink_metadata(&sock_path)
+                .expect("读取新套接字元数据")
+                .file_type()
+                .is_symlink()
+        );
+        task2.abort();
+
+        // 符号链接缓存目录必须被拒绝。
+        let sym_dir =
+            std::env::temp_dir().join(format!("mesh-mobile-wake-symdir-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sym_dir);
+        std::os::unix::fs::symlink(&dir, &sym_dir).expect("创建目录软链");
+        assert!(spawn_network_wake_listener(&sym_dir, pool).is_err());
+        let _ = std::fs::remove_file(&sym_dir);
+        let _ = std::fs::remove_file(&dangling_target);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
