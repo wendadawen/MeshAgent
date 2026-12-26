@@ -4,7 +4,7 @@ import { Icon } from "../components/Icon";
 import { useSubmitLock } from "../components/asyncHooks";
 import { Button } from "../components/controls";
 import { errorText, reportError } from "../state/errors";
-import { setHubNetwork, startHub } from "../state/hubActions";
+import { setHubNetwork, startHub, switchHub } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
 import bannerStyles from "./Banner.module.css";
@@ -22,6 +22,7 @@ function ConnBannerBody() {
   const { localStopped, current } = useHubStatus();
   const switchLock = useSubmitLock(reportError);
   const startLock = useSubmitLock(reportError);
+  const retryLock = useSubmitLock(reportError);
 
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
   if (localStopped) {
@@ -50,12 +51,22 @@ function ConnBannerBody() {
         {switchLock.busy ? "切换中…" : "切回自动"}
       </Button>
     ) : null;
+  const retry =
+    current && current.networkMode === "auto" ? (
+      <Button
+        size="xs"
+        disabled={retryLock.busy}
+        onClick={() => retryLock.run(() => switchHub(current.hubId))}
+      >
+        {retryLock.busy ? "重连中…" : "重新连接"}
+      </Button>
+    ) : null;
   if (connection.state === "disconnected" && connection.reason) {
     return (
       <div className={`${bannerStyles.banner} ${bannerStyles.warn}`}>
         <Icon name="alert" size={13} />
         无法连接 {hubName}：{errorText(connection.reason)}
-        {reset}
+        {reset ?? retry}
       </div>
     );
   }

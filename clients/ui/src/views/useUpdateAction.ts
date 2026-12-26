@@ -33,15 +33,23 @@ export function classifyUpdateError(
   return "check";
 }
 
-/** 按阶段格式化错误提示文案（防循环提示保留原生全文）。 */
+/** 按阶段格式化错误提示文案（防循环提示保留原生全文，避免重复拼接同类失败前缀）。 */
 function formatUpdateError(
   update: Extract<UpdateState, { status: "error" }>,
   phase: UpdateErrorPhase,
 ): string {
-  if (phase === "not_applied") return update.message;
-  return phase === "download"
-    ? `下载更新失败：${update.message}`
-    : `检查更新失败：${update.message}`;
+  const msg = update.message.trim();
+  if (phase === "not_applied") return msg;
+  const prefix = phase === "download" ? "下载更新失败" : "检查更新失败";
+  if (
+    msg === prefix ||
+    msg.startsWith(`${prefix}：`) ||
+    msg.startsWith(`${prefix}:`) ||
+    (phase === "download" && /^下载(?:安装)?更新失败(?:[：:]|$)/.test(msg))
+  ) {
+    return msg;
+  }
+  return `${prefix}：${msg}`;
 }
 
 /** 手动检查更新（阶段仅在真正进入 checking 或写回新 error 时由 updater store 更新）。 */
@@ -104,7 +112,7 @@ export function useUpdateAction() {
     targetKey !== null && confirmFor === targetKey && activeCount > 0 && canConfirmInstall;
 
   const requestInstall = () => {
-    if (installing || !targetKey || !canConfirmInstall) return;
+    if (installing || checking || !targetKey || !canConfirmInstall) return;
     if (activeCount > 0) {
       setConfirmFor(targetKey);
       return;
@@ -114,13 +122,13 @@ export function useUpdateAction() {
   };
 
   const confirmInstall = () => {
-    if (installing || !canConfirmInstall) return;
+    if (installing || checking || !canConfirmInstall) return;
     setConfirmFor(null);
     void triggerInstallUpdate();
   };
 
   const cancelConfirm = () => {
-    if (installing) return;
+    if (installing || checking) return;
     setConfirmFor(null);
   };
 

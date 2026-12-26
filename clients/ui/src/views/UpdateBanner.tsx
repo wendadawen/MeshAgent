@@ -40,39 +40,51 @@ export function UpdateBanner() {
     return (
       <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
         <div className={styles.row}>
-          <Icon name="download" size={13} />
-          {isReady ? `v${update.version} 已就绪，重启即可生效` : `发现新版本 v${update.version}`}
-          {isLongNotes ? (
-            <Button size="xs" onClick={toggleNotes}>
-              {notesExpanded ? "收起说明" : "更新说明"}
-            </Button>
-          ) : null}
-          {confirming ? (
-            <>
-              <span className={styles.confirmNote}>{confirmNote}</span>
-              <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
-                {installing ? "准备中…" : "确认重启更新"}
+          <span className={styles.msg}>
+            <Icon name="download" size={13} />
+            <span>
+              {isReady
+                ? `v${update.version} 已就绪，重启即可生效`
+                : `发现新版本 v${update.version}`}
+            </span>
+          </span>
+          <span className={styles.acts}>
+            {isLongNotes ? (
+              <Button size="xs" onClick={toggleNotes}>
+                {notesExpanded ? "收起说明" : "更新说明"}
               </Button>
-              <Button size="xs" disabled={installing} onClick={cancelConfirm}>
-                取消
-              </Button>
-            </>
-          ) : (
-            <>
-              <Button size="xs" variant="primary" disabled={installing} onClick={requestInstall}>
-                {installing ? "准备中…" : primaryLabel}
-              </Button>
-              <Button
-                size="xs"
-                disabled={installing}
-                onClick={() => dismissUpdateBanner(update.version)}
-              >
-                稍后
-              </Button>
-            </>
-          )}
+            ) : null}
+            {confirming ? (
+              <>
+                <span className={styles.confirmNote}>{confirmNote}</span>
+                <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
+                  {installing ? "准备中…" : "确认重启更新"}
+                </Button>
+                <Button size="xs" disabled={installing} onClick={cancelConfirm}>
+                  取消
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button size="xs" variant="primary" disabled={installing} onClick={requestInstall}>
+                  {installing ? "准备中…" : primaryLabel}
+                </Button>
+                <Button
+                  size="xs"
+                  disabled={installing}
+                  onClick={() => dismissUpdateBanner(update.version)}
+                >
+                  稍后
+                </Button>
+              </>
+            )}
+          </span>
         </div>
-        {notesExpanded && notes ? <div className={styles.notes}>{notes}</div> : null}
+        {notesExpanded && notes ? (
+          <div className={styles.notesWrap}>
+            <div className={styles.notes}>{notes}</div>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -80,8 +92,12 @@ export function UpdateBanner() {
   if (update.status === "downloading") {
     return (
       <div className={`${styles.banner} ${styles.accent}`}>
-        <Icon name="spin" size={13} spin />
-        正在下载 v{update.version}（{update.percent}%）
+        <span className={styles.msg}>
+          <Icon name="spin" size={13} spin />
+          <span>
+            正在下载 v{update.version}（{update.percent}%）
+          </span>
+        </span>
       </div>
     );
   }
@@ -89,8 +105,10 @@ export function UpdateBanner() {
   if (update.status === "installing") {
     return (
       <div className={`${styles.banner} ${styles.accent}`}>
-        <Icon name="spin" size={13} spin />
-        正在准备安装 v{update.version}…
+        <span className={styles.msg}>
+          <Icon name="spin" size={13} spin />
+          <span>正在准备安装 v{update.version}…</span>
+        </span>
       </div>
     );
   }
@@ -98,47 +116,56 @@ export function UpdateBanner() {
   if (update.status === "error" && errorMessage && dismissed !== update.message) {
     return (
       <div className={`${styles.banner} ${styles.warn}`}>
-        <Icon name="alert" size={13} />
-        <span>{errorMessage}</span>
-        {confirming ? (
-          <>
-            <span className={styles.confirmNote}>{confirmNote}</span>
-            <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
-              {installing ? "准备中…" : "确认重启更新"}
-            </Button>
-            <Button size="xs" disabled={installing} onClick={cancelConfirm}>
-              取消
-            </Button>
-          </>
-        ) : (
-          <>
-            {canRetryInstall ? (
+        <span className={styles.msg}>
+          <Icon name="alert" size={13} />
+          <span>{errorMessage}</span>
+        </span>
+        <span className={styles.acts}>
+          {confirming ? (
+            <>
+              <span className={styles.confirmNote}>{confirmNote}</span>
               <Button
                 size="xs"
                 variant="primary"
                 disabled={installing || checking}
-                onClick={requestInstall}
+                onClick={confirmInstall}
               >
-                {installing ? "准备中…" : "重试更新"}
+                {installing ? "准备中…" : "确认重启更新"}
               </Button>
-            ) : (
+              <Button size="xs" disabled={installing || checking} onClick={cancelConfirm}>
+                取消
+              </Button>
+            </>
+          ) : (
+            <>
+              {canRetryInstall ? (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={installing || checking}
+                  onClick={requestInstall}
+                >
+                  {installing ? "准备中…" : "重试更新"}
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  disabled={installing || checking}
+                  onClick={() => void triggerCheckForUpdates()}
+                >
+                  {checking ? "检查中…" : errorPhase === "not_applied" ? "重新检查" : "重试"}
+                </Button>
+              )}
               <Button
                 size="xs"
                 disabled={installing || checking}
-                onClick={() => void triggerCheckForUpdates()}
+                onClick={() => dismissUpdateBanner(update.message)}
               >
-                {checking ? "检查中…" : errorPhase === "not_applied" ? "重新检查" : "重试"}
+                稍后
               </Button>
-            )}
-            <Button
-              size="xs"
-              disabled={installing}
-              onClick={() => dismissUpdateBanner(update.message)}
-            >
-              稍后
-            </Button>
-          </>
-        )}
+            </>
+          )}
+        </span>
       </div>
     );
   }
@@ -146,11 +173,23 @@ export function UpdateBanner() {
   if (localOutdated) {
     return (
       <div className={`${styles.banner} ${styles.accent}`}>
-        <Icon name="restore" size={13} />
-        本机 Hub 仍在运行旧版 v{localOutdated.serverVersion}（当前应用 v{localOutdated.appVersion}）
-        <Button size="xs" variant="primary" disabled={busy} onClick={() => void upgradeLocalHub()}>
-          {busy ? "重启中…" : "重启换新"}
-        </Button>
+        <span className={styles.msg}>
+          <Icon name="restore" size={13} />
+          <span>
+            本机 Hub 仍在运行旧版 v{localOutdated.serverVersion}（当前应用 v
+            {localOutdated.appVersion}）
+          </span>
+        </span>
+        <span className={styles.acts}>
+          <Button
+            size="xs"
+            variant="primary"
+            disabled={busy}
+            onClick={() => void upgradeLocalHub()}
+          >
+            {busy ? "重启中…" : "重启换新"}
+          </Button>
+        </span>
       </div>
     );
   }

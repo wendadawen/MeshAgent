@@ -34,14 +34,44 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px 8px;
+  width: 100%;
+}
+
+.msg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.4;
+}
+
+.msg > svg {
+  flex: none;
+}
+
+.acts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+}
+
+.notesWrap {
+  position: relative;
+  width: 100%;
+  max-width: var(--read-w);
 }
 
 .notes {
   width: 100%;
-  max-width: var(--read-w);
-  max-height: 160px;
-  padding: 6px 10px;
+  max-height: min(144px, 24dvh);
+  padding: 6px 10px 18px;
   overflow: auto;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-sm);
@@ -52,10 +82,40 @@
   text-align: left;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  scroll-padding-bottom: 18px;
   user-select: text;
+}
+
+.notesWrap::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  left: 1px;
+  height: 18px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: linear-gradient(to bottom, transparent, var(--color-surface));
+  pointer-events: none;
 }
 
 .confirmNote {
   color: var(--color-warn-fg);
   font-weight: 500;
+}
+
+@media (max-width: 959px) {
+  .banner {
+    gap: 6px 8px;
+    padding: 6px 12px;
+  }
+
+  .msg {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    text-align: left;
+  }
+
+  .notes {
+    max-height: min(128px, 20dvh);
+  }
 }
