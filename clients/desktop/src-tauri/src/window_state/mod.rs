@@ -182,6 +182,7 @@ struct StateInner {
     latest: Option<WindowBounds>,
     maximized: bool,
     dirty: bool,
+    revision: u64,
     maximize_grace_until: Option<Instant>,
 }
 
@@ -397,6 +398,7 @@ impl WindowStateManager {
                 guard.latest = Some(next_bounds);
             }
             guard.dirty = true;
+            guard.revision = guard.revision.wrapping_add(1);
             true
         };
         if changed {
@@ -415,20 +417,31 @@ impl WindowStateManager {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(bounds) = self.take_dirty()
-            && let Err(err) = save_window_state_atomic(&self.path, &bounds)
-        {
-            tracing::warn!("{err_label}: {err}");
+        let Some((revision, bounds)) = self.snapshot_dirty() else {
+            return;
+        };
+        match save_window_state_atomic(&self.path, &bounds) {
+            Ok(()) => self.clear_dirty_if_revision(revision),
+            // 写盘失败时保留 dirty 标记，确保后续防抖或退出刷盘仍会重试保存最新几何。
+            Err(err) => tracing::warn!("{err_label}: {err}"),
         }
     }
 
-    fn take_dirty(&self) -> Option<WindowBounds> {
-        let mut guard = self.inner.lock().ok()?;
-        if !guard.dirty {
-            return None;
+    fn snapshot_dirty(&self) -> Option<(u64, WindowBounds)> {
+        let guard = self.inner.lock().ok()?;
+        guard
+            .dirty
+            .then_some(guard.latest)
+            .flatten()
+            .map(|bounds| (guard.revision, bounds))
+    }
+
+    fn clear_dirty_if_revision(&self, revision: u64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.revision == revision
+        {
+            guard.dirty = false;
         }
-        guard.dirty = false;
-        guard.latest
     }
 }
 
@@ -517,6 +530,54 @@ mod tests {
 
         std::fs::write(&path, "{not valid json")?;
         assert_eq!(load_window_state(&path, CoordSpace::Logical), None);
+        Ok(())
+    }
+
+    #[test]
+    fn persist_dirty_keeps_dirty_flag_after_io_error_and_respects_newer_revision()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // 将目标路径占位为目录，制造确定性写盘失败。
+        let blocking_dir = dir.path().join(WINDOW_STATE_FILE);
+        std::fs::create_dir_all(&blocking_dir)?;
+        let mgr = WindowStateManager::in_app_dir(dir.path());
+        let first = WindowBounds {
+            x: 10,
+            y: 20,
+            width: 1000,
+            height: 700,
+            maximized: false,
+            space: CoordSpace::Logical,
+        };
+        if let Ok(mut guard) = mgr.inner.lock() {
+            guard.latest = Some(first);
+            guard.dirty = true;
+            guard.revision = 1;
+        }
+        mgr.persist_dirty("测试写盘失败");
+        assert!(
+            mgr.snapshot_dirty().is_some(),
+            "瞬时 I/O 报错后不得清除 dirty 标记"
+        );
+
+        // 移除阻塞目录后重试应成功落盘并清空 dirty。
+        std::fs::remove_dir(&blocking_dir)?;
+        mgr.flush_now();
+        assert!(mgr.snapshot_dirty().is_none());
+        assert_eq!(
+            load_window_state(&blocking_dir, CoordSpace::Logical),
+            Some(first)
+        );
+
+        // 若旧 revision 写入成功时已有新 revision 到达，必须保持 dirty=true。
+        if let Ok(mut guard) = mgr.inner.lock() {
+            guard.dirty = true;
+            guard.revision = 2;
+        }
+        mgr.clear_dirty_if_revision(1);
+        assert!(mgr.snapshot_dirty().is_some());
+        mgr.clear_dirty_if_revision(2);
+        assert!(mgr.snapshot_dirty().is_none());
         Ok(())
     }
 }

@@ -241,7 +241,11 @@ pub fn resolve_window_bounds(
     frame: FrameInsets,
     space: CoordSpace,
 ) -> Option<WindowBounds> {
-    let fallback = primary.or_else(|| monitors.first().copied())?;
+    // 过滤 0×0 退化显示器，避免休眠/唤醒瞬态选出无效主屏产出 1×1 不可见窗口。
+    let is_valid_area = |area: &WorkArea| area.width > 0 && area.height > 0;
+    let fallback = primary
+        .filter(is_valid_area)
+        .or_else(|| monitors.iter().copied().find(is_valid_area))?;
     let Some(saved) = saved.filter(|b| b.width > 0 && b.height > 0 && b.space == space) else {
         let scale = fallback.threshold_scale(space);
         return Some(fit_in_area(
@@ -469,6 +473,35 @@ mod tests {
                 c,
                 FrameInsets::default(),
                 CoordSpace::Logical
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn skips_degenerate_zero_size_primary_monitor() {
+        let zero = area(0, 0, 0, 0, 1.0);
+        let secondary = area(0, 0, 1920, 1080, 1.0);
+        let c = BoundsConstraints::default();
+        let resolved = resolve_window_bounds(
+            None,
+            &[zero, secondary],
+            Some(zero),
+            c,
+            FrameInsets::default(),
+            CoordSpace::Physical,
+        )
+        .expect("应跳过 0×0 主屏并回落至有效副屏");
+        assert_eq!(resolved.width, FALLBACK_DEFAULT_WIDTH);
+        assert_eq!(resolved.height, FALLBACK_DEFAULT_HEIGHT);
+        assert_eq!(
+            resolve_window_bounds(
+                None,
+                &[zero],
+                Some(zero),
+                c,
+                FrameInsets::default(),
+                CoordSpace::Physical
             ),
             None
         );

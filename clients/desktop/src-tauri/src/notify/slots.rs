@@ -241,12 +241,34 @@ impl NotificationSlots {
                 return idx;
             }
         }
-        if let Some(idx) = self.entries.iter().position(|slot| slot.active.is_none()) {
+        // 优先分配不处于点击宽限期的空闲槽位，避免抢占并抹除 recent_informational 跳转映射。
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .enumerate()
+            .position(|(idx, slot)| slot.active.is_none() && !self.has_recent_grace(idx))
+        {
             return idx;
         }
         if self.entries.len() < MAX_ACTIVE_NOTIFICATIONS {
             self.entries.push(Slot::default());
             return self.entries.len() - 1;
+        }
+        // 所有槽位都已创建且均有宽限记录时，淘汰宽限期最早到期（最旧）的空闲槽位。
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.active.is_none())
+            .min_by_key(|(idx, _)| {
+                self.recent_informational
+                    .iter()
+                    .find(|item| item.index == *idx)
+                    .map(|item| item.dismissed_at)
+            })
+            .map(|(idx, _)| idx)
+        {
+            return idx;
         }
         // 优先淘汰最旧的普通完成/失败通知；全为决策通知时避免淘汰同会话待决项。
         self.oldest_slot(Entry::is_informational)
@@ -257,6 +279,12 @@ impl NotificationSlots {
             })
             .or_else(|| self.oldest_slot(|_| true))
             .unwrap_or(0)
+    }
+
+    fn has_recent_grace(&self, index: usize) -> bool {
+        self.recent_informational
+            .iter()
+            .any(|item| item.index == index)
     }
 
     fn find_slot(&self, mut pred: impl FnMut(&Entry) -> bool) -> Option<usize> {
@@ -380,6 +408,7 @@ impl NotificationSlots {
         &mut self,
         hub_id: &str,
         session_id: Option<&str>,
+        kind: NotifyTargetKind,
         request_id: &str,
     ) -> Vec<i32> {
         let clean = request_id.trim();
@@ -389,12 +418,9 @@ impl NotificationSlots {
         self.take_matching(|entry| {
             entry.target.as_ref().is_some_and(|t| {
                 t.hub_id == hub_id
-                    && matches!(
-                        t.kind,
-                        NotifyTargetKind::Approval | NotifyTargetKind::Question
-                    )
+                    && t.kind == kind
                     && t.request_id.as_deref() == Some(clean)
-                    && session_id.is_none_or(|sid| t.session_id.as_deref() == Some(sid))
+                    && t.session_id.as_deref() == session_id
             })
         })
     }
@@ -439,10 +465,20 @@ impl NotificationSlots {
             let sid = effective_session_id(env.session_id.as_deref(), &env.event);
             match &env.event {
                 Event::ApprovalResolved { approval_id, .. } => {
-                    dismissed.extend(self.dismiss_request(hub_id, sid, approval_id));
+                    dismissed.extend(self.dismiss_request(
+                        hub_id,
+                        sid,
+                        NotifyTargetKind::Approval,
+                        approval_id,
+                    ));
                 }
                 Event::QuestionResolved { question_id, .. } => {
-                    dismissed.extend(self.dismiss_request(hub_id, sid, question_id));
+                    dismissed.extend(self.dismiss_request(
+                        hub_id,
+                        sid,
+                        NotifyTargetKind::Question,
+                        question_id,
+                    ));
                 }
                 Event::SessionUpdated { session } if session.archived => {
                     dismissed.extend(self.dismiss_session(hub_id, &session.id));

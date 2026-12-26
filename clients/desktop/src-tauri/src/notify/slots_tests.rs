@@ -403,3 +403,108 @@ fn plugin_slot_guards_clear_generation_remove_by_id_complete_by_key_and_session_
     let _ = slots.clear_hub("h2");
     assert_eq!(slots.clear_generation(), before.wrapping_add(1));
 }
+
+#[test]
+fn resolved_events_distinguish_kind_and_do_not_cross_dismiss_without_session_id() {
+    let mut slots = NotificationSlots::default();
+    let (ap, _) = slots.allocate(Some(&target(
+        "h1",
+        "s1",
+        NotifyTargetKind::Approval,
+        Some("same-id"),
+    )));
+    let (q, _) = slots.allocate(Some(&target(
+        "h1",
+        "s2",
+        NotifyTargetKind::Question,
+        Some("same-id"),
+    )));
+    // session_id=None 不得跨会话误撤回任何会话级通知。
+    let no_sid = EventEnvelope {
+        seq: 1,
+        ts: 0,
+        session_id: None,
+        event: Event::ApprovalResolved {
+            approval_id: "same-id".into(),
+            decision: mesh_protocol::ApprovalDecision::Allow,
+        },
+    };
+    assert!(slots.handle_events("h1", &[no_sid]).is_empty());
+    assert!(slots.is_allocation_active(&ap));
+    assert!(slots.is_allocation_active(&q));
+
+    // kind 不匹配时，即使同会话同 request_id 也不得互相误撤回。
+    let q_wrong_kind = EventEnvelope {
+        seq: 2,
+        ts: 0,
+        session_id: Some("s1".into()),
+        event: Event::QuestionResolved {
+            question_id: "same-id".into(),
+            answer: "ok".into(),
+            resolved_by: mesh_protocol::DecisionActor::default(),
+        },
+    };
+    assert!(slots.handle_events("h1", &[q_wrong_kind]).is_empty());
+    assert!(slots.is_allocation_active(&ap));
+    assert!(slots.is_allocation_active(&q));
+
+    let ap_wrong_kind = EventEnvelope {
+        seq: 3,
+        ts: 0,
+        session_id: Some("s2".into()),
+        event: Event::ApprovalResolved {
+            approval_id: "same-id".into(),
+            decision: mesh_protocol::ApprovalDecision::Allow,
+        },
+    };
+    assert!(slots.handle_events("h1", &[ap_wrong_kind]).is_empty());
+    assert!(slots.is_allocation_active(&ap));
+    assert!(slots.is_allocation_active(&q));
+
+    // 仅会话与类型同时匹配时才精确撤回对应通知。
+    let ap_resolved = EventEnvelope {
+        seq: 4,
+        ts: 0,
+        session_id: Some("s1".into()),
+        event: Event::ApprovalResolved {
+            approval_id: "same-id".into(),
+            decision: mesh_protocol::ApprovalDecision::Allow,
+        },
+    };
+    assert_eq!(
+        slots.handle_events("h1", &[ap_resolved]),
+        vec![ap.plugin_id()]
+    );
+    assert!(slots.is_allocation_active(&q));
+
+    let q_resolved = EventEnvelope {
+        seq: 5,
+        ts: 0,
+        session_id: Some("s2".into()),
+        event: Event::QuestionResolved {
+            question_id: "same-id".into(),
+            answer: "ok".into(),
+            resolved_by: mesh_protocol::DecisionActor::default(),
+        },
+    };
+    assert_eq!(
+        slots.handle_events("h1", &[q_resolved]),
+        vec![q.plugin_id()]
+    );
+}
+
+#[test]
+fn allocate_prefers_free_slots_over_recent_informational_grace_slot() {
+    let mut slots = NotificationSlots::default();
+    let (grace_alloc, _) = slots.allocate(Some(&target("h1", "s1", NotifyTargetKind::Done, None)));
+    assert_eq!(grace_alloc.index, 0);
+    let _ = slots.dismiss_informational();
+
+    // 仍有 4 个空闲槽位时，新通知不得抢占处于点击宽限期的槽位 0。
+    let (next_alloc, _) = slots.allocate(Some(&target("h1", "s2", NotifyTargetKind::Done, None)));
+    assert_ne!(next_alloc.index, grace_alloc.index);
+    assert!(
+        slots.complete(&grace_alloc),
+        "槽位 0 的点击宽限记录必须保留"
+    );
+}

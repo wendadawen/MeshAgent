@@ -202,7 +202,7 @@ pub async fn mesh_open_external(url: String) -> CommandResult<()> {
     let safe_url = parsed.as_str();
     #[cfg(target_os = "macos")]
     let cmd = {
-        let mut c = tokio::process::Command::new("open");
+        let mut c = tokio::process::Command::new("/usr/bin/open");
         c.arg(safe_url);
         c
     };
@@ -254,7 +254,7 @@ pub async fn mesh_open_local_path(
     #[cfg(target_os = "macos")]
     let cmd = {
         let _ = canon_root;
-        let mut c = tokio::process::Command::new("open");
+        let mut c = tokio::process::Command::new("/usr/bin/open");
         if should_reveal_in_finder(&canon_target, is_file) {
             c.arg("-R");
         }
