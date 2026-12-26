@@ -6,8 +6,9 @@ use mesh_protocol::{ErrorCode, Event, QuestionRequest, Reply};
 
 use crate::traits::ConnectionVia;
 
+use super::dismiss::approval_body;
+use super::sanitize::{MAX_BODY_CHARS, sanitize_notice_text};
 use super::session_cache::{BoundedKeyMap, BoundedKeySet, SessionCache};
-use super::target::SentTargetRing;
 use super::{NotificationPayload, NotifyPrefs, NotifyTarget, NotifyTargetKind};
 
 pub(super) const MAX_DEDUP_KEYS: usize = 512;
@@ -35,7 +36,6 @@ pub(super) fn is_key_live(
     request_id: &str,
 ) -> bool {
     live_keys.contains(&request_key(session_id, request_id))
-        || (session_id.is_none() && live_keys.iter().any(|(_, id)| id == request_id))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +53,8 @@ pub(super) struct HubNotifyState {
     pub(super) catchup_until: Option<u64>,
     /// 补齐窗口内仍处于挂起态的真人审批/提问（保留真实类型、序号与是否异步）。
     pub(super) catchup_pending: VecDeque<(RequestKey, PendingCatchup)>,
+    /// `StreamResync` 期间暂存的旧补齐请求备份，仅在后续 `ListPending` 失败/超时时回退结算。
+    pub(super) resync_backup_pending: VecDeque<(RequestKey, PendingCatchup)>,
     /// 补齐窗口内见到过的异步提问键，用于子会话异步提问上报给人时保留异步属性。
     pub(super) catchup_deferred: VecDeque<RequestKey>,
     /// 已处理或已提醒的轮次键 `(session_id, turn_id)`，防止同轮次重复弹出。
@@ -62,11 +64,17 @@ pub(super) struct HubNotifyState {
     pub(super) notified_requests: BoundedKeyMap<RequestKey, u64>,
     /// 已收到解决事件的审批/提问键 `(session_id, request_id)`，防止已解决请求滞后或重放再弹窗。
     pub(super) resolved_requests: BoundedKeySet<RequestKey>,
-    /// 最近一次 `ListPending` 快照对账的权威水位，保护高水位通知不被补齐期旧宽泛事件反杀。
+    /// 最近一次 `ListPending` 快照对账的权威水位，保护高水位状态与已证实存活的决策卡。
     pub(super) reconciled_seq: u64,
+    /// `ListPending` 已证实存活的请求键与其对账水位（仅用于精确豁免低序号宽泛撤回）。
+    pub(super) verified_live_requests: BoundedKeyMap<RequestKey, u64>,
     /// 当前未决的异步提问键 `(session_id, question_id) -> 观测序号`，
-    /// 用于抑制紧随其后的 `Done` 通知覆写提问提醒，并在异步对账时保留快照后新到的实时提问。
+    /// 用于重连待决对账及抑制紧随其后的首个 `Done` 通知。
     pub(super) active_deferred_questions: BoundedKeyMap<RequestKey, u64>,
+    /// 已经抑制过一次正常 `Done` 通知的异步提问键，避免单条未闭合异步提问永久静音后续回合。
+    pub(super) done_suppressed_deferred: BoundedKeySet<RequestKey>,
+    /// 子会话尚未上报但标记 `deferred=true` 的隐藏异步提问键，供 `RequestEscalated` 恢复属性。
+    pub(super) hidden_deferred_questions: BoundedKeySet<RequestKey>,
     /// 最近一次在线连接使用的链路类型与传输代际，用于识别在线态 Relay↔LAN 无感热切链。
     pub(super) last_via: Option<ConnectionVia>,
     pub(super) last_conn_gen: u64,
@@ -198,10 +206,21 @@ impl HubNotifyState {
             *self = Self::default();
         } else {
             self.sessions.reset_volatile_state();
+            // 保留旧补齐待决项到独立备份槽，仅在后续 ListPending 失败/超时时回退投递。
+            let carried = std::mem::take(&mut self.catchup_pending);
+            for (key, item) in carried {
+                if self.resync_backup_pending.iter().any(|(k, _)| k == &key) {
+                    continue;
+                }
+                if self.resync_backup_pending.len() >= MAX_DEDUP_KEYS {
+                    self.resync_backup_pending.pop_front();
+                }
+                self.resync_backup_pending.push_back((key, item));
+            }
         }
         self.last_seen_seq = latest_seq;
         self.catchup_until = None;
-        self.clear_catchup_pending();
+        self.catchup_deferred.clear();
         reset
     }
 
@@ -219,10 +238,34 @@ impl HubNotifyState {
     pub(super) fn is_request_resolved(&self, session_id: Option<&str>, request_id: &str) -> bool {
         let clean = request_id.trim();
         !clean.is_empty()
-            && (self
+            && self
                 .resolved_requests
                 .contains(&request_key(session_id, clean))
-                || self.resolved_requests.contains(&request_key(None, clean)))
+    }
+
+    pub(super) fn verified_seq_for(&self, session_id: Option<&str>, request_id: &str) -> u64 {
+        let clean = request_id.trim();
+        if clean.is_empty() {
+            return 0;
+        }
+        self.verified_live_requests
+            .get(&request_key(session_id, clean))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn max_verified_seq<'a>(&self, keys: impl Iterator<Item = &'a RequestKey>) -> u64 {
+        keys.filter_map(|k| self.verified_live_requests.get(k).copied())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn is_deferred_question(&self, session_id: Option<&str>, request_id: &str) -> bool {
+        let clean = request_id.trim();
+        !clean.is_empty()
+            && self
+                .active_deferred_questions
+                .contains_key(&request_key(session_id, clean))
     }
 
     pub(super) fn is_request_notified(&self, session_id: Option<&str>, request_id: &str) -> bool {
@@ -241,13 +284,14 @@ impl HubNotifyState {
         request_id: &str,
     ) -> bool {
         let clean = request_id.trim();
-        if self.is_request_resolved(session_id, clean)
-            || (!clean.is_empty()
-                && !self.notified_requests.insert_new(
-                    request_key(session_id, clean),
-                    seq,
-                    MAX_DEDUP_KEYS,
-                ))
+        if clean.is_empty()
+            || self.sessions.archived(session_id)
+            || self.is_request_resolved(session_id, clean)
+            || !self.notified_requests.insert_new(
+                request_key(session_id, clean),
+                seq,
+                MAX_DEDUP_KEYS,
+            )
         {
             return false;
         }
@@ -259,19 +303,25 @@ impl HubNotifyState {
         if clean.is_empty() {
             return;
         }
+        let target_key = request_key(session_id, clean);
         self.resolved_requests
-            .insert(request_key(session_id, clean), MAX_DEDUP_KEYS);
-        let keep = |(sid, id): &RequestKey| {
-            id != clean || (session_id.is_some() && sid.as_deref() != session_id)
-        };
+            .insert(target_key.clone(), MAX_DEDUP_KEYS);
+        let keep = |k: &RequestKey| k != &target_key;
         self.catchup_pending.retain(|(k, _)| keep(k));
+        self.resync_backup_pending.retain(|(k, _)| keep(k));
         self.catchup_deferred.retain(keep);
         self.active_deferred_questions.retain(|k, _| keep(k));
+        self.done_suppressed_deferred.retain(keep);
+        self.hidden_deferred_questions.retain(keep);
+        self.verified_live_requests.retain(|k, _| keep(k));
     }
 
     fn track_deferred_question(&mut self, seq: u64, session_id: Option<&str>, raw_id: &str) {
         let clean = raw_id.trim();
-        if !clean.is_empty() && !self.is_request_resolved(session_id, clean) {
+        if !clean.is_empty()
+            && !self.sessions.archived(session_id)
+            && !self.is_request_resolved(session_id, clean)
+        {
             self.active_deferred_questions.upsert_max(
                 request_key(session_id, clean),
                 seq,
@@ -284,6 +334,11 @@ impl HubNotifyState {
     pub(super) fn drop_session_deferred(&mut self, target: &str, up_to_seq: u64) {
         self.active_deferred_questions
             .retain(|(sid, _), &seen_seq| sid.as_deref() != Some(target) || seen_seq > up_to_seq);
+        self.hidden_deferred_questions
+            .retain(|(sid, _)| sid.as_deref() != Some(target));
+        self.done_suppressed_deferred.retain(|k| {
+            k.0.as_deref() != Some(target) || self.active_deferred_questions.contains_key(k)
+        });
     }
 
     pub(super) fn record_session_deferred(
@@ -302,19 +357,38 @@ impl HubNotifyState {
                 existing_sid.as_deref() != Some(sid) || seen_seq > seq
             });
         for q in questions.iter().filter(|q| q.deferred) {
-            self.track_deferred_question(seq, Some(sid), &q.id);
+            if q.awaiting_parent {
+                let clean = q.id.trim();
+                if !clean.is_empty() {
+                    self.hidden_deferred_questions
+                        .insert(request_key(Some(sid), clean), MAX_DEDUP_KEYS);
+                }
+            } else {
+                self.track_deferred_question(seq, Some(sid), &q.id);
+            }
         }
     }
 
-    fn has_active_deferred_question(&self, session_id: Option<&str>) -> bool {
-        session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|sid| {
-                self.active_deferred_questions
-                    .iter()
-                    .any(|((existing_sid, _), _)| existing_sid.as_deref() == Some(sid))
-            })
+    /// 消费单次异步提问抑制权：每条未闭合异步提问最多抑制一次紧随其后的正常 `Done`，
+    /// 防止单条挂起异步提问永久静音后续所有回合。
+    fn consume_deferred_done_suppression(&mut self, session_id: Option<&str>) -> bool {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let to_mark: Vec<RequestKey> = self
+            .active_deferred_questions
+            .iter()
+            .filter(|((existing_sid, _), _)| existing_sid.as_deref() == Some(sid))
+            .map(|(k, _)| k.clone())
+            .filter(|k| !self.done_suppressed_deferred.contains(k))
+            .collect();
+        if to_mark.is_empty() {
+            return false;
+        }
+        for key in to_mark {
+            self.done_suppressed_deferred.insert(key, MAX_DEDUP_KEYS);
+        }
+        true
     }
 
     pub(super) fn is_pending_eligible(
@@ -347,16 +421,37 @@ impl HubNotifyState {
             ),
             Event::TurnStarted { turn_id, kind } => {
                 self.sessions
-                    .record_turn_started(session_id, turn_id, *kind);
+                    .record_turn_started(session_id, turn_id, *kind, Some(seq));
             }
             Event::CollabTurnUpdated { turn } => {
-                self.sessions.record_collab_turn(turn);
+                self.sessions.record_collab_turn(turn, Some(seq));
             }
             Event::ApprovalResolved { approval_id, .. } => {
                 self.mark_request_resolved(session_id, approval_id);
             }
             Event::QuestionRequested { request } if request.deferred => {
-                self.track_deferred_question(seq, session_id, &request.id);
+                if seq > self.reconciled_seq && !self.sessions.archived(session_id) {
+                    if request.awaiting_parent {
+                        let clean = request.id.trim();
+                        if !clean.is_empty() {
+                            self.hidden_deferred_questions
+                                .insert(request_key(session_id, clean), MAX_DEDUP_KEYS);
+                        }
+                    } else {
+                        self.track_deferred_question(seq, session_id, &request.id);
+                    }
+                }
+            }
+            Event::RequestEscalated { request_id } => {
+                let clean = request_id.trim();
+                let key = request_key(session_id, clean);
+                if seq > self.reconciled_seq
+                    && !self.sessions.archived(session_id)
+                    && self.hidden_deferred_questions.contains(&key)
+                {
+                    self.hidden_deferred_questions.retain(|k| k != &key);
+                    self.track_deferred_question(seq, session_id, clean);
+                }
             }
             Event::QuestionResolved { question_id, .. } => {
                 self.mark_request_resolved(session_id, question_id);
@@ -383,7 +478,7 @@ impl HubNotifyState {
     ) -> NotificationPayload {
         NotificationPayload {
             title: self.sessions.title_for(session_id),
-            body,
+            body: sanitize_notice_text(&body, MAX_BODY_CHARS),
             target: NotifyTarget::new(hub_id, session_id, kind, turn_id, request_id),
         }
     }
@@ -396,6 +491,9 @@ impl HubNotifyState {
         session_id: Option<&str>,
         event: &Event,
     ) -> Option<NotificationPayload> {
+        if self.sessions.archived(session_id) {
+            return None;
+        }
         match event {
             Event::TurnFinished {
                 turn_id,
@@ -423,7 +521,7 @@ impl HubNotifyState {
                         || self
                             .sessions
                             .has_pending_followup(session_id, finished_turn)
-                        || self.has_active_deferred_question(session_id)
+                        || self.consume_deferred_done_suppression(session_id)
                     {
                         return None;
                     }
@@ -486,67 +584,4 @@ impl HubNotifyState {
             _ => None,
         }
     }
-}
-
-pub(super) fn approval_body(tool_name: &str) -> String {
-    if tool_name.is_empty() {
-        "等待审批".to_owned()
-    } else {
-        format!("等待审批：{tool_name}")
-    }
-}
-
-pub(super) fn dismissals_in_ring(
-    ring: &mut SentTargetRing,
-    hub_id: &str,
-    sid: Option<&str>,
-    event: &Event,
-    allow_broad_dismiss: bool,
-) -> Vec<i32> {
-    match event {
-        Event::ApprovalResolved { approval_id, .. } => {
-            ring.dismiss_request(hub_id, sid, approval_id)
-        }
-        Event::QuestionResolved { question_id, .. } => {
-            ring.dismiss_request(hub_id, sid, question_id)
-        }
-        Event::SessionUpdated { session } if allow_broad_dismiss && session.archived => {
-            ring.dismiss_session(hub_id, session.id.trim())
-        }
-        Event::SessionUpdated { session } if allow_broad_dismiss && !session.unread => {
-            ring.dismiss_session_informational(hub_id, session.id.trim())
-        }
-        Event::TurnFinished {
-            ok, interrupted, ..
-        } if allow_broad_dismiss => sid
-            .map(|session_id| {
-                ring.dismiss_session_decisions(hub_id, session_id, !*ok || *interrupted)
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
-pub(super) fn effective_session_id<'a>(
-    envelope_sid: Option<&'a str>,
-    event: &'a Event,
-) -> Option<&'a str> {
-    envelope_sid
-        .map(str::trim)
-        .filter(|sid| !sid.is_empty())
-        .or_else(|| match event {
-            Event::ApprovalRequested { request } => {
-                let sid = request.session_id.trim();
-                (!sid.is_empty()).then_some(sid)
-            }
-            Event::QuestionRequested { request } => {
-                let sid = request.session_id.trim();
-                (!sid.is_empty()).then_some(sid)
-            }
-            Event::SessionUpdated { session } => {
-                let sid = session.id.trim();
-                (!sid.is_empty()).then_some(sid)
-            }
-            _ => None,
-        })
 }

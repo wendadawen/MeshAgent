@@ -108,7 +108,7 @@ async fn deliver_notice<F, Fut>(
     engine: &NotifyEngine,
     deliver: &mut F,
     hub_id: &str,
-    notice: BuiltNotice,
+    mut notice: BuiltNotice,
     context: &'static str,
 ) where
     F: FnMut(NotificationPayload, &'static str) -> Fut + Send,
@@ -119,10 +119,15 @@ async fn deliver_notice<F, Fut>(
             let Some(kind) = notice.payload.target.as_ref().map(|t| t.kind) else {
                 return;
             };
-            let Some(scope) = engine.scope_summary_keys(hub_id, kind, keys) else {
+            let Some((scope, total, merged_kind)) = engine.scope_summary_keys(hub_id, kind, keys)
+            else {
                 // 汇总关联请求已全部解决或归档，跳过展示与汇总槽登记。
                 return;
             };
+            notice.payload.body = format!("有 {total} 条待处理的审批或提问");
+            if let Some(target) = notice.payload.target.as_mut() {
+                target.kind = merged_kind;
+            }
             Some(scope)
         }
         None => None,
@@ -489,10 +494,14 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                 }
             }
             HubEvent::Envelope { hub_id, envelope } => {
-                if !event_current(&owner, &hub_id, slot_gen, false) {
+                if envelope.seq == 0 || !event_current(&owner, &hub_id, slot_gen, false) {
                     continue;
                 }
-                let (notices, stale_ids) = engine.process_envelope_notices(&hub_id, &envelope);
+                let (notices, stale_ids, applied) =
+                    engine.process_envelope_notices_inner(&hub_id, &envelope);
+                if !applied {
+                    continue;
+                }
                 sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                 if !stale_ids.is_empty() {
                     dismiss(stale_ids).await;

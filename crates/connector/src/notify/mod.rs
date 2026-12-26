@@ -6,7 +6,10 @@
 //! - 按 Hub 隔离的实时事件通知决策、协作/排队降噪、补齐窗口汇总与有界去重（[`NotifyEngine`]）。
 
 mod consumer;
+mod dismiss;
 mod reconcile;
+mod ring;
+mod sanitize;
 mod session_cache;
 mod state;
 mod target;
@@ -14,15 +17,14 @@ mod target;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mesh_protocol::{ApprovalRequest, Event, EventEnvelope, QuestionRequest, Reply};
+use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
 
 use crate::traits::ConnectionVia;
 
-use self::state::{
-    ConnectedTransition, HubNotifyState, RequestKey, dismissals_in_ring, effective_session_id,
-};
-use self::target::SentTargetRing;
+use self::dismiss::process_envelope_in_state;
+use self::ring::SentTargetRing;
+use self::state::{ConnectedTransition, HubNotifyState, RequestKey};
 
 pub use self::consumer::run_notify_consumer;
 #[cfg(test)]
@@ -259,26 +261,40 @@ impl NotifyEngine {
         self.relay.stash_failed_emit(target);
     }
 
-    /// 为当次 `hub_summary` 投递绑定关联请求键；过滤已解决/归档项后为空则返回 `None` 跳过展示。
+    /// 为当次 `hub_summary` 投递绑定关联请求键，并返回与现有汇总槽合并后的真实数量与类型。
+    /// 过滤已解决/归档项后为空则返回 `None` 跳过展示。
     fn scope_summary_keys(
         &self,
         hub_id: &str,
         kind: NotifyTargetKind,
         mut summary_keys: HashMap<RequestKey, bool>,
-    ) -> Option<SummaryScope<'_>> {
+    ) -> Option<(SummaryScope<'_>, usize, NotifyTargetKind)> {
         let hubs = lock_unpoisoned(&self.hubs);
-        if let Some(state) = hubs.get(hub_id) {
+        let state_ref = hubs.get(hub_id);
+        if let Some(state) = state_ref {
             summary_keys.retain(|(sid, id), _| {
                 !state.sessions.archived(sid.as_deref())
                     && !state.is_request_resolved(sid.as_deref(), id)
             });
         }
-        drop(hubs);
         if summary_keys.is_empty() {
             return None;
         }
-        *lock_unpoisoned(&self.inflight_summary) = Some((hub_id.to_owned(), kind, summary_keys));
-        Some(SummaryScope { engine: self })
+        let (total, merged_kind) = lock_unpoisoned(&self.sent_targets).preview_summary_merge(
+            hub_id,
+            &summary_keys,
+            |(sid, id)| {
+                state_ref.is_none_or(|state| {
+                    !state.sessions.archived(sid.as_deref())
+                        && !state.is_request_resolved(sid.as_deref(), id)
+                })
+            },
+        );
+        let effective_kind = if total == 0 { kind } else { merged_kind };
+        drop(hubs);
+        *lock_unpoisoned(&self.inflight_summary) =
+            Some((hub_id.to_owned(), effective_kind, summary_keys));
+        Some((SummaryScope { engine: self }, total, effective_kind))
     }
 
     /// 显式携带关联请求键登记 `hub_summary` 汇总槽：过滤已解决/归档项后为空则返回 `None` 不登记可见槽。
@@ -298,12 +314,20 @@ impl NotifyEngine {
         if summary_keys.is_empty() {
             return None;
         }
-        lock_unpoisoned(&self.sent_targets).register(target, Some(summary_keys), |(sid, id)| {
+        let verified_seq = state_ref
+            .map(|state| state.max_verified_seq(summary_keys.keys()))
+            .unwrap_or(0);
+        let mut ring = lock_unpoisoned(&self.sent_targets);
+        let res = ring.register(target, Some(summary_keys), |(sid, id)| {
             state_ref.is_none_or(|state| {
                 !state.sessions.archived(sid.as_deref())
                     && !state.is_request_resolved(sid.as_deref(), id)
             })
-        })
+        });
+        if let Some((id, _)) = &res {
+            ring.set_verified_seq(*id, verified_seq);
+        }
+        res
     }
 
     /// 发送带定位目标的系统通知前登记或复用同会话槽位，返回 `(通知 ID, 超限需撤回的旧 ID)`。
@@ -315,10 +339,12 @@ impl NotifyEngine {
                 NotifyTargetKind::Approval | NotifyTargetKind::Question
             ) {
             let mut slot = lock_unpoisoned(&self.inflight_summary);
-            if slot
-                .as_ref()
-                .is_some_and(|(h, k, _)| h == &target.hub_id && *k == target.kind)
-            {
+            if slot.as_ref().is_some_and(|(h, k, _)| {
+                h == &target.hub_id
+                    && (*k == target.kind
+                        || (*k == NotifyTargetKind::Approval
+                            && target.kind == NotifyTargetKind::Question))
+            }) {
                 slot.take().map(|(_, _, keys)| keys)
             } else {
                 None
@@ -326,15 +352,30 @@ impl NotifyEngine {
         } else {
             None
         };
-        if let Some(keys) = scoped
-            && let Some(res) = self.register_summary_target(target.clone(), keys)
-        {
-            return res;
+        if let Some(keys) = scoped {
+            // 汇总目标在并发归档/解决后若无有效请求键，绝不能降级落入非汇总槽形成僵尸通知。
+            return self
+                .register_summary_target(target, keys)
+                .unwrap_or((0, Vec::new()));
         }
         // 非汇总目标（含空 session_id 单条决策）绝不写入汇总槽或盗用汇总请求键。
-        lock_unpoisoned(&self.sent_targets)
+        let verified_seq = lock_unpoisoned(&self.hubs)
+            .get(&target.hub_id)
+            .and_then(|state| {
+                target
+                    .request_id
+                    .as_deref()
+                    .map(|rid| state.verified_seq_for(target.session_id.as_deref(), rid))
+            })
+            .unwrap_or(0);
+        let mut ring = lock_unpoisoned(&self.sent_targets);
+        let res = ring
             .register(target, None, |_| true)
-            .unwrap_or((FIRST_NOTIFICATION_ID, Vec::new()))
+            .unwrap_or((FIRST_NOTIFICATION_ID, Vec::new()));
+        if verified_seq > 0 {
+            ring.set_verified_seq(res.0, verified_seq);
+        }
+        res
     }
 
     /// 平台发送失败时回收已预登记的通知 ID，避免占用映射表槽位。
@@ -360,60 +401,31 @@ impl NotifyEngine {
             .observe_reply(reply);
     }
 
+    fn process_envelope_notices_inner(
+        &self,
+        hub_id: &str,
+        envelope: &EventEnvelope,
+    ) -> (Vec<BuiltNotice>, Vec<i32>, bool) {
+        if envelope.seq == 0 {
+            return (Vec::new(), Vec::new(), false);
+        }
+        let prefs = *lock_unpoisoned(&self.prefs);
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        let state = hubs.entry(hub_id.to_owned()).or_default();
+        let mut ring = lock_unpoisoned(&self.sent_targets);
+        process_envelope_in_state(state, &mut ring, prefs, hub_id, envelope)
+    }
+
     /// 消费单条实时事件：在 `seq > last_seen_seq` 锁域内同步计算过期通知撤回 ID 与待展示载荷，
-    /// 彻底阻止历史/重复帧误撤新通知或重复弹窗；对 `seq <= reconciled_seq` 的补齐帧跳过宽泛会话级撤回。
+    /// 彻底阻止历史/重复帧误撤新通知或重复弹窗；仅跳过已由 `ListPending` 证实存活的高水位决策卡。
+    #[cfg(test)]
     fn process_envelope_notices(
         &self,
         hub_id: &str,
         envelope: &EventEnvelope,
     ) -> (Vec<BuiltNotice>, Vec<i32>) {
-        // 画面不进入订阅通道；其余瞬态控制也不必取通知锁。
-        if envelope.seq == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        let prefs = *lock_unpoisoned(&self.prefs);
-        let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.entry(hub_id.to_owned()).or_default();
-        if envelope.seq <= state.last_seen_seq {
-            return (Vec::new(), Vec::new());
-        }
-
-        let sid = effective_session_id(envelope.session_id.as_deref(), &envelope.event);
-        let allow_broad_dismiss = envelope.seq > state.reconciled_seq;
-        let dismiss_ids = {
-            let mut ring = lock_unpoisoned(&self.sent_targets);
-            dismissals_in_ring(&mut ring, hub_id, sid, &envelope.event, allow_broad_dismiss)
-        };
-        let mut out = Vec::new();
-        if let Some(target_seq) = state.catchup_until {
-            if envelope.seq <= target_seq {
-                state.apply_state_event(envelope.seq, sid, &envelope.event);
-                state.track_catchup_event(envelope.seq, sid, &envelope.event);
-                if let Event::TurnFinished { turn_id, .. } = &envelope.event {
-                    state.sessions.take_finished_turn(sid, turn_id);
-                }
-                if envelope.seq >= target_seq
-                    && let Some(summary) = state.finish_catchup(hub_id, prefs)
-                {
-                    out.push(summary);
-                }
-                return (out, dismiss_ids);
-            }
-            if let Some(summary) = state.finish_catchup(hub_id, prefs) {
-                out.push(summary);
-            }
-        }
-
-        state.apply_state_event(envelope.seq, sid, &envelope.event);
-        if let Some(payload) =
-            state.handle_live_event(hub_id, prefs, envelope.seq, sid, &envelope.event)
-        {
-            out.push(BuiltNotice {
-                payload,
-                summary_keys: None,
-            });
-        }
-        (out, dismiss_ids)
+        let (out, ids, _) = self.process_envelope_notices_inner(hub_id, envelope);
+        (out, ids)
     }
 
     #[cfg(test)]
@@ -456,7 +468,7 @@ impl NotifyEngine {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         hubs.get_mut(hub_id)
-            .and_then(|state| state.drain_summary(hub_id, prefs))
+            .and_then(|state| state.drain_summary_with_resync_backup(hub_id, prefs))
     }
 
     /// 广播溢出仅结算已有摘要，缓冲区里仍可能有截止序号之前的历史帧。
@@ -489,7 +501,7 @@ impl NotifyEngine {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        let (notice, live_keys) = state.reconcile_pending(
+        let (notice, live_keys, reconciled_mark) = state.reconcile_pending(
             hub_id,
             prefs,
             snapshot_seq,
@@ -497,11 +509,12 @@ impl NotifyEngine {
             approvals,
             questions,
         );
-        let (dismiss_ids, vanished) =
-            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys);
+        let (dismiss_ids, vanished, refreshed) = lock_unpoisoned(&self.sent_targets)
+            .dismiss_stale_decisions(hub_id, &live_keys, reconciled_mark);
         for (sid, req_id) in vanished {
             state.mark_request_resolved(sid.as_deref(), &req_id);
         }
+        let notice = notice.or_else(|| refreshed.into_iter().next());
         (notice, dismiss_ids)
     }
 
@@ -544,6 +557,8 @@ impl NotifyEngine {
 mod click_tests;
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod fix2_tests;
 #[cfg(test)]
 mod reconcile_edge_tests;
 #[cfg(test)]

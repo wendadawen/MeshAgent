@@ -4,9 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use mesh_protocol::{ApprovalRequest, Event, QuestionRequest};
 
-use super::state::{
-    HubNotifyState, MAX_DEDUP_KEYS, PendingCatchup, RequestKey, approval_body, is_key_live,
-};
+use super::dismiss::approval_body;
+use super::state::{HubNotifyState, MAX_DEDUP_KEYS, PendingCatchup, RequestKey, is_key_live};
 use super::{BuiltNotice, NotificationPayload, NotifyPrefs, NotifyTarget, NotifyTargetKind};
 
 impl HubNotifyState {
@@ -45,12 +44,21 @@ impl HubNotifyState {
         session_id: Option<&str>,
         event: &Event,
     ) {
+        if self.sessions.archived(session_id) {
+            return;
+        }
         let sid = session_id.map(str::to_owned);
         match event {
             Event::ApprovalRequested { request } => {
-                self.record_catchup_request(seq, session_id, &request.id, false, false);
+                // 已由 ListPending 在 reconciled_seq 对账过的历史请求绝不重放为补齐幽灵通知。
+                if seq > self.reconciled_seq {
+                    self.record_catchup_request(seq, session_id, &request.id, false, false);
+                }
             }
             Event::QuestionRequested { request } => {
+                if seq <= self.reconciled_seq {
+                    return;
+                }
                 let id = request.id.trim();
                 if !id.is_empty() && request.deferred {
                     let key = (sid, id.to_owned());
@@ -66,9 +74,15 @@ impl HubNotifyState {
                 }
             }
             Event::RequestEscalated { request_id } => {
+                if seq <= self.reconciled_seq {
+                    return;
+                }
                 let id = request_id.trim();
-                let deferred =
-                    !id.is_empty() && self.catchup_deferred.contains(&(sid, id.to_owned()));
+                let key = (sid, id.to_owned());
+                let deferred = !id.is_empty()
+                    && (self.catchup_deferred.contains(&key)
+                        || self.active_deferred_questions.contains_key(&key)
+                        || self.hidden_deferred_questions.contains(&key));
                 self.record_catchup_request(seq, session_id, id, true, deferred);
             }
             Event::TurnFinished {
@@ -96,11 +110,13 @@ impl HubNotifyState {
         keep_deferred: bool,
         up_to_seq: u64,
     ) {
-        self.catchup_pending.retain(|((sid, _), item)| {
+        let keep = |((sid, _), item): &(RequestKey, PendingCatchup)| {
             sid.as_deref() != Some(target)
                 || item.seq > up_to_seq
                 || (keep_deferred && item.deferred)
-        });
+        };
+        self.catchup_pending.retain(keep);
+        self.resync_backup_pending.retain(keep);
         if !keep_deferred {
             self.catchup_deferred
                 .retain(|(sid, _)| sid.as_deref() != Some(target));
@@ -110,6 +126,7 @@ impl HubNotifyState {
 
     pub(super) fn clear_catchup_pending(&mut self) {
         self.catchup_pending.clear();
+        self.resync_backup_pending.clear();
         self.catchup_deferred.clear();
     }
 
@@ -136,7 +153,7 @@ impl HubNotifyState {
         completed_seq: Option<u64>,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
-    ) -> (Option<BuiltNotice>, HashSet<RequestKey>) {
+    ) -> (Option<BuiltNotice>, HashSet<RequestKey>, u64) {
         let cutoff = snapshot_seq.unwrap_or(self.last_seen_seq);
         let reconciled_mark = cutoff.max(completed_seq.unwrap_or(cutoff));
         self.reconciled_seq = self.reconciled_seq.max(reconciled_mark);
@@ -148,7 +165,6 @@ impl HubNotifyState {
             seq > cutoff
                 && !sessions.archived(sid)
                 && !resolved.contains(&super::state::request_key(sid, id))
-                && !resolved.contains(&super::state::request_key(None, id))
         });
 
         let mut live_keys: HashSet<RequestKey> = HashSet::new();
@@ -175,6 +191,8 @@ impl HubNotifyState {
                 continue;
             }
             let key = (sid.map(str::to_owned), id.to_owned());
+            self.verified_live_requests
+                .upsert_max(key.clone(), reconciled_mark, MAX_DEDUP_KEYS);
             if deferred {
                 self.active_deferred_questions.upsert_max(
                     key.clone(),
@@ -224,7 +242,7 @@ impl HubNotifyState {
         }
 
         if active.is_empty() {
-            return (None, live_keys);
+            return (None, live_keys, reconciled_mark);
         }
         if active.len() == 1
             && let Some(((sid, id), tool)) = active.pop()
@@ -241,6 +259,7 @@ impl HubNotifyState {
                     summary_keys: None,
                 }),
                 live_keys,
+                reconciled_mark,
             );
         }
         let all_questions = active.iter().all(|(_, tool)| tool.is_none());
@@ -259,7 +278,25 @@ impl HubNotifyState {
                 summary_keys: Some(summary_keys),
             }),
             live_keys,
+            reconciled_mark,
         )
+    }
+
+    pub(super) fn drain_summary_with_resync_backup(
+        &mut self,
+        hub_id: &str,
+        prefs: NotifyPrefs,
+    ) -> Option<BuiltNotice> {
+        let mut combined = std::mem::take(&mut self.resync_backup_pending);
+        for (key, item) in std::mem::take(&mut self.catchup_pending) {
+            if !combined.iter().any(|(k, _)| k == &key) {
+                if combined.len() >= MAX_DEDUP_KEYS {
+                    combined.pop_front();
+                }
+                combined.push_back((key, item));
+            }
+        }
+        self.drain_pending_queue(hub_id, prefs, combined)
     }
 
     pub(super) fn drain_summary(
@@ -267,7 +304,16 @@ impl HubNotifyState {
         hub_id: &str,
         prefs: NotifyPrefs,
     ) -> Option<BuiltNotice> {
-        let mut pending = std::mem::take(&mut self.catchup_pending);
+        let pending = std::mem::take(&mut self.catchup_pending);
+        self.drain_pending_queue(hub_id, prefs, pending)
+    }
+
+    fn drain_pending_queue(
+        &mut self,
+        hub_id: &str,
+        prefs: NotifyPrefs,
+        mut pending: std::collections::VecDeque<(RequestKey, PendingCatchup)>,
+    ) -> Option<BuiltNotice> {
         pending.retain(|((sid, id), _)| {
             !self.sessions.archived(sid.as_deref()) && !self.is_request_resolved(sid.as_deref(), id)
         });
@@ -306,7 +352,7 @@ fn summary_kind(all_questions: bool) -> NotifyTargetKind {
     }
 }
 
-fn build_summary_payload(
+pub(super) fn build_summary_payload(
     hub_id: &str,
     unresolved: usize,
     all_questions: bool,

@@ -2,7 +2,21 @@
 use mesh_protocol::{CollabChild, CollabTurn, CollabTurnStatus, Session, SessionStatus, TurnKind};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+
+use super::sanitize::{MAX_TITLE_CHARS, sanitize_notice_text};
+
 const MAX_SESSION_CACHE: usize = 512;
+
+/// 结束回合时掌握的回合归属事实：区分已知回合、漏帧重同步后回合未知、及从未见过 `TurnStarted`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinishedTurn {
+    Known {
+        kind: TurnKind,
+        dispatched_collab: bool,
+    },
+    UnknownAfterResync,
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 struct ActiveTurnMeta {
@@ -32,6 +46,8 @@ struct SessionMeta {
     collab_active: Option<bool>,
     /// 最近一次已知权威序号，防止乱序或较旧的 `SessionUpdated` 倒灌覆盖新状态。
     last_seq: u64,
+    /// 经历 `StreamResync`/`Lagged` 易失态清空后标记当前活跃回合来源未知，避免忙碌子会话误吞父直聊完成通知。
+    resynced: bool,
     touched: u64,
 }
 
@@ -195,6 +211,7 @@ impl SessionCache {
             entry.active_turn = None;
             entry.running_collab_turn = None;
             entry.collab_active = None;
+            entry.resynced = false;
         }
         if entry.archived && incoming.last_seq >= entry.queue_seq {
             entry.has_queued = false;
@@ -228,11 +245,16 @@ impl SessionCache {
         session_id: Option<&str>,
         turn_id: &str,
         kind: TurnKind,
+        seq: Option<u64>,
     ) {
         let Some(sid) = session_id.map(str::trim).filter(|sid| !sid.is_empty()) else {
             return;
         };
         let entry = self.get_mut(sid);
+        if let Some(s) = seq {
+            entry.last_seq = entry.last_seq.max(s);
+        }
+        entry.resynced = false;
         entry.active_turn = Some(ActiveTurnMeta {
             turn_id: turn_id.trim().to_owned(),
             kind,
@@ -240,12 +262,15 @@ impl SessionCache {
         });
     }
 
-    pub(super) fn record_collab_turn(&mut self, turn: &CollabTurn) {
+    pub(super) fn record_collab_turn(&mut self, turn: &CollabTurn, seq: Option<u64>) {
         let parent_id = turn.parent_id.trim();
         let child_id = turn.child_id.trim();
         let turn_id = turn.turn_id.trim();
         if !child_id.is_empty() {
             let child = self.get_mut(child_id);
+            if let Some(s) = seq {
+                child.last_seq = child.last_seq.max(s);
+            }
             if !parent_id.is_empty() {
                 child.parent_id = Some(parent_id.to_owned());
             }
@@ -269,9 +294,13 @@ impl SessionCache {
         if turn.status == CollabTurnStatus::Running
             && !parent_id.is_empty()
             && let Some(parent) = self.sessions.get_mut(parent_id)
-            && let Some(active) = parent.active_turn.as_mut()
         {
-            active.dispatched_collab = true;
+            if let Some(s) = seq {
+                parent.last_seq = parent.last_seq.max(s);
+            }
+            if let Some(active) = parent.active_turn.as_mut() {
+                active.dispatched_collab = true;
+            }
         }
     }
 
@@ -279,19 +308,35 @@ impl SessionCache {
         &mut self,
         session_id: Option<&str>,
         turn_id: &str,
-    ) -> Option<(TurnKind, bool)> {
-        let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
-        let meta = self.sessions.get_mut(sid)?;
+    ) -> FinishedTurn {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return FinishedTurn::Unknown;
+        };
+        let Some(meta) = self.sessions.get_mut(sid) else {
+            return FinishedTurn::Unknown;
+        };
         let clean = turn_id.trim();
         if !clean.is_empty() && meta.running_collab_turn.as_deref() == Some(clean) {
             meta.running_collab_turn = None;
             meta.collab_active = Some(false);
         }
-        let active = meta.active_turn.take()?;
+        let was_resynced = std::mem::take(&mut meta.resynced);
+        let Some(active) = meta.active_turn.take() else {
+            return if was_resynced {
+                FinishedTurn::UnknownAfterResync
+            } else {
+                FinishedTurn::Unknown
+            };
+        };
         if clean.is_empty() || active.turn_id.is_empty() || active.turn_id == clean {
-            Some((active.kind, active.dispatched_collab))
+            FinishedTurn::Known {
+                kind: active.kind,
+                dispatched_collab: active.dispatched_collab,
+            }
+        } else if was_resynced {
+            FinishedTurn::UnknownAfterResync
         } else {
-            None
+            FinishedTurn::Unknown
         }
     }
 
@@ -306,6 +351,7 @@ impl SessionCache {
             meta.active_turn = None;
             meta.running_collab_turn = None;
             meta.collab_active = None;
+            meta.resynced = true;
             if is_busy(meta.status) {
                 meta.status = SessionStatus::Idle;
             }
@@ -327,7 +373,7 @@ impl SessionCache {
     pub(super) fn has_pending_followup(
         &self,
         session_id: Option<&str>,
-        finished_turn: Option<(TurnKind, bool)>,
+        finished_turn: FinishedTurn,
     ) -> bool {
         let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
@@ -340,8 +386,14 @@ impl SessionCache {
                 return false;
             }
         }
-        // 用户直聊或手动压缩回合若本轮未派发新协作，不受后台早已驻留的忙碌子会话静音。
-        if let Some((TurnKind::Chat | TurnKind::Compact, false)) = finished_turn {
+        // 用户直聊、手动压缩或重同步丢失回合来源时，不受后台忙碌子会话误静音。
+        if matches!(
+            finished_turn,
+            FinishedTurn::Known {
+                kind: TurnKind::Chat | TurnKind::Compact,
+                dispatched_collab: false,
+            } | FinishedTurn::UnknownAfterResync
+        ) {
             return false;
         }
         self.has_blocking_busy_child(sid)
@@ -372,8 +424,8 @@ impl SessionCache {
             .map(str::trim)
             .and_then(|sid| self.sessions.get(sid))
             .and_then(|meta| meta.title.as_deref())
-            .filter(|title| !title.trim().is_empty())
-            .map(str::to_owned)
+            .map(|title| sanitize_notice_text(title, MAX_TITLE_CHARS))
+            .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "MeshAgent".to_owned())
     }
 }
@@ -395,6 +447,10 @@ impl<K, V> Default for BoundedKeyMap<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> BoundedKeyMap<K, V> {
+    pub(super) fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
     pub(super) fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)
     }
@@ -463,5 +519,9 @@ impl<K: Eq + Hash + Clone> BoundedKeySet<K> {
 
     pub(super) fn insert(&mut self, key: K, limit: usize) -> bool {
         self.inner.insert_new(key, (), limit)
+    }
+
+    pub(super) fn retain(&mut self, mut pred: impl FnMut(&K) -> bool) {
+        self.inner.retain(|k, _| pred(k));
     }
 }
