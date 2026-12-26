@@ -3,15 +3,25 @@
 import {
   CACHE_DB_NAME,
   CACHE_SCHEMA_VERSION,
+  timelineKey,
   type HubShellSnapshot,
   type TimelineSnapshot,
   type TimelineSnapshotMeta,
 } from "./offlineCacheCodec";
 
+export { timelineKey };
+
 const SHELL_STORE = "shells";
 const TIMELINE_STORE = "timelines";
 const TIMELINE_META_STORE = "timeline_meta";
 const REQUIRED_STORES = [SHELL_STORE, TIMELINE_STORE, TIMELINE_META_STORE] as const;
+const REQUIRED_INDEXES: ReadonlyArray<{ store: string; index: string }> = [
+  { store: TIMELINE_STORE, index: "hubId" },
+  { store: TIMELINE_META_STORE, index: "hubId" },
+  { store: TIMELINE_META_STORE, index: "updatedAt" },
+];
+export const INDEXED_DB_OPEN_TIMEOUT_MS = 5000;
+const INDEXED_DB_DELETE_TIMEOUT_MS = 5000;
 
 export interface OfflineCacheBackend {
   readShell(hubId: string): Promise<HubShellSnapshot | null>;
@@ -25,10 +35,8 @@ export interface OfflineCacheBackend {
   clearAll(): Promise<void>;
 }
 
-export const timelineKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
-
 const noop = async () => undefined;
-const NOOP_BACKEND: OfflineCacheBackend = {
+export const NOOP_BACKEND: OfflineCacheBackend = {
   readShell: async () => null,
   writeShell: noop,
   readTimeline: async () => null,
@@ -54,13 +62,25 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-function deleteDatabase(factory: IDBFactory, name: string): Promise<void> {
+function deleteDatabase(
+  factory: IDBFactory,
+  name: string,
+  timeoutMs = INDEXED_DB_DELETE_TIMEOUT_MS,
+): Promise<void> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
     try {
       const req = factory.deleteDatabase(name);
-      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+      req.onsuccess = req.onerror = req.onblocked = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
 }
@@ -72,6 +92,13 @@ class IndexedDbBlockedError extends Error {
   }
 }
 
+class IndexedDbTimeoutError extends Error {
+  constructor() {
+    super("IndexedDB open timeout");
+    this.name = "IndexedDbTimeoutError";
+  }
+}
+
 /** 明确属于库结构损坏/缺表/版本冲突的开库错误，允许清库重建一次（UnknownError 归瞬态绝不删库）。 */
 const CORRUPTION_ERROR_NAMES = new Set(["VersionError", "DataError", "NotFoundError"]);
 /** 明确属于环境禁止或不可用（如隐私模式/句柄永久失效）的开库错误，直接静默禁用。 */
@@ -79,6 +106,7 @@ const PERMANENT_DISABLE_ERRORS = new Set(["SecurityError", "InvalidStateError"])
 /** 瞬态开库错误：本次回退 null，不删库、不永久禁用，下次读写自动重试。 */
 const TRANSIENT_OPEN_ERRORS = new Set([
   "IndexedDbBlockedError",
+  "IndexedDbTimeoutError",
   "AbortError",
   "QuotaExceededError",
   "UnknownError",
@@ -94,48 +122,114 @@ function errorName(err: unknown): string {
   return "";
 }
 
-function openIndexedDb(factory: IDBFactory, name: string, version: number): Promise<IDBDatabase> {
+function readGlobalIndexedDb(): IDBFactory | undefined {
+  try {
+    return typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function openIndexedDb(
+  factory: IDBFactory,
+  name: string,
+  version: number,
+  timeoutMs = INDEXED_DB_OPEN_TIMEOUT_MS,
+): Promise<IDBDatabase> {
   return new Promise((res, rej) => {
-    const req = factory.open(name, version);
     let settled = false;
+    let req: IDBOpenDBRequest;
+    const settleErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rej(err);
+    };
+    const timer = setTimeout(() => {
+      settleErr(new IndexedDbTimeoutError());
+    }, timeoutMs);
+    try {
+      req = factory.open(name, version);
+    } catch (err) {
+      settleErr(err);
+      return;
+    }
     req.onupgradeneeded = () => {
-      const db = req.result;
-      for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s);
-      db.createObjectStore(SHELL_STORE, { keyPath: "hubId" });
-      const tl = db.createObjectStore(TIMELINE_STORE, { keyPath: "key" });
-      tl.createIndex("hubId", "hubId", { unique: false });
-      const meta = db.createObjectStore(TIMELINE_META_STORE, { keyPath: "key" });
-      meta.createIndex("hubId", "hubId", { unique: false });
-      meta.createIndex("updatedAt", "updatedAt", { unique: false });
+      try {
+        const db = req.result;
+        for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s);
+        db.createObjectStore(SHELL_STORE, { keyPath: "hubId" });
+        const tl = db.createObjectStore(TIMELINE_STORE, { keyPath: "key" });
+        tl.createIndex("hubId", "hubId", { unique: false });
+        const meta = db.createObjectStore(TIMELINE_META_STORE, { keyPath: "key" });
+        meta.createIndex("hubId", "hubId", { unique: false });
+        meta.createIndex("updatedAt", "updatedAt", { unique: false });
+      } catch (err) {
+        try {
+          req.transaction?.abort();
+        } catch {
+          // 升级事务已终止时忽略
+        }
+        settleErr(err);
+      }
     };
     req.onsuccess = () => {
       if (settled) {
-        req.result.close();
+        try {
+          req.result.close();
+        } catch {
+          // 超时或失败后迟到的句柄关闭失败时忽略
+        }
         return;
       }
       settled = true;
+      clearTimeout(timer);
       res(req.result);
     };
     req.onerror = () => {
-      if (settled) return;
-      settled = true;
-      rej(req.error ?? new Error("IndexedDB open failed"));
+      settleErr(req.error ?? new Error("IndexedDB open failed"));
     };
     req.onblocked = () => {
-      if (settled) return;
-      settled = true;
-      rej(new IndexedDbBlockedError());
+      settleErr(new IndexedDbBlockedError());
     };
   });
 }
 
-/** 创建基于浏览器原生 IndexedDB 的后端；区分临时阻断与真实损坏，损坏时清库重建一次，失败静默降级。 */
+function verifySchema(db: IDBDatabase): void {
+  for (const store of REQUIRED_STORES) {
+    if (!db.objectStoreNames.contains(store)) {
+      throw Object.assign(new Error(`IndexedDB missing object store: ${store}`), {
+        name: "NotFoundError",
+      });
+    }
+  }
+  const tx = db.transaction([TIMELINE_STORE, TIMELINE_META_STORE], "readonly");
+  try {
+    for (const req of REQUIRED_INDEXES) {
+      const store = tx.objectStore(req.store);
+      if (store.indexNames && !store.indexNames.contains(req.index)) {
+        throw Object.assign(new Error(`IndexedDB missing index: ${req.store}.${req.index}`), {
+          name: "NotFoundError",
+        });
+      }
+    }
+  } finally {
+    try {
+      tx.abort();
+    } catch {
+      // 校验事务已结束时忽略
+    }
+  }
+}
+
+/** 创建基于浏览器原生 IndexedDB 的后端；区分临时阻断/超时与真实损坏，损坏时清库重建一次，失败静默降级。 */
 export function createIndexedDbBackend(
   factory?: IDBFactory,
   dbName = CACHE_DB_NAME,
   version = CACHE_SCHEMA_VERSION,
+  openTimeoutMs = INDEXED_DB_OPEN_TIMEOUT_MS,
 ): OfflineCacheBackend {
-  const idb = factory ?? (typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined);
+  const idb = factory ?? readGlobalIndexedDb();
   if (!idb) return NOOP_BACKEND;
   let dbPromise: Promise<IDBDatabase | null> | null = null;
   let clearPromise: Promise<void> | null = null;
@@ -147,14 +241,16 @@ export function createIndexedDbBackend(
     if (activeDb === db) activeDb = null;
   };
   const openOnce = async (ownedPromise: Promise<IDBDatabase | null>) => {
-    const db = await openIndexedDb(idb, dbName, version);
-    for (const store of REQUIRED_STORES) {
-      if (!db.objectStoreNames.contains(store)) {
+    const db = await openIndexedDb(idb, dbName, version, openTimeoutMs);
+    try {
+      verifySchema(db);
+    } catch (err) {
+      try {
         db.close();
-        throw Object.assign(new Error(`IndexedDB missing object store: ${store}`), {
-          name: "NotFoundError",
-        });
+      } catch {
+        // 关闭异常忽略
       }
+      throw err;
     }
     if (clearPromise || dbPromise !== ownedPromise) {
       db.close();
@@ -194,7 +290,7 @@ export function createIndexedDbBackend(
             if (dbPromise === pending) dbPromise = null;
             return null;
           }
-          await deleteDatabase(idb, dbName);
+          await deleteDatabase(idb, dbName, openTimeoutMs);
           if (clearPromise || dbPromise !== pending) {
             if (dbPromise === pending) dbPromise = null;
             return null;
@@ -280,13 +376,30 @@ export function createIndexedDbBackend(
         const s = db.transaction(TIMELINE_META_STORE, "readonly").objectStore(TIMELINE_META_STORE);
         const rows = (await requestToPromise(
           hubId ? s.index("hubId").getAll(hubId) : s.getAll(),
-        )) as TimelineSnapshotMeta[];
-        return rows.map((r) => ({
-          key: r.key,
-          hubId: r.hubId,
-          sessionId: r.sessionId,
-          updatedAt: r.updatedAt,
-        }));
+        )) as unknown;
+        if (!Array.isArray(rows)) return [];
+        const out: TimelineSnapshotMeta[] = [];
+        for (const r of rows) {
+          if (
+            r &&
+            typeof r === "object" &&
+            typeof (r as TimelineSnapshotMeta).key === "string" &&
+            typeof (r as TimelineSnapshotMeta).hubId === "string" &&
+            typeof (r as TimelineSnapshotMeta).sessionId === "string"
+          ) {
+            const rawTs = (r as TimelineSnapshotMeta).updatedAt;
+            out.push({
+              key: (r as TimelineSnapshotMeta).key,
+              hubId: (r as TimelineSnapshotMeta).hubId,
+              sessionId: (r as TimelineSnapshotMeta).sessionId,
+              updatedAt:
+                typeof rawTs === "number" && Number.isFinite(rawTs)
+                  ? rawTs
+                  : Number.NEGATIVE_INFINITY,
+            });
+          }
+        }
+        return out;
       }),
     deleteTimeline: (key) =>
       rw([TIMELINE_STORE, TIMELINE_META_STORE], (tx) => {
@@ -321,7 +434,7 @@ export function createIndexedDbBackend(
             if (activeDb === db) activeDb = null;
             db.close();
           }
-          await deleteDatabase(idb, dbName);
+          await deleteDatabase(idb, dbName, openTimeoutMs);
         } finally {
           disabled = false;
           if (clearPromise === clearing) clearPromise = null;

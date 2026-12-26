@@ -10,6 +10,11 @@ export const CACHE_SCHEMA_VERSION = 2;
 export const MAX_SESSIONS_IN_SHELL = 200;
 export const MAX_TIMELINES_PER_HUB = 16;
 export const MAX_TOTAL_TIMELINES = 32;
+export const timelineKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
+
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeId = (id: string) => id.length > 0 && !UNSAFE_KEYS.has(id) && !id.includes("\0");
+
 const MAX_TIMELINE_ENTRIES = 60;
 const MAX_IMAGE_BASE64_CHARS = 1024;
 const MAX_TEXT_CHARS = 8192;
@@ -89,6 +94,7 @@ function compactPart(part: Part, settleLiveTurn = false): Part {
         ...part,
         ...(settleLiveTurn && part.decision === null ? { cancelled: true } : {}),
         command: truncateText(part.command),
+        reason: part.reason === null ? null : truncateText(part.reason),
       };
     case "question":
       return settleLiveTurn && part.answer === null && !part.deferred
@@ -101,6 +107,12 @@ function compactEntry(entry: Entry): Entry {
   if (entry.kind === "user")
     return { ...entry, text: truncateText(entry.text), images: compactImages(entry.images) };
   if (entry.kind === "note") return { ...entry, text: truncateText(entry.text) };
+  if (entry.kind === "error") {
+    return {
+      ...entry,
+      error: { ...entry.error, detail: truncateText(entry.error.detail) },
+    };
+  }
   if (entry.kind !== "turn") return entry;
   const wasLive = entry.state === "live";
   const turn: TurnEntry = {
@@ -235,6 +247,11 @@ const isNullOrStr = (v: unknown) => v === null || v === undefined || isStr(v);
 const isNullOrFiniteNum = (v: unknown) => v === null || v === undefined || isFiniteNum(v);
 
 const TURN_STATES = new Set(["live", "done", "stopped", "error"]);
+const PROVIDER_KINDS = new Set(["mock", "codex", "claude", "agy"]);
+const SESSION_STATUSES = new Set(["idle", "running", "waiting_approval", "error"]);
+const APPROVAL_DECISIONS = new Set(["allow", "deny"]);
+const DECISION_ACTORS = new Set(["human", "parent_session"]);
+const CONTEXT_RESETS = new Set(["compact", "switch"]);
 
 function isValidImage(v: unknown): boolean {
   return isRecord(v) && isStr(v.name) && isStr(v.mime_type) && isStr(v.data_base64);
@@ -244,14 +261,74 @@ function isValidImages(v: unknown): boolean {
   return Array.isArray(v) && v.every(isValidImage);
 }
 
+function isValidErrorPayload(v: unknown): boolean {
+  return isRecord(v) && isStr(v.code) && isStr(v.detail);
+}
+
+function isValidQuestionOption(v: unknown): boolean {
+  return isRecord(v) && isStr(v.id) && isStr(v.label);
+}
+
+function isValidQuestionItem(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    isStr(v.id) &&
+    isStr(v.prompt) &&
+    isBool(v.multi_select) &&
+    Array.isArray(v.options) &&
+    v.options.every(isValidQuestionOption)
+  );
+}
+
+function isValidContextSample(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    isFiniteNum(v.seq) &&
+    isFiniteNum(v.ts) &&
+    isFiniteNum(v.used) &&
+    isFiniteNum(v.limit) &&
+    (v.reset === undefined || (isStr(v.reset) && CONTEXT_RESETS.has(v.reset))) &&
+    (v.measured === undefined || isBool(v.measured))
+  );
+}
+
+function isValidOrphanDecision(v: unknown): boolean {
+  if (!isRecord(v) || !isStr(v.kind)) return false;
+  switch (v.kind) {
+    case "approval":
+      return (
+        isStr(v.decision) &&
+        APPROVAL_DECISIONS.has(v.decision) &&
+        isStr(v.by) &&
+        DECISION_ACTORS.has(v.by) &&
+        isFiniteNum(v.resolvedAt)
+      );
+    case "question":
+      return (
+        isStr(v.answer) && isStr(v.by) && DECISION_ACTORS.has(v.by) && isFiniteNum(v.resolvedAt)
+      );
+    case "escalated":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isValidOrphanDecisions(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  return Object.entries(v).every(([k, item]) => !UNSAFE_KEYS.has(k) && isValidOrphanDecision(item));
+}
+
 function isValidSessionItem(v: unknown): boolean {
   return (
     isRecord(v) &&
     isStr(v.id) &&
-    v.id.length > 0 &&
+    isSafeId(v.id) &&
     isStr(v.title) &&
     isStr(v.provider) &&
+    PROVIDER_KINDS.has(v.provider) &&
     isStr(v.status) &&
+    SESSION_STATUSES.has(v.status) &&
     isBool(v.archived) &&
     isBool(v.unread) &&
     isFiniteNum(v.created_at) &&
@@ -285,15 +362,24 @@ function isValidPart(v: unknown): boolean {
         isStr(v.tool) &&
         isStr(v.command) &&
         (v.reason === null || isStr(v.reason)) &&
+        (v.decision === null || (isStr(v.decision) && APPROVAL_DECISIONS.has(v.decision))) &&
+        isStr(v.by) &&
+        DECISION_ACTORS.has(v.by) &&
+        (v.resolvedAt === null || v.resolvedAt === undefined || isFiniteNum(v.resolvedAt)) &&
         isBool(v.cancelled)
       );
     case "question":
       return (
         isFiniteNum(v.ts) &&
         Array.isArray(v.items) &&
-        v.items.every(isRecord) &&
+        v.items.length > 0 &&
+        v.items.every(isValidQuestionItem) &&
         isBool(v.deferred) &&
         (v.answer === null || isStr(v.answer)) &&
+        isStr(v.by) &&
+        DECISION_ACTORS.has(v.by) &&
+        (v.awaitingParent === undefined || isBool(v.awaitingParent)) &&
+        (v.resolvedAt === null || v.resolvedAt === undefined || isFiniteNum(v.resolvedAt)) &&
         isBool(v.cancelled)
       );
     default:
@@ -311,13 +397,29 @@ function isValidEntry(v: unknown): boolean {
     case "user":
       return isStr(v.text) && isValidImages(v.images);
     case "note":
-      return isStr(v.text);
+      return (
+        isStr(v.text) &&
+        (v.compactTo === undefined || isFiniteNum(v.compactTo)) &&
+        (v.switched === undefined ||
+          (isRecord(v.switched) &&
+            isStr(v.switched.provider) &&
+            PROVIDER_KINDS.has(v.switched.provider) &&
+            isStr(v.switched.model)))
+      );
     case "error":
-      return isRecord(v.error) && isStr(v.error.code) && isStr(v.error.detail);
+      return isValidErrorPayload(v.error);
     case "turn":
       return (
         isStr(v.state) &&
         TURN_STATES.has(v.state) &&
+        (v.error === null || v.error === undefined || isValidErrorPayload(v.error)) &&
+        (v.finishedAt === null || v.finishedAt === undefined || isFiniteNum(v.finishedAt)) &&
+        (v.provider === null ||
+          v.provider === undefined ||
+          (isStr(v.provider) && PROVIDER_KINDS.has(v.provider))) &&
+        (v.model === null || v.model === undefined || isStr(v.model)) &&
+        (v.usage === null || v.usage === undefined || isValidUsage(v.usage)) &&
+        (v.compactFrom === null || v.compactFrom === undefined || isFiniteNum(v.compactFrom)) &&
         Array.isArray(v.parts) &&
         v.parts.every(isValidPart) &&
         Array.isArray(v.streamSamples) &&
@@ -335,6 +437,18 @@ function isValidEntry(v: unknown): boolean {
   }
 }
 
+function isValidTurnInference(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    (v.model === undefined || isStr(v.model)) &&
+    isFiniteNum(v.input_tokens) &&
+    isFiniteNum(v.output_tokens) &&
+    isFiniteNum(v.cache_read_tokens) &&
+    isFiniteNum(v.cache_creation_tokens) &&
+    (v.stream_ms === undefined || isFiniteNum(v.stream_ms))
+  );
+}
+
 function isValidUsage(v: unknown): boolean {
   return (
     isRecord(v) &&
@@ -342,17 +456,19 @@ function isValidUsage(v: unknown): boolean {
     isFiniteNum(v.output_tokens) &&
     isFiniteNum(v.total_tokens) &&
     isFiniteNum(v.cache_read_tokens) &&
-    isFiniteNum(v.cache_creation_tokens)
+    isFiniteNum(v.cache_creation_tokens) &&
+    (v.inferences === undefined ||
+      (Array.isArray(v.inferences) && v.inferences.every(isValidTurnInference)))
   );
 }
 
 export function isValidShellSnapshot(raw: unknown, hubId: string): raw is HubShellSnapshot {
-  if (!isRecord(raw)) return false;
+  if (!isRecord(raw) || !isSafeId(hubId)) return false;
   return (
     raw.schemaVersion === CACHE_SCHEMA_VERSION &&
     raw.hubId === hubId &&
     isFiniteNum(raw.updatedAt) &&
-    (raw.lastActiveId === null || isStr(raw.lastActiveId)) &&
+    (raw.lastActiveId === null || (isStr(raw.lastActiveId) && isSafeId(raw.lastActiveId))) &&
     Array.isArray(raw.sessions) &&
     raw.sessions.every(isValidSessionItem)
   );
@@ -363,11 +479,12 @@ export function isValidTimelineSnapshot(
   hubId: string,
   sessionId: string,
 ): raw is TimelineSnapshot {
-  if (!isRecord(raw)) return false;
+  if (!isRecord(raw) || !isSafeId(hubId) || !isSafeId(sessionId)) return false;
   if (
     raw.schemaVersion !== CACHE_SCHEMA_VERSION ||
     raw.hubId !== hubId ||
     raw.sessionId !== sessionId ||
+    raw.key !== timelineKey(hubId, sessionId) ||
     !isFiniteNum(raw.updatedAt) ||
     !isRecord(raw.timeline)
   ) {
@@ -375,10 +492,14 @@ export function isValidTimelineSnapshot(
   }
   const tl = raw.timeline;
   return (
+    (tl.orphanDecisions === undefined || isValidOrphanDecisions(tl.orphanDecisions)) &&
+    (tl.contextSeq === undefined || isFiniteNum(tl.contextSeq)) &&
+    (tl.headContext === undefined || isFiniteNum(tl.headContext)) &&
+    (tl.headCompactBoundary === undefined || isBool(tl.headCompactBoundary)) &&
     Array.isArray(tl.entries) &&
     tl.entries.every(isValidEntry) &&
     Array.isArray(tl.contextHistory) &&
-    tl.contextHistory.every(isRecord) &&
+    tl.contextHistory.every(isValidContextSample) &&
     isFiniteNum(tl.lastSeq) &&
     isFiniteNum(tl.contextPeak) &&
     isFiniteNum(tl.contextCompactions) &&

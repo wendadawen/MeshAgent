@@ -28,31 +28,57 @@ interface DebouncedWrite {
 
 let activeBackend: OfflineCacheBackend | null = null;
 const pendingWrites = new Map<string, DebouncedWrite>();
-/** 维护全局与按 Hub 写入代际号及在途写集合，阻断删除/清空后异步写回复活残余数据。 */
+/** 维护全局与按 Hub 写入代际号、按 Hub 串行队列与按时间线键写序号，阻断乱序覆盖与删除竞态复活。 */
 let globalWriteGen = 0;
 const hubWriteGen = new Map<string, number>();
 const hubWriteSeq = new Map<string, number>();
-const inFlightWrites = new Map<string, Set<Promise<unknown>>>();
+const hubWriteQueues = new Map<string, Promise<void>>();
+const inFlightCounts = new Map<string, number>();
+const keyWriteSeq = new Map<string, number>();
+const activeTimelineKeys = new Map<string, number>();
+let globalEvictQueue: Promise<void> = Promise.resolve();
 
 const getHubGen = (hubId: string) => hubWriteGen.get(hubId) ?? 0;
 const getHubWriteSeq = (hubId: string) => hubWriteSeq.get(hubId) ?? 0;
+const getKeyWriteSeq = (key: string) => keyWriteSeq.get(key) ?? 0;
 
 function trackHubWrite(
   hubId: string,
   run: (isCurrent: () => boolean) => Promise<void>,
-  bumpSeq = true,
+  opts: { bumpSeq?: boolean; fixedGen?: number; timelineKey?: string } = {},
 ): Promise<void> {
-  const gen = getHubGen(hubId);
+  const { bumpSeq = true, fixedGen, timelineKey: tlKey } = opts;
+  const gen = fixedGen ?? getHubGen(hubId);
   const allGen = globalWriteGen;
   if (bumpSeq) hubWriteSeq.set(hubId, getHubWriteSeq(hubId) + 1);
+  if (tlKey) {
+    keyWriteSeq.set(tlKey, getKeyWriteSeq(tlKey) + 1);
+    activeTimelineKeys.set(tlKey, (activeTimelineKeys.get(tlKey) ?? 0) + 1);
+  }
   const isCurrent = () => getHubGen(hubId) === gen && globalWriteGen === allGen;
-  const bucket = inFlightWrites.get(hubId) ?? new Set<Promise<unknown>>();
-  inFlightWrites.set(hubId, bucket);
-  const task = run(isCurrent).finally(() => {
-    bucket.delete(task);
-    if (bucket.size === 0) inFlightWrites.delete(hubId);
-  });
-  bucket.add(task);
+  inFlightCounts.set(hubId, (inFlightCounts.get(hubId) ?? 0) + 1);
+  const prev = hubWriteQueues.get(hubId) ?? Promise.resolve();
+  const task = prev
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        await run(isCurrent);
+      } catch {
+        // 后端写入失败（如配额满/权限拒绝/中止）静默吞掉，避免泄漏 unhandledRejection
+      }
+    })
+    .finally(() => {
+      const nextCount = (inFlightCounts.get(hubId) ?? 1) - 1;
+      if (nextCount <= 0) inFlightCounts.delete(hubId);
+      else inFlightCounts.set(hubId, nextCount);
+      if (tlKey) {
+        const keyCount = (activeTimelineKeys.get(tlKey) ?? 1) - 1;
+        if (keyCount <= 0) activeTimelineKeys.delete(tlKey);
+        else activeTimelineKeys.set(tlKey, keyCount);
+      }
+      if (hubWriteQueues.get(hubId) === task) hubWriteQueues.delete(hubId);
+    });
+  hubWriteQueues.set(hubId, task);
   return task;
 }
 
@@ -61,12 +87,12 @@ async function drainAllWritesForClear(): Promise<void> {
   for (const h of new Set([
     ...hubWriteGen.keys(),
     ...Array.from(pendingWrites.values(), (v) => v.hubId),
-    ...inFlightWrites.keys(),
+    ...hubWriteQueues.keys(),
   ])) {
     hubWriteGen.set(h, getHubGen(h) + 1);
   }
   cancelAllCacheWrites();
-  const pending = Array.from(inFlightWrites.values()).flatMap((s) => Array.from(s));
+  const pending = [...Array.from(hubWriteQueues.values()), globalEvictQueue];
   if (pending.length) await Promise.allSettled(pending);
 }
 
@@ -77,21 +103,56 @@ export function setOfflineCacheBackend(custom: OfflineCacheBackend | null) {
   cancelAllCacheWrites();
   hubWriteGen.clear();
   hubWriteSeq.clear();
+  hubWriteQueues.clear();
+  inFlightCounts.clear();
+  keyWriteSeq.clear();
+  activeTimelineKeys.clear();
+  globalEvictQueue = Promise.resolve();
   activeBackend = custom;
 }
 
-async function evictOverflowTimelines(hubId: string) {
-  const store = backend();
-  const all = (await store.listTimelineMeta()).sort((a, b) => b.updatedAt - a.updatedAt);
-  const drop = new Set(
-    all
-      .filter((m) => m.hubId === hubId)
-      .slice(MAX_TIMELINES_PER_HUB)
-      .map((m) => m.key),
-  );
-  for (const stale of all.filter((m) => !drop.has(m.key)).slice(MAX_TOTAL_TIMELINES))
-    drop.add(stale.key);
-  for (const key of drop) await store.deleteTimeline(key);
+function compareUpdatedDesc(a: number, b: number): number {
+  const sa = Number.isFinite(a) ? a : Number.NEGATIVE_INFINITY;
+  const sb = Number.isFinite(b) ? b : Number.NEGATIVE_INFINITY;
+  if (sa === sb) return 0;
+  return sa < sb ? 1 : -1;
+}
+
+function evictOverflowTimelines(hubId: string, isCurrent: () => boolean): Promise<void> {
+  const allGen = globalWriteGen;
+  const run = globalEvictQueue
+    .catch(() => undefined)
+    .then(async () => {
+      if (!isCurrent() || globalWriteGen !== allGen) return;
+      try {
+        const store = backend();
+        const seqSnapshot = new Map(keyWriteSeq);
+        const all = (await store.listTimelineMeta()).sort((a, b) =>
+          compareUpdatedDesc(a.updatedAt, b.updatedAt),
+        );
+        if (!isCurrent() || globalWriteGen !== allGen) return;
+        const drop = new Set(
+          all
+            .filter((m) => m.hubId === hubId)
+            .slice(MAX_TIMELINES_PER_HUB)
+            .map((m) => m.key),
+        );
+        for (const stale of all.filter((m) => !drop.has(m.key)).slice(MAX_TOTAL_TIMELINES)) {
+          drop.add(stale.key);
+        }
+        for (const key of drop) {
+          if (!isCurrent() || globalWriteGen !== allGen) return;
+          // 跳过快照期间有新写入或在途写的时间线，防止误删他端刚刷新的最新快照。
+          if (activeTimelineKeys.has(key)) continue;
+          if ((keyWriteSeq.get(key) ?? 0) !== (seqSnapshot.get(key) ?? 0)) continue;
+          await store.deleteTimeline(key);
+        }
+      } catch {
+        // 淘汰失败不影响主流程
+      }
+    });
+  globalEvictQueue = run;
+  return run;
 }
 
 async function readValidatedCache<T>(
@@ -103,21 +164,26 @@ async function readValidatedCache<T>(
   const readGen = getHubGen(cleanHub);
   const readAllGen = globalWriteGen;
   const readSeq = getHubWriteSeq(cleanHub);
-  const raw = await read();
+  let raw: T | null;
+  try {
+    raw = await read();
+  } catch {
+    return null;
+  }
   if (raw === null) return null;
   if (!validate(raw)) {
     const canDelete =
       getHubGen(cleanHub) === readGen &&
       globalWriteGen === readAllGen &&
       getHubWriteSeq(cleanHub) === readSeq &&
-      !inFlightWrites.has(cleanHub);
+      !inFlightCounts.has(cleanHub);
     if (canDelete) {
       await trackHubWrite(
         cleanHub,
         async (isCurrent) => {
           if (isCurrent()) await remove();
         },
-        false,
+        { bumpSeq: false },
       );
     }
     return null;
@@ -185,23 +251,27 @@ export async function writeTimelineCacheNow(
   if (!cleanHub || !cleanSid || !timeline.loaded) return;
   const compact = compactTimelineForCache(timeline);
   const key = timelineKey(cleanHub, cleanSid);
-  await trackHubWrite(cleanHub, async (isCurrent) => {
-    if (!isCurrent()) return;
-    if (!compact) {
-      await backend().deleteTimeline(key);
-      return;
-    }
-    await backend().writeTimeline({
-      schemaVersion: CACHE_SCHEMA_VERSION,
-      key,
-      hubId: cleanHub,
-      sessionId: cleanSid,
-      timeline: compact,
-      updatedAt: Date.now(),
-    });
-    if (!isCurrent()) return;
-    await evictOverflowTimelines(cleanHub);
-  });
+  await trackHubWrite(
+    cleanHub,
+    async (isCurrent) => {
+      if (!isCurrent()) return;
+      if (!compact) {
+        await backend().deleteTimeline(key);
+        return;
+      }
+      await backend().writeTimeline({
+        schemaVersion: CACHE_SCHEMA_VERSION,
+        key,
+        hubId: cleanHub,
+        sessionId: cleanSid,
+        timeline: compact,
+        updatedAt: Date.now(),
+      });
+      if (!isCurrent()) return;
+      await evictOverflowTimelines(cleanHub, isCurrent);
+    },
+    { timelineKey: key },
+  );
 }
 
 function scheduleDebounced(key: string, hubId: string, delayMs: number, task: () => Promise<void>) {
@@ -212,7 +282,7 @@ function scheduleDebounced(key: string, hubId: string, delayMs: number, task: ()
     task,
     timer: setTimeout(() => {
       pendingWrites.delete(key);
-      void task();
+      void task().catch(() => undefined);
     }, delayMs),
   });
 }
@@ -268,22 +338,31 @@ export function cancelAllCacheWrites() {
 export async function flushOfflineCacheWrites(): Promise<void> {
   const tasks = Array.from(pendingWrites.values(), (v) => v.task);
   cancelAllCacheWrites();
-  await Promise.all(tasks.map((fn) => fn()));
+  await Promise.allSettled(tasks.map((fn) => Promise.resolve().then(fn)));
 }
 
-/** 清理指定 Hub 的全部持久化离线缓存分桶，先递增代际并等待在途写入收敛防删除竞态复活。 */
+/** 清理指定 Hub 的全部持久化离线缓存分桶，通过同 Hub 串行队列确保旧写失效、deleteHub 先于新代写执行。 */
 export async function clearHubOfflineCache(hubId: string | null): Promise<void> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  hubWriteGen.set(cleanHub, getHubGen(cleanHub) + 1);
+  const clearGen = getHubGen(cleanHub) + 1;
+  hubWriteGen.set(cleanHub, clearGen);
   cancelHubCacheWrites(cleanHub);
-  const pending = inFlightWrites.get(cleanHub);
-  if (pending?.size) await Promise.allSettled(Array.from(pending));
-  await backend().deleteHub(cleanHub);
+  await trackHubWrite(
+    cleanHub,
+    async (isCurrent) => {
+      if (isCurrent()) await backend().deleteHub(cleanHub);
+    },
+    { bumpSeq: true, fixedGen: clearGen },
+  );
 }
 
 /** 清空全部 Hub 持久化离线缓存：先递增代际、取消防抖写并等待在途写入收敛，防止残余数据回写。 */
 export async function clearAllOfflineCache(): Promise<void> {
   await drainAllWritesForClear();
-  await backend().clearAll();
+  try {
+    await backend().clearAll();
+  } catch {
+    // 清理异常静默忽略，防止阻断上层登出/重置流程
+  }
 }
