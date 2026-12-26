@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { countFileLines, FORBIDDEN_SQLX_RE, RUST_LINT_BYPASS_RE, SEMVER_RE } from "./check.mjs";
+import { countFileLines, extractTauriRegisteredCommands, FORBIDDEN_SQLX_RE, hasRustLintBypass, SEMVER_RE } from "./check.mjs";
 import {
   checkTsDiscipline,
   getAccessPropName,
@@ -383,7 +383,7 @@ test("SEMVER_RE 严格遵循 SemVer 2.0.0 接受预发布+构建元数据并拒�
   }
 });
 
-test("RUST_LINT_BYPASS_RE 封堵空白与 cfg_attr 形式的 clippy 绕过", () => {
+test("hasRustLintBypass 封堵空白、嵌套括号、clippy::todo、unsafe_code 与 cfg_attr 绕过", () => {
   for (const bad of [
     "#[allow(clippy :: unwrap_used)]",
     "#[allow(clippy:: unwrap_used)]",
@@ -391,11 +391,17 @@ test("RUST_LINT_BYPASS_RE 封堵空白与 cfg_attr 形式的 clippy 绕过", () 
     "# [ allow ( clippy :: expect_used ) ]",
     "#[cfg_attr(not(test), allow(clippy :: unwrap_used))]",
     "#[allow(dead_code, warnings)]",
+    "#[allow(unknown_lints, foo(bar), clippy::todo)]",
+    "#![allow(unsafe_code)]",
   ]) {
-    assert.equal(RUST_LINT_BYPASS_RE.test(bad), true, bad);
+    assert.equal(hasRustLintBypass(bad), true, bad);
   }
-  assert.equal(RUST_LINT_BYPASS_RE.test("#[allow(deprecated)]"), false);
-  assert.equal(RUST_LINT_BYPASS_RE.test("#[allow(dead_code)]"), false);
+  assert.equal(hasRustLintBypass("#[allow(deprecated)]"), false);
+  assert.equal(hasRustLintBypass("#[allow(dead_code)]"), false);
+  assert.deepEqual(
+    [...extractTauriRegisteredCommands("use tauri::generate_handler as gh;\nfn run() { gh![mesh_ping, mesh_pong]; }")],
+    ["mesh_ping", "mesh_pong"],
+  );
 });
 
 test("hasForbiddenSqlx 与 findCrossLayerPathAttrs 封堵分组 use 与 #[path] 跨层绕过", () => {

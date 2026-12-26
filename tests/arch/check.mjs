@@ -16,6 +16,7 @@ import {
   hasForbiddenSqlx,
   isRustTestOnlyFile,
   maskRustNonCode,
+  skipBalanced,
   stripInlineTests,
   stripRustComments,
 } from "./rust.mjs";
@@ -249,6 +250,30 @@ function checkBridgeIpcContract() {
   }
 }
 
+function extractGenerateHandlerAliases(code) {
+  const aliases = [];
+  for (const m of code.matchAll(/\buse\s+([^;]+);/g)) {
+    const stmt = m[1];
+    if (!/\btauri\s*::/.test(stmt)) continue;
+    for (const am of stmt.matchAll(/\bgenerate_handler\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+      if (am[1] !== "_") aliases.push(am[1]);
+    }
+  }
+  return aliases;
+}
+
+export function extractTauriRegisteredCommands(rustSource) {
+  const text = stripRustComments(rustSource);
+  const aliases = extractGenerateHandlerAliases(text).map((a) =>
+    a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+  );
+  const direct = /\b(?:(?:::)?\s*tauri\s*::\s*)?generate_handler\s*!\s*\[([\s\S]*?)\]/;
+  const aliasRe =
+    aliases.length > 0 ? new RegExp(`\\b(?:${aliases.join("|")})\\s*!\\s*\\[([\\s\\S]*?)\\]`) : null;
+  const m = text.match(direct) ?? (aliasRe ? text.match(aliasRe) : null);
+  return new Set(m ? [...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]) : []);
+}
+
 function checkTauriCommandContract() {
   const ts = loadTypeScript(ROOT);
   const sf = parseTs(
@@ -279,9 +304,7 @@ function checkTauriCommandContract() {
     ["desktop", "clients/desktop/src-tauri/src/lib.rs", MOBILE_ONLY_CMDS],
     ["mobile", "clients/mobile/src-tauri/src/lib.rs", DESKTOP_ONLY_CMDS],
   ]) {
-    const text = stripRustComments(fs.readFileSync(path.join(ROOT, file), "utf8"));
-    const m = text.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
-    const cmds = new Set(m ? [...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]) : []);
+    const cmds = extractTauriRegisteredCommands(fs.readFileSync(path.join(ROOT, file), "utf8"));
     for (const cmd of invoked) {
       if (!excluded.has(cmd) && !cmds.has(cmd))
         fail("tauri-cmd-sync", `clients/${label} 缺少命令 ${cmd}`);
@@ -300,8 +323,69 @@ export const SEMVER_RE =
 
 export const FORBIDDEN_SQLX_RE = /\bsqlx\s*::|\buse\s+(?:::\s*)?sqlx\b|\bextern\s+crate\s+sqlx\b/;
 
-export const RUST_LINT_BYPASS_RE =
-  /#\s*!?\s*\[[^\]]*(?<![A-Za-z0-9_])(?:allow|expect)\s*\([^)]*(?:\bwarnings\b|(?:r#)?clippy\s*::\s*(?:r#)?(?:unwrap_used|expect_used|panic|all|restriction)\b)/;
+const BANNED_LINT_RE =
+  /(?<![A-Za-z0-9_])(?:warnings|unsafe_code)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:r#)?clippy\s*::\s*(?:r#)?(?:unwrap_used|expect_used|panic|todo|all|restriction)\b/;
+
+function splitAttrArgs(text) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      const seg = text.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function metaHasLintBypass(metaText) {
+  for (const item of splitAttrArgs(metaText)) {
+    const cfgAttr = /^cfg_attr\s*\(/.exec(item);
+    if (cfgAttr) {
+      const openIdx = cfgAttr[0].length - 1;
+      const closeIdx = skipBalanced(item, openIdx, "(", ")");
+      const args = splitAttrArgs(item.slice(openIdx + 1, closeIdx - 1));
+      if (args.slice(1).some(metaHasLintBypass)) return true;
+      continue;
+    }
+    const lintAttr = /^(?:allow|expect)\s*\(/.exec(item);
+    if (lintAttr) {
+      const openIdx = lintAttr[0].length - 1;
+      const closeIdx = skipBalanced(item, openIdx, "(", ")");
+      if (BANNED_LINT_RE.test(item.slice(openIdx + 1, closeIdx - 1))) return true;
+    }
+  }
+  return false;
+}
+
+/** 检测已遮罩注释与字符串的 Rust 代码中是否存在 allow/expect 绕过红线（支持嵌套括号与 cfg_attr）。 */
+export function hasRustLintBypass(code) {
+  for (let i = 0, n = code.length; i < n; ) {
+    if (code[i] === "#") {
+      let j = i + 1;
+      while (j < n && /\s/.test(code[j])) j += 1;
+      if (code[j] === "!") {
+        j += 1;
+        while (j < n && /\s/.test(code[j])) j += 1;
+      }
+      if (code[j] === "[") {
+        const attrEnd = skipBalanced(code, j, "[", "]");
+        if (metaHasLintBypass(code.slice(j + 1, attrEnd - 1))) return true;
+        i = attrEnd;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
 
 // 2. 检查 server 内部三层单向隔离：[storage, workspace] -> sessions -> [team, gateway]
 function checkServerLayers() {
@@ -377,10 +461,10 @@ function checkRustLintBypasses() {
     const r = rel(file);
     if (isRustTestOnlyFile(r)) continue;
     const code = maskRustNonCode(stripInlineTests(fs.readFileSync(file, "utf8")), true);
-    if (RUST_LINT_BYPASS_RE.test(code)) {
+    if (hasRustLintBypass(code)) {
       fail(
         "rust-no-lint-bypass",
-        `${r} 生产代码禁止通过 allow/expect(warnings/clippy::...) 绕过红线`,
+        `${r} 生产代码禁止通过 allow/expect(warnings/unsafe_code/clippy::...) 绕过红线`,
       );
     }
   }

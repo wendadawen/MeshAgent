@@ -349,20 +349,37 @@ export function findInlineTestRanges(src) {
   return ranges;
 }
 
-/** 扫描 Rust 测试切片中未经 `allow-sleep:` 豁免的裸 `sleep(` / `sleep_until(` 调用行号（遮罩注释与字符串）。 */
-export function findTestSleepLines(slice, startLine = 0) {
-  const rawLines = slice.split("\n");
-  const codeLines = maskRustNonCode(slice, true).split("\n");
-  const hits = [];
-  for (let i = 0; i < codeLines.length; i += 1) {
-    if (
-      /\bsleep(?:_until)?\s*\(/.test(codeLines[i] ?? "") &&
-      !(rawLines[i] ?? "").includes("allow-sleep:")
-    ) {
-      hits.push(startLine + i + 1);
+function collectSleepAliases(code) {
+  const aliases = new Set();
+  for (const m of code.matchAll(/\buse\s+([^;]+);/g)) {
+    const stmt = m[1];
+    for (const am of stmt.matchAll(/\b(?:r#)?sleep(?:_until|_ms)?\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+      if (am[1] !== "_") aliases.add(am[1]);
     }
   }
-  return hits;
+  return aliases;
+}
+
+function hasValidAllowSleepReason(rawLine) {
+  const noStr = rawLine.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  return /(?:\/\/|\/\*)\s*allow-sleep:\s*[^*\s]/.test(noStr);
+}
+
+/** 扫描 Rust 测试切片中未经 `allow-sleep: <理由>` 豁免的裸 `sleep` / `sleep_until` / `sleep_ms` 及别名调用行号。 */
+export function findTestSleepLines(slice, startLine = 0) {
+  const rawLines = slice.split("\n");
+  const code = maskRustNonCode(slice, true);
+  const aliases = [...collectSleepAliases(code)].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const names = ["sleep(?:_until|_ms)?", ...aliases].join("|");
+  const callRe = new RegExp(`(?<!\\bfn\\s+)\\b(?:${names})\\s*\\(`, "g");
+  const hits = new Set();
+  for (const m of code.matchAll(callRe)) {
+    const lineIdx = code.slice(0, m.index).split("\n").length - 1;
+    if (!hasValidAllowSleepReason(rawLines[lineIdx] ?? "")) {
+      hits.add(startLine + lineIdx + 1);
+    }
+  }
+  return [...hits].sort((a, b) => a - b);
 }
 
 export function stripInlineTests(src) {

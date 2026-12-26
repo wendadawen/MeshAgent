@@ -72,12 +72,104 @@ export function hasForbiddenSqlx(code) {
   return false;
 }
 
+function unescapeRustString(raw) {
+  return raw.replace(
+    /\\\r?\n[ \t]*|\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F_]{1,6})\}|\\([nrt0\\'"])/g,
+    (_, hex, uni, esc) => {
+      if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (uni !== undefined) {
+        const cp = Number.parseInt(uni.replaceAll("_", ""), 16);
+        return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      if (esc !== undefined) {
+        return { n: "\n", r: "\r", t: "\t", 0: "\0", "\\": "\\", "'": "'", '"': '"' }[esc] ?? esc;
+      }
+      return "";
+    },
+  );
+}
+
+function parseRustStringLiteral(src, pos) {
+  let i = pos;
+  while (i < src.length && /\s/.test(src[i])) i += 1;
+  if (src[i] === '"') {
+    let j = i + 1;
+    while (j < src.length && src[j] !== '"') {
+      if (src[j] === "\\") j += src[j + 1] === "\r" && src[j + 2] === "\n" ? 3 : 2;
+      else j += 1;
+    }
+    if (j >= src.length) return null;
+    return { value: unescapeRustString(src.slice(i + 1, j)), end: j + 1 };
+  }
+  if (src[i] === "r") {
+    let j = i + 1;
+    let hashes = 0;
+    while (src[j] === "#") {
+      hashes += 1;
+      j += 1;
+    }
+    if (src[j] === '"') {
+      const close = `"${"#".repeat(hashes)}`;
+      const end = src.indexOf(close, j + 1);
+      if (end === -1) return null;
+      return { value: src.slice(j + 1, end), end: end + close.length };
+    }
+  }
+  return null;
+}
+
+function splitMetaItems(body) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0, n = body.length; i < n; ) {
+    const ch = body[i];
+    if (ch === '"' || (ch === "r" && (body[i + 1] === '"' || body[i + 1] === "#") && (i === 0 || !/[A-Za-z0-9_]/.test(body[i - 1])))) {
+      const str = parseRustStringLiteral(body, i);
+      if (str) {
+        i = str.end;
+        continue;
+      }
+    }
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      const seg = body.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    }
+    i += 1;
+  }
+  const tail = body.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function collectPathTargetsFromMeta(metaBody, out) {
+  for (const item of splitMetaItems(metaBody)) {
+    const pathMatch = /^(?:r#)?path\s*=/.exec(item);
+    if (pathMatch) {
+      const str = parseRustStringLiteral(item, pathMatch[0].length);
+      if (str && item.slice(str.end).trim() === "" && str.value) out.push(str.value);
+      continue;
+    }
+    const cfgAttrMatch = /^cfg_attr\s*\(/.exec(item);
+    if (cfgAttrMatch) {
+      const openIdx = cfgAttrMatch[0].length - 1;
+      const closeIdx = skipBalanced(item, openIdx, "(", ")");
+      if (closeIdx <= item.length && item.slice(closeIdx).trim() === "") {
+        const args = splitMetaItems(item.slice(openIdx + 1, closeIdx - 1));
+        for (const sub of args.slice(1)) collectPathTargetsFromMeta(sub, out);
+      }
+    }
+  }
+}
+
 /** 扫描 `#[path = "..."]` 与 `#[cfg_attr(..., path = "...")]` 是否跨层指向 `forbid` 目录/文件。 */
 export function findCrossLayerPathAttrs(codeWithStrings, fileRel, forbid) {
   const hits = new Set();
   const baseDir = path.posix.dirname(fileRel);
   const serverPrefix = "crates/server/src/";
-  const pathAttrRe = /(?:^|[\[,(\s])path\s*=\s*(?:r(#*)"([^"]*)"\1|"((?:\\.|[^"\\])*)")/g;
   for (let i = 0, n = codeWithStrings.length; i < n; ) {
     if (codeWithStrings[i] === "#") {
       let j = i + 1;
@@ -89,10 +181,11 @@ export function findCrossLayerPathAttrs(codeWithStrings, fileRel, forbid) {
       if (codeWithStrings[j] === "[") {
         const attrEnd = skipBalanced(codeWithStrings, j, "[", "]");
         const inner = codeWithStrings.slice(j + 1, attrEnd - 1);
-        for (const match of inner.matchAll(pathAttrRe)) {
-          const rawTarget = match[2] ?? match[3]?.replace(/\\(.)/g, "$1") ?? "";
-          if (!rawTarget) continue;
-          const resolved = path.posix.normalize(path.posix.join(baseDir, rawTarget));
+        const targets = [];
+        collectPathTargetsFromMeta(inner, targets);
+        for (const rawTarget of targets) {
+          const normalized = rawTarget.replaceAll("\\", "/");
+          const resolved = path.posix.normalize(path.posix.join(baseDir, normalized));
           if (resolved.startsWith(serverPrefix)) {
             const seg = resolved.slice(serverPrefix.length).split("/")[0]?.replace(/\.rs$/, "");
             if (seg && forbid.has(seg)) hits.add(seg);
