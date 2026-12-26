@@ -135,7 +135,10 @@ pub(super) fn advance_beat_on_timeout(
     {
         p.progress_mark = progress_at;
         p.stalled_extended = false;
-        let next_deadline = progress_at + step_limit;
+        let mut next_deadline = progress_at + step_limit;
+        if let Some(dc) = p.deadline_cap {
+            next_deadline = next_deadline.min(dc);
+        }
         if next_deadline > tick {
             p.deadline = next_deadline;
             return Ok(());
@@ -276,13 +279,13 @@ impl ProbeState {
         }
         let sent_at = Instant::now();
         let (next_deadline, deadline_cap) = if force_refresh {
-            (sent_at + probe_limit, None)
+            (sent_at + probe_limit, Some(sent_at + probe_limit))
         } else {
             match self.beat {
                 Beat::Pending(p) if !p.is_probe && p.deadline < sent_at + probe_limit => {
                     (p.deadline, Some(p.deadline))
                 }
-                _ => (sent_at + probe_limit, None),
+                _ => (sent_at + probe_limit, Some(sent_at + probe_limit)),
             }
         };
         self.send_beat(

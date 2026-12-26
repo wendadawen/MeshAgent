@@ -8,13 +8,28 @@ use mesh_protocol::{
 };
 use mesh_transport::{Channel, Dialer};
 
-use crate::conn::routes::{DialError, dial_candidates};
-use crate::traits::{ConnectorError, HubConfig};
+use crate::conn::routes::{DialError, dial_candidates, dial_relay_candidates};
+use crate::traits::{ConnectionVia, ConnectorError, HubConfig, NetworkMode};
 
 /// 单次配对兑换总超时（覆盖 LAN 快速探测 + WSS 中继握手 + 兑换往返）。
 const PAIR_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// 自动模式且有中继兜底时，局域网 `Hello -> Welcome` 握手快速回退上限。
+const PAIR_LAN_HANDSHAKE_CAP: Duration = Duration::from_secs(3);
+
+fn map_dial_err(err: DialError) -> ConnectorError {
+    match err {
+        DialError::NoEndpoints => ConnectorError::Transport("未配置可用连接地址".into()),
+        DialError::KeyMismatch(detail) => {
+            ConnectorError::Remote(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
+        }
+        DialError::Timeout(msg) => ConnectorError::Timeout(msg),
+        DialError::Transient(msg) => ConnectorError::Transport(msg),
+        DialError::Cancelled => ConnectorError::Transport("配对已取消".into()),
+    }
+}
 
 /// 临时连上目标 Hub 兑换一次性配对码，成功后立即关闭通道并返回 Link 凭证。
+/// 若自动模式下局域网在 `Hello -> Welcome` 阶段黑洞超时（尚未发送一次性配对码），立即回退健康中继。
 pub(crate) async fn redeem_pairing_once(
     dialer: Arc<dyn Dialer>,
     config: &HubConfig,
@@ -22,28 +37,52 @@ pub(crate) async fn redeem_pairing_once(
     link_name: &str,
     handshake_timeout: Duration,
 ) -> Result<String, ConnectorError> {
-    let (channel, _) = dial_candidates(&dialer, config, handshake_timeout, None)
+    let has_relay_fallback = config.network_mode == NetworkMode::Auto
+        && config
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let (channel, via) = dial_candidates(&dialer, config, handshake_timeout, None)
         .await
-        .map_err(|err| match err {
-            DialError::NoEndpoints => ConnectorError::Transport("未配置可用连接地址".into()),
-            DialError::KeyMismatch(detail) => {
-                ConnectorError::Remote(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
+        .map_err(map_dial_err)?;
+    let hs_timeout = if via == ConnectionVia::Lan && has_relay_fallback {
+        handshake_timeout.min(PAIR_LAN_HANDSHAKE_CAP)
+    } else {
+        handshake_timeout
+    };
+    let active = match handshake_pairing(channel.as_ref(), hs_timeout).await {
+        Ok(()) => channel,
+        Err(err @ ConnectorError::Remote(_)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return Err(err);
+        }
+        Err(lan_err) if via == ConnectionVia::Lan && has_relay_fallback => {
+            tracing::debug!("配对局域网握手失败，回退中继重试: {lan_err}");
+            let _ = tokio::time::timeout(Duration::from_millis(200), channel.close()).await;
+            let (relay_ch, _) = dial_relay_candidates(&dialer, config, handshake_timeout, None)
+                .await
+                .map_err(map_dial_err)?;
+            if let Err(err) = handshake_pairing(relay_ch.as_ref(), handshake_timeout).await {
+                let _ = tokio::time::timeout(Duration::from_secs(1), relay_ch.close()).await;
+                return Err(err);
             }
-            DialError::Timeout(msg) => ConnectorError::Timeout(msg),
-            DialError::Transient(msg) => ConnectorError::Transport(msg),
-            DialError::Cancelled => ConnectorError::Transport("配对已取消".into()),
-        })?;
-    let res = exchange_code(channel.as_ref(), code, link_name, handshake_timeout).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            relay_ch
+        }
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return Err(err);
+        }
+    };
+    let res = send_redeem_code(active.as_ref(), code, link_name).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), active.close()).await;
     res
 }
 
-async fn exchange_code(
+async fn handshake_pairing(
     channel: &dyn Channel,
-    code: &str,
-    link_name: &str,
     handshake_timeout: Duration,
-) -> Result<String, ConnectorError> {
+) -> Result<(), ConnectorError> {
     let hello = ClientFrame::Hello {
         protocol_version: PROTOCOL_VERSION,
         token: None,
@@ -52,11 +91,17 @@ async fn exchange_code(
     send_json(channel, &hello, handshake_timeout).await?;
     let welcome = recv_frame(channel, handshake_timeout).await?;
     match welcome {
-        ServerFrame::Welcome { .. } => {}
-        ServerFrame::Rejected { error } => return Err(ConnectorError::Remote(error)),
-        _ => return Err(ConnectorError::Transport("配对握手响应无效".into())),
+        ServerFrame::Welcome { .. } => Ok(()),
+        ServerFrame::Rejected { error } => Err(ConnectorError::Remote(error)),
+        _ => Err(ConnectorError::Transport("配对握手响应无效".into())),
     }
+}
 
+async fn send_redeem_code(
+    channel: &dyn Channel,
+    code: &str,
+    link_name: &str,
+) -> Result<String, ConnectorError> {
     let req = ClientFrame::Request {
         id: 1,
         command: Command::RedeemPairingCode {

@@ -79,6 +79,30 @@ pub(super) async fn dial_lan_candidates(
         Vec::new(),
         timeout,
         timeout,
+        false,
+        cancel_rx,
+    )
+    .await
+}
+
+/// 仅拨号中继候选（供配对路径在局域网握手黑洞后回退健康中继）。
+pub(super) async fn dial_relay_candidates(
+    dialer: &Arc<dyn Dialer>,
+    config: &HubConfig,
+    timeout: Duration,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
+    let relay_endpoints = build_endpoints(config)
+        .into_iter()
+        .find_map(|(via, eps)| (via == ConnectionVia::Relay).then_some(eps))
+        .unwrap_or_default();
+    dial_groups(
+        dialer,
+        Vec::new(),
+        relay_endpoints,
+        timeout,
+        timeout,
+        false,
         cancel_rx,
     )
     .await
@@ -91,8 +115,26 @@ pub(super) async fn dial_candidates(
     handshake_timeout: Duration,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    dial_candidates_with_head_start(dialer, config, handshake_timeout, LAN_HEAD_START, cancel_rx)
-        .await
+    dial_candidates_ordered(dialer, config, handshake_timeout, false, cancel_rx).await
+}
+
+/// 支持在局域网降级冷却期内中继优先拨号，避免坏局域网反复掐断健康中继。
+pub(super) async fn dial_candidates_ordered(
+    dialer: &Arc<dyn Dialer>,
+    config: &HubConfig,
+    handshake_timeout: Duration,
+    prefer_relay: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
+    dial_candidates_with_head_start(
+        dialer,
+        config,
+        handshake_timeout,
+        LAN_HEAD_START,
+        prefer_relay,
+        cancel_rx,
+    )
+    .await
 }
 
 async fn dial_candidates_with_head_start(
@@ -100,6 +142,7 @@ async fn dial_candidates_with_head_start(
     config: &HubConfig,
     handshake_timeout: Duration,
     head_start: Duration,
+    prefer_relay: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
     let mut lan_endpoints = Vec::new();
@@ -116,6 +159,7 @@ async fn dial_candidates_with_head_start(
         relay_endpoints,
         handshake_timeout,
         head_start,
+        prefer_relay,
         cancel_rx,
     )
     .await
@@ -123,48 +167,55 @@ async fn dial_candidates_with_head_start(
 
 async fn dial_groups(
     dialer: &Arc<dyn Dialer>,
-    lan_endpoints: Vec<Endpoint>,
+    mut lan_endpoints: Vec<Endpoint>,
     mut relay_endpoints: Vec<Endpoint>,
     handshake_timeout: Duration,
     head_start: Duration,
+    prefer_relay: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
     if lan_endpoints.is_empty() && relay_endpoints.is_empty() {
         return Err(DialError::NoEndpoints);
     }
+    let has_lan = !lan_endpoints.is_empty();
     let has_relay = !relay_endpoints.is_empty();
     let overall_deadline = Instant::now() + handshake_timeout;
     let head_start_deadline = overall_deadline.min(Instant::now() + head_start);
 
-    let mut lan_tasks = tokio::task::JoinSet::new();
-    for endpoint in lan_endpoints {
-        let dialer = Arc::clone(dialer);
-        lan_tasks.spawn(async move { dialer.connect(&endpoint).await });
-    }
-    let mut relay_tasks = tokio::task::JoinSet::new();
-    let mut relay_started = !has_relay;
-    let spawn_relay = |tasks: &mut tokio::task::JoinSet<_>, endpoints: &mut Vec<Endpoint>| {
+    let spawn_batch = |tasks: &mut tokio::task::JoinSet<_>, endpoints: &mut Vec<Endpoint>| {
         for endpoint in endpoints.drain(..) {
             let dialer = Arc::clone(dialer);
             tasks.spawn(async move { dialer.connect(&endpoint).await });
         }
     };
-    if lan_tasks.is_empty() && !relay_started {
-        spawn_relay(&mut relay_tasks, &mut relay_endpoints);
+    let mut lan_tasks = tokio::task::JoinSet::new();
+    let mut relay_tasks = tokio::task::JoinSet::new();
+    let mut lan_started = !has_lan;
+    let mut relay_started = !has_relay;
+    if prefer_relay && has_relay {
+        spawn_batch(&mut relay_tasks, &mut relay_endpoints);
+        relay_started = true;
+    } else if has_lan {
+        spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+        lan_started = true;
+    } else {
+        spawn_batch(&mut relay_tasks, &mut relay_endpoints);
         relay_started = true;
     }
 
     let mut cancel_owned = cancel_rx.cloned();
     let mut last_error = String::from("建立通道超时");
     let mut lan_key_rejected: Option<String> = None;
+    let mut relay_key_rejected: Option<String> = None;
     let mut lan_transient_failed = false;
     let mut relay_transient_failed = false;
     let mut timed_out = false;
 
     loop {
-        if relay_started && lan_tasks.is_empty() && relay_tasks.is_empty() {
+        if lan_started && relay_started && lan_tasks.is_empty() && relay_tasks.is_empty() {
             break;
         }
+        let secondary_pending = !lan_started || !relay_started;
         let wait_cancel = async {
             match cancel_owned.as_mut() {
                 Some(rx) => until_cancelled(rx).await,
@@ -180,7 +231,7 @@ async fn dial_groups(
             }
             _ = sleep_until(overall_deadline) => {
                 timed_out = true;
-                if !lan_tasks.is_empty() {
+                if has_lan && (!lan_started || !lan_tasks.is_empty()) {
                     lan_transient_failed = true;
                 }
                 if has_relay && (!relay_started || !relay_tasks.is_empty()) {
@@ -210,7 +261,7 @@ async fn dial_groups(
                     }
                 }
                 if lan_tasks.is_empty() && !relay_started {
-                    spawn_relay(&mut relay_tasks, &mut relay_endpoints);
+                    spawn_batch(&mut relay_tasks, &mut relay_endpoints);
                     relay_started = true;
                 }
             }
@@ -222,10 +273,9 @@ async fn dial_groups(
                         return Ok((channel, ConnectionVia::Relay));
                     }
                     Ok(Err(TransportError::PublicKeyMismatch(detail))) => {
-                        // 中继按 hub_id 精准路由，公钥失配必为中间人或 Hub 重置，立即终止拨号。
-                        lan_tasks.abort_all();
-                        relay_tasks.abort_all();
-                        return Err(DialError::KeyMismatch(detail));
+                        // 记录中继公钥失配但不立即中止在途局域网拨号，允许健康局域网继续胜出。
+                        relay_key_rejected = Some(detail.clone());
+                        last_error = detail;
                     }
                     Ok(Err(err)) => {
                         relay_transient_failed = true;
@@ -235,14 +285,27 @@ async fn dial_groups(
                         relay_transient_failed = true;
                     }
                 }
+                if relay_tasks.is_empty() && !lan_started {
+                    spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+                    lan_started = true;
+                }
             }
-            _ = sleep_until(head_start_deadline), if !relay_started => {
-                spawn_relay(&mut relay_tasks, &mut relay_endpoints);
-                relay_started = true;
+            _ = sleep_until(head_start_deadline), if secondary_pending => {
+                if !relay_started {
+                    spawn_batch(&mut relay_tasks, &mut relay_endpoints);
+                    relay_started = true;
+                }
+                if !lan_started {
+                    spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+                    lan_started = true;
+                }
             }
         }
     }
 
+    if let Some(detail) = relay_key_rejected {
+        return Err(DialError::KeyMismatch(detail));
+    }
     // 仅当其余局域网候选与中继均未遭遇瞬态失败、仅剩明确公钥失配时，才终止重连。
     if !relay_transient_failed
         && !lan_transient_failed
@@ -370,6 +433,7 @@ mod tests {
             &auto_cfg(),
             Duration::from_secs(2),
             Duration::from_millis(40),
+            false,
             None,
         )
         .await
@@ -394,6 +458,7 @@ mod tests {
             &auto_cfg(),
             Duration::from_secs(2),
             Duration::from_millis(200),
+            false,
             None,
         )
         .await
@@ -418,6 +483,7 @@ mod tests {
                 &auto_cfg(),
                 Duration::from_secs(1),
                 Duration::from_millis(50),
+                false,
                 None,
             )
             .await,
@@ -435,6 +501,7 @@ mod tests {
                 &auto_cfg(),
                 Duration::from_secs(2),
                 Duration::from_millis(20),
+                false,
                 None,
             )
             .await,

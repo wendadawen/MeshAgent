@@ -17,7 +17,7 @@ use super::beat::Beat;
 use super::io::{
     ConnIo, Incoming, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response,
 };
-use super::routes::{DialError, dial_candidates};
+use super::routes::{DialError, dial_candidates_ordered};
 use super::{ConnMachine, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled, wait_rewake};
 
 impl SessionEnd {
@@ -109,6 +109,21 @@ pub(super) async fn handshake_conn_io(
 }
 
 impl ConnMachine {
+    fn has_relay_fallback(&self) -> bool {
+        self.args.config.network_mode == NetworkMode::Auto
+            && self
+                .args
+                .config
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    fn degrade_lan(&mut self) {
+        self.lan_degraded_until = Some(Instant::now() + self.args.timing.lan_degrade_cooldown);
+    }
+
     pub(super) async fn run_session(&mut self) -> SessionEnd {
         let (channel, via) = match self.open_channel().await {
             Ok(pair) => pair,
@@ -128,9 +143,31 @@ impl ConnMachine {
                 let frame_gen = self.args.frames.activate_conn(self.hub_id());
                 io.activate_frames(frame_gen);
                 self.publish_connected(&view);
-                self.steady(&mut io, view, &mut pending).await
+                let (end, final_via, elapsed) = self.steady(&mut io, view, &mut pending).await;
+                if final_via == ConnectionVia::Lan
+                    && let SessionEnd::Lost(ref msg) = end
+                    && (elapsed < self.args.timing.min_healthy_duration || msg.contains("心跳超时"))
+                {
+                    self.degrade_lan();
+                } else if final_via == ConnectionVia::Lan
+                    && elapsed >= self.args.timing.min_healthy_duration
+                    && !matches!(end, SessionEnd::Lost(_))
+                {
+                    self.lan_degraded_until = None;
+                }
+                end
             }
-            Err(end) => end,
+            Err(end) => {
+                if via == ConnectionVia::Lan && matches!(end, SessionEnd::Lost(_)) {
+                    self.degrade_lan();
+                    if self.has_relay_fallback() {
+                        io.shutdown(&end, pending, self.hub_id()).await;
+                        self.args.frames.disconnect(self.hub_id());
+                        return SessionEnd::FallbackRelay;
+                    }
+                }
+                end
+            }
         };
         io.shutdown(&end, pending, self.hub_id()).await;
         self.args.frames.disconnect(self.hub_id());
@@ -143,12 +180,16 @@ impl ConnMachine {
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
         let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
+        let prefer_relay = self
+            .lan_degraded_until
+            .is_some_and(|until| Instant::now() < until);
         let mut cancel_rx = self.cancel_rx.clone();
         let mut wake_rx = self.wake_rx.clone();
-        let dial = dial_candidates(
+        let dial = dial_candidates_ordered(
             &self.args.dialer,
             &self.args.config,
             self.args.timing.handshake_timeout,
+            prefer_relay,
             Some(&self.cancel_rx),
         );
         let res = tokio::select! {

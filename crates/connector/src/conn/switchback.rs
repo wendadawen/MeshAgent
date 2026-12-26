@@ -12,6 +12,9 @@ use tokio::time::Instant;
 
 use super::ConnTiming;
 
+/// 连续探优失败后响应唤醒重置退避的最小节流间隔，防止高频 `wake_active()` 击穿指数退避。
+const WAKE_RESET_THROTTLE: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 pub(super) struct SwitchbackState {
     /// 最近一次回切局域网后的防乒乓冷却截止时刻。
@@ -20,6 +23,8 @@ pub(super) struct SwitchbackState {
     failures: u32,
     /// 下一次允许发起后台 LAN 探优的时间戳（仅当前处于 Relay 稳态时为 `Some`）。
     next_probe_at: Option<Instant>,
+    /// 最近一次真正清零失败退避的唤醒时刻，用于节流高频唤醒风暴。
+    last_wake_reset: Option<Instant>,
 }
 
 impl SwitchbackState {
@@ -51,8 +56,15 @@ impl SwitchbackState {
         self.next_probe_at = Some(self.apply_cooldown(due));
     }
 
-    /// 收到切网/前台唤醒事件：立即清零失败退避（仍受防乒乓冷却约束）。
+    /// 收到切网/前台唤醒事件：节流清零失败退避（仍受防乒乓冷却与节流窗口约束）。
     pub(super) fn on_wake(&mut self, now: Instant) {
+        if self
+            .last_wake_reset
+            .is_some_and(|prev| now.saturating_duration_since(prev) < WAKE_RESET_THROTTLE)
+        {
+            return;
+        }
+        self.last_wake_reset = Some(now);
         self.failures = 0;
         if self.next_probe_at.is_some() {
             self.next_probe_at = Some(self.apply_cooldown(now));

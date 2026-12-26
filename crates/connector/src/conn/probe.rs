@@ -135,7 +135,7 @@ async fn dial_and_handshake(
                 SessionEnd::Rejected(err) if !args.lan_only => ReplacementErr::Rejected(err),
                 SessionEnd::Rejected(err) => ReplacementErr::Transient(err.detail),
                 SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
-                SessionEnd::Cancelled | SessionEnd::Rewake => {
+                SessionEnd::Cancelled | SessionEnd::Rewake | SessionEnd::FallbackRelay => {
                     ReplacementErr::Transient("已取消".into())
                 }
             })
@@ -167,6 +167,8 @@ pub(super) struct DrainContext {
     pub(super) active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub(super) state_tx: watch::Sender<(ConnectionState, u64)>,
     pub(super) conn_gen: u64,
+    /// 发起替代建连或切链前观测到的 `hub_names` 修订号，防止排空旧连接滞后响应回滚新名。
+    pub(super) base_name_rev: Option<u64>,
     pub(super) hub_id: String,
 }
 
@@ -190,12 +192,7 @@ pub(super) fn spawn_drain_healthy_conn(
         return;
     }
 
-    let mut base_name_rev = ctx
-        .hub_names
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&ctx.hub_id)
-        .map(|(rev, _)| *rev);
+    let mut base_name_rev = ctx.base_name_rev;
 
     drain_tasks.spawn(async move {
         let now = Instant::now();

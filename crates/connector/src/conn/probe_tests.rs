@@ -43,6 +43,7 @@ async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
             state_tx,
             conn_gen: 1,
             hub_id: "h-drain".into(),
+            base_name_rev: None,
         },
         Duration::from_secs(30),
     );
@@ -104,6 +105,11 @@ async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_cur
             state_tx,
             conn_gen: 1,
             hub_id: "h-sw".into(),
+            base_name_rev: hub_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("h-sw")
+                .map(|(r, _)| *r),
         },
         Duration::from_secs(5),
     );
@@ -175,6 +181,11 @@ async fn drain_healthy_conn_ignores_hub_settings_reply_for_stale_gen() {
             state_tx,
             conn_gen: 1,
             hub_id: "h-sw".into(),
+            base_name_rev: hub_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("h-sw")
+                .map(|(r, _)| *r),
         },
         Duration::from_secs(5),
     );
@@ -370,6 +381,11 @@ async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
             state_tx,
             conn_gen: 1,
             hub_id: "h-rev".into(),
+            base_name_rev: hub_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("h-rev")
+                .map(|(r, _)| *r),
         },
         Duration::from_secs(5),
     );

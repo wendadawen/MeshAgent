@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mesh_protocol::{ClientFrame, ErrorPayload};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::traits::{ConnectionVia, ConnectorError, NetworkMode};
@@ -25,9 +24,6 @@ use super::routes::build_lan_endpoints;
 use super::session::{InboundEffect, LiveView};
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled, wait_wake};
 
-/// 半开替代切链（`ReplacementDone`）时旧连接仅保留极短收尾窗口，避免长时间保活死套接字。
-const REPLACEMENT_DRAIN_CAP: Duration = Duration::from_millis(500);
-
 enum Wake {
     Cancel,
     ProbeNow,
@@ -47,7 +43,7 @@ impl ConnMachine {
         io: &mut ConnIo,
         mut view: LiveView,
         pending: &mut Pending,
-    ) -> SessionEnd {
+    ) -> (SessionEnd, ConnectionVia, Duration) {
         // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发主动探活。
         let _ = self.wake_rx.borrow_and_update();
         let connected_at = Instant::now();
@@ -62,7 +58,6 @@ impl ConnMachine {
         let mut last_inbound_at = connected_at;
         let mut last_inflight_probe_at: Option<Instant> = None;
         let mut probe = ProbeState::new(connected_at);
-        let mut drain_tasks: JoinSet<()> = JoinSet::new();
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.hub_id().to_owned();
         let mut last_tick = (SystemTime::now(), connected_at);
@@ -96,7 +91,7 @@ impl ConnMachine {
                 _ = wait_wake(&mut self.wake_rx) => Wake::ProbeNow,
                 res = wait_replacement(&mut probe.replacement) => Wake::Cutover { switchback: false, res },
                 res = wait_replacement(&mut probe.switchback_task) => Wake::Cutover { switchback: true, res },
-                Some(_) = drain_tasks.join_next(), if !drain_tasks.is_empty() => Wake::DrainReaped,
+                Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => Wake::DrainReaped,
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
                 rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
@@ -162,7 +157,7 @@ impl ConnMachine {
                     let drain_timeout = if switchback {
                         self.args.timing.request_timeout
                     } else {
-                        probe_limit.min(REPLACEMENT_DRAIN_CAP)
+                        probe_limit
                     };
                     last_inbound_at = self.swap_ready_conn(
                         ready,
@@ -171,7 +166,6 @@ impl ConnMachine {
                             pending,
                             view: &mut view,
                             probe: &mut probe,
-                            drain_tasks: &mut drain_tasks,
                         },
                         switchback,
                         drain_timeout,
@@ -379,16 +373,16 @@ impl ConnMachine {
             }
         };
         drop(probe);
-        drain_tasks.abort_all();
-        while drain_tasks.join_next().await.is_some() {}
-        // 仅当连接稳定存活达到最小健康时长后才复位重连退避，避免握手后秒断陷入 200ms 自旋风暴。
-        if connected_at.elapsed() >= self.args.timing.min_healthy_duration {
+        // 仅主动取消/退出时由 `ConnMachine::run` 统一中止排空任务；
+        // 推测性回切 LAN 瞬断时保留健康 Relay 上的在途 RPC 排空任务继续完成。
+        let elapsed = connected_at.elapsed();
+        if elapsed >= self.args.timing.min_healthy_duration {
             self.attempt = 0;
             self.backoff = self.args.timing.backoff_initial;
             self.last_rewake = None;
             self.consecutive_rewakes = 0;
         }
-        end
+        (end, view.via, elapsed)
     }
 
     fn replacement_args(&self, timeout: Duration, lan_only: bool) -> ReplacementArgs {
@@ -425,7 +419,14 @@ impl ConnMachine {
             .activate_frames(self.args.frames.activate_conn(&hub_id));
         reap_abandoned(target.pending, &self.args.frames, &hub_id);
         let old_pending = std::mem::take(target.pending);
-        // 先按建连起始修订号合并新连接视图，再启动旧连接排空任务，杜绝排空响应与旧 Welcome 竞态倒灌。
+        // 先捕获切链前修订号再合并新连接视图，避免新 Welcome 推高修订号后放行旧连接滞后改名回滚。
+        let pre_swap_name_rev = self
+            .args
+            .hub_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hub_id)
+            .map(|(rev, _)| *rev);
         self.apply_swapped_view(
             target.view,
             ready.view,
@@ -436,7 +437,7 @@ impl ConnMachine {
             retire_dead_conn(old_io, old_pending, &self.args.frames, &hub_id);
         } else {
             spawn_drain_healthy_conn(
-                target.drain_tasks,
+                &mut self.drain_tasks,
                 old_io,
                 old_pending,
                 DrainContext {
@@ -445,6 +446,7 @@ impl ConnMachine {
                     active_gens: Arc::clone(&self.args.active_gens),
                     state_tx: self.state_tx.clone(),
                     conn_gen: self.args.conn_gen,
+                    base_name_rev: pre_swap_name_rev,
                     hub_id,
                 },
                 drain_timeout,
@@ -453,6 +455,7 @@ impl ConnMachine {
         let swapped_at = Instant::now();
         target.probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
         if switchback {
+            self.lan_degraded_until = None;
             self.switchback
                 .on_switched_to_lan(swapped_at, &self.args.timing);
         } else if target.view.via == ConnectionVia::Relay {
@@ -472,7 +475,6 @@ struct SwapTarget<'a> {
     pending: &'a mut Pending,
     view: &'a mut LiveView,
     probe: &'a mut ProbeState,
-    drain_tasks: &'a mut JoinSet<()>,
 }
 
 #[cfg(test)]

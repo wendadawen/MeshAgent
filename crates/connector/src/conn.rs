@@ -1,6 +1,9 @@
 //! 单条 Hub 长连接：局域网优先、强心跳、抖动退避重连、唤醒竞速替换、`since_seq` 续传与中继→局域网回切。
 
 mod beat;
+#[cfg(test)]
+#[path = "conn/fix2_tests.rs"]
+mod fix2_tests;
 mod io;
 pub(crate) mod pair;
 mod probe;
@@ -51,6 +54,8 @@ pub(crate) const SWITCHBACK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const SWITCHBACK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// 连续探优失败时的最大退避上限。
 pub(crate) const SWITCHBACK_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// 局域网握手/稳态黑洞后的降级冷却时长（期间优先走健康中继）。
+pub(crate) const LAN_DEGRADE_COOLDOWN: Duration = Duration::from_secs(30);
 /// 局域网探优单次拨号与握手超时。
 pub(crate) const SWITCHBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -84,6 +89,7 @@ pub(crate) struct ConnTiming {
     pub switchback_cooldown: Duration,
     pub switchback_backoff_max: Duration,
     pub switchback_probe_timeout: Duration,
+    pub lan_degrade_cooldown: Duration,
 }
 
 impl ConnTiming {
@@ -120,6 +126,7 @@ impl Default for ConnTiming {
             switchback_cooldown: SWITCHBACK_COOLDOWN,
             switchback_backoff_max: SWITCHBACK_BACKOFF_MAX,
             switchback_probe_timeout: SWITCHBACK_PROBE_TIMEOUT,
+            lan_degrade_cooldown: LAN_DEGRADE_COOLDOWN,
         }
     }
 }
@@ -149,6 +156,8 @@ pub(crate) struct ConnArgs {
 #[derive(Debug)]
 enum SessionEnd {
     Cancelled,
+    /// 局域网握手后黑洞立刻切向健康中继（不累加退避、不污染切网唤醒防抖）。
+    FallbackRelay,
     /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。
     Rewake,
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
@@ -176,6 +185,10 @@ struct ConnMachine {
     backoff: Duration,
     /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
     switchback: SwitchbackState,
+    /// 局域网握手/稳态黑洞后优先走中继的冷却截止时刻，防止坏 LAN 饿死健康中继。
+    lan_degraded_until: Option<Instant>,
+    /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
+    drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
     /// 底层传输连接代际号：每次握手成功或无感切链成功后单调递增，通知前端重报聚焦与重附推流。
@@ -212,6 +225,8 @@ pub(crate) fn spawn_conn(
             attempt: 0,
             backoff,
             switchback: SwitchbackState::default(),
+            lan_degraded_until: None,
+            drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
         };
@@ -231,6 +246,13 @@ impl ConnMachine {
             }
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
+                SessionEnd::FallbackRelay => {
+                    tracing::debug!(
+                        hub = %self.args.config.hub_id,
+                        "局域网握手异常，冷却局域网并立即回退健康中继"
+                    );
+                    self.fail_queued();
+                }
                 SessionEnd::Rewake => {
                     tracing::debug!(
                         hub = %self.args.config.hub_id,
@@ -277,6 +299,8 @@ impl ConnMachine {
             }
         }
         self.publish(ConnectionState::Disconnected { reason });
+        self.drain_tasks.abort_all();
+        while self.drain_tasks.join_next().await.is_some() {}
         self.fail_queued();
     }
 
@@ -405,6 +429,7 @@ impl ConnMachine {
                     None => return BackoffOutcome::Cancelled,
                 },
                 _ = wait_wake(&mut self.wake_rx) => return BackoffOutcome::Woke,
+                Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => {}
                 _ = &mut sleep => return BackoffOutcome::Elapsed,
             }
         }

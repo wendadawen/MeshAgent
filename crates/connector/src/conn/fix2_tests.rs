@@ -1,0 +1,495 @@
+//! v0.8.50 第二轮 `conn` 簇修复回归测试（零固定 sleep，纯确定性模拟与虚拟时钟）。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mesh_protocol::{
+    ErrorCode, ErrorPayload, PROTOCOL_VERSION, Reply, RpcResult, ServerFrame, ServerInfo,
+};
+use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use super::beat::{Beat, BeatSpec, advance_beat_on_timeout};
+use super::io::{ConnIo, Pending, PendingWaiter, fail_pending};
+use super::pair::redeem_pairing_once;
+use super::routes::dial_candidates_ordered;
+use super::switchback::SwitchbackState;
+use super::test_harness::{MockChannel, SendGateMode, mock_pair};
+use super::{ConnArgs, ConnTiming, SessionEnd, spawn_conn};
+use crate::frames::FrameSlots;
+use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig, NetworkMode};
+
+fn server_info(name: &str) -> ServerInfo {
+    ServerInfo {
+        node_id: "hub-1".into(),
+        name: name.into(),
+        version: "0.8.50".into(),
+        platform: "macos".into(),
+        data_dir: "/tmp".into(),
+        log_path: "/tmp/s.log".into(),
+    }
+}
+
+fn auto_cfg() -> HubConfig {
+    HubConfig {
+        hub_id: "hub-1".into(),
+        name: "Hub".into(),
+        lan_urls: vec!["ws://10.0.0.1:1/ws".into()],
+        relay_url: Some("wss://relay.example.test/ws".into()),
+        hub_pub_key: Some("pk".into()),
+        token: Some("tok".into()),
+        network_mode: NetworkMode::Auto,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_576_write_progress_extension_respects_probe_deadline_cap() {
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let (ch, _peer) = mock_pair("slow-drip");
+    let ch = ch.with_send_gate(SendGateMode::Any, gate_rx, None);
+    let mut io = ConnIo::start(Box::new(ch), Arc::new(FrameSlots::default()), "h1".into());
+    let start = Instant::now();
+    let cap = start + Duration::from_secs(4);
+    let mut last_ts = 0;
+    let mut seq = 0;
+    let mut beat = Beat::send(
+        &io,
+        &mut last_ts,
+        &mut seq,
+        BeatSpec {
+            sent_at: start,
+            deadline: cap,
+            is_probe: true,
+            race_at: None,
+            fresh_after: None,
+        },
+    )
+    .expect("send beat");
+    if let Beat::Pending(p) = &mut beat {
+        p.deadline_cap = Some(cap);
+    }
+    // 推进到 cap 并模拟写进度持续刷新：不得突破 deadline_cap。
+    tokio::time::advance(Duration::from_secs(4)).await;
+    io.note_write_progress_for_test();
+    let res = advance_beat_on_timeout(
+        &mut beat,
+        &io,
+        Instant::now(),
+        Duration::from_secs(15),
+        Duration::from_secs(4),
+    );
+    assert!(matches!(res, Err(SessionEnd::Lost(_))));
+    io.abort_tasks();
+}
+
+#[test]
+fn v50_579_switchback_on_wake_throttles_backoff_resets() {
+    let timing = ConnTiming::default();
+    let base = Instant::now();
+    let mut sw = SwitchbackState::default();
+    sw.on_entered_relay(base, &timing);
+    sw.on_probe_failed(base, &timing);
+    assert_eq!(sw.failures(), 1);
+    let first_wake = base + Duration::from_secs(1);
+    sw.on_wake(first_wake);
+    assert_eq!(sw.failures(), 0);
+    sw.on_probe_failed(first_wake + Duration::from_secs(1), &timing);
+    sw.on_probe_failed(first_wake + Duration::from_secs(2), &timing);
+    sw.on_wake(first_wake + Duration::from_secs(5));
+    assert_eq!(sw.failures(), 2);
+    sw.on_wake(first_wake + Duration::from_secs(31));
+    assert_eq!(sw.failures(), 0);
+}
+
+#[tokio::test]
+async fn v50_310_fail_pending_preserves_rejected_unauthorized_code() {
+    let (tx, rx) = oneshot::channel();
+    let mut pending = Pending::new();
+    pending.insert(
+        1,
+        PendingWaiter {
+            reply_tx: tx,
+            submitted_at: Instant::now(),
+        },
+    );
+    fail_pending(
+        pending,
+        "h1",
+        &SessionEnd::Rejected(ErrorPayload::new(ErrorCode::Unauthorized, "revoked")),
+    );
+    match rx.await.expect("reply") {
+        Err(ConnectorError::Remote(err)) => assert_eq!(err.code, ErrorCode::Unauthorized),
+        other => panic!("expected Remote(Unauthorized), got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_309_relay_key_mismatch_does_not_abort_healthy_lan_dial() {
+    struct RaceDialer;
+    #[async_trait]
+    impl Dialer for RaceDialer {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::WssRelay { .. } => {
+                    Err(TransportError::PublicKeyMismatch("relay bad".into()))
+                }
+                Endpoint::LanWs { .. } => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(mock_pair("lan-ok").0)
+                }
+            }
+        }
+    }
+    let dialer: Arc<dyn Dialer> = Arc::new(RaceDialer);
+    let (_ch, via) =
+        dial_candidates_ordered(&dialer, &auto_cfg(), Duration::from_secs(2), true, None)
+            .await
+            .ok()
+            .expect("健康 LAN 应胜出");
+    assert_eq!(via, ConnectionVia::Lan);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_832_pair_falls_back_to_relay_on_lan_post_noise_blackhole() {
+    struct PairDialer {
+        lan_ch: StdMutex<Option<Box<MockChannel>>>,
+        relay_ch: StdMutex<Option<Box<MockChannel>>>,
+    }
+    #[async_trait]
+    impl Dialer for PairDialer {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::LanWs { .. } => self
+                    .lan_ch
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|c| c as Box<dyn Channel>)
+                    .ok_or_else(|| TransportError::Connect("used".into())),
+                Endpoint::WssRelay { .. } => self
+                    .relay_ch
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|c| c as Box<dyn Channel>)
+                    .ok_or_else(|| TransportError::Connect("used".into())),
+            }
+        }
+    }
+    let (lan_ch, _lan_blackhole_peer) = mock_pair("lan-blackhole");
+    let (relay_ch, mut relay_peer) = mock_pair("relay-ok");
+    let dialer = Arc::new(PairDialer {
+        lan_ch: StdMutex::new(Some(lan_ch)),
+        relay_ch: StdMutex::new(Some(relay_ch)),
+    });
+    let task = tokio::spawn(async move {
+        let _ = relay_peer.next_frame().await;
+        relay_peer.send(&ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server: server_info("Hub"),
+            latest_seq: 0,
+            link: None,
+        });
+        let _ = relay_peer.next_frame().await;
+        relay_peer.send(&ServerFrame::Response {
+            id: 1,
+            result: RpcResult::Ok(Box::new(Reply::Paired {
+                token: "pair-tok".into(),
+            })),
+        });
+    });
+    // handshake_timeout 设为 150ms，避免触发 MockPeer 内部 BOUND(2s) 虚拟时钟超时。
+    let tok = redeem_pairing_once(
+        dialer,
+        &auto_cfg(),
+        "123456",
+        "Mac",
+        Duration::from_millis(150),
+    )
+    .await
+    .expect("配对遇 LAN 黑洞应自动回退 Relay 成功");
+    assert_eq!(tok, "pair-tok");
+    let _ = task.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
+    let (lan_ch, _lan_peer) = mock_pair("lan-blackhole");
+    let (relay_ch, mut relay_peer) = mock_pair("relay-ok");
+    let relay_dials = Arc::new(AtomicUsize::new(0));
+    struct D {
+        lan: StdMutex<Option<Box<MockChannel>>>,
+        relay: StdMutex<Option<Box<MockChannel>>>,
+        relay_dials: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl Dialer for D {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::LanWs { .. } => self
+                    .lan
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|c| c as Box<dyn Channel>)
+                    .ok_or_else(|| TransportError::Connect("lan down".into())),
+                Endpoint::WssRelay { .. } => {
+                    self.relay_dials.fetch_add(1, Ordering::Relaxed);
+                    self.relay
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|c| c as Box<dyn Channel>)
+                        .ok_or_else(|| TransportError::Connect("relay down".into()))
+                }
+            }
+        }
+    }
+    let dialer: Arc<dyn Dialer> = Arc::new(D {
+        lan: StdMutex::new(Some(lan_ch)),
+        relay: StdMutex::new(Some(relay_ch)),
+        relay_dials: Arc::clone(&relay_dials),
+    });
+    let (state_tx, mut state_rx) = watch::channel((ConnectionState::Connecting, 0));
+    let (_rpc_tx, rpc_rx) = mpsc::channel(8);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (_wake_tx, wake_rx) = watch::channel(0);
+    let timing = ConnTiming {
+        handshake_timeout: Duration::from_millis(200),
+        ..ConnTiming::default()
+    };
+    let handle = spawn_conn(
+        ConnArgs {
+            config: auto_cfg(),
+            dialer,
+            events_tx: crate::pool::EventBus::new(16),
+            frames: Arc::new(FrameSlots::default()),
+            cursors: Arc::new(StdMutex::new(HashMap::new())),
+            active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
+            hub_names: Arc::new(StdMutex::new(HashMap::new())),
+            conn_gen: 1,
+            initial_seq: 0,
+            initial_synced: false,
+            timing,
+        },
+        state_tx,
+        rpc_rx,
+        cancel_rx,
+        wake_rx,
+    );
+    let relay_task = tokio::spawn(async move {
+        let _ = relay_peer.next_frame().await;
+        relay_peer.send(&ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server: server_info("Hub"),
+            latest_seq: 1,
+            link: None,
+        });
+        relay_peer
+    });
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let state = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (s, _) = state_rx.borrow().clone();
+            if matches!(
+                s,
+                ConnectionState::Connected {
+                    via: ConnectionVia::Relay,
+                    ..
+                }
+            ) {
+                break s;
+            }
+            state_rx.changed().await.expect("state");
+        }
+    })
+    .await
+    .expect("应立即回退 Relay");
+    assert!(matches!(
+        state,
+        ConnectionState::Connected {
+            via: ConnectionVia::Relay,
+            ..
+        }
+    ));
+    assert!(relay_dials.load(Ordering::Relaxed) >= 1);
+    let _ = cancel_tx.send(true);
+    let _ = handle.await;
+    let _ = relay_task.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
+    let frames = Arc::new(FrameSlots::default());
+    let hub_names = Arc::new(StdMutex::new(HashMap::from([(
+        "h1".into(),
+        (1u64, "Old".into()),
+    )])));
+    let active_gens = Arc::new(StdMutex::new(HashMap::from([("h1".into(), 1u64)])));
+    let (state_tx, _state_rx) = watch::channel((ConnectionState::Connecting, 0));
+    let (ch, peer) = mock_pair("old-drain");
+    let io = ConnIo::start(ch, Arc::clone(&frames), "h1".into());
+    let (tx, rx) = oneshot::channel();
+    let mut pending = Pending::new();
+    pending.insert(
+        1,
+        PendingWaiter {
+            reply_tx: tx,
+            submitted_at: Instant::now(),
+        },
+    );
+    let mut drain_tasks = tokio::task::JoinSet::new();
+    hub_names
+        .lock()
+        .unwrap()
+        .insert("h1".into(), (2u64, "New".into()));
+    super::probe::spawn_drain_healthy_conn(
+        &mut drain_tasks,
+        io,
+        pending,
+        super::probe::DrainContext {
+            frames,
+            hub_names: Arc::clone(&hub_names),
+            active_gens,
+            state_tx,
+            conn_gen: 1,
+            base_name_rev: Some(1u64),
+            hub_id: "h1".into(),
+        },
+        Duration::from_secs(5),
+    );
+    let settings: mesh_protocol::HubSettings = serde_json::from_value(serde_json::json!({
+        "name": "Old",
+        "idle_minutes": 30
+    }))
+    .expect("settings");
+    peer.send(&ServerFrame::Response {
+        id: 1,
+        result: RpcResult::Ok(Box::new(Reply::HubSettings(settings))),
+    });
+    assert!(rx.await.expect("reply").is_ok());
+    assert_eq!(hub_names.lock().unwrap().get("h1").unwrap().1, "New");
+    while drain_tasks.join_next().await.is_some() {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
+    let (lan_ch, mut lan_peer) = mock_pair("lan-steady-blackhole");
+    let (relay_ch, mut relay_peer) = mock_pair("relay-ok");
+    let relay_dials = Arc::new(AtomicUsize::new(0));
+    struct D {
+        lan: StdMutex<Option<Box<MockChannel>>>,
+        relay: StdMutex<Option<Box<MockChannel>>>,
+        relay_dials: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl Dialer for D {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::LanWs { .. } => self
+                    .lan
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|c| c as Box<dyn Channel>)
+                    .ok_or_else(|| TransportError::Connect("lan down".into())),
+                Endpoint::WssRelay { .. } => {
+                    self.relay_dials.fetch_add(1, Ordering::Relaxed);
+                    self.relay
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|c| c as Box<dyn Channel>)
+                        .ok_or_else(|| TransportError::Connect("relay down".into()))
+                }
+            }
+        }
+    }
+    let dialer: Arc<dyn Dialer> = Arc::new(D {
+        lan: StdMutex::new(Some(lan_ch)),
+        relay: StdMutex::new(Some(relay_ch)),
+        relay_dials: Arc::clone(&relay_dials),
+    });
+    let (state_tx, mut state_rx) = watch::channel((ConnectionState::Connecting, 0));
+    let (_rpc_tx, rpc_rx) = mpsc::channel(8);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (_wake_tx, wake_rx) = watch::channel(0);
+    let timing = ConnTiming {
+        heartbeat_interval: Duration::from_millis(50),
+        heartbeat_timeout: Duration::from_millis(80),
+        backoff_initial: Duration::from_millis(50),
+        ..ConnTiming::default()
+    };
+    let handle = spawn_conn(
+        ConnArgs {
+            config: auto_cfg(),
+            dialer,
+            events_tx: crate::pool::EventBus::new(16),
+            frames: Arc::new(FrameSlots::default()),
+            cursors: Arc::new(StdMutex::new(HashMap::new())),
+            active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
+            hub_names: Arc::new(StdMutex::new(HashMap::new())),
+            conn_gen: 1,
+            initial_seq: 0,
+            initial_synced: false,
+            timing,
+        },
+        state_tx,
+        rpc_rx,
+        cancel_rx,
+        wake_rx,
+    );
+    let lan_task = tokio::spawn(async move {
+        let _ = lan_peer.next_frame().await;
+        lan_peer.send(&ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server: server_info("Hub"),
+            latest_seq: 1,
+            link: None,
+        });
+        lan_peer
+    });
+    let relay_task = tokio::spawn(async move {
+        let _ = relay_peer.next_frame().await;
+        relay_peer.send(&ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server: server_info("Hub"),
+            latest_seq: 1,
+            link: None,
+        });
+        relay_peer
+    });
+    let state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (s, _) = state_rx.borrow().clone();
+            if matches!(
+                s,
+                ConnectionState::Connected {
+                    via: ConnectionVia::Relay,
+                    ..
+                }
+            ) {
+                break s;
+            }
+            state_rx.changed().await.expect("state");
+        }
+    })
+    .await
+    .expect("LAN 稳态黑洞心跳超时后应降级切向 Relay");
+    assert!(matches!(
+        state,
+        ConnectionState::Connected {
+            via: ConnectionVia::Relay,
+            ..
+        }
+    ));
+    assert!(relay_dials.load(Ordering::Relaxed) >= 1);
+    let _ = cancel_tx.send(true);
+    let _ = handle.await;
+    let _ = lan_task.await;
+    let _ = relay_task.await;
+}

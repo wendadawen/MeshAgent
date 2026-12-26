@@ -332,6 +332,12 @@ impl ConnIo {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn note_write_progress_for_test(&self) {
+        self.last_write_progress_us
+            .store(elapsed_us(self.base), Ordering::Release);
+    }
+
     /// 立即中止读写任务而不等待网络层 `close()` 超时（用于半开旧连接被替代连接接管）。
     pub(super) fn abort_tasks(&mut self) {
         self.heartbeat.close();
@@ -359,7 +365,7 @@ impl ConnIo {
             tasks.reader.abort();
             let _ = (&mut tasks.reader).await;
         }
-        fail_pending(pending, hub_id);
+        fail_pending(pending, hub_id, end);
     }
 }
 
@@ -426,11 +432,13 @@ pub(super) fn settle_rpc_response(
     }
 }
 
-pub(super) fn fail_pending(pending: Pending, hub_id: &str) {
+pub(super) fn fail_pending(pending: Pending, hub_id: &str, end: &SessionEnd) {
     for (_, waiter) in pending {
-        let _ = waiter
-            .reply_tx
-            .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
+        let err = match end {
+            SessionEnd::Rejected(error) => ConnectorError::Remote(error.clone()),
+            _ => ConnectorError::Disconnected(hub_id.to_owned()),
+        };
+        let _ = waiter.reply_tx.send(Err(err));
     }
 }
 
