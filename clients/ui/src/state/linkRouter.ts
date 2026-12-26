@@ -10,14 +10,23 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
 const BARE_FILE_LINE_RE =
-  /^(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+|-L?\d+)?$/i;
+  /^(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?(?:#.*)?$/i;
+const UTF8_PERCENT_UNIT_RE =
+  /%[0-7][0-9a-fA-F]|%[cC][2-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[dD][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[eE][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[fF][0-4]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]/g;
 
 function safeDecode(raw: string): string | null {
   let decoded = raw;
   try {
     decoded = decodeURIComponent(raw);
   } catch {
-    decoded = raw;
+    // 同时包含中文/空格百分比编码与字面 `%` 时，按合法 UTF-8 序列逐段解码。
+    decoded = raw.replace(UTF8_PERCENT_UNIT_RE, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
   }
   if (CONTROL_CHAR_RE.test(decoded)) return null;
   return decoded;
@@ -263,10 +272,14 @@ export function openHtmlPreviewLocalLink(
   if (!stripped) return false;
   const decoded = safeDecode(stripped);
   if (!decoded) return false;
-  const normalized = decoded.replace(/\\/g, "/").trim();
+  const rawNormalized = decoded.replace(/\\/g, "/");
+  const normalized = rawNormalized.trim();
   if (
     !normalized ||
+    CONTROL_CHAR_RE.test(rawNormalized) ||
+    normalized.startsWith("#") ||
     normalized.startsWith("//") ||
+    /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[/\\~])/.test(normalized) ||
     isAbsoluteFilePath(normalized) ||
     /^[a-zA-Z]:/.test(normalized)
   ) {
@@ -317,16 +330,16 @@ function parseFileTarget(rawHref: string): {
   if (!decodedPath) return { path: "", line, endLine };
   text = decodedPath;
 
-  // 支持 `foo.rs:120`、`foo.rs:120:4`、`foo.rs:10-20` 或 `foo.rs:L10-L20` 行号后缀（跳过 Windows 盘符 `C:/`）。
+  // 支持 `foo.rs:120`、`foo.rs:120:4`、`foo.rs:10-20`、`foo.rs:10:5-20` 或 `foo.rs:10:5-20:8` 行号后缀（跳过 Windows 盘符 `C:/`）。
   if (line === undefined) {
-    const colonMatch = /^(.*[^/]):L?(\d+)(?::\d+|-L?(\d+))?$/i.exec(text);
+    const colonMatch = /^(.*?[^/]):L?(\d+)(?::(\d+))?(?:-L?(\d+)(?::(\d+))?)?$/i.exec(text);
     if (colonMatch?.[1] && colonMatch[2]) {
       const parsed = Number(colonMatch[2]);
       if (Number.isFinite(parsed) && parsed > 0) {
         text = colonMatch[1];
         line = parsed;
-        if (colonMatch[3]) {
-          const parsedEnd = Number(colonMatch[3]);
+        if (colonMatch[4]) {
+          const parsedEnd = Number(colonMatch[4]);
           if (Number.isFinite(parsedEnd) && parsedEnd >= parsed) endLine = parsedEnd;
         }
       }
@@ -392,8 +405,21 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
       toast("文件路径无效", "alert", "", "error");
       return;
     }
-    if (cwdPrefix && normalizedAbs.startsWith(cwdPrefix)) {
-      const tail = normalizedAbs.slice(cwdPrefix.length);
+    const stripCwdPrefix = (abs: string, prefix: string): string | null => {
+      if (!prefix) return null;
+      if (abs.startsWith(prefix)) return abs.slice(prefix.length);
+      if (
+        /^[a-zA-Z]:\//.test(abs) &&
+        /^[a-zA-Z]:\//.test(prefix) &&
+        abs[0]!.toLowerCase() === prefix[0]!.toLowerCase() &&
+        abs.slice(1).startsWith(prefix.slice(1))
+      ) {
+        return abs.slice(prefix.length);
+      }
+      return null;
+    };
+    const tail = stripCwdPrefix(normalizedAbs, cwdPrefix);
+    if (tail !== null) {
       const rel = normalizeRelativePath(tail.split("/"));
       if (rel) {
         openWorkspaceFile(sessionId, rel, target.line, target.endLine);

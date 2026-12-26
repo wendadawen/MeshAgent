@@ -10,6 +10,11 @@ import { useMesh } from "../state/store";
 import bannerStyles from "./Banner.module.css";
 
 export function ConnBanner() {
+  const hubId = useMesh((s) => s.hubId);
+  return <ConnBannerBody key={hubId} />;
+}
+
+function ConnBannerBody() {
   const connection = useMesh((s) => s.connection);
   const reconnectGrace = useMesh((s) => s.reconnectGrace);
   const hubName = useMesh((s) => s.hubName);

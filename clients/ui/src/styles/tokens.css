@@ -82,8 +82,8 @@
   --color-text: #171717;
   --color-text-prose: #262626;
   --color-text-2: #525252;
-  --color-text-3: #737373;
-  --color-text-4: #8a8a8a;
+  --color-text-3: #5c5c62;
+  --color-text-4: #626268;
 
   --color-line: rgba(10, 10, 10, 0.075);
   --color-line-strong: rgba(10, 10, 10, 0.13);
@@ -94,11 +94,11 @@
   --color-primary-active: #0a0a0a;
   --color-on-primary: #ffffff;
 
-  --color-accent: #1a6ef0;
+  --color-accent: #1155c4;
   --color-accent-bg: #1a6ef0;
   --color-on-accent: #ffffff;
-  --color-accent-soft: rgba(26, 110, 240, 0.085);
-  --color-accent-ring: rgba(26, 110, 240, 0.38);
+  --color-accent-soft: rgba(17, 85, 196, 0.085);
+  --color-accent-ring: rgba(17, 85, 196, 0.38);
 
   /* 提交图的主线与并行分支，亮暗主题保持相同色序。 */
   --git-blue: #0868cf;
@@ -110,7 +110,7 @@
 
   /* 语义色双轨分离：图形/状态点与可读文本前景各自独立。 */
   --color-ok: #1f9d55;
-  --color-ok-fg: #15803d;
+  --color-ok-fg: #116631;
   --color-ok-soft: rgba(31, 157, 85, 0.1);
   --color-warn: #d98d07;
   --color-warn-fg: #9a5b04;
@@ -124,13 +124,13 @@
 
   /* 独立代码高亮语义令牌（One Light / VS Code 风格，供 Markdown 与代码预览复用）。 */
   --syn-keyword: #a626a4;
-  --syn-string: #2e7d32;
+  --syn-string: #1b6e24;
   --syn-fn: #2563eb;
   --syn-num: #986801;
-  --syn-type: #0184bc;
+  --syn-type: #016895;
   --syn-self: #d94338;
   --syn-param: #986801;
-  --syn-comment: #767c8a;
+  --syn-comment: #5c6270;
   --syn-brk-0: #2563eb;
   --syn-brk-1: #9333ea;
   --syn-brk-2: #15803d;
@@ -182,8 +182,8 @@
   --color-text: #f0f0f2;
   --color-text-prose: #e2e2e5;
   --color-text-2: #b4b4b8;
-  --color-text-3: #8e8e93;
-  --color-text-4: #76767c;
+  --color-text-3: #a0a0a6;
+  --color-text-4: #94949a;
 
   --color-line: rgba(255, 255, 255, 0.075);
   --color-line-strong: rgba(255, 255, 255, 0.13);
