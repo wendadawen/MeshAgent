@@ -448,3 +448,97 @@ fn global_eviction_never_kills_untracked_new_tabs_and_tracks_browser_contexts() 
     quota.remove_session_contexts("sess-0");
     assert!(!quota.is_browser_context_owned_by("ctx-1", "sess-0"));
 }
+
+#[test]
+fn select_probe_rejects_overflowing_indices_and_apply_bounds_inputs() {
+    use serde_json::json;
+
+    use crate::workspace::web_dialog::{build_apply_select_expr, parse_select_probe_result};
+
+    let raw = json!({
+        "result": {
+            "result": {
+                "value": {
+                    "selector_id": "s1",
+                    "multiple": false,
+                    "options": [
+                        { "label": "wrap-zero", "value": "a", "index": 4294967296u64 },
+                        { "label": "wrap-one", "value": "b", "index": 4294967297u64 },
+                        { "label": "ok", "value": "c", "index": 2u64 }
+                    ]
+                }
+            }
+        }
+    });
+    let Some(mesh_protocol::Event::WebSelectMenu { options, .. }) =
+        parse_select_probe_result("t1", 1, 2, &raw)
+    else {
+        panic!("应解析出有效选项");
+    };
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].label, "ok");
+    assert_eq!(options[0].index, 2);
+
+    let huge_id = "x".repeat(500);
+    let huge_idx: Vec<u32> = (0..1000).collect();
+    let expr = build_apply_select_expr(&huge_id, &huge_idx);
+    assert!(!expr.contains(&"x".repeat(129)));
+    assert!(!expr.contains("512"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_upload_blocks_hardlinks_to_secrets_and_other_sessions() {
+    let base = std::env::temp_dir().join(format!("mesh-web-hl-{}", uuid::Uuid::new_v4()));
+    let data_dir = base.join("hub-data");
+    let ws = base.join("ws");
+    let secrets = data_dir.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let secret = secrets.join("hub.token");
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+    let out_a = owner_download_subdir(&data_dir, "sess-a").unwrap();
+    let out_b = owner_download_subdir(&data_dir, "sess-b").unwrap();
+    let victim_b = out_b.join("victim.txt");
+    std::fs::write(&victim_b, "SESSION_B").unwrap();
+
+    let hl_secret_ws = ws.join("innocent.txt");
+    std::fs::hard_link(&secret, &hl_secret_ws).unwrap();
+    let hl_secret_own = out_a.join("secret_copy.txt");
+    std::fs::hard_link(&secret, &hl_secret_own).unwrap();
+    let hl_cross_own = out_a.join("cross.txt");
+    std::fs::hard_link(&victim_b, &hl_cross_own).unwrap();
+    let ok_own = out_a.join("legit.txt");
+    std::fs::write(&ok_own, "OK").unwrap();
+
+    for blocked in [
+        "innocent.txt".to_owned(),
+        hl_secret_own.to_string_lossy().into_owned(),
+        hl_cross_own.to_string_lossy().into_owned(),
+    ] {
+        assert!(
+            validate_file_input_paths_async(
+                ws.clone(),
+                data_dir.clone(),
+                vec![blocked.clone()],
+                Some("sess-a".into()),
+            )
+            .await
+            .is_err(),
+            "硬链接绕过必须被拦截: {blocked}"
+        );
+    }
+    assert!(
+        validate_file_input_paths_async(
+            ws.clone(),
+            data_dir.clone(),
+            vec![ok_own.to_string_lossy().into_owned()],
+            Some("sess-a".into()),
+        )
+        .await
+        .is_ok()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

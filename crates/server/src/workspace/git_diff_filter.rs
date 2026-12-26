@@ -74,7 +74,7 @@ pub(super) async fn with_repo_paths<T: Send + 'static>(
         .map_err(|err| WorkspaceError::Io(err.to_string()))
 }
 
-fn unquote_git_path(raw: &str) -> Option<Cow<'_, str>> {
+pub(super) fn unquote_git_path(raw: &str) -> Option<Cow<'_, str>> {
     let Some(quoted) = raw.strip_prefix('"') else {
         return Some(Cow::Borrowed(raw));
     };
@@ -110,33 +110,42 @@ fn unquote_git_path(raw: &str) -> Option<Cow<'_, str>> {
 }
 
 /// 引号内允许空格、转义引号和字面量 ` b/`，不能直接按空白分词。
-fn header_pair_sensitive(paths: &RepoPaths, pair: &str) -> bool {
-    let check = |left: &str, right: &str| {
-        paths.header_sensitive(left, true) || paths.header_sensitive(right, true)
-    };
+/// 返回所有需要校验的 `(left, right)` 切分候选（未加引号含多处 ` b/` 时返回首尾两种切分）。
+pub(super) fn split_header_pair(pair: &str) -> Option<Vec<(&str, &str)>> {
     if let Some(quoted) = pair.strip_prefix('"') {
         let mut escaped = false;
         for (i, byte) in quoted.bytes().enumerate() {
             if !escaped && byte == b'"' {
                 let (left, rest) = pair.split_at(i + 2);
-                return rest
-                    .strip_prefix(' ')
-                    .is_none_or(|right| check(left, right));
+                let right = rest.strip_prefix(' ')?;
+                return Some(vec![(left, right)]);
             }
             escaped = !escaped && byte == b'\\';
         }
-        return true;
+        return None;
     }
     if let Some(pos) = pair.find(" \"") {
-        return check(&pair[..pos], &pair[pos + 1..]);
+        return Some(vec![(&pair[..pos], &pair[pos + 1..])]);
     }
-    // 未加引号的路径也可能包含空格；首尾两种切分都要检查。
-    let Some(first) = pair.find(" b/") else {
+    let first = pair.find(" b/")?;
+    let last = pair.rfind(" b/").unwrap_or(first);
+    if first == last {
+        Some(vec![(&pair[..first], &pair[first + 1..])])
+    } else {
+        Some(vec![
+            (&pair[..first], &pair[first + 1..]),
+            (&pair[..last], &pair[last + 1..]),
+        ])
+    }
+}
+
+fn header_pair_sensitive(paths: &RepoPaths, pair: &str) -> bool {
+    let Some(splits) = split_header_pair(pair) else {
         return true;
     };
-    let last = pair.rfind(" b/").unwrap_or(first);
-    check(&pair[..first], &pair[first + 1..])
-        || (first != last && check(&pair[..last], &pair[last + 1..]))
+    splits.into_iter().any(|(left, right)| {
+        paths.header_sensitive(left, true) || paths.header_sensitive(right, true)
+    })
 }
 
 /// `git status --porcelain -z` 的单条已过滤记录。

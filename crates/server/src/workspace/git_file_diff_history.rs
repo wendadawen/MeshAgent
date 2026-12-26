@@ -7,7 +7,8 @@ use mesh_protocol::GitDiffCommitRef;
 
 use crate::workspace::git::{GitOut, run_git};
 use crate::workspace::git_diff_filter::{
-    SingleFilePathspec, parse_name_status_z, resolve_single_file_pathspec, with_repo_paths,
+    SingleFilePathspec, parse_name_status_z, resolve_single_file_pathspec, split_header_pair,
+    unquote_git_path, with_repo_paths,
 };
 use crate::workspace::git_graph::{
     ensure_truncated_fallback_safe, filtered_diff, load_commit_single_file_diff,
@@ -15,7 +16,8 @@ use crate::workspace::git_graph::{
 };
 use crate::workspace::traits::WorkspaceError;
 
-/// 按 Git C 风格转义含控制字符/引号/反斜杠的未跟踪文件路径，防止注入伪造 `+++ ` Diff 头。
+/// 按 Git C 风格转义含控制字符/引号/反斜杠的未跟踪文件路径（对齐 `core.quotepath=false`），
+/// 保留合法 UTF-8 字符并使用 Git 标准转义 `\a`/`\b`/`\v`/`\f`，防止伪造 Diff 头或绕过重命名剥离。
 pub(super) fn format_diff_b_path(rel: &str) -> String {
     if !rel
         .bytes()
@@ -25,15 +27,19 @@ pub(super) fn format_diff_b_path(rel: &str) -> String {
     }
     let mut out = String::with_capacity(rel.len() + 6);
     out.push_str("\"b/");
-    for b in rel.bytes() {
-        match b {
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b'\\' => out.push_str("\\\\"),
-            b'"' => out.push_str("\\\""),
-            c if c < 0x20 || c == 0x7f => out.push_str(&format!("\\{c:03o}")),
-            c => out.push(c as char),
+    for ch in rel.chars() {
+        match ch {
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
         }
     }
     out.push('"');
@@ -67,7 +73,22 @@ pub(super) async fn collect_tainted_staged_targets(
     .await?
 }
 
-/// 从全仓 diff 输出中剔除触及敏感重命名目标的分段。
+fn header_token_matches_tainted(raw: &str, prefixed: bool, tainted: &HashSet<String>) -> bool {
+    let Some(decoded) = unquote_git_path(raw) else {
+        return true;
+    };
+    let rel = if prefixed {
+        decoded
+            .strip_prefix("a/")
+            .or_else(|| decoded.strip_prefix("b/"))
+            .unwrap_or(&decoded)
+    } else {
+        &decoded
+    };
+    tainted.contains(rel)
+}
+
+/// 从全仓 diff 输出中剔除触及敏感重命名目标的分段（按 Git C 风格反转义后精确比对，避免前缀误删与转义绕过）。
 pub(super) fn strip_tainted_diff_sections(raw: String, tainted: &HashSet<String>) -> String {
     if tainted.is_empty() {
         return raw;
@@ -76,20 +97,36 @@ pub(super) fn strip_tainted_diff_sections(raw: String, tainted: &HashSet<String>
         section
             .lines()
             .take_while(|l| !l.starts_with("@@") && *l != "GIT binary patch")
-            .any(|l| {
-                tainted.iter().any(|p| {
-                    let b = format_diff_b_path(p);
-                    let a = if let Some(inner) = b.strip_prefix("\"b/") {
-                        format!("\"a/{inner}")
-                    } else {
-                        format!("a/{p}")
-                    };
-                    l == format!("rename to {p}")
-                        || l == format!("copy to {p}")
-                        || l.starts_with(&format!("+++ {b}"))
-                        || l.starts_with(&format!("--- {a}"))
-                        || l.ends_with(&format!(" {b}"))
-                })
+            .any(|line| {
+                if let Some(rest) = line
+                    .strip_prefix("diff --cc ")
+                    .or_else(|| line.strip_prefix("diff --combined "))
+                    .or_else(|| line.strip_prefix("rename to "))
+                    .or_else(|| line.strip_prefix("copy to "))
+                {
+                    header_token_matches_tainted(rest, false, tainted)
+                } else if let Some(rest) = line.strip_prefix("diff --git ") {
+                    split_header_pair(rest).is_none_or(|splits| {
+                        splits.into_iter().any(|(left, right)| {
+                            header_token_matches_tainted(left, true, tainted)
+                                || header_token_matches_tainted(right, true, tainted)
+                        })
+                    })
+                } else if let Some(rest) = line
+                    .strip_prefix("--- ")
+                    .or_else(|| line.strip_prefix("+++ "))
+                {
+                    let clean = rest.split('\t').next().unwrap_or(rest);
+                    header_token_matches_tainted(clean, true, tainted)
+                } else if let Some(rest) = line.strip_prefix("Binary files ")
+                    && let Some((left, right_all)) = rest.split_once(" and ")
+                {
+                    let right = right_all.strip_suffix(" differ").unwrap_or(right_all);
+                    header_token_matches_tainted(left, true, tainted)
+                        || header_token_matches_tainted(right, true, tainted)
+                } else {
+                    false
+                }
             })
     };
     let mut out = String::with_capacity(raw.len());
@@ -302,4 +339,50 @@ pub(super) async fn load_last_commit_diff(
             commit_count: 1,
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_diff_b_path_preserves_utf8_and_uses_git_control_escapes() {
+        assert_eq!(format_diff_b_path("中\"文.txt"), "\"b/中\\\"文.txt\"");
+        assert_eq!(
+            format_diff_b_path("a\x07\x08\t\n\x0b\x0c\r\\b"),
+            "\"b/a\\a\\b\\t\\n\\v\\f\\r\\\\b\""
+        );
+        assert_eq!(format_diff_b_path("plain.txt"), "b/plain.txt");
+    }
+
+    #[test]
+    fn strip_tainted_handles_utf8_quotes_controls_and_exact_boundaries() {
+        let mut tainted = HashSet::new();
+        tainted.insert("中\"文.txt".to_owned());
+        tainted.insert("ctrl\x07\x08\x0b\x0c.txt".to_owned());
+        tainted.insert("foo".to_owned());
+
+        let raw = concat!(
+            "diff --git a/secrets/hub.key \"b/中\\\"文.txt\"\n",
+            "rename from secrets/hub.key\n",
+            "rename to \"中\\\"文.txt\"\n",
+            "+++ \"b/中\\\"文.txt\"\n",
+            "+HUB_SECRET=1\n",
+            "diff --git \"a/ctrl\\a\\b\\v\\f.txt\" \"b/ctrl\\a\\b\\v\\f.txt\"\n",
+            "+++ \"b/ctrl\\a\\b\\v\\f.txt\"\n",
+            "+HUB_SECRET=2\n",
+            "diff --git a/foo b/foo\n",
+            "+++ b/foo\n",
+            "+HUB_SECRET=3\n",
+            "diff --git a/foobar.txt b/foobar.txt\n",
+            "+++ b/foobar.txt\n",
+            "+KEEP_ME=ok\n",
+        )
+        .to_owned();
+        let out = strip_tainted_diff_sections(raw, &tainted);
+        assert!(!out.contains("HUB_SECRET=1"));
+        assert!(!out.contains("HUB_SECRET=2"));
+        assert!(!out.contains("HUB_SECRET=3"));
+        assert!(out.contains("KEEP_ME=ok"));
+    }
 }

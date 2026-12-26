@@ -402,6 +402,37 @@ pub(in crate::workspace) fn check_path_allowed_for_owner(
     Ok(resolved)
 }
 
+fn has_multiple_hardlinks(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_upload_meta_blocked(
+    policy: &PathPolicy,
+    canon: &Path,
+    data_dir: &Path,
+    owner_id: Option<&str>,
+    meta: &std::fs::Metadata,
+) -> bool {
+    let in_own_subdir = owner_id.is_some_and(|owner| {
+        classify_browser_output_scope(canon, data_dir, owner) == BrowserOutputScope::OwnSubdir
+    });
+    if in_own_subdir {
+        // 本会话下载子目录属于 Hub 托管输出，正常文件仅单硬链；若出现多硬链可能指向密钥或他会话文件。
+        has_multiple_hardlinks(meta)
+    } else {
+        policy.is_sensitive_inode(meta)
+    }
+}
+
 fn validate_single_upload_path(
     policy: &PathPolicy,
     data_dir: &Path,
@@ -451,10 +482,17 @@ fn validate_single_upload_path(
             "禁止上传 Hub 内部运行态文件或他会话输出文件".into(),
         ));
     }
-    if !canon.is_file() {
+    let meta = std::fs::symlink_metadata(&canon)
+        .map_err(|_| WorkspaceError::InvalidPath(format!("文件不存在或无法访问: {raw}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(WorkspaceError::InvalidPath(format!(
             "路径不是普通文件: {raw}"
         )));
+    }
+    if is_upload_meta_blocked(policy, &canon, data_dir, owner_id, &meta) {
+        return Err(WorkspaceError::InvalidPath(
+            "禁止上传 Hub 内部运行态文件或他会话输出文件".into(),
+        ));
     }
     Ok(strip_verbatim_prefix(canon_str))
 }
@@ -522,42 +560,4 @@ pub async fn validate_file_input_paths_async(
     })
     .await
     .map_err(|err| WorkspaceError::Io(format!("文件上传路径校验任务异常: {err}")))?
-}
-
-#[cfg(test)]
-mod bug_tests {
-    use super::*;
-
-    #[test]
-    fn select_probe_rejects_overflowing_indices_and_apply_bounds_inputs() {
-        let raw = json!({
-            "result": {
-                "result": {
-                    "value": {
-                        "selector_id": "s1",
-                        "multiple": false,
-                        "options": [
-                            { "label": "wrap-zero", "value": "a", "index": 4294967296u64 },
-                            { "label": "wrap-one", "value": "b", "index": 4294967297u64 },
-                            { "label": "ok", "value": "c", "index": 2u64 }
-                        ]
-                    }
-                }
-            }
-        });
-        let Some(Event::WebSelectMenu { options, .. }) =
-            parse_select_probe_result("t1", 1, 2, &raw)
-        else {
-            panic!("应解析出有效选项");
-        };
-        assert_eq!(options.len(), 1);
-        assert_eq!(options[0].label, "ok");
-        assert_eq!(options[0].index, 2);
-
-        let huge_id = "x".repeat(500);
-        let huge_idx: Vec<u32> = (0..1000).collect();
-        let expr = build_apply_select_expr(&huge_id, &huge_idx);
-        assert!(!expr.contains(&"x".repeat(129)));
-        assert!(!expr.contains("512"));
-    }
 }
