@@ -133,7 +133,7 @@ mod tests {
         let _ = tx.write_all(&flood).await;
         drop(tx);
         task.await.expect("collect_stderr done");
-        let text = String::from_utf8_lossy(&*stderr.lock().await).into_owned();
+        let text = String::from_utf8_lossy(&stderr.lock().await).into_owned();
         assert!(text.contains("OVERSIZED_REASON"), "got: {text}");
 
         // BOM 行首 JSON 帧仍被正常解析。

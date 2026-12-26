@@ -481,20 +481,14 @@ pub(super) fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec
 
 /// 在总字符预算内保留尾部错误诊断，避免超长 stdout/chunk 把 stderr 100% 截断丢失。
 fn join_with_budget(primary: &str, err: &str, max_chars: usize) -> String {
-    let p_len = primary.chars().count();
-    let e_len = err.chars().count();
+    let (p_len, e_len) = (primary.chars().count(), err.chars().count());
     if p_len + 1 + e_len <= max_chars {
         return format!("{primary}\n{err}");
     }
     let err_cap = e_len.min(max_chars / 2);
     let e_trunc = e_len > err_cap;
-    let e_budget = if e_trunc {
-        err_cap.saturating_sub(1)
-    } else {
-        err_cap
-    };
-    let e_actual = if e_trunc { e_budget + 1 } else { e_len };
-    let pri_room = max_chars.saturating_sub(e_actual + 1);
+    let e_budget = err_cap.saturating_sub(usize::from(e_trunc));
+    let pri_room = max_chars.saturating_sub(e_budget + usize::from(e_trunc) + 1);
     let p_part = if p_len > pri_room {
         truncate_chars(primary, pri_room.saturating_sub(1))
     } else {

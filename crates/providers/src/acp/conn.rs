@@ -169,6 +169,8 @@ pub(super) struct DesiredModel {
     pub effort: Option<String>,
 }
 
+type ParameterizedCatalog = (String, Vec<AcpModel>, Option<DesiredModel>);
+
 pub(super) struct AcpState {
     pub adapter: Arc<dyn AcpAdapter>,
     pub cached_models: Arc<Mutex<Vec<AcpModel>>>,
@@ -184,7 +186,7 @@ pub(super) struct AcpState {
     /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
     pub known_models: Mutex<Vec<AcpModel>>,
     /// 跨重连缓存上次参数化 `configOptions` 配置（`config_id`、模型目录、默认档位），防 `session/load` 省略后丢失。
-    pub last_parameterized: Mutex<Option<(String, Vec<AcpModel>, Option<DesiredModel>)>>,
+    pub last_parameterized: Mutex<Option<ParameterizedCatalog>>,
     /// 冷启动传统模式缺失模型目录时仅同步探测一次 `adapter.probe()`，避免重复拉起短命探测。
     pub probed_legacy_catalog: AtomicBool,
     pub permission: Mutex<PermissionMode>,

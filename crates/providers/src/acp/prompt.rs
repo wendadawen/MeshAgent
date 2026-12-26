@@ -42,6 +42,7 @@ struct ToolCallAcc {
 }
 
 impl ToolCallAcc {
+    #[cfg(test)]
     fn absorb_update(&mut self, update: &Value) {
         self.absorb_update_with_terminal(update, is_terminal_status(update));
     }
