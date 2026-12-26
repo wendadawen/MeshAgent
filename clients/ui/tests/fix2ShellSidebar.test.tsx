@@ -210,9 +210,11 @@ describe("AppShell 快捷键守卫、焦点管理与窄屏返回", () => {
     expect(panel.contains(document.activeElement)).toBe(true);
   });
 
-  it("V50-903: AppShell 面板拖动上限与 PANEL_WIDTH_MAX = 1600 对齐", () => {
+  it("V50-903: AppShell 复用 state/prefs 导出的 PANEL_WIDTH_MAX = 1600 单一真源", () => {
+    const prefsSrc = readFileSync(resolve(uiRoot, "src/state/prefs.ts"), "utf8");
     const src = readFileSync(resolve(uiRoot, "src/views/AppShell.tsx"), "utf8");
-    expect(src).toContain("const PANEL_WIDTH_MAX = 1600;");
+    expect(prefsSrc).toContain("export const PANEL_WIDTH_MAX = 1600;");
+    expect(src).toContain('import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";');
     expect(src).toContain("Math.min(\n        PANEL_WIDTH_MAX,");
   });
 });

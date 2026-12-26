@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "
 import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { VENDOR_NAME } from "../../lib/format";
+import { normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
@@ -64,8 +64,9 @@ export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntr
     let minPct: number | null = null;
     if (q && (q.logged_in || q.stale)) {
       for (const b of pickStripBuckets(q.buckets)) {
-        if (b.remaining_percent === null) continue;
-        if (minPct === null || b.remaining_percent < minPct) minPct = b.remaining_percent;
+        const pct = normalizeQuotaPercent(b.remaining_percent);
+        if (pct === null) continue;
+        if (minPct === null || pct < minPct) minPct = pct;
       }
     }
     return {

@@ -414,3 +414,11 @@
   background: var(--color-warn-soft);
   border-radius: var(--radius-xs);
 }
+
+/* 隔离表格单元格、链接与行内代码中的 BiDi 控制符，防止 Trojan Source / RLO 跨列欺骗渲染（V50-720）。 */
+.md td,
+.md th,
+.md code,
+.md a {
+  unicode-bidi: isolate;
+}

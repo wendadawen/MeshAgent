@@ -59,7 +59,7 @@
 }
 
 .inboxIco {
-  color: var(--color-warn);
+  color: var(--color-warn-fg);
 }
 
 .badge {

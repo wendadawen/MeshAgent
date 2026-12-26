@@ -1,5 +1,6 @@
 // 官方额度桶的纯展示。调用方传入已格式化文案，支持百分比、倒计时、余额详情与不可用态。
 
+import { normalizeQuotaPercent } from "../lib/format";
 import { ProgressBar } from "./controls";
 import styles from "./QuotaBuckets.module.css";
 
@@ -29,7 +30,7 @@ export function QuotaBuckets(props: {
   return (
     <div className={styles.compact}>
       {props.items.map((item) => {
-        const rem = item.remainingPercent;
+        const rem = normalizeQuotaPercent(item.remainingPercent);
         return (
           <div key={item.key} className={styles.compactItem}>
             <div className={styles.compactRow}>

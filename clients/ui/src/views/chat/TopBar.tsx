@@ -8,7 +8,7 @@ import { Popover } from "../../components/overlays";
 import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
-import { limit, tailPath, titleOf, tokens } from "../../lib/format";
+import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format";
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
@@ -209,7 +209,11 @@ export const TopBar = memo(
     }, [session.id, props.narrow]);
 
     const hasParent = Boolean(parent);
-    const parentBackTitle = parent ? `返回主会话：${titleOf(parent)}` : "返回主会话";
+    const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
+    const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
+    const safeSessionTitle = safeBidiText(titleOf(session));
+    const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
+    const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
     const navigateBack = () => {
       markVisibleRead();
       const s = useMesh.getState();
@@ -247,7 +251,7 @@ export const TopBar = memo(
         <div className={styles.titleWrap}>
           <EditableText
             key={session.id}
-            value={titleOf(session)}
+            value={safeSessionTitle}
             disabled={!connected || session.archived}
             onCommit={(next) => {
               const s = useMesh.getState();
@@ -260,14 +264,14 @@ export const TopBar = memo(
             cancelTick={cancelTitleTick}
             onEditingChange={setEditingTitle}
           />
-          {session.cwd ? (
+          {safeCwd && safeCwdTail ? (
             <button
               type="button"
               className={styles.path}
-              title={session.cwd}
+              title={safeCwd}
               onClick={() => copyText(session.cwd!, "已复制路径")}
             >
-              {tailPath(session.cwd, 3)}
+              <bdi>{safeCwdTail}</bdi>
             </button>
           ) : null}
         </div>

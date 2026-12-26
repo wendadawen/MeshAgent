@@ -8,7 +8,7 @@ import { openNewChat, selectSession } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
-import { SIZE, usePrefs } from "../state/prefs";
+import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";
 import { isInteractive } from "../state/reconnectGrace";
 import { sessionById } from "../state/sessionIndex";
 import { dismissToast, useMesh } from "../state/store";
@@ -42,8 +42,6 @@ const Workspace = lazy(() =>
 );
 
 const MAIN_SAFE_MIN_WIDTH = 300;
-// 与 state/prefs.ts 中的 PANEL_WIDTH_MAX 对齐，防止超宽屏松手回弹（V50-903）。
-const PANEL_WIDTH_MAX = 1600;
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -160,7 +158,7 @@ export function AppShell() {
     }, BACK_PRIORITY.shell);
   }, []);
 
-  useModalBack(() => openLightbox(null), lightbox !== null);
+  useModalBack(() => openLightbox(null), lightbox !== null, BACK_PRIORITY.lightbox);
   useModalBack(() => setQuickOpen(false), quickOpen);
 
   useEffect(

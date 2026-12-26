@@ -155,9 +155,11 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: var(--fs-sm);
   font-weight: 560;
   color: var(--color-text-2);
+  overflow-wrap: anywhere;
 }
 
 .paneBody {

@@ -44,6 +44,7 @@
   font-size: var(--fs-body);
   font-weight: 600;
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
   cursor: text;
 }
@@ -77,6 +78,7 @@
   font-size: var(--fs-sm);
   color: var(--color-text-4);
   text-overflow: ellipsis;
+  unicode-bidi: isolate;
   white-space: nowrap;
 }
 

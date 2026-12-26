@@ -26,8 +26,16 @@ export const clamp = (value: number, min: number, max: number) =>
 export function useHubSlotGuard<K extends string = string>(hubId?: string | null): SlotGuard<K> {
   const base = useSlotGuard<K>();
   const hubRef = useRef(hubId);
-  hubRef.current = hubId;
+  const prevHubRef = useRef(hubId);
   const genRef = useRef(0);
+  hubRef.current = hubId;
+  useLayoutEffect(() => {
+    if (prevHubRef.current !== hubId) {
+      prevHubRef.current = hubId;
+      genRef.current += 1;
+      base.invalidateAll();
+    }
+  }, [hubId, base]);
   return useMemo(
     () => ({
       ...base,
@@ -40,7 +48,8 @@ export function useHubSlotGuard<K extends string = string>(hubId?: string | null
           genRef.current === gen &&
           isCurrent() &&
           isHubEpoch(epoch) &&
-          (pinnedHub === undefined || useMesh.getState().hubId === pinnedHub);
+          (pinnedHub === undefined ||
+            (hubRef.current === pinnedHub && useMesh.getState().hubId === pinnedHub));
       },
       invalidateAll: () => {
         genRef.current += 1;
@@ -184,6 +193,11 @@ const noopSubscribe = () => () => undefined;
 export function useNow(ms: number | null): number {
   const validMs = ms !== null && Number.isFinite(ms) && ms > 0 ? ms : null;
   const lastNow = useRef(Date.now());
+  const prevValidMs = useRef<number | null>(validMs);
+  if (prevValidMs.current !== null && validMs === null) {
+    lastNow.current = Date.now();
+  }
+  prevValidMs.current = validMs;
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (validMs === null) return noopSubscribe();
@@ -336,7 +350,11 @@ function dismissUnclaimedMenus() {
   }
 }
 
-export function useModalBack(onClose: () => void, open = true) {
+export function useModalBack(
+  onClose: () => void,
+  open = true,
+  priority: number = BACK_PRIORITY.modal,
+) {
   const close = useRef(onClose);
   close.current = onClose;
   useLayoutEffect(() => {
@@ -349,8 +367,8 @@ export function useModalBack(onClose: () => void, open = true) {
     return registerBackHandler(() => {
       close.current();
       return true;
-    }, BACK_PRIORITY.modal);
-  }, [open]);
+    }, priority);
+  }, [open, priority]);
 }
 
 /** 点击 ref/所属弹层之外的区域或触发返回键时关闭（捕获阶段监听防外部 stopPropagation 吞事件）。 */

@@ -395,4 +395,8 @@
   .grow > textarea {
     font-size: var(--fs-input-touch);
   }
+
+  .chip {
+    min-height: 34px;
+  }
 }
