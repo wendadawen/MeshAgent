@@ -2,12 +2,11 @@
 
 import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
-import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
-import { expectReply } from "./rpc";
+import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import { isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
 import {
