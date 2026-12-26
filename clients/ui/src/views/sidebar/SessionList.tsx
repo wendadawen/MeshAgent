@@ -14,7 +14,6 @@ import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
 import { baseName, titleOf } from "../../lib/format";
-import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -61,7 +60,7 @@ export function SessionList(props: {
   const fallbackScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = props.scrollRef ?? fallbackScrollRef;
   const hubId = useMesh((s) => s.hubId);
-  const online = useMesh(isInteractive);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const effectiveActiveId = useMemo(() => {
@@ -88,6 +87,8 @@ export function SessionList(props: {
     checkingArchiveRef.current = false;
     setCheckingArchive(false);
     setPendingArchive(null);
+    setClosed({});
+    setExpanded({});
     shiftGuardRef.current.reset();
     lastScrolledActiveRef.current = null;
     disarm();
@@ -285,7 +286,7 @@ export function SessionList(props: {
         project={project}
         note={effectiveNoteOf(s, note)}
         twoLine={twoLine}
-        actionsDisabled={!online || checkingArchive}
+        actionsDisabled={!connected || checkingArchive}
         onSelect={handleSelect}
         onPin={handlePin}
         onArchive={handleArchive}
@@ -317,10 +318,10 @@ export function SessionList(props: {
   const trimmedQuery = props.query.trim();
   const q = trimmedQuery.toLowerCase();
 
-  // 通过快捷键/通知/待处理切换会话时，自动展开所属项目分组并将高亮行在侧栏内最小入屏。
+  // 通过快捷键/通知/待处理切换会话（或清空搜索词）时，自动展开所属项目分组并将高亮行在侧栏内最小入屏。
   useEffect(() => {
     if (!effectiveActiveId || q) {
-      if (!effectiveActiveId) lastScrolledActiveRef.current = null;
+      lastScrolledActiveRef.current = null;
       return;
     }
     if (lastScrolledActiveRef.current === effectiveActiveId) return;
@@ -406,7 +407,7 @@ export function SessionList(props: {
         <div className={styles.cardGroup}>
           <PinnedList
             items={pins}
-            enabled={online && !checkingArchive}
+            enabled={connected && !checkingArchive}
             renderItem={(s) => row(s, undefined, true, projectNameOf(s))}
             onReorder={handleReorderPinned}
           />
@@ -420,12 +421,13 @@ export function SessionList(props: {
           closed={Boolean(closed[g.key])}
           expanded={Boolean(expanded[g.key])}
           narrow={props.narrow}
-          online={online}
+          online={connected}
           checkingArchive={checkingArchive}
           armed={armed === g.key}
           activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}
           busyCollabParents={busyCollabParents}
+          scrollRef={scrollRef}
           onToggleClosed={handleToggleClosed}
           onToggleExpanded={handleToggleExpanded}
           onTriggerArchive={handleTriggerGroupArchive}

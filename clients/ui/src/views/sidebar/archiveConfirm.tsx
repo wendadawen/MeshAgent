@@ -89,6 +89,7 @@ export function ArchiveConfirmDialog(props: {
   onConfirm: () => void;
 }) {
   useModalBack(props.onCancel);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const { plan } = props;
   return (
     <Dialog
@@ -98,7 +99,7 @@ export function ArchiveConfirmDialog(props: {
       footer={
         <>
           <Button onClick={props.onCancel}>取消</Button>
-          <Button variant="danger" onClick={props.onConfirm}>
+          <Button variant="danger" disabled={!connected} onClick={props.onConfirm}>
             确认停止并归档
           </Button>
         </>

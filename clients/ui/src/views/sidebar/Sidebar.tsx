@@ -7,6 +7,7 @@ import { useCompositionGuard } from "../../components/keys";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { isInteractive } from "../../state/reconnectGrace";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
@@ -21,13 +22,25 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const [query, setQuery] = useState("");
   const [archOpen, setArchOpen] = useState(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const prevQueryRef = useRef("");
   const ime = useCompositionGuard();
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
 
   useEffect(() => {
     setQuery("");
+    setArchOpen(false);
   }, [hubId]);
+
+  // 搜索词清空时重置滚动位置，避免列表停留在旧搜索滚出的底部偏移。
+  useEffect(() => {
+    const wasFiltering = prevQueryRef.current.trim().length > 0;
+    const isFiltering = query.trim().length > 0;
+    prevQueryRef.current = query;
+    if (wasFiltering && !isFiltering && listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0;
+    }
+  }, [query]);
 
   const handleSelect = useCallback((sessionId: string) => {
     selectSession(sessionId);
@@ -52,6 +65,56 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
+  const effectiveActiveId = useMemo(() => {
+    if (!activeId) return null;
+    return sessionById(sessions, activeId)?.parent_id ?? activeId;
+  }, [activeId, sessions]);
+  const activeArchivedIndex = useMemo(() => {
+    if (!effectiveActiveId) return -1;
+    return archived.findIndex((s) => s.id === effectiveActiveId);
+  }, [archived, effectiveActiveId]);
+  const lastScrolledArchRef = useRef<string | null>(null);
+
+  // 选中已归档会话（或其已归档子会话）时自动展开「已归档」抽屉。
+  useEffect(() => {
+    if (activeArchivedIndex >= 0 && !archOpen) {
+      setArchOpen(true);
+    }
+  }, [activeArchivedIndex, archOpen]);
+
+  // 「已归档」展开且激活项位于归档列表内时，滚动虚拟列表容器使其落入可视区。
+  useEffect(() => {
+    if (!archOpen || activeArchivedIndex < 0 || !effectiveActiveId || query.trim()) {
+      if (activeArchivedIndex < 0) lastScrolledArchRef.current = null;
+      return;
+    }
+    if (lastScrolledArchRef.current === effectiveActiveId) return;
+    const scroller = listScrollRef.current;
+    if (!scroller) return;
+    const rowH = sessionRowHeight(props.narrow, archTwoLine);
+    const raf = window.requestAnimationFrame(() => {
+      const esc =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(effectiveActiveId)
+          : effectiveActiveId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const existing = scroller.querySelector<HTMLElement>(`[data-session-id="${esc}"]`);
+      if (existing) {
+        existing.scrollIntoView?.({ block: "nearest" });
+      } else {
+        const archEl = scroller.querySelector<HTMLElement>("[data-arch-body]");
+        if (archEl) {
+          const baseTop = archEl.offsetTop;
+          const targetTop = Math.max(
+            0,
+            baseTop + activeArchivedIndex * rowH - scroller.clientHeight / 2,
+          );
+          scroller.scrollTop = targetTop;
+        }
+      }
+      lastScrolledArchRef.current = effectiveActiveId;
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [archOpen, activeArchivedIndex, effectiveActiveId, query, props.narrow, archTwoLine]);
   const online = useMesh(isInteractive);
   const canScan = capabilities().canScanQr;
 
@@ -112,7 +175,13 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               onCompositionStart={ime.onCompositionStart}
               onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (ime.shouldIgnoreKeyDown(e)) {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                  return;
+                }
                 if (e.key === "Escape" && query) {
                   e.preventDefault();
                   e.stopPropagation();
@@ -137,6 +206,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               <div className={styles.archInline}>
                 <button
                   type="button"
+                  aria-expanded={archOpen}
                   className={styles.archHead}
                   onClick={() => setArchOpen((v) => !v)}
                 >
@@ -145,7 +215,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                   <span className={styles.archCount}>{archived.length}</span>
                 </button>
                 {archOpen ? (
-                  <div className={styles.archBody}>
+                  <div className={styles.archBody} data-arch-body="">
                     <SidebarVirtualList
                       items={archived}
                       rowHeight={sessionRowHeight(props.narrow, archTwoLine)}
@@ -156,7 +226,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                           <SessionRow
                             key={s.id}
                             session={s}
-                            active={!props.narrow && s.id === activeId}
+                            active={!props.narrow && s.id === effectiveActiveId}
                             unread={false}
                             pinned={false}
                             runStartedAt={null}

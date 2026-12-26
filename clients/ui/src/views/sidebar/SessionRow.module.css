@@ -175,11 +175,23 @@
   order: 2;
 }
 
+.rowOn .time {
+  color: var(--color-text-3);
+}
+
+.attWaiting .time {
+  color: var(--color-warn-fg);
+}
+
+.attError .time {
+  color: var(--color-err-fg);
+}
+
 .time {
   min-width: 30px;
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-4);
+  color: var(--color-text-3);
   text-align: right;
   white-space: nowrap;
 }
@@ -208,12 +220,15 @@
 @media (min-width: 960px) and (hover: hover) and (pointer: fine) {
   .row:hover .vendorWrap,
   .row:hover .timeSlot,
+  .row:focus-within .vendorWrap,
+  .row:focus-within .timeSlot,
   .row[data-menu-open] .vendorWrap,
   .row[data-menu-open] .timeSlot {
     display: none;
   }
 
   .row:hover .acts,
+  .row:focus-within .acts,
   .row[data-menu-open] .acts {
     display: flex;
   }

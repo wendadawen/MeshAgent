@@ -65,10 +65,15 @@
   margin-left: auto;
   padding: 0 6px;
   border-radius: var(--radius-full);
-  background: var(--color-warn);
-  color: var(--color-on-accent);
+  background: var(--color-search-active-bg);
+  color: var(--color-search-active-fg);
   font-size: var(--fs-2xs);
   font-weight: 600;
+}
+
+.hubPop {
+  width: 280px;
+  max-width: min(320px, calc(100vw - 16px));
 }
 
 .ibx {

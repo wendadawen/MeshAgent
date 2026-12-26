@@ -1,6 +1,15 @@
 // 侧栏会话行：仅展示顶层主会话，支持视觉退让分级、微角标与桌面悬停 150ms 预加载。
 
-import { createContext, memo, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -118,9 +127,38 @@ export const SessionRow = memo(function SessionRow(props: {
         : TONE_TITLE[tone];
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLSpanElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevMenuOpenRef = useRef(false);
   const prefetchTimerRef = useRef<number | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   useDismiss(moreRef, menuOpen, closeMenu);
+
+  useEffect(() => {
+    const wasOpen = prevMenuOpenRef.current;
+    prevMenuOpenRef.current = menuOpen;
+    if (wasOpen && !menuOpen) {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        moreBtnRef.current?.focus({ preventScroll: true });
+      }
+    }
+  }, [menuOpen]);
+
+  const onRowMenuKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx = 0;
+    if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
+    else if (e.key === "ArrowUp")
+      nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+    else if (e.key === "End") nextIdx = items.length - 1;
+    items[nextIdx]?.focus({ preventScroll: true });
+  }, []);
 
   const clearPrefetch = useCallback(() => {
     if (prefetchTimerRef.current !== null) {
@@ -237,11 +275,19 @@ export const SessionRow = memo(function SessionRow(props: {
               </IconButton>
             ) : null}
           </span>
-          <span ref={moreRef} className={styles.moreWrap}>
+          <span
+            ref={(el) => {
+              moreRef.current = el;
+              moreBtnRef.current = el?.querySelector<HTMLButtonElement>("button") ?? null;
+            }}
+            className={styles.moreWrap}
+          >
             <IconButton
               size="row"
               active={menuOpen}
               title="更多操作"
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
               onClick={() => setMenuOpen((v) => !v)}
             >
               <Icon name="more" size={14} />
@@ -253,28 +299,30 @@ export const SessionRow = memo(function SessionRow(props: {
                 sheetTitle={titleOf(session)}
                 onDismiss={closeMenu}
               >
-                {canPin ? (
-                  <MenuItem
-                    icon="pin"
-                    disabled={actsDisabled}
-                    label={props.pinned ? "取消置顶" : "置顶"}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      props.onPin?.(session.id);
-                    }}
-                  />
-                ) : null}
-                {canArchive ? (
-                  <MenuItem
-                    icon={session.archived ? "restore" : "archive"}
-                    disabled={actsDisabled}
-                    label={session.archived ? "恢复" : "归档"}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      props.onArchive?.(session.id);
-                    }}
-                  />
-                ) : null}
+                <div role="menu" aria-label="会话操作" onKeyDown={onRowMenuKeyDown}>
+                  {canPin ? (
+                    <MenuItem
+                      icon="pin"
+                      disabled={actsDisabled}
+                      label={props.pinned ? "取消置顶" : "置顶"}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        props.onPin?.(session.id);
+                      }}
+                    />
+                  ) : null}
+                  {canArchive ? (
+                    <MenuItem
+                      icon={session.archived ? "restore" : "archive"}
+                      disabled={actsDisabled}
+                      label={session.archived ? "恢复" : "归档"}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        props.onArchive?.(session.id);
+                      }}
+                    />
+                  ) : null}
+                </div>
               </Popover>
             ) : null}
           </span>

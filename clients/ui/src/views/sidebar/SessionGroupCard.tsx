@@ -1,11 +1,13 @@
 // 侧栏项目分组卡片：承载分组折叠头、待处理优先级计数、整组归档与 PREVIEW=3 展开收起。
 
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
+import { sessionRowHeight } from "./SessionRow";
+import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./SessionList.module.css";
 
 const PREVIEW = 3;
@@ -57,6 +59,7 @@ export function SessionGroupCard(props: {
   activeId: string | null;
   waitingCollabParents: ReadonlySet<string>;
   busyCollabParents: ReadonlySet<string>;
+  scrollRef?: RefObject<HTMLDivElement | null>;
   onToggleClosed: (key: string, nextClosed: boolean) => void;
   onToggleExpanded: (key: string, nextExpanded: boolean) => void;
   onTriggerArchive: (group: SessionGroup) => void;
@@ -86,30 +89,24 @@ export function SessionGroupCard(props: {
 
   return (
     <div className={styles.groupCard}>
-      <div
-        role="button"
-        tabIndex={0}
-        aria-expanded={!isClosed}
-        className={isClosed ? styles.group : `${styles.group} ${styles.groupOpen}`}
-        title={g.dir ?? undefined}
-        onClick={() => props.onToggleClosed(g.key, !isClosed)}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            props.onToggleClosed(g.key, !isClosed);
-          }
-        }}
-      >
-        <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
-        <span className={styles.groupName}>{g.name}</span>
-        {groupAttention.tone ? (
-          <span className={styles.groupCount} title={groupAttention.title}>
-            <StatusDot tone={groupAttention.tone} />
-            <span>{groupAttention.count}</span>
-          </span>
-        ) : null}
-        <span className={styles.groupActs} onClick={(e) => e.stopPropagation()}>
+      <div className={isClosed ? styles.group : `${styles.group} ${styles.groupOpen}`}>
+        <button
+          type="button"
+          aria-expanded={!isClosed}
+          className={styles.groupMain}
+          title={g.dir ?? undefined}
+          onClick={() => props.onToggleClosed(g.key, !isClosed)}
+        >
+          <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
+          <span className={styles.groupName}>{g.name}</span>
+          {groupAttention.tone ? (
+            <span className={styles.groupCount} title={groupAttention.title}>
+              <StatusDot tone={groupAttention.tone} />
+              <span>{groupAttention.count}</span>
+            </span>
+          ) : null}
+        </button>
+        <span className={styles.groupActs}>
           {!props.narrow ? (
             props.armed ? (
               <Button
@@ -145,7 +142,16 @@ export function SessionGroupCard(props: {
       </div>
       {isClosed ? null : (
         <div className={styles.groupRows}>
-          {shown.map((s) => props.renderRow(s))}
+          {props.scrollRef ? (
+            <SidebarVirtualList
+              items={shown}
+              rowHeight={sessionRowHeight(props.narrow, false)}
+              scrollRef={props.scrollRef}
+              renderItem={(s) => props.renderRow(s)}
+            />
+          ) : (
+            shown.map((s) => props.renderRow(s))
+          )}
           {hasToggle ? (
             <button
               type="button"

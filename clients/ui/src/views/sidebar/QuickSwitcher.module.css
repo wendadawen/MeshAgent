@@ -7,7 +7,10 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: min(14dvh, 112px) var(--space-5) var(--space-5);
+  padding: max(min(14dvh, 112px), calc(env(safe-area-inset-top, 0px) + var(--space-4)))
+    calc(var(--space-5) + env(safe-area-inset-right, 0px))
+    calc(var(--space-5) + env(safe-area-inset-bottom, 0px))
+    calc(var(--space-5) + env(safe-area-inset-left, 0px));
   background: var(--color-scrim);
   backdrop-filter: blur(4px);
   animation: fade 0.16s var(--ease-spring);
@@ -49,6 +52,10 @@
   padding: 0 var(--space-5);
   border-bottom: 1px solid var(--color-line);
   color: var(--color-text-3);
+}
+
+.inputWrap:focus-within {
+  box-shadow: inset 0 -2px 0 var(--color-accent-ring);
 }
 
 .input {
@@ -178,7 +185,10 @@
 @media (max-width: 959px) {
   .ovl {
     align-items: flex-end;
-    padding: var(--space-4) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+    padding: calc(var(--space-4) + env(safe-area-inset-top, 0px))
+      calc(var(--space-3) + env(safe-area-inset-right, 0px))
+      calc(var(--space-3) + env(safe-area-inset-bottom, 0px))
+      calc(var(--space-3) + env(safe-area-inset-left, 0px));
     backdrop-filter: none;
   }
   .panel {
@@ -194,6 +204,10 @@
 }
 
 @media (max-width: 959px), (pointer: coarse) {
+  .inputWrap:focus-within {
+    box-shadow: inset 0 -2px 0 var(--color-accent-ring);
+  }
+
   .input {
     font-size: var(--fs-input-touch);
   }

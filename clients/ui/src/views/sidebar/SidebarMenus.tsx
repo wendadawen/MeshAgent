@@ -1,6 +1,14 @@
 // 侧栏顶部的两个弹层入口：Hub 切换与全局「待处理」。
 
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
@@ -19,14 +27,45 @@ import { useDismiss, useNow } from "../hooks";
 import { SidebarActiveCtx } from "./SessionRow";
 import styles from "./SidebarMenus.module.css";
 
+function handleMenuKeyNav(e: KeyboardEvent<HTMLDivElement>) {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+  const items = Array.from(
+    e.currentTarget.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)',
+    ),
+  );
+  if (items.length === 0) return;
+  e.preventDefault();
+  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+  let nextIdx = 0;
+  if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
+  else if (e.key === "ArrowUp")
+    nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+  else if (e.key === "End") nextIdx = items.length - 1;
+  items[nextIdx]?.focus({ preventScroll: true });
+}
+
 export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const prevOpenRef = useRef(false);
   const hubs = useMesh((s) => s.hubs);
   const hubName = useMesh((s) => s.hubName);
   const { current, meta, tone } = useHubStatus();
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
+
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (wasOpen && !open) {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        btnRef.current?.focus({ preventScroll: true });
+      }
+    }
+  }, [open]);
 
   const statusTitle = current ? `连接状态：${meta}` : "未添加 Hub";
   const buttonLabel = current ? `切换 Hub：${hubName}，${meta}` : "切换或添加 Hub";
@@ -34,9 +73,11 @@ export function HubMenu() {
   return (
     <div className={styles.anchor} ref={ref}>
       <button
+        ref={btnRef}
         type="button"
         aria-label={buttonLabel}
         aria-expanded={open}
+        aria-haspopup="menu"
         title={current ? `${hubName} · ${meta}` : "未添加 Hub"}
         className={open ? `${styles.host} ${styles.hostOn}` : styles.host}
         onClick={() => setOpen((v) => !v)}
@@ -46,42 +87,52 @@ export function HubMenu() {
         <Icon name="updown" size={13} className={styles.hostIco} />
       </button>
       {open ? (
-        <Popover placement="below-start" mobileSheet sheetTitle="切换 Hub" onDismiss={close}>
-          <div className={styles.desktopOnly}>
-            <MenuTitle>Hub</MenuTitle>
+        <Popover
+          placement="below-start"
+          mobileSheet
+          sheetTitle="切换 Hub"
+          onDismiss={close}
+          className={styles.hubPop}
+        >
+          <div role="menu" aria-label="切换 Hub" onKeyDown={handleMenuKeyNav}>
+            <div className={styles.desktopOnly}>
+              <MenuTitle>Hub</MenuTitle>
+            </div>
+            {hubs.map((hub) =>
+              hub.hubId === current?.hubId ? (
+                <MenuItem
+                  key={hub.hubId}
+                  icon="monitor"
+                  label={hubName}
+                  meta={meta}
+                  checked
+                  onClick={close}
+                />
+              ) : (
+                <MenuItem
+                  key={hub.hubId}
+                  icon="monitor"
+                  label={hub.name}
+                  meta={hub.relayUrl ? "支持中继" : "切换"}
+                  onClick={() => {
+                    close();
+                    void switchHub(hub.hubId);
+                  }}
+                />
+              ),
+            )}
+            {hubs.length > 0 ? <MenuSep /> : null}
+            <MenuItem
+              icon="plus"
+              label="添加 Hub"
+              onClick={() => {
+                // 先将焦点还给触发按钮，确保 Dialog 的焦点陷阱记录到持久节点并在 Esc 后正确归还焦点。
+                btnRef.current?.focus({ preventScroll: true });
+                close();
+                openDialog({ kind: "addHub" });
+              }}
+            />
           </div>
-          {hubs.map((hub) =>
-            hub.hubId === current?.hubId ? (
-              <MenuItem
-                key={hub.hubId}
-                icon="monitor"
-                label={hubName}
-                meta={meta}
-                checked
-                onClick={close}
-              />
-            ) : (
-              <MenuItem
-                key={hub.hubId}
-                icon="monitor"
-                label={hub.name}
-                meta={hub.relayUrl ? "支持中继" : "切换"}
-                onClick={() => {
-                  close();
-                  void switchHub(hub.hubId);
-                }}
-              />
-            ),
-          )}
-          {hubs.length > 0 ? <MenuSep /> : null}
-          <MenuItem
-            icon="plus"
-            label="添加 Hub"
-            onClick={() => {
-              close();
-              openDialog({ kind: "addHub" });
-            }}
-          />
         </Popover>
       ) : null}
     </div>

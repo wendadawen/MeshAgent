@@ -1,6 +1,6 @@
 // 官方额度三厂商总览卡：主页并排展示 Codex / Antigravity / Claude 的周额度剩余百分比与迷你进度条，点击展开含 5 小时窗口的完整明细。
 
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
@@ -89,15 +89,25 @@ function QuotaStripPopoverBody() {
 }
 
 export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) {
+  const hubId = useMesh((s) => s.hubId);
   const quotas = useMesh((s) => s.quotas);
   const { online } = useQuotaLoader({ onlyWhenEmpty: true });
+  const visible = online || quotas.length > 0;
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
-  useDismiss(anchorRef, open, close);
+  useDismiss(anchorRef, open && visible, close);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [hubId]);
+
+  useEffect(() => {
+    if (!visible) setOpen(false);
+  }, [visible]);
 
   const entries = useMemo(() => summarizeQuotaStrip(quotas), [quotas]);
-  if (!online && quotas.length === 0) return null;
+  if (!visible) return null;
 
   return (
     <div

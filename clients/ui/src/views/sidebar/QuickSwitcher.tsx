@@ -1,6 +1,6 @@
 // 轻量 Mod+K 会话快切弹层：按标题/项目目录模糊筛选，优先展示待处理会话，完整兼容中文输入法。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon, VendorMark } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
@@ -54,11 +54,14 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const backdropDownRef = useRef(false);
+  const listboxId = useId();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const switchedRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
   const ime = useCompositionGuard();
+  const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
   const currentId = useMesh((s) => s.activeId);
   const {
@@ -113,15 +116,31 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
 
   const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
 
+  useEffect(() => {
+    setActiveIdx((prev) => {
+      const clamped = items.length > 0 ? Math.min(prev, items.length - 1) : 0;
+      return clamped === prev ? prev : clamped;
+    });
+  }, [items.length]);
+
+  useEffect(() => {
+    setQuery("");
+    setActiveIdx(0);
+  }, [hubId]);
+
   const finishClose = useCallback(() => {
     onCloseRef.current();
   }, []);
 
-  const pickItem = useCallback((item: QuickItem) => {
-    switchedRef.current = true;
-    selectSession(item.session.id);
-    onCloseRef.current();
-  }, []);
+  const pickItem = useCallback(
+    (item: QuickItem) => {
+      // 选中当前已在查看的会话时不跳过焦点归还，避免焦点掉落至 body。
+      switchedRef.current = item.session.id !== currentId;
+      selectSession(item.session.id);
+      onCloseRef.current();
+    },
+    [currentId],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -154,8 +173,16 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   return createPortal(
     <div
       className={styles.ovl}
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) finishClose();
+        const fromBackdrop = backdropDownRef.current;
+        backdropDownRef.current = false;
+        if (fromBackdrop && e.target === e.currentTarget) finishClose();
       }}
     >
       <div
@@ -170,6 +197,11 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
           <Icon name="search" size={16} />
           <input
             ref={inputRef}
+            role="combobox"
+            aria-expanded={true}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={items[safeIdx] ? `${listboxId}-opt-${safeIdx}` : undefined}
             className={styles.input}
             value={query}
             placeholder="切换会话、搜项目目录或历史对话…"
@@ -182,13 +214,25 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (ime.shouldIgnoreKeyDown(e)) {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+                return;
+              }
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                if (items.length > 0) setActiveIdx((i) => (i + 1) % items.length);
+                if (items.length > 0) {
+                  setActiveIdx((i) => (Math.min(i, items.length - 1) + 1) % items.length);
+                }
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                if (items.length > 0) setActiveIdx((i) => (i - 1 + items.length) % items.length);
+                if (items.length > 0) {
+                  setActiveIdx(
+                    (i) => (Math.min(i, items.length - 1) - 1 + items.length) % items.length,
+                  );
+                }
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 const target = items[safeIdx];
@@ -198,7 +242,13 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
           />
           <span className={styles.hint}>Esc</span>
         </div>
-        <div ref={listRef} className={styles.list} role="listbox">
+        <div
+          id={listboxId}
+          ref={listRef}
+          className={styles.list}
+          role="listbox"
+          aria-label="会话列表"
+        >
           {items.length === 0 ? (
             <div className={styles.empty}>
               {ftsLoading ? "正在检索对话内容…" : "没有匹配的会话"}
@@ -222,8 +272,10 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
                 <div key={session.id}>
                   {showContentDivider ? <div className={styles.sec}>对话内容命中</div> : null}
                   <button
+                    id={`${listboxId}-opt-${idx}`}
                     type="button"
                     role="option"
+                    tabIndex={-1}
                     aria-selected={selected}
                     data-idx={idx}
                     data-session-id={session.id}
