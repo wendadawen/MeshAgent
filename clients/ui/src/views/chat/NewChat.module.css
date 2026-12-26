@@ -49,14 +49,24 @@
   white-space: nowrap;
 }
 
-.stage {
+.layout {
   display: flex;
   flex: 1;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   min-height: 0;
   overflow-y: auto;
   padding: var(--space-6) var(--space-5) var(--space-7);
+  gap: var(--space-5);
+}
+
+.stage {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  width: min(100%, 640px);
 }
 
 .heroWrap {
@@ -64,8 +74,7 @@
   flex: none;
   flex-direction: column;
   align-items: center;
-  width: min(100%, 640px);
-  margin: auto 0;
+  width: 100%;
   gap: var(--space-5);
 }
 
@@ -300,16 +309,20 @@
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
-.compose {
-  width: 100%;
-  margin-top: var(--space-1);
+.composeDock {
+  flex: none;
+  width: min(100%, 640px);
 }
 
-/* 窄屏 AppShell 主容器已统一适配底部安全区，避免重复叠加 safe-area-inset-bottom。 */
-.mobileCompose {
-  flex: none;
-  padding: var(--space-2) var(--space-3) var(--space-3);
-  background: var(--color-bg);
+.dialogConfirm {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.dialogConfirmText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status {
@@ -319,12 +332,32 @@
 }
 
 @media (max-width: 959px) {
+  .layout {
+    justify-content: flex-start;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
   .stage {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    overflow-y: auto;
     padding: var(--space-4) var(--space-4) var(--space-5);
   }
 
   .heroWrap {
     gap: var(--space-4);
+    margin: auto 0;
+  }
+
+  /* 窄屏 AppShell 主容器已统一适配底部安全区，避免重复叠加 safe-area-inset-bottom。 */
+  .composeDock {
+    width: 100%;
+    padding: var(--space-2) var(--space-3) var(--space-3);
+    background: var(--color-bg);
   }
 
   .title {

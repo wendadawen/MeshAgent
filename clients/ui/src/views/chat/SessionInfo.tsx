@@ -7,6 +7,7 @@ import { Icon } from "../../components/Icon";
 import { useMountedRef, useSubmitLock } from "../../components/asyncHooks";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { compact, selectSession } from "../../state/actions";
+import { subscribeHostResume } from "../../state/connection";
 import { EMPTY_COLLAB, summarizeCollab } from "../../state/collabModel";
 import {
   compactDuration,
@@ -57,10 +58,12 @@ const PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
 
 function PromptCacheRow(props: { finishedAt: number | null }) {
   const { finishedAt } = props;
-  const withinWindow = finishedAt !== null && Date.now() - finishedAt < PROMPT_CACHE_WINDOW_MS;
+  const valid = finishedAt !== null && Number.isFinite(finishedAt);
+  const withinWindow = valid && Date.now() - finishedAt < PROMPT_CACHE_WINDOW_MS;
   const now = useNow(withinWindow ? 1000 : null);
-  if (finishedAt === null || !withinWindow) return null;
-  const leftMs = PROMPT_CACHE_WINDOW_MS - (now - finishedAt);
+  if (!valid || !withinWindow) return null;
+  const elapsed = Math.max(0, now - finishedAt);
+  const leftMs = Math.min(PROMPT_CACHE_WINDOW_MS, PROMPT_CACHE_WINDOW_MS - elapsed);
   if (leftMs <= 0) return null;
   const secs = Math.ceil(leftMs / 1000);
   return (
@@ -139,9 +142,22 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
 
   useEffect(() => {
     if (!online) return;
-    void refreshProcesses();
-    const timer = window.setInterval(() => void refreshProcesses(), 5000);
-    return () => window.clearInterval(timer);
+    const isHidden = () => typeof document !== "undefined" && document.hidden;
+    const poll = () => {
+      if (!isHidden()) void refreshProcesses();
+    };
+    poll();
+    const timer = window.setInterval(poll, 5000);
+    const onVis = () => {
+      if (!isHidden()) void refreshProcesses();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    const offResume = subscribeHostResume(onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+      offResume();
+    };
   }, [online, session.id]);
 
   const toggleProcess = async () => {
@@ -221,8 +237,16 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
             <span>{alive ? (busy ? "运行中" : "常驻") : "已休眠"}</span>
             <Button
               size="xs"
-              disabled={!online || procAction !== null || (alive && busy)}
-              title={alive && busy ? "运行中无法休眠" : undefined}
+              disabled={
+                !online || procAction !== null || (alive && busy) || (!alive && session.archived)
+              }
+              title={
+                alive && busy
+                  ? "运行中无法休眠"
+                  : !alive && session.archived
+                    ? "已归档会话无法启动"
+                    : undefined
+              }
               onClick={() => void toggleProcess()}
             >
               {procAction === "sleeping"

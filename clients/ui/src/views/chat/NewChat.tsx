@@ -135,8 +135,8 @@ export function NewChat(props: {
   const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const mode = permission ?? last.permission;
-  // 任何时候只要未挂载有效项目且不在校验中，即自动处于「无项目」可发状态，消除无法点击发送的死锁态。
-  const effectiveNoDir = noDir || (!dir && !validatingDir);
+  // 校验中或已确认有效目录时解除「无项目」态（避免 props.draft.noDir 陈旧帧误发无项目）；两者皆空时自动可发。
+  const effectiveNoDir = !validatingDir && !dir;
   const activeDir = dir ?? validatingDir;
   const projectLabel = effectiveNoDir || !activeDir ? "未挂载项目" : baseName(activeDir);
 
@@ -163,6 +163,9 @@ export function NewChat(props: {
       if (!connected) return;
       const reqId = ++dirReqRef.current;
       const expectedHub = hubId;
+      // 校验期间先清空旧目录与无项目标记，锁住发送按钮避免误建在旧目录或「无项目」。
+      setDir(null);
+      updateNewChat(key, { noDir: false });
       setPickerInitial(targetPath);
       setValidatingDir(targetPath);
       try {
@@ -185,7 +188,7 @@ export function NewChat(props: {
         if (dirReqRef.current === reqId) setValidatingDir(null);
       }
     },
-    [connected, hubId, commitDir],
+    [connected, hubId, key, commitDir],
   );
 
   const subtitle = choice
@@ -248,119 +251,124 @@ export function NewChat(props: {
         </header>
       ) : null}
 
-      <div className={styles.stage}>
-        <div className={styles.heroWrap}>
-          <div className={styles.hero}>
-            {choice ? (
-              <div className={styles.emblemWrap} data-vendor={choice.provider}>
-                <VendorMark kind={choice.provider} size="hero" />
+      <div className={styles.layout}>
+        <div className={styles.stage}>
+          <div className={styles.heroWrap}>
+            <div className={styles.hero}>
+              {choice ? (
+                <div className={styles.emblemWrap} data-vendor={choice.provider}>
+                  <VendorMark kind={choice.provider} size="hero" />
+                </div>
+              ) : null}
+              <h1 className={styles.title}>新建会话</h1>
+              <p className={styles.subtitle}>{subtitle}</p>
+            </div>
+
+            {availableProviders.length > 1 && choice ? (
+              <div className={styles.agentBar} role="radiogroup" aria-label="选择 Agent">
+                {availableProviders.map(({ provider }) => {
+                  const active = choice.provider === provider.kind;
+                  return (
+                    <button
+                      key={provider.kind}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={
+                        active ? `${styles.agentSeg} ${styles.agentSegOn}` : styles.agentSeg
+                      }
+                      onClick={() => handleSelectProvider(provider.kind)}
+                    >
+                      <VendorMark kind={provider.kind} size="mark" />
+                      <span>{VENDOR_NAME[provider.kind]}</span>
+                    </button>
+                  );
+                })}
               </div>
             ) : null}
-            <h1 className={styles.title}>新建会话</h1>
-            <p className={styles.subtitle}>{subtitle}</p>
-          </div>
 
-          {availableProviders.length > 1 && choice ? (
-            <div className={styles.agentBar} role="radiogroup" aria-label="选择 Agent">
-              {availableProviders.map(({ provider }) => {
-                const active = choice.provider === provider.kind;
-                return (
-                  <button
-                    key={provider.kind}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    className={active ? `${styles.agentSeg} ${styles.agentSegOn}` : styles.agentSeg}
-                    onClick={() => handleSelectProvider(provider.kind)}
-                  >
-                    <VendorMark kind={provider.kind} size="mark" />
-                    <span>{VENDOR_NAME[provider.kind]}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-
-          <div className={styles.dirCard}>
-            <button
-              type="button"
-              className={styles.dirRow}
-              title={dir ?? "选择项目目录"}
-              aria-expanded={pickerOpen}
-              onClick={() => {
-                dirReqRef.current += 1;
-                setValidatingDir(null);
-                setPickerDir(dir);
-                setPickerOpen((v) => !v);
-              }}
-            >
-              <span
-                className={
-                  !effectiveNoDir && dir ? `${styles.dirIcon} ${styles.dirIconOn}` : styles.dirIcon
-                }
-                aria-hidden="true"
-              >
-                <Icon name="folder" size={16} />
-              </span>
-              <span className={styles.dirMeta}>
-                <span className={styles.dirName}>{projectLabel}</span>
-                <span className={styles.dirPath}>
-                  {validatingDir
-                    ? `正在校验 ${baseName(validatingDir)}…`
-                    : !effectiveNoDir && dir
-                      ? homePath(dir)
-                      : "不挂载工作区，自由发起对话"}
-                </span>
-              </span>
-              <span className={styles.dirAction}>
-                <span>{dir ? "切换" : "浏览"}</span>
-                <Icon name={pickerOpen ? "chevD" : "chevR"} size={13} />
-              </span>
-            </button>
-
-            <div className={styles.quickBar}>
+            <div className={styles.dirCard}>
               <button
                 type="button"
-                className={
-                  effectiveNoDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
-                }
-                aria-pressed={effectiveNoDir}
+                className={styles.dirRow}
+                title={dir ?? "选择项目目录"}
+                aria-expanded={pickerOpen}
                 onClick={() => {
                   dirReqRef.current += 1;
                   setValidatingDir(null);
-                  updateNewChat(key, { noDir: true, dir: null });
-                  setDir(null);
-                  setPickerOpen(false);
+                  setPickerDir(dir);
+                  setPickerOpen((v) => !v);
                 }}
               >
-                无项目
+                <span
+                  className={
+                    !effectiveNoDir && dir
+                      ? `${styles.dirIcon} ${styles.dirIconOn}`
+                      : styles.dirIcon
+                  }
+                  aria-hidden="true"
+                >
+                  <Icon name="folder" size={16} />
+                </span>
+                <span className={styles.dirMeta}>
+                  <span className={styles.dirName}>{projectLabel}</span>
+                  <span className={styles.dirPath}>
+                    {validatingDir
+                      ? `正在校验 ${baseName(validatingDir)}…`
+                      : !effectiveNoDir && dir
+                        ? homePath(dir)
+                        : "不挂载工作区，自由发起对话"}
+                  </span>
+                </span>
+                <span className={styles.dirAction}>
+                  <span>{dir ? "切换" : "浏览"}</span>
+                  <Icon name={pickerOpen ? "chevD" : "chevR"} size={13} />
+                </span>
               </button>
-              {recentDirs.map((path) => {
-                const active = !effectiveNoDir && dir === path;
-                return (
-                  <button
-                    key={path}
-                    type="button"
-                    disabled={!connected}
-                    aria-pressed={active}
-                    className={
-                      active ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
-                    }
-                    onClick={() => void handleQuickDir(path)}
-                  >
-                    <Icon name="folder" size={12} />
-                    <span>{baseName(path)}</span>
-                  </button>
-                );
-              })}
+
+              <div className={styles.quickBar}>
+                <button
+                  type="button"
+                  className={
+                    effectiveNoDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
+                  }
+                  aria-pressed={effectiveNoDir}
+                  onClick={() => {
+                    dirReqRef.current += 1;
+                    setValidatingDir(null);
+                    updateNewChat(key, { noDir: true, dir: null });
+                    setDir(null);
+                    setPickerOpen(false);
+                  }}
+                >
+                  无项目
+                </button>
+                {recentDirs.map((path) => {
+                  const active = !effectiveNoDir && dir === path;
+                  return (
+                    <button
+                      key={path}
+                      type="button"
+                      disabled={!connected}
+                      aria-pressed={active}
+                      className={
+                        active ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
+                      }
+                      onClick={() => void handleQuickDir(path)}
+                    >
+                      <Icon name="folder" size={12} />
+                      <span>{baseName(path)}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
-
-          {!props.narrow ? <div className={styles.compose}>{composerNode}</div> : null}
         </div>
-      </div>
 
-      {props.narrow ? <div className={styles.mobileCompose}>{composerNode}</div> : null}
+        {/* 单一挂载槽位通过 CSS 在宽窄屏间切换位置，避免断点翻转卸载重挂 Composer 丢失草稿与焦点。 */}
+        <div className={styles.composeDock}>{composerNode}</div>
+      </div>
 
       {pickerOpen ? (
         <Dialog
@@ -377,7 +385,9 @@ export function NewChat(props: {
                 setPickerOpen(false);
               }}
             >
-              {pickerDir ? `使用「${baseName(pickerDir)}」` : "请选择有效目录"}
+              <span className={styles.dialogConfirmText}>
+                {pickerDir ? `使用「${baseName(pickerDir)}」` : "请选择有效目录"}
+              </span>
             </Button>
           }
         >

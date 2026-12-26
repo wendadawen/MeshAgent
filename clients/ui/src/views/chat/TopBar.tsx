@@ -19,10 +19,12 @@ import { useDismiss } from "../hooks";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
-/** 上限为 0 表示尚未接入，只显示已用量。 */
+/** 上限为 0 表示尚未接入，只显示已用量；负数或非有限数值均钳制保护。 */
 export function contextText(session: Session): string {
-  const used = session.context_used === null ? "—" : tokens(session.context_used);
-  return session.context_limit > 0 ? `${used} / ${limit(session.context_limit)}` : used;
+  const rawUsed = session.context_used;
+  const used = rawUsed === null || !Number.isFinite(rawUsed) ? "—" : tokens(Math.max(0, rawUsed));
+  const lim = Number.isFinite(session.context_limit) ? session.context_limit : 0;
+  return lim > 0 ? `${used} / ${limit(lim)}` : used;
 }
 
 export function contextPercent(session: Session): number | null {
@@ -34,7 +36,7 @@ export function contextPercent(session: Session): number | null {
   ) {
     return null;
   }
-  const pct = (session.context_used / session.context_limit) * 100;
+  const pct = (Math.max(0, session.context_used) / session.context_limit) * 100;
   return Number.isFinite(pct) ? pct : null;
 }
 
@@ -142,6 +144,9 @@ export const TopBar = memo(
     const [editingTitle, setEditingTitle] = useState(false);
     const [cancelTitleTick, setCancelTitleTick] = useState(0);
     const infoRef = useRef<HTMLDivElement>(null);
+    const narrowRef = useRef(props.narrow);
+    narrowRef.current = props.narrow;
+    const connected = useMesh((s) => s.connection.state === "connected");
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
     const parent = useSession(session.parent_id);
     const closeInfo = useCallback(() => setInfoOpen(false), []);
@@ -149,11 +154,14 @@ export const TopBar = memo(
 
     useEffect(() => {
       setInfoOpen(false);
+      setEditingTitle(false);
+      setCancelTitleTick((n) => n + 1);
     }, [session.id]);
 
     useEffect(() => {
       if (!editingTitle) return;
       return registerBackHandler(() => {
+        if (narrowRef.current && useMesh.getState().narrowView !== "chat") return false;
         setCancelTitleTick((n) => n + 1);
         return true;
       }, BACK_PRIORITY.overlay);
@@ -219,8 +227,13 @@ export const TopBar = memo(
 
         <div className={styles.titleWrap}>
           <EditableText
+            key={session.id}
             value={titleOf(session)}
-            onCommit={(next) => void rename(session.id, next)}
+            disabled={!connected}
+            onCommit={(next) => {
+              if (useMesh.getState().connection.state !== "connected") return;
+              void rename(session.id, next);
+            }}
             className={styles.title}
             inputClassName={styles.titleInput}
             cancelTick={cancelTitleTick}
@@ -248,7 +261,7 @@ export const TopBar = memo(
               onClick={navigateBack}
             >
               <Icon name="back" size={12} />
-              <span>返回主会话</span>
+              <span className={styles.backLabel}>返回主会话</span>
             </button>
           ) : null}
 
@@ -277,6 +290,7 @@ export const TopBar = memo(
               <IconButton
                 title="搜索当前会话"
                 active={Boolean(props.searchOpen)}
+                data-chat-search-toggle=""
                 onClick={props.onToggleSearch}
               >
                 <Icon name="search" size={15} />

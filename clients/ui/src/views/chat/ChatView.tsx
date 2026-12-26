@@ -11,6 +11,7 @@ import {
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
+import { registerEscapeHandler } from "../../components/overlays";
 import {
   ensureLoaded,
   loadEarlier,
@@ -100,7 +101,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
         ) : null}
         <div className={styles.welcome}>
           <p>选择或新建会话</p>
-          <Button variant="primary" onClick={() => openNewChat()}>
+          <Button variant="primary" disabled={!hubId || !connected} onClick={() => openNewChat()}>
             <Icon name="compose" size={15} />
             新建会话
           </Button>
@@ -126,21 +127,62 @@ function ActiveChatView(props: {
   onExpand: () => void;
 }) {
   const { session } = props;
+  const sectionRef = useRef<HTMLElement>(null);
   const narrowRef = useRef(props.narrow);
   narrowRef.current = props.narrow;
+  const lastFocusRef = useRef<HTMLElement | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [searchNavTick, setSearchNavTick] = useState(0);
+  const [searchFocusTick, setSearchFocusTick] = useState(0);
+  const prevMatchAnchorRef = useRef<{ query: string; entryKey: string; partId?: string } | null>(
+    null,
+  );
   // 仅在搜索栏展开时订阅时间线条目，结合 useDeferredValue 与流式 250ms 节流避免每帧阻塞主线程。
   const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
   const deferredEntries = useDeferredValue(searchEntries);
   const deferredQuery = useDeferredValue(searchQuery);
   const { matches, matchedSet } = useChatSearchMatches(deferredEntries, deferredQuery, searchOpen);
-  const safeIdx = matches.length > 0 ? Math.min(activeIdx, matches.length - 1) : 0;
+
+  // 跨页搜索期间 loadEarlier 前插旧匹配时，按 entryKey+partId 重定位下标，避免静默漂移丢掉当前命中。
+  const anchor = prevMatchAnchorRef.current;
+  let safeIdx = matches.length > 0 ? Math.min(activeIdx, matches.length - 1) : 0;
+  if (matches.length > 0 && anchor && anchor.query === searchQuery) {
+    const cur = matches[safeIdx];
+    if (!cur || cur.entryKey !== anchor.entryKey || cur.partId !== anchor.partId) {
+      const relocated = matches.findIndex(
+        (m) => m.entryKey === anchor.entryKey && m.partId === anchor.partId,
+      );
+      if (relocated >= 0) safeIdx = relocated;
+    }
+  }
   const activeMatch = matches[safeIdx] ?? null;
   const activeMatchKey = activeMatch?.entryKey ?? null;
   const activeMatchPartId = activeMatch?.partId ?? null;
+  useEffect(() => {
+    if (safeIdx !== activeIdx) setActiveIdx(safeIdx);
+    prevMatchAnchorRef.current = activeMatch
+      ? { query: searchQuery, entryKey: activeMatch.entryKey, partId: activeMatch.partId }
+      : null;
+  }, [safeIdx, activeIdx, activeMatch, searchQuery]);
+
+  const openAndFocusSearch = useCallback(() => {
+    if (!searchOpen && document.activeElement instanceof HTMLElement) {
+      lastFocusRef.current = document.activeElement;
+    }
+    setSearchOpen(true);
+    setSearchFocusTick((n) => n + 1);
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen || searchFocusTick === 0) return;
+    const input = sectionRef.current?.querySelector<HTMLInputElement>(
+      'input[aria-label="搜索当前会话"]',
+    );
+    input?.focus({ preventScroll: true });
+    input?.select();
+  }, [searchOpen, searchFocusTick]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -152,8 +194,14 @@ function ActiveChatView(props: {
         !e.defaultPrevented &&
         !isNativeImeEvent(e)
       ) {
-        // 对话框或全屏覆盖层打开、窄屏未在对话页、桌面工作区最大化、或焦点位于工作区面板内时不抢焦点。
-        if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
+        // 对话框、右键菜单、下拉框或全屏覆盖层打开、窄屏未在对话页、桌面工作区最大化、或焦点位于工作区面板内时不抢焦点。
+        if (
+          document.querySelector(
+            '[role="dialog"], [data-fullscreen-overlay], [role="menu"], [role="listbox"], [data-ss-pop], [data-mesh-popover]',
+          )
+        ) {
+          return;
+        }
         const s = useMesh.getState();
         if (props.narrow) {
           if (s.narrowView !== "chat") return;
@@ -164,50 +212,107 @@ function ActiveChatView(props: {
           node instanceof Element && Boolean(node.closest("[data-workspace-panel]"));
         if (inWorkspace(e.target) || inWorkspace(document.activeElement)) return;
         e.preventDefault();
-        setSearchOpen(true);
+        openAndFocusSearch();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [props.narrow, session.id]);
+  }, [props.narrow, session.id, openAndFocusSearch]);
 
   const stepMatch = useCallback(
     (delta: number) => {
       if (matches.length === 0) return;
       setSearchNavTick((n) => n + 1);
-      setActiveIdx((cur) => (cur + delta + matches.length) % matches.length);
+      setActiveIdx((cur) => {
+        const len = matches.length;
+        const base = Math.min(cur, len - 1);
+        return (((base + delta) % len) + len) % len;
+      });
     },
     [matches.length],
   );
 
   const closeSearch = useCallback(() => {
+    prevMatchAnchorRef.current = null;
     setSearchOpen(false);
     setSearchQuery("");
     setActiveIdx(0);
+    const restore = lastFocusRef.current;
+    lastFocusRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (restore && restore.isConnected) {
+        restore.focus({ preventScroll: true });
+      } else {
+        sectionRef.current
+          ?.querySelector<HTMLButtonElement>("[data-chat-search-toggle]")
+          ?.focus({ preventScroll: true });
+      }
+    });
   }, []);
+
+  const canCloseSearchOnEsc = useCallback(
+    () =>
+      !(narrowRef.current && useMesh.getState().narrowView !== "chat") &&
+      !document.querySelector(
+        '[role="dialog"], [data-fullscreen-overlay], [data-ss-pop], [data-mesh-popover], [role="menu"], [role="listbox"], [data-file-mention="true"]',
+      ),
+    [],
+  );
 
   useEffect(() => {
     if (!searchOpen) return;
-    return registerBackHandler(() => {
+    const offBack = registerBackHandler(() => {
       if (narrowRef.current && useMesh.getState().narrowView !== "chat") return false;
       closeSearch();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [searchOpen, closeSearch]);
+    const offEscape = registerEscapeHandler(() => {
+      if (!canCloseSearchOnEsc()) return false;
+      closeSearch();
+      return true;
+    }, 1);
+    return () => {
+      offBack();
+      offEscape();
+    };
+  }, [searchOpen, closeSearch, canCloseSearchOnEsc]);
+
+  const onSearchEscCapture = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>) => {
+      if (
+        !searchOpen ||
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        isNativeImeEvent(e.nativeEvent)
+      )
+        return;
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        (target.closest("[data-workspace-panel]") ||
+          target.closest("[data-decision-card]") ||
+          (target.tagName === "INPUT" && target.closest("header")))
+      ) {
+        return;
+      }
+      if (!canCloseSearchOnEsc()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch();
+    },
+    [searchOpen, canCloseSearchOnEsc, closeSearch],
+  );
 
   const toggleSearch = useCallback(() => {
-    setSearchOpen((open) => {
-      if (open) {
-        setSearchQuery("");
-        setActiveIdx(0);
-        return false;
-      }
-      return true;
-    });
-  }, []);
+    if (searchOpen) {
+      closeSearch();
+    } else {
+      openAndFocusSearch();
+    }
+  }, [searchOpen, closeSearch, openAndFocusSearch]);
 
   return (
-    <section className={styles.chat}>
+    <section ref={sectionRef} className={styles.chat} onKeyDownCapture={onSearchEscCapture}>
       <TopBar
         session={session}
         narrow={props.narrow}
@@ -342,6 +447,7 @@ function ChatScroll(props: {
     narrow: props.narrow,
     memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
+    activeMatchPartId: props.activeMatchPartId,
     searchNavTick: props.searchNavTick,
     notificationTarget,
     onLoadEarlier,

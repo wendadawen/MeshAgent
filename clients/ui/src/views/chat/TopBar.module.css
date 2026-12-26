@@ -212,6 +212,16 @@
   }
 }
 
+@container (max-width: 420px) {
+  .backLabel {
+    display: none;
+  }
+
+  .ctx {
+    padding: 0 4px;
+  }
+}
+
 @media (max-width: 959px), (pointer: coarse) {
   .ctx::before,
   .triagePill::before {

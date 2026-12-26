@@ -2,8 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
+import { errorLine } from "../../state/errors";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part, TurnEntry } from "../../state/types";
+import { TURN_ERROR_PART_ID } from "./TurnView";
 
 const SEARCH_STREAM_THROTTLE_MS = 250;
 const EMPTY_MATCHES: ChatSearchMatch[] = [];
@@ -42,7 +44,7 @@ export function entrySearchText(entry: Entry): string {
     case "note":
       return entry.text;
     case "error":
-      return entry.error.detail;
+      return errorLine(entry.error);
     case "turn": {
       const live = entry.state === "live";
       const chunks: string[] = [];
@@ -50,7 +52,7 @@ export function entrySearchText(entry: Entry): string {
         const text = partSearchText(p, live);
         if (text) chunks.push(text);
       }
-      if (entry.error?.detail) chunks.push(entry.error.detail);
+      if (entry.error) chunks.push(errorLine(entry.error));
       return chunks.join("\n");
     }
   }
@@ -79,7 +81,7 @@ function entrySearchTextLower(entry: Entry): string {
 }
 
 function liveTurnMatchesTokens(entry: TurnEntry, tokens: readonly string[]): boolean {
-  const errLower = entry.error?.detail ? entry.error.detail.toLowerCase() : "";
+  const errLower = entry.error ? errorLine(entry.error).toLowerCase() : "";
   for (const token of tokens) {
     let hit = errLower.length > 0 && errLower.includes(token);
     if (!hit) {
@@ -109,6 +111,14 @@ function collectTurnMatches(entry: TurnEntry, tokens: readonly string[]): ChatSe
       exactParts.push({ entryKey: entry.key, partId: part.id });
     } else if (firstPartial === undefined && tokens.some((t) => lower.includes(t))) {
       firstPartial = part.id;
+    }
+  }
+  if (entry.error) {
+    const errLower = errorLine(entry.error).toLowerCase();
+    if (tokens.every((t) => errLower.includes(t))) {
+      exactParts.push({ entryKey: entry.key, partId: TURN_ERROR_PART_ID });
+    } else if (firstPartial === undefined && tokens.some((t) => errLower.includes(t))) {
+      firstPartial = TURN_ERROR_PART_ID;
     }
   }
   if (exactParts.length > 0) return exactParts;
