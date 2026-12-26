@@ -381,7 +381,7 @@ export const FILE_MENTION_DRAG_MIME = "application/x-mesh-file-mention";
 let insertTick = 0;
 const pendingComposerInserts: Array<{ sessionId: string; text: string; tick: number }> = [];
 
-/** 将文件行号等引用片段插入指定会话输入框（若当前槽位未消费则入队保序，避免二次插入覆盖丢失）。 */
+/** 将文件行号等引用片段插入指定会话输入框；未消费前同会话合并、跨会话入队保序，避免二次插入覆盖丢失。 */
 export function insertToComposer(sessionId: string, text: string) {
   const clean = text.trim();
   if (!clean) return;
@@ -389,11 +389,13 @@ export function insertToComposer(sessionId: string, text: string) {
     setPanelMaximized(false);
   }
   insertTick += 1;
-  const item = { sessionId, text: clean, tick: insertTick };
-  if (useMesh.getState().composerInsert !== null) {
-    pendingComposerInserts.push(item);
+  const cur = useMesh.getState().composerInsert;
+  if (cur !== null && cur.sessionId !== sessionId) {
+    pendingComposerInserts.push({ sessionId, text: clean, tick: insertTick });
     return;
   }
+  const mergedText = cur !== null ? `${cur.text}\n${clean}` : clean;
+  const item = { sessionId, text: mergedText, tick: insertTick };
   useMesh.setState((s) => ({
     composerInsert: item,
     focusTick: s.focusTick + 1,

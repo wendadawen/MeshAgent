@@ -61,6 +61,7 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
 
     fireEvent.click(screen.getByRole("button", { name: "引用" }));
     expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts");
+    useMesh.setState({ composerInsert: null });
 
     // 点击第 2 行行号：选区条显示工作区路径 src/index.ts:L2，且 Diff 行保持 data-selected="true"
     fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }));
@@ -97,8 +98,10 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
     );
 
     const quoteBtns = screen.getAllByTitle("引用文件路径");
+    useMesh.setState({ composerInsert: null });
     fireEvent.click(quoteBtns[0]!);
     expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts");
+    useMesh.setState({ composerInsert: null });
     fireEvent.click(quoteBtns[1]!);
     expect(useMesh.getState().composerInsert?.text).toBe("@../../docs/arch.md");
     filesView.unmount();

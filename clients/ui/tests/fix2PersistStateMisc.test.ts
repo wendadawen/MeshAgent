@@ -203,15 +203,17 @@ describe("reviewAnnotations & ui composer insert queue", () => {
     // V50-433: 清洗 BiDi 与换行
     expect(formatQuoteMention("a\u202e\nb.ts", 1, 2)).toBe("@a b.ts:L1-L2");
 
-    // V50-430: composerInsert 队列保序不覆盖
+    // V50-430: composerInsert 未消费前同会话合并、跨会话入队保序不覆盖
     insertToComposer("s1", "first");
     insertToComposer("s1", "second");
+    insertToComposer("s-other", "third");
     const first = useMesh.getState().composerInsert;
-    expect(first?.text).toBe("first");
+    expect(first?.text).toBe("first\nsecond");
     clearComposerInsert(first!.tick);
-    const second = useMesh.getState().composerInsert;
-    expect(second?.text).toBe("second");
-    clearComposerInsert(second!.tick);
+    const other = useMesh.getState().composerInsert;
+    expect(other?.sessionId).toBe("s-other");
+    expect(other?.text).toBe("third");
+    clearComposerInsert(other!.tick);
     expect(useMesh.getState().composerInsert).toBeNull();
 
     // V50-432: 多行与围栏批注安全缩进转义

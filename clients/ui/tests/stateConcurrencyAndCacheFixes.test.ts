@@ -100,20 +100,20 @@ describe("downloads / collabRefresh / rpc 并发守卫", () => {
     await p1;
     expect(useMesh.getState().toasts.some((t) => t.text.includes("已保存到「下载」"))).toBe(false);
 
-    // 2. 同 Hub 重连递增 epoch：立即中止等待分片、去重防并发双发、不弹跨代际失败/取消 Toast（BUG-148/968/969）。
+    // 2. 同 Hub 未递增 epoch 时去重防并发双发；递增 epoch 后立即中止并允许同 tick 重试（V50-388）。
     useMesh.setState({ toasts: [] });
     invoke.mockReset().mockImplementation(() => chunkGate.promise);
     const p2 = downloadWorkspaceFile("s2", "slow.bin", "slow.bin");
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
-    // 同一 (hubId, sessionId, path) 即使递增 epoch 后在 p2 未收敛前仍去重不双发。
-    bumpHubEpoch();
-    const p2Dup = downloadWorkspaceFile("s2", "slow.bin", "slow.bin");
-    await p2;
-    await p2Dup;
+    const p2SameEpochDup = downloadWorkspaceFile("s2", "slow.bin", "slow.bin");
     expect(invoke).toHaveBeenCalledTimes(1);
+    await p2SameEpochDup;
+    bumpHubEpoch();
+    const p2Retry = downloadWorkspaceFile("s2", "slow.bin", "slow.bin");
+    await p2;
+    expect(invoke).toHaveBeenCalledTimes(2);
     chunkGate.reject({ code: "timeout", detail: "超时" });
-    expect(useMesh.getState().toasts.some((t) => t.text === "下载失败")).toBe(false);
-    expect(useMesh.getState().toasts.some((t) => t.text === "已取消下载")).toBe(false);
+    await p2Retry;
     expect(useMesh.getState().toasts.some((t) => t.action)).toBe(false);
   });
 

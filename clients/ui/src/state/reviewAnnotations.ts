@@ -257,7 +257,9 @@ export function nextLineSelection(
   if (shiftKey && prev && prev.path === path) {
     const anchor = prev.anchorLine ?? prev.startLine;
     const [s, e] = normalizeLineRange(anchor, safeLine);
-    return { path, startLine: s, endLine: e, anchorLine: anchor };
+    return s === e
+      ? { path, startLine: s, endLine: e }
+      : { path, startLine: s, endLine: e, anchorLine: anchor };
   }
-  return { path, startLine: safeLine, endLine: safeLine, anchorLine: safeLine };
+  return { path, startLine: safeLine, endLine: safeLine };
 }

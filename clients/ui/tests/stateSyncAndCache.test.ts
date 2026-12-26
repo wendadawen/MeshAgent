@@ -540,7 +540,8 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       JSON.stringify({ state: { ...rawSaved.state, panelMaximized: true }, version: 0 }),
     );
     void usePrefs.persist.rehydrate();
-    expect(usePrefs.getState().panelMaximized).toBe(false);
+    // 跨标签 rehydrate 不得强制取消本标签页的工作区最大化（V50-765）。
+    expect(usePrefs.getState().panelMaximized).toBe(true);
     expect(usePrefs.getState().panelExpanded).toBe(true);
 
     // 4. 窄屏 togglePanel(sessionId, true) 同步置 panels[sessionId].open = true
