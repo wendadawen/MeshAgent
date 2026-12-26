@@ -4,8 +4,8 @@ mod live;
 mod read;
 mod wake;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{
     CollabTurn, CollabTurnStatus, Event, EventEnvelope, ModelInfo, PermissionMode, ProviderKind,
@@ -64,6 +64,25 @@ struct TurnEnd<'a> {
     err_detail: Option<&'a str>,
     child_archived: bool,
     force_handled: bool,
+}
+
+/// 父会话并发派工槽位 RAII 守卫：预热与启动期间占据 `MAX_RUNNING_CHILDREN` 名额，退出自动释放。
+pub(super) struct DispatchSlotGuard {
+    slots: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
+    parent_id: String,
+    child_id: String,
+}
+
+impl Drop for DispatchSlotGuard {
+    fn drop(&mut self) {
+        let mut map = crate::util::lock_unpoisoned(&self.slots);
+        if let Some(set) = map.get_mut(&self.parent_id) {
+            set.remove(&self.child_id);
+            if set.is_empty() {
+                map.remove(&self.parent_id);
+            }
+        }
+    }
 }
 
 /// 清洗模型 ID 列表：去首尾空白、丢弃空串并按首次出现顺序去重。
@@ -372,6 +391,13 @@ impl SessionManager {
             )));
         }
         let live = self.live_for(child_id).await?;
+        // 先校验权限并占父级并发槽位，再于 `child.action` 锁外预热驱动，避免阻塞 `SessionReset` 与击穿上限。
+        let _slot_guard = self
+            .acquire_child_dispatch_slot(parent_id, &preview)
+            .await?;
+        live.touch().await;
+        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热并强制 Warm 投递。
+        live.ensure_driver(&self.engine).await?;
         let _action = live.action.lock().await;
         let child_snapshot = {
             let state = live.inner.lock().await;
@@ -389,27 +415,6 @@ impl SessionManager {
             }
             state.session.clone()
         };
-        self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot)
-            .await?;
-        let dispatch = self
-            .next_collab_dispatch(parent_id, child_id, turn_id)
-            .await?;
-        live.touch().await;
-        // 派工方需同步得知拉起失败（否则父会话会误以为已开工并永久等待），故此处保持同步预热并强制 Warm 投递。
-        live.ensure_driver(&self.engine).await?;
-        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
-        let launched = launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
-        launched
-            .collab
-            .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
-    }
-
-    /// 校验父子派工权限与并发子会话上限（派工与父代答共用；模型授权探测必须在锁外提前完成）。
-    pub(super) async fn ensure_collab_dispatch_allowed(
-        &self,
-        parent_id: &str,
-        child_snapshot: &Session,
-    ) -> Result<(), SessionError> {
         let parent = self.ensure_active_top_parent(parent_id).await?;
         if parent.permission != PermissionMode::Auto
             && child_snapshot.permission == PermissionMode::Auto
@@ -418,13 +423,55 @@ impl SessionManager {
                 "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
             ));
         }
-        if self.running_child_ids(parent_id).await?.len() >= Self::MAX_RUNNING_CHILDREN {
+        let dispatch = self
+            .next_collab_dispatch(parent_id, child_id, turn_id)
+            .await?;
+        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
+        let launched = launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
+        launched
+            .collab
+            .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
+    }
+
+    /// 原子校验父子派工权限与 `running_child_ids ∪ dispatch_slots` 上限并占位，防并发击穿 `MAX_RUNNING_CHILDREN`。
+    pub(super) async fn acquire_child_dispatch_slot(
+        &self,
+        parent_id: &str,
+        child_snapshot: &Session,
+    ) -> Result<DispatchSlotGuard, SessionError> {
+        let parent = self.ensure_active_top_parent(parent_id).await?;
+        if parent.permission != PermissionMode::Auto
+            && child_snapshot.permission == PermissionMode::Auto
+        {
+            return Err(SessionError::InvalidInput(
+                "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
+            ));
+        }
+        let slot_lock = self.dispatch_slot_locks.get_or_create(parent_id);
+        let _lock = slot_lock.lock().await;
+        let mut active: HashSet<String> = self
+            .running_child_ids(parent_id)
+            .await?
+            .into_iter()
+            .collect();
+        if let Some(reserved) = crate::util::lock_unpoisoned(&self.dispatch_slots).get(parent_id) {
+            active.extend(reserved.iter().cloned());
+        }
+        if !active.contains(&child_snapshot.id) && active.len() >= Self::MAX_RUNNING_CHILDREN {
             return Err(SessionError::InvalidInput(format!(
                 "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再派发",
                 Self::MAX_RUNNING_CHILDREN
             )));
         }
-        Ok(())
+        crate::util::lock_unpoisoned(&self.dispatch_slots)
+            .entry(parent_id.to_owned())
+            .or_default()
+            .insert(child_snapshot.id.clone());
+        Ok(DispatchSlotGuard {
+            slots: Arc::clone(&self.dispatch_slots),
+            parent_id: parent_id.to_owned(),
+            child_id: child_snapshot.id.clone(),
+        })
     }
 
     /// 由持有子会话操作锁的派工和父代答路径共用。

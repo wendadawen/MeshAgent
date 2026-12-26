@@ -170,7 +170,7 @@ pub(super) async fn on_driver_closed(
     live: &Arc<LiveSession>,
     generation: u64,
 ) -> Result<(), SessionError> {
-    let (idle, broadcast_held) = {
+    let (idle, broadcast_held, was_interrupting) = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return Ok(());
@@ -185,11 +185,14 @@ pub(super) async fn on_driver_closed(
             if state.current_turn.is_none() {
                 // 兜底：异常进入忙态却无活跃回合时，清理残留待决并落 Error 快照，防止会话永久卡死。
                 state.pending.clear();
-                state.pending_questions.clear();
+                state.pending_questions.retain(|q| q.deferred);
                 crate::sessions::pump::sync_pending_summary(&mut state);
                 state.session.status = SessionStatus::Error;
                 state.session.updated_at = now_ms();
-                (Some(state.snapshot()), false)
+                (Some(state.snapshot()), false, false)
+            } else if state.interrupting() {
+                // 用户主动打断后驱动直接 EOF 退出属于正常打断收尾，绝不误判为崩溃或触发连环退出熔断。
+                (None, false, true)
             } else {
                 state.consecutive_agent_exits = state.consecutive_agent_exits.saturating_add(1);
                 // 第 2 次及以上连续 AgentExited 触发队列熔断，避免连环崩溃烧空用户排队；
@@ -202,11 +205,11 @@ pub(super) async fn on_driver_closed(
                 } else {
                     false
                 };
-                (None, broadcast_held)
+                (None, broadcast_held, false)
             }
         } else if was_alive {
             state.session.updated_at = now_ms();
-            (Some(state.snapshot()), false)
+            (Some(state.snapshot()), false, false)
         } else {
             return Ok(());
         }
@@ -217,6 +220,9 @@ pub(super) async fn on_driver_closed(
     if broadcast_held {
         live.broadcast_queue_state(engine, "连续进程异常退出熔断时")
             .await;
+    }
+    if was_interrupting {
+        return on_turn_finished(engine, live, false, true, None, None).await;
     }
     on_turn_finished(
         engine,

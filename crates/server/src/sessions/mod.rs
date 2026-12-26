@@ -22,6 +22,8 @@ mod flow_recovery_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
+mod rest_fixes_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 pub use collab::{

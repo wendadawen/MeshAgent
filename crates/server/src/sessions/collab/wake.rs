@@ -73,8 +73,16 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         live.touch().await;
-        // 同步预热并强制 Warm 投递，确保仅在消息真正送达父驱动后才标记 CollabTurns 已处理。
+        // 同步预热须在 `live.action` 锁外执行，避免阻塞事件泵处理 `SessionReset`；返回后重新加锁复核状态。
+        drop(_action);
         live.ensure_driver(&self.engine).await?;
+        let _action = live.action.lock().await;
+        if !matches!(
+            self.parent_wake_gate(&live, parent_id).await?,
+            WakeGate::Ready
+        ) {
+            return Ok(Vec::new());
+        }
         launch_turn_as(
             &self.engine,
             &live,
@@ -130,12 +138,19 @@ impl SessionManager {
         {
             return Ok(false);
         }
+        drop(_action);
         live.ensure_driver(&self.engine).await?;
+        let _action = live.action.lock().await;
         if !self
             .is_child_question_awaiting_parent(parent_id, child_id, request_id)
             .await
         {
             return Ok(false);
+        }
+        match self.parent_wake_gate(&live, parent_id).await? {
+            WakeGate::Ready => {}
+            WakeGate::Busy => return Err(SessionError::Busy),
+            WakeGate::Reject(err) => return Err(err),
         }
         launch_turn_as(
             &self.engine,

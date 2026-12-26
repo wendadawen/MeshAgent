@@ -78,10 +78,19 @@ impl SessionManager {
     pub async fn wake_session(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        if live.inner.lock().await.session.archived {
-            return Err(SessionError::Archived);
+        let already_running = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            if state.cold_launching() || (is_busy(state.session.status) && state.driver.is_none()) {
+                return Err(SessionError::Busy);
+            }
+            is_busy(state.session.status) && state.driver.is_some()
+        };
+        if !already_running {
+            live.ensure_driver_warm(&self.engine).await?;
         }
-        live.ensure_driver_warm(&self.engine).await?;
         let driver = live.inner.lock().await.driver.clone();
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));

@@ -56,6 +56,15 @@ pub(super) async fn on_approval(
     summary: String,
     detail: Option<String>,
 ) -> Result<(), SessionError> {
+    // 无活跃回合时优先忽略孤立审批（包括免审工具），防止免审分支报错触发 abort_pump 误杀健康常驻驱动。
+    if live.inner.lock().await.current_turn.is_none() {
+        tracing::warn!(
+            session_id = %live.id,
+            approval_id,
+            "无活跃回合时收到审批请求，已忽略以防会话卡死"
+        );
+        return Ok(());
+    }
     // 仅由装配层注入的精确白名单校验器决定是否免审放行内置总控工具，禁止子串模糊匹配与跨层硬编码。
     let auto_allow = {
         let checker = engine.auto_approve_tool.read().await.clone();

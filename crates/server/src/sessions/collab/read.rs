@@ -205,9 +205,12 @@ impl SessionManager {
         let Some(start) = readable_start(&turn) else {
             return Ok(Vec::new());
         };
+        if after_seq.is_some_and(|seq| seq >= i64::MAX as u64) {
+            return Ok(Vec::new());
+        }
         let end_seq = self.resolve_running_end_seq(&turn, start).await?;
         let effective_start = start.max(after_seq.unwrap_or(0).saturating_add(1));
-        if end_seq.is_some_and(|end| effective_start > end) {
+        if effective_start > i64::MAX as u64 || end_seq.is_some_and(|end| effective_start > end) {
             return Ok(Vec::new());
         }
         let page_limit = limit.clamp(1, MAX_COLLAB_TURN_EVENTS_LIMIT);
