@@ -68,6 +68,17 @@ impl SearchIndexer {
         Self::spawn_with_cap(pool, JOB_QUEUE_CAP)
     }
 
+    /// 只读数据库专用空索引器：不启动后台写线程、不触碰 meta/FTS 表。
+    pub(super) fn disabled() -> Self {
+        Self {
+            tx: StdMutex::new(None),
+            handle: StdMutex::new(None),
+            last_meta: StdMutex::new(HashMap::new()),
+            stop_backfill: Arc::new(AtomicBool::new(true)),
+            needs_backfill_reset: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub(super) fn spawn_with_cap(pool: SqlitePool, cap: usize) -> Self {
         let (tx, rx) = mpsc::channel(cap.max(1));
         let stop = Arc::new(AtomicBool::new(false));

@@ -26,10 +26,11 @@ mod links;
 mod pages;
 mod queries;
 mod rows;
+mod schema;
 mod search;
 mod search_worker;
 
-use codec::{SESSION_COLS, SessionRow, decode_session_rows, like_pattern, query_err};
+use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
 
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
@@ -37,6 +38,7 @@ pub struct SqliteStore {
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
     search: search_worker::SearchIndexer,
+    _db_lock: Option<std::fs::File>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -44,10 +46,50 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 打开数据目录下的 `mesh.db`，建连前无条件校验私有目录与数据库非软链，
-    /// 核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
+    /// 获取数据库级非阻塞独占文件锁（独立于 `hub.lock`），防止双 `SqliteStore` 并发打开同一目录误删在途附件。
+    fn acquire_db_lock(data_dir: &Path) -> Result<std::fs::File, StoreError> {
+        let lock_path = data_dir.join("mesh.db.lock");
+        crate::fs_util::verify_single_link_regular_or_missing(&lock_path)
+            .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        crate::fs_util::apply_no_follow(&mut options);
+        let file = options
+            .open(&lock_path)
+            .map_err(|err| StoreError::Init(format!("打开数据库实例锁失败: {err}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| StoreError::Init(format!("读取数据库实例锁元数据失败: {err}")))?;
+        if !meta.is_file() {
+            return Err(StoreError::Init("数据库实例锁不是普通文件".into()));
+        }
+        crate::fs_util::verify_single_hardlink(&meta, &lock_path)
+            .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = crate::fs_util::tighten_open_file(&file);
+                Ok(file)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Init(format!(
+                "数据目录数据库已被另一个 SqliteStore 实例占用（{}），禁止并发打开",
+                lock_path.display()
+            ))),
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(StoreError::Init(format!("获取数据库实例锁失败: {err}")))
+            }
+        }
+    }
+
+    /// 打开数据目录下的 `mesh.db`，建连前无条件校验私有目录、实例锁与数据库/附件目录非软链，
+    /// 核验 v4 版本与数据库完整性；只读库（`0o444`）以只读非 WAL 模式打开且不篡改权限。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
         ensure_private_dir(data_dir).map_err(fs_err)?;
+        let db_lock = Self::acquire_db_lock(data_dir)?;
         let db_path = data_dir.join("mesh.db");
         let wal_path = data_dir.join("mesh.db-wal");
         let shm_path = data_dir.join("mesh.db-shm");
@@ -56,27 +98,51 @@ impl SqliteStore {
         verify_regular_file_or_missing(&wal_path).map_err(fs_err)?;
         verify_regular_file_or_missing(&shm_path).map_err(fs_err)?;
         verify_regular_file_or_missing(&journal_path).map_err(fs_err)?;
+        let attachments_dir = data_dir.join("attachments");
+        attachments_io::verify_real_dir_or_missing(&attachments_dir)
+            .map_err(|err| StoreError::Init(format!("校验附件目录失败: {err}")))?;
+        let read_only = existed
+            && std::fs::symlink_metadata(&db_path)
+                .map_err(fs_err)?
+                .permissions()
+                .readonly();
         if !existed {
             precreate_private_file(&db_path).map_err(fs_err)?;
         }
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(false)
-            .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_millis(5000))
-            .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-16000")
-            .pragma("mmap_size", "268435456");
-        let attachments_dir = data_dir.join("attachments");
-        let store = Self::connect(options, false, Some(attachments_dir)).await?;
-        ensure_private_dir(data_dir).map_err(fs_err)?;
-        tighten_private_file(&db_path).map_err(fs_err)?;
-        tighten_private_file(&wal_path).map_err(fs_err)?;
-        tighten_private_file(&shm_path).map_err(fs_err)?;
-        tighten_private_file(&journal_path).map_err(fs_err)?;
-        // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
-        if let Err(err) = store.prune_orphan_attachments().await {
-            tracing::warn!("启动清理孤儿图片附件失败: {err}");
+        let options = if read_only {
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(false)
+                .read_only(true)
+                .busy_timeout(Duration::from_millis(5000))
+        } else {
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(false)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(Duration::from_millis(5000))
+                .pragma("temp_store", "MEMORY")
+                .pragma("cache_size", "-16000")
+                .pragma("mmap_size", "268435456")
+        };
+        let store = Self::connect(
+            options,
+            false,
+            read_only,
+            Some(attachments_dir),
+            Some(db_lock),
+        )
+        .await?;
+        if !read_only {
+            ensure_private_dir(data_dir).map_err(fs_err)?;
+            tighten_private_file(&db_path).map_err(fs_err)?;
+            tighten_private_file(&wal_path).map_err(fs_err)?;
+            tighten_private_file(&shm_path).map_err(fs_err)?;
+            tighten_private_file(&journal_path).map_err(fs_err)?;
+            // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
+            if let Err(err) = store.prune_orphan_attachments().await {
+                tracing::warn!("启动清理孤儿图片附件失败: {err}");
+            }
         }
         Ok(store)
     }
@@ -93,13 +159,15 @@ impl SqliteStore {
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        Self::connect(options, true, None).await
+        Self::connect(options, true, false, None, None).await
     }
 
     async fn connect(
         options: SqliteConnectOptions,
         memory: bool,
+        read_only: bool,
         attachments_dir: Option<PathBuf>,
+        db_lock: Option<std::fs::File>,
     ) -> Result<Self, StoreError> {
         // 单机 SQLite WAL 同时仅允许一路写事务，4 路连接即可打满并发读并避免多实例场景耗尽 macOS 默认 256 FD 软上限。
         let pool = SqlitePoolOptions::new()
@@ -107,16 +175,21 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        if let Err(err) = Self::prepare_pool(&pool, memory).await {
+        if let Err(err) = Self::prepare_pool(&pool, memory, read_only).await {
             pool.close().await;
             return Err(err);
         }
-        let search = search_worker::SearchIndexer::spawn(pool.clone());
+        let search = if read_only {
+            search_worker::SearchIndexer::disabled()
+        } else {
+            search_worker::SearchIndexer::spawn(pool.clone())
+        };
         Ok(Self {
             pool,
             attachments_dir,
             blob_tracker: attachments::BlobTracker::default(),
             search,
+            _db_lock: db_lock,
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -136,13 +209,20 @@ impl SqliteStore {
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
-    async fn prepare_pool(pool: &SqlitePool, memory: bool) -> Result<(), StoreError> {
+    async fn prepare_pool(
+        pool: &SqlitePool,
+        memory: bool,
+        read_only: bool,
+    ) -> Result<(), StoreError> {
         let mut conn = pool
             .acquire()
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        codec::init_or_verify_schema(&mut conn).await?;
+        codec::init_or_verify_schema(&mut conn, read_only).await?;
         if !memory {
+            codec::verify_integrity(&mut conn).await?;
+        }
+        if !memory && !read_only {
             let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
                 .fetch_one(&mut *conn)
                 .await
@@ -160,8 +240,10 @@ impl SqliteStore {
             }
         }
         drop(conn);
-        codec::ensure_indexes(pool).await?;
-        search::ensure_search_fts(pool).await?;
+        if !read_only {
+            codec::ensure_indexes(pool).await?;
+            search::ensure_search_fts(pool).await?;
+        }
         Ok(())
     }
 
@@ -176,12 +258,7 @@ impl SqliteStore {
     }
 
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(query_err)?;
-        Ok(row.map(|item| item.0))
+        get_meta_lossy(&self.pool, key).await
     }
 
     pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
@@ -210,7 +287,17 @@ impl SqliteStore {
     }
 
     pub async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
-        codec::write_session(&self.pool, session).await?;
+        if session.agent_models.is_empty() {
+            codec::write_session(&self.pool, session).await?;
+        } else {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(query_err)?;
+            codec::write_session_tx(&mut tx, session).await?;
+            tx.commit().await.map_err(query_err)?;
+        }
         self.search.enqueue_meta(session);
         Ok(())
     }
@@ -261,23 +348,34 @@ impl SqliteStore {
         include_archived: bool,
         query: Option<&str>,
     ) -> Result<Vec<Session>, StoreError> {
-        let pattern = query
+        let needle = query
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .map(|text| like_pattern(&text.to_lowercase()));
+            .map(str::to_lowercase);
         let sql = format!(
             "SELECT {SESSION_COLS} FROM sessions \
              WHERE (?1 <> 0 OR archived = 0) \
-               AND (?2 IS NULL OR LOWER(title) LIKE ?2 ESCAPE '\\' OR LOWER(cwd) LIKE ?2 ESCAPE '\\') \
              ORDER BY updated_at DESC"
         );
         let rows = sqlx::query(&sql)
             .bind(i64::from(include_archived))
-            .bind(pattern)
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        Ok(decode_session_rows(rows))
+        let sessions = decode_session_rows(rows);
+        let Some(needle) = needle else {
+            return Ok(sessions);
+        };
+        Ok(sessions
+            .into_iter()
+            .filter(|session| {
+                session.title.to_lowercase().contains(&needle)
+                    || session
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|cwd| cwd.to_lowercase().contains(&needle))
+            })
+            .collect())
     }
 
     pub async fn append_event(
@@ -310,6 +408,8 @@ impl SqliteStore {
 mod collab_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod schema_hardening_tests;
 #[cfg(test)]
 mod schema_tests;
 #[cfg(test)]

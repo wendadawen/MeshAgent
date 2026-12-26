@@ -4,74 +4,16 @@ use mesh_protocol::{Event, EventEnvelope, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Connection, Executor, FromRow, Row, Sqlite, SqliteConnection};
+use sqlx::{Executor, FromRow, Row, Sqlite, SqlitePool};
 
 pub(super) use super::rows::{
     COLLAB_TURN_COLS, CollabTurnRow, EVENT_COLS, EventRow, LINK_COLS, LINK_INFO_COLS, LinkInfoRow,
     LinkRow, SESSION_COLS, SessionRow,
 };
+#[cfg(test)]
+pub(super) use super::schema::{SCHEMA, SCHEMA_VERSION, init_schema_with};
+pub(super) use super::schema::{ensure_indexes, init_or_verify_schema, verify_integrity};
 use crate::storage::{AgentProfile, StoreError};
-
-pub(super) const SCHEMA_VERSION: i64 = 4;
-
-fn schema_table_columns<'a>(stmts: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
-    stmts
-        .iter()
-        .filter_map(|stmt| {
-            let rest = stmt.trim().strip_prefix("CREATE TABLE ")?;
-            let (table, body) = rest.split_once('(')?;
-            let cols = body
-                .trim_end()
-                .strip_suffix(')')?
-                .split(',')
-                .filter_map(|def| def.split_whitespace().next())
-                .collect();
-            Some((table.trim(), cols))
-        })
-        .collect()
-}
-
-pub(super) const CREATE_BLOB_REFS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_blob_refs ON events(seq) \
-     WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
-       AND instr(payload_json, 'mesh-blob:sha256:') > 0";
-
-pub(super) const SCHEMA: &[&str] = &[
-    "CREATE TABLE meta (\
-        key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    "CREATE TABLE sessions (\
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
-        model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
-        status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
-        archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
-        context_limit INTEGER NOT NULL DEFAULT 0, \
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        context_tier TEXT, agent_profiles_json TEXT, \
-        auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
-    "CREATE INDEX idx_sessions_parent_id ON sessions(parent_id)",
-    "CREATE TABLE collab_turns (\
-        turn_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, \
-        round INTEGER NOT NULL, status TEXT NOT NULL, start_seq INTEGER, end_seq INTEGER, \
-        error TEXT, handled_at INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER)",
-    "CREATE INDEX idx_collab_turns_parent \
-        ON collab_turns(parent_id, created_at, round, turn_id)",
-    "CREATE INDEX idx_collab_turns_parent_child \
-        ON collab_turns(parent_id, child_id, created_at, round, turn_id)",
-    "CREATE INDEX idx_collab_turns_running \
-        ON collab_turns(status) WHERE status = 'running'",
-    "CREATE TABLE events (\
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
-        session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
-    "CREATE INDEX idx_events_session_seq ON events(session_id, seq)",
-    "CREATE INDEX idx_events_session_type_seq ON events(session_id, event_type, seq)",
-    CREATE_BLOB_REFS_INDEX_SQL,
-    "CREATE TABLE links (\
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, \
-        token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
-        last_seen_at INTEGER NOT NULL)",
-    "CREATE TABLE external_mcps (\
-        name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
-];
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, \
@@ -247,17 +189,6 @@ pub(super) fn opt_u64(value: Option<i64>, label: &str) -> Result<Option<u64>, St
     value.map(|item| as_u64(item, label)).transpose()
 }
 
-pub(super) fn like_pattern(query: &str) -> String {
-    let mut escaped = String::new();
-    for ch in query.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    format!("%{escaped}%")
-}
-
 /// 列表查询的逐行容错解码：单行损坏（类型不符、枚举未知等）只记录告警并跳过，不拖垮整次列表与启动。
 pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Vec<Session> {
     rows.into_iter()
@@ -343,119 +274,82 @@ impl EventRow {
     }
 }
 
-enum SchemaState {
-    ReadyV4,
-    Empty,
+pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    if let Some(db_err) = err.as_database_error()
+        && db_err.is_unique_violation()
+    {
+        return true;
+    }
+    err.to_string().contains("UNIQUE constraint failed")
 }
 
-async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, StoreError> {
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut *conn)
+/// 容错读取 `meta.value`：当值被损坏为 `BLOB` 等非 UTF-8 文本类型时记录告警并按缺失处理。
+pub(super) async fn get_meta_lossy(
+    pool: &SqlitePool,
+    key: &str,
+) -> Result<Option<String>, StoreError> {
+    let row = sqlx::query("SELECT value FROM meta WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
         .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
-    if version == SCHEMA_VERSION {
-        let existing: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        let required = schema_table_columns(SCHEMA);
-        let missing: Vec<&str> = required
-            .iter()
-            .map(|(table, _)| *table)
-            .filter(|name| !existing.iter().any(|row| row == name))
-            .collect();
-        if !missing.is_empty() {
-            return Err(StoreError::Init(format!(
-                "数据库版本为 v{SCHEMA_VERSION} 但缺少必要表（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
-                missing.join(", ")
-            )));
+        .map_err(query_err)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    match row.try_get::<String, _>("value") {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => {
+            tracing::warn!(key, "meta 值类型损坏，按缺失处理：{err}");
+            Ok(None)
         }
-        for (table, required_cols) in &required {
-            let pragma = format!("PRAGMA table_info({table})");
-            let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-                sqlx::query_as(&pragma)
-                    .fetch_all(&mut *conn)
-                    .await
-                    .map_err(|err| StoreError::Init(err.to_string()))?;
-            let missing_cols: Vec<&str> = required_cols
-                .iter()
-                .copied()
-                .filter(|col| !cols.iter().any(|info| info.1 == *col))
-                .collect();
-            if !missing_cols.is_empty() {
-                return Err(StoreError::Init(format!(
-                    "数据库版本为 v{SCHEMA_VERSION} 但表 {table} 缺少必要列（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
-                    missing_cols.join(", ")
-                )));
-            }
-        }
-        return Ok(SchemaState::ReadyV4);
     }
-    if version != 0 {
-        return Err(StoreError::Init(format!(
-            "不支持的数据库版本 user_version = {version}（仅支持 v{SCHEMA_VERSION}），禁止自动迁移或覆写；请更新程序或更换全新的数据目录（--data-dir / MESHAGENT_HOME）"
-        )));
-    }
-    let object_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
-    if object_count > 0 {
-        return Err(StoreError::Init(format!(
-            "检测到非空且无版本号的旧版数据库（user_version = 0），v{SCHEMA_VERSION} 不再自动迁移或覆写旧数据；请更换全新的数据目录（--data-dir / MESHAGENT_HOME）后重试"
-        )));
-    }
-    Ok(SchemaState::Empty)
 }
 
-/// 校验同代 v4 库或对空库执行单事务原子建表并标记 `PRAGMA user_version = 4`。
-pub(super) async fn init_or_verify_schema(conn: &mut SqliteConnection) -> Result<(), StoreError> {
-    init_schema_with(conn, SCHEMA).await
-}
-
-/// 为既有 v4 库补齐增量无损索引（如外置附件引用部分索引）。
-pub(super) async fn ensure_indexes(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
-    sqlx::query(CREATE_BLOB_REFS_INDEX_SQL)
-        .execute(pool)
-        .await
-        .map_err(|err| StoreError::Init(format!("初始化附件引用索引失败: {err}")))?;
-    Ok(())
-}
-
-pub(super) async fn init_schema_with(
-    conn: &mut SqliteConnection,
-    stmts: &[&str],
+pub(super) async fn write_session_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    session: &Session,
 ) -> Result<(), StoreError> {
-    // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
-    if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
+    write_session(&mut **tx, session).await?;
+    if session.agent_models.is_empty() {
         return Ok(());
     }
-
-    // 空库在单次 BEGIN IMMEDIATE 事务内二次核对、建表并写入 user_version = 4。
-    let mut tx = conn
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
-    if matches!(inspect_schema(&mut tx).await?, SchemaState::ReadyV4) {
-        tx.commit()
+    let existing_json: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT agent_profiles_json FROM sessions WHERE id = ?")
+            .bind(&session.id)
+            .fetch_optional(&mut **tx)
             .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-        return Ok(());
+            .map_err(query_err)?;
+    let mut profiles: Vec<AgentProfile> = existing_json
+        .and_then(|(raw,)| raw)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for (&provider, pref) in &session.agent_models {
+        if let Some(slot) = profiles.iter_mut().find(|p| p.provider == provider) {
+            slot.model = pref.model.clone();
+            slot.effort = pref.effort.clone();
+            slot.fast = pref.fast;
+            slot.thinking = pref.thinking;
+            slot.context_tier = pref.context_tier.clone();
+        } else {
+            profiles.push(AgentProfile {
+                provider,
+                model: pref.model.clone(),
+                effort: pref.effort.clone(),
+                fast: pref.fast,
+                thinking: pref.thinking,
+                context_tier: pref.context_tier.clone(),
+                external_id: None,
+                last_seq: 0,
+            });
+        }
     }
-    for stmt in stmts {
-        sqlx::query(stmt)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-    }
-    sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-        .execute(&mut *tx)
+    let merged_json = serde_json::to_string(&profiles).map_err(codec_err)?;
+    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+        .bind(merged_json)
+        .bind(&session.id)
+        .execute(&mut **tx)
         .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
-    tx.commit()
-        .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
+        .map_err(query_err)?;
     Ok(())
 }
 
@@ -514,7 +408,16 @@ pub(super) async fn insert_prepared_event<'a>(
     .bind(prepared.payload)
     .execute(db)
     .await
-    .map_err(query_err)?;
+    .map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("database or disk is full") || msg.contains("SQLITE_FULL") {
+            StoreError::Query(format!(
+                "事件写入失败：可能是磁盘已满或事件序号 events.seq 已达到上限 i64::MAX ({msg})"
+            ))
+        } else {
+            query_err(err)
+        }
+    })?;
     let seq = as_u64(result.last_insert_rowid(), "seq")?;
     Ok(EventEnvelope {
         seq,

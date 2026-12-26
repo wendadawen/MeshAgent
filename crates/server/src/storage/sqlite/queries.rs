@@ -9,7 +9,8 @@ use super::attachments::{
     BlobCleanupGuard, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
 };
 use super::codec::{
-    EventRow, SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err, write_session,
+    EventRow, SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err,
+    write_session_tx,
 };
 use super::collab::close_running_turns;
 use crate::storage::{AgentProfile, StoreError};
@@ -53,12 +54,17 @@ impl SqliteStore {
             .then(|| serde_json::to_string(profiles))
             .transpose()
             .map_err(codec_err)?;
-        sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
+        let res = sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
             .bind(profiles_json)
             .bind(session_id)
             .execute(&self.pool)
             .await
             .map_err(query_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::Conflict(format!(
+                "会话 {session_id} 不存在，无法保存 Agent 档案"
+            )));
+        }
         Ok(())
     }
 
@@ -115,7 +121,7 @@ impl SqliteStore {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(query_err)?;
-            write_session(&mut *tx, session).await?;
+            write_session_tx(&mut tx, session).await?;
             match extra {
                 SessionTxExtra::None => {}
                 SessionTxExtra::AgentProfiles(profiles_json) => {
@@ -160,22 +166,21 @@ impl SqliteStore {
     }
 
     /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
+    /// `profiles` 为空时保留既有 `agent_profiles_json`，避免空切片误清空已落盘档案。
     pub async fn save_session_switch_events(
         &self,
         session: &Session,
         profiles: &[AgentProfile],
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let profiles_json = (!profiles.is_empty())
-            .then(|| serde_json::to_string(profiles))
-            .transpose()
-            .map_err(codec_err)?;
+        let extra = if profiles.is_empty() {
+            SessionTxExtra::None
+        } else {
+            let profiles_json = serde_json::to_string(profiles).map_err(codec_err)?;
+            SessionTxExtra::AgentProfiles(Some(profiles_json))
+        };
         let envelopes = self
-            .write_session_and_events(
-                session,
-                events,
-                SessionTxExtra::AgentProfiles(profiles_json),
-            )
+            .write_session_and_events(session, events, extra)
             .await?;
         self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)
