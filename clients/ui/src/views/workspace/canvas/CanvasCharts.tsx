@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { observeElementResize } from "../../../components/asyncHooks";
+import { sliceUtf16Safe } from "../../../lib/format";
 import { array, recordOf, text } from "./types";
 import styles from "./CanvasPreview.module.css";
 
@@ -178,7 +179,12 @@ export function CanvasChart({
           row[index] = total ? (Math.max(0, row[index] ?? 0) / total) * 100 : 0;
     });
   }
-  const referenceLines = array(props.referenceLines).slice(0, 8).map(recordOf);
+  const referenceLines = array(props.referenceLines)
+    .slice(0, 8)
+    .map(recordOf)
+    .filter((line) => typeof line.value === "number" && Number.isFinite(line.value));
+  const hasValidValue = values.some((row) => row.some((v) => v !== null));
+  if (!hasValidValue) return <div className={styles.unsupported}>图表缺少有效数据</div>;
   const totals = stacked
     ? categories.flatMap((_, index) => [
         values.reduce((sum, row) => sum + Math.max(0, row[index] ?? 0), 0),
@@ -186,7 +192,7 @@ export function CanvasChart({
       ])
     : values.flat().filter((v): v is number => v !== null);
   if (!totals.length) return <div className={styles.unsupported}>图表缺少有效数据</div>;
-  const domain = [...totals, ...referenceLines.map((line) => finite(line.value))];
+  const domain = [...totals, ...referenceLines.map((line) => line.value as number)];
   if (props.beginAtZero !== false || stacked) domain.push(0);
   const low = normalized ? 0 : finite(props.yMin, Math.min(...domain));
   const high = normalized ? 100 : finite(props.yMax, Math.max(...domain));
@@ -197,6 +203,9 @@ export function CanvasChart({
   }
   const span = range > 0 ? range : Math.max(1, Math.abs(min) * 0.1);
   const max = min + span;
+  if (!Number.isFinite(span) || !Number.isFinite(max)) {
+    return <div className={styles.unsupported}>图表数值超出范围</div>;
+  }
   const width = svgLen(Math.min(1400, measuredWidth), 1, 1400);
   const height = svgLen(
     Math.min(
@@ -216,9 +225,18 @@ export function CanvasChart({
   const x = (value: number) => svgLen(left + project(value) * plotW, 0, width);
   const y = (value: number) => svgLen(top + (1 - project(value)) * plotH, 0, height);
   const categorySize = (horizontal ? plotH : plotW) / categories.length;
-  const format = (value: number) =>
-    `${normalized ? "" : text(props.valuePrefix)}${Number(value.toPrecision(4)).toLocaleString()}${normalized ? "%" : text(props.valueSuffix)}`;
-  const ticks = Array.from({ length: 5 }, (_, i) => min + (span * i) / 4);
+  const format = (value: number) => {
+    const formatted = Number.isFinite(value) ? Number(value.toPrecision(4)).toLocaleString() : "";
+    return `${normalized ? "" : text(props.valuePrefix)}${formatted}${normalized ? "%" : text(props.valueSuffix)}`;
+  };
+  // 先除后乘避免大区间 `span * i` 溢出为 Infinity。
+  const tickStep = span / 4;
+  const ticks = Array.from({ length: 5 }, (_, i) => {
+    if (i === 0) return min;
+    if (i === 4) return max;
+    const v = min + tickStep * i;
+    return Number.isFinite(v) ? v : i < 2 ? min : max;
+  });
 
   return (
     <div ref={setContainerEl} className={styles.chart}>
@@ -276,7 +294,7 @@ export function CanvasChart({
               textAnchor="end"
               className={styles.chartLabel}
             >
-              {category.slice(0, 18)}
+              {sliceUtf16Safe(category, 18)}
               <title>{category}</title>
             </text>
           ) : (
@@ -287,7 +305,7 @@ export function CanvasChart({
               textAnchor="middle"
               className={styles.chartLabel}
             >
-              {category.slice(0, 16)}
+              {sliceUtf16Safe(category, 16)}
               <title>{category}</title>
             </text>
           );

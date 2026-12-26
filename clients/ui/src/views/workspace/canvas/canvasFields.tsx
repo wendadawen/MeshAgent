@@ -30,14 +30,23 @@ export function CanvasDetails(args: {
     if (initialOpenRef.current !== null && detailsRef.current)
       detailsRef.current.open = initialOpenRef.current;
   }, []);
-  // 受控属性同步后记录最新受控值，仅忽略同值的程序性 toggle，绝不吞掉 Worker 未回包前的连续用户切换。
+  // 受控属性同步后记录最新受控值，仅忽略同值的程序性 toggle，并在 Worker 拒绝变更时回弹 DOM。
   useLayoutEffect(() => {
-    if (controlled) lastOpenRef.current = Boolean(args.controlledOpen);
-  }, [controlled, args.controlledOpen]);
+    if (!controlled) return;
+    const expected = Boolean(args.controlledOpen);
+    lastOpenRef.current = expected;
+    if (detailsRef.current && detailsRef.current.open !== expected) {
+      detailsRef.current.open = expected;
+    }
+  }, [controlled, args.controlledOpen, args.props]);
   const onToggle = (e: SyntheticEvent<HTMLDetailsElement>) => {
     if (e.target !== e.currentTarget) return;
     const nextOpen = e.currentTarget.open;
     if (lastOpenRef.current === nextOpen) return;
+    if (controlled && !args.onOpenChange) {
+      e.currentTarget.open = Boolean(args.controlledOpen);
+      return;
+    }
     lastOpenRef.current = nextOpen;
     args.onOpenChange?.(nextOpen);
   };
@@ -48,7 +57,8 @@ export function CanvasDetails(args: {
         applyCanvasStyle(el, args.props);
       }}
       className={args.className}
-      {...(controlled ? { open: args.controlledOpen, onToggle } : {})}
+      onToggle={onToggle}
+      {...(controlled ? { open: args.controlledOpen } : {})}
     >
       <summary>{args.summary}</summary>
       {args.children}
@@ -59,31 +69,40 @@ export function CanvasDetails(args: {
 export function CanvasTextField({
   props,
   multiline,
+  hasOnChange = true,
   onChange,
 }: {
   props: Record<string, unknown>;
   multiline: boolean;
+  hasOnChange?: boolean;
   onChange: (value: string) => void;
 }) {
   const controlled = props.value !== undefined;
-  const initialValue = controlled ? text(props.value) : text(props.defaultValue);
+  const controlledText = controlled ? text(props.value) : "";
+  const initialValue = controlled ? controlledText : text(props.defaultValue);
   const [value, setValue] = useState(initialValue);
   const focused = useRef(false);
-  // 记录发起本地编辑时的 props 快照；一旦 Worker 返回新一帧 props（即使值被规范/拒绝而未变）即视为该轮编辑已落定。
-  const pendingPropsRef = useRef<Record<string, unknown> | null>(null);
+  // 记录待确认的本地编辑值与当时受控基线值；仅在 Worker 真正变更受控值或失焦确认时复位，避免无关重绘（如 theme）覆盖草稿。
+  const pendingRef = useRef<{ baseline: string; draft: string } | null>(null);
 
   useEffect(() => {
     if (!controlled) {
-      pendingPropsRef.current = null;
+      pendingRef.current = null;
       return;
     }
-    if (pendingPropsRef.current !== null && pendingPropsRef.current !== props) {
-      pendingPropsRef.current = null;
+    const pending = pendingRef.current;
+    if (pending) {
+      // Worker 推送了新的受控值（包括规范化值），立即接纳并清除待确认态。
+      if (controlledText !== pending.baseline) {
+        pendingRef.current = null;
+        setValue(controlledText);
+      }
+      return;
     }
-    if (!focused.current && pendingPropsRef.current === null) {
-      setValue(text(props.value));
+    if (!focused.current) {
+      setValue(controlledText);
     }
-  }, [controlled, props]);
+  }, [controlled, controlledText]);
 
   const controls = {
     className: `${styles.node} ${styles.input}`,
@@ -95,15 +114,24 @@ export function CanvasTextField({
     },
     onBlur: () => {
       focused.current = false;
-      if (controlled && pendingPropsRef.current === null) {
-        setValue(text(props.value));
+      if (controlled) {
+        if (!hasOnChange || pendingRef.current === null) {
+          pendingRef.current = null;
+          setValue(controlledText);
+        }
       }
     },
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       const next = event.target.value;
+      if (controlled && !hasOnChange) {
+        pendingRef.current = null;
+        setValue(next);
+        return;
+      }
       setValue(next);
       if (controlled) {
-        pendingPropsRef.current = next === text(props.value) ? null : props;
+        pendingRef.current =
+          next === controlledText ? null : { baseline: controlledText, draft: next };
       }
       onChange(next);
     },

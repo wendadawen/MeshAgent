@@ -19,9 +19,14 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: var(--space-4);
+  padding: var(--space-4) var(--space-4) 64px;
   touch-action: none;
   user-select: none;
+}
+
+.errorText {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
 .viewportPan {

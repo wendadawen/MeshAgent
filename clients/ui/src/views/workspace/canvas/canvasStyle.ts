@@ -94,10 +94,12 @@ export function applyCanvasStyle(
   collect("justify-content", props.justify);
   collect("flex-wrap", props.wrap ? "wrap" : undefined);
   if (typeof props.columns === "number") {
-    collect(
-      "grid-template-columns",
-      `repeat(${Math.max(1, Math.min(12, Math.floor(props.columns)))},minmax(0,1fr))`,
-    );
+    if (Number.isFinite(props.columns)) {
+      collect(
+        "grid-template-columns",
+        `repeat(${Math.max(1, Math.min(12, Math.floor(props.columns)))},minmax(0,1fr))`,
+      );
+    }
   } else collect("grid-template-columns", props.columns);
   for (const [key, value] of Object.entries(recordOf(props.style))) {
     const entry = Object.hasOwn(STYLE_PROPS, key) ? STYLE_PROPS[key] : undefined;

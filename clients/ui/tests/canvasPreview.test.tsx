@@ -340,13 +340,14 @@ it("Canvas 非受控折叠 Card 与 CollapsibleSection 仅挂载初始化 defaul
   openSection.open = false;
   fireEvent(openSection, new Event("toggle"));
 
-  // 触发画布重绘后，用户的展开/折叠状态必须保留，且非受控卡片不误发 onOpenChange
+  // 触发画布重绘后，用户的展开/折叠状态必须保留，且已挂载 onOpenChange 的非受控卡片正确派发事件
   view.rerender(<CanvasContent value={buildTree("第二帧")} renderer={renderer} />);
   expect(view.getByText("第二帧")).toBeTruthy();
   expect(cardDetails.open).toBe(true);
   expect(closedSection.open).toBe(true);
   expect(openSection.open).toBe(false);
-  expect(renderer.onEvent).not.toHaveBeenCalled();
+  expect(renderer.onEvent).toHaveBeenCalledTimes(1);
+  expect(renderer.onEvent).toHaveBeenCalledWith("9", true);
 });
 
 it("Canvas 受控折叠 Card 按 open 属性同步并在用户切换时派发 onOpenChange", () => {

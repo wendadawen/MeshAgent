@@ -1,6 +1,7 @@
 // 图片内联缩放与平移视图：支持 Ctrl/Cmd+滚轮、双指捏合（25%–500%）、放大拖拽与双击切换适应窗口 / 实际尺寸。
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import styles from "./ImageZoomView.module.css";
@@ -9,31 +10,38 @@ export const MIN_IMAGE_ZOOM = 0.25;
 export const MAX_IMAGE_ZOOM = 5;
 const ZOOM_STEP = 0.25;
 
-/** 将缩放比率钳制在安全区间 [25%, 500%] 内并保留两位小数。 */
+/** 将缩放比率钳制在安全区间 [25%, 500%] 内并保留两位小数；±Infinity 分别钳至上下界，NaN 回落为 1。 */
 export function clampImageZoom(scale: number): number {
-  if (!Number.isFinite(scale)) return 1;
+  if (Number.isNaN(scale)) return 1;
+  if (scale === Number.POSITIVE_INFINITY) return MAX_IMAGE_ZOOM;
+  if (scale === Number.NEGATIVE_INFINITY) return MIN_IMAGE_ZOOM;
   return Math.round(Math.min(MAX_IMAGE_ZOOM, Math.max(MIN_IMAGE_ZOOM, scale)) * 100) / 100;
 }
 
-/** 将平移偏移限制在容器与图片真实溢出余量内，兼顾 100% 实际尺寸大图边缘可达且防止拖出视野。 */
+/** 将平移偏移限制在容器与图片真实溢出余量内，拦截 NaN/Infinity，防止放大拖出视野露出空白。 */
 export function clampImagePan(
   pan: { x: number; y: number },
   scale: number,
   viewport: { width: number; height: number },
   image?: { width: number; height: number },
 ): { x: number; y: number } {
-  const vw = Math.max(0, viewport.width);
-  const vh = Math.max(0, viewport.height);
-  const hasImage = Boolean(image && image.width > 0 && image.height > 0);
-  const maxX = hasImage
-    ? Math.max(0, (image!.width * scale - vw) / 2)
-    : Math.max(vw * 0.5, vw * scale * 0.75);
-  const maxY = hasImage
-    ? Math.max(0, (image!.height * scale - vh) / 2)
-    : Math.max(vh * 0.5, vh * scale * 0.75);
+  const safeScale = clampImageZoom(scale);
+  const vw = Number.isFinite(viewport.width) ? Math.max(0, viewport.width) : 0;
+  const vh = Number.isFinite(viewport.height) ? Math.max(0, viewport.height) : 0;
+  const hasImage = Boolean(
+    image &&
+    Number.isFinite(image.width) &&
+    image.width > 0 &&
+    Number.isFinite(image.height) &&
+    image.height > 0,
+  );
+  const maxX = hasImage ? Math.max(0, (image!.width * safeScale - vw) / 2) : 0;
+  const maxY = hasImage ? Math.max(0, (image!.height * safeScale - vh) / 2) : 0;
+  const px = Number.isFinite(pan.x) ? pan.x : pan.x === Number.POSITIVE_INFINITY ? maxX : -maxX;
+  const py = Number.isFinite(pan.y) ? pan.y : pan.y === Number.POSITIVE_INFINITY ? maxY : -maxY;
   return {
-    x: Math.min(maxX, Math.max(-maxX, pan.x)),
-    y: Math.min(maxY, Math.max(-maxY, pan.y)),
+    x: Number.isNaN(pan.x) ? 0 : Math.min(maxX, Math.max(-maxX, px)),
+    y: Number.isNaN(pan.y) ? 0 : Math.min(maxY, Math.max(-maxY, py)),
   };
 }
 
@@ -81,6 +89,7 @@ export function ImageZoomView(props: {
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -107,10 +116,26 @@ export function ImageZoomView(props: {
     pinchRef.current = null;
     dragRef.current = null;
     setPanning(false);
+    setLoadError(false);
     setMode("fit");
     setScale(1);
     setPan({ x: 0, y: 0 });
   }, [src]);
+
+  // 视口尺寸变化（如进入/退出全屏、分栏拖拽）时重新钳制平移偏移，避免图片滞留越界。
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    return observeElementResize(vp, () => {
+      const vpSize = { width: vp.clientWidth, height: vp.clientHeight };
+      if (vpSize.width <= 0 || vpSize.height <= 0) return;
+      const imgSize = measureBaseImageSize(imgRef.current, modeRef.current, vpSize);
+      setPan((prev) => {
+        const next = clampImagePan(prev, scaleRef.current, vpSize, imgSize);
+        return next.x === prev.x && next.y === prev.y ? prev : next;
+      });
+    });
+  }, []);
 
   // 通过直接 DOM ref 应用动态缩放与平移，避免在 JSX 中使用内联样式对象。
   useEffect(() => {
@@ -168,6 +193,8 @@ export function ImageZoomView(props: {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
+      // 忽略横向滚轮（deltaY === 0），防止误落入缩小分支。
+      if (e.deltaY === 0 || loadError) return;
       e.preventDefault();
       e.stopPropagation();
       const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
@@ -175,11 +202,12 @@ export function ImageZoomView(props: {
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [applyZoom]);
+  }, [applyZoom, loadError]);
 
-  const canPan = mode === "actual" || scale > 1;
+  const canPan = !loadError && (mode === "actual" || scale > 1);
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (loadError) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const target = e.currentTarget;
     try {
@@ -189,7 +217,10 @@ export function ImageZoomView(props: {
     }
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    if (pointersRef.current.size === 2) {
+    if (pointersRef.current.size >= 2) {
+      // 双指落下即终止单指拖拽，即使初始两点重合（dist === 0）也不能让第二指误触发拖拽。
+      dragRef.current = null;
+      setPanning(false);
       const pts = [...pointersRef.current.values()];
       const a = pts[0];
       const b = pts[1];
@@ -201,8 +232,6 @@ export function ImageZoomView(props: {
             startScale: scaleRef.current,
             startMode: modeRef.current,
           };
-          dragRef.current = null;
-          setPanning(false);
         }
       }
       return;
@@ -288,13 +317,20 @@ export function ImageZoomView(props: {
         onPointerCancel={releasePointer}
         onLostPointerCapture={releasePointer}
       >
-        <img
-          ref={imgRef}
-          src={src}
-          alt={alt}
-          draggable={false}
-          className={`${styles.img} ${mode === "fit" ? styles.imgFit : styles.imgActual}`}
-        />
+        {loadError ? (
+          <div className={styles.errorText} role="alert">
+            图片加载失败
+          </div>
+        ) : (
+          <img
+            ref={imgRef}
+            src={src}
+            alt={alt}
+            draggable={false}
+            className={`${styles.img} ${mode === "fit" ? styles.imgFit : styles.imgActual}`}
+            onError={() => setLoadError(true)}
+          />
+        )}
       </div>
 
       <div className={styles.toolbar} role="toolbar" aria-label="图片缩放工具栏">
@@ -307,7 +343,7 @@ export function ImageZoomView(props: {
           variant="ghost"
           className={styles.stepBtn}
           aria-label="缩小图片"
-          disabled={scale <= MIN_IMAGE_ZOOM}
+          disabled={loadError || scale <= MIN_IMAGE_ZOOM}
           onClick={() => applyZoom(scale - ZOOM_STEP, mode)}
         >
           −
@@ -320,7 +356,7 @@ export function ImageZoomView(props: {
           variant="ghost"
           className={styles.stepBtn}
           aria-label="放大图片"
-          disabled={scale >= MAX_IMAGE_ZOOM}
+          disabled={loadError || scale >= MAX_IMAGE_ZOOM}
           onClick={() => applyZoom(scale + ZOOM_STEP, mode)}
         >
           +
@@ -329,8 +365,13 @@ export function ImageZoomView(props: {
         <Button
           size="xs"
           variant="ghost"
-          className={mode === "fit" ? `${styles.pillBtn} ${styles.pillBtnActive}` : styles.pillBtn}
-          aria-pressed={mode === "fit"}
+          disabled={loadError}
+          className={
+            mode === "fit" && scale === 1
+              ? `${styles.pillBtn} ${styles.pillBtnActive}`
+              : styles.pillBtn
+          }
+          aria-pressed={mode === "fit" && scale === 1}
           onClick={resetFit}
         >
           适应
@@ -338,6 +379,7 @@ export function ImageZoomView(props: {
         <Button
           size="xs"
           variant="ghost"
+          disabled={loadError}
           className={
             mode === "actual" && scale === 1
               ? `${styles.pillBtn} ${styles.pillBtnActive}`
@@ -356,6 +398,7 @@ export function ImageZoomView(props: {
               size="sm"
               className={styles.lightboxBtn}
               title="全屏查看图片"
+              disabled={loadError}
               onClick={onOpenLightbox}
             >
               <Icon name="maximize" size={13} />

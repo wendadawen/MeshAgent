@@ -65,8 +65,8 @@ export function CanvasContent({
       <Fragment
         key={
           isCanvasNode(item) && primitive(item.props.key) !== undefined
-            ? text(item.props.key)
-            : index
+            ? `k:${text(item.props.key)}`
+            : `i:${index}`
         }
       >
         <CanvasContent value={item} renderer={renderer} />
@@ -74,7 +74,14 @@ export function CanvasContent({
     ));
   }
   if (!isCanvasNode(value)) return null;
-  return <CanvasElement node={value} renderer={renderer} />;
+  const nodeKey = primitive(value.props.key);
+  return (
+    <CanvasElement
+      key={nodeKey !== undefined ? `k:${text(nodeKey)}` : undefined}
+      node={value}
+      renderer={renderer}
+    />
+  );
 }
 
 const svgTags = new Set(
@@ -95,16 +102,22 @@ const SVG_NUMERIC = new Set(
   ),
 );
 
+const SVG_NUMERIC_STR_RE =
+  /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|infinity|nan)\s*([a-z%]*)\s*$/i;
+
 function svgAttrValue(key: string, value: string | number): string | number | undefined {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return undefined;
     return Math.min(1_000_000, Math.max(-1_000_000, value));
   }
   if (SVG_NUMERIC.has(key)) {
-    const num = Number(value);
-    if (value.trim() !== "" && Number.isFinite(num)) {
-      return Math.min(1_000_000, Math.max(-1_000_000, num));
-    }
+    const match = SVG_NUMERIC_STR_RE.exec(value);
+    if (!match) return undefined;
+    const num = Number(match[1]);
+    if (!Number.isFinite(num)) return undefined;
+    const clamped = Math.min(1_000_000, Math.max(-1_000_000, num));
+    const unit = match[2] ?? "";
+    return unit ? `${clamped}${unit}` : clamped;
   }
   return value.length <= 30000 ? value : undefined;
 }
@@ -237,7 +250,7 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           className={`${styles.node} ${styles.card}`}
           controlledOpen={typeof p.open === "boolean" ? p.open : undefined}
           defaultOpen={Boolean(p.defaultOpen)}
-          onOpenChange={(open) => send("onOpenChange", open)}
+          onOpenChange={eventId(p.onOpenChange) ? (open) => send("onOpenChange", open) : undefined}
           summary={hasHeader ? content(first.props.children ?? first.props.title) : "详情"}
         >
           {content(hasHeader ? parts.slice(1) : parts)}
@@ -336,9 +349,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           ) : null}
           {array(p.options)
             .map(recordOf)
-            .map((option) => (
+            .map((option, index) => (
               <option
-                key={text(option.value)}
+                key={`${index}:${text(option.value)}`}
                 value={text(option.value)}
                 disabled={Boolean(option.disabled)}
               >
@@ -374,6 +387,7 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
         <CanvasTextField
           props={p}
           multiline={node.type === "TextArea"}
+          hasOnChange={Boolean(eventId(p.onChange))}
           onChange={(value) => send("onChange", value)}
         />
       );
@@ -419,7 +433,7 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
               sum += value;
               return (
                 <span
-                  key={text(segment.id) || index}
+                  key={text(segment.id) ? `${index}:${text(segment.id)}` : `i:${index}`}
                   title={`${text(segment.id)}: ${value}`}
                   ref={(el) => {
                     el?.style.setProperty("--cv-grow", String(value));

@@ -58,12 +58,14 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
   } | null>(null);
   const [textLayerTick, setTextLayerTick] = useState(0);
 
+  const hasPages = Boolean(pdf && pdf.numPages > 0);
   const rendering =
-    !rendered ||
-    rendered.pdf !== pdf ||
-    rendered.page !== page ||
-    rendered.width !== width ||
-    rendered.zoom !== zoom;
+    hasPages &&
+    (!rendered ||
+      rendered.pdf !== pdf ||
+      rendered.page !== page ||
+      rendered.width !== width ||
+      rendered.zoom !== zoom);
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -101,13 +103,14 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     };
   }, []);
 
-  // 加载 PDF 文档与目录大纲（切换文件时重置搜索态）。
+  // 加载 PDF 文档与目录大纲（切换文件时重置搜索态与缩放比）。
   useEffect(() => {
     let disposed = false;
     resetNavigation();
     setLoaded(null);
     setRendered(null);
     setPage(1);
+    setZoom(100);
     setError(null);
 
     let task: ReturnType<typeof getDocument>;
@@ -185,7 +188,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
 
   // 离屏 Canvas 渲染 + 叠加透明可选文本层。
   useEffect(() => {
-    if (!pdf || width <= 0) return;
+    if (!pdf || pdf.numPages <= 0 || width <= 0) return;
     let disposed = false;
     let acquired = false;
     let renderTask: RenderTask | undefined;
@@ -306,15 +309,19 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
               目录
             </Button>
           ) : null}
-          <IconButton title="上一页" disabled={page <= 1} onClick={() => changePage(page - 1)}>
+          <IconButton
+            title="上一页"
+            disabled={!hasPages || page <= 1}
+            onClick={() => changePage(page - 1)}
+          >
             <Icon name="chevR" className={styles.prev} />
           </IconButton>
           <span>
-            {page} / {pdf.numPages}
+            {hasPages ? page : 0} / {pdf.numPages}
           </span>
           <IconButton
             title="下一页"
-            disabled={page >= pdf.numPages}
+            disabled={!hasPages || page >= pdf.numPages}
             onClick={() => changePage(page + 1)}
           >
             <Icon name="chevR" />
@@ -324,7 +331,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
             variant="ghost"
             className={styles.zoomBtn}
             aria-label="缩小"
-            disabled={zoom <= 50}
+            disabled={!hasPages || zoom <= 50}
             onClick={() => setZoom((v) => Math.max(50, v - 25))}
           >
             −
@@ -334,6 +341,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
             variant="ghost"
             className={styles.zoomBtn}
             title="恢复适应宽度"
+            disabled={!hasPages}
             onClick={() => setZoom(100)}
           >
             {zoom}%
@@ -343,7 +351,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
             variant="ghost"
             className={styles.zoomBtn}
             aria-label="放大"
-            disabled={zoom >= 300}
+            disabled={!hasPages || zoom >= 300}
             onClick={() => setZoom((v) => Math.min(300, v + 25))}
           >
             +
@@ -351,6 +359,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
           <IconButton
             size="sm"
             title="搜索 PDF"
+            disabled={!hasPages}
             active={nav.searchOpen}
             onClick={() => (nav.searchOpen ? nav.closeSearch() : nav.setSearchOpen(true))}
           >
@@ -400,8 +409,15 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
               PDF 预览失败：{error}
             </div>
           ) : null}
+          {pdf && pdf.numPages === 0 && !error ? (
+            <div className={chrome.paneEmpty}>PDF 文件暂无页面</div>
+          ) : null}
           {rendering && !error ? <div className={chrome.paneEmpty}>正在加载 PDF…</div> : null}
-          <div ref={stageRef} className={styles.pageStage} hidden={rendering || Boolean(error)}>
+          <div
+            ref={stageRef}
+            className={styles.pageStage}
+            hidden={!hasPages || rendering || Boolean(error)}
+          >
             <canvas
               ref={bindCanvas}
               aria-label={`PDF 第 ${page} 页`}

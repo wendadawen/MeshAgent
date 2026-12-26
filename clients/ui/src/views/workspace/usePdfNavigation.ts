@@ -7,6 +7,7 @@ import { collectCrossNodeMatches } from "./markdownHighlight";
 import styles from "./PdfPreview.module.css";
 
 const MAX_OUTLINE_ITEMS = 200;
+const MAX_OUTLINE_DEPTH = 32;
 const MAX_SEARCH_CACHE_CHARS = 4_000_000;
 const MAX_SEARCH_HITS = 2000;
 const SEARCH_DEBOUNCE_MS = 180;
@@ -129,16 +130,20 @@ interface PdfSearchHit {
 }
 
 export function flattenOutline(nodes: OutlineNode[] | null | undefined): FlatOutlineItem[] {
-  if (!nodes || nodes.length === 0) return [];
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
   const out: FlatOutlineItem[] = [];
+  const visited = new WeakSet<object>();
   const walk = (list: OutlineNode[], level: number) => {
+    if (level > MAX_OUTLINE_DEPTH || !Array.isArray(list)) return;
     for (const node of list) {
       if (out.length >= MAX_OUTLINE_ITEMS) return;
-      const title = (node.title ?? "").trim();
+      if (!node || typeof node !== "object" || visited.has(node)) continue;
+      visited.add(node);
+      const title = typeof node.title === "string" ? node.title.trim() : "";
       if (title) {
         out.push({ id: `${out.length}-${level}`, title, level, dest: node.dest });
       }
-      if (node.items && node.items.length > 0) {
+      if (Array.isArray(node.items) && node.items.length > 0) {
         walk(node.items, level + 1);
       }
     }
@@ -151,12 +156,14 @@ async function resolveOutlinePage(pdf: PDFDocumentProxy, dest: unknown): Promise
   try {
     const resolved =
       typeof dest === "string" ? await pdf.getDestination(dest) : Array.isArray(dest) ? dest : null;
-    if (!resolved || resolved.length === 0) return null;
+    if (!resolved || resolved.length === 0 || pdf.numPages <= 0) return null;
     const ref = resolved[0] as Parameters<PDFDocumentProxy["getPageIndex"]>[0];
-    if (typeof ref === "number" && Number.isFinite(ref)) {
+    if (typeof ref === "number") {
+      if (!Number.isInteger(ref) || ref < 0) return null;
       return Math.min(pdf.numPages, Math.max(1, ref + 1));
     }
     const idx = await pdf.getPageIndex(ref);
+    if (!Number.isInteger(idx) || idx < 0) return null;
     return Math.min(pdf.numPages, Math.max(1, idx + 1));
   } catch {
     return null;
@@ -248,12 +255,12 @@ export function usePdfNavigation(opts: {
     outlineSeqRef.current += 1;
   }, []);
 
-  // 跨页关键词搜索（带 180ms 防抖、4MB 缓存上限，且不清理当前展示页资源）。
+  // 跨页关键词搜索（词变更立即清旧命中、带 180ms 防抖、4MB 缓存上限，且不清理当前展示页资源）。
   useEffect(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    if (!pdf || !searchOpen || !needle) {
-      setSearchHits([]);
-      setActiveHitIdx(0);
+    const needle = searchQuery.trim().replace(/\s+/g, " ").toLowerCase();
+    setSearchHits([]);
+    setActiveHitIdx(0);
+    if (!pdf || pdf.numPages <= 0 || !searchOpen || !needle) {
       return;
     }
     let cancelled = false;
@@ -273,6 +280,8 @@ export function usePdfNavigation(opts: {
                 .map((item) => ("str" in item ? item.str : ""))
                 .filter((str) => str.length > 0)
                 .join(" ")
+                .replace(/\s+/g, " ")
+                .trim()
                 .toLowerCase();
               if (searchCacheCharsRef.current + text.length <= MAX_SEARCH_CACHE_CHARS) {
                 pageTextCacheRef.current.set(p, text);

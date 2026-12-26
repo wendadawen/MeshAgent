@@ -96,7 +96,8 @@ export default function CanvasPreview(props: {
             setTree(result.tree);
             setView(result.view);
             setReady(true);
-            if (result.state === "" || result.state === "{}") {
+            // 仅显式为空对象 "{}" 时清理存储；"" 为超过 256 KB 的哨兵值，不可抹除既有持久化数据。
+            if (result.state === "{}") {
               try {
                 localStorage.removeItem(storageKey);
               } catch {
