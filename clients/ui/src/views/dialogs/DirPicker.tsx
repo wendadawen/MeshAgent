@@ -37,6 +37,7 @@ export function DirPicker(props: {
 
   const reqIdRef = useRef(0);
   const crumbRef = useRef<HTMLSpanElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const lastPathRef = useRef<string | null>(props.initial);
   const pendingTargetRef = useRef<{ path: string | null; initial: boolean } | null>(null);
   const didInitRef = useRef(false);
@@ -250,6 +251,7 @@ export function DirPicker(props: {
         </div>
         <FilterInput
           variant="bar"
+          inputRef={filterInputRef}
           value={filter}
           placeholder="筛选子目录，或粘贴路径回车跳转…"
           clearLabel="清空目录筛选"

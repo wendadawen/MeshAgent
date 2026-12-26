@@ -1,13 +1,13 @@
 // 用配对码或扫码添加 Hub 的弹窗。
 
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { useSubmitLock } from "../../components/asyncHooks";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
-import { useMesh } from "../../state/store";
-import { capabilities, requestCamera } from "../../state/connection";
+import { toast, useMesh } from "../../state/store";
+import { capabilities, currentHubEpoch, requestCamera } from "../../state/connection";
 import { addHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
 import { useModalBack } from "../hooks";
@@ -16,6 +16,14 @@ import styles from "./Dialogs.module.css";
 const QrScanner = lazy(() =>
   import("../../components/QrScanner").then((m) => ({ default: m.QrScanner })),
 );
+
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
+const PAIR_CODE_RE = /^ma1-\S+$/;
+const PAIR_TIMEOUT_MS = 20_000;
+
+function sanitizePairingCode(raw: string): string {
+  return raw.replace(ZERO_WIDTH_RE, "").trim();
+}
 
 export function Dialogs() {
   const dialog = useMesh((s) => s.dialog);
@@ -26,38 +34,112 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
   const ime = useCompositionGuard();
-  const { busy, busyRef, mountedRef, run } = useSubmitLock();
+  const mountedRef = useMountedRef();
+  const busyRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const timeoutRef = useRef<number | null>(null);
 
-  const requestClose = () => {
-    if (busyRef.current) return;
+  const clearPairTimer = () => {
+    if (timeoutRef.current !== null) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  };
+
+  useEffect(
+    () => () => {
+      attemptSeqRef.current += 1;
+      busyRef.current = false;
+      clearPairTimer();
+    },
+    [],
+  );
+
+  const abortAndClose = () => {
+    attemptSeqRef.current += 1;
+    busyRef.current = false;
+    clearPairTimer();
+    if (mountedRef.current) setBusy(false);
     closeDialog();
   };
 
   useModalBack(() => {
     if (scanning) setScanning(false);
-    else requestClose();
+    else abortAndClose();
   });
 
   const connectWith = (raw: string) => {
     if (busyRef.current) return;
-    if (!raw.trim()) {
+    const clean = sanitizePairingCode(raw);
+    if (!clean) {
       setError("请输入配对码");
       return;
     }
+    if (!PAIR_CODE_RE.test(clean)) {
+      setError("无效配对码，需以 ma1- 开头");
+      return;
+    }
     setError("");
-    const prevHubIds = new Set(useMesh.getState().hubs.map((h) => h.hubId));
-    run(async () => {
-      const added = await addHub(raw);
-      const pairedNewHub = useMesh.getState().hubs.some((h) => !prevHubIds.has(h.hubId));
-      if (!mountedRef.current) return;
-      if (added || pairedNewHub) {
-        // 配对已落盘（一次性配对码已作废），即使首次连接失败也关闭弹窗避免停留在废码上。
-        setCode("");
-        closeDialog();
-      }
-    });
+    const prevState = useMesh.getState();
+    const prevHubId = prevState.hubId;
+    const prevHubs = prevState.hubs;
+    const prevHubIds = new Set(prevHubs.map((h) => h.hubId));
+    const prevToastIds = new Set(prevState.toasts.map((t) => t.id));
+    const prevEpoch = currentHubEpoch();
+    const seq = (attemptSeqRef.current += 1);
+    busyRef.current = true;
+    setBusy(true);
+    clearPairTimer();
+    timeoutRef.current = window.setTimeout(() => {
+      timeoutRef.current = null;
+      if (!mountedRef.current || attemptSeqRef.current !== seq) return;
+      attemptSeqRef.current += 1;
+      busyRef.current = false;
+      setBusy(false);
+      setError("配对超时，请检查配对码与网络后重试");
+    }, PAIR_TIMEOUT_MS);
+
+    void addHub(clean).then(
+      (added) => {
+        if (!mountedRef.current || attemptSeqRef.current !== seq) return;
+        clearPairTimer();
+        busyRef.current = false;
+        setBusy(false);
+        const nextState = useMesh.getState();
+        const pairedNewHub = nextState.hubs.find((h) => !prevHubIds.has(h.hubId));
+        const hubListUpdated =
+          nextState.hubs !== prevHubs && nextState.hubs.some((h) => prevHubIds.has(h.hubId));
+        const enteredConnect = currentHubEpoch() !== prevEpoch;
+        if (added || pairedNewHub || hubListUpdated || enteredConnect) {
+          // 配对已落盘（一次性配对码已作废），重配对或首次连接失败也关闭弹窗避免停留在废码上。
+          if (pairedNewHub && prevHubId && nextState.hubId === prevHubId) {
+            toast(`已添加「${pairedNewHub.name}」，可在 Hub 列表中切换`);
+          }
+          setCode("");
+          closeDialog();
+          return;
+        }
+        const errToast = [...nextState.toasts]
+          .reverse()
+          .find((t) => t.tone === "error" && !prevToastIds.has(t.id));
+        const message = errToast
+          ? errToast.detail
+            ? `${errToast.text}：${errToast.detail}`
+            : errToast.text
+          : "配对失败，请检查配对码后重试";
+        setError(message);
+      },
+      () => {
+        if (!mountedRef.current || attemptSeqRef.current !== seq) return;
+        clearPairTimer();
+        busyRef.current = false;
+        setBusy(false);
+        setError("配对失败，请检查配对码后重试");
+      },
+    );
   };
 
   if (scanning) {
@@ -82,10 +164,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     <Dialog
       title="添加 Hub"
       narrow
-      onClose={requestClose}
+      onClose={abortAndClose}
       footer={
         <>
-          <Button disabled={busy} onClick={requestClose}>
+          <Button disabled={busy} onClick={abortAndClose}>
             取消
           </Button>
           <Button variant="primary" disabled={busy} onClick={() => void connectWith(code)}>
