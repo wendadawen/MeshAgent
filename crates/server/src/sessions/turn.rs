@@ -73,6 +73,8 @@ pub(super) struct TurnSpec {
     /// 是否落盘并广播 `UserMessage`（协作自动继续提示仅送交驱动，不展示为用户消息）。
     record_user_message: bool,
     clear_auto_continue_paused: bool,
+    /// 本轮为回答某条指定 `deferred` 异步提问而发起（用于幂等防重与精准闭合）。
+    answering_question_id: Option<String>,
 }
 
 impl TurnSpec {
@@ -84,7 +86,13 @@ impl TurnSpec {
             collab: None,
             record_user_message: true,
             clear_auto_continue_paused: false,
+            answering_question_id: None,
         }
+    }
+
+    pub(super) fn with_answering_question(mut self, question_id: &str) -> Self {
+        self.answering_question_id = Some(question_id.to_owned());
+        self
     }
 
     /// 用户对话轮次；`resume` 为真时在同一事务内解除顶层会话的协作自动继续暂停标记。
@@ -135,6 +143,8 @@ struct PendingTurn {
     kind: TurnKind,
     turn_id: String,
     user_msg_seq: Option<u64>,
+    turn_started_seq: Option<u64>,
+    answering_question_id: Option<String>,
     input: TurnInput,
     collab: Option<CollabTurn>,
 }
@@ -191,6 +201,7 @@ async fn launch(
         collab,
         record_user_message,
         clear_auto_continue_paused,
+        answering_question_id,
     } = spec;
     let cold = mode == LaunchMode::Cold;
     let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
@@ -199,6 +210,7 @@ async fn launch(
         turn_id,
         collab: saved,
         user_msg_seq,
+        turn_started_seq,
     } = reserve_turn(
         engine,
         live,
@@ -208,6 +220,7 @@ async fn launch(
             collab,
             clear_auto_continue_paused,
             require_driver: !cold,
+            answering_question_id: answering_question_id.clone(),
         },
     )
     .await?;
@@ -215,6 +228,8 @@ async fn launch(
         kind,
         turn_id,
         user_msg_seq,
+        turn_started_seq,
+        answering_question_id,
         input: TurnInput { text, images },
         collab: saved.clone(),
     };
@@ -245,13 +260,16 @@ async fn deliver(
     let PendingTurn {
         kind,
         user_msg_seq,
+        turn_started_seq,
+        answering_question_id,
         input,
         collab,
         ..
     } = turn;
     let raw_text = input.text.clone();
     let is_collab = collab.is_some();
-    let (text, handoff_commit) = match user_msg_seq {
+    let anchor_seq = user_msg_seq.or(turn_started_seq);
+    let (text, handoff_commit) = match anchor_seq {
         Some(seq) => {
             let (session_id, provider, has_native_thread) = {
                 let state = live.inner.lock().await;
@@ -311,7 +329,14 @@ async fn deliver(
         } else {
             DecisionActor::Human
         };
-        resolve_deferred_questions(engine, live, &raw_text, actor).await;
+        resolve_deferred_questions(
+            engine,
+            live,
+            &raw_text,
+            actor,
+            answering_question_id.as_deref(),
+        )
+        .await;
     }
     Ok(())
 }
@@ -367,6 +392,7 @@ pub(super) async fn begin_compact(
         collab: None,
         clear_auto_continue_paused: false,
         require_driver: true,
+        answering_question_id: None,
     };
     let result = reserve_turn(engine, live, spec).await;
     let Reserved { driver, .. } = after_launch(engine, live, result).await?;

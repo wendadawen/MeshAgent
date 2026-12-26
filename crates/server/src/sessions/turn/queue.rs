@@ -62,7 +62,7 @@ pub(in crate::sessions) async fn try_steer(
                 },
             )
             .await?;
-            resolve_deferred_questions(engine, live, &answer, DecisionActor::Human).await;
+            resolve_deferred_questions(engine, live, &answer, DecisionActor::Human, None).await;
             Ok(true)
         }
         Err(ProviderError::Unsupported(_)) => Ok(false),
@@ -93,19 +93,34 @@ pub(in crate::sessions) async fn enqueue(
     Ok(id)
 }
 
-/// 空闲态提升：只有尚未提交的消息可以再次放回队首。
+/// 空闲态提升：只有尚未提交的消息可以按原位置放回，严格保持 FIFO 顺序。
 pub(in crate::sessions) async fn launch_promoted_message(
     engine: &Engine,
     live: &Arc<LiveSession>,
     msg: QueuedMessage,
+    orig_pos: usize,
     resume: bool,
 ) -> Result<(), SessionError> {
+    let msg_id = msg.id.clone();
+    let answering_question_id = live
+        .inner
+        .lock()
+        .await
+        .in_flight_deferred_answers
+        .iter()
+        .find_map(|(qid, owner)| (owner == &msg_id).then(|| qid.clone()));
     let next = Next::User { msg, resume };
-    let result = launch_next(engine, live, &next).await;
+    let result = launch_next(engine, live, &next, answering_question_id.as_deref()).await;
     if matches!(result, Err(LaunchError::BeforeCommit(_))) {
         let restored = live
             .edit_queue(engine, |state| {
-                state.restore(next);
+                match next {
+                    Next::User { msg, .. } => {
+                        let dest = orig_pos.min(state.queue.len());
+                        state.queue.insert(dest, msg);
+                    }
+                    other => state.restore(other),
+                }
                 Ok(())
             })
             .await;
@@ -121,11 +136,16 @@ async fn launch_next(
     engine: &Engine,
     live: &Arc<LiveSession>,
     next: &Next,
+    answering_question_id: Option<&str>,
 ) -> Result<(), LaunchError> {
     let spec = match next {
         Next::User { msg, resume } => {
             live.edit_queue(engine, |_| Ok(())).await?;
-            TurnSpec::chat(&msg.text, msg.images.clone(), *resume)
+            let mut spec = TurnSpec::chat(&msg.text, msg.images.clone(), *resume);
+            if let Some(qid) = answering_question_id {
+                spec = spec.with_answering_question(qid);
+            }
+            spec
         }
         Next::System(text) => TurnSpec::system(text),
         Next::Idle => return Ok(()),
@@ -162,18 +182,23 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next) {
     }
 }
 
-/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除遗留的异步提问并同步刷新摘要与广播 `QuestionResolved`。
+/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除匹配的异步提问并同步刷新摘要与广播 `QuestionResolved`。
+/// 父会话代答时严禁越权清空已升级给人工的提问，指定 `target_question_id` 时仅闭合目标提问。
 pub(super) async fn resolve_deferred_questions(
     engine: &Engine,
     live: &LiveSession,
     answer: &str,
     actor: DecisionActor,
+    target_question_id: Option<&str>,
 ) {
+    let is_parent = actor == DecisionActor::ParentSession;
     let (removed, snapshot) = {
         let mut state = live.inner.lock().await;
         let mut removed = Vec::new();
         state.pending_questions.retain(|q| {
-            if q.deferred {
+            let allowed_actor = !is_parent || q.awaiting_parent;
+            let matched = target_question_id.is_none_or(|tid| q.id == tid);
+            if q.deferred && allowed_actor && matched {
                 removed.push(q.id.clone());
                 false
             } else {
@@ -182,6 +207,9 @@ pub(super) async fn resolve_deferred_questions(
         });
         if removed.is_empty() {
             return;
+        }
+        for qid in &removed {
+            state.in_flight_deferred_answers.remove(qid);
         }
         crate::sessions::pump::sync_pending_summary(&mut state);
         state.session.updated_at = now_ms();
@@ -243,7 +271,17 @@ pub(in crate::sessions) async fn settle_after_turn(
             }
             return Ok(());
         }
-        match launch_next(engine, live, &next).await {
+        let answering_qid = match &next {
+            Next::User { msg, .. } => live
+                .inner
+                .lock()
+                .await
+                .in_flight_deferred_answers
+                .iter()
+                .find_map(|(qid, owner)| (owner == &msg.id).then(|| qid.clone())),
+            _ => None,
+        };
+        match launch_next(engine, live, &next, answering_qid.as_deref()).await {
             Ok(()) => return Ok(()),
             Err(LaunchError::BeforeCommit(err)) => {
                 park_failed_launch(engine, live, next).await;
@@ -253,6 +291,9 @@ pub(in crate::sessions) async fn settle_after_turn(
                 err,
                 driver_unavailable: true,
             }) => {
+                if let Next::User { msg, .. } = &next {
+                    live.inner.lock().await.clear_deferred_answer_owner(&msg.id);
+                }
                 tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
                 if live.inner.lock().await.mcp_dirty {
                     live.detach_if_idle_locked(engine, None).await;
@@ -263,6 +304,9 @@ pub(in crate::sessions) async fn settle_after_turn(
                 err,
                 driver_unavailable: false,
             }) => {
+                if let Next::User { msg, .. } = &next {
+                    live.inner.lock().await.clear_deferred_answer_owner(&msg.id);
+                }
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");
             }
         }

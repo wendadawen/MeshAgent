@@ -140,6 +140,8 @@ impl SessionManager {
                 };
                 if let Some((provider, model)) = pre {
                     if !self.is_model_delegated(provider, &model).await? {
+                        // 子会话切换至未授权厂商/模型后立即升级待父提问为人裁决，避免父无权答且人工不可见的僵局。
+                        let _ = self.escalate_request(session_id, question_id).await;
                         return Err(SessionError::InvalidInput(format!(
                             "模型 {}:{} 未获全局派工授权或当前不可用",
                             provider.as_str(),
@@ -174,6 +176,9 @@ impl SessionManager {
                         "该提问已升级给人处理，父会话无权再裁决".into(),
                     ));
                 }
+                if item.deferred && state.in_flight_deferred_answers.contains_key(question_id) {
+                    return Err(SessionError::Busy);
+                }
                 if item.deferred && expected_parent.is_some() && is_busy(state.session.status) {
                     return Err(SessionError::Busy);
                 }
@@ -199,6 +204,7 @@ impl SessionManager {
                 Err((provider, model)) => {
                     drop(action);
                     if !self.is_model_delegated(provider, &model).await? {
+                        let _ = self.escalate_request(session_id, question_id).await;
                         return Err(SessionError::InvalidInput(format!(
                             "模型 {}:{} 未获全局派工授权或当前不可用",
                             provider.as_str(),
@@ -212,30 +218,56 @@ impl SessionManager {
         if let Some(parent_id) = expected_parent {
             self.ensure_active_top_parent(parent_id).await?;
         }
-        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先校验派工权限/并发上限并确保驱动就绪，失败时不提前丢弃待回答提问。
-        let deferred_dispatch = if is_deferred && let Some(parent_id) = expected_parent {
+        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；
+        // 先校验派工权限并占父级并发槽位，再于 `child.action` 锁外预热驱动，避免阻塞 `SessionReset` 与击穿上限。
+        if is_deferred && let Some(parent_id) = expected_parent {
             let child_snapshot = live.inner.lock().await.session.clone();
-            self.ensure_collab_dispatch_allowed(parent_id, &child_snapshot)
+            let slot = self
+                .acquire_child_dispatch_slot(parent_id, &child_snapshot)
                 .await?;
             let dispatch = self
                 .next_collab_dispatch(parent_id, session_id, Uuid::new_v4())
                 .await?;
+            drop(_action);
             live.ensure_driver(&self.engine).await?;
-            Some(dispatch)
-        } else {
-            None
-        };
+            let _reacquired = live.action.lock().await;
+            {
+                let state = live.inner.lock().await;
+                Self::check_owned_child(&state.session, parent_id)?;
+                if is_busy(state.session.status) {
+                    return Err(SessionError::Busy);
+                }
+                if state.in_flight_deferred_answers.contains_key(question_id) {
+                    return Err(SessionError::Busy);
+                }
+                let still_awaiting = state
+                    .pending_questions
+                    .iter()
+                    .any(|item| item.id == question_id && item.deferred && item.awaiting_parent);
+                if !still_awaiting {
+                    return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+                }
+            }
+            let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch)
+                .with_answering_question(question_id);
+            launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
+            drop(slot);
+            return Ok(());
+        }
         if is_deferred {
-            if let Some(dispatch) = deferred_dispatch {
-                let spec = TurnSpec::collab(TurnKind::Chat, answer, dispatch);
-                launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
-            } else if is_busy(live.inner.lock().await.session.status) {
+            if is_busy(live.inner.lock().await.session.status) {
                 // 顶层会话人工回复异步提问同步解除协作自动继续暂停标记；提问清除绑定到 deliver() 成功后。
                 self.clear_auto_continue_paused(session_id, is_top_level)
                     .await?;
-                enqueue(&self.engine, &live, answer.to_owned(), Vec::new()).await?;
+                let qid = enqueue(&self.engine, &live, answer.to_owned(), Vec::new()).await?;
+                live.inner
+                    .lock()
+                    .await
+                    .in_flight_deferred_answers
+                    .insert(question_id.to_owned(), qid);
             } else {
-                let spec = TurnSpec::chat(answer, Vec::new(), is_top_level);
+                let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
+                    .with_answering_question(question_id);
                 launch_turn(&self.engine, &live, spec).await?;
             }
             return Ok(());

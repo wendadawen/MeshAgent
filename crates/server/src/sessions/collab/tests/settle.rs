@@ -247,25 +247,16 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     }
     assert_eq!(h.sent.lock().await.len(), 2);
 
-    // 显式在空闲/断流态发起一次系统唤醒轮：它携带未完成用户请求且使用中性标签 `[本轮最新输入]`。
-    assert!(
-        !h.manager
+    // 搁置态下新到达的系统唤醒必须被拒绝（Busy），避免绕过 QueueGate::Held 乱序抢跑并饿死已入队 system_queue。
+    assert!(matches!(
+        h.manager
             .send_system_message(&sid, "显式系统提醒".into())
-            .await?
-    );
-    let done = wait_turn_finished(&mut rx, &sid, None).await?;
-    assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
-    let sent = h.sent.lock().await;
-    assert_eq!(sent.len(), 3);
-    assert!(sent[2].contains("[用户未完成请求]\n[CRASH]"), "{}", sent[2]);
-    assert!(
-        sent[2].ends_with("[本轮最新输入]\n显式系统提醒"),
-        "{}",
-        sent[2]
-    );
-    drop(sent);
+            .await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
+    assert_eq!(h.sent.lock().await.len(), 2);
 
-    // 用户后续发新消息才解闸，待新消息完成后顺序续跑此前因 AgentExited 搁置的「系统提醒」。
+    // 用户后续发新消息才解闸，携带未完成请求并按序补跑此前因 AgentExited 搁置的「系统提醒」。
     h.manager
         .send_message(&sid, "用户继续", Vec::new(), false)
         .await?;
@@ -274,9 +265,33 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
         assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
     }
     let sent = h.sent.lock().await;
-    assert_eq!(sent.len(), 5);
-    assert!(sent[3].ends_with("用户继续"));
-    assert_eq!(sent[4], "系统提醒");
+    assert_eq!(sent.len(), 4);
+    assert!(sent[2].contains("[用户未完成请求]\n[CRASH]"), "{}", sent[2]);
+    assert!(sent[2].ends_with("用户继续"));
+    assert_eq!(sent[3], "系统提醒");
+    drop(sent);
+
+    // 单独验证无搁置队列时断流后的系统唤醒轮携带未完成用户请求且使用中性标签 `[本轮最新输入]`。
+    let (sid2, _) = create_parent_and_child(&h, "中性标签子会话").await?;
+    let mut rx2 = h.manager.subscribe();
+    h.manager
+        .send_message(&sid2, "[CRASH]", Vec::new(), false)
+        .await?;
+    let crash2 = wait_turn_finished(&mut rx2, &sid2, None).await?;
+    assert!(
+        matches!(crash2.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
+    );
+    assert!(
+        !h.manager
+            .send_system_message(&sid2, "显式系统提醒".into())
+            .await?
+    );
+    let done2 = wait_turn_finished(&mut rx2, &sid2, None).await?;
+    assert!(matches!(done2.event, Event::TurnFinished { ok: true, .. }));
+    let sent = h.sent.lock().await;
+    let last = sent.last().map(String::as_str).unwrap_or_default();
+    assert!(last.contains("[用户未完成请求]\n[CRASH]"), "{last}");
+    assert!(last.ends_with("[本轮最新输入]\n显式系统提醒"), "{last}");
     Ok(())
 }
 

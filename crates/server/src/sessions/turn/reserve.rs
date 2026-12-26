@@ -27,14 +27,17 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) clear_auto_continue_paused: bool,
     /// 冷启动异步预热路径不要求驱动已就绪。
     pub(super) require_driver: bool,
+    /// 本轮为回答某条指定 `deferred` 异步提问而启动（提交时绑定 `turn_id` 防重复提交）。
+    pub(super) answering_question_id: Option<String>,
 }
 
-/// 占位成功后的结果：驱动句柄、轮次 ID、已落盘的协作轮次与用户消息序号。
+/// 占位成功后的结果：驱动句柄、轮次 ID、已落盘的协作轮次、用户消息序号与 `TurnStarted` 序号。
 pub(super) struct Reserved {
     pub(super) driver: Option<Arc<dyn DriverSession>>,
     pub(super) turn_id: String,
     pub(super) collab: Option<CollabTurn>,
     pub(super) user_msg_seq: Option<u64>,
+    pub(super) turn_started_seq: Option<u64>,
 }
 
 pub(super) async fn reserve_turn(
@@ -48,6 +51,7 @@ pub(super) async fn reserve_turn(
         collab,
         clear_auto_continue_paused,
         require_driver,
+        answering_question_id,
     } = spec;
     let git_base_sha = if kind == TurnKind::Compact {
         None
@@ -106,6 +110,7 @@ pub(super) async fn reserve_turn(
             !require_driver,
         );
         active_turn.git_base_sha = git_base_sha;
+        active_turn.answering_question_id = answering_question_id.clone();
         let open_gate = kind == TurnKind::Chat && collab.is_none();
         let cleared_queue_held =
             open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();
@@ -157,7 +162,7 @@ pub(super) async fn reserve_turn(
 
     // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，
     // 落盘成功后再精准提交本轮修改的字段，避免失败回滚或整结构覆盖踩掉并发 `mark_session_read`。
-    let (saved_collab, user_msg_seq) = {
+    let (saved_collab, user_msg_seq, started_seq) = {
         let guard = engine.publish_lock.lock().await;
         let envelopes = engine
             .store
@@ -178,6 +183,11 @@ pub(super) async fn reserve_turn(
                 state.session.title = title;
             }
             state.current_turn = Some(active_turn);
+            if let Some(qid) = answering_question_id {
+                state
+                    .in_flight_deferred_answers
+                    .insert(qid, turn_id.clone());
+            }
             if open_gate {
                 state.gate = QueueGate::Open;
             }
@@ -227,7 +237,7 @@ pub(super) async fn reserve_turn(
             let _ = engine.events.send(env);
         }
         match upserted {
-            None => (None, user_msg_seq),
+            None => (None, user_msg_seq, started_seq),
             Some(Ok(saved)) => {
                 if let Err(err) = publish_collab_turn_locked(engine, &guard, saved.clone()).await {
                     tracing::warn!(
@@ -237,7 +247,7 @@ pub(super) async fn reserve_turn(
                         "广播协作开始事件失败: {err}"
                     );
                 }
-                (Some(saved), user_msg_seq)
+                (Some(saved), user_msg_seq, started_seq)
             }
             Some(Err(err)) => {
                 drop(guard);
@@ -255,18 +265,128 @@ pub(super) async fn reserve_turn(
         turn_id,
         collab: saved_collab,
         user_msg_seq,
+        turn_started_seq: started_seq,
     })
 }
 
-/// 未命名会话首条消息发出时自动取消息开头作为标题（最多 18 字符）。
+/// 未命名会话首条消息发出时自动取消息开头作为标题（最多 18 个字素簇，折叠空白/控制字符并避免腰斩国旗或 ZWJ 表情）。
 fn title_from_message(text: &str, images: &[ImageAttachment]) -> Option<String> {
-    const AUTO_TITLE_CHARS: usize = 18;
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    const AUTO_TITLE_CLUSTERS: usize = 18;
+    let collapse = |raw: &str| -> String {
+        raw.split(|ch: char| ch.is_whitespace() || ch.is_control())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let collapsed = collapse(text);
     let source = if collapsed.is_empty() {
-        images.first().map(|img| img.name.trim().to_owned())?
+        images
+            .iter()
+            .map(|img| collapse(&img.name))
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                if images.is_empty() {
+                    String::new()
+                } else {
+                    "图片".into()
+                }
+            })
     } else {
         collapsed
     };
-    let title: String = source.chars().take(AUTO_TITLE_CHARS).collect();
+    let title = take_grapheme_prefix(&source, AUTO_TITLE_CLUSTERS);
     (!title.is_empty()).then_some(title)
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+fn is_grapheme_extend(ch: char) -> bool {
+    matches!(ch,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}'
+        | '\u{1F3FB}'..='\u{1F3FF}'
+        | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// 按最小扩展字素簇规则截取前缀（保持国旗区域指示符对、变体选择符、肤色修饰符与 ZWJ 序列完整）。
+fn take_grapheme_prefix(source: &str, max_clusters: usize) -> String {
+    let mut chars = source.chars().peekable();
+    let mut out = String::new();
+    let mut clusters = 0usize;
+    while let Some(ch) = chars.next() {
+        if clusters >= max_clusters {
+            break;
+        }
+        out.push(ch);
+        if is_regional_indicator(ch)
+            && chars.peek().copied().is_some_and(is_regional_indicator)
+            && let Some(pair) = chars.next()
+        {
+            out.push(pair);
+        }
+        loop {
+            match chars.peek().copied() {
+                Some(next) if is_grapheme_extend(next) => {
+                    if let Some(ext) = chars.next() {
+                        out.push(ext);
+                    }
+                }
+                Some('\u{200D}') => {
+                    if let Some(zwj) = chars.next() {
+                        out.push(zwj);
+                    }
+                    if let Some(joined) = chars.next() {
+                        out.push(joined);
+                    }
+                }
+                _ => break,
+            }
+        }
+        clusters += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(name: &str) -> ImageAttachment {
+        ImageAttachment {
+            name: name.into(),
+            mime_type: "image/png".into(),
+            data_base64: "YQ==".into(),
+        }
+    }
+
+    #[test]
+    fn title_from_message_collapses_control_chars_and_falls_back_for_blank_images() {
+        assert_eq!(
+            title_from_message("   ", &[img(" \n\t "), img("截图\n1.png\t")]),
+            Some("截图 1.png".into())
+        );
+        assert_eq!(
+            title_from_message("", &[img(" \r\n ")]),
+            Some("图片".into())
+        );
+        assert_eq!(
+            title_from_message("你好\n\t世界", &[]),
+            Some("你好 世界".into())
+        );
+    }
+
+    #[test]
+    fn title_from_message_preserves_flag_emoji_grapheme_at_boundary() {
+        let text = format!("{}🇨🇳后面", "a".repeat(17));
+        let title = title_from_message(&text, &[]).expect("标题不应为空");
+        assert_eq!(title, format!("{}🇨🇳", "a".repeat(17)));
+        assert!(!title.ends_with('\u{1F1E8}'));
+    }
 }

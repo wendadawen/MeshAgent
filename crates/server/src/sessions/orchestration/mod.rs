@@ -139,17 +139,29 @@ impl SessionManager {
         &self,
         params: CreateChildParams,
     ) -> Result<Session, SessionError> {
+        let title = crate::sessions::records::validate_session_title(&params.title)?;
         // 先做无锁快速校验，避免无效父会话 ID 污染 `lives`。
         self.ensure_active_top_parent(&params.parent_id).await?;
         let parent_live = self.live_for(&params.parent_id).await?;
         let _parent_action = parent_live.action.lock().await;
-        self.ensure_active_top_parent(&params.parent_id).await?;
+        let parent = self.ensure_active_top_parent(&params.parent_id).await?;
+        if parent.permission != PermissionMode::Auto && params.permission == PermissionMode::Auto {
+            return Err(SessionError::InvalidInput(
+                "Ask 模式父会话无权创建 Auto 模式子会话".into(),
+            ));
+        }
         let children = self.list_child_sessions(&params.parent_id, false).await?;
-        let running_count = children
+        let mut active_ids: HashSet<String> = children
             .iter()
             .filter(|child| is_busy(child.status))
-            .count();
-        if running_count >= Self::MAX_RUNNING_CHILDREN {
+            .map(|child| child.id.clone())
+            .collect();
+        if let Some(reserved) =
+            crate::util::lock_unpoisoned(&self.dispatch_slots).get(&params.parent_id)
+        {
+            active_ids.extend(reserved.iter().cloned());
+        }
+        if active_ids.len() >= Self::MAX_RUNNING_CHILDREN {
             return Err(SessionError::InvalidInput(format!(
                 "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
                 Self::MAX_RUNNING_CHILDREN
@@ -179,7 +191,7 @@ impl SessionManager {
         let now = now_ms();
         let session = Session {
             id: params.id,
-            title: params.title.trim().to_owned(),
+            title,
             provider: params.provider,
             model: params.model,
             effort: params.effort,
@@ -225,12 +237,15 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
+            if state.gate == QueueGate::Held {
+                // 搁置态下无论 Idle/Error/Running 都严禁绕过闸门抢跑，避免乱序饿死 system_queue 或击穿用户暂停队列。
+                return Err(SessionError::Busy);
+            }
             if is_busy(state.session.status) {
-                if state.gate == QueueGate::Held
-                    || (state.gate == QueueGate::Open
-                        && state.current_turn.as_ref().is_some_and(|t| t.interrupting))
+                if state.gate == QueueGate::Open
+                    && state.current_turn.as_ref().is_some_and(|t| t.interrupting)
                 {
-                    // 搁置态或空队列打断收尾窗口都不会在回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
+                    // 空队列打断收尾窗口都不会在回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
                     return Err(SessionError::Busy);
                 }
                 if state.system_queue.len() >= MAX_SYSTEM_QUEUE

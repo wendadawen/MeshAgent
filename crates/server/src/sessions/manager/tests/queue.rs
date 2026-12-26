@@ -148,13 +148,12 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
     assert_eq!(*h.log.lock().await, ["block"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 打断空闲后又到达新的独立定时器/命令提醒：直接执行本条，但不顺带解闸旧的搁置队列。
-    assert!(
-        !m.send_system_message(&sid, "timer-after-stop".into())
-            .await?
-    );
-    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
-    assert_eq!(*h.log.lock().await, ["block", "timer-after-stop"]);
+    // 搁置态下新到达的系统提醒必须返回 Busy，绝不绕过 QueueGate::Held 乱序抢跑或击穿用户暂停队列。
+    assert!(matches!(
+        m.send_system_message(&sid, "timer-after-stop".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
+    assert_eq!(*h.log.lock().await, ["block"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
     // 用户手动立即发送被搁置的排队消息后解闸：先以普通对话轮次执行，再顺序补跑此前搁置的系统提醒。
@@ -163,9 +162,18 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
         collect_turns(&mut rx, false, 2).await?,
         [TurnKind::Chat, TurnKind::System]
     );
+    assert_eq!(*h.log.lock().await, ["block", "user-held", "timer-queued"]);
+    assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
+
+    // 解闸空闲后再次到达的新系统提醒正常执行。
+    assert!(
+        !m.send_system_message(&sid, "timer-after-stop".into())
+            .await?
+    );
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(
         *h.log.lock().await,
-        ["block", "timer-after-stop", "user-held", "timer-queued"]
+        ["block", "user-held", "timer-queued", "timer-after-stop"]
     );
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
     Ok(())
@@ -184,36 +192,27 @@ async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of
     m.interrupt_session(&sid).await?;
     assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
 
-    // 2. 空闲态下新到的健康系统唤醒直接开跑，运行期间旧队列仍处于 Held。
-    assert!(!m.send_system_message(&sid, "block".into()).await?);
-    wait_event(&mut rx, |ev| matches!(ev, Event::ApprovalRequested { .. })).await?;
-
-    // 3. 该健康系统回合运行期间再到达新唤醒 W3：必须显式返回 Busy，绝不吞入 Held 队列假报 Ok(true)。
+    // 2. 空闲搁置态到达的新唤醒 W3 必须显式返回 Busy，防止绕过 QueueGate::Held 乱序抢跑。
     assert!(matches!(
         m.send_system_message(&sid, "wake-w3".into()).await,
         Err(crate::sessions::SessionError::Busy)
     ));
-
-    // 4. 当前健康系统回合正常结束后，空闲态重试 W3 立即可执行，同时旧队列仍保持 Held。
-    m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
-        .await?;
-    wait_event(&mut rx, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-    assert!(!m.send_system_message(&sid, "wake-w3".into()).await?);
-    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 5. 用户显式提升后，旧队列与旧系统提醒按序完成。
+    // 3. 用户显式提升后，旧队列与旧系统提醒按序完成并解除搁置。
     m.promote_queued_message(&sid, &held_id).await?;
     assert_eq!(
         collect_turns(&mut rx, false, 2).await?,
         [TurnKind::Chat, TurnKind::System]
     );
+    assert_eq!(*h.log.lock().await, ["block", "user-held", "timer-queued"]);
+
+    // 4. 解闸空闲后重试 W3 立即可执行。
+    assert!(!m.send_system_message(&sid, "wake-w3".into()).await?);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(
         *h.log.lock().await,
-        ["block", "block", "wake-w3", "user-held", "timer-queued"]
+        ["block", "user-held", "timer-queued", "wake-w3"]
     );
     Ok(())
 }
