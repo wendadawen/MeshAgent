@@ -1,10 +1,7 @@
 //! SQLite 显式行解码（声明式 `sqlite_row!` 宏统一生成结构体、`FromRow` 与 `*_COLS`，零过程宏依赖）。
 
-use mesh_protocol::LinkInfo;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, Row};
-
-use crate::storage::StoredLink;
 
 macro_rules! sqlite_row {
     ($cols_const:ident, $name:ident { $first:ident : $first_ty:ty $(, $field:ident : $ty:ty)* $(,)? }) => {
@@ -74,47 +71,7 @@ sqlite_row!(COLLAB_TURN_COLS, CollabTurnRow {
 });
 
 // 含凭证哈希的完整 Link 列（仅鉴权查询使用）。
-sqlite_row!(
-    LINK_COLS,
-    LinkRow {
-        id: String,
-        name: String,
-        token_hash: String,
-        paired_at: i64,
-        last_seen_at: i64,
-    }
-);
-
-impl From<LinkRow> for StoredLink {
-    fn from(row: LinkRow) -> Self {
-        Self {
-            info: LinkInfo {
-                id: row.id,
-                name: row.name,
-                last_seen_at: row.last_seen_at,
-            },
-            token_hash: row.token_hash,
-            paired_at: row.paired_at,
-        }
-    }
-}
+pub(super) const LINK_COLS: &str = "id, name, token_hash, paired_at, last_seen_at";
 
 // 对外展示用的 Link 列，不投影 `token_hash`。
-sqlite_row!(
-    LINK_INFO_COLS,
-    LinkInfoRow {
-        id: String,
-        name: String,
-        last_seen_at: i64,
-    }
-);
-
-impl From<LinkInfoRow> for LinkInfo {
-    fn from(row: LinkInfoRow) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            last_seen_at: row.last_seen_at,
-        }
-    }
-}
+pub(super) const LINK_INFO_COLS: &str = "id, name, last_seen_at";

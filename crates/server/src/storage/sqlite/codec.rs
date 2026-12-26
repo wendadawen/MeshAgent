@@ -7,8 +7,8 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Executor, FromRow, Row, Sqlite, SqlitePool};
 
 pub(super) use super::rows::{
-    COLLAB_TURN_COLS, CollabTurnRow, EVENT_COLS, EventRow, LINK_COLS, LINK_INFO_COLS, LinkInfoRow,
-    LinkRow, SESSION_COLS, SessionRow,
+    COLLAB_TURN_COLS, CollabTurnRow, EVENT_COLS, EventRow, LINK_COLS, LINK_INFO_COLS, SESSION_COLS,
+    SessionRow,
 };
 #[cfg(test)]
 pub(super) use super::schema::{SCHEMA, SCHEMA_VERSION, init_schema_with};

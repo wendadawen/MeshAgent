@@ -4,7 +4,7 @@ use mesh_protocol::{ExternalMcpServer, LinkInfo};
 use sqlx::Row;
 
 use super::SqliteStore;
-use super::codec::{LINK_COLS, LINK_INFO_COLS, LinkRow, codec_err, query_err};
+use super::codec::{LINK_COLS, LINK_INFO_COLS, codec_err, is_unique_violation, query_err};
 use crate::storage::{StoreError, StoredLink};
 
 impl SqliteStore {
@@ -20,18 +20,40 @@ impl SqliteStore {
         .bind(link.info.last_seen_at)
         .execute(&self.pool)
         .await
-        .map_err(query_err)?;
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                StoreError::Conflict(format!("Link ID 或凭证哈希已存在: {err}"))
+            } else {
+                query_err(err)
+            }
+        })?;
         Ok(())
     }
 
     pub async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
         let sql = format!("SELECT {LINK_INFO_COLS} FROM links WHERE id = ?");
-        let row: Option<super::codec::LinkInfoRow> = sqlx::query_as(&sql)
+        let Some(row) = sqlx::query(&sql)
             .bind(link_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(query_err)?;
-        Ok(row.map(LinkInfo::from))
+            .map_err(query_err)?
+        else {
+            return Ok(None);
+        };
+        let decoded = (|| {
+            Ok::<_, sqlx::Error>(LinkInfo {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                last_seen_at: row.try_get("last_seen_at")?,
+            })
+        })();
+        match decoded {
+            Ok(info) => Ok(Some(info)),
+            Err(err) => {
+                tracing::warn!(link_id, "跳过列类型损坏的 Link 记录：{err}");
+                Ok(None)
+            }
+        }
     }
 
     pub async fn find_link_by_token_hash(
@@ -39,12 +61,32 @@ impl SqliteStore {
         token_hash: &str,
     ) -> Result<Option<StoredLink>, StoreError> {
         let sql = format!("SELECT {LINK_COLS} FROM links WHERE token_hash = ?");
-        let row: Option<LinkRow> = sqlx::query_as(&sql)
+        let Some(row) = sqlx::query(&sql)
             .bind(token_hash)
             .fetch_optional(&self.pool)
             .await
-            .map_err(query_err)?;
-        Ok(row.map(StoredLink::from))
+            .map_err(query_err)?
+        else {
+            return Ok(None);
+        };
+        let decoded = (|| {
+            Ok::<_, sqlx::Error>(StoredLink {
+                info: LinkInfo {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                },
+                token_hash: row.try_get("token_hash")?,
+                paired_at: row.try_get("paired_at")?,
+            })
+        })();
+        match decoded {
+            Ok(link) => Ok(Some(link)),
+            Err(err) => {
+                tracing::warn!("跳过列类型损坏的 Link 鉴权记录：{err}");
+                Ok(None)
+            }
+        }
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
@@ -163,17 +205,19 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-        // 驱动与提示词匹配均大小写不敏感，禁止同时落盘仅大小写不同的重名 MCP（BUG-921）。
-        let conflict: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM external_mcps WHERE LOWER(name) = LOWER(?) AND name != ? LIMIT 1",
-        )
-        .bind(&mcp.name)
-        .bind(&mcp.name)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        if let Some(existing) = conflict {
-            return Err(StoreError::Query(format!(
+        // 驱动与提示词匹配均大小写不敏感，使用 Rust Unicode 小写折叠禁止仅大小写不同的非 ASCII 重名 MCP（V50-060）。
+        let target_lower = mcp.name.to_lowercase();
+        let existing_names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM external_mcps WHERE name != ?")
+                .bind(&mcp.name)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(query_err)?;
+        if let Some(existing) = existing_names
+            .into_iter()
+            .find(|name| name.to_lowercase() == target_lower)
+        {
+            return Err(StoreError::Conflict(format!(
                 "外部 MCP 名称 {} 与已有项 {} 仅大小写不同，存在冲突",
                 mcp.name, existing
             )));

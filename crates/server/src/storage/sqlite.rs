@@ -29,6 +29,8 @@ mod recovery;
 mod rows;
 mod schema;
 mod search;
+mod search_backfill;
+mod search_tokens;
 mod search_worker;
 
 use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
@@ -415,6 +417,8 @@ mod recovery_tests;
 mod schema_hardening_tests;
 #[cfg(test)]
 mod schema_tests;
+#[cfg(test)]
+mod search_hardening_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
