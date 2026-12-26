@@ -150,7 +150,11 @@ async fn hub_control_endpoint_end_to_end_disconnects_empty_continuation_flood() 
         .await
         .expect("101 timeout")
         .expect("read ok");
-    assert!(std::str::from_utf8(&resp[..n]).unwrap_or("").contains("101"));
+    assert!(
+        std::str::from_utf8(&resp[..n])
+            .unwrap_or("")
+            .contains("101")
+    );
 
     // 发送首片 + 32 片 0 字节 Continuation（远低于 16 KiB），服务端必须主动断开连接。
     let mut flood = masked_frame(false, 0x01, &[]);
@@ -235,7 +239,10 @@ async fn data_gate_with_real_ws_client_releases_all_permits_on_drop() {
     let mut server_ws = WebSocketStream::from_raw_socket(gated, Role::Server, None).await;
     let mut client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
     let msg = vec![0x33u8; 4096];
-    client_ws.send(Message::binary(msg.clone())).await.expect("send");
+    client_ws
+        .send(Message::binary(msg.clone()))
+        .await
+        .expect("send");
     let got = timeout(Duration::from_secs(1), server_ws.next())
         .await
         .expect("recv")

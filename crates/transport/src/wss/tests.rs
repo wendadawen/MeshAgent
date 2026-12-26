@@ -166,7 +166,10 @@ fn sanitize_redact_and_query_filter_cover_nested_at_secret_numeric_pass_and_doub
         "real-hub",
         true,
     );
-    assert_eq!(normalized, "wss://relay.example.com/hub?node_id=real-hub&ok=1");
+    assert_eq!(
+        normalized,
+        "wss://relay.example.com/hub?node_id=real-hub&ok=1"
+    );
 }
 
 #[test]

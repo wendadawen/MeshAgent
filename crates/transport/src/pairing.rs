@@ -147,7 +147,9 @@ impl PairingPayload {
             ));
         }
         if payload.expires_at <= 0 || payload.expires_at <= current_unix_secs()? {
-            return Err(PairingError::InvalidJson("配对码已过期或过期时间无效".into()));
+            return Err(PairingError::InvalidJson(
+                "配对码已过期或过期时间无效".into(),
+            ));
         }
         if let Some(ref url) = payload.relay_url {
             validate_relay_url(url)

@@ -483,7 +483,11 @@ async fn hub_and_bridge_reject_browser_origin_even_in_anonymous_mode() {
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(serve(listener, RelayConfig::default()));
 
-    for path in ["/hub?node_id=cswsh", "/bridge?conn_id=cswsh", "/link?node_id=cswsh"] {
+    for path in [
+        "/hub?node_id=cswsh",
+        "/bridge?conn_id=cswsh",
+        "/link?node_id=cswsh",
+    ] {
         let mut s = TcpStream::connect(addr).await.expect("connect");
         s.write_all(
             format!(

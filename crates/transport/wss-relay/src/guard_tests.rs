@@ -315,12 +315,7 @@ fn xff_trailing_nbsp_header_or_suffix_falls_back_to_peer_ip() {
         ("x-forwarded-for", b"\xc2\xa0"),
     ]);
     assert_eq!(
-        resolve_client_ip(
-            loopback,
-            &nbsp_hdr,
-            &[proxy],
-            ClientIpHeader::XForwardedFor
-        ),
+        resolve_client_ip(loopback, &nbsp_hdr, &[proxy], ClientIpHeader::XForwardedFor),
         loopback
     );
 

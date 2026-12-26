@@ -13,8 +13,7 @@ fn filter_dial_addresses_blocks_non_loopback_and_accepts_mapped_ipv4_loopback() 
     let public = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 8080));
     let v4_lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
     let v6_lo = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
-    let mapped_lo =
-        SocketAddr::from(("::ffff:127.0.0.1".parse::<Ipv6Addr>().expect("v6"), 8080));
+    let mapped_lo = SocketAddr::from(("::ffff:127.0.0.1".parse::<Ipv6Addr>().expect("v6"), 8080));
 
     let kept = filter_dial_addresses([public, mapped_lo, v4_lo, v6_lo], true)
         .expect("应仅保留回环及 IPv4-mapped 回环候选");

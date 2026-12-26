@@ -93,7 +93,11 @@ async fn main() {
             return;
         }
         Ok(CliAction::Version) => {
-            println!("{} {}", env!("CARGO_PKG_NAME"), env!("MESHAGENT_BUILD_VERSION"));
+            println!(
+                "{} {}",
+                env!("CARGO_PKG_NAME"),
+                env!("MESHAGENT_BUILD_VERSION")
+            );
             return;
         }
         Err(msg) => {

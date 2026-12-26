@@ -187,11 +187,7 @@ impl<S> FrameGate<S> {
         self
     }
 
-    fn pull_bytes(
-        &mut self,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<usize>>
+    fn pull_bytes(&mut self, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<usize>>
     where
         S: AsyncRead + Unpin,
     {

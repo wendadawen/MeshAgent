@@ -444,8 +444,13 @@ async fn noise_responder_rejects_unexpected_plaintext_junk_payload_in_msg1() {
         .expect("initiator");
     let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
     let junk = vec![0x41u8; 992];
-    let n1 = initiator.write_message(&junk, &mut buf).expect("write msg1");
-    client_raw.send(buf[..n1].to_vec()).await.expect("send msg1");
+    let n1 = initiator
+        .write_message(&junk, &mut buf)
+        .expect("write msg1");
+    client_raw
+        .send(buf[..n1].to_vec())
+        .await
+        .expect("send msg1");
 
     let err = match handshake_responder(server_raw, &hub_kp).await {
         Ok(_) => panic!("必须拒绝携带 992 字节未预期载荷的 msg1"),

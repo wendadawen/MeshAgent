@@ -51,10 +51,7 @@ pub(super) fn validate_node_id(node_id: &str) -> Result<(), TransportError> {
 /// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
 /// 拒绝首尾空白/控制字符、非法 UTF-8 百分比编码及任何重复 `token` 参数中的 CRLF。
 pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
-    if raw.is_empty()
-        || raw.bytes().any(|b| b.is_ascii_control())
-        || raw.trim() != raw
-    {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) || raw.trim() != raw {
         return Err(TransportError::Connect(
             "中继地址不允许包含首尾空白或控制字符".into(),
         ));
@@ -135,7 +132,9 @@ fn percent_decode_iter_strict(raw: &str) -> Result<String, TransportError> {
         }
         cur = next;
     }
-    Err(TransportError::Connect("中继地址查询参数编码嵌套过深".into()))
+    Err(TransportError::Connect(
+        "中继地址查询参数编码嵌套过深".into(),
+    ))
 }
 
 fn has_control_after_iter_decode(raw: &str) -> bool {

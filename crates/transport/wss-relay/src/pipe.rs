@@ -19,16 +19,16 @@ use tracing::{debug, warn};
 use crate::frame_gate::{FrameGate, FrameQuotaHandle};
 use crate::guard::PrefixedStream;
 pub(crate) use crate::quota::InflightQuota;
+pub(crate) use probe::BridgeTiming;
 use probe::on_ping_tick;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::Bytes;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use probe::{
     Incoming, NotifyGuard, PauseGuard, PendingFrame, PumpContext, QuotaWait,
     acquire_quota_with_ping, classify_incoming, is_graceful_read_end, is_multi_fragment, wait_stop,
 };
-pub(crate) use probe::BridgeTiming;
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::Bytes;
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 
 const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 

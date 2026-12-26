@@ -365,7 +365,15 @@ async fn wait_for_bridge(
     conn_id: &str,
     mut rx: oneshot::Receiver<BridgeWaiterPayload>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(WsStream, FrameQuotaHandle, OwnedSemaphorePermit, Vec<Message>), String> {
+) -> Result<
+    (
+        WsStream,
+        FrameQuotaHandle,
+        OwnedSemaphorePermit,
+        Vec<Message>,
+    ),
+    String,
+> {
     let deadline = Instant::now() + BRIDGE_TIMEOUT;
     let mut early = Vec::new();
     loop {
