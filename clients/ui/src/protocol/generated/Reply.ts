@@ -50,7 +50,7 @@ queue_held?: boolean, pending_approvals: Array<ApprovalRequest>, pending_questio
  */
 stats?: SessionStats, 
 /**
- * 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
+ * 顶层会话的协作子会话及轮次状态快照（仅顶层最新页有效；空数组也显式下发，以便客户端清空旧协作缓存与脏标记）。
  */
 collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "queued_message", message: QueuedMessage, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, 
 /**

@@ -90,8 +90,8 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         stats: Option<SessionStats>,
-        /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页有效；空数组也显式下发，以便客户端清空旧协作缓存与脏标记）。
+        #[serde(default)]
         #[cfg_attr(test, ts(as = "Option<Vec<CollabChild>>", optional))]
         collab: Vec<CollabChild>,
     },

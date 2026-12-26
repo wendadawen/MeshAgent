@@ -494,3 +494,56 @@ fn web_cdp_commands_redact_urls_in_debug_while_preserving_wire() -> Result<(), s
     }
     Ok(())
 }
+
+#[test]
+fn session_detail_always_serializes_empty_collab_array() -> Result<(), serde_json::Error> {
+    use crate::{PermissionMode, Session, SessionStatus};
+
+    let session = Session {
+        id: "s-parent".into(),
+        title: "父会话".into(),
+        provider: ProviderKind::Mock,
+        model: "mock-1".into(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+        agent_models: BTreeMap::new(),
+        cwd: None,
+        permission: PermissionMode::Auto,
+        status: SessionStatus::Idle,
+        external_id: None,
+        parent_id: None,
+        archived: false,
+        unread: false,
+        pinned_at: None,
+        context_used: None,
+        context_limit: 0,
+        auto_compact_threshold: None,
+        process_alive: false,
+        pending_summary: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let reply = Reply::SessionDetail {
+        session: Box::new(session),
+        events: Vec::new(),
+        has_more: false,
+        queue: Vec::new(),
+        queue_held: false,
+        pending_approvals: Vec::new(),
+        pending_questions: Vec::new(),
+        stats: None,
+        collab: Vec::new(),
+    };
+    let mut value = serde_json::to_value(&reply)?;
+    assert_eq!(value.get("collab"), Some(&json!([])));
+    assert_eq!(serde_json::from_value::<Reply>(value.clone())?, reply);
+
+    // 兼容旧端省略 collab 字段时反序列化仍默认为空数组。
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("collab");
+    }
+    assert_eq!(serde_json::from_value::<Reply>(value)?, reply);
+    Ok(())
+}
