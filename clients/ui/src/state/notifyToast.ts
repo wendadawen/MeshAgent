@@ -5,6 +5,7 @@
 import type { NotifyTarget } from "../bridge/interface";
 import type { EventEnvelope } from "../protocol";
 import { cleanId } from "../lib/format";
+import { onSessionsDropped } from "./sessionIndex";
 import { dismissToast, toast, useMesh } from "./store";
 import type { Alert } from "./types";
 
@@ -153,6 +154,10 @@ export function dismissNotifyToastsForSession(hubId: string | null, sessionId: s
     if (entry.hubId === cleanHub && entry.sessionId === cleanSid) removeEntry(key);
   }
 }
+
+onSessionsDropped((hubId, droppedIds) => {
+  for (const sid of droppedIds) dismissNotifyToastsForSession(hubId, sid);
+});
 
 /** 审批或提问已解决时精准撤回对应 requestId 的应用内通知 Toast。 */
 function dismissNotifyToastForRequest(

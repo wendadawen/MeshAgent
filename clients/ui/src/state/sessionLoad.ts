@@ -5,7 +5,7 @@ import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
-import { consumePendingSend, hasPendingSends } from "./pendingSends";
+import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { expectReply } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
@@ -63,19 +63,28 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   if (!s0.timelines[sessionId] && targetSess?.status !== "waiting_approval") {
     // 切换至尚未加载的会话时异步水合离线快照，绑定 (hubId, sessionId) 水合代际防过期回包覆写。
     const hydrationToken = captureHydrationGen(targetHubId, sessionId);
-    void readTimelineCache(targetHubId, sessionId).then((snap) => {
-      if (
-        !snap ||
-        !isHubEpoch(epoch) ||
-        !isHydrationCurrent(targetHubId, sessionId, hydrationToken)
-      )
-        return;
-      useMesh.setState((s) => {
-        if (s.hubId !== targetHubId || s.timelines[sessionId]) return s;
-        if (s.sessions.find((x) => x.id === sessionId)?.status === "waiting_approval") return s;
-        return { timelines: { ...s.timelines, [sessionId]: snap.timeline } };
-      });
-    });
+    void readTimelineCache(targetHubId, sessionId)
+      .then((snap) => {
+        if (
+          !snap ||
+          !isHubEpoch(epoch) ||
+          !isHydrationCurrent(targetHubId, sessionId, hydrationToken)
+        )
+          return;
+        useMesh.setState((s) => {
+          if (s.hubId !== targetHubId || s.timelines[sessionId]) return s;
+          if (
+            existedAtStart &&
+            s.sessions.length > 0 &&
+            !s.sessions.some((x) => x.id === sessionId)
+          ) {
+            return s;
+          }
+          if (s.sessions.find((x) => x.id === sessionId)?.status === "waiting_approval") return s;
+          return { timelines: { ...s.timelines, [sessionId]: snap.timeline } };
+        });
+      })
+      .catch(() => undefined);
   }
   if (s0.connection.state !== "connected") return;
   const buffer: LoadingBuffer = { events: [], stale: false };
@@ -140,6 +149,9 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         } else {
           setSessionLoadError(sessionId, "会话状态已变更，请重试加载");
         }
+      } else if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
+        // 目标会话在加载在途期间被删除：不回填孤儿时间线/协作快照或触发落盘。
+        clearSessionLoadError(sessionId);
       } else {
         // 加载期间的实时 session_updated / context_updated / queue_updated 已由 store.ts::ingest 写入，
         // 仅在不存在更新事件时用 detail 快照补齐，避免重复维护两套合并逻辑产生分叉。
@@ -163,7 +175,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         const timeline: Timeline = {
           ...folded,
           loaded: true,
-          hasMore: detail.has_more,
+          hasMore: detail.has_more && detail.events.length > 0 && folded.firstSeq !== null,
           loadingMore: false,
           loadEarlierFailed: false,
         };
@@ -237,11 +249,21 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             ...next,
           };
         });
-        // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡。
+        // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡；
+        // 冷加载（prevLastSeq=0）时携带 imageDigest 并仅匹配不早于会话最新时间的消息，避免历史同文消息误删新发气泡。
         if (hasPendingSends(sessionId)) {
+          const coldCutoff = detail.session.updated_at;
           for (const env of detail.events) {
-            if (env.event.type === "user_message" && env.seq > prevLastSeq) {
-              consumePendingSend(sessionId, env.event.text, env.event.images?.length ?? 0);
+            if (env.event.type !== "user_message") continue;
+            if (prevLastSeq > 0 ? env.seq > prevLastSeq : env.ts >= coldCutoff) {
+              const images = env.event.images ?? [];
+              consumePendingSend(
+                sessionId,
+                env.event.text,
+                images.length,
+                undefined,
+                computePendingImageDigest(images),
+              );
             }
           }
         }

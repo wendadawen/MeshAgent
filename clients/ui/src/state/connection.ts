@@ -55,9 +55,9 @@ import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
-import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
+import { clearReviewAnnotations, clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import * as rpc from "./rpc";
-import { clearSessionMergeState } from "./sessionIndex";
+import { clearSessionMergeState, onSessionsDropped } from "./sessionIndex";
 import { ingest, loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
 import { invalidateAllHydrations } from "./timelineCache";
 import { isStatusBusy } from "./types";
@@ -236,6 +236,13 @@ export function startConnection(b: ClientBridge): () => void {
   const offActiveSession = bindActiveSessionSync(b);
   const offHubFocus = bindHubFocusSync(b, () => drain("flush"));
   const offNotifyToast = bindNotifyToastCleanup(b);
+  const offDroppedCleanup = onSessionsDropped((droppedHubId, droppedIds) => {
+    for (const sid of droppedIds) clearReviewAnnotations(sid, droppedHubId);
+    const curActive = useMesh.getState().activeId;
+    if ((!curActive || droppedIds.includes(curActive)) && usePrefs.getState().panelMaximized) {
+      usePrefs.getState().set({ panelMaximized: false });
+    }
+  });
   const offResume = b.onHostResume(() => {
     if (!rpc.isGeneration(gen)) return;
     offHubFocus.onHostResume();
@@ -267,6 +274,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (activeStop === stop) activeStop = null;
     stopUpdater(b);
     offNotifyToast();
+    offDroppedCleanup();
     offHubFocus();
     offActiveSession();
     offTheme();

@@ -16,6 +16,7 @@ import { applyQueueHeldUpdates, isFreshQueueSeq, isQueueHeld, recordQueueSeq } f
 import {
   applyContextWatermark,
   buildAlertTarget,
+  emitSessionsDropped,
   mergeRestoredSessions,
   reconcileRestoredTimelines,
   recordLocalSessionCreated,
@@ -111,10 +112,13 @@ export function runRestoreSessionList(
   listToken?: number,
 ) {
   const invalidatedIds = new Set<string>();
+  let droppedList: string[] = [];
   const currentHubId = store.getState().hubId;
   store.setState((s) => {
     const { sessions, droppedIds } = mergeRestoredSessions(s.sessions, list, listToken);
-    const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
+    droppedList = droppedIds;
+    const droppedSet = new Set(droppedIds);
+    const keepActive = Boolean(s.activeId && sessions.some((x) => x.id === s.activeId));
     const {
       timelines,
       collabDirty,
@@ -133,8 +137,18 @@ export function runRestoreSessionList(
       s.queues,
       s.runStartedAt,
     );
+    let drafts = s.drafts;
+    let panels = s.panels;
     for (const id of droppedIds) {
       dispatchedChildrenByParent.delete(id);
+      if (id in drafts) {
+        if (drafts === s.drafts) drafts = { ...drafts };
+        delete drafts[id];
+      }
+      if (id in panels) {
+        if (panels === s.panels) panels = { ...panels };
+        delete panels[id];
+      }
     }
     for (const id of [...droppedIds, ...contradictedIds]) {
       clearPendingTimeline(id);
@@ -142,6 +156,9 @@ export function runRestoreSessionList(
       const pending = loadingBuffers.get(id);
       if (pending) pending.stale = true;
     }
+    const clearFileReq = Boolean(s.fileOpenRequest && droppedSet.has(s.fileOpenRequest.sessionId));
+    const clearGitReq = Boolean(s.gitCommitRequest && droppedSet.has(s.gitCommitRequest.sessionId));
+    const clearComposer = Boolean(s.composerInsert && droppedSet.has(s.composerInsert.sessionId));
     return {
       sessions,
       timelines,
@@ -150,16 +167,23 @@ export function runRestoreSessionList(
       collabTurnEvents,
       queues,
       runStartedAt,
+      drafts,
+      panels,
+      ...(clearFileReq ? { fileOpenRequest: null } : {}),
+      ...(clearGitReq ? { gitCommitRequest: null } : {}),
+      ...(clearComposer ? { composerInsert: null } : {}),
       sessionLoadErrors: {},
       sessionLoadGen: s.sessionLoadGen + 1,
       pendingVersion: s.pendingVersion + 1,
-      activeId:
-        keepActive || s.newChat
-          ? s.activeId
+      activeId: keepActive
+        ? s.activeId
+        : s.newChat
+          ? null
           : (sessions.find((x) => !x.archived && !x.parent_id)?.id ?? null),
     };
   });
   for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
+  emitSessionsDropped(currentHubId, droppedList);
   const next = store.getState();
   if (next.hubId && next.sessions.length > 0) {
     scheduleShellCacheWrite(next.hubId, next.sessions, next.activeId);

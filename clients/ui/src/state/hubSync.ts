@@ -33,9 +33,9 @@ const appliedReadSync = {
 type SyncScope = keyof typeof appliedSync;
 export const nextSyncSeq = () => (syncSeq += 1);
 
-/** 写操作或失效屏障序号认领：同时受已应用写屏障与更新读快照限制，避免慢写覆盖更新的已应用读快照。 */
+/** 写操作或失效屏障序号认领：仅受更高写入/屏障序号限制，避免并发旧读先返回丢弃已提交写回包（详见 tests/bridgeAndRestStateFixes.test.ts BUG-562/984）。 */
 export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
-  if (seq < Math.max(appliedSync[scope], appliedReadSync[scope])) return false;
+  if (seq < appliedSync[scope]) return false;
   appliedSync[scope] = seq;
   return true;
 }

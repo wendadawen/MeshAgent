@@ -310,9 +310,10 @@ async function sendMessageWithKey(
       if (isHubEpoch(epoch)) reportError(err);
       return { ok: false, uncertain };
     } finally {
-      if (showOptimistic && isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) {
-        if (keepUntilEvent) schedulePendingSendCleanup(sessionId, idempotencyKey);
-        else removePendingSend(sessionId, idempotencyKey);
+      // 同 Hub 重连递增 epoch 不清空 pendingSends，故仅校验 hubId 仍为目标主机并兜底排程清理防气泡永久卡死。
+      if (showOptimistic && useMesh.getState().hubId === targetHubId) {
+        if (isHubEpoch(epoch) && !keepUntilEvent) removePendingSend(sessionId, idempotencyKey);
+        else schedulePendingSendCleanup(sessionId, idempotencyKey);
       }
     }
   });
@@ -328,7 +329,7 @@ export async function send(
   return (await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot)).ok;
 }
 
-const inFlightQueueOps = new Set<string>();
+export const inFlightQueueOps = new Set<string>();
 
 /** 立即发送一条排队消息：原子从队列移除并作为插话/立即发送，防连点重复提交。 */
 export function sendQueuedNow(sessionId: string, item: QueuedMessage) {

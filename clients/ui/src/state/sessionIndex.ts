@@ -11,7 +11,13 @@ const TOAST_MAX = 3;
 export function appendCappedToast(list: Toast[], item: Toast): Toast[] {
   const next = [...list, item];
   while (next.length > TOAST_MAX) {
-    const dropIdx = next.slice(0, -1).findIndex((entry) => !entry.action);
+    const candidates = next.slice(0, -1);
+    let dropIdx = candidates.findIndex(
+      (entry) => !entry.action && !entry.detail && entry.tone !== "error",
+    );
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.action && !entry.detail);
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.action);
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.detail);
     next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
   }
   return next;
@@ -37,13 +43,20 @@ export function buildAlertTarget(
   };
 }
 
-/** 未实测的水位事件不覆盖已用量，且只在上限为正时更新上限，避免闪成 0/0。 */
+/** 未实测的水位事件不覆盖已用量，且仅在上限有效（正数/有限）时更新上限，避免闪成 0/0 或 undefined。 */
 export function applyContextWatermark(
   session: Session,
-  ev: { used: number; limit: number; measured?: boolean },
+  ev: { used?: number; limit?: number; measured?: boolean },
 ): Session {
-  const used = ev.measured === false ? session.context_used : ev.used;
-  const limit = ev.measured === false && ev.limit <= 0 ? session.context_limit : ev.limit;
+  const used =
+    ev.measured === false || typeof ev.used !== "number" || !Number.isFinite(ev.used)
+      ? session.context_used
+      : ev.used;
+  const hasValidLimit =
+    typeof ev.limit === "number" &&
+    Number.isFinite(ev.limit) &&
+    (ev.measured !== false || ev.limit > 0);
+  const limit = hasValidLimit ? ev.limit! : session.context_limit;
   if (used === session.context_used && limit === session.context_limit) return session;
   return { ...session, context_used: used, context_limit: limit };
 }
@@ -154,23 +167,29 @@ export class SessionBatch {
   upsert(incoming: Session) {
     const pos = this.added?.get(incoming.id) ?? sessionPositions(this.base).get(incoming.id);
     const old = pos === undefined ? undefined : this.list[pos];
-    if (old && (old.updated_at > incoming.updated_at || sameSession(old, incoming))) return false;
+    if (old && old.updated_at > incoming.updated_at) return false;
+    // mark_session_read 不改 updated_at；同时间戳快照不得把乐观消读的 unread: false 覆写回 true。
+    const effective =
+      old && old.updated_at === incoming.updated_at && !old.unread && incoming.unread
+        ? { ...incoming, unread: false }
+        : incoming;
+    if (old && sameSession(old, effective)) return false;
     if (this.list === this.base) this.list = this.base.slice();
     if (this.busyCounts) {
       if (old) this.count(old, -1);
-      this.count(incoming, 1);
+      this.count(effective, 1);
     }
-    if (!old || old.updated_at !== incoming.updated_at) this.ordered = false;
+    if (!old || old.updated_at !== effective.updated_at) this.ordered = false;
     if (pos === undefined) {
-      (this.added ??= new Map()).set(incoming.id, this.list.length);
-      this.list.push(incoming);
+      (this.added ??= new Map()).set(effective.id, this.list.length);
+      this.list.push(effective);
       return true;
     }
-    this.list[pos] = incoming;
+    this.list[pos] = effective;
     return false;
   }
   finish() {
-    if (!this.ordered) this.list.sort((a, b) => b.updated_at - a.updated_at);
+    if (!this.ordered) this.list.sort(compareSessions);
     else if (this.list !== this.base) positions.set(this.list, sessionPositions(this.base));
     return this.list;
   }
@@ -179,8 +198,28 @@ export class SessionBatch {
 let sessionMutationSeq = 0;
 const localCreatedSeq = new Map<string, number>();
 
+type DroppedSessionsListener = (hubId: string | null, droppedIds: readonly string[]) => void;
+const droppedListeners = new Set<DroppedSessionsListener>();
+
+/** 注册会话列表权威裁剪后的清理回调（解开 ingest 与 notifyToast/reviewAnnotations 之间的环依赖）。 */
+export function onSessionsDropped(listener: DroppedSessionsListener): () => void {
+  droppedListeners.add(listener);
+  return () => {
+    droppedListeners.delete(listener);
+  };
+}
+
+export function emitSessionsDropped(hubId: string | null, droppedIds: readonly string[]) {
+  if (droppedIds.length === 0) return;
+  for (const listener of [...droppedListeners]) listener(hubId, droppedIds);
+}
+
+function compareSessions(a: Session, b: Session): number {
+  return b.updated_at - a.updated_at || a.id.localeCompare(b.id);
+}
+
 function sortSessions(list: Session[]): Session[] {
-  return [...list].sort((a, b) => b.updated_at - a.updated_at);
+  return [...list].sort(compareSessions);
 }
 
 /** 捕获发起 `list_sessions` 时的本地变更序号，合并列表时保留请求发出后本地新建的会话。 */
@@ -206,33 +245,37 @@ export function upsertFreshSession(list: Session[], incoming: Session): Session[
   return sortSessions([incoming, ...list.filter((s) => s.id !== incoming.id)]);
 }
 
-/** 合并服务端会话列表与本地新鲜会话，返回排序后的列表与已消失需作废缓存的会话 ID。 */
+/** 合并服务端会话列表与本地新鲜会话（入参按 id 去重防重复行），返回排序后的列表与已消失需作废缓存的会话 ID。 */
 export function mergeRestoredSessions(
   localSessions: Session[],
   incomingList: Session[],
   listToken?: number,
 ): { sessions: Session[]; droppedIds: string[] } {
   const localById = new Map(localSessions.map((x) => [x.id, x]));
+  const mergedById = new Map<string, Session>();
   const incomingIds = new Set<string>();
-  const mergedList: Session[] = [];
   const droppedIds: string[] = [];
-  for (const incoming of incomingList) {
-    incomingIds.add(incoming.id);
-    const local = localById.get(incoming.id);
-    if (local && local.updated_at > incoming.updated_at) {
-      mergedList.push(local);
-    } else if (
-      local &&
-      local.updated_at === incoming.updated_at &&
-      !local.unread &&
-      incoming.unread
-    ) {
-      // mark_session_read 不改 updated_at；并发 list_sessions 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
-      mergedList.push({ ...incoming, unread: false });
-    } else {
-      mergedList.push(incoming);
+  if (Array.isArray(incomingList)) {
+    for (const incoming of incomingList) {
+      if (!incoming || typeof incoming.id !== "string" || !incoming.id) continue;
+      incomingIds.add(incoming.id);
+      const prev = mergedById.get(incoming.id) ?? localById.get(incoming.id);
+      if (prev && prev.updated_at > incoming.updated_at) {
+        mergedById.set(incoming.id, prev);
+      } else if (
+        prev &&
+        prev.updated_at === incoming.updated_at &&
+        !prev.unread &&
+        incoming.unread
+      ) {
+        // mark_session_read 不改 updated_at；并发 list_sessions 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
+        mergedById.set(incoming.id, { ...incoming, unread: false });
+      } else {
+        mergedById.set(incoming.id, incoming);
+      }
     }
   }
+  const mergedList = [...mergedById.values()];
   for (const local of localSessions) {
     if (incomingIds.has(local.id)) continue;
     const createdAtSeq = localCreatedSeq.get(local.id);
@@ -253,6 +296,21 @@ function omitIds<T>(record: Record<string, T>, ids: readonly string[]): Record<s
     if (!(id in next)) continue;
     if (next === record) next = { ...record };
     delete next[id];
+  }
+  return next;
+}
+
+function omitMissingIds<T>(
+  record: Record<string, T>,
+  liveIds: ReadonlySet<string>,
+  droppedIds: readonly string[],
+): Record<string, T> {
+  let next = omitIds(record, droppedIds);
+  for (const id of Object.keys(next)) {
+    if (!liveIds.has(id)) {
+      if (next === record) next = { ...next };
+      delete next[id];
+    }
   }
   return next;
 }
@@ -333,14 +391,15 @@ export function reconcileRestoredTimelines(
   runStartedAt: Record<string, number>;
   contradictedIds: string[];
 } {
+  const liveIds = new Set(nextSessions.map((s) => s.id));
   const timelines = { ...omitIds(prevTimelines, droppedIds) };
   const collabDirty = { ...omitIds(prevCollabDirty, droppedIds) };
   const { collabs, prunedChildIds } = pruneRestoredCollabs(prevCollabs, droppedIds, nextSessions);
   const droppedForTurns =
     prunedChildIds.length > 0 ? [...droppedIds, ...prunedChildIds] : droppedIds;
   const collabTurnEvents = omitCollabTurnEvents(prevCollabTurnEvents, droppedForTurns);
-  const queues = omitIds(prevQueues, droppedIds);
-  const runStartedAt = omitIds(prevRunStartedAt, droppedIds);
+  const queues = omitMissingIds(prevQueues, liveIds, droppedIds);
+  const runStartedAt = omitMissingIds(prevRunStartedAt, liveIds, droppedIds);
   const contradictedIds: string[] = [];
   for (const session of nextSessions) {
     const existing = timelines[session.id];
