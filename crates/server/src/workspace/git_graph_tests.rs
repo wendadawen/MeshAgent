@@ -263,3 +263,113 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn subdir_commit_detail_does_not_fall_back_to_root_same_name_file()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-sub-same", Some("main"));
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("same.txt"), "root v1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(sub.join("same.txt"), "sub v1\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "seed both same.txt");
+
+    // 仅修改根目录 same.txt，未修改 sub/same.txt。
+    std::fs::write(root.join("same.txt"), "root v2\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "edit root only");
+    let sha = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha = sha.trim();
+
+    let detail = load_git_commit_detail(&sub, Path::new(""), sha, Some("same.txt")).await?;
+    assert!(
+        detail.diff.is_empty(),
+        "未修改的 sub/same.txt 不得回退泄漏根 same.txt diff: {}",
+        detail.diff
+    );
+    // 安全非规范相对路径（./ 与 //）应归一化命中根文件 diff。
+    let normalized = load_git_commit_detail(root, Path::new(""), sha, Some("./same.txt")).await?;
+    assert!(normalized.diff.contains("+root v2"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
+-> Result<(), WorkspaceError> {
+    // 1) 空仓库（unborn HEAD）回退 symbolic-ref 返回当前分支名。
+    let empty = crate::workspace::test_support::TestDir::new("git-unborn");
+    git(empty.path(), &["init", "-b", "main"]);
+    let empty_graph = load_git_graph(empty.path(), Path::new(""), 10, None, None).await?;
+    assert_eq!(empty_graph.current_branch.as_deref(), Some("main"));
+
+    // 2) 非法 ref/revspec 与 refs/stash 必须被 validate_ref_name 拒绝。
+    for bad in [
+        "refs/stash",
+        "refs/stash/0",
+        "stash",
+        "HEAD^@",
+        "HEAD^!",
+        "HEAD^-",
+        "HEAD:seed.txt",
+        "main@{0}",
+    ] {
+        assert!(validate_ref_name(bad).is_err(), "必须拒绝非法引用: {bad}");
+    }
+
+    // 3) 含 \0 的 search 返回 InvalidPath 而非泄漏内部命令行。
+    let dir = init_git_repo("git-graph-hardening", Some("main"));
+    let root = dir.path();
+    assert!(matches!(
+        load_git_graph(root, Path::new(""), 10, None, Some("foo\0bar")).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+
+    // 4) 含逗号的分支名与标签名不被截断。
+    git(root, &["checkout", "-b", "feat,v1"]);
+    git(root, &["tag", "v1,rc1"]);
+    std::fs::write(root.join("comma.txt"), "ok\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "comma ref commit");
+    let graph = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let head = graph.commits.first().expect("应存在提交");
+    assert!(
+        head.refs.iter().any(|r| r == "feat,v1"),
+        "分支名 feat,v1 不应被逗号截断: {:?}",
+        head.refs
+    );
+
+    // 5) 默认全分支 SHA 搜索不得泄露私有 refs/stash 提交。
+    std::fs::write(root.join("comma.txt"), "stash secret\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "stash",
+            "push",
+            "-m",
+            "hidden_stash_sha_test",
+        ],
+    );
+    let stash_sha = run_git(root, &["rev-parse", "refs/stash"]).await?;
+    let stash_prefix = &stash_sha.trim()[..8];
+    let searched = load_git_graph(root, Path::new(""), 10, None, Some(stash_prefix)).await?;
+    assert!(
+        searched.commits.is_empty(),
+        "SHA 前缀搜索不得泄露私有 stash 提交: {:?}",
+        searched.commits
+    );
+
+    // 6) parse_status_files_z 将冲突态归一为单条 "C"。
+    let paths = crate::workspace::git_diff_filter::RepoPaths::new(root, Path::new(""));
+    let conflict = parse_status_files_z("UU a.txt\0AA b.txt\0DU c.txt\0UD d.txt\0", &paths);
+    assert_eq!(conflict.len(), 4);
+    assert!(conflict.iter().all(|f| f.status == "C" && !f.staged));
+    Ok(())
+}

@@ -95,10 +95,55 @@ pub(super) async fn repo_relative_prefix_async(
 }
 
 pub(super) fn parse_repo_root_output(stdout: &str) -> Option<PathBuf> {
-    let mut lines = stdout.lines();
-    let inside = lines.next().map(str::trim)?;
-    let root = lines.next()?.trim_end_matches('\r');
+    let (inside, rest) = stdout.split_once('\n')?;
+    let inside = inside.trim();
+    let no_lf = rest.strip_suffix('\n').unwrap_or(rest);
+    let root = no_lf.strip_suffix('\r').unwrap_or(no_lf);
     (inside == "true" && !root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// 校验工作区路径的最近 `.git` 指针文件是否已损坏或悬空（指向不存在的 `gitdir:` 目标）。
+/// 普通 `.git` 目录返回 `false`；损坏/悬空指针在 `resolve_repo_root` 与 `read_head_sha` 中静默降级为非仓库，
+/// 避免在 `collect_repo_driver_disables` 阶段触发退出码 128。
+fn has_broken_git_pointer(dir: &Path) -> bool {
+    let Some(ancestor) = dir
+        .ancestors()
+        .find(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    else {
+        return false;
+    };
+    let git_entry = ancestor.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&git_entry) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    if meta.file_type().is_symlink() {
+        return !std::fs::metadata(&git_entry).is_ok_and(|m| m.is_dir());
+    }
+    if !meta.is_file() {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(&git_entry) else {
+        return true;
+    };
+    let Some(target) = raw
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        ancestor.join(target_path)
+    };
+    !resolved.is_dir()
 }
 
 /// 沿祖先目录快检 `.git` 标记（兼容普通仓库、worktree 与 submodule），非 Git 目录免派生子进程。
@@ -107,14 +152,18 @@ fn has_git_marker(dir: &Path) -> bool {
         .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
 }
 
-/// 按指定超时探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。
+/// 按指定超时探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树或损坏 `.git` 指针返回 `Ok(None)`）。
 pub(super) async fn resolve_repo_root_with_timeout(
     dir: &Path,
     timeout: Duration,
 ) -> Result<Option<PathBuf>, WorkspaceError> {
     let path = dir.to_owned();
     let found = tokio::task::spawn_blocking(move || {
-        path.is_dir() && has_git_marker(&std::fs::canonicalize(&path).unwrap_or(path))
+        if !path.is_dir() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        has_git_marker(&canon) && !has_broken_git_pointer(&canon)
     })
     .await
     .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -138,7 +187,11 @@ pub(super) async fn resolve_repo_root_with_timeout(
 pub async fn read_head_sha(dir: &Path) -> Option<String> {
     let path = dir.to_owned();
     let found = tokio::task::spawn_blocking(move || {
-        path.is_dir() && has_git_marker(&std::fs::canonicalize(&path).unwrap_or(path))
+        if !path.is_dir() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        has_git_marker(&canon) && !has_broken_git_pointer(&canon)
     })
     .await
     .ok()?;
@@ -214,8 +267,10 @@ pub(super) async fn run_git_io(
             &out[..]
         };
         decode_nul_records(clean, args)
-    } else if args.contains(&"--show-toplevel") || args.first() == Some(&"branch") {
+    } else if args.contains(&"--show-toplevel") {
         String::from_utf8(out).map_err(|_| WorkspaceError::Git("Git 路径不是 UTF-8".into()))?
+    } else if args.first() == Some(&"branch") {
+        decode_utf8_lines(&out)
     } else {
         String::from_utf8_lossy(&out).into_owned()
     };
@@ -225,6 +280,33 @@ pub(super) async fn run_git_io(
         stdout,
         stderr: String::from_utf8_lossy(&err).into_owned(),
     })
+}
+
+/// 逐行解码 `git branch` 输出，跳过含非法 UTF-8 字节的单个分支记录，避免单条坏引用清零全部合法分支。
+fn decode_utf8_lines(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Ok(s) = std::str::from_utf8(line)
+            && !s.is_empty()
+        {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 精确判定 `--numstat -z` 首段是否为重命名/拷贝头（恰含两处 `\t` 且第三字段为空：`<a>\t<b>\t`），
+/// 避免把尾随 `\t` 的正常文件名（如 `1\t2\tfoo\t`）误判为重命名导致后续记录错位丢弃。
+fn is_numstat_rename_header(record: &[u8]) -> bool {
+    let mut tabs = record.splitn(3, |&b| b == b'\t');
+    matches!(
+        (tabs.next(), tabs.next(), tabs.next()),
+        (Some(_), Some(_), Some(b""))
+    )
 }
 
 /// 按 `-z` 格式边界解码 NUL 分隔输出，整条跳过含非法 UTF-8 字节的无关记录（保持 `R`/`C` 双路径配对同步）。
@@ -271,7 +353,7 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
                 push_valid(&mut out, &[first, path]);
             }
         } else if is_numstat {
-            if first.ends_with(b"\t") {
+            if is_numstat_rename_header(first) {
                 let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
                     break;
                 };
@@ -297,3 +379,41 @@ mod tests;
 #[cfg(test)]
 #[path = "git_security_tests.rs"]
 mod security_tests;
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn parse_repo_root_preserves_newlines_in_path() {
+        assert_eq!(
+            parse_repo_root_output("true\n/tmp/dir\nwith\nnewline\n"),
+            Some(PathBuf::from("/tmp/dir\nwith\nnewline"))
+        );
+        assert_eq!(parse_repo_root_output("false\n/tmp/x\n"), None);
+    }
+
+    #[test]
+    fn decode_utf8_lines_skips_invalid_branch_entry() {
+        let raw = b"* main\n  \xff\xfe\n  feat/ok\n";
+        assert_eq!(decode_utf8_lines(raw), "* main\n  feat/ok\n");
+    }
+
+    #[test]
+    fn decode_nul_records_does_not_misparse_trailing_tab_filename_in_numstat() {
+        let raw = b"1\t2\tfoo\t\x003\t4\tbar.rs\x001\t1\t\x00old.rs\x00new.rs\x00\xff\x00";
+        let decoded = decode_nul_records(raw, &["show", "--numstat", "-z"]);
+        assert_eq!(
+            decoded,
+            "1\t2\tfoo\t\03\t4\tbar.rs\01\t1\t\0old.rs\0new.rs\0"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_git_pointer_file_degrades_to_none_instead_of_exit_128() {
+        let tmp = crate::workspace::test_support::TestDir::new("git-broken-ptr");
+        std::fs::write(tmp.join(".git"), "gitdir: /nonexistent/path/to/gitdir\n").unwrap();
+        assert_eq!(resolve_repo_root(tmp.path()).await.unwrap(), None);
+        assert_eq!(read_head_sha(tmp.path()).await, None);
+    }
+}

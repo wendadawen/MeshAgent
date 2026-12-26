@@ -316,7 +316,7 @@ pub(super) fn resolve_single_file_from_name_status(
 ) -> Result<SingleFilePathspec, WorkspaceError> {
     let denied = || WorkspaceError::FileAccessDenied("禁止查看受保护的敏感凭据文件差异".into());
     let entries = parse_name_status_z(status_z);
-    for cand in candidates {
+    for (idx, cand) in candidates.iter().enumerate() {
         let mut matched = false;
         let mut rename_pair: Option<(String, String)> = None;
         for entry in &entries {
@@ -344,14 +344,14 @@ pub(super) fn resolve_single_file_from_name_status(
                 None => SingleFilePathspec::Single(cand.clone()),
             });
         }
-    }
-    if let Some(sub_cand) = candidates.get(1)
-        && paths.root.join(sub_cand).symlink_metadata().is_ok()
-    {
-        if paths.sensitive(sub_cand) {
-            return Err(denied());
+        // 子目录候选 `[prefix/p, p]`：若 `prefix/p` 在磁盘上确实存在，说明用户查询的是子目录同名未修改文件，
+        // 严禁继续回退匹配仓库根目录的 `p`（否则会错泄根文件 Diff 或误报根敏感重命名拒绝）。
+        if idx == 0 && candidates.len() > 1 && paths.root.join(cand).symlink_metadata().is_ok() {
+            if paths.sensitive(cand) {
+                return Err(denied());
+            }
+            return Ok(SingleFilePathspec::Untouched);
         }
-        return Ok(SingleFilePathspec::Untouched);
     }
     if candidates.iter().any(|c| paths.sensitive(c)) {
         return Err(denied());

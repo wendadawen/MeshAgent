@@ -118,7 +118,7 @@ pub(super) async fn annotate_entries(
         ignore_stdin.push(0);
     }
 
-    let (status_res, ignore_res) = tokio::join!(
+    let (status_res, ignore_res, nested_untracked_res) = tokio::join!(
         run_git_io(&canon_repo, &status_args, None, GIT_TREE_TIMEOUT),
         run_git_io(
             &canon_repo,
@@ -126,6 +126,29 @@ pub(super) async fn annotate_entries(
             Some(&ignore_stdin),
             GIT_TREE_TIMEOUT,
         ),
+        async {
+            if target_repo_rel.is_empty() {
+                return None;
+            }
+            Some(
+                run_git_io(
+                    &canon_repo,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        "--directory",
+                        "-z",
+                        "--",
+                        &target_repo_rel,
+                    ],
+                    None,
+                    GIT_TREE_TIMEOUT,
+                )
+                .await,
+            )
+        },
     );
 
     with_repo_paths(&canon_repo, data_dir, move |paths| {
@@ -195,6 +218,32 @@ pub(super) async fn annotate_entries(
                 merge_status(&mut entry.git_status, code);
                 if !entry.is_dir {
                     entry.git_staged = staged_only;
+                }
+            }
+        }
+
+        // 部分 Git 版本/配置下 `status --untracked-files=normal -- <nested_untracked_dir>` 可能返回空；
+        // 用 `ls-files --others --exclude-standard --directory` 补判是否位于未跟踪目录内。
+        if !target_inside_untracked
+            && !target_repo_rel.is_empty()
+            && let Some(Ok(untracked_out)) = nested_untracked_res
+            && untracked_out.ok
+            && !untracked_out.truncated
+        {
+            for raw in untracked_out.stdout.split('\0') {
+                let clean = raw.trim_end_matches('/');
+                if clean.is_empty() || paths.sensitive(clean) {
+                    continue;
+                }
+                if clean == target_repo_rel || target_repo_rel.starts_with(&format!("{clean}/")) {
+                    target_inside_untracked = true;
+                    break;
+                }
+                if let Some(rest) = clean.strip_prefix(&target_prefix) {
+                    let child = rest.split('/').next().unwrap_or(rest);
+                    if let Some(&idx) = by_name.get(child) {
+                        merge_status(&mut entries[idx].git_status, "U");
+                    }
                 }
             }
         }

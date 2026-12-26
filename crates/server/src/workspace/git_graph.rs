@@ -2,24 +2,31 @@
 
 use std::path::Path;
 
-use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitStatusFile};
+use mesh_protocol::{GitBranchInfo, GitCommitDetail};
 
-use crate::workspace::files::ensure_safe_rel_path;
+use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{
     GitOut, repo_relative_prefix_async, resolve_repo_root, run_git as run_git_raw, run_git_bounded,
     run_git_stdout as run_git,
 };
 use crate::workspace::git_diff_filter::{
-    RepoPaths, SingleFilePathspec, filter_sensitive_diff, parse_commit_files, parse_porcelain_z,
-    resolve_single_file_pathspec, with_repo_paths,
+    SingleFilePathspec, filter_sensitive_diff, parse_commit_files, resolve_single_file_pathspec,
+    with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
+
+#[path = "git_graph_parse.rs"]
+mod parse;
+#[cfg(test)]
+pub(super) use parse::parse_status_files_z;
+use parse::{parse_commits, parse_track_counts};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
 pub(super) const MAX_DIFF_BYTES: usize = 256 * 1024;
 
-/// 固定 7 行单提交记录格式（`%H/%h/%P/%at/%D/%an/%s` 均为 Git 保证单行字段，彻底消除 `\x1e`/`\x1f` 分隔符注入）。
-const GRAPH_LOG_FORMAT: &str = "--format=%H%n%h%n%P%n%at%n%D%n%an%n%s";
+/// 固定 7 行单提交记录格式（`%(decorate:...,separator=%x1f)` 避免含逗号分支/标签名被截断）。
+const GRAPH_LOG_FORMAT: &str =
+    "--format=%H%n%h%n%P%n%at%n%(decorate:prefix=,suffix=,separator=%x1f)%n%an%n%s";
 
 /// 将任意合法哈希/引用严格解引用为真实 commit 对象的完整哈希（拒绝 blob/tree，剥离附注标签）。
 pub(super) async fn resolve_commit_sha(
@@ -58,7 +65,16 @@ pub(super) fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
         || trimmed.starts_with('-')
         || trimmed.contains("..")
         || trimmed.contains('\0')
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains("@{")
+        || trimmed.contains("^@")
+        || trimmed.contains("^!")
+        || trimmed.contains("^-")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b':' | b'?' | b'*' | b'[' | b'\\'))
+        || trimmed == "refs/stash"
+        || trimmed.starts_with("refs/stash/")
+        || trimmed == "stash"
     {
         return Err(WorkspaceError::InvalidPath(format!("无效的分支名: {name}")));
     }
@@ -74,49 +90,33 @@ pub(super) fn truncate_diff(raw: String) -> (String, bool) {
     }
 }
 
-fn parse_track_counts(track: &str) -> (u32, u32) {
-    let mut ahead = 0u32;
-    let mut behind = 0u32;
-    let inner = track.trim().trim_start_matches('[').trim_end_matches(']');
-    for part in inner.split(',') {
-        let p = part.trim();
-        if let Some(n) = p.strip_prefix("ahead ") {
-            ahead = n.trim().parse().unwrap_or(0);
-        } else if let Some(n) = p.strip_prefix("behind ") {
-            behind = n.trim().parse().unwrap_or(0);
-        }
+async fn is_commit_reachable_non_stash(repo_root: &Path, commit_sha: &str) -> bool {
+    if run_git(
+        repo_root,
+        &["merge-base", "--is-ancestor", commit_sha, "HEAD"],
+    )
+    .await
+    .is_ok()
+    {
+        return true;
     }
-    (ahead, behind)
-}
-
-pub(super) fn parse_status_files_z(status_out: &str, paths: &RepoPaths) -> Vec<GitStatusFile> {
-    let mut files = Vec::new();
-    for entry in parse_porcelain_z(status_out, paths) {
-        let path = entry.path.to_owned();
-        if entry.x == '?' && entry.y == '?' {
-            files.push(GitStatusFile {
-                path,
-                status: "?".into(),
-                staged: false,
-            });
-            continue;
-        }
-        if entry.x != ' ' {
-            files.push(GitStatusFile {
-                path: path.clone(),
-                status: entry.x.to_string(),
-                staged: true,
-            });
-        }
-        if entry.y != ' ' {
-            files.push(GitStatusFile {
-                path,
-                status: entry.y.to_string(),
-                staged: false,
-            });
-        }
-    }
-    files
+    let Ok(out) = run_git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--contains",
+            commit_sha,
+            "--format=%(refname)",
+        ],
+    )
+    .await
+    else {
+        return false;
+    };
+    out.lines().any(|line| {
+        let r = line.trim();
+        !r.is_empty() && r != "refs/stash" && !r.starts_with("refs/stash/")
+    })
 }
 
 /// 读取当前目录所在仓库的分支列表（含本地/远程）、未提交改动与拓扑提交图。
@@ -136,9 +136,16 @@ pub(super) async fn load_git_graph(
         Some(b) => Some(validate_ref_name(b)?),
         None => None,
     };
+    if let Some(q) = search
+        && q.contains('\0')
+    {
+        return Err(WorkspaceError::InvalidPath(
+            "搜索关键词包含非法空字符".into(),
+        ));
+    }
     let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut args: Vec<String> = vec!["log".into()];
+    let mut args: Vec<String> = vec!["log".into(), "--decorate=short".into()];
     if let Some(b) = clean_branch {
         args.push(b.to_owned());
     } else {
@@ -222,6 +229,15 @@ pub(super) async fn load_git_graph(
         });
     }
 
+    if current_branch.is_none()
+        && let Ok(sym) = run_git(&repo_root, &["symbolic-ref", "--short", "HEAD"]).await
+    {
+        let unborn = sym.trim();
+        if !unborn.is_empty() {
+            current_branch = Some(unborn.to_owned());
+        }
+    }
+
     let log_out = match log_res {
         Ok(out) => out,
         Err(WorkspaceError::Git(msg))
@@ -250,21 +266,32 @@ pub(super) async fn load_git_graph(
         && let Ok(commit_sha) = resolve_commit_sha(&repo_root, q).await
         && let Ok(single) = run_git(
             &repo_root,
-            &["show", "-s", GRAPH_LOG_FORMAT, &commit_sha, "--"],
+            &[
+                "show",
+                "-s",
+                "--decorate=short",
+                GRAPH_LOG_FORMAT,
+                &commit_sha,
+                "--",
+            ],
         )
         .await
     {
         let mut found = parse_commits(&single);
-        if let Some(branch) = clean_branch
-            && let Some(commit) = found.first()
-            && run_git(
-                &repo_root,
-                &["merge-base", "--is-ancestor", &commit.sha, branch],
-            )
-            .await
-            .is_err()
-        {
-            found.clear();
+        if let Some(commit) = found.first() {
+            let visible = if let Some(branch) = clean_branch {
+                run_git(
+                    &repo_root,
+                    &["merge-base", "--is-ancestor", &commit.sha, branch],
+                )
+                .await
+                .is_ok()
+            } else {
+                is_commit_reachable_non_stash(&repo_root, &commit.sha).await
+            };
+            if !visible {
+                found.clear();
+            }
         }
         commits = found;
     }
@@ -277,48 +304,6 @@ pub(super) async fn load_git_graph(
         branches,
         commits,
     })
-}
-
-fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
-    let lines: Vec<&str> = log_out
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    let mut commits = Vec::new();
-    for fields in lines.as_chunks::<7>().0 {
-        let sha = fields[0].trim().to_owned();
-        if sha.is_empty() {
-            continue;
-        }
-        let short_sha = fields[1].trim().to_owned();
-        let parents = fields[2]
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect();
-        let timestamp = fields[3]
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(0)
-            .saturating_mul(1000);
-        let refs = fields[4]
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.strip_prefix("HEAD -> ").unwrap_or(s).to_owned())
-            .collect();
-        let author = fields[5].trim().to_owned();
-        let message = fields[6].trim().to_owned();
-        commits.push(GitCommitInfo {
-            sha,
-            short_sha,
-            parents,
-            author,
-            timestamp,
-            message,
-            refs,
-        });
-    }
-    commits
 }
 
 pub(super) async fn check_diff_path(
@@ -488,7 +473,12 @@ pub(super) async fn load_git_commit_detail(
     let sha = validate_sha(sha)?;
     let clean_path = path
         .filter(|s| !s.is_empty())
-        .map(ensure_safe_rel_path)
+        .map(|raw| {
+            let safe = ensure_safe_rel_path(raw)?;
+            to_slash_path(Path::new(safe))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("无效的文件路径: {raw}")))
+        })
         .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));

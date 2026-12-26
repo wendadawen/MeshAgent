@@ -1,0 +1,108 @@
+//! `git_graph` 纯解析辅助：分支计数、状态归一化（冲突态归一为 `"C"`）与提交装饰引用拆分。
+
+use mesh_protocol::{GitCommitInfo, GitStatusFile};
+
+use crate::workspace::git_diff_filter::{RepoPaths, parse_porcelain_z};
+
+pub(super) fn parse_track_counts(track: &str) -> (u32, u32) {
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let inner = track.trim().trim_start_matches('[').trim_end_matches(']');
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(n) = p.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = p.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+pub(in crate::workspace) fn parse_status_files_z(
+    status_out: &str,
+    paths: &RepoPaths,
+) -> Vec<GitStatusFile> {
+    let mut files = Vec::new();
+    for entry in parse_porcelain_z(status_out, paths) {
+        let path = entry.path.to_owned();
+        if entry.x == '?' && entry.y == '?' {
+            files.push(GitStatusFile {
+                path,
+                status: "?".into(),
+                staged: false,
+            });
+            continue;
+        }
+        // 与 files_git::classify_xy 对齐：冲突态（UU/AA/DD/AU/UA/DU/UD）归一为单条 "C"。
+        if matches!(
+            (entry.x, entry.y),
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+        ) {
+            files.push(GitStatusFile {
+                path,
+                status: "C".into(),
+                staged: false,
+            });
+            continue;
+        }
+        if entry.x != ' ' {
+            files.push(GitStatusFile {
+                path: path.clone(),
+                status: entry.x.to_string(),
+                staged: true,
+            });
+        }
+        if entry.y != ' ' {
+            files.push(GitStatusFile {
+                path,
+                status: entry.y.to_string(),
+                staged: false,
+            });
+        }
+    }
+    files
+}
+
+/// 按 `%(decorate:prefix=,suffix=,separator=%x1f)` 的 `\x1f` 分隔符拆分引用名，避免含逗号分支/标签名（如 `feat,v1`）被截断。
+pub(super) fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
+    let lines: Vec<&str> = log_out
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut commits = Vec::new();
+    for fields in lines.as_chunks::<7>().0 {
+        let sha = fields[0].trim().to_owned();
+        if sha.is_empty() {
+            continue;
+        }
+        let short_sha = fields[1].trim().to_owned();
+        let parents = fields[2]
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        let timestamp = fields[3]
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        let refs = fields[4]
+            .split('\x1f')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("HEAD -> ").unwrap_or(s).to_owned())
+            .collect();
+        let author = fields[5].trim().to_owned();
+        let message = fields[6].trim().to_owned();
+        commits.push(GitCommitInfo {
+            sha,
+            short_sha,
+            parents,
+            author,
+            timestamp,
+            message,
+            refs,
+        });
+    }
+    commits
+}
