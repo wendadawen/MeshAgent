@@ -9,6 +9,7 @@ mod payload_cap;
 mod prompts;
 mod schema;
 mod tools;
+mod validate;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -79,8 +80,8 @@ pub struct TeamCoordinator {
     parent_wake_locks: crate::util::KeyedLocks,
     /// 按 `parent_id` 串行化子会话槽位检查与占位，消除并发派工 TOCTOU。
     spawn_locks: crate::util::KeyedLocks,
-    /// 记录按父会话维度正在创建/首轮派发中的 `child_id`，与活跃运行子会话去重合并后防止并发 spawn 击穿上限。
-    inflight_spawns: StdMutex<HashMap<String, HashSet<String>>>,
+    /// 记录按父会话维度正在创建/首轮派发中的 `child_id` 引用计数，避免并发同 `child_id` 退场时误删共享占位击穿上限。
+    inflight_spawns: StdMutex<HashMap<String, HashMap<String, usize>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
     dedup: SpawnDedup,
     /// 派发失败回收子会话时触发的外部资源清理回调（吊销 `bg_mcp`、停 `bg_tasks`、摘除 `web_preview`）。
@@ -98,9 +99,14 @@ pub(super) struct SpawnReservation {
 impl Drop for SpawnReservation {
     fn drop(&mut self) {
         let mut guard = crate::util::lock_unpoisoned(&self.coord.inflight_spawns);
-        if let Some(set) = guard.get_mut(&self.parent_id) {
-            set.remove(&self.child_id);
-            if set.is_empty() {
+        if let Some(map) = guard.get_mut(&self.parent_id) {
+            if let Some(count) = map.get_mut(&self.child_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.child_id);
+                }
+            }
+            if map.is_empty() {
                 guard.remove(&self.parent_id);
             }
         }
@@ -412,9 +418,9 @@ impl TeamCoordinator {
             let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
             let entry = inflight.entry(parent_id.to_owned()).or_default();
             let already_counted =
-                entry.contains(child_id) || running.iter().any(|id| id == child_id);
+                entry.contains_key(child_id) || running.iter().any(|id| id == child_id);
             let active_count = entry
-                .iter()
+                .keys()
                 .map(String::as_str)
                 .chain(running.iter().map(String::as_str))
                 .collect::<HashSet<_>>()
@@ -428,7 +434,7 @@ impl TeamCoordinator {
                     SessionManager::MAX_RUNNING_CHILDREN
                 ))
             } else {
-                entry.insert(child_id.to_owned());
+                *entry.entry(child_id.to_owned()).or_insert(0) += 1;
                 Ok(SpawnReservation {
                     coord: Arc::clone(self),
                     parent_id: parent_id.to_owned(),

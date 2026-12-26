@@ -68,6 +68,9 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             let enabled = c.refresh_delegation().await;
             if !enabled {
                 escalate_pending_questions(&c, None).await;
+            } else {
+                // 部分撤销 `delegated_models` 时，仍需将已失权模型子会话的待决提问及时上报人工。
+                escalate_unauthorized_pending_questions(&c).await;
             }
         });
         return;
@@ -180,6 +183,7 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
         escalate_pending_questions(coord, None).await;
         return;
     }
+    escalate_unauthorized_pending_questions(coord).await;
     // 查真源前先快照当前已记录的去重键，仅剔除 `prev_keys \ active_keys`，绝不误删查询期间并发新写入的提问。
     let prev_keys = coord.snapshot_question_keys().await;
     let pending = coord.sessions.list_collab_pending_questions(None).await;
@@ -431,6 +435,27 @@ async fn escalate_pending_questions(coord: &TeamCoordinator, parent_id: Option<&
             .remove_notified_question(&item.child_id, &item.request_id)
             .await;
         escalate(coord, &item.child_id, &item.request_id).await;
+    }
+}
+
+async fn escalate_unauthorized_pending_questions(coord: &TeamCoordinator) {
+    let Ok(allowed) = coord.sessions.delegated_models().await else {
+        return;
+    };
+    let pending = coord.sessions.list_collab_pending_questions(None).await;
+    for item in pending {
+        let Ok(child) = coord.sessions.get_session(&item.child_id).await else {
+            continue;
+        };
+        let authorized = allowed
+            .get(&child.provider)
+            .is_some_and(|list| list.iter().any(|m| m.id == child.model));
+        if !authorized {
+            coord
+                .remove_notified_question(&item.child_id, &item.request_id)
+                .await;
+            escalate(coord, &item.child_id, &item.request_id).await;
+        }
     }
 }
 

@@ -12,8 +12,12 @@ use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
 use crate::team::payload_cap::{
     MAX_TOOL_JSON_BYTES, bound_list_children_payload, bound_read_child_payload,
 };
+use crate::team::validate::{
+    ChildOrphanGuard, archive_failed_child, optional_strict_bool, optional_strict_str,
+    reject_system_dir, required_strict_str, strip_forbidden_text_chars, truncate_json_escaped_tail,
+    validate_explicit_title, validate_model_option_choices, validate_text_len,
+};
 use crate::team::{TeamCoordinator, compact_inline};
-use crate::util::truncate_utf8_tail;
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, validate_request_id, with_next_hint,
 };
@@ -177,14 +181,16 @@ async fn handle_spawn_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let provider_str = required_str(args, "provider")?;
+    let provider_str = required_strict_str(args, "provider")?;
     let provider: ProviderKind =
         serde_json::from_value(Value::String(provider_str.to_ascii_lowercase()))
             .map_err(|_| format!("不支持的厂商标识: {provider_str}"))?;
-    let model = required_str(args, "model")?;
-    let task = required_str(args, "task")?;
-    let permission = resolve_child_permission(parent.permission, optional_str(args, "permission"))?;
-    let req_id = validate_request_id(optional_str(args, "client_request_id"))?;
+    let model = required_strict_str(args, "model")?;
+    let task = required_strict_str(args, "task")?;
+    validate_text_len("task", task)?;
+    let permission =
+        resolve_child_permission(parent.permission, optional_strict_str(args, "permission")?)?;
+    let req_id = validate_request_id(optional_strict_str(args, "client_request_id")?)?;
 
     // 先校验全局模型授权，杜绝撤权后经旧 client_request_id 缓存绕过授权。
     let allowed = authorized_models(coord).await?;
@@ -200,7 +206,7 @@ async fn handle_spawn_child(
             )
         })?;
 
-    let cwd = match optional_str(args, "cwd") {
+    let cwd = match optional_strict_str(args, "cwd")? {
         Some(dir) => {
             let candidate = Path::new(dir);
             let resolved = if candidate.is_relative() {
@@ -217,26 +223,32 @@ async fn handle_spawn_child(
                 .validate_project_dir(&resolved.to_string_lossy())
                 .await
                 .map_err(|err| err.to_string())?;
+            // 规范化后拦截系统敏感目录（含指向敏感目录的软链）。
+            reject_system_dir(Path::new(&canonical))?;
             Some(canonical)
         }
         None => parent.cwd.clone(),
     };
 
+    let raw_effort = optional_strict_str(args, "effort")?;
+    let raw_fast = optional_strict_bool(args, "fast")?;
+    let raw_thinking = optional_strict_bool(args, "thinking")?;
+    let raw_context_tier = optional_strict_str(args, "context_tier")?;
+    validate_model_option_choices(&model_info, raw_effort, raw_context_tier)?;
     let (effort, fast, thinking, context_tier) = normalize_model_options(
         &model_info,
-        optional_str(args, "effort").map(str::to_owned),
-        args.get("fast").and_then(Value::as_bool).unwrap_or(false),
-        args.get("thinking")
-            .and_then(Value::as_bool)
-            .unwrap_or(model_info.default_thinking),
-        optional_str(args, "context_tier").map(str::to_owned),
+        raw_effort.map(str::to_owned),
+        raw_fast.unwrap_or(false),
+        raw_thinking.unwrap_or(model_info.default_thinking),
+        raw_context_tier.map(str::to_owned),
         true,
     );
-    let title = optional_str(args, "title")
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_child_title(task));
+    let title = match optional_strict_str(args, "title")? {
+        Some(raw) => validate_explicit_title(raw)?,
+        None => default_child_title(task),
+    };
 
-    // 原子占位 + 参数指纹校验：防止并发重试重复建子会话，也防止同键不同参静默返回旧子会话。
+    // 原子占位 + 原始参数指纹校验：防止并发重试重复建子会话，也防止同键不同原始参数静默去重。
     let dedup_guard = if let Some(id) = req_id {
         let fingerprint = json!({
             "provider": provider,
@@ -244,10 +256,10 @@ async fn handle_spawn_child(
             "task": task,
             "cwd": cwd,
             "permission": permission,
-            "effort": effort,
-            "fast": fast,
-            "thinking": thinking,
-            "context_tier": context_tier,
+            "effort": raw_effort,
+            "fast": raw_fast,
+            "thinking": raw_thinking,
+            "context_tier": raw_context_tier,
             "title": title,
         })
         .to_string();
@@ -341,13 +353,35 @@ async fn handle_spawn_child(
     Ok(payload)
 }
 
+async fn verify_owned_active_child(
+    coord: &TeamCoordinator,
+    parent_id: &str,
+    child_id: &str,
+) -> Result<(), String> {
+    let child = coord
+        .sessions
+        .get_session(child_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    if child.parent_id.as_deref() != Some(parent_id) {
+        return Err("子会话不存在或不属于当前父会话".into());
+    }
+    if child.archived {
+        return Err("子会话已归档，禁止继续操作".into());
+    }
+    Ok(())
+}
+
 async fn handle_send_to_child(
     coord: &Arc<TeamCoordinator>,
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child_id = required_str(args, "child_id")?;
-    let message = required_str(args, "message")?;
+    let child_id = required_strict_str(args, "child_id")?;
+    let message = required_strict_str(args, "message")?;
+    validate_text_len("message", message)?;
+    // 先校验归属与未归档状态再占槽，杜绝伪造/他父 child_id 占槽并遮蔽越权报错。
+    verify_owned_active_child(coord, &parent.id, child_id).await?;
     let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
     let turn = coord
         .sessions
@@ -367,8 +401,8 @@ async fn handle_read_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child_id = required_str(args, "child_id")?;
-    let turn_id = optional_str(args, "turn_id");
+    let child_id = required_strict_str(args, "child_id")?;
+    let turn_id = optional_strict_str(args, "turn_id")?;
     let max_chars = optional_positive_usize(args, "max_chars")?;
     let max_bytes = optional_positive_usize(args, "max_bytes")?
         .map(|n| n.min(DEFAULT_MCP_OUTPUT_MAX_BYTES))
@@ -378,11 +412,12 @@ async fn handle_read_child(
         .read_collab_turn(&parent.id, child_id, turn_id, max_chars)
         .await
         .map_err(|err| err.to_string())?;
-    // 与下层 `TailTextBuf` 一致保留尾部结论，避免超长输出砍掉最终结果。
-    let (bounded_text, byte_truncated) = truncate_utf8_tail(&output.text, max_bytes);
+    // 按 JSON 转义后字节数保留尾部结论，防止控制符 6× 膨胀绕过 max_bytes。
+    let (bounded_text, byte_truncated) = truncate_json_escaped_tail(&output.text, max_bytes);
 
     let mut handled = output.turn.handled_at.is_some();
-    if !handled && output.turn.status != CollabTurnStatus::Running {
+    let has_readable_body = output.text.is_empty() || !bounded_text.is_empty();
+    if !handled && output.turn.status != CollabTurnStatus::Running && has_readable_body {
         coord
             .sessions
             .mark_collab_turns_handled(&parent.id, std::slice::from_ref(&output.turn.turn_id))
@@ -426,7 +461,7 @@ async fn handle_stop_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child_id = required_str(args, "child_id")?;
+    let child_id = required_strict_str(args, "child_id")?;
     match coord
         .sessions
         .interrupt_owned_child(&parent.id, child_id)
@@ -450,12 +485,15 @@ async fn handle_decide_request(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child_id = required_str(args, "child_id")?;
-    let request_id = required_str(args, "request_id")?.to_owned();
-    let action = required_str(args, "action")?;
+    let child_id = required_strict_str(args, "child_id")?;
+    let request_id = required_strict_str(args, "request_id")?.to_owned();
+    let action = required_strict_str(args, "action")?;
     let reply = match action {
         "answer" => {
-            let answer = required_str(args, "answer")?;
+            let answer = required_strict_str(args, "answer")?;
+            validate_text_len("answer", answer)?;
+            // 先校验归属与未归档状态再占槽，杜绝越权 child_id 占槽。
+            verify_owned_active_child(coord, &parent.id, child_id).await?;
             let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
             coord
                 .sessions
@@ -470,6 +508,9 @@ async fn handle_decide_request(
                 .escalate_owned_child_request(&parent.id, child_id, &request_id)
                 .await
                 .map_err(|err| err.to_string())?;
+            if !escalated {
+                return Err(format!("待决请求不存在或已处理: {request_id}"));
+            }
             json!({ "status": "escalated", "request_id": request_id, "changed": escalated })
         }
         other => {
@@ -514,23 +555,13 @@ fn resolve_child_permission(
 }
 
 fn default_child_title(task: &str) -> String {
-    let out = compact_inline(task, DEFAULT_TITLE_CHARS);
+    let cleaned = strip_forbidden_text_chars(task);
+    let out = compact_inline(&cleaned, DEFAULT_TITLE_CHARS);
     if out.is_empty() {
         "协作任务".into()
     } else {
         out
     }
-}
-
-fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
-    optional_str(args, key).ok_or_else(|| format!("缺少必填字符串参数: {key}"))
-}
-
-fn optional_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
@@ -544,45 +575,4 @@ fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, Str
         return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
     };
     Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
-}
-
-async fn archive_failed_child(coord: &Arc<TeamCoordinator>, parent_id: &str, child_id: &str) {
-    if let Err(archive_err) = coord
-        .sessions
-        .archive_owned_child(parent_id, child_id)
-        .await
-    {
-        tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
-    }
-    coord.cleanup_archived_child(child_id).await;
-}
-
-/// 首轮派发超时/取消兜底守卫：Future 被 drop 时后台归档尚未完成首轮派发的孤儿子会话。
-struct ChildOrphanGuard {
-    target: Option<(Arc<TeamCoordinator>, String, String)>,
-}
-
-impl ChildOrphanGuard {
-    fn new(coord: Arc<TeamCoordinator>, parent_id: String, child_id: String) -> Self {
-        Self {
-            target: Some((coord, parent_id, child_id)),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.target = None;
-    }
-}
-
-impl Drop for ChildOrphanGuard {
-    fn drop(&mut self) {
-        let Some((coord, parent_id, child_id)) = self.target.take() else {
-            return;
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                archive_failed_child(&coord, &parent_id, &child_id).await;
-            });
-        }
-    }
 }
