@@ -1,6 +1,6 @@
 // Hub 服务页的「后台进程」卡片：实时列出存活的 CLI 子进程（PID、内存、闲置时长），支持逐条休眠与手动启动。
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
@@ -44,27 +44,42 @@ export function ProcessCard(props: { online: boolean }) {
   const { busyKeys, run: runProc, reset: resetProc } = useKeyedLock();
   const refreshLock = useHubActionLock<"refresh">();
   const [showSleeping, setShowSleeping] = useState(false);
+  const pollInFlightRef = useRef<{ hubId: string | null; active: boolean }>({
+    hubId: null,
+    active: false,
+  });
 
+  // 仅在切换 Hub 时重置动作锁，避免 online 抖动提前释放仍在途的休眠/唤醒/刷新锁。
   useEffect(() => {
     resetProc();
     refreshLock.reset();
-  }, [hubId, props.online, resetProc, refreshLock.reset]);
+    pollInFlightRef.current = { hubId, active: false };
+  }, [hubId, resetProc, refreshLock.reset]);
+
+  const pollOnce = useCallback(() => {
+    if (document.hidden) return;
+    if (pollInFlightRef.current.active && pollInFlightRef.current.hubId === hubId) return;
+    if (refreshLock.busyKeyRef.current !== null) return;
+    const token = { hubId, active: true };
+    pollInFlightRef.current = token;
+    void refreshProcesses().finally(() => {
+      if (pollInFlightRef.current === token) token.active = false;
+    });
+  }, [hubId, refreshLock.busyKeyRef]);
 
   useEffect(() => {
     if (!props.online) return;
-    if (!document.hidden) void refreshProcesses();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refreshProcesses();
-    }, 5000);
+    pollOnce();
+    const timer = window.setInterval(pollOnce, 5000);
     const onVisibility = () => {
-      if (!document.hidden) void refreshProcesses();
+      pollOnce();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [props.online]);
+  }, [props.online, pollOnce]);
 
   const sleepingSessions = useMemo(
     () => sessions.filter((s) => !s.archived && !s.process_alive),

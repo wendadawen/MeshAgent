@@ -1,6 +1,6 @@
 // 「Link」设置：通用（本 Link 名称、外观、输入）、通知、Hub 列表。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
@@ -32,6 +32,7 @@ export function GeneralPage() {
   const fontScale = usePrefs((s) => s.fontScale);
   const sendKey = usePrefs((s) => s.sendKey);
   const setPrefs = usePrefs((s) => s.set);
+  const hubId = useMesh((s) => s.hubId);
   const currentLink = useMesh((s) => s.currentLink);
   const connected = useMesh((s) => s.connection.state === "connected");
   const [editingName, setEditingName] = useState(false);
@@ -40,6 +41,8 @@ export function GeneralPage() {
     ["enter", "Enter"],
     ["mod", caps.platform === "macos" ? "⌘ Enter" : "Ctrl Enter"],
   ];
+  const commitHubId = hubId;
+  const commitLinkId = currentLink?.id ?? null;
   return (
     <>
       <Group title="本 Link" />
@@ -54,9 +57,14 @@ export function GeneralPage() {
               }
             >
               <EditableText
+                key={`${commitHubId ?? "none"}:${commitLinkId ?? "none"}`}
                 value={currentLink.name}
                 disabled={!connected}
-                onCommit={(name) => void renameCurrentLink(name)}
+                onCommit={(name) => {
+                  const s = useMesh.getState();
+                  if (s.hubId !== commitHubId || s.currentLink?.id !== commitLinkId) return;
+                  void renameCurrentLink(name);
+                }}
                 onEditingChange={setEditingName}
                 title={connected ? "点击改名" : undefined}
                 className={
@@ -125,6 +133,7 @@ export function NotifyPage() {
   const [batteryState, setBatteryState] = useState<"loading" | "ignored" | "restricted" | "error">(
     "loading",
   );
+  const batteryLock = useSubmitLock();
 
   useEffect(() => {
     if (!caps.canManageBatteryOptimization) return;
@@ -173,8 +182,12 @@ export function NotifyPage() {
                         : "受限制"}
                 </Value>
                 {batteryState === "restricted" ? (
-                  <Button size="xs" onClick={() => void requestIgnoreBatteryOptimizations()}>
-                    去设置
+                  <Button
+                    size="xs"
+                    disabled={batteryLock.busy}
+                    onClick={() => batteryLock.run(() => requestIgnoreBatteryOptimizations())}
+                  >
+                    {batteryLock.busy ? "打开中…" : "去设置"}
                   </Button>
                 ) : null}
               </span>
@@ -193,12 +206,19 @@ export function HubsPage() {
   const { current, meta } = useHubStatus();
   const { armed, trigger, disarm } = useConfirmAction();
   const { busyKeys: removingIds, run: runRemoveLock } = useKeyedLock();
+  const removingAny = removingIds.size > 0;
+  const removingAnyRef = useRef(removingAny);
+  removingAnyRef.current = removingAny;
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const switchLock = useSubmitLock();
 
-  const runRemove = (hubId: string) => runRemoveLock(hubId, () => forgetHub(hubId));
+  const runRemove = (hubId: string) => {
+    if (switchLock.busyRef.current) return;
+    runRemoveLock(hubId, () => forgetHub(hubId));
+  };
 
   const runSwitch = (hubId: string) => {
+    if (removingAnyRef.current) return;
     disarm();
     switchLock.run(async () => {
       setSwitchingId(hubId);
@@ -269,7 +289,7 @@ export function HubsPage() {
             >
               <Button
                 size="xs"
-                disabled={switchingId !== null || removingIds.has(hub.hubId)}
+                disabled={switchingId !== null || removingAny}
                 onClick={() => runSwitch(hub.hubId)}
               >
                 {switchingId === hub.hubId ? "切换中…" : "切换"}

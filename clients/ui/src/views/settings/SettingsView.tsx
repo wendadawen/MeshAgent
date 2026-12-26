@@ -173,7 +173,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       );
     switch (current) {
       case "general":
-        return <GeneralPage />;
+        return <GeneralPage key={hubKey} />;
       case "notify":
         return <NotifyPage />;
       case "hubs":

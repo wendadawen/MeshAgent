@@ -98,13 +98,13 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   );
 }
 
-// 统一复用单调 seq + hubEpoch 锁：切 Hub 或在线态变更立即失效旧锁，同 Hub 主动重连收尾释放各自按钮不死锁。
+// 统一复用单调 seq + hubEpoch 锁：仅在切 Hub 时重置，避免 online 抖动提前解锁导致并发重入。
 function useAgentAction(enabled: boolean) {
   const hubId = useMesh((s) => s.hubId);
   const lock = useHubActionLock<"action">();
   useEffect(() => {
     lock.reset();
-  }, [enabled, hubId, lock.reset]);
+  }, [hubId, lock.reset]);
   const run = useCallback(
     async (task: () => Promise<unknown>) => {
       if (!enabled) return;

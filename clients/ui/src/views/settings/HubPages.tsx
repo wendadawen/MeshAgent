@@ -90,6 +90,7 @@ export function HubServicePage() {
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef(false);
   const mountedRef = useMountedRef();
+  const actionBusy = busy || stopping;
   const closeLog = useCallback(() => setLogOpen(false), []);
 
   useEffect(() => {
@@ -111,8 +112,12 @@ export function HubServicePage() {
           <div className={styles.rowText}>
             <b>
               <EditableText
+                key={hubId ?? "none"}
                 value={hubName}
-                onCommit={(name) => void hubActions.updateHubSettings({ name })}
+                onCommit={(name) => {
+                  if (useMesh.getState().hubId !== hubId) return;
+                  void hubActions.updateHubSettings({ name });
+                }}
                 disabled={!online}
                 onEditingChange={setEditingName}
                 title={online ? "点击改名" : undefined}
@@ -152,8 +157,11 @@ export function HubServicePage() {
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={busy}
-                  onClick={() => void hubActions.upgradeLocalHub()}
+                  disabled={actionBusy}
+                  onClick={() => {
+                    if (stoppingRef.current) return;
+                    void hubActions.upgradeLocalHub();
+                  }}
                 >
                   <Icon name="restore" size={14} />
                   {busy ? "重启中…" : "重启换新"}
@@ -163,7 +171,7 @@ export function HubServicePage() {
                 <Button
                   variant="danger"
                   size="sm"
-                  disabled={busy || stopping}
+                  disabled={actionBusy}
                   onClick={() =>
                     triggerStop("stop_hub", async () => {
                       if (stoppingRef.current) return;
@@ -186,8 +194,11 @@ export function HubServicePage() {
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={busy}
-                  onClick={() => void hubActions.startHub()}
+                  disabled={actionBusy}
+                  onClick={() => {
+                    if (stoppingRef.current) return;
+                    void hubActions.startHub();
+                  }}
                 >
                   <Icon name="power" size={14} />
                   启动
