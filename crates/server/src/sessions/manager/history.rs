@@ -102,6 +102,7 @@ impl SessionManager {
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<(Vec<EventEnvelope>, bool, Option<SessionStats>), SessionError> {
+        let before_seq = before_seq.map(|seq| seq.min(i64::MAX as u64));
         let page_limit = limit
             .unwrap_or(DEFAULT_HISTORY_PAGE_LIMIT)
             .clamp(1, MAX_HISTORY_PAGE_LIMIT);
@@ -165,12 +166,45 @@ impl SessionManager {
         } else {
             None
         };
-        let (mut events, trimmed) = self
+        let first_raw_seq = raw.first().map(|e| e.seq);
+        let tail_raw_seq = raw.last().map(|e| e.seq);
+        let last_boundary_seq = raw
+            .iter()
+            .rev()
+            .find(|env| is_page_boundary(&env.event))
+            .map(|e| e.seq);
+        let (mut events, mut trimmed) = self
             .engine
             .store
             .finish_history_page(raw, HISTORY_PAGE_BYTES)
             .await
             .map_err(engine::map_store)?;
+        // 若首页最新回合的 UserMessage 因包含大图被 2 MiB 预算裁掉（只剩 TurnStarted..TurnFinished），
+        // 放宽单回合预算至 16 MiB（仍远低于 32 MiB 帧上限）以完整保留最新提问与图片。
+        if trimmed
+            && let Some(bseq) = last_boundary_seq
+            && let Some(tail_seq) = tail_raw_seq
+            && !events.iter().any(|env| is_page_boundary(&env.event))
+            && events.first().is_some_and(|e| e.seq > bseq)
+        {
+            const MAX_SINGLE_TURN_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+            let turn_raw = self
+                .engine
+                .store
+                .list_session_events_range(id, Some(bseq), Some(tail_seq), MAX_HISTORY_PAGE_LIMIT)
+                .await
+                .map_err(engine::map_store)?;
+            let (turn_events, turn_trimmed) = self
+                .engine
+                .store
+                .finish_history_page(turn_raw, MAX_SINGLE_TURN_HISTORY_BYTES)
+                .await
+                .map_err(engine::map_store)?;
+            if turn_events.first().is_some_and(|e| e.seq == bseq) {
+                events = turn_events;
+                trimmed = turn_trimmed || first_raw_seq.is_some_and(|first| bseq > first);
+            }
+        }
         // 若字节裁剪切在旧回合中间，对齐到最近完整回合边界；若最新单回合已超预算则保留已裁剪尾部。
         if trimmed && events.len() > 1 {
             align_page_to_boundary(&mut events);

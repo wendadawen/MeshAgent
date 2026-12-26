@@ -49,8 +49,17 @@ impl SessionManager {
             control_locked(&self.engine, &live, Control::Promote(queue_id)).await?;
             return Ok((false, None));
         }
-        let removed = live.inner.lock().await.take_queued(queue_id)?;
-        launch_promoted_message(&self.engine, &live, removed, is_top_level).await?;
+        let (orig_pos, removed) = {
+            let mut state = live.inner.lock().await;
+            let pos = state
+                .queue
+                .iter()
+                .position(|item| item.id == queue_id)
+                .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+            let removed = state.take_queued(queue_id)?;
+            (pos, removed)
+        };
+        launch_promoted_message(&self.engine, &live, removed, orig_pos, is_top_level).await?;
         Ok((false, None))
     }
 
@@ -379,14 +388,13 @@ async fn control_locked(
             cold_launching,
         )
     };
-    let newly_paused = match ctl {
-        Control::Stop { pause: true } => engine
+    if matches!(ctl, Control::Stop { pause: true }) {
+        let _ = engine
             .store
             .try_pause_auto_continue(&session_id)
             .await
-            .map_err(engine::map_store)?,
-        _ => false,
-    };
+            .map_err(engine::map_store)?;
+    }
     // 二段 Force Stop：首段优雅打断后底层 CLI 仍无响应时，先短超时停旧驱动再后台兜底，并强制收尾解锁会话；
     // 若用户此时触发 Promote，同样强制收尾挂死驱动并由 `settle_after_turn` 立刻拉起队首消息，避免卡死在 `Promoting`。
     if already_interrupting {
@@ -450,7 +458,8 @@ async fn control_locked(
         )),
     };
     if let Err(err) = interrupt_res {
-        // 保留 `turn.interrupting = true` 不回滚，使下一次停止或提升可直接升级为二段 Force Stop。
+        // 保留 `turn.interrupting = true` 与 `auto_continue_paused` 不回滚：
+        // 底层可能仍按 `interrupted=true` 收尾，或由用户再次点击升级为二段 Force Stop。
         let restored_held_change = {
             let mut state = live.inner.lock().await;
             if state.turn_id() == turn_id.as_deref() {
@@ -472,14 +481,6 @@ async fn control_locked(
             .await;
         } else if restored_held_change {
             live.broadcast_queue_state(engine, "打断失败恢复").await;
-        }
-        if newly_paused
-            && let Err(e) = engine
-                .store
-                .set_auto_continue_paused(&session_id, false)
-                .await
-        {
-            tracing::warn!(session_id, "打断失败后回滚自动续跑暂停标记失败: {e}");
         }
         return Err(err);
     }

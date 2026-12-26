@@ -6,7 +6,9 @@ use mesh_protocol::{Event, ModelPref, ModelSelection, ProviderKind, Session, Ses
 
 use crate::sessions::SessionError;
 use crate::sessions::engine;
-use crate::sessions::live::{LiveSession, is_busy, spawn_stop_driver, stop_driver};
+use crate::sessions::live::{
+    LiveSession, STOP_DRIVER_TIMEOUT, is_busy, spawn_stop_driver, stop_driver_bounded,
+};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::compute_pending_summary;
 use crate::sessions::records::{ResolvedModel, resolve_provider_model};
@@ -89,6 +91,15 @@ impl SessionManager {
         )
         .await?;
 
+        // 子会话切 Agent / 模型必须受全局派工授权白名单约束。
+        if prev.parent_id.is_some() && !self.is_model_delegated(params.provider, &model).await? {
+            return Err(SessionError::InvalidInput(format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                params.provider.as_str(),
+                model
+            )));
+        }
+
         if prev.provider == params.provider
             && prev.model == model
             && prev.effort == effort
@@ -97,6 +108,15 @@ impl SessionManager {
             && prev.context_tier == context_tier
         {
             return Ok(self.engine.enrich(prev).await);
+        }
+
+        // 子会话切 Agent / 模型必须受全局派工授权白名单约束。
+        if prev.parent_id.is_some() && !self.is_model_delegated(params.provider, &model).await? {
+            return Err(SessionError::InvalidInput(format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                params.provider.as_str(),
+                model
+            )));
         }
 
         if prev.provider == params.provider {
@@ -119,8 +139,8 @@ impl SessionManager {
         });
         let resumed = target_external_id.is_some();
 
-        // 仅当 prev 为初始厂商，或最近一次切入后实际完成过回合（含不写 UserMessage 的 hidden_system），
-        // 才推进 outgoing_last_seq；避免连续空切（如 B -> A -> B 未在 A 发言）误推进交接游标。
+        // 仅当 prev 为初始厂商，或最近一次切入后确实建立原生线程且完成了非压缩回合，
+        // 才推进 outgoing_last_seq；避免首轮失败（external_id=None）或压缩失败/空跑误推进交接游标。
         let prev_saved_seq = profiles
             .iter()
             .find(|p| p.provider == prev.provider)
@@ -136,19 +156,11 @@ impl SessionManager {
         let should_advance_outgoing = match last_switch_seq {
             None => true,
             Some(switch_seq) if prev_saved_seq > switch_seq => true,
-            Some(switch_seq) => !self
-                .engine
-                .store
-                .list_session_events_range_by_types_desc(
-                    &prev.id,
-                    Some(switch_seq.saturating_add(1)),
-                    None,
-                    &["turn_finished"],
-                    1,
-                )
-                .await
-                .map_err(engine::map_store)?
-                .is_empty(),
+            Some(switch_seq) if prev.external_id.is_some() => {
+                self.has_successful_non_compact_turn_after(&prev.id, switch_seq)
+                    .await?
+            }
+            Some(_) => false,
         };
         let outgoing_last_seq = if should_advance_outgoing {
             self.engine
@@ -310,20 +322,19 @@ impl SessionManager {
                 {
                     Some((driver, state.driver_gen))
                 } else {
-                    let taken_driver = if detach_for_auto_compact {
-                        state.take_driver().0
+                    let (taken_driver, offline_snap) = if detach_for_auto_compact {
+                        state.take_driver()
                     } else {
-                        None
+                        (None, None)
                     };
-                    state.session.model.clone_from(&resolved.model);
-                    state.session.effort.clone_from(&resolved.effort);
-                    state.session.fast = resolved.fast;
-                    state.session.thinking = resolved.thinking;
-                    state
-                        .session
-                        .context_tier
-                        .clone_from(&resolved.context_tier);
-                    if let Some(pref) = state.session.agent_models.get_mut(&provider) {
+                    // 仅构造候选快照，待 SQLite 落盘成功后再提交内存模型字段，避免落盘失败导致三方状态分裂。
+                    let mut updated = state.session.clone();
+                    updated.model.clone_from(&resolved.model);
+                    updated.effort.clone_from(&resolved.effort);
+                    updated.fast = resolved.fast;
+                    updated.thinking = resolved.thinking;
+                    updated.context_tier.clone_from(&resolved.context_tier);
+                    if let Some(pref) = updated.agent_models.get_mut(&provider) {
                         pref.model.clone_from(&resolved.model);
                         pref.effort.clone_from(&resolved.effort);
                         pref.fast = resolved.fast;
@@ -331,24 +342,13 @@ impl SessionManager {
                         pref.context_tier.clone_from(&resolved.context_tier);
                     }
                     if window_reset {
-                        state.session.context_limit = 0;
+                        updated.context_limit = 0;
                     }
-                    let next_label = state
-                        .current_turn
+                    updated.updated_at = now_ms();
+                    let rev = offline_snap
                         .as_ref()
-                        .is_some_and(|turn| turn.cold_launching)
-                        .then(|| engine::format_model_label(&state.session));
-                    if let Some(turn) = state.current_turn.as_mut() {
-                        if let Some(label) = next_label {
-                            // 冷启未投递前切换模型：刷新本轮模型标签，且绝不误置 reset_context_on_finish。
-                            turn.model_label = label;
-                        } else if window_reset {
-                            turn.reset_context_on_finish = true;
-                        }
-                    }
-                    state.session.updated_at = now_ms();
-                    let (rev, updated) = state.snapshot();
-                    committed = Some((rev, updated, taken_driver));
+                        .map_or_else(|| state.next_rev(), |(r, _)| *r);
+                    committed = Some((rev, updated, taken_driver, offline_snap));
                     None
                 }
             };
@@ -372,47 +372,130 @@ impl SessionManager {
             }
             synced_gen = Some(generation);
         }
-        let Some((mut rev, mut updated, taken_driver)) = committed else {
+        let Some((rev, mut updated, taken_driver, offline_snap)) = committed else {
             return Err(SessionError::Provider("驱动持续重建，未能同步模型".into()));
         };
-        let had_taken_driver = taken_driver.is_some();
         if let Some(driver) = taken_driver {
-            stop_driver(driver).await;
+            stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
         }
-        // 仅在驱动同步与内存变更确认提交后再更新 agent_profiles，避免同步失败后双表分叉；
-        // 若写档案失败且已摘除旧驱动，仍须补发离线快照，防止前端残留假在线状态。
-        match self
-            .sync_existing_profile_model(&session_id, provider, &resolved)
+        // 先写 sessions 快照，落盘成功后再提交内存模型字段与 agent_profiles；
+        // 若 sessions 写入失败且已摘除旧驱动，仍补发离线快照防残留假在线状态。
+        if let Err(err) = live
+            .persist_snapshot(&self.engine, rev, &updated, None)
             .await
         {
-            Ok(Some(pref)) if updated.agent_models.get(&provider) != Some(&pref) => {
-                let mut state = live.inner.lock().await;
-                state.session.agent_models.insert(provider, pref);
-                (rev, updated) = state.snapshot();
-            }
-            Ok(_) => {}
-            Err(err) => {
-                if had_taken_driver {
+            if let Some((off_rev, off_snap)) = offline_snap {
+                tracing::warn!(
+                    session_id = %updated.id,
+                    "持久化模型快照失败，仍补发已摘除驱动的离线快照: {err}"
+                );
+                if let Err(persist_err) = live
+                    .persist_snapshot(&self.engine, off_rev, &off_snap, None)
+                    .await
+                {
                     tracing::warn!(
                         session_id = %updated.id,
-                        "更新 agent_profiles 失败，仍补发已摘除驱动的离线快照: {err}"
+                        "补发驱动离线快照失败: {persist_err}"
                     );
-                    if let Err(persist_err) = live
-                        .persist_snapshot(&self.engine, rev, &updated, None)
-                        .await
-                    {
-                        tracing::warn!(
-                            session_id = %updated.id,
-                            "补发驱动离线快照失败: {persist_err}"
-                        );
-                    }
                 }
-                return Err(err);
+            }
+            return Err(err);
+        }
+        {
+            let mut state = live.inner.lock().await;
+            if state.session_rev() < rev {
+                state.session.model.clone_from(&resolved.model);
+                state.session.effort.clone_from(&resolved.effort);
+                state.session.fast = resolved.fast;
+                state.session.thinking = resolved.thinking;
+                state
+                    .session
+                    .context_tier
+                    .clone_from(&resolved.context_tier);
+                if let Some(pref) = state.session.agent_models.get_mut(&provider) {
+                    pref.model.clone_from(&resolved.model);
+                    pref.effort.clone_from(&resolved.effort);
+                    pref.fast = resolved.fast;
+                    pref.thinking = resolved.thinking;
+                    pref.context_tier.clone_from(&resolved.context_tier);
+                }
+                if window_reset {
+                    state.session.context_limit = 0;
+                }
+                state.session.updated_at = updated.updated_at;
+                state.set_session_rev(rev);
+            }
+            let next_label = state
+                .current_turn
+                .as_ref()
+                .is_some_and(|turn| turn.cold_launching)
+                .then(|| engine::format_model_label(&state.session));
+            if let Some(turn) = state.current_turn.as_mut() {
+                if let Some(label) = next_label {
+                    turn.model_label = label;
+                } else if window_reset {
+                    turn.reset_context_on_finish = true;
+                }
             }
         }
-        live.persist_snapshot(&self.engine, rev, &updated, None)
-            .await?;
+        if let Ok(Some(pref)) = self
+            .sync_existing_profile_model(&session_id, provider, &resolved)
+            .await
+            && updated.agent_models.get(&provider) != Some(&pref)
+        {
+            let (prof_rev, prof_snap) = {
+                let mut state = live.inner.lock().await;
+                state.session.agent_models.insert(provider, pref);
+                state.snapshot()
+            };
+            updated = prof_snap;
+            let _ = live
+                .persist_snapshot(&self.engine, prof_rev, &updated, None)
+                .await;
+        }
         Ok(self.engine.enrich(updated).await)
+    }
+
+    async fn has_successful_non_compact_turn_after(
+        &self,
+        session_id: &str,
+        switch_seq: u64,
+    ) -> Result<bool, SessionError> {
+        use std::collections::HashSet;
+        let rows = self
+            .engine
+            .store
+            .list_session_events_range_by_types_desc(
+                session_id,
+                Some(switch_seq.saturating_add(1)),
+                None,
+                &["turn_started", "turn_finished"],
+                64,
+            )
+            .await
+            .map_err(engine::map_store)?;
+        let mut compact_turns = HashSet::new();
+        let mut finished_ok = Vec::new();
+        for env in rows {
+            match env.event {
+                Event::TurnStarted {
+                    turn_id,
+                    kind: mesh_protocol::TurnKind::Compact,
+                } => {
+                    compact_turns.insert(turn_id);
+                }
+                Event::TurnFinished {
+                    turn_id,
+                    ok: true,
+                    interrupted: false,
+                    ..
+                } => {
+                    finished_ok.push(turn_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(finished_ok.iter().any(|tid| !compact_turns.contains(tid)))
     }
 
     async fn sync_existing_profile_model(
