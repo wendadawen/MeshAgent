@@ -397,13 +397,16 @@ async fn write_error_fails_pending_request_and_broken_pipe_allows_stdout_drain()
     assert_eq!(within(rx.recv(), "eof").await, None);
     s.res.assert_all_released().await;
 
-    // 2) BrokenPipe 置空 writer 后再次 send 必须直接触发 shutdown 收敛。
-    let s2 = build_setup(WRITE_TIMEOUT, 8192, None);
+    // 2) BrokenPipe 置空 writer 后再次 send 必须拒绝写入且保持 stdout 排空至看门狗到期收敛（V50-101）。
+    let mut s2 = build_setup(WRITE_TIMEOUT, 8192, None);
+    s2.channel.set_broken_pipe_grace(Duration::from_millis(20));
     let (_sw2, _sr2, mut rx2) = (s2.server_w, s2.server_r, s2.rx);
     *s2.mode.lock().expect("mode") = WriteMode::FailWrite(io::ErrorKind::BrokenPipe);
     assert!(s2.channel.send(&json!({"a":1})).await.is_err() && !s2.channel.is_closed());
-    assert!(s2.channel.send(&json!({"b":2})).await.is_err() && s2.channel.is_closed());
-    assert_eq!(within(rx2.recv(), "shutdown after none writer").await, None);
+    assert!(!s2.channel.is_writable());
+    assert!(s2.channel.send(&json!({"b":2})).await.is_err() && !s2.channel.is_closed());
+    assert_eq!(within(rx2.recv(), "watchdog after second send").await, None);
+    assert!(s2.channel.is_closed());
     s2.res.assert_all_released().await;
 
     // 3) BrokenPipe 后若 stdout 滞留不 EOF，有界看门狗到期必须强制收敛防僵死。

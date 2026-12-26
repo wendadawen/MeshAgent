@@ -1,10 +1,12 @@
 //! NDJSON 有界行读取与 UTF-8 安全 stderr 环形缓冲辅助。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::process::Child;
 use tokio::sync::{Mutex, watch};
 
 pub(super) const STDERR_DRAIN: Duration = Duration::from_millis(100);
@@ -45,14 +47,126 @@ pub(super) async fn read_bounded_line<R: AsyncRead + Unpin>(
     }
 }
 
-/// 按 UTF-8 字符边界裁剪前缀字节，防止切断多字节字符产出 `U+FFFD` 乱码。
+/// 同步回收已发 `SIGKILL` 的子进程，防止 Tokio runtime 停机后遗留 `<defunct>` 僵尸 PID。
+pub(super) fn reap_child_sync(mut child: Child) {
+    if let Some(pid) = child.id() {
+        mesh_execution::kill_process_group_now(pid);
+    }
+    let _ = child.start_kill();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => {
+                // 极端情况下子进程仍未退完（如 D 状态），若 runtime 仍存活则交由其继续回收。
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+                return;
+            }
+            Ok(None) => std::thread::yield_now(),
+        }
+    }
+}
+
+/// 将 JSON 字符串字面量内的孤立 UTF-16 代理转义（`\uD800`–`\uDFFF`）替换为 `\uFFFD`，
+/// 避免 `serde_json` 解析失败丢弃整帧（保留合法代理对与已转义的 `\\u...`）。
+pub(super) fn sanitize_lone_surrogates(input: &str) -> Cow<'_, str> {
+    if !input.contains("\\u") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_string = false;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = false;
+            i += 1;
+            continue;
+        }
+        if b != b'\\' {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        if bytes[i + 1] != b'u' {
+            i += 2;
+            continue;
+        }
+        let Some(unit) = parse_u16_escape(bytes, i) else {
+            i += 2;
+            continue;
+        };
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if let Some(low) = parse_u16_escape(bytes, i + 6)
+                && (0xDC00..=0xDFFF).contains(&low)
+            {
+                // 合法 UTF-16 代理对，原样保留。
+                i += 12;
+                continue;
+            }
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+            buf.extend_from_slice(&bytes[copied..i]);
+            buf.extend_from_slice(br"\uFFFD");
+            i += 6;
+            copied = i;
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+            buf.extend_from_slice(&bytes[copied..i]);
+            buf.extend_from_slice(br"\uFFFD");
+            i += 6;
+            copied = i;
+        } else {
+            i += 6;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied..]);
+            match String::from_utf8(buf) {
+                Ok(s) => Cow::Owned(s),
+                Err(_) => Cow::Borrowed(input),
+            }
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn parse_u16_escape(bytes: &[u8], start: usize) -> Option<u16> {
+    if start + 6 > bytes.len() || bytes[start] != b'\\' || bytes[start + 1] != b'u' {
+        return None;
+    }
+    let hex = std::str::from_utf8(&bytes[start + 2..start + 6]).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// 按 UTF-8 字符边界裁剪前缀字节，防止切断多字节字符产出 `U+FFFD` 乱码；
+/// 最多跳过 3 个续接字节，避免连续非法 `0x80` 字节将整个缓冲排空为 0B。
 pub(super) fn trim_stderr_front(buf: &mut Vec<u8>, cap: usize) {
     if buf.len() <= cap {
         return;
     }
     let mut drop_bytes = buf.len() - cap;
-    while drop_bytes < buf.len() && (buf[drop_bytes] & 0xC0) == 0x80 {
+    let mut skipped = 0usize;
+    while drop_bytes < buf.len() && skipped < 3 && (buf[drop_bytes] & 0xC0) == 0x80 {
         drop_bytes += 1;
+        skipped += 1;
     }
     buf.drain(..drop_bytes);
 }
@@ -94,7 +208,8 @@ pub(super) async fn collect_stderr<R: AsyncRead + Unpin>(
     }
 }
 
-/// 统一读取 stderr 快照，按需有界等待 `stderr_done` 确保进程退出尾部诊断不丢失。
+/// 统一读取 stderr 快照，按需有界等待 `stderr_done` 确保进程退出尾部诊断不丢失；
+/// 防止 `from_utf8_lossy` 将非法字节 3× 膨胀突破 `STDERR_CAP`。
 pub(crate) async fn read_stderr_snapshot(
     stderr: &Mutex<Vec<u8>>,
     stderr_done: &mut watch::Receiver<bool>,
@@ -104,7 +219,17 @@ pub(crate) async fn read_stderr_snapshot(
         let _ = tokio::time::timeout(STDERR_DRAIN, stderr_done.wait_for(|&ready| ready)).await;
     }
     let guard = stderr.lock().await;
-    String::from_utf8_lossy(&guard).trim().to_string()
+    let text = String::from_utf8_lossy(&guard);
+    let trimmed = text.trim();
+    if trimmed.len() <= STDERR_CAP {
+        trimmed.to_string()
+    } else {
+        let mut start = trimmed.len() - STDERR_CAP;
+        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        trimmed[start..].to_string()
+    }
 }
 
 #[cfg(test)]

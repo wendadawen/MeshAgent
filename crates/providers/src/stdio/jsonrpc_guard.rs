@@ -15,12 +15,15 @@ use crate::traits::ProviderError;
 
 pub(super) const MAX_BUFFERED_INBOUND: usize = 4096;
 pub(super) type PendingMap =
-    Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcFailure>>>>>;
+    Arc<Mutex<HashMap<String, oneshot::Sender<(Result<Value, RpcFailure>, u64)>>>>;
 
 /// 入站有界缓冲队列与终态标记统一受同一短锁保护，杜绝 `Closed`/`done`/`dead` 跨锁竞态。
+/// `items` 携带单调递增入队序号，用于将回合收尾 `Barrier` 精确锚定在响应到达时刻。
 #[derive(Default)]
 pub(super) struct InboundQueueState {
-    pub(super) items: VecDeque<RpcInbound>,
+    pub(super) items: VecDeque<(u64, RpcInbound)>,
+    pub(super) next_seq: u64,
+    pub(super) last_turn_response_seq: Option<u64>,
     pub(super) done: bool,
     pub(super) dead: bool,
     pub(super) overflowed: bool,
@@ -41,7 +44,7 @@ pub(super) fn spawn_inbound_forwarder(
             let next = {
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                 match q.items.pop_front() {
-                    Some(event) => Some(event),
+                    Some((_, event)) => Some(event),
                     None if q.done => {
                         q.dead = true;
                         break;
@@ -97,7 +100,8 @@ impl From<RpcFailure> for ProviderError {
 pub(crate) struct RpcResponseWaiter {
     pub(super) pending: PendingMap,
     pub(super) key: String,
-    pub(super) rx: oneshot::Receiver<Result<Value, RpcFailure>>,
+    pub(super) rx: oneshot::Receiver<(Result<Value, RpcFailure>, u64)>,
+    pub(super) inbound_state: Option<Arc<Mutex<InboundQueueState>>>,
 }
 
 impl Drop for RpcResponseWaiter {
@@ -112,9 +116,18 @@ impl Drop for RpcResponseWaiter {
 impl RpcResponseWaiter {
     /// 等待远端回执（不限时，由调用方按需叠加 `timeout`）。
     pub(crate) async fn wait(mut self) -> Result<Value, RpcFailure> {
-        (&mut self.rx).await.map_err(|_| {
+        let (result, resp_seq) = (&mut self.rx).await.map_err(|_| {
             RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
-        })?
+        })?;
+        if result.is_ok()
+            && let Some(state) = &self.inbound_state
+        {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_turn_response_seq = Some(resp_seq);
+        }
+        result
     }
 }
 
@@ -236,10 +249,9 @@ pub(super) fn dispatch_frame(
     msg: Value,
     pending: &PendingMap,
     redactor: Option<&SecretRedactor>,
+    current_seq: u64,
 ) -> Option<RpcInbound> {
-    let raw_method = msg.get("method");
-    if let Some(method_val) = raw_method {
-        let method = method_val.as_str()?;
+    if let Some(method) = msg.get("method").and_then(Value::as_str) {
         let id = msg.get("id").filter(|val| !val.is_null()).cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         return Some(match id {
@@ -255,13 +267,33 @@ pub(super) fn dispatch_frame(
         });
     }
 
+    let has_result_or_error =
+        msg.get("result").is_some() || msg.get("error").is_some_and(|v| !v.is_null());
+    // 非字符串/null 的 `method` 若同时无 `result`/`error`，视为畸形请求忽略而非响应。
+    if msg.get("method").is_some() && !has_result_or_error {
+        return None;
+    }
+
     let id = msg.get("id").filter(|val| !val.is_null());
     let Some(resp_id) = id else {
-        // JSON-RPC 2.0 允许解析失败/非法请求返回 `id: null` + `error`，此时须失败所有在途等待者防挂死。
+        // 仅当 `id: null` 错误为协议级解析/请求错误（-32700/-32600）且仅有一个在途等待者时才归因失败，
+        // 其余孤立错误帧仅记告警，避免无差别打断其它健康进行中的请求。
         if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-            let map = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-            for (_, waiter) in map {
-                let _ = waiter.send(Err(build_rpc_failure(err, redactor)));
+            let code = err.get("code").and_then(Value::as_i64);
+            let is_parse_or_invalid = matches!(code, Some(-32700 | -32600));
+            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if is_parse_or_invalid && guard.len() == 1 {
+                let map = std::mem::take(&mut *guard);
+                drop(guard);
+                for (_, waiter) in map {
+                    let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
+                }
+            } else {
+                drop(guard);
+                tracing::warn!(
+                    code = ?code,
+                    "忽略孤立的 id:null JSON-RPC 错误帧，避免误杀无关在途请求"
+                );
             }
         }
         return None;
@@ -272,13 +304,16 @@ pub(super) fn dispatch_frame(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        let _ = waiter.send(Err(build_rpc_failure(err, redactor)));
+        let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
     } else if let Some(result) = msg.get("result") {
-        let _ = waiter.send(Ok(result.clone()));
+        let _ = waiter.send((Ok(result.clone()), current_seq));
     } else {
-        let _ = waiter.send(Err(RpcFailure::Local(ProviderError::Process(
-            "收到畸形 JSON-RPC 响应：缺少 result 和 error 字段".into(),
-        ))));
+        let _ = waiter.send((
+            Err(RpcFailure::Local(ProviderError::Process(
+                "收到畸形 JSON-RPC 响应：缺少 result 和 error 字段".into(),
+            ))),
+            current_seq,
+        ));
     }
     None
 }

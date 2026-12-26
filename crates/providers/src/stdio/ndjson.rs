@@ -16,6 +16,7 @@ use tracing::debug;
 pub(crate) use super::ndjson_io::read_stderr_snapshot;
 use super::ndjson_io::{
     LineRead, STDERR_DRAIN, append_stderr_bytes, collect_stderr, read_bounded_line,
+    reap_child_sync, sanitize_lone_surrogates,
 };
 use crate::process::spawn_piped;
 use crate::traits::ProviderError;
@@ -109,12 +110,9 @@ impl Drop for NdjsonChannel {
             *guard = None;
         }
         if let Ok(mut guard) = self.child.try_lock()
-            && let Some(mut child) = guard.take()
+            && let Some(child) = guard.take()
         {
-            if let Some(pid) = child.id() {
-                mesh_execution::kill_process_group_now(pid);
-            }
-            let _ = child.start_kill();
+            reap_child_sync(child);
         }
     }
 }
@@ -236,11 +234,16 @@ impl NdjsonChannel {
                     Ok(LineRead::Line) => {}
                 }
                 let line = String::from_utf8_lossy(&raw);
-                let trimmed = line.trim_start_matches('\u{feff}').trim();
+                let trimmed = line
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || c == '\u{feff}' || c == '\u{fffd}'
+                    })
+                    .trim_end();
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<Value>(trimmed) {
+                let sanitized = sanitize_lone_surrogates(trimmed);
+                match serde_json::from_str::<Value>(sanitized.as_ref()) {
                     Ok(value) => {
                         let sent = tokio::select! {
                             biased;
@@ -343,6 +346,9 @@ impl NdjsonChannel {
         if self.is_closed() {
             return Err(ProviderError::Process("底层子进程通道已关闭".into()));
         }
+        if self.writer_dead.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
+        }
         let mut line = serde_json::to_string(value)
             .map_err(|err| ProviderError::Process(format!("序列化 JSON 消息失败: {err}")))?;
         line.push('\n');
@@ -380,7 +386,10 @@ impl NdjsonChannel {
             let Some(writer) = write_guard.guard.as_mut() else {
                 write_guard.armed = false;
                 drop(write_guard);
-                self.shutdown().await;
+                // `BrokenPipe` 已标记 writer_dead 并挂起排空看门狗，二次写入不可立即 shutdown 丢尾帧。
+                if !self.writer_dead.load(Ordering::SeqCst) {
+                    self.shutdown().await;
+                }
                 return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
             };
             tokio::select! {

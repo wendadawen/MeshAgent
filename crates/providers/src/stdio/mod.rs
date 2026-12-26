@@ -4,3 +4,6 @@ pub(crate) mod jsonrpc;
 mod jsonrpc_guard;
 pub(crate) mod ndjson;
 mod ndjson_io;
+
+#[cfg(test)]
+mod boundary_tests;

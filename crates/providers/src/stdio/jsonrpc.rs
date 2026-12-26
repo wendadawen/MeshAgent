@@ -83,15 +83,17 @@ impl JsonRpcClient {
             let mut overflowed = false;
             let mut consumer_dead = false;
             while let Some(msg) = incoming.recv().await {
-                if queue_dispatch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .dead
+                let current_seq = {
+                    let q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.dead {
+                        consumer_dead = true;
+                        break;
+                    }
+                    q.next_seq
+                };
+                if let Some(event) =
+                    dispatch_frame(msg, &pending_loop, redactor.as_ref(), current_seq)
                 {
-                    consumer_dead = true;
-                    break;
-                }
-                if let Some(event) = dispatch_frame(msg, &pending_loop, redactor.as_ref()) {
                     let mut q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
                     if q.dead {
                         consumer_dead = true;
@@ -101,7 +103,9 @@ impl JsonRpcClient {
                         overflowed = true;
                         break;
                     }
-                    q.items.push_back(event);
+                    q.next_seq = q.next_seq.saturating_add(1);
+                    let seq = q.next_seq;
+                    q.items.push_back((seq, event));
                     drop(q);
                     notify_dispatch.notify_one();
                 }
@@ -124,9 +128,10 @@ impl JsonRpcClient {
             };
             let map = std::mem::take(&mut *pending_loop.lock().unwrap_or_else(|e| e.into_inner()));
             for (_, waiter) in map {
-                let _ = waiter.send(Err(RpcFailure::Local(ProviderError::Process(
-                    reason.clone(),
-                ))));
+                let _ = waiter.send((
+                    Err(RpcFailure::Local(ProviderError::Process(reason.clone()))),
+                    0,
+                ));
             }
             let close_stderr = if overflowed || consumer_dead {
                 crate::session_kit::append_stderr_detail(&reason, &stderr)
@@ -141,9 +146,14 @@ impl JsonRpcClient {
                     q.items.clear();
                 }
                 if !q.dead {
-                    q.items.push_back(RpcInbound::Closed {
-                        stderr: close_stderr,
-                    });
+                    q.next_seq = q.next_seq.saturating_add(1);
+                    let seq = q.next_seq;
+                    q.items.push_back((
+                        seq,
+                        RpcInbound::Closed {
+                            stderr: close_stderr,
+                        },
+                    ));
                 }
                 q.done = true;
             }
@@ -180,26 +190,40 @@ impl JsonRpcClient {
         }
         let action = {
             let mut q = self.inbound_state.lock().unwrap_or_else(|e| e.into_inner());
+            let resp_seq = q.last_turn_response_seq.take();
             if q.overflowed {
                 DrainAction::Overflowed
             } else if q.consumer_dropped && !*self.inbound_drained.borrow() {
                 DrainAction::FailClosed
             } else if q.dead {
                 DrainAction::WaitDrained
+            } else if let Some(anchor) = resp_seq
+                && let Some(insert_idx) = q
+                    .items
+                    .iter()
+                    .position(|(seq, ev)| *seq > anchor || matches!(ev, RpcInbound::Closed { .. }))
+            {
+                // 将栅栏锚定在响应到达时刻，避免迟到的尾部通知抢先混入已完成回合。
+                let (tx, rx) = oneshot::channel();
+                q.items
+                    .insert(insert_idx, (anchor, RpcInbound::Barrier(tx)));
+                DrainAction::Barrier(rx)
             } else if let Some(closed_idx) = q
                 .items
                 .iter()
-                .rposition(|ev| matches!(ev, RpcInbound::Closed { .. }))
+                .rposition(|(_, ev)| matches!(ev, RpcInbound::Closed { .. }))
             {
                 let (tx, rx) = oneshot::channel();
-                q.items.insert(closed_idx, RpcInbound::Barrier(tx));
+                let seq = q.next_seq;
+                q.items.insert(closed_idx, (seq, RpcInbound::Barrier(tx)));
                 DrainAction::Barrier(rx)
             } else if !q.done {
                 if q.items.len() >= MAX_BUFFERED_INBOUND {
                     DrainAction::FailClosed
                 } else {
                     let (tx, rx) = oneshot::channel();
-                    q.items.push_back(RpcInbound::Barrier(tx));
+                    let seq = q.next_seq;
+                    q.items.push_back((seq, RpcInbound::Barrier(tx)));
                     DrainAction::Barrier(rx)
                 }
             } else {
@@ -247,7 +271,8 @@ impl JsonRpcClient {
                 None
             } else {
                 let (tx, rx) = oneshot::channel();
-                q.items.push_back(RpcInbound::Barrier(tx));
+                let seq = q.next_seq;
+                q.items.push_back((seq, RpcInbound::Barrier(tx)));
                 Some(rx)
             }
         };
@@ -290,6 +315,15 @@ impl JsonRpcClient {
         method: &str,
         params: Value,
     ) -> Result<RpcResponseWaiter, ProviderError> {
+        self.start_call_inner(method, params, true).await
+    }
+
+    async fn start_call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        track_turn_barrier: bool,
+    ) -> Result<RpcResponseWaiter, ProviderError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let key = format!("n:{id}");
         let (tx, rx) = oneshot::channel();
@@ -304,6 +338,7 @@ impl JsonRpcClient {
             pending: Arc::clone(&self.pending),
             key,
             rx,
+            inbound_state: track_turn_barrier.then(|| Arc::clone(&self.inbound_state)),
         };
         let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
         self.channel.send(&frame).await?;
@@ -317,7 +352,7 @@ impl JsonRpcClient {
         timeout: Option<Duration>,
     ) -> Result<Value, RpcFailure> {
         let waiter = self
-            .start_call(method, params)
+            .start_call_inner(method, params, false)
             .await
             .map_err(RpcFailure::Local)?;
         match timeout {
