@@ -111,6 +111,7 @@ async fn dropping_claude_session_on_plain_os_thread_kills_child_without_runtime(
     std::fs::create_dir_all(&dir).expect("create dir");
     let bin = dir.join("fake-claude");
     let script = r#"#!/bin/sh
+if [ "$1" = "--warmup" ]; then exit 0; fi
 IFS= read -r line
 id=${line#*\"request_id\":\"}
 id=${id%%\"*}
@@ -119,6 +120,14 @@ while IFS= read -r _; do :; done
 "#;
     std::fs::write(&bin, script).expect("write script");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // 预热脚本可执行页，避免高并发测试下首次 exec 触发控制握手超时。
+    assert!(
+        std::process::Command::new(&bin)
+            .arg("--warmup")
+            .status()
+            .expect("warmup")
+            .success()
+    );
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
