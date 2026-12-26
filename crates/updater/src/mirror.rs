@@ -8,11 +8,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub(crate) use self::url_guard::{github_repo_from_endpoint, normalize_mirror_prefix};
 #[cfg(feature = "android")]
-pub(crate) use self::url_guard::is_github_host;
-pub(crate) use self::url_guard::{
-    github_repo_from_endpoint, has_unsafe_path_str, normalize_mirror_prefix,
-};
+pub(crate) use self::url_guard::{has_unsafe_path_str, is_github_host};
 #[cfg(feature = "android")]
 use self::url_guard::{has_unsafe_release_path, is_clean_github_url};
 use self::url_guard::{
