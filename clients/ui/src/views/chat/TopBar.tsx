@@ -9,6 +9,7 @@ import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
 import { limit, tailPath, titleOf, tokens } from "../../lib/format";
+import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
 import { useTriageSummary } from "../../state/triage";
@@ -37,7 +38,7 @@ export function contextPercent(session: Session): number | null {
     return null;
   }
   const pct = (Math.max(0, session.context_used) / session.context_limit) * 100;
-  return Number.isFinite(pct) ? pct : null;
+  return Number.isFinite(pct) ? Math.min(100, pct) : null;
 }
 
 const CTX_RING_R = 5.2;
@@ -148,6 +149,9 @@ export const TopBar = memo(
     narrowRef.current = props.narrow;
     const connected = useMesh((s) => s.connection.state === "connected");
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
+    const narrowView = useMesh((s) => s.narrowView);
+    const panelMaximized = usePrefs((s) => s.panelMaximized);
+    const viewCovered = props.narrow ? narrowView !== "chat" : panelOpen && panelMaximized;
     const parent = useSession(session.parent_id);
     const closeInfo = useCallback(() => setInfoOpen(false), []);
     useDismiss(infoRef, infoOpen, closeInfo);
@@ -157,6 +161,21 @@ export const TopBar = memo(
       setEditingTitle(false);
       setCancelTitleTick((n) => n + 1);
     }, [session.id]);
+
+    useEffect(() => {
+      if (!viewCovered) return;
+      setInfoOpen(false);
+      if (editingTitle) {
+        setEditingTitle(false);
+        setCancelTitleTick((n) => n + 1);
+      }
+    }, [viewCovered, editingTitle]);
+
+    useEffect(() => {
+      if (!session.archived || !editingTitle) return;
+      setEditingTitle(false);
+      setCancelTitleTick((n) => n + 1);
+    }, [session.archived, editingTitle]);
 
     useEffect(() => {
       if (!editingTitle) return;
@@ -229,9 +248,11 @@ export const TopBar = memo(
           <EditableText
             key={session.id}
             value={titleOf(session)}
-            disabled={!connected}
+            disabled={!connected || session.archived}
             onCommit={(next) => {
-              if (useMesh.getState().connection.state !== "connected") return;
+              const s = useMesh.getState();
+              if (s.connection.state !== "connected") return;
+              if (sessionById(s.sessions, session.id)?.archived) return;
               void rename(session.id, next);
             }}
             className={styles.title}
@@ -317,5 +338,6 @@ export const TopBar = memo(
     prev.session.title === next.session.title &&
     prev.session.cwd === next.session.cwd &&
     prev.session.context_used === next.session.context_used &&
-    prev.session.context_limit === next.session.context_limit,
+    prev.session.context_limit === next.session.context_limit &&
+    prev.session.archived === next.session.archived,
 );

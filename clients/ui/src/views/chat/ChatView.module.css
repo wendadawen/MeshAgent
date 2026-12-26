@@ -131,9 +131,9 @@
   background: var(--color-bg);
 }
 
-/* @ 文件提及浮层打开时抬升层叠上下文，避免被 TopBar(--z-top) 压盖。 */
+/* @ 文件提及浮层打开时仅抬升至顶栏(--z-top)之上，低于模态框(--z-dialog)。 */
 .dock:has([data-file-mention="true"]) {
-  z-index: var(--z-popover);
+  z-index: var(--z-side);
 }
 
 .dockIn {
@@ -231,6 +231,14 @@
   }
 }
 
+@media (max-height: 620px) {
+  .dockIn > [data-decision-dock] {
+    max-height: 48dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+}
+
 /* 软键盘或短视口保护：为消息流与回底胶囊保留顶栏下方净空，限制输入区增高并防止底栏溢出裁切。 */
 @media (max-height: 560px) {
   .dock {
@@ -243,6 +251,12 @@
     overscroll-behavior-y: contain;
   }
 
+  .dockIn > [data-decision-dock] {
+    max-height: 45dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
   .dockIn > [data-empty] textarea {
     max-height: min(calc(var(--lh-input) * 3 + 14px), 20dvh);
   }
@@ -250,6 +264,28 @@
   .jump {
     bottom: calc(100% + var(--space-2));
     height: 30px;
+  }
+}
+
+/* 横屏软键盘超短视口：允许整个 dock 内部滚动，拒绝将排队托盘或审批卡压扁至不可操作高度。 */
+@media (max-height: 360px) {
+  .dock {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-bottom: max(var(--space-2), env(safe-area-inset-bottom, 0px));
+  }
+
+  .dockIn {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
+  .dockIn > [data-decision-dock],
+  .dockIn > [data-queue-tray],
+  .dockIn > :not(.jump) {
+    flex: 0 0 auto;
+    min-height: auto;
+    max-height: none;
   }
 }
 

@@ -197,7 +197,7 @@ function ActiveChatView(props: {
         // 对话框、右键菜单、下拉框或全屏覆盖层打开、窄屏未在对话页、桌面工作区最大化、或焦点位于工作区面板内时不抢焦点。
         if (
           document.querySelector(
-            '[role="dialog"], [data-fullscreen-overlay], [role="menu"], [role="listbox"], [data-ss-pop], [data-mesh-popover]',
+            '[role="dialog"], [role="alertdialog"], [data-fullscreen-overlay], [role="menu"], [role="listbox"], [data-ss-pop], [data-mesh-popover], [data-file-mention="true"]',
           )
         ) {
           return;
@@ -222,6 +222,7 @@ function ActiveChatView(props: {
   const stepMatch = useCallback(
     (delta: number) => {
       if (matches.length === 0) return;
+      prevMatchAnchorRef.current = null;
       setSearchNavTick((n) => n + 1);
       setActiveIdx((cur) => {
         const len = matches.length;
@@ -232,6 +233,17 @@ function ActiveChatView(props: {
     [matches.length],
   );
 
+  const restoreFocusRafRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (restoreFocusRafRef.current !== null) {
+        window.cancelAnimationFrame(restoreFocusRafRef.current);
+        restoreFocusRafRef.current = null;
+      }
+    },
+    [],
+  );
+
   const closeSearch = useCallback(() => {
     prevMatchAnchorRef.current = null;
     setSearchOpen(false);
@@ -239,7 +251,14 @@ function ActiveChatView(props: {
     setActiveIdx(0);
     const restore = lastFocusRef.current;
     lastFocusRef.current = null;
-    window.requestAnimationFrame(() => {
+    if (restoreFocusRafRef.current !== null) {
+      window.cancelAnimationFrame(restoreFocusRafRef.current);
+    }
+    restoreFocusRafRef.current = window.requestAnimationFrame(() => {
+      restoreFocusRafRef.current = null;
+      const active = document.activeElement;
+      // 若关闭后焦点已主动移至其他控件，绝不强行抢回旧焦点。
+      if (active && active !== document.body && active !== document.documentElement) return;
       if (restore && restore.isConnected) {
         restore.focus({ preventScroll: true });
       } else {
@@ -254,7 +273,7 @@ function ActiveChatView(props: {
     () =>
       !(narrowRef.current && useMesh.getState().narrowView !== "chat") &&
       !document.querySelector(
-        '[role="dialog"], [data-fullscreen-overlay], [data-ss-pop], [data-mesh-popover], [role="menu"], [role="listbox"], [data-file-mention="true"]',
+        '[role="dialog"], [role="alertdialog"], [data-fullscreen-overlay], [data-ss-pop], [data-mesh-popover], [role="menu"], [role="listbox"], [data-file-mention="true"]',
       ),
     [],
   );
@@ -291,6 +310,7 @@ function ActiveChatView(props: {
         target instanceof Element &&
         (target.closest("[data-workspace-panel]") ||
           target.closest("[data-decision-card]") ||
+          target.closest("[data-queue-tray]") ||
           (target.tagName === "INPUT" && target.closest("header")))
       ) {
         return;
@@ -327,6 +347,7 @@ function ActiveChatView(props: {
           matchCount={matches.length}
           activeIndex={safeIdx}
           onChange={(q) => {
+            prevMatchAnchorRef.current = null;
             setSearchQuery(q);
             setActiveIdx(0);
             setSearchNavTick((n) => n + 1);
@@ -343,6 +364,7 @@ function ActiveChatView(props: {
           matchedKeys={matchedSet}
           activeMatchKey={activeMatchKey}
           activeMatchPartId={activeMatchPartId}
+          activeMatchQuery={searchQuery}
           searchNavTick={searchNavTick}
         />
       </div>
@@ -358,6 +380,7 @@ function ChatScroll(props: {
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
   activeMatchPartId: string | null;
+  activeMatchQuery?: string;
   searchNavTick: number;
 }) {
   const hubId = useMesh((s) => s.hubId);
@@ -448,6 +471,7 @@ function ChatScroll(props: {
     memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
     activeMatchPartId: props.activeMatchPartId,
+    activeMatchQuery: props.activeMatchQuery,
     searchNavTick: props.searchNavTick,
     notificationTarget,
     onLoadEarlier,

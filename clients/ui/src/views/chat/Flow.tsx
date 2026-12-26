@@ -102,6 +102,11 @@ function useToggleKeySet(): [ReadonlySet<string>, (key: string) => void] {
 }
 
 export const Flow = memo(function Flow(props: FlowProps) {
+  // 按 session.id 隔离 5 个本地展开集合，避免不卸载切换会话时同 entry.key 串台。
+  return <FlowBody key={props.session.id} {...props} />;
+}, sameFlowProps);
+
+function FlowBody(props: FlowProps) {
   const { session, entries, range } = props;
   // 展开态统一挂在虚拟窗口外，滚出 overscan 再回来不会丢失展开态并破坏高度缓存。
   const [openWakes, toggleWake] = useToggleKeySet();
@@ -243,7 +248,7 @@ export const Flow = memo(function Flow(props: FlowProps) {
       ) : null}
     </>
   );
-}, sameFlowProps);
+}
 
 const EntryView = memo(function EntryView(props: {
   sessionId: string;

@@ -58,13 +58,32 @@ const PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
 
 function PromptCacheRow(props: { finishedAt: number | null }) {
   const { finishedAt } = props;
+  const [now, setNow] = useState(() => Date.now());
   const valid = finishedAt !== null && Number.isFinite(finishedAt);
-  const withinWindow = valid && Date.now() - finishedAt < PROMPT_CACHE_WINDOW_MS;
-  const now = useNow(withinWindow ? 1000 : null);
-  if (!valid || !withinWindow) return null;
-  const elapsed = Math.max(0, now - finishedAt);
-  const leftMs = Math.min(PROMPT_CACHE_WINDOW_MS, PROMPT_CACHE_WINDOW_MS - elapsed);
-  if (leftMs <= 0) return null;
+
+  useEffect(() => {
+    if (!valid || finishedAt === null) return;
+    const sync = () => Date.now();
+    const initialNow = sync();
+    setNow(initialNow);
+    const initialAge = initialNow - finishedAt;
+    if (initialAge < 0 || initialAge >= PROMPT_CACHE_WINDOW_MS) return;
+    const timer = window.setInterval(() => {
+      const nextNow = sync();
+      setNow(nextNow);
+      const age = nextNow - finishedAt;
+      if (age < 0 || age >= PROMPT_CACHE_WINDOW_MS) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [valid, finishedAt]);
+
+  if (!valid || finishedAt === null) return null;
+  const age = now - finishedAt;
+  // 拒绝未来时间戳（时钟偏差）与已过期记录，避免虚报满额或卡死在 1s。
+  if (age < 0 || age >= PROMPT_CACHE_WINDOW_MS) return null;
+  const leftMs = PROMPT_CACHE_WINDOW_MS - age;
   const secs = Math.ceil(leftMs / 1000);
   return (
     <Row label="缓存保鲜">
@@ -83,6 +102,11 @@ function Row(props: { label: string; children: ReactNode; title?: string }) {
 }
 
 export function SessionInfo(props: { session: Session; onClose?: () => void }) {
+  // 按 session.id 隔离内部状态与提交锁，确保不卸载切换会话时零串态。
+  return <SessionInfoBody key={props.session.id} {...props} />;
+}
+
+function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
   // 直读 store 最新会话态，避免被上游 TopBar memo 冻结运行态、进程态或模型参数。
   const liveSession = useSession(props.session.id);
   const session = liveSession ?? props.session;

@@ -56,10 +56,12 @@ export function NewChat(props: {
   const dirRef = useRef<string | null>(dir);
   dirRef.current = dir;
   const dirReqRef = useRef(0);
+  const initialCheckedRef = useRef(false);
 
   const commitDir = useCallback(
     (path: string) => {
       dirReqRef.current += 1;
+      initialCheckedRef.current = true;
       setValidatingDir(null);
       setPickerInitial(path);
       setDir(path);
@@ -68,9 +70,16 @@ export function NewChat(props: {
     [key],
   );
 
-  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；失效、断线或不可选时立即清校验态，绝不把发送按钮锁死。
+  // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；一旦已校验/已操作，关闭目录框不再用陈旧 initial 覆盖。
   useEffect(() => {
-    if (noDir || !connected || !initial || pickerOpen || dirRef.current !== null) {
+    if (
+      initialCheckedRef.current ||
+      noDir ||
+      !connected ||
+      !initial ||
+      pickerOpen ||
+      dirRef.current !== null
+    ) {
       setValidatingDir(null);
       return;
     }
@@ -80,6 +89,7 @@ export function NewChat(props: {
     listDirs(initial)
       .then((next) => {
         if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
+        initialCheckedRef.current = true;
         setValidatingDir(null);
         if (!next.selection_error) {
           commitDir(next.current);
@@ -90,6 +100,7 @@ export function NewChat(props: {
       })
       .catch(() => {
         if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
+        initialCheckedRef.current = true;
         setValidatingDir(null);
         setPickerInitial(null);
         updateNewChat(key, { noDir: true, dir: null });
@@ -163,6 +174,7 @@ export function NewChat(props: {
       if (!connected) return;
       const reqId = ++dirReqRef.current;
       const expectedHub = hubId;
+      initialCheckedRef.current = true;
       // 校验期间先清空旧目录与无项目标记，锁住发送按钮避免误建在旧目录或「无项目」。
       setDir(null);
       updateNewChat(key, { noDir: false });
@@ -170,10 +182,18 @@ export function NewChat(props: {
       setValidatingDir(targetPath);
       try {
         const next = await listDirs(targetPath);
-        if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
+        const cur = useMesh.getState();
+        if (
+          dirReqRef.current !== reqId ||
+          cur.connection.state !== "connected" ||
+          cur.hubId !== expectedHub
+        ) {
+          return;
+        }
         if (!next.selection_error) {
           commitDir(next.current);
         } else {
+          updateNewChat(key, { noDir: true, dir: null });
           setPickerDir(null);
           setPickerOpen(true);
         }
@@ -181,6 +201,7 @@ export function NewChat(props: {
         if (dirReqRef.current !== reqId) return;
         const cur = useMesh.getState();
         if (cur.connection.state !== "connected" || cur.hubId !== expectedHub) return;
+        updateNewChat(key, { noDir: true, dir: null });
         setPickerInitial(null);
         setPickerDir(null);
         setPickerOpen(true);
@@ -265,7 +286,35 @@ export function NewChat(props: {
             </div>
 
             {availableProviders.length > 1 && choice ? (
-              <div className={styles.agentBar} role="radiogroup" aria-label="选择 Agent">
+              <div
+                className={styles.agentBar}
+                role="radiogroup"
+                aria-label="选择 Agent"
+                onKeyDown={(e) => {
+                  const len = availableProviders.length;
+                  const curIdx = availableProviders.findIndex(
+                    (entry) => entry.provider.kind === choice.provider,
+                  );
+                  let nextIdx = -1;
+                  if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                    nextIdx = (curIdx + 1) % len;
+                  } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                    nextIdx = (curIdx - 1 + len) % len;
+                  } else if (e.key === "Home") {
+                    nextIdx = 0;
+                  } else if (e.key === "End") {
+                    nextIdx = len - 1;
+                  }
+                  if (nextIdx < 0) return;
+                  const target = availableProviders[nextIdx];
+                  if (!target) return;
+                  e.preventDefault();
+                  handleSelectProvider(target.provider.kind);
+                  const radios =
+                    e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                  radios[nextIdx]?.focus();
+                }}
+              >
                 {availableProviders.map(({ provider }) => {
                   const active = choice.provider === provider.kind;
                   return (
@@ -274,6 +323,7 @@ export function NewChat(props: {
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       className={
                         active ? `${styles.agentSeg} ${styles.agentSegOn}` : styles.agentSeg
                       }
@@ -291,10 +341,12 @@ export function NewChat(props: {
               <button
                 type="button"
                 className={styles.dirRow}
+                disabled={!choice}
                 title={dir ?? "选择项目目录"}
                 aria-expanded={pickerOpen}
                 onClick={() => {
                   dirReqRef.current += 1;
+                  initialCheckedRef.current = true;
                   setValidatingDir(null);
                   setPickerDir(dir);
                   setPickerOpen((v) => !v);
@@ -329,12 +381,14 @@ export function NewChat(props: {
               <div className={styles.quickBar}>
                 <button
                   type="button"
+                  disabled={!choice}
                   className={
                     effectiveNoDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
                   }
                   aria-pressed={effectiveNoDir}
                   onClick={() => {
                     dirReqRef.current += 1;
+                    initialCheckedRef.current = true;
                     setValidatingDir(null);
                     updateNewChat(key, { noDir: true, dir: null });
                     setDir(null);
@@ -349,7 +403,7 @@ export function NewChat(props: {
                     <button
                       key={path}
                       type="button"
-                      disabled={!connected}
+                      disabled={!connected || !choice}
                       aria-pressed={active}
                       className={
                         active ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
