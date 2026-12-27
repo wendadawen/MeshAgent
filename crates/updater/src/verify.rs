@@ -1,23 +1,29 @@
 //! 更新清单数据结构、minisign 验签、发布包元数据校验与 SHA-256 文件核验。
 
-#[cfg(test)]
+#[cfg(all(test, feature = "android"))]
 use std::path::Path;
 
+#[cfg(feature = "android")]
+use crate::android::VerifiedAndroidRelease;
+#[cfg(feature = "android")]
+use crate::mirror::{has_unsafe_path_str, is_allowed_release_asset};
+#[cfg(all(test, feature = "android"))]
+use crate::util::open_regular_single_link;
+#[cfg(feature = "android")]
+use crate::util::{is_newer_version, strip_v_prefix};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{PublicKey, Signature};
+#[cfg(feature = "android")]
 use serde::Deserialize;
+#[cfg(feature = "android")]
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
+#[cfg(feature = "android")]
 use url::Url;
 
-use crate::android::VerifiedAndroidRelease;
-use crate::mirror::{has_unsafe_path_str, is_allowed_release_asset};
-#[cfg(test)]
-use crate::util::open_regular_single_link;
-use crate::util::{is_newer_version, strip_v_prefix};
-
 /// Android 发布更新清单（由 CI 生成并经 minisign 签名）。
+#[cfg(feature = "android")]
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct AndroidManifest {
     pub(crate) version: String,
@@ -29,21 +35,63 @@ pub(crate) struct AndroidManifest {
     pub(crate) notes: Option<String>,
 }
 
-/// 校验 minisign 签名：兼容 Tauri `.sig`（Base64 包装）与原始 minisign 多行文本。
-pub(crate) fn verify_minisign(
+/// 解析 minisign 公钥与签名对象（兼容 Base64 包装与原始多行文本），供流式与整块验签共用。
+pub(crate) fn decode_minisign_pair(
     pubkey_base64: &str,
-    payload: &[u8],
     signature_raw: &str,
-) -> Result<(), String> {
+) -> Result<(PublicKey, Signature), String> {
     let pk_text =
         decode_maybe_base64(pubkey_base64).map_err(|err| format!("更新公钥格式无效: {err}"))?;
     let pk = PublicKey::decode(&pk_text).map_err(|err| format!("解析更新公钥失败: {err}"))?;
     let sig_text =
         decode_maybe_base64(signature_raw).map_err(|err| format!("更新签名格式无效: {err}"))?;
     let sig = Signature::decode(&sig_text).map_err(|err| format!("解析更新签名失败: {err}"))?;
+    Ok((pk, sig))
+}
+
+/// 校验 minisign 签名：兼容 Tauri `.sig`（Base64 包装）与原始 minisign 多行文本。
+#[cfg(any(feature = "android", test))]
+pub(crate) fn verify_minisign(
+    pubkey_base64: &str,
+    payload: &[u8],
+    signature_raw: &str,
+) -> Result<(), String> {
+    let (pk, sig) = decode_minisign_pair(pubkey_base64, signature_raw)?;
     // Tauri signer 与现代 minisign 默认输出预哈希（ED / BLAKE2b-512）签名，禁用旧式纯 Ed（Ed）降级。
     pk.verify(payload, &sig, false)
         .map_err(|err| format!("更新清单签名校验失败: {err}"))
+}
+
+/// 对已打开的常规文件执行流式 minisign 预哈希验签（避免 200MiB 更新包整包入堆内存）。
+#[cfg(feature = "desktop")]
+pub(crate) async fn verify_file_minisign(
+    file: &mut tokio::fs::File,
+    pubkey_base64: &str,
+    signature_raw: &str,
+) -> Result<(), String> {
+    let (pk, sig) = decode_minisign_pair(pubkey_base64, signature_raw)?;
+    let mut verifier = pk
+        .verify_stream(&sig)
+        .map_err(|err| format!("初始化流式签名校验失败: {err}"))?;
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|err| format!("读取更新包校验签名失败: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        verifier.update(&buf[..n]);
+    }
+    if total_bytes == 0 {
+        return Err("更新包为空".into());
+    }
+    verifier
+        .finalize()
+        .map_err(|err| format!("更新包签名校验失败: {err}"))
 }
 
 fn decode_maybe_base64(raw: &str) -> Result<String, String> {
@@ -58,12 +106,14 @@ fn decode_maybe_base64(raw: &str) -> Result<String, String> {
 }
 
 /// 校验 64 位十六进制 SHA-256 摘要格式。
+#[cfg(any(feature = "android", test))]
 pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 对已拉取的 Android 更新清单与签名执行完整验签、仓库路径白名单、SHA-256 格式与版本号比较。
+#[cfg(feature = "android")]
 pub(crate) fn verify_android_manifest(
     repo: &str,
     pubkey_base64: &str,
@@ -109,7 +159,7 @@ pub(crate) fn verify_android_manifest(
 }
 
 /// 流式校验本地已落盘非空常规单链接文件的 SHA-256（供单测验证软链/硬链/空文件拒绝）。
-#[cfg(test)]
+#[cfg(all(test, feature = "android"))]
 pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
     let normalized_expected = expected_hex.trim();
     if !is_valid_sha256_hex(normalized_expected) {
@@ -122,6 +172,7 @@ pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str)
 }
 
 /// 对已通过常规单链接检查打开的文件句柄执行流式 SHA-256 核验。
+#[cfg(feature = "android")]
 pub(crate) async fn verify_file_sha256(file: &mut tokio::fs::File, expected_hex: &str) -> bool {
     let normalized_expected = expected_hex.trim();
     if !is_valid_sha256_hex(normalized_expected) {

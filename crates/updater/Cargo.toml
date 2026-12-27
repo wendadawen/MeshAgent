@@ -13,8 +13,7 @@ workspace = true
 [features]
 # 默认仅启用双端共用的镜像路由、探测状态机与配置引擎；桌面端与移动端显式开启各自特性。
 default = []
-desktop = []
-android = [
+http = [
     "dep:base64",
     "dep:futures-util",
     "dep:hex",
@@ -24,6 +23,8 @@ android = [
     "dep:sha2",
     "dep:webpki-roots",
 ]
+desktop = ["http"]
+android = ["http"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }

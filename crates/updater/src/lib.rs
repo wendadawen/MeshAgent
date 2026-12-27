@@ -6,11 +6,15 @@
 #[cfg(feature = "android")]
 mod android;
 #[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "desktop")]
 mod install_record;
 mod mirror;
 mod state;
 mod util;
-#[cfg(feature = "android")]
+#[cfg(feature = "http")]
 mod verify;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "android")]
 pub use android::{
     VerifiedAndroidRelease, check_android_update, cleanup_stale_apks, download_verified_apk,
+};
+#[cfg(feature = "desktop")]
+pub use desktop::{
+    VerifiedDesktopRelease, check_desktop_update, current_desktop_platform,
+    download_verified_desktop_archive, verify_cached_desktop_archive,
 };
 #[cfg(feature = "desktop")]
 pub use install_record::{

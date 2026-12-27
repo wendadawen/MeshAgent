@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub(crate) use self::url_guard::{github_repo_from_endpoint, normalize_mirror_prefix};
-#[cfg(feature = "android")]
+#[cfg(feature = "http")]
 pub(crate) use self::url_guard::{has_unsafe_path_str, is_github_host};
 #[cfg(feature = "android")]
 use self::url_guard::{has_unsafe_release_path, is_clean_github_url};
@@ -75,7 +75,7 @@ pub enum ProbeOutcome<T> {
 }
 
 /// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径（禁明文凭据、非默认端口与降级协议）。
-#[cfg(any(feature = "android", test))]
+#[cfg(any(feature = "http", test))]
 pub(crate) fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
     is_allowed_repo_release_url(repo, url, false)
 }
