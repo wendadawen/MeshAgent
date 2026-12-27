@@ -147,7 +147,7 @@ pub(super) async fn respond_pending_question(
             "当前轮次已打断或结束，已取消提问回答".into(),
         ));
     }
-    match pending {
+    let res = match pending {
         PendingQuestion::Elicitation {
             rpc,
             rpc_id,
@@ -166,7 +166,11 @@ pub(super) async fn respond_pending_question(
             let reply = encode_interaction_outcome(&options, answer);
             rpc.reply_ok(rpc_id, reply).await
         }
+    };
+    if res.is_ok() {
+        state.mark_interaction_replied();
     }
+    res
 }
 
 impl PendingQuestion {

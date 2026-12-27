@@ -147,7 +147,11 @@ pub(super) async fn handle_permission(
         {
             live.used_allow_always.store(true, Ordering::SeqCst);
         }
-        let _ = rpc.reply_ok(rpc_id, outcome).await;
+        {
+            let _gate = state.permission_reply_gate.lock().await;
+            let _ = rpc.reply_ok(rpc_id, outcome).await;
+        }
+        state.mark_interaction_replied();
         return;
     }
     let pending = PendingApproval {

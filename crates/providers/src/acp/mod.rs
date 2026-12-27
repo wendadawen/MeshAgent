@@ -42,6 +42,8 @@ mod inbound_tests;
 #[cfg(test)]
 mod regression_tests;
 #[cfg(test)]
+mod steer_race_tests;
+#[cfg(test)]
 mod upgrade_tests;
 
 pub(crate) use models::AcpModel;

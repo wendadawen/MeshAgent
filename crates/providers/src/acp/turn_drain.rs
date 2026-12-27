@@ -1,14 +1,169 @@
-//! ACP 轮次用量累加、插话等待与取消宽限期排空辅助。
+//! ACP 轮次用量累加、插话并发跟踪、审批/提问竞态重试与取消宽限期排空辅助。
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mesh_protocol::TurnUsage;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
-use crate::acp::conn::AcpState;
+use crate::acp::conn::{AcpState, SteerSubmission};
 use crate::acp::map::parse_prompt_usage;
-use crate::stdio::jsonrpc::{JsonRpcClient, RpcResponseWaiter};
+use crate::acp::turn_runner::CANCEL_NOTIFY_TIMEOUT;
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcResponseWaiter};
+use crate::traits::ProviderError;
+
+/// 轮内因审批/提问毫秒级竞态被拒收的插话，在主轮仍在运行时最多尝试即时重发次数；
+/// 超出上限后暂存至主轮 `end_turn` 完成后再补发，确保不丢失也不误杀主轮。
+pub(super) const MAX_STEER_INTERACTION_RETRIES: u8 = 3;
+const STEER_RETRY_FALLBACK_POLL: Duration = Duration::from_millis(250);
+
+pub(super) type SteerRx = mpsc::UnboundedReceiver<oneshot::Receiver<Option<SteerSubmission>>>;
+
+pub(super) struct PromptOutcome {
+    pub is_steer: bool,
+    pub blocks: Value,
+    pub seq_before: u64,
+    pub retries: u8,
+    pub res: Result<Value, RpcFailure>,
+}
+
+pub(super) struct RetrySteer {
+    pub blocks: Value,
+    pub seq_before: u64,
+    pub retries: u8,
+    pub wait_for_main_end: bool,
+}
+
+/// 识别 ACP CLI 因「当前运行中的 prompt 正在等待权限审批或提问回答」而明确拒收原生插话的远端错误。
+pub(super) fn is_steer_blocked_by_interaction(err: &ProviderError) -> bool {
+    let ProviderError::Process(detail) = err else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("waiting for a permission or question answer")
+        && (lower.contains("can't add this prompt") || lower.contains("cannot add this prompt"))
+}
+
+pub(super) fn spawn_prompt_waiter(
+    inflight: &mut JoinSet<PromptOutcome>,
+    is_steer: bool,
+    blocks: Value,
+    seq_before: u64,
+    retries: u8,
+    waiter: RpcResponseWaiter,
+) {
+    inflight.spawn(async move {
+        let res = waiter.wait().await;
+        PromptOutcome {
+            is_steer,
+            blocks,
+            seq_before,
+            retries,
+            res,
+        }
+    });
+}
+
+pub(super) fn has_midturn_retry(queue: &VecDeque<RetrySteer>) -> bool {
+    queue.front().is_some_and(|item| !item.wait_for_main_end)
+}
+
+/// 等待挂起审批/提问回包推进序号；若未收到对端交互请求（例如 CLI 内部审批），按有界退避兜底唤醒。
+pub(super) async fn wait_midturn_retry_trigger(state: &AcpState, queue: &VecDeque<RetrySteer>) {
+    let min_seq = queue
+        .front()
+        .filter(|item| !item.wait_for_main_end)
+        .map(|item| item.seq_before);
+    let Some(min_seq) = min_seq else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let notified = state.permission_settled.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let no_pending = state.approvals.is_empty().await && state.questions.is_empty().await;
+    if no_pending && state.permission_reply_seq.load(Ordering::Acquire) > min_seq {
+        return;
+    }
+    if no_pending {
+        let _ = tokio::time::timeout(STEER_RETRY_FALLBACK_POLL, notified).await;
+    } else {
+        notified.await;
+    }
+}
+
+/// 尝试将待重试的轮内插话重新投递至当前仍存活的 ACP 会话。
+pub(super) async fn flush_ready_retries(
+    state: &AcpState,
+    rpc: &Arc<JsonRpcClient>,
+    session_id: &str,
+    turn_gen: u64,
+    allow_deferred: bool,
+    retry_queue: &mut VecDeque<RetrySteer>,
+    inflight: &mut JoinSet<PromptOutcome>,
+) -> Result<(), ProviderError> {
+    if !state.flags.running(turn_gen) {
+        retry_queue.clear();
+        return Ok(());
+    }
+    if !allow_deferred && (!state.approvals.is_empty().await || !state.questions.is_empty().await) {
+        return Ok(());
+    }
+    drop(state.permission_reply_gate.lock().await);
+    if !allow_deferred && (!state.approvals.is_empty().await || !state.questions.is_empty().await) {
+        return Ok(());
+    }
+    while let Some(item) = retry_queue.pop_front() {
+        if item.wait_for_main_end && !allow_deferred {
+            retry_queue.push_front(item);
+            break;
+        }
+        if !state.flags.running(turn_gen) {
+            retry_queue.clear();
+            return Ok(());
+        }
+        let seq_before = state.permission_reply_seq.load(Ordering::Acquire);
+        let waiter = rpc
+            .start_call(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": item.blocks }),
+            )
+            .await?;
+        if !state.flags.running(turn_gen) {
+            if state.flags.is_stopped() {
+                rpc.shutdown().await;
+            } else if !rpc.is_closed() {
+                let _ = tokio::time::timeout(
+                    CANCEL_NOTIFY_TIMEOUT,
+                    rpc.notify("session/cancel", json!({ "sessionId": session_id })),
+                )
+                .await;
+            }
+        }
+        let next_retries = if allow_deferred {
+            MAX_STEER_INTERACTION_RETRIES
+        } else {
+            item.retries.saturating_add(1)
+        };
+        spawn_prompt_waiter(
+            inflight,
+            !allow_deferred,
+            item.blocks,
+            seq_before,
+            next_retries,
+            waiter,
+        );
+        // 主轮结束后逐条补发暂存插话，避免并发写出再次争抢。
+        if allow_deferred {
+            break;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsage>) {
     let Some(next) = next else {
@@ -35,88 +190,41 @@ pub(super) fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsa
     }
 }
 
-pub(super) enum SteerNext {
-    Waiter(RpcResponseWaiter),
-    None,
-    Cancelled,
-}
-
-pub(super) type SteerRx = mpsc::UnboundedReceiver<oneshot::Receiver<Option<RpcResponseWaiter>>>;
-
-pub(super) async fn next_steered_waiter(
-    state: &AcpState,
-    rpc: &JsonRpcClient,
-    turn_gen: u64,
-    cancel_grace: Duration,
-    steer_rx: &mut SteerRx,
-    total_usage: &mut Option<TurnUsage>,
-) -> SteerNext {
-    loop {
-        let pending_rx = {
-            let mut guard = state.active_steer.lock().await;
-            steer_rx.try_recv().ok().or_else(|| {
-                *guard = None;
-                None
-            })
-        };
-        let Some(mut rx) = pending_rx else {
-            return SteerNext::None;
-        };
-        tokio::select! {
-            res = &mut rx => {
-                if let Ok(Some(waiter)) = res {
-                    return SteerNext::Waiter(waiter);
-                }
-            }
-            _ = state.flags.wait_cancelled(turn_gen) => {
-                let first = async {
-                    match rx.await.ok().flatten() {
-                        Some(w) => w.wait().await.ok(),
-                        None => None,
-                    }
-                };
-                cancel_and_drain(state, rpc, cancel_grace, first, steer_rx, total_usage).await;
-                return SteerNext::Cancelled;
-            }
-        }
-    }
-}
-
-/// 取消态统一摘除插话句柄，并在宽限期内回收当前与全部已派发的 `session/prompt`。
+/// 取消态统一摘除插话句柄并清空未重发队列，在宽限期内回收全部已派发 `session/prompt`。
 pub(super) async fn cancel_and_drain(
     state: &AcpState,
     rpc: &JsonRpcClient,
     cancel_grace: Duration,
-    first_wait: impl std::future::Future<Output = Option<Value>>,
+    incoming: &mut JoinSet<Option<SteerSubmission>>,
+    inflight: &mut JoinSet<PromptOutcome>,
     steer_rx: &mut SteerRx,
     total_usage: &mut Option<TurnUsage>,
 ) {
     state.active_steer.lock().await.take();
-    let deadline = tokio::time::Instant::now() + cancel_grace;
-    let Ok(first_val) = tokio::time::timeout_at(deadline, first_wait).await else {
-        rpc.clear_turn_fence();
-        rpc.shutdown().await;
-        return;
-    };
-    rpc.clear_turn_fence();
-    if let Some(val) = first_val {
-        merge_turn_usage(total_usage, parse_prompt_usage(&val));
+    while let Ok(rx) = steer_rx.try_recv() {
+        incoming.spawn(async move { rx.await.ok().flatten() });
     }
-    while let Ok(ready_rx) = steer_rx.try_recv() {
-        let Ok(ready) = tokio::time::timeout_at(deadline, ready_rx).await else {
+    let deadline = tokio::time::Instant::now() + cancel_grace;
+    while !incoming.is_empty() {
+        let Ok(joined) = tokio::time::timeout_at(deadline, incoming.join_next()).await else {
+            rpc.clear_turn_fence();
             rpc.shutdown().await;
             return;
         };
-        let Some(waiter) = ready.ok().flatten() else {
-            continue;
-        };
-        let Ok(res) = tokio::time::timeout_at(deadline, waiter.wait()).await else {
+        if let Some(Ok(Some(sub))) = joined {
+            spawn_prompt_waiter(inflight, true, sub.blocks, sub.seq_before, 0, sub.waiter);
+        }
+    }
+    while !inflight.is_empty() {
+        let Ok(joined) = tokio::time::timeout_at(deadline, inflight.join_next()).await else {
+            rpc.clear_turn_fence();
             rpc.shutdown().await;
             return;
         };
-        if let Ok(val) = res {
+        if let Some(Ok(PromptOutcome { res: Ok(val), .. })) = joined {
             merge_turn_usage(total_usage, parse_prompt_usage(&val));
         }
     }
+    rpc.clear_turn_fence();
     let _ = rpc.drain_inbound_on_turn_end().await;
 }

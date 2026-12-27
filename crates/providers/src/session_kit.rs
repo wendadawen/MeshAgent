@@ -492,7 +492,6 @@ impl<T> PendingMap<T> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn is_empty(&self) -> bool {
         self.items.lock().await.is_empty()
     }

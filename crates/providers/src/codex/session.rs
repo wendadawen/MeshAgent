@@ -146,6 +146,11 @@ impl DriverSession for CodexSession {
         if !state.flags.is_active_uncancelled() || state.compacting.load(Ordering::SeqCst) {
             return Err(ProviderError::Unsupported("当前轮次不接收插话".into()));
         }
+        if !state.approvals.is_empty().await || !state.questions.is_empty().await {
+            return Err(ProviderError::Unsupported(
+                "当前轮次正在等待审批或提问回答，请排队发送".into(),
+            ));
+        }
         let params = json!({
             "threadId": live.thread_id,
             "expectedTurnId": turn_id,

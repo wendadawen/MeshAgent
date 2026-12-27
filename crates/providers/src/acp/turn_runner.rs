@@ -1,17 +1,25 @@
 //! ACP 单轮执行器：准备常驻连接、派发 `session/prompt`、响应原生插话与收尾错误分类。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tracing::debug;
 
-use super::conn::{AcpState, LiveConn, SteerHandle, SyncOutcome};
+use super::conn::{AcpState, LiveConn, SteerHandle, SteerSubmission, SyncOutcome};
 use super::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
 use super::prompt::ActivePrompt;
 use super::question_flow::cancel_pending_questions_for_turn;
-use super::turn_drain::{SteerNext, cancel_and_drain, merge_turn_usage, next_steered_waiter};
+use super::turn_drain::{
+    MAX_STEER_INTERACTION_RETRIES, PromptOutcome, RetrySteer, cancel_and_drain,
+    flush_ready_retries, has_midturn_retry, is_steer_blocked_by_interaction, merge_turn_usage,
+    spawn_prompt_waiter, wait_midturn_retry_trigger,
+};
 use crate::session_kit::{
     STOP_DRAIN_TIMEOUT, classify_driver_error, is_channel_exit_detail, redacted_error,
 };
@@ -139,6 +147,27 @@ async fn prepare_live_for_turn(
     Ok(Some(live))
 }
 
+fn record_stop_reason(
+    res: &Value,
+    first_abnormal_reason: &mut Option<String>,
+    missing_reason: &mut bool,
+) {
+    match res
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("end_turn") => {}
+        Some(other) => {
+            if first_abnormal_reason.is_none() {
+                *first_abnormal_reason = Some(other.to_owned());
+            }
+        }
+        None => *missing_reason = true,
+    }
+}
+
 async fn execute_turn(
     state: &Arc<AcpState>,
     input: &TurnInput,
@@ -164,7 +193,7 @@ async fn execute_turn(
     if !state.flags.running(turn_gen) {
         return Ok(("cancelled".into(), None));
     }
-    let mut current_waiter = live
+    let first_waiter = live
         .rpc
         .start_call(
             "session/prompt",
@@ -191,93 +220,170 @@ async fn execute_turn(
         )
         .await;
     }
+
+    let mut incoming: JoinSet<Option<SteerSubmission>> = JoinSet::new();
+    let mut inflight: JoinSet<PromptOutcome> = JoinSet::new();
+    let mut retry_queue: VecDeque<RetrySteer> = VecDeque::new();
+    spawn_prompt_waiter(&mut inflight, false, Value::Null, 0, 0, first_waiter);
+
     let mut total_usage: Option<TurnUsage> = None;
     let mut first_abnormal_reason: Option<String> = None;
     let mut missing_reason = false;
-    let (reason, usage) = loop {
-        // 正常推理不限时；仅打断后等待全部在途 prompt（含已派发插话）在 cancel_grace 内收敛，超时断连重建。
-        let mut wait_fut = std::pin::pin!(current_waiter.wait());
-        let result = tokio::select! {
+    let mut steer_closed = false;
+
+    loop {
+        if inflight.is_empty() && incoming.is_empty() {
+            if first_abnormal_reason.as_deref() == Some("cancelled") {
+                retry_queue.clear();
+            } else if !retry_queue.is_empty() {
+                flush_ready_retries(
+                    state,
+                    &live.rpc,
+                    &live.session_id,
+                    turn_gen,
+                    true,
+                    &mut retry_queue,
+                    &mut inflight,
+                )
+                .await?;
+                continue;
+            }
+            let next_rx = {
+                let mut guard = state.active_steer.lock().await;
+                steer_rx.try_recv().ok().or_else(|| {
+                    if guard.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
+                        guard.take();
+                    }
+                    None
+                })
+            };
+            if let Some(rx) = next_rx {
+                incoming.spawn(async move { rx.await.ok().flatten() });
+                continue;
+            }
+            break;
+        }
+
+        let midturn_retry = has_midturn_retry(&retry_queue);
+        tokio::select! {
             biased;
             _ = state.flags.wait_cancelled(turn_gen) => {
+                retry_queue.clear();
                 cancel_and_drain(
                     state,
                     &live.rpc,
                     cancel_grace,
-                    async { (&mut wait_fut).await.ok() },
+                    &mut incoming,
+                    &mut inflight,
                     &mut steer_rx,
                     &mut total_usage,
                 )
                 .await;
                 return Ok(("cancelled".into(), total_usage));
             }
-            res = &mut wait_fut => res,
-        };
-        // 无论管道是否刚 EOF，必须先排空已入队的尾部通知，杜绝最后一段回复被吞。
-        let drained = live.rpc.drain_inbound_on_turn_end().await;
-        if result.is_ok() {
-            drained?;
-        }
-        let res = match result {
-            Ok(v) => v,
-            Err(failure) => {
-                let mut steer = state.active_steer.lock().await;
-                if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
-                    steer.take();
+            Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
+                let Ok(outcome) = joined else {
+                    continue;
+                };
+                match outcome.res {
+                    Ok(res) => {
+                        live.rpc.drain_inbound_on_turn_end().await?;
+                        merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
+                        record_stop_reason(&res, &mut first_abnormal_reason, &mut missing_reason);
+                    }
+                    Err(RpcFailure::Remote(ref err))
+                        if outcome.is_steer && is_steer_blocked_by_interaction(err) =>
+                    {
+                        let wait_for_main_end = outcome.retries >= MAX_STEER_INTERACTION_RETRIES;
+                        debug!(
+                            retries = outcome.retries,
+                            wait_for_main_end,
+                            "ACP 原生插话命中审批/提问竞态，待交互解除后自动补发"
+                        );
+                        retry_queue.push_back(RetrySteer {
+                            blocks: outcome.blocks,
+                            seq_before: outcome.seq_before,
+                            retries: outcome.retries,
+                            wait_for_main_end,
+                        });
+                        if has_midturn_retry(&retry_queue)
+                            && state.permission_reply_seq.load(Ordering::Acquire) > outcome.seq_before
+                        {
+                            flush_ready_retries(
+                                state,
+                                &live.rpc,
+                                &live.session_id,
+                                turn_gen,
+                                false,
+                                &mut retry_queue,
+                                &mut inflight,
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(failure) => {
+                        let _ = live.rpc.drain_inbound_on_turn_end().await;
+                        retry_queue.clear();
+                        let mut steer = state.active_steer.lock().await;
+                        if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
+                            steer.take();
+                        }
+                        drop(steer);
+                        if !inflight.is_empty()
+                            || !incoming.is_empty()
+                            || steer_rx.try_recv().is_ok()
+                        {
+                            live.rpc.shutdown().await;
+                        }
+                        return Err(match failure {
+                            RpcFailure::Remote(err) => AcpTurnError::RemoteRpc(err),
+                            RpcFailure::Local(err) => AcpTurnError::Driver(err),
+                        });
+                    }
                 }
-                drop(steer);
-                // 若已有并发插话被派发到同一连接，断连重建避免悬挂 prompt 污染下一轮。
-                if steer_rx.try_recv().is_ok() {
-                    live.rpc.shutdown().await;
-                }
-                return Err(match failure {
-                    RpcFailure::Remote(err) => AcpTurnError::RemoteRpc(err),
-                    RpcFailure::Local(err) => AcpTurnError::Driver(err),
-                });
             }
-        };
-        merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
-        match res
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some("end_turn") => {}
-            Some(other) => {
-                if first_abnormal_reason.is_none() {
-                    first_abnormal_reason = Some(other.to_owned());
+            maybe_rx = steer_rx.recv(), if !steer_closed => {
+                match maybe_rx {
+                    Some(rx) => {
+                        incoming.spawn(async move { rx.await.ok().flatten() });
+                    }
+                    None => steer_closed = true,
                 }
             }
-            None => missing_reason = true,
-        }
-        // 锁内只摘队列项，锁外等待写帧结果并响应取消/超时。
-        match next_steered_waiter(
-            state,
-            &live.rpc,
-            turn_gen,
-            cancel_grace,
-            &mut steer_rx,
-            &mut total_usage,
-        )
-        .await
-        {
-            SteerNext::Waiter(waiter) => {
-                current_waiter = waiter;
-                continue;
+            Some(joined) = incoming.join_next(), if !incoming.is_empty() => {
+                if let Ok(Some(sub)) = joined {
+                    spawn_prompt_waiter(
+                        &mut inflight,
+                        true,
+                        sub.blocks,
+                        sub.seq_before,
+                        0,
+                        sub.waiter,
+                    );
+                }
             }
-            SteerNext::Cancelled => return Ok(("cancelled".into(), total_usage)),
-            SteerNext::None => {}
+            () = wait_midturn_retry_trigger(state, &retry_queue), if midturn_retry => {
+                flush_ready_retries(
+                    state,
+                    &live.rpc,
+                    &live.session_id,
+                    turn_gen,
+                    false,
+                    &mut retry_queue,
+                    &mut inflight,
+                )
+                .await?;
+            }
         }
-        if let Some(abnormal) = first_abnormal_reason {
-            break (abnormal, total_usage);
-        }
-        if missing_reason {
-            return Err(AcpTurnError::Driver(ProviderError::Process(
-                "ACP session/prompt 响应缺少有效的 stopReason 字段".into(),
-            )));
-        }
-        break ("end_turn".to_owned(), total_usage);
-    };
-    Ok((reason, usage))
+    }
+
+    if let Some(abnormal) = first_abnormal_reason {
+        return Ok((abnormal, total_usage));
+    }
+    if missing_reason {
+        return Err(AcpTurnError::Driver(ProviderError::Process(
+            "ACP session/prompt 响应缺少有效的 stopReason 字段".into(),
+        )));
+    }
+    Ok(("end_turn".to_owned(), total_usage))
 }

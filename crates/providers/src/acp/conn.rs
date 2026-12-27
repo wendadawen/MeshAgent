@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
@@ -43,11 +43,17 @@ pub(super) struct PendingApproval {
     pub turn_gen: Option<u64>,
 }
 
+pub(super) struct SteerSubmission {
+    pub blocks: Value,
+    pub seq_before: u64,
+    pub waiter: RpcResponseWaiter,
+}
+
 pub(super) struct SteerHandle {
     pub turn_gen: u64,
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
-    pub tx: mpsc::UnboundedSender<oneshot::Receiver<Option<RpcResponseWaiter>>>,
+    pub tx: mpsc::UnboundedSender<oneshot::Receiver<Option<SteerSubmission>>>,
 }
 
 pub(super) enum SyncOutcome {
@@ -195,6 +201,11 @@ pub(super) struct AcpState {
     pub ready_gate: Mutex<()>,
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
+    /// 串行化自动放行审批回包与原生插话写帧，减少插话抢在审批回包前抵达子进程的竞态。
+    pub permission_reply_gate: Mutex<()>,
+    /// 每次向子进程写完权限/提问回包后递增，唤醒因交互竞态被拒收的轮内插话重发。
+    pub permission_reply_seq: AtomicU64,
+    pub permission_settled: Arc<Notify>,
     pub flags: TurnFlags,
     /// 会话停机通知通道，确保握手与入站泵在 `stop()` 或 `Drop` 时立即可中止并打破强引用环。
     pub stopped_tx: watch::Sender<bool>,
@@ -209,6 +220,12 @@ pub(super) struct AcpState {
 }
 
 impl AcpState {
+    /// 权限或提问回包写入子进程后推进序号并唤醒挂起中的插话重试。
+    pub(super) fn mark_interaction_replied(&self) {
+        self.permission_reply_seq.fetch_add(1, Ordering::Release);
+        self.permission_settled.notify_waiters();
+    }
+
     /// 按单调序号提交目标模型，仅在 `seq` 晚于已提交序号时更新，杜绝旧切换覆写新目标。
     pub(super) async fn commit_desired_model(&self, seq: u64, next: DesiredModel) {
         let mut desired = self.desired_model.lock().await;
@@ -527,6 +544,9 @@ impl AcpState {
             ready_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
+            permission_reply_gate: Mutex::new(()),
+            permission_reply_seq: AtomicU64::new(0),
+            permission_settled: Arc::new(Notify::new()),
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),

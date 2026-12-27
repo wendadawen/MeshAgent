@@ -7,11 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::{AcpState, DesiredModel, SyncOutcome};
+use crate::acp::conn::{AcpState, DesiredModel, SteerSubmission, SyncOutcome};
 use crate::acp::map::build_prompt_blocks;
 use crate::acp::models::AcpModel;
 use crate::acp::permission::{cancelled_outcome, permission_outcome};
@@ -61,6 +61,9 @@ impl AcpSession {
             ready_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
+            permission_reply_gate: Mutex::new(()),
+            permission_reply_seq: AtomicU64::new(0),
+            permission_settled: Arc::new(Notify::new()),
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
@@ -140,6 +143,14 @@ impl DriverSession for AcpSession {
                 "当前没有进行中的轮次可供插话".into(),
             ));
         }
+        // 等在途自动审批回包先落盘再校验审批/提问队列；挂起交互期间不发原生插话，回落正常排队。
+        drop(self.state.permission_reply_gate.lock().await);
+        if !self.state.approvals.is_empty().await || !self.state.questions.is_empty().await {
+            return Err(ProviderError::Unsupported(
+                "当前轮次正在等待审批或提问回答，请排队发送".into(),
+            ));
+        }
+        let seq_before = self.state.permission_reply_seq.load(Ordering::Acquire);
         let blocks = build_prompt_blocks(input);
         let (turn_gen, rpc, session_id, done_tx) = {
             let guard = self.state.active_steer.lock().await;
@@ -193,7 +204,14 @@ impl DriverSession for AcpSession {
                 .await;
             }
         }
-        if done_tx.send(Some(waiter)).is_err() {
+        if done_tx
+            .send(Some(SteerSubmission {
+                blocks,
+                seq_before,
+                waiter,
+            }))
+            .is_err()
+        {
             rpc.shutdown().await;
             return Err(ProviderError::Process(
                 "ACP 原生插话发送后主轮已退出，已关闭连接防止串轮".into(),
@@ -238,6 +256,7 @@ impl DriverSession for AcpSession {
             live.used_allow_always.store(true, Ordering::SeqCst);
         }
         pending.rpc.reply_ok(pending.rpc_id, outcome).await?;
+        self.state.mark_interaction_replied();
         Ok(())
     }
 

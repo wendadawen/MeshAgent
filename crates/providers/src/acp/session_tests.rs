@@ -1,6 +1,6 @@
 use super::*;
 use crate::acp::conn::{LiveConn, SteerHandle, StubAdapter, pump_inbound};
-use crate::acp::turn_drain::{SteerNext, next_steered_waiter};
+use crate::acp::turn_drain::cancel_and_drain;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::test_support::{TestPeer, duplex_rpc, recv_event};
 use mesh_protocol::ErrorCode;
@@ -444,7 +444,7 @@ async fn set_model_back_to_default_restores_remote_default_and_clears_applied() 
 }
 
 #[tokio::test]
-async fn next_steered_waiter_cancels_and_shuts_down_on_grace_timeout() {
+async fn cancel_and_drain_shuts_down_conn_on_pending_steer_grace_timeout() {
     let (session, _rx, _srv) = setup_session(PermissionMode::Auto).await;
     let (rpc, _inbound, _peer) = duplex_rpc(1024);
     let turn_gen = session.state.flags.try_begin_turn().expect("begin turn");
@@ -452,17 +452,19 @@ async fn next_steered_waiter_cancels_and_shuts_down_on_grace_timeout() {
     let (_tx_pending, rx_pending) = oneshot::channel();
     steer_tx.send(rx_pending).expect("send pending");
     assert_eq!(session.state.flags.mark_cancelled(), Some(turn_gen));
+    let mut incoming = tokio::task::JoinSet::new();
+    let mut inflight = tokio::task::JoinSet::new();
     let mut usage = None;
-    let next = next_steered_waiter(
+    cancel_and_drain(
         &session.state,
         &rpc,
-        turn_gen,
         Duration::from_millis(20),
+        &mut incoming,
+        &mut inflight,
         &mut steer_rx,
         &mut usage,
     )
     .await;
-    assert!(matches!(next, SteerNext::Cancelled));
     assert!(rpc.is_closed(), "cancel_grace 超时后必须关停连接");
 }
 
