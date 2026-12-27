@@ -274,3 +274,60 @@ async fn trim_history_bytes_keeps_latest_turn_user_message_when_reply_exceeds_bu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reset_busy_sessions_archives_idle_zero_turn_orphan_children_only() -> Result<(), StoreError>
+{
+    let store = SqliteStore::open_in_memory().await?;
+    let parent = sample_session("p-root", "主会话", "/work", 10, false);
+    let mut orphan = sample_session("c-orphan", "空壳子会话", "/work", 10, false);
+    orphan.parent_id = Some("p-root".into());
+    orphan.status = SessionStatus::Idle;
+    let mut with_turn = sample_session("c-has-turn", "有轮次子会话", "/work", 10, false);
+    with_turn.parent_id = Some("p-root".into());
+    with_turn.status = SessionStatus::Idle;
+    for s in [&parent, &orphan, &with_turn] {
+        store.save_session(s).await?;
+    }
+    store
+        .upsert_collab_turn(&super::test_support::sample_turn(
+            "t-done",
+            "p-root",
+            "c-has-turn",
+            1,
+            mesh_protocol::CollabTurnStatus::Done,
+        ))
+        .await?;
+
+    let _ = store.reset_busy_sessions(999).await?;
+
+    assert!(
+        !store
+            .get_session("p-root")
+            .await?
+            .ok_or_else(|| StoreError::Query("missing parent".into()))?
+            .archived,
+        "主会话不得被孤儿子会话清理误归档"
+    );
+    assert!(
+        store
+            .get_session("c-orphan")
+            .await?
+            .ok_or_else(|| StoreError::Query("missing orphan".into()))?
+            .archived,
+        "idle 且 0 轮次的孤儿子会话必须自动归档"
+    );
+    assert!(
+        !store
+            .get_session("c-has-turn")
+            .await?
+            .ok_or_else(|| StoreError::Query("missing child with turn".into()))?
+            .archived,
+        "已有协作轮次的子会话不得被误归档"
+    );
+    let catchup = store.list_events_since(0, 100).await?;
+    assert!(catchup.iter().any(|e| {
+        matches!(&e.event, Event::SessionUpdated { session } if session.id == "c-orphan" && session.archived)
+    }));
+    Ok(())
+}

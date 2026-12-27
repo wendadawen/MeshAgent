@@ -186,6 +186,39 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
+        // 先归档历史 0 轮孤儿子会话（启动前已处于 idle 且 collab_turns 无任何轮次记录），
+        // 避免误伤崩溃前正在运行、尚未落盘首轮的活跃子会话。
+        let orphan_sql = format!(
+            "UPDATE sessions SET archived = 1, updated_at = ?1 \
+             WHERE parent_id IS NOT NULL AND archived = 0 AND status = 'idle' \
+               AND NOT EXISTS (SELECT 1 FROM collab_turns t WHERE t.child_id = sessions.id) \
+             RETURNING {SESSION_COLS}"
+        );
+        let orphan_rows = sqlx::query(&orphan_sql)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        for row in orphan_rows {
+            let Ok(session) = SessionRow::from_row(&row)
+                .map_err(query_err)
+                .and_then(SessionRow::into_session)
+            else {
+                tracing::warn!("启动恢复跳过无法解码的 0 轮孤儿子会话行");
+                continue;
+            };
+            let prepared_orphan = encode_for_storage(
+                &self.pool,
+                &self.blob_tracker,
+                None,
+                Event::SessionUpdated {
+                    session: Box::new(session),
+                },
+            )
+            .await?;
+            insert_prepared_event(&mut *tx, None, prepared_orphan).await?;
+        }
+
         let update_sql = format!(
             "UPDATE sessions SET status = 'idle', updated_at = ? \
              WHERE status IN ('running', 'waiting_approval') RETURNING {SESSION_COLS}"

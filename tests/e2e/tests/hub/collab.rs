@@ -340,6 +340,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         let auto_p = seed_session(&store, None, "自动父", PermissionMode::Auto).await?;
         let ask_of_auto =
             seed_session(&store, Some(&auto_p), "自动父Ask子", PermissionMode::Ask).await?;
+        let _ = seed_collab_turn(&store, &auto_p, &ask_of_auto, 1, &["首轮完成"]).await?;
         let ask_p = seed_session(&store, None, "审批父", PermissionMode::Ask).await?;
         let _ = seed_session(&store, Some(&ask_p), "审批父Auto子", PermissionMode::Auto).await?;
         let ask_of_ask =
