@@ -16,15 +16,13 @@ default = []
 http = [
     "dep:base64",
     "dep:futures-util",
-    "dep:hex",
     "dep:minisign-verify",
     "dep:reqwest",
     "dep:rustls",
-    "dep:sha2",
     "dep:webpki-roots",
 ]
 desktop = ["http"]
-android = ["http"]
+android = ["http", "dep:hex", "dep:sha2"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
