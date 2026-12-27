@@ -1,22 +1,41 @@
 //! 零分配轻量 `.gitignore` 通配符匹配：支持 `*`、`?`、字符类 `[a-z]`/`[!0-9]`/`[^0-9]` 及 `\` 转义。
 
-/// 匹配 `.gitignore` 单段通配符模式（ASCII 走零分配字节切片快路径）。
+#[inline]
+fn has_glob_meta(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+}
+
+/// 匹配 `.gitignore` 单段通配符模式（字面首尾字节 O(1) 剪枝 + 单 `*` 零分配字节快路径）。
 pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
-    if !pattern.contains(['*', '?', '[', '\\']) {
-        return pattern == text;
-    }
-    if let Some(suffix) = pattern.strip_prefix('*')
-        && !suffix.contains(['*', '?', '[', '\\'])
-    {
-        return text.ends_with(suffix);
-    }
-    if let Some(prefix) = pattern.strip_suffix('*')
-        && !prefix.contains(['*', '?', '[', '\\'])
-    {
-        return text.starts_with(prefix);
-    }
     let pb = pattern.as_bytes();
     let tb = text.as_bytes();
+    if pb.is_empty() {
+        return tb.is_empty();
+    }
+    if !matches!(pb[0], b'*' | b'?' | b'[' | b'\\') && tb.first() != Some(&pb[0]) {
+        return false;
+    }
+    if let Some(&last) = pb.last()
+        && !matches!(last, b'*' | b'?' | b']' | b'\\')
+        && tb.last() != Some(&last)
+    {
+        return false;
+    }
+    let Some(first_meta) = pb
+        .iter()
+        .position(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+    else {
+        return pb == tb;
+    };
+    if pb[first_meta] == b'*' && !has_glob_meta(&pb[first_meta + 1..]) {
+        let prefix = &pb[..first_meta];
+        let suffix = &pb[first_meta + 1..];
+        return tb.len() >= prefix.len() + suffix.len()
+            && tb.starts_with(prefix)
+            && tb.ends_with(suffix);
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_p: Option<usize> = None;
     let mut star_t = 0usize;

@@ -210,6 +210,12 @@ fn glob_match_supports_char_classes_and_fast_rule_matching() {
     assert!(glob::glob_match("*.log", "app.log"));
     assert!(glob::glob_match("temp_*", "temp_123"));
     assert!(glob::glob_match("中文_[a-z].txt", "中文_k.txt"));
+    assert!(glob::glob_match("中文_*.txt", "中文_123.txt"));
+    assert!(glob::glob_match("a*a", "aa"));
+    assert!(!glob::glob_match("a*a", "a"));
+    assert!(glob::glob_match("rule_1_*.tmp", "rule_1_.tmp"));
+    assert!(!glob::glob_match("rule_1_*.tmp", "rule_1_x.rs"));
+    assert!(glob::glob_match("[a-", "[a-"));
     let mut ignore = SimpleIgnore::default();
     for i in 0..400 {
         ignore.rules.push(IgnoreRule {
