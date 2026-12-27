@@ -372,10 +372,12 @@ async fn non_leader_target_spawning_grandchild_in_term_trap_and_exiting_fast_is_
          104 100 100 S Mon Dec 5 10:00:02 2026\n\
          108 1 100 S Mon Dec 5 10:00:01 2026\n",
     );
-    // 阶段 2 快照：101 收到 SIGTERM 后在 trap 内派生同组孙进程 102 并快退被回收，102 过继为 ppid=1, pgid=100。
+    // 阶段 2 快照：101 收到 SIGTERM 后在 trap 内派生同组孙进程 102 并快退（先处于未回收僵尸态 Z，
+    // 内核已将 102 过继为 ppid=1, pgid=100），仍必须触发同组孤儿补扫并终止 102。
     let snap1 = parse_process_records_with_stat(
         "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
          100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 100 Z Mon Dec 5 10:00:02 2026\n\
          102 1 100 S Mon Dec 5 10:00:03 2026\n\
          104 100 100 S Mon Dec 5 10:00:02 2026\n\
          108 1 100 S Mon Dec 5 10:00:01 2026\n",

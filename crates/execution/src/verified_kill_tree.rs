@@ -354,15 +354,19 @@ pub(super) fn expand_live_tracked(
             seeds.insert(live.pid);
         }
     }
-    // 非组长目标或已跟踪同组节点在 SIGTERM 宽限期内快退时，其在 trap 中派生的同组孙进程
-    // 会过继为 `ppid <= 1` 且保留原 `pgid`；排除基线同组成员与已复用组长后补扫。
+    // 非组长目标或已跟踪同组节点在 SIGTERM 宽限期内快退（含尚未被父进程 wait 回收的僵尸态 Z）时，
+    // 其在 trap 中派生的同组孙进程已被内核过继为 `ppid <= 1` 且保留原 `pgid`；排除基线与已复用组长后补扫。
     let has_exited_same_group = ctx.target.pgid != ctx.target.pid
         && is_valid_user_pid(ctx.target.pgid)
         && !idx.protected.contains(&ctx.target.pgid)
         && ctx.is_target_pgid_unreused(&idx)
-        && tracked
-            .values()
-            .any(|r| r.pgid == ctx.target.pgid && !idx.by_pid.contains_key(&r.pid));
+        && tracked.values().any(|r| {
+            r.pgid == ctx.target.pgid
+                && idx
+                    .by_pid
+                    .get(&r.pid)
+                    .is_none_or(|live| live.zombie || live.started != r.started)
+        });
     if has_exited_same_group {
         for rec in now {
             if !rec.zombie

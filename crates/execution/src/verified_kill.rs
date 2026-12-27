@@ -206,7 +206,16 @@ mod imp {
         )
         .await;
         if matches!(&latest, Some((_, live)) if live.is_empty()) {
-            return Ok(());
+            // 防止非原子全机快照（macOS allproc / Linux /proc）在目标快退派生孙进程瞬间漏扫，复扫一次确认真正清空。
+            if let Some(confirm_now) = ops.snapshot().await {
+                let confirm_live = expand_live_tracked(&ctx, &mut tracked, &confirm_now);
+                if confirm_live.is_empty() {
+                    return Ok(());
+                }
+                latest = Some((confirm_now, confirm_live));
+            } else {
+                return Ok(());
+            }
         }
 
         // 阶段 3：宽限期满后自顶向下 + 重扫快照升级 SIGKILL，完整暴露不可忽略的 SIGKILL 错误。
