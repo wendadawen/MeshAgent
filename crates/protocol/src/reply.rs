@@ -14,9 +14,8 @@ use crate::model::{
     SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo,
+    BgTaskInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
+    GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile, SessionProcessEntry,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -190,14 +189,6 @@ pub enum Reply {
         #[cfg_attr(test, ts(type = "number"))]
         size_bytes: u64,
     },
-    WebBrowser(WebBrowserInfo),
-    WebCdpTargets {
-        targets: Vec<CdpTargetInfo>,
-    },
-    WebCdpTarget(CdpTargetInfo),
-    WebCdpText {
-        text: String,
-    },
 }
 
 macro_rules! fmt_reply_struct {
@@ -332,10 +323,6 @@ impl fmt::Debug for Reply {
                 truncated,
                 size_bytes,
             } => fmt_reply_struct!(f, "ServerLog", path, content, truncated, size_bytes),
-            Self::WebBrowser(v) => f.debug_tuple("WebBrowser").field(v).finish(),
-            Self::WebCdpTargets { targets } => fmt_reply_struct!(f, "WebCdpTargets", targets),
-            Self::WebCdpTarget(v) => f.debug_tuple("WebCdpTarget").field(v).finish(),
-            Self::WebCdpText { text } => fmt_reply_struct!(f, "WebCdpText", text),
         }
     }
 }

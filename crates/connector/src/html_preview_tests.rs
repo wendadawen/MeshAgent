@@ -131,7 +131,7 @@ fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch(
     assert!(HTML_PREVIEW_CSP.contains("object-src 'none'"));
     assert!(!HTML_PREVIEW_CSP.contains("frame-ancestors 'self'"));
     assert!(HTML_PREVIEW_CSP.contains(
-        "frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost"
+        "frame-ancestors meshagent://app tauri://localhost http://tauri.localhost https://tauri.localhost"
     ));
     #[cfg(debug_assertions)]
     {

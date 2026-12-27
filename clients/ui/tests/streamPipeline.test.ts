@@ -68,21 +68,8 @@ it("原生微批即时提交一次，保留旧单件、回滚和跨 Hub 屏障�
   expect(useMesh.getState().timelines.p?.entries[0]).toMatchObject({ parts: [{ text: "甲丙" }] });
   const workspace: string[] = [];
   stop.push(onWorkspaceEvent((e) => workspace.push(e.event.type)));
-  for (const event of [
-    {
-      type: "web_screencast_frame",
-      tab_id: "a",
-      target_url: "",
-      title: "",
-      width: 1,
-      height: 1,
-      image_base64: "abc",
-    },
-    { type: "web_preview_failed", tab_id: "a", detail: "结束" },
-    { type: "web_targets_changed", owner_id: "p", active_target_id: null },
-  ] as const)
-    emit({ kind: "envelope", hubId: "h", envelope: env(0, event) });
-  expect(workspace).toEqual(["web_screencast_frame", "web_preview_failed", "web_targets_changed"]);
+  emit({ kind: "envelope", hubId: "h", envelope: env(0, { type: "bg_tasks_changed" }) });
+  expect(workspace).toEqual(["bg_tasks_changed"]);
   vi.advanceTimersByTime(32);
   expect(changed).toHaveBeenCalledTimes(1);
 });

@@ -10,11 +10,10 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::frames::FrameSlots;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig};
 
 use super::SessionEnd;
-use super::io::{ConnIo, Incoming, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
+use super::io::{ConnIo, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
 use super::routes::{DialError, dial_candidates, dial_lan_candidates};
 use super::session::{LiveView, handshake_conn_io};
 
@@ -52,7 +51,6 @@ impl Drop for ReplacementTask {
 pub(super) struct ReplacementArgs {
     pub(super) dialer: Arc<dyn Dialer>,
     pub(super) config: HubConfig,
-    pub(super) frames: Arc<FrameSlots>,
     pub(super) since_seq: Option<u64>,
     pub(super) timeout: Duration,
     pub(super) lan_only: bool,
@@ -105,11 +103,7 @@ async fn dial_and_handshake(
         DialError::NoEndpoints => ReplacementErr::Transient("无可用候选地址".into()),
     })?;
 
-    let mut io = ConnIo::start(
-        channel,
-        Arc::clone(&args.frames),
-        args.config.hub_id.clone(),
-    );
+    let mut io = ConnIo::start(channel);
     match handshake_conn_io(
         &mut io,
         args.config.token,
@@ -143,17 +137,10 @@ async fn dial_and_handshake(
     }
 }
 
-/// 半开旧连接被替代连接接管：立刻停用帧槽权限并中止旧 IO 避免阻塞 1s close，结算旧在途 RPC 并释放帧槽。
-pub(super) fn retire_dead_conn(
-    mut old_io: ConnIo,
-    old_pending: Pending,
-    frames: &FrameSlots,
-    hub_id: &str,
-) {
-    old_io.deactivate_frames();
+/// 半开旧连接被替代连接接管：立刻中止旧 IO 避免阻塞 1s close，并结算旧在途 RPC。
+pub(super) fn retire_dead_conn(mut old_io: ConnIo, old_pending: Pending, hub_id: &str) {
     old_io.abort_tasks();
-    for (id, waiter) in old_pending {
-        frames.reject(hub_id, id);
+    for (_, waiter) in old_pending {
         let _ = waiter
             .reply_tx
             .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
@@ -162,7 +149,6 @@ pub(super) fn retire_dead_conn(
 
 /// 排空旧健康连接所需的最小共享上下文，用于在旧连接返回 `Reply::HubSettings` 时同步最新 Hub 名称。
 pub(super) struct DrainContext {
-    pub(super) frames: Arc<FrameSlots>,
     pub(super) hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     pub(super) active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub(super) state_tx: watch::Sender<(ConnectionState, u64)>,
@@ -172,8 +158,8 @@ pub(super) struct DrainContext {
     pub(super) hub_id: String,
 }
 
-/// 健康的旧连接被新连接接管：立即停用其帧槽写入权限；若无在途 RPC 立即后台优雅关闭；
-/// 若仍有在途 RPC，则有界排空旧连接 `ServerFrame::Response` 并定期回收已超时放弃的等待者，绝不触碰 `FrameSlots` 帧票据。
+/// 健康的旧连接被新连接接管：若无在途 RPC 立即后台优雅关闭；
+/// 若仍有在途 RPC，则有界排空旧连接 `ServerFrame::Response` 并定期回收已超时放弃的等待者。
 pub(super) fn spawn_drain_healthy_conn(
     drain_tasks: &mut JoinSet<()>,
     mut old_io: ConnIo,
@@ -181,8 +167,7 @@ pub(super) fn spawn_drain_healthy_conn(
     ctx: DrainContext,
     drain_timeout: Duration,
 ) {
-    old_io.deactivate_frames();
-    reap_abandoned(&mut old_pending, &ctx.frames, &ctx.hub_id);
+    reap_abandoned(&mut old_pending);
     if old_pending.is_empty() {
         drain_tasks.spawn(async move {
             old_io
@@ -207,12 +192,10 @@ pub(super) fn spawn_drain_healthy_conn(
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
                 _ = reap_ticker.tick() => {
-                    reap_abandoned(&mut old_pending, &ctx.frames, &ctx.hub_id);
+                    reap_abandoned(&mut old_pending);
                 }
                 incoming = old_io.incoming.recv() => match incoming {
-                    // 旧连接已停用帧槽写入，排空期仅转发在途 RPC 响应，严禁释放/干扰新连接帧票据。
-                    Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => {}
-                    Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => {
+                    Some(Ok(IncomingItem { frame, .. })) => {
                         if let ServerFrame::Response { id, result } = *frame {
                             if let RpcResult::Ok(ref reply) = result
                                 && let Reply::HubSettings(ref settings) = **reply
@@ -223,20 +206,17 @@ pub(super) fn spawn_drain_healthy_conn(
                                     &mut base_name_rev,
                                 );
                             }
-                            settle_rpc_response(&mut old_pending, &ctx.frames, &ctx.hub_id, id, result);
+                            settle_rpc_response(&mut old_pending, id, result);
                         }
                     }
                     Some(Err(_)) | None => break,
                 },
             }
         }
-        reap_abandoned(&mut old_pending, &ctx.frames, &ctx.hub_id);
+        reap_abandoned(&mut old_pending);
         let end = if old_pending.is_empty() {
             SessionEnd::Cancelled
         } else {
-            for id in old_pending.keys() {
-                ctx.frames.reject(&ctx.hub_id, *id);
-            }
             SessionEnd::Lost("旧连接排空超时".into())
         };
         old_io.shutdown(&end, old_pending, &ctx.hub_id).await;

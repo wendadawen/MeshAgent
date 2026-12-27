@@ -30,7 +30,6 @@ import {
   MD_SEARCH_ACTIVE_HIGHLIGHT,
   MD_SEARCH_HIGHLIGHT,
 } from "../src/views/workspace/markdownHighlight";
-import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
 import {
@@ -248,7 +247,7 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
     useMesh.setState({
       sessions: [s1],
       activeId: "s1",
-      panels: { s1: { open: true, tab: "git", tabs: [] } },
+      panels: { s1: { open: true, tab: "git" } },
     });
 
     const { rerender } = render(<Workspace narrow={false} />);
@@ -400,7 +399,7 @@ describe("P1: markdownHighlight 持有者隔离、全屏不重挂与 FileContext
   });
 });
 
-describe("P1/P2: AppShell 全屏阻断、WebOverlayDialogs Esc、NewChat Dialog 与 HtmlDoubleBuffer 超时", () => {
+describe("P1/P2: AppShell 全屏阻断、NewChat Dialog 与 HtmlDoubleBuffer 超时", () => {
   it("AppShell 在全屏预览开启时阻断 Ctrl+Tab 与 Mod+K", () => {
     useMesh.setState({
       sessions: [
@@ -421,59 +420,6 @@ describe("P1/P2: AppShell 全屏阻断、WebOverlayDialogs Esc、NewChat Dialog 
     } finally {
       overlay.remove();
     }
-  });
-
-  it("WebOverlayDialogs 为 alert/confirm/fileChooser/selectMenu 统一注册 Esc 处理", () => {
-    const onRespond = vi.fn();
-    const onCancelFiles = vi.fn();
-    const onCloseSelect = vi.fn();
-    const base = {
-      dialog: null,
-      selectMenu: null,
-      fileChooser: null,
-      onRespondDialog: onRespond,
-      onSubmitSelect: noop,
-      onCloseSelect,
-      onSubmitFiles: noop,
-      onCancelFiles,
-    };
-    const mkDlg = (dialogType: "alert" | "confirm") => ({
-      tabId: "t1",
-      dialogType,
-      message: "提示",
-      defaultPrompt: "",
-      url: "",
-    });
-    const { rerender } = render(<WebOverlayDialogs {...base} dialog={mkDlg("alert")} />);
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onRespond).toHaveBeenCalledWith(true);
-
-    rerender(<WebOverlayDialogs {...base} dialog={mkDlg("confirm")} />);
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onRespond).toHaveBeenCalledWith(false);
-
-    rerender(
-      <WebOverlayDialogs
-        {...base}
-        fileChooser={{ tabId: "t1", backendNodeId: 1, mode: "single", accept: [] }}
-      />,
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onCancelFiles).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <WebOverlayDialogs
-        {...base}
-        selectMenu={{
-          tabId: "t1",
-          selectorId: "sel1",
-          multiple: false,
-          options: [{ index: 0, label: "A", value: "a", selected: false, disabled: false }],
-        }}
-      />,
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onCloseSelect).toHaveBeenCalledTimes(1);
   });
 
   it("NewChat 目录弹窗复用 Dialog，静默校验初始目录并支持 Esc 关闭", async () => {

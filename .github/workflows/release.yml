@@ -160,10 +160,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/src-tauri/src/**', 'clients/desktop/src-tauri/Cargo.toml', 'clients/desktop/src-tauri/build.rs', 'clients/desktop/src-tauri/tauri.conf.json', 'clients/desktop/src-tauri/capabilities/**', 'clients/desktop/src-tauri/icons/**') }}
+          key: rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/electron/**', 'clients/desktop/scripts/**', 'clients/desktop/icons/**') }}
           restore-keys: |
-            rust-mac-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            rust-mac-v1-
+            rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            rust-mac-v2-
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -187,7 +187,8 @@ jobs:
           (sudo -n mdutil -a -i off </dev/null >/dev/null 2>&1 || true) &
           npm --prefix clients ci
           make release UI_BUILD_SCRIPT=bundle RELEASE_CARGO_FLAGS=--locked
-          test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
+          test -x target/release/bundle/macos/MeshAgent.app/Contents/Resources/bin/mesh-server
+          test -x target/release/bundle/macos/MeshAgent.app/Contents/Resources/bin/mesh-desktop-core
           ARTIFACT="target/release/bundle/macos/MeshAgent.app.tar.gz"
           test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
           PLATFORM=$([ "$(uname -m)" = "arm64" ] && echo "darwin-aarch64" || echo "darwin-x86_64")

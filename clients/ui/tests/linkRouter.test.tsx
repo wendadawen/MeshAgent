@@ -74,7 +74,6 @@ describe("linkRouter", () => {
   it("聊天中点击普通 http/https 链接走本机外部打开，绝不在远端浏览器导航", async () => {
     const bridge = createMockBridge();
     const external = vi.spyOn(bridge, "openExternal").mockResolvedValue(undefined);
-    const invokeSpy = vi.spyOn(bridge, "invoke");
     const stop = startConnection(bridge);
     try {
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
@@ -92,11 +91,6 @@ describe("linkRouter", () => {
       expect("addWebTab" in ui).toBe(false);
       expect(state.panels[sid]).toBeUndefined();
       expect(state.fileOpenRequest).toBeNull();
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_cdp_new_tab" || cmd.type === "web_cdp_navigate",
-        ),
-      ).toBe(false);
     } finally {
       stop();
     }

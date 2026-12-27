@@ -1,4 +1,4 @@
-// 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、宿主机 Chrome 实况、官方额度页、服务日志与多题提问卡）回归测试。
+// 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、官方额度页、服务日志与多题提问卡）回归测试。
 
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,9 +12,6 @@ import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";
-import { Workspace } from "../src/views/workspace/Workspace";
-import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
-import { togglePanel } from "../src/state/ui";
 import { bootMockBridge } from "./fixtures/stubs";
 
 describe("工作区套件、提问卡片与服务日志", () => {
@@ -123,158 +120,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
       tree.mockRestore();
       logs.mockRestore();
       stop.mockRestore();
-    }
-  });
-
-  it("Workspace 单层顶栏：仅点击 + 新建网页标签、支持地址栏导航，关闭最后网页标签彻底消失并切回文件页不重生", async () => {
-    const session = useMesh.getState().sessions[0]!;
-    const rawInvoke = bridge!.invoke.bind(bridge);
-    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(rawInvoke);
-    useMesh.setState({ activeId: session.id, mode: "chat" });
-    togglePanel(session.id, false);
-    const view = render(<Workspace narrow={false} />);
-
-    // 初始无空白占位“网页”标签，也不自动启动浏览器。
-    expect(view.queryByText("网页")).toBeNull();
-    expect(view.queryByText("终端")).toBeNull();
-    expect(view.queryByText("任务")).toBeTruthy();
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_ensure")).toBe(false);
-
-    // 主动点击顶栏 + 创建/打开网页标签。
-    fireEvent.click(view.getByTitle("新建网页标签"));
-    await view.findByText("MeshAgent Preview");
-    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
-    expect(view.queryByTitle(/提取页面正文/)).toBeNull();
-    expect(view.queryByTitle(/桌面宽屏/)).toBeNull();
-    expect(view.queryByTitle(/下载/)).toBeNull();
-    expect(view.queryByTitle("输入键盘")).toBeNull();
-    expect(view.queryByRole("button", { name: /已打开页面/ })).toBeNull();
-
-    // 地址栏回车补全 https:// 并导航。
-    fireEvent.focus(addr);
-    fireEvent.change(addr, { target: { value: "example.com/start" } });
-    fireEvent.keyDown(addr, { key: "Enter" });
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) =>
-            cmd.type === "web_cdp_navigate" &&
-            cmd.action.kind === "goto" &&
-            cmd.action.url === "https://example.com/start",
-        ),
-      ).toBe(true);
-    });
-
-    // 关闭最后一个网页标签：彻底移除并切回文件页；后续收到 web_targets_changed(null) 也不重生。
-    const ensureBeforeClose = invokeSpy.mock.calls.filter(
-      ([, cmd]) => cmd.type === "web_browser_ensure",
-    ).length;
-    fireEvent.click(view.getByLabelText("关闭 MeshAgent Preview"));
-    await waitFor(() => {
-      expect(view.queryByText("MeshAgent Preview")).toBeNull();
-    });
-    expect(view.queryByText("网页")).toBeNull();
-    expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
-    expect(useMesh.getState().panels[session.id]?.tab).toBe("files");
-    await view.findByText("README.md");
-
-    // 模拟 Hub 广播关页后的 web_targets_changed(active_target_id: null)，不得触发 ensureWebBrowser 重生空白页。
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 0,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
-          type: "web_targets_changed",
-          owner_id: session.id,
-          active_target_id: null,
-        },
-      });
-    });
-    await waitFor(() => {
-      expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
-    });
-    expect(invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_browser_ensure").length).toBe(
-      ensureBeforeClose,
-    );
-  });
-
-  it("Workspace 网页标签按根会话隔离：支持多标签同步、MCP 新开页面与一键退出当前会话浏览器", async () => {
-    const sessions = useMesh.getState().sessions;
-    const rootA = sessions[0]!;
-    const rootB = sessions.find((s) => s.id !== rootA.id && !s.parent_id && !s.archived)!;
-    const hubId = useMesh.getState().hubId!;
-
-    useMesh.setState({ activeId: rootA.id, mode: "chat" });
-    togglePanel(rootA.id, false);
-    const view = render(<Workspace narrow={false} />);
-    fireEvent.click(view.getByTitle("新建网页标签"));
-    await view.findByText("MeshAgent Preview");
-
-    // 在 rootA 点 + 新开第二个标签页，两个页面并排显示。
-    fireEvent.click(view.getByTitle("新建网页标签"));
-    await view.findByText("新标签页");
-    expect(view.getByText("MeshAgent Preview")).toBeTruthy();
-
-    // 模拟 Agent 通过 MCP 在 rootA 新开页面（广播 web_targets_changed），顶栏自动同步显示。
-    await bridge!.invoke(hubId, {
-      type: "web_cdp_new_tab",
-      port: 9222,
-      url: "https://docs.example.com/",
-      session_id: rootA.id,
-    });
-    await view.findByText("https://docs.example.com/");
-
-    // rootB 的独立网页标签不受 rootA 关闭浏览器影响，且绝不串入 rootA 顶栏。
-    await bridge!.invoke(hubId, {
-      type: "web_cdp_new_tab",
-      port: 9222,
-      url: "https://b.example.com/",
-      session_id: rootB.id,
-    });
-    expect(view.queryByText("https://b.example.com/")).toBeNull();
-
-    // 点击「关闭全部网页并退出浏览器」仅清空 rootA 标签并切回文件页。
-    fireEvent.click(view.getByTitle("关闭全部网页并退出浏览器"));
-    await waitFor(() => {
-      expect(view.queryByText("MeshAgent Preview")).toBeNull();
-      expect(view.queryByText("https://docs.example.com/")).toBeNull();
-      expect(useMesh.getState().panels[rootA.id]?.tabs).toEqual([]);
-    });
-
-    // 即使随后收到 web_targets_changed 触发 syncFromHub 回流刷新，rootA 也绝不吞入 rootB 的网页标签。
-    const invokeSpy = vi.spyOn(bridge!, "invoke");
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 0,
-        ts: Date.now(),
-        session_id: rootA.id,
-        event: {
-          type: "web_targets_changed",
-          owner_id: rootA.id,
-          active_target_id: null,
-        },
-      });
-    });
-    await waitFor(() => {
-      expect(
-        invokeSpy.mock.calls.some(
-          ([, cmd]) => cmd.type === "web_cdp_targets" && cmd.session_id === rootA.id,
-        ),
-      ).toBe(true);
-    });
-    invokeSpy.mockRestore();
-    expect(useMesh.getState().panels[rootA.id]?.tabs).toEqual([]);
-    expect(view.queryByText("https://b.example.com/")).toBeNull();
-
-    const bTargets = await bridge!.invoke(hubId, {
-      type: "web_cdp_targets",
-      port: 9222,
-      session_id: rootB.id,
-    });
-    expect(bTargets.type).toBe("web_cdp_targets");
-    if (bTargets.type === "web_cdp_targets") {
-      expect(bTargets.targets.map((t) => t.url)).toEqual(["https://b.example.com/"]);
     }
   });
 
@@ -397,58 +242,5 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(container.textContent).toContain("重要结论保留");
     expect(container.textContent).toContain("foo");
     expect(container.textContent).not.toContain('"]');
-  });
-
-  it("新建网页标签直接在面板内建立无头推流，不弹出外部窗口也不展示切到 Chrome 窗口按钮", async () => {
-    const session = useMesh.getState().sessions[0]!;
-    const rawInvoke = bridge!.invoke.bind(bridge);
-    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(rawInvoke);
-    useMesh.setState((s) => ({
-      activeId: session.id,
-      mode: "chat",
-      hubs: s.hubs.map((h) =>
-        h.hubId === s.hubId ? { ...h, lanUrls: ["ws://127.0.0.1:19876/ws"] } : h,
-      ),
-    }));
-    vi.stubGlobal(
-      "Image",
-      class {
-        decode() {
-          return Promise.resolve();
-        }
-      },
-    );
-    togglePanel(session.id, false);
-    const view = render(<Workspace narrow={false} />);
-
-    fireEvent.click(view.getByTitle("新建网页标签"));
-    let attachedTabId = "";
-    await waitFor(() => {
-      const hit = invokeSpy.mock.calls.find(([, cmd]) => cmd.type === "web_cdp_attach");
-      expect(hit).toBeTruthy();
-      if (hit && hit[1].type === "web_cdp_attach") attachedTabId = hit[1].tab_id;
-    });
-    expect(view.queryByTitle("切到 Chrome 窗口")).toBeNull();
-    expect(view.queryByText("等待画面…")).toBeTruthy();
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 0,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
-          type: "web_screencast_frame",
-          tab_id: attachedTabId,
-          target_url: "https://example.com/",
-          title: "示例站点",
-          image_base64: "iVBORw0KGgo=",
-          width: 1280,
-          height: 800,
-        },
-      });
-    });
-    await waitFor(() => {
-      expect(view.queryByText("等待画面…")).toBeNull();
-    });
-    vi.unstubAllGlobals();
   });
 });

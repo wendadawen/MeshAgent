@@ -33,15 +33,7 @@ import type { OfflineCacheBackend } from "../src/state/offlineCacheIdb";
 import { addPendingSend, hasPendingSends } from "../src/state/pendingSends";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, restoreSessionList, useMesh } from "../src/state/store";
-import {
-  bumpWebSyncGen,
-  getWebSyncGen,
-  insertToComposer,
-  isWebTargetClosing,
-  markWebTargetClosing,
-  openWorkspaceCommit,
-  openWorkspaceFile,
-} from "../src/state/ui";
+import { insertToComposer, openWorkspaceCommit, openWorkspaceFile } from "../src/state/ui";
 import {
   createTestBridge,
   defaultHubReply,
@@ -111,17 +103,14 @@ describe("连接恢复、协作裁剪与清理泄漏专项回归", () => {
     stopConn = startConnection(bridge);
     await waitFor(() => expect(useMesh.getState().sessions.map((s) => s.id)).toEqual(["s-old"]));
 
-    // 预置活动会话、面板请求、输入框插入信号、乐观发送气泡、在途模型切换与网页同步代际。
+    // 预置活动会话、面板请求、输入框插入信号、乐观发送气泡与在途模型切换。
     openWorkspaceFile("s-old", "src/app.ts");
     openWorkspaceCommit("s-old", "abc123");
     insertToComposer("s-old", "@src/app.ts");
     addPendingSend({ key: "ps-1", sessionId: "s-old", text: "旧库在途消息", images: [], ts: 1 });
-    markWebTargetClosing("s-old", "t-old");
-    const webGenBefore = bumpWebSyncGen("s-old");
     const pendingModel = setModel("s-old", "gpt-5-mini", null, false, false);
     const epochBefore = currentHubEpoch();
     expect(hasPendingSends("s-old")).toBe(true);
-    expect(isWebTargetClosing("s-old", "t-old")).toBe(true);
 
     // 服务端 DB 重建导致 latestSeq 倒退（50 -> 1）且列表清空。
     sessions = [];
@@ -140,8 +129,6 @@ describe("连接恢复、协作裁剪与清理泄漏专项回归", () => {
     expect(after.gitCommitRequest).toBeNull();
     expect(after.composerInsert).toBeNull();
     expect(hasPendingSends("s-old")).toBe(false);
-    expect(isWebTargetClosing("s-old", "t-old")).toBe(false);
-    expect(getWebSyncGen("s-old")).not.toBe(webGenBefore);
 
     // 旧库在途 set_session_model 晚回包不得复活已删会话 s-old。
     setModelGate.resolve({ type: "session", ...oldSess, model: "gpt-5-mini", updated_at: 200 });

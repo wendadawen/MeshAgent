@@ -218,6 +218,7 @@ export function createTauriBridge(): ClientBridge {
       canAutoUpdate: !isMobile || hasAndroidBridge(),
       canScanQr: isMobile,
       hasHardwareKeyboard: !isMobile,
+      canNativeBrowser: false,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
     async pairHub(code: string): Promise<HubEntry> {

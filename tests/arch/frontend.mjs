@@ -26,9 +26,9 @@ import {
 } from "./frontendHelpers.mjs";
 
 const NATIVE_GLOBAL_RE =
-  /\b(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)\b/;
+  /\b(?:__mesh[A-Za-z0-9_]*|__MESH_ELECTRON__|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)\b/;
 const NATIVE_GLOBAL_IDENT_RE =
-  /^(?:__mesh[A-Za-z0-9_]*|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)$/;
+  /^(?:__mesh[A-Za-z0-9_]*|__MESH_ELECTRON__|__TAURI__|__TAURI_INTERNALS__|__TAURI_METADATA__|__TAURI_IPC__|__TAURI_POST_MESSAGE__|__TAURI_EVENT_PLUGIN_INTERNALS__|MeshAndroidHost|MeshAndroidUpdater|MeshAndroidBridge)$/;
 const ZUSTAND_HOOKS = new Set(["useMesh", "usePrefs", "useUpdater"]);
 const UNSTABLE_ARRAY_METHODS = new Set([
   "filter",
@@ -559,9 +559,10 @@ export function checkFrontendRules(root, walkFiles, rel, fail) {
   checkStateAcyclic(stateEdges, fail);
   finalizeCssChecks(cssInv, rel, fail);
 
-  // 测试与根 TS/JS 配置文件同样禁止 any / @ts-ignore
+  // 测试、根 TS/JS 配置文件与 Electron 主进程源码同样禁止 any / @ts-ignore
   const extraTs = [
     ...walkFiles(path.join(uiRoot, "tests"), isScriptFile),
+    ...walkFiles(path.join(root, "clients/desktop/electron"), isScriptFile),
     ...fs
       .readdirSync(uiRoot, { withFileTypes: true })
       .filter((e) => e.isFile() && isScriptFile(e.name))

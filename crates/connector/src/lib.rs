@@ -4,7 +4,6 @@
 
 mod bridge;
 mod conn;
-mod frames;
 mod html_preview;
 pub mod notify;
 mod pool;

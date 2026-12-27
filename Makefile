@@ -33,7 +33,7 @@ help:
 	@echo ""
 	@echo "MeshAgent 常用命令："
 	@echo ""
-	@echo "  make install          首次拉代码后，一键安装全部前端与 Tauri 依赖"
+	@echo "  make install          首次拉代码后，一键安装全部前端与桌面/移动端依赖"
 	@echo "  make dev              编译后台并开发模式启动桌面端"
 	@echo "  make build            本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release          正式发版打包 macOS 安装包与自动更新签名"
@@ -48,10 +48,8 @@ install:
 
 dev: export VERSION := $(VERSION)
 dev:
-	cargo build -p mesh-server
-	@set -e; \
-		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION}))'); \
-		MESHAGENT_APP_VERSION="$$VERSION" npm --prefix clients/desktop run dev -- --config "$$cfg"
+	cargo build -p mesh-server -p mesh-desktop-core
+	MESHAGENT_APP_VERSION="$$VERSION" npm --prefix clients/desktop run dev
 
 REQUIRE_DARWIN = @test "$(UNAME_S)" = "Darwin" || { echo "错误：make $@ 仅支持 macOS（当前系统：$(UNAME_S)）；Linux 可用 cargo build --release -p mesh-server 或 -p mesh-wss-relay" >&2; exit 1; }
 
@@ -66,41 +64,28 @@ endif
 build release: export VERSION := $(VERSION)
 build release: export HOST := $(HOST)
 
-# 本地打包独立的 macOS .app 应用（并行编译后台与前端，跳过 Tauri 二次构建前端）
+# 本地打包独立的 macOS .app 应用（并行编译后台、纯 Rust 桌面核心与前端，再用 Electron 封装）
 build:
 	$(REQUIRE_DARWIN)
 	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	@set -e; \
-		cargo build --release -p mesh-server & p1=$$!; \
+		cargo build --release -p mesh-server -p mesh-desktop-core & p1=$$!; \
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
-	mkdir -p "$$TARGET_DIR/bundle-bin"
-	cp "$$TARGET_DIR/release/mesh-server" "$$BUNDLE_BIN-$$HOST"
-	@set -e; \
-		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {externalBin: [process.env.BUNDLE_BIN]}}))'); \
-		npm --prefix clients/desktop run build -- --bundles app --config "$$cfg"
+	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac
 	$(VERIFY_APP)
 	@echo "打包完成：$$TARGET_DIR/release/bundle/macos/MeshAgent.app"
 
-# 正式发版打包 macOS 安装包（并行编译后台与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新包与签名）
+# 正式发版打包 macOS 安装包（并行编译后台、纯 Rust 桌面核心与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新签名）
 release:
 	$(REQUIRE_DARWIN)
 	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
 	rm -rf "$$TARGET_DIR/release/bundle"
 	@set -e; \
-		cargo build --release $(RELEASE_CARGO_FLAGS) -p mesh-server & p1=$$!; \
+		cargo build --release $(RELEASE_CARGO_FLAGS) -p mesh-server -p mesh-desktop-core & p1=$$!; \
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
-	mkdir -p "$$TARGET_DIR/bundle-bin"
-	cp "$$TARGET_DIR/release/mesh-server" "$$BUNDLE_BIN-$$HOST"
-	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
-		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true, externalBin: [process.env.BUNDLE_BIN]}}))'); \
-		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config "$$cfg" $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
-	else \
-		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
-		cfg=$$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, build: {beforeBuildCommand: ""}, bundle: {externalBin: [process.env.BUNDLE_BIN]}}))'); \
-		npm --prefix clients/desktop run build -- --config "$$cfg" $(if $(RELEASE_CARGO_FLAGS),-- $(RELEASE_CARGO_FLAGS),); \
-	fi
+	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac -- --release
 	$(VERIFY_APP)
 	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
 
@@ -126,13 +111,14 @@ test:
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
 	@set -e; \
-		(npm --prefix clients/ui run check \
+		(npm --prefix clients/desktop run check \
+			&& npm --prefix clients/ui run check \
 			&& npm --prefix clients/ui test \
 			&& npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir) & p1=$$!; \
 		(cargo clippy --workspace --all-targets -- -D warnings \
 			&& cargo check --locked -p mesh-wss-relay --all-targets \
 			&& cargo check --locked -p mesh-updater --no-default-features \
-			&& cargo build --workspace --bin mesh-server \
+			&& cargo build --workspace --bin mesh-server --bin mesh-desktop-core \
 			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --exclude mesh-protocol --lib --bins --tests) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 

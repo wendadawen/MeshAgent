@@ -20,7 +20,7 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-/// 回收单个归档子会话的后台凭据、后台任务与网页预览推流（绝不触碰父会话的 `web_proxy`）。
+/// 回收单个归档子会话的后台凭据、后台任务与托管浏览器标签页（绝不触碰父会话的 `web_proxy`）。
 pub(crate) async fn cleanup_child_resources(
     bg_mcp: &crate::workspace::BgMcpServer,
     bg_tasks: &crate::workspace::BackgroundTaskManager,
@@ -29,7 +29,7 @@ pub(crate) async fn cleanup_child_resources(
 ) {
     bg_mcp.revoke_session(child_id);
     bg_tasks.stop_for_session(child_id).await;
-    web_preview.detach_for_session(child_id).await;
+    web_preview.cleanup_session_owner(child_id).await;
 }
 
 /// 取消归档收尾：无论整体是否部分报错，均按当前已落盘状态恢复未归档父会话与全部未归档子会话的后台任务闸门。
@@ -63,7 +63,7 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
     if let Some(proxy) = &state.web_proxy {
         proxy.revoke_owner(session_id);
     }
-    tokio::join!(state.web_preview.detach_for_session(session_id), async {
+    tokio::join!(state.web_preview.cleanup_session_owner(session_id), async {
         state.bg_tasks.stop_for_session(session_id).await;
         match state.sessions.list_child_sessions(session_id, true).await {
             Ok(children) => {

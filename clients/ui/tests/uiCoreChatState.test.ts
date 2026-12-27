@@ -5,7 +5,7 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateConfig, UpdateState } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
-import type { CdpTargetInfo, Command, Reply, Session } from "../src/protocol";
+import type { Command, Reply, Session } from "../src/protocol";
 import {
   answer,
   decide,
@@ -34,17 +34,7 @@ import {
 } from "../src/state/sessionIndex";
 import { ingest, loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
-import {
-  bumpWebSyncGen,
-  clearWebTargetSyncState,
-  draftOf,
-  finishWebTargetClosing,
-  getWebSyncGen,
-  isWebTargetClosing,
-  markWebTargetClosing,
-  setDraft,
-  syncWebTabs,
-} from "../src/state/ui";
+import { draftOf, setDraft } from "../src/state/ui";
 import { initUpdater, saveUpdateConfig, useUpdater } from "../src/state/updater";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 import { deferred, resetMeshState, testDetail, testEnvelope } from "./fixtures/domain";
@@ -78,7 +68,6 @@ describe("UI state 核心缺陷回归", () => {
 
   beforeEach(() => {
     loadingBuffers.clear();
-    clearWebTargetSyncState();
     clearSessionMergeState();
     resetNotificationTarget();
     usePrefs.setState({ lastHubId: null, lastByHub: {} });
@@ -89,51 +78,9 @@ describe("UI state 核心缺陷回归", () => {
     stopConn?.();
     stopConn = null;
     loadingBuffers.clear();
-    clearWebTargetSyncState();
     clearSessionMergeState();
     resetNotificationTarget();
     vi.restoreAllMocks();
-  });
-
-  it("P1-D5：共享关标签状态与同步代际拦截慢刷新复活，且切 Hub 时清空", async () => {
-    const t1: CdpTargetInfo = {
-      id: "t1",
-      title: "页1",
-      url: "https://a.test",
-      ws_url: "ws://127.0.0.1:9222/t1",
-    };
-    const t2: CdpTargetInfo = {
-      id: "t2",
-      title: "页2",
-      url: "https://b.test",
-      ws_url: "ws://127.0.0.1:9222/t2",
-    };
-    syncWebTabs("s1", 9222, [t1, t2], "t1");
-    expect(useMesh.getState().panels.s1?.tabs.map((x) => x.cdpTarget?.id)).toEqual(["t1", "t2"]);
-
-    const oldGen = getWebSyncGen("s1");
-    markWebTargetClosing("s1", "t1");
-    expect(isWebTargetClosing("s1", "t1")).toBe(true);
-    // 未传 expectedGen 的旧四参调用也会统一过滤关闭中的 targetId。
-    syncWebTabs("s1", 9222, [t1, t2], "t1");
-    expect(useMesh.getState().panels.s1?.tabs.map((x) => x.cdpTarget?.id)).toEqual(["t2"]);
-
-    const newGen = bumpWebSyncGen("s1");
-    expect(newGen).toBeGreaterThan(oldGen);
-    finishWebTargetClosing("s1", "t1");
-    expect(isWebTargetClosing("s1", "t1")).toBe(false);
-    // 关闭完成后，旧代际的慢列表回包仍会被忽略，绝不复活 t1。
-    syncWebTabs("s1", 9222, [t1, t2], null, oldGen);
-    expect(useMesh.getState().panels.s1?.tabs.map((x) => x.cdpTarget?.id)).toEqual(["t2"]);
-
-    // 切 Hub 时 clearHubState 会清空关闭中标记并单调推进同步代际，阻止旧 Hub 预期代际串写新 Hub（BUG-979）。
-    markWebTargetClosing("s1", "t2");
-    const h = makeHarness({ "hub-a": [sess("s1", "A")], "hub-b": [sess("s2", "B")] });
-    stopConn = startConnection(h.bridge);
-    await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
-    await connectHub("hub-b");
-    expect(isWebTargetClosing("s1", "t2")).toBe(false);
-    expect(getWebSyncGen("s1")).toBeGreaterThan(newGen);
   });
 
   it("P1-D8：hubActions 整表设置写操作按 epoch 串行排队，并发跨厂商修改互不覆盖", async () => {

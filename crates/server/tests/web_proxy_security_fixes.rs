@@ -10,7 +10,6 @@ use mesh_server::workspace::{WebCdpProxy, WebPreviewManager};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::http::Uri;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -19,8 +18,7 @@ fn make_temp_mgr(tag: &str) -> TestResult<(PathBuf, WebPreviewManager)> {
     let dir =
         std::env::temp_dir().join(format!("mesh-web-proxy-sec-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir)?;
-    let (tx, _) = broadcast::channel(8);
-    Ok((dir.clone(), WebPreviewManager::new(dir, tx)))
+    Ok((dir.clone(), WebPreviewManager::new(dir)))
 }
 
 fn parse_endpoint(ep: &str) -> TestResult<(u16, String)> {
@@ -455,7 +453,7 @@ async fn bug_916_disable_latch_blocks_issuance_and_reenable_restores() -> TestRe
     assert_ne!(new_tok, old_tok);
 
     drop(proxy);
-    mgr.shutdown_all().await;
+    mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -506,7 +504,7 @@ async fn bug_916_concurrent_toctou_disable_leaves_no_usable_token_or_file() -> T
     }
 
     drop(proxy);
-    mgr.shutdown_all().await;
+    mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -544,7 +542,7 @@ async fn bug_946_dropping_proxy_without_explicit_shutdown_releases_port_and_toke
     .unwrap_or(false);
     assert!(released, "Drop 后回环端口 127.0.0.1:{port} 必须及时释放");
 
-    mgr.shutdown_all().await;
+    mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

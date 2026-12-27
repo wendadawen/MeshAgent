@@ -1,5 +1,6 @@
 //! 单连接定时与关闭行为回归。
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
@@ -10,10 +11,8 @@ use tokio::time::Instant;
 use super::super::beat::resumed;
 use super::super::io::{
     ConnIo, ConnTasks, HeartbeatSlot, OutboundHeartbeat, OutboundRpc, Pending, PendingWaiter,
-    reap_abandoned,
 };
 use super::*;
-use crate::frames::FrameSlots;
 use crate::traits::ConnectorError;
 
 #[test]
@@ -49,7 +48,6 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
         writing_hb_seq: Arc::new(AtomicU64::new(0)),
         write_started_us: Arc::new(AtomicU64::new(0)),
         last_write_progress_us: Arc::new(AtomicU64::new(0)),
-        frame_gen: Arc::new(AtomicU64::new(0)),
         tasks: Some(ConnTasks {
             reader: tokio::spawn(std::future::pending()),
             writer,
@@ -83,65 +81,6 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     .expect("写任务未按时退出");
 }
 
-#[test]
-fn abandoned_attach_releases_its_ticket_but_not_a_newer_attach() {
-    let slots = FrameSlots::default();
-    let attach = mesh_protocol::Command::WebCdpAttach {
-        tab_id: "tab".into(),
-        session_id: "s".into(),
-        ws_url: String::new(),
-        max_width: 10,
-        max_height: 10,
-        device_scale_factor: None,
-        mobile: None,
-    };
-    let frame = || EventEnvelope {
-        seq: 0,
-        ts: 1,
-        session_id: Some("s".into()),
-        event: Event::WebScreencastFrame {
-            tab_id: "tab".into(),
-            target_url: String::new(),
-            title: String::new(),
-            image_base64: "frame".into(),
-            width: 10,
-            height: 10,
-            frame_id: None,
-        },
-    };
-    let (old, old_rx) = oneshot::channel();
-    let (new, new_rx) = oneshot::channel();
-    let now = Instant::now();
-    let mut pending = Pending::from([
-        (
-            1,
-            PendingWaiter {
-                reply_tx: old,
-                submitted_at: now,
-            },
-        ),
-        (
-            2,
-            PendingWaiter {
-                reply_tx: new,
-                submitted_at: now,
-            },
-        ),
-    ]);
-    slots.command("h", 1, &attach);
-    slots.command("h", 2, &attach);
-    drop(old_rx);
-    reap_abandoned(&mut pending, &slots, "h");
-    assert_eq!(pending.len(), 1);
-    let ticket = slots.offer("h", frame()).unwrap();
-    drop(new_rx);
-    reap_abandoned(&mut pending, &slots, "h");
-    assert!(pending.is_empty());
-    slots.release(ticket);
-    assert!(slots.take().is_none());
-    assert!(slots.offer("h", frame()).is_none());
-}
-
 #[tokio::test]
 async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
     use crate::conn::test_harness::{SendGateMode, mock_pair};
@@ -149,7 +88,7 @@ async fn writer_skips_expired_rpc_and_prioritizes_heartbeat() {
     let (gate_tx, gate_rx) = oneshot::channel();
     let (ch, mut peer) = mock_pair("test");
     let ch = Box::new(ch.with_send_gate(SendGateMode::Any, gate_rx, None));
-    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h".into());
+    let io = ConnIo::start(ch);
 
     // 先压入一条慢消息占住 writer，再压入一条已过期 RPC 与一条心跳。
     io.outgoing
@@ -320,7 +259,6 @@ async fn cancelled_shutdown_with_pending_aborts_writer_before_failing_pending() 
         writing_hb_seq: Arc::new(AtomicU64::new(0)),
         write_started_us: Arc::new(AtomicU64::new(0)),
         last_write_progress_us: Arc::new(AtomicU64::new(0)),
-        frame_gen: Arc::new(AtomicU64::new(0)),
         tasks: Some(ConnTasks {
             reader: tokio::spawn(std::future::pending()),
             writer,

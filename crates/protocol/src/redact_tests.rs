@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use super::redact_url_for_debug;
-use crate::{CdpTargetInfo, Event, ExternalMcpServer, Reply, WebBrowserInfo, WebDialogKind};
+use crate::ExternalMcpServer;
 
 #[test]
 fn redact_url_fixes_password_with_at_and_slash_and_nested_variants() {
@@ -121,75 +121,6 @@ fn redact_url_fixes_password_with_at_and_slash_and_nested_variants() {
             );
         }
     }
-}
-
-#[test]
-fn cdp_target_and_web_events_redact_urls_in_debug() {
-    let raw_url = "https://alice:hunter2@app.example.com/page?token=tok_123#access_token=frag_456";
-    let raw_ws = "wss://dev:pw/s@127.0.0.1:9222/devtools/page/1?secret=ws_789#h";
-    let target = CdpTargetInfo {
-        id: "t-1".into(),
-        title: "Demo".into(),
-        url: raw_url.into(),
-        ws_url: raw_ws.into(),
-    };
-    let secrets = [
-        "alice", "hunter2", "tok_123", "frag_456", "dev:pw", "ws_789",
-    ];
-
-    let dbg_target = format!("{target:?}");
-    let dbg_browser = format!(
-        "{:?}",
-        Reply::WebBrowser(WebBrowserInfo {
-            port: 9222,
-            targets: vec![target.clone()],
-        })
-    );
-    let dbg_targets = format!(
-        "{:?}",
-        Reply::WebCdpTargets {
-            targets: vec![target.clone()],
-        }
-    );
-    let dbg_one = format!("{:?}", Reply::WebCdpTarget(target));
-    let dbg_frame = format!(
-        "{:?}",
-        Event::WebScreencastFrame {
-            tab_id: "tab-1".into(),
-            target_url: raw_url.into(),
-            title: "Demo".into(),
-            image_base64: "abc".into(),
-            width: 800,
-            height: 600,
-            frame_id: Some(1),
-        }
-    );
-    let dbg_dialog = format!(
-        "{:?}",
-        Event::WebDialogOpening {
-            tab_id: "tab-1".into(),
-            dialog_type: WebDialogKind::Alert,
-            message: "hi".into(),
-            default_prompt: None,
-            url: raw_url.into(),
-        }
-    );
-
-    for out in [
-        &dbg_target,
-        &dbg_browser,
-        &dbg_targets,
-        &dbg_one,
-        &dbg_frame,
-        &dbg_dialog,
-    ] {
-        assert!(out.contains("[REDACTED]"), "缺少脱敏标记: {out}");
-        for s in secrets {
-            assert!(!out.contains(s), "Debug 输出泄露 {s:?}: {out}");
-        }
-    }
-    assert!(dbg_frame.contains("https://[REDACTED]@app.example.com/page?[REDACTED]#[REDACTED]"));
-    assert!(dbg_dialog.contains("https://[REDACTED]@app.example.com/page?[REDACTED]#[REDACTED]"));
 }
 
 #[test]

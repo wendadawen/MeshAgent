@@ -1,0 +1,391 @@
+// Electron 原生桥、desktopBrowser 状态层、新版 WebTab 视口/遮罩联动与双端「网页」标签显隐单测。
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadBridge } from "../src/bridge";
+import { createElectronBridge } from "../src/bridge/electron";
+import type {
+  DesktopBrowserBounds,
+  DesktopBrowserBridge,
+  DesktopBrowserState,
+} from "../src/bridge/interface";
+import * as connection from "../src/state/connection";
+import {
+  bindDesktopBrowser,
+  normalizeDesktopBrowserUrl,
+  openDesktopBrowserUrl,
+  popNativeBrowserOverlay,
+  pushNativeBrowserOverlay,
+  setDesktopBrowserVisible,
+  useDesktopBrowser,
+} from "../src/state/desktopBrowser";
+import { useMesh } from "../src/state/store";
+import * as workspace from "../src/state/workspace";
+import { TasksTab } from "../src/views/workspace/TasksTab";
+import { WebTab } from "../src/views/workspace/WebTab";
+import { Workspace } from "../src/views/workspace/Workspace";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testCaps,
+  testConnectedState,
+  testHub,
+} from "./fixtures/bridge";
+import { resetMeshState, testSession } from "./fixtures/domain";
+
+function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
+  let state: DesktopBrowserState = {
+    tabs: [],
+    activeId: null,
+    visible: false,
+    ...initial,
+  };
+  const listeners = new Set<(next: DesktopBrowserState) => void>();
+  const setBounds = vi.fn<(bounds: DesktopBrowserBounds) => void>();
+  const setVisible = vi.fn<(visible: boolean) => void>();
+  const createTab = vi.fn(async (url?: string) => {
+    const id = `tab-${state.tabs.length + 1}`;
+    state = {
+      ...state,
+      activeId: id,
+      tabs: [
+        ...state.tabs,
+        {
+          id,
+          title: url ? "已打开页面" : "新标签页",
+          url: url ?? "about:blank",
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ],
+    };
+    for (const fn of listeners) fn(state);
+    return id;
+  });
+  const closeTab = vi.fn(async (id: string) => {
+    const nextTabs = state.tabs.filter((t) => t.id !== id);
+    state = { ...state, tabs: nextTabs, activeId: nextTabs[0]?.id ?? null };
+    for (const fn of listeners) fn(state);
+  });
+  const activateTab = vi.fn(async (id: string) => {
+    state = { ...state, activeId: id };
+    for (const fn of listeners) fn(state);
+  });
+  const navigate = vi.fn(async (url: string) => {
+    state = {
+      ...state,
+      tabs: state.tabs.map((t) => (t.id === state.activeId ? { ...t, url } : t)),
+    };
+    for (const fn of listeners) fn(state);
+  });
+  const navAction = vi.fn(async () => undefined);
+  const toggleDevTools = vi.fn(async () => undefined);
+  const closeAllTabs = vi.fn(async () => {
+    state = { ...state, tabs: [], activeId: null, visible: false };
+    for (const fn of listeners) fn(state);
+  });
+
+  const api: DesktopBrowserBridge = {
+    getState: vi.fn(async () => state),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    setBounds,
+    setVisible,
+    createTab,
+    closeTab,
+    activateTab,
+    navigate,
+    navAction,
+    toggleDevTools,
+    closeAllTabs,
+  };
+
+  const emitState = (next: DesktopBrowserState) => {
+    state = next;
+    for (const fn of listeners) fn(next);
+  };
+
+  return {
+    api,
+    emitState,
+    setBounds,
+    setVisible,
+    createTab,
+    closeTab,
+    activateTab,
+    navigate,
+    navAction,
+    toggleDevTools,
+    closeAllTabs,
+  };
+}
+
+let stopConn: (() => void) | null = null;
+
+beforeEach(() => {
+  useDesktopBrowser.setState({ tabs: [], activeId: null, visible: false, overlayCount: 0 });
+  resetMeshState({
+    hubId: "hub-1",
+    mode: "chat",
+    connection: testConnectedState("hub-1", "Hub 1"),
+  });
+});
+
+afterEach(() => {
+  stopConn?.();
+  stopConn = null;
+  delete (window as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__;
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("Electron 桥接与 native browser 能力探测", () => {
+  it("createElectronBridge 正确声明能力位、标准化错误并挂载 browser 控制面", async () => {
+    const fakeBrowser = createFakeBrowser();
+    const invoke = vi.fn(async (method: string) => {
+      if (method === "mesh_local_hub_status") {
+        return { supported: true, running: true, pairingCode: null };
+      }
+      if (method === "mesh_open_external") {
+        throw { code: "invalid_input", detail: "bad url" };
+      }
+      return undefined;
+    });
+    const onBridgeEvent = vi.fn(() => () => undefined);
+    const onHostResume = vi.fn(() => () => undefined);
+
+    (window as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__ = {
+      platform: "macos",
+      invoke,
+      onBridgeEvent,
+      onHostResume,
+      browser: fakeBrowser.api,
+    };
+
+    const bridge = createElectronBridge();
+    expect(bridge.capabilities).toEqual({
+      platform: "macos",
+      canStartLocalHub: true,
+      canNativeNotify: true,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
+      canAutoUpdate: true,
+      canScanQr: false,
+      hasHardwareKeyboard: true,
+      canNativeBrowser: true,
+    });
+    expect(bridge.browser).toBe(fakeBrowser.api);
+    await expect(bridge.localHubStatus()).resolves.toEqual({
+      supported: true,
+      running: true,
+      pairingCode: null,
+    });
+    await expect(bridge.openExternal("bad")).rejects.toMatchObject({
+      code: "invalid_input",
+      detail: "bad url",
+      localHost: true,
+      message: "无法打开外部链接",
+    });
+
+    const loaded = await loadBridge();
+    expect(loaded.capabilities.canNativeBrowser).toBe(true);
+  });
+});
+
+describe("desktopBrowser 状态层与遮罩计数", () => {
+  it("bindDesktopBrowser 同步初始状态、响应推送并在 overlayCount > 0 时阻断显示", async () => {
+    const fakeBrowser = createFakeBrowser({
+      tabs: [
+        {
+          id: "t1",
+          title: "本地应用",
+          url: "http://127.0.0.1:5173/",
+          loading: false,
+          canGoBack: true,
+          canGoForward: false,
+        },
+      ],
+      activeId: "t1",
+      visible: false,
+    });
+    const { bridge, emit } = createTestBridge({
+      capabilities: { canNativeBrowser: true },
+      browser: fakeBrowser.api,
+      listHubs: async () => [testHub("hub-1", "Hub 1")],
+      connect: async () => {
+        emit({
+          kind: "state_changed",
+          hubId: "hub-1",
+          connection: testConnectedState("hub-1", "Hub 1"),
+        });
+      },
+      getHubState: async () => testConnectedState("hub-1", "Hub 1"),
+      invoke: async (_hubId, cmd) => defaultHubReply(cmd),
+    });
+
+    stopConn = connection.startConnection(bridge);
+    await waitFor(() => expect(useDesktopBrowser.getState().tabs).toHaveLength(1));
+
+    setDesktopBrowserVisible(true);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
+
+    pushNativeBrowserOverlay();
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+    setDesktopBrowserVisible(true);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+
+    popNativeBrowserOverlay();
+    setDesktopBrowserVisible(true);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
+
+    await openDesktopBrowserUrl("s1", "127.0.0.1:3000");
+    expect(useMesh.getState().panels.s1?.open).toBe(true);
+    expect(useMesh.getState().panels.s1?.tab).toBe("web");
+    expect(fakeBrowser.createTab).toHaveBeenCalledWith("http://127.0.0.1:3000/");
+
+    expect(normalizeDesktopBrowserUrl("javascript:alert(1)")).toBeNull();
+    expect(normalizeDesktopBrowserUrl("about:blank")).toBe("about:blank");
+
+    const off = bindDesktopBrowser(bridge);
+    off();
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
+  it("无标签显示空态并隐藏原生视图；有标签时同步 bounds 并在遮罩/弹窗/卸载时隐藏", async () => {
+    const fakeBrowser = createFakeBrowser();
+    const { bridge } = createTestBridge({
+      capabilities: { canNativeBrowser: true },
+      browser: fakeBrowser.api,
+    });
+    stopConn = connection.startConnection(bridge);
+
+    const { rerender, unmount } = render(<WebTab active />);
+    await waitFor(() => expect(screen.getByText("未打开任何网页标签")).toBeTruthy());
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+
+    // 新建标签后渲染视口占位区并同步矩形给 Electron 主进程。
+    fireEvent.click(screen.getAllByRole("button", { name: "新建网页标签" })[1]!);
+    await waitFor(() =>
+      expect(document.querySelector('[data-browser-viewport="true"]')).toBeTruthy(),
+    );
+
+    const vp = document.querySelector('[data-browser-viewport="true"]') as HTMLDivElement;
+    vi.spyOn(vp, "getBoundingClientRect").mockReturnValue({
+      left: 320,
+      top: 96,
+      right: 920,
+      bottom: 696,
+      width: 600,
+      height: 600,
+      x: 320,
+      y: 96,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(fakeBrowser.setBounds).toHaveBeenCalledWith({
+      x: 320,
+      y: 96,
+      width: 600,
+      height: 600,
+    });
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
+
+    // 打开 DOM 模态弹窗时自动隐藏原生视图。
+    const dlg = document.createElement("div");
+    dlg.setAttribute("role", "dialog");
+    document.body.appendChild(dlg);
+    try {
+      await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false));
+    } finally {
+      dlg.remove();
+    }
+    await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true));
+
+    // 地址栏回车触发导航。
+    const urlInput = screen.getByLabelText("网页地址") as HTMLInputElement;
+    fireEvent.focus(urlInput);
+    fireEvent.change(urlInput, { target: { value: "localhost:8080" } });
+    fireEvent.submit(urlInput.closest("form")!);
+    await waitFor(() =>
+      expect(fakeBrowser.navigate).toHaveBeenCalledWith("http://localhost:8080/"),
+    );
+
+    // 失活或卸载时必定隐藏原生视图。
+    rerender(<WebTab active={false} />);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+    unmount();
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+  });
+
+  it("Workspace 在桌面端显示「网页」标签，在手机端隐藏并把持久化 web 自动回落为 files", async () => {
+    const s1 = testSession({ id: "s1", cwd: "/repo" });
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+
+    // 桌面端 Electron
+    vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: true }));
+    useMesh.setState({
+      sessions: [s1],
+      activeId: "s1",
+      panels: { s1: { open: true, tab: "web" } },
+    });
+    const desktopView = render(<Workspace narrow={false} />);
+    expect(screen.getByRole("tab", { name: "网页" })).toBeTruthy();
+    expect(screen.getByText("未打开任何网页标签")).toBeTruthy();
+    desktopView.unmount();
+
+    // 手机端 Android
+    vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: false }));
+    useMesh.setState({
+      sessions: [s1],
+      activeId: "s1",
+      panels: { s1: { open: true, tab: "web" } },
+    });
+    render(<Workspace narrow={false} />);
+    expect(screen.queryByRole("tab", { name: "网页" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("TasksTab 仅在 canNativeBrowser 为 true 时显示监听端口打开按钮", async () => {
+    const s1 = testSession({ id: "s1" });
+    vi.spyOn(workspace, "listBgTasks").mockResolvedValue([]);
+    vi.spyOn(workspace, "listSessionProcessTree").mockResolvedValue([
+      {
+        pid: 1001,
+        ppid: 1,
+        command: "node dev",
+        cpu_percent_tenths: 5,
+        memory_bytes: 1024 * 1024,
+        elapsed: "00:10",
+        is_root: false,
+        listening_ports: [3000],
+      },
+    ]);
+    useMesh.setState({ sessions: [s1], activeId: "s1" });
+
+    // 手机端：不展示「在网页面板打开」按钮，仅保留端口文本与复制按钮。
+    vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: false }));
+    const mobileView = render(<TasksTab session={s1} active />);
+    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    await waitFor(() => expect(screen.getByText(":3000")).toBeTruthy());
+    expect(screen.queryByTitle("在网页面板打开 http://127.0.0.1:3000")).toBeNull();
+    expect(screen.getByTitle("复制 http://127.0.0.1:3000")).toBeTruthy();
+    mobileView.unmount();
+
+    // 桌面端：展示「在网页面板打开」按钮。
+    vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: true }));
+    render(<TasksTab session={s1} active />);
+    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    await waitFor(() =>
+      expect(screen.getByTitle("在网页面板打开 http://127.0.0.1:3000")).toBeTruthy(),
+    );
+  });
+});

@@ -1,7 +1,6 @@
-// 浏览器模拟桥的工作区与日志处理器（文件树、Git、任务、宿主机浏览器实况）。
+// 浏览器模拟桥的工作区与日志处理器（文件树、Git、任务与服务日志）。
 
 import type {
-  CdpTargetInfo,
   Command,
   Event,
   FileEntry,
@@ -36,13 +35,6 @@ const SAMPLE_COMMIT: GitCommitInfo = {
   refs: ["HEAD -> main"],
 };
 
-const mkTab = (id: string, title: string, url: string, port = 9222): CdpTargetInfo => ({
-  id,
-  title,
-  url,
-  ws_url: `ws://127.0.0.1:${port}/devtools/page/${id}`,
-});
-
 const utf8Len = (s: string) => new TextEncoder().encode(s).length;
 const toBase64 = (s: string) =>
   btoa(Array.from(new TextEncoder().encode(s), (b) => String.fromCharCode(b)).join(""));
@@ -50,25 +42,6 @@ const toBase64 = (s: string) =>
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const procKilled = new Set<number>();
   const bgStopped = new Set<string>();
-  let tabSeq = 1;
-  const mockTabs = new Map<string, CdpTargetInfo[]>();
-
-  const requireOwner = (sessionId: string): string => {
-    const s = deps.find(sessionId);
-    if (!s) throw mockError("not_found");
-    if (s.archived) throw mockError("session_archived");
-    return s.parent_id ?? s.id;
-  };
-  const ownerTabs = (owner: string) => mockTabs.get(owner) ?? [];
-  const setOwnerTabs = (owner: string, next: CdpTargetInfo[], active: string | null) => {
-    if (next.length === 0) mockTabs.delete(owner);
-    else mockTabs.set(owner, next);
-    deps.pushEphemeral(owner, {
-      type: "web_targets_changed",
-      owner_id: owner,
-      active_target_id: active,
-    });
-  };
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel}/` : "";
@@ -260,58 +233,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           truncated: false,
           size_bytes: 68,
         };
-      case "web_browser_status": {
-        const targets = [...mockTabs.values()].flat();
-        return { type: "web_browser", port: targets.length > 0 ? 9222 : 0, targets };
-      }
-      case "web_browser_close":
-        setOwnerTabs(requireOwner(command.session_id), [], null);
-        return { type: "ok" };
-      case "web_browser_ensure": {
-        const owner = requireOwner(command.session_id);
-        let tabs = ownerTabs(owner);
-        if (tabs.length === 0) {
-          tabs = [mkTab(`tab-${++tabSeq}`, "MeshAgent Preview", "https://example.com/")];
-          mockTabs.set(owner, tabs);
-        }
-        return { type: "web_browser", port: 9222, targets: tabs };
-      }
-      case "web_cdp_targets":
-        return { type: "web_cdp_targets", targets: ownerTabs(requireOwner(command.session_id)) };
-      case "web_cdp_new_tab": {
-        const owner = requireOwner(command.session_id);
-        const created = mkTab(
-          `tab-${++tabSeq}`,
-          command.url || "新标签页",
-          command.url || "about:blank",
-          command.port,
-        );
-        setOwnerTabs(owner, [...ownerTabs(owner), created], created.id);
-        return { type: "web_cdp_target", ...created };
-      }
-      case "web_cdp_close_tab": {
-        const owner = requireOwner(command.session_id);
-        setOwnerTabs(
-          owner,
-          ownerTabs(owner).filter((t) => t.id !== command.target_id),
-          null,
-        );
-        return { type: "ok" };
-      }
-      case "web_cdp_extract_selection":
-        return { type: "web_cdp_text", text: "MeshAgent Preview" };
-      case "web_cdp_attach":
-      case "web_cdp_set_file_input":
-        requireOwner(command.session_id);
-        return { type: "ok" };
-      case "web_cdp_resize":
-      case "web_cdp_detach":
-      case "web_cdp_input":
-      case "web_cdp_navigate":
-      case "web_cdp_frame_ack":
-      case "web_cdp_handle_dialog":
-      case "web_cdp_select_option":
-        return { type: "ok" };
       default:
         return null;
     }

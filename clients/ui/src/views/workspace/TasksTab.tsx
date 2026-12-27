@@ -6,6 +6,8 @@ import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
+import { capabilities } from "../../state/connection";
+import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
 import { errorLine, fail, reportError, toError } from "../../state/errors";
 import { titleOf } from "../../lib/format";
 import { useTaskOwnerIds } from "../../state/selectors";
@@ -19,7 +21,6 @@ import {
 } from "../../state/workspace";
 import { onWorkspaceEvent } from "../../state/workspaceEvents";
 import { useConfirmAction, useNow } from "../hooks";
-import { openLocalUrlInWebTab } from "./openWebUrl";
 import { ProcessTreeCard, procKeyOf } from "./ProcessTreeCard";
 import { TaskItemRow, type OwnedBgTask } from "./TaskItemRow";
 import { isInternalInfraProcess, processDepths, validListeningPorts } from "./taskHelpers";
@@ -55,6 +56,7 @@ export function TasksTab(props: { session: Session; active?: boolean }) {
 function TasksPane(props: { session: Session; connected: boolean; active: boolean }) {
   const { session, connected, active } = props;
   const archived = Boolean(session.archived);
+  const canNativeBrowser = capabilities().canNativeBrowser;
   const owners = useTaskOwnerIds(session.id);
   const ownerTitles = useMesh(
     useShallow((s) => {
@@ -374,18 +376,26 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   const openPort = useCallback(
     (port: number) => {
-      if (!connected || archived || !Number.isInteger(port) || port < 1 || port > 65535) return;
+      if (
+        !canNativeBrowser ||
+        !connected ||
+        archived ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535
+      )
+        return;
       // 同步写锁防同帧连点重复打开多个网页标签。
       if (openingPortsRef.current.has(port)) return;
       openingPortsRef.current.add(port);
       const key = `port:${port}`;
       setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
-      void openLocalUrlInWebTab(session.id, `http://127.0.0.1:${port}`).finally(() => {
+      void openDesktopBrowserUrl(session.id, `http://127.0.0.1:${port}`).finally(() => {
         openingPortsRef.current.delete(port);
         if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
       });
     },
-    [connected, archived, session.id, guard],
+    [canNativeBrowser, connected, archived, session.id, guard],
   );
 
   const toggleTaskLog = useCallback((key: string) => {
@@ -491,7 +501,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           onTogglePid={togglePid}
           onToggleInternal={toggleInternal}
           onConfirmKill={confirmKillProc}
-          onOpenPort={openPort}
+          onOpenPort={canNativeBrowser ? openPort : undefined}
         />
 
         {historyTasks.length > 0 ? (

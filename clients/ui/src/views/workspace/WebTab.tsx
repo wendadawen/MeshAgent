@@ -1,124 +1,259 @@
-// 工作区「网页」视图：地址栏导航、实时交互画布与会话/Hub/断线严格隔离。
+// 工作区「网页」面板（仅 Electron 桌面端）：原生 Chromium 标签栏、工具栏与 WebContentsView 视口同步。
 
-import { useCallback, useState } from "react";
-import { Button } from "../../components/controls";
-import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { reportError } from "../../state/errors";
-import type { PanelTabItem, Session } from "../../state/types";
-import { bumpWebSyncGen, syncWebTabs } from "../../state/ui";
-import { closeWebBrowser } from "../../state/workspace";
-import { useWebCdpSession } from "./useWebCdpSession";
-import { WebNavBar } from "./WebAddressForm";
-import { WebKeyboardBar } from "./WebKeyboardBar";
-import { WebOverlayDialogs } from "./WebOverlayDialogs";
-import { WebStage } from "./WebStage";
+import { useEffect, useRef, useState } from "react";
+import { observeElementResize } from "../../components/asyncHooks";
+import { Button, IconButton } from "../../components/controls";
+import { Icon } from "../../components/Icon";
+import { useCompositionGuard } from "../../components/keys";
+import { capabilities } from "../../state/connection";
+import {
+  activateDesktopBrowserTab,
+  closeAllDesktopBrowserTabs,
+  closeDesktopBrowserTab,
+  createDesktopBrowserTab,
+  desktopBrowserNavAction,
+  navigateDesktopBrowser,
+  normalizeDesktopBrowserUrl,
+  setDesktopBrowserBounds,
+  setDesktopBrowserVisible,
+  toggleDesktopBrowserDevTools,
+  useDesktopBrowser,
+} from "../../state/desktopBrowser";
+import { toast, useMesh } from "../../state/store";
 import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-/** 统一关闭会话浏览器：先递增同步代际并立即清空顶栏网页标签，防止慢列表回包复活，切 Hub 后不泄露旧错误提示。 */
-export async function closeSessionWebBrowser(sessionId: string): Promise<void> {
-  const epoch = currentHubEpoch();
-  bumpWebSyncGen(sessionId);
-  syncWebTabs(sessionId, 0, []);
-  try {
-    await closeWebBrowser(sessionId);
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
+const DOM_OVERLAY_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [data-fullscreen-overlay], [data-mesh-popover], [data-ss-pop]';
+
+function formatTabTitle(title: string, url: string): string {
+  const cleanTitle = title.trim();
+  if (cleanTitle && cleanTitle !== "about:blank") return cleanTitle;
+  const cleanUrl = url.trim();
+  if (cleanUrl && cleanUrl !== "about:blank") {
+    try {
+      return new URL(cleanUrl).host || cleanUrl;
+    } catch {
+      return cleanUrl;
+    }
   }
+  return "新标签页";
 }
 
-export function WebTab(props: { session: Session; tab: PanelTabItem; active?: boolean }) {
-  const { session, tab, active = true } = props;
-  const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
-  const [showKeyboard, setShowKeyboard] = useState(false);
-  const [textInput, setTextInput] = useState("");
+const hasDomOverlay = () =>
+  typeof document !== "undefined" && Boolean(document.querySelector(DOM_OVERLAY_SELECTOR));
 
-  const resetLocalUi = useCallback(() => {
-    setTextInput("");
-    setShowKeyboard(false);
-  }, []);
+export function WebTab(props: { active?: boolean }) {
+  const { active = true } = props;
+  const supported = capabilities().canNativeBrowser;
+  const tabs = useDesktopBrowser((s) => s.tabs);
+  const activeId = useDesktopBrowser((s) => s.activeId);
+  const overlayCount = useDesktopBrowser((s) => s.overlayCount);
+  const mode = useMesh((s) => s.mode);
+  const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
+  const activeUrl = activeTab?.url ?? "";
+  const [urlInput, setUrlInput] = useState(activeUrl);
+  const [editingUrl, setEditingUrl] = useState(false);
+  const [domOverlay, setDomOverlay] = useState(hasDomOverlay);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const ime = useCompositionGuard();
 
-  const cdp = useWebCdpSession({
-    session,
-    tab,
-    active,
-    onResetLocalUi: resetLocalUi,
-  });
+  useEffect(() => {
+    if (!editingUrl) setUrlInput(activeUrl === "about:blank" ? "" : activeUrl);
+  }, [activeTab?.id, activeUrl, editingUrl]);
 
-  const emptyText = !cdp.connected
-    ? "连接已断开，重连后恢复页面"
-    : cdp.target
-      ? "等待画面…"
-      : "输入网址后按回车打开页面";
-  const stageScopeKey = `${cdp.hubId ?? ""}:${session.id}:${cdp.target?.id ?? ""}:${cdp.connected ? "1" : "0"}`;
-  const overlayOpen = Boolean(
-    cdp.overlays.dialog || cdp.overlays.selectMenu || cdp.overlays.fileChooser,
-  );
+  useEffect(() => {
+    if (!supported || typeof MutationObserver === "undefined") return;
+    const check = () => {
+      const next = hasDomOverlay();
+      setDomOverlay((prev) => (prev === next ? prev : next));
+    };
+    check();
+    const obs = new MutationObserver(check);
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["role", "data-fullscreen-overlay", "data-mesh-popover", "data-ss-pop"],
+    });
+    return () => obs.disconnect();
+  }, [supported]);
+
+  const canShow =
+    supported && active && mode === "chat" && overlayCount === 0 && !domOverlay && tabs.length > 0;
+
+  useEffect(() => {
+    if (!supported) {
+      setDesktopBrowserVisible(false);
+      return;
+    }
+    const sync = () => {
+      const el = viewportRef.current;
+      if (!canShow || !el) return setDesktopBrowserVisible(false);
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return setDesktopBrowserVisible(false);
+      setDesktopBrowserBounds({
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+      });
+      setDesktopBrowserVisible(true);
+    };
+    sync();
+    const offResize = viewportRef.current
+      ? observeElementResize(viewportRef.current, sync)
+      : () => undefined;
+    window.addEventListener("resize", sync);
+    window.addEventListener("scroll", sync, { capture: true, passive: true });
+    return () => {
+      offResize();
+      window.removeEventListener("resize", sync);
+      window.removeEventListener("scroll", sync, true);
+      setDesktopBrowserVisible(false);
+    };
+  }, [supported, canShow, activeTab?.id]);
+
+  if (!supported) return null;
+
+  const submitUrl = () => {
+    const raw = urlInput.trim();
+    if (!raw) return;
+    const safeUrl = normalizeDesktopBrowserUrl(raw);
+    if (!safeUrl) {
+      toast("请输入有效的 HTTP(S) 网址", "alert", "", "error");
+      return;
+    }
+    setUrlInput(safeUrl);
+    void (activeTab ? navigateDesktopBrowser(safeUrl) : createDesktopBrowserTab(safeUrl));
+  };
 
   return (
     <div className={chrome.root}>
-      <WebNavBar
-        connected={cdp.connected}
-        hasTarget={Boolean(cdp.target)}
-        urlInput={cdp.urlInput}
-        hasHardwareKeyboard={hasHardwareKeyboard}
-        showKeyboard={showKeyboard}
-        onUrlChange={cdp.setUrlInput}
-        onUrlEditing={(editing) => {
-          cdp.urlEditingRef.current = editing;
-        }}
-        onSubmitUrl={() => void cdp.goToUrl()}
-        onNavAction={(action) => void cdp.runNavAction(action)}
-        onToggleKeyboard={() => setShowKeyboard((v) => !v)}
-      />
-
-      <div className={styles.stageShell}>
-        <WebStage
-          stageRef={cdp.stageRef}
-          attachedTabRef={cdp.attachedTabRef}
-          agentPointerSinkRef={cdp.agentPointerSinkRef}
-          onFrameDecoded={cdp.markFrameReceived}
-          frameSinkRef={cdp.frameSinkRef}
-          scopeKey={stageScopeKey}
-          overlayOpen={overlayOpen}
-          emptyText={emptyText}
-        />
-        <WebOverlayDialogs
-          active={active}
-          busy={cdp.overlays.busy}
-          dialog={cdp.overlays.dialog}
-          selectMenu={cdp.overlays.selectMenu}
-          fileChooser={cdp.overlays.fileChooser}
-          onRespondDialog={cdp.overlays.respondDialog}
-          onSubmitSelect={cdp.overlays.submitSelect}
-          onCloseSelect={cdp.overlays.closeSelect}
-          onSubmitFiles={cdp.overlays.submitFiles}
-          onCancelFiles={cdp.overlays.cancelFiles}
-        />
-        {cdp.connected && cdp.error ? (
-          <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
-            <div className={styles.errorText}>{cdp.error}</div>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => {
-                if (cdp.target) void cdp.connectTarget(cdp.target);
-              }}
-            >
-              重试连接
-            </Button>
-          </div>
-        ) : null}
+      <div className={styles.tabStripBar}>
+        <div className={styles.tabList} role="tablist" aria-label="网页标签页">
+          {tabs.map((t) => {
+            const isSelected = activeTab?.id === t.id;
+            const title = formatTabTitle(t.title, t.url);
+            return (
+              <div
+                key={t.id}
+                className={isSelected ? `${styles.tabItem} ${styles.tabItemOn}` : styles.tabItem}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={styles.tabBtn}
+                  title={title}
+                  onClick={() => void activateDesktopBrowserTab(t.id)}
+                >
+                  <Icon
+                    name={t.loading ? "spin" : "globe"}
+                    size={12}
+                    className={t.loading ? styles.tabSpin : styles.tabIcon}
+                  />
+                  <span className={styles.tabTitle}>{title}</span>
+                </button>
+                <button
+                  type="button"
+                  className={styles.tabClose}
+                  aria-label={`关闭 ${title}`}
+                  onClick={() => void closeDesktopBrowserTab(t.id)}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        <IconButton
+          title="新建网页标签"
+          aria-label="新建网页标签"
+          onClick={() => void createDesktopBrowserTab()}
+        >
+          <Icon name="plus" size={14} />
+        </IconButton>
       </div>
 
-      {!hasHardwareKeyboard && cdp.connected && showKeyboard ? (
-        <WebKeyboardBar
-          value={textInput}
-          onChange={setTextInput}
-          attachedTabRef={cdp.attachedTabRef}
-          disabled={!cdp.connected || !cdp.target}
-        />
-      ) : null}
+      <div className={styles.navBar}>
+        <IconButton
+          title="后退"
+          aria-label="后退"
+          disabled={!activeTab?.canGoBack}
+          onClick={() => void desktopBrowserNavAction("back")}
+        >
+          <Icon name="back" size={14} />
+        </IconButton>
+        <IconButton
+          title="前进"
+          aria-label="前进"
+          disabled={!activeTab?.canGoForward}
+          onClick={() => void desktopBrowserNavAction("forward")}
+        >
+          <Icon name="forward" size={14} />
+        </IconButton>
+        <IconButton
+          title="刷新"
+          aria-label="刷新"
+          disabled={!activeTab}
+          onClick={() => void desktopBrowserNavAction("reload")}
+        >
+          <Icon name="refresh" size={14} />
+        </IconButton>
+        <form
+          className={styles.urlForm}
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitUrl();
+          }}
+        >
+          <input
+            type="text"
+            className={styles.urlInput}
+            aria-label="网页地址"
+            placeholder="输入网址后按回车访问"
+            value={urlInput}
+            onFocus={() => setEditingUrl(true)}
+            onBlur={() => setEditingUrl(false)}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
+            }}
+          />
+        </form>
+        <IconButton
+          title="开发者工具"
+          aria-label="开发者工具"
+          disabled={!activeTab}
+          onClick={() => void toggleDesktopBrowserDevTools()}
+        >
+          <Icon name="sliders" size={14} />
+        </IconButton>
+        <IconButton
+          title="关闭全部标签"
+          aria-label="关闭全部标签"
+          disabled={tabs.length === 0}
+          onClick={() => void closeAllDesktopBrowserTabs()}
+        >
+          <Icon name="power" size={14} />
+        </IconButton>
+      </div>
+
+      {tabs.length === 0 ? (
+        <div className={styles.emptyState}>
+          <Icon name="globe" size={28} className={styles.emptyIcon} />
+          <div className={styles.emptyTitle}>未打开任何网页标签</div>
+          <div className={styles.emptyDesc}>使用桌面端原生 Chromium 内嵌浏览与调试本地服务</div>
+          <Button variant="primary" size="sm" onClick={() => void createDesktopBrowserTab()}>
+            新建网页标签
+          </Button>
+        </div>
+      ) : (
+        <div ref={viewportRef} className={styles.viewport} data-browser-viewport="true" />
+      )}
     </div>
   );
 }

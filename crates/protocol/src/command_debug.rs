@@ -288,102 +288,11 @@ impl fmt::Debug for Command {
                 task_id,
             } => fmt_cmd_struct!(f, "BgTaskStop", session_id, task_id),
             Self::ReadServerLog { tail_lines } => fmt_cmd_struct!(f, "ReadServerLog", tail_lines),
-            Self::WebBrowserStatus => f.write_str("WebBrowserStatus"),
-            Self::WebBrowserClose { session_id } => {
-                fmt_cmd_struct!(f, "WebBrowserClose", session_id)
+            Self::RegisterDesktopBrowser { port, token } => {
+                let token = token.as_ref().map(|_| "[REDACTED]");
+                let token = &token;
+                fmt_cmd_struct!(f, "RegisterDesktopBrowser", port, token)
             }
-            Self::WebBrowserEnsure { session_id } => {
-                fmt_cmd_struct!(f, "WebBrowserEnsure", session_id)
-            }
-            Self::WebCdpTargets { port, session_id } => {
-                fmt_cmd_struct!(f, "WebCdpTargets", port, session_id)
-            }
-            Self::WebCdpNewTab {
-                port,
-                url,
-                session_id,
-            } => {
-                let url = url.as_deref().map(redact_url_for_debug);
-                let url = &url;
-                fmt_cmd_struct!(f, "WebCdpNewTab", port, url, session_id)
-            }
-            Self::WebCdpCloseTab {
-                port,
-                target_id,
-                session_id,
-            } => fmt_cmd_struct!(f, "WebCdpCloseTab", port, target_id, session_id),
-            Self::WebCdpAttach {
-                session_id,
-                tab_id,
-                ws_url,
-                max_width,
-                max_height,
-                device_scale_factor,
-                mobile,
-            } => {
-                let ws_url = redact_url_for_debug(ws_url);
-                let ws_url = &ws_url;
-                fmt_cmd_struct!(
-                    f,
-                    "WebCdpAttach",
-                    session_id,
-                    tab_id,
-                    ws_url,
-                    max_width,
-                    max_height,
-                    device_scale_factor,
-                    mobile
-                )
-            }
-            Self::WebCdpResize {
-                tab_id,
-                width,
-                height,
-                device_scale_factor,
-                mobile,
-            } => fmt_cmd_struct!(
-                f,
-                "WebCdpResize",
-                tab_id,
-                width,
-                height,
-                device_scale_factor,
-                mobile
-            ),
-            Self::WebCdpDetach { tab_id } => fmt_cmd_struct!(f, "WebCdpDetach", tab_id),
-            Self::WebCdpInput { tab_id, input } => fmt_cmd_struct!(f, "WebCdpInput", tab_id, input),
-            Self::WebCdpNavigate { tab_id, action } => {
-                fmt_cmd_struct!(f, "WebCdpNavigate", tab_id, action)
-            }
-            Self::WebCdpExtractSelection { tab_id } => {
-                fmt_cmd_struct!(f, "WebCdpExtractSelection", tab_id)
-            }
-            Self::WebCdpFrameAck { tab_id, frame_id } => {
-                fmt_cmd_struct!(f, "WebCdpFrameAck", tab_id, frame_id)
-            }
-            Self::WebCdpHandleDialog {
-                tab_id,
-                accept,
-                prompt_text,
-            } => fmt_cmd_struct!(f, "WebCdpHandleDialog", tab_id, accept, prompt_text),
-            Self::WebCdpSelectOption {
-                tab_id,
-                selector_id,
-                indices,
-            } => fmt_cmd_struct!(f, "WebCdpSelectOption", tab_id, selector_id, indices),
-            Self::WebCdpSetFileInput {
-                tab_id,
-                session_id,
-                backend_node_id,
-                paths,
-            } => fmt_cmd_struct!(
-                f,
-                "WebCdpSetFileInput",
-                tab_id,
-                session_id,
-                backend_node_id,
-                paths
-            ),
         }
     }
 }

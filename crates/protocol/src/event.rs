@@ -10,7 +10,6 @@ use crate::model::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, ProviderKind,
     QuestionRequest, QueuedMessage, Session, TurnUsage,
 };
-use crate::workspace::{WebDialogKind, WebFileChooserMode, WebPointerAction, WebSelectOption};
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,67 +204,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         git_head_sha: Option<String>,
-    },
-    /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
-    WebScreencastFrame {
-        tab_id: String,
-        target_url: String,
-        title: String,
-        image_base64: String,
-        width: u32,
-        height: u32,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
-        )]
-        #[cfg_attr(test, ts(type = "number", optional))]
-        frame_id: Option<u64>,
-    },
-    /// AI 正在远程操作网页的轻量光标位置事件（`seq = 0` 瞬态帧）。
-    WebAgentPointer {
-        tab_id: String,
-        target_id: String,
-        x: i32,
-        y: i32,
-        action: WebPointerAction,
-    },
-    /// 无头 Chrome 拦截到 JS 弹窗（`alert` / `confirm` / `prompt` / `beforeunload`）。
-    WebDialogOpening {
-        tab_id: String,
-        dialog_type: WebDialogKind,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        default_prompt: Option<String>,
-        url: String,
-    },
-    /// 无头 Chrome `<select>` 下拉菜单代理事件。
-    WebSelectMenu {
-        tab_id: String,
-        selector_id: String,
-        x: i32,
-        y: i32,
-        multiple: bool,
-        options: Vec<WebSelectOption>,
-    },
-    /// 无头 Chrome 文件选择器拦截事件。
-    WebFileChooser {
-        tab_id: String,
-        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
-        #[cfg_attr(test, ts(type = "number"))]
-        backend_node_id: u64,
-        mode: WebFileChooserMode,
-        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
-        accept: Vec<String>,
-    },
-    /// 网页实况流异常退出，客户端应提供明确的连接恢复入口。
-    WebPreviewFailed { tab_id: String, detail: String },
-    /// Hub 托管浏览器的真实标签页列表发生变化（`seq = 0` 瞬态帧，`owner_id` 为空表示全局广播，驱动前端 1:1 实时同步）。
-    WebTargetsChanged {
-        owner_id: String,
-        #[serde(default)]
-        active_target_id: Option<String>,
     },
     /// 当前会话的 Hub 托管后台任务 / 定时器状态发生变化（`seq = 0` 瞬态帧，驱动「进程」页即时刷新）。
     BgTasksChanged,

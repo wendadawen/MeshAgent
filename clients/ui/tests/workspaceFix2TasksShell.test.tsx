@@ -1,14 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  renderHook,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
@@ -17,7 +9,6 @@ import * as workspace from "../src/state/workspace";
 import { TaskLog } from "../src/views/workspace/TaskLog";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { Workspace } from "../src/views/workspace/Workspace";
-import { useStageIme } from "../src/views/workspace/useStageIme";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
 
@@ -134,7 +125,7 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
     expect(useMesh.getState().toasts.length).toBe(toastsBefore);
   });
 
-  it("V50-452/V50-722/V50-706/V50-460: 固定标签具 tablist/tab 语义、addTabWrap 在滚动区外、forbidden 不重试、WebTab 切换保活", async () => {
+  it("V50-722: 固定标签具 tablist/tab 语义", async () => {
     const s1 = testSession({ id: "s1" });
     useMesh.setState({
       mode: "chat",
@@ -144,46 +135,10 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
         s1: {
           open: true,
           tab: "files",
-          tabs: [
-            {
-              id: "web-1",
-              title: "Tab 1",
-              cdpPort: 9222,
-              cdpTarget: {
-                id: "t1",
-                title: "Tab 1",
-                url: "http://example.com",
-                ws_url: "ws://127.0.0.1:9222/t1",
-              },
-            },
-          ],
         },
       },
     });
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
-    vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
-      port: 9222,
-      targets: [
-        {
-          id: "t1",
-          title: "Tab 1",
-          url: "http://example.com",
-          ws_url: "ws://127.0.0.1:9222/t1",
-        },
-      ],
-    });
-    vi.spyOn(workspace, "listCdpTargets").mockResolvedValue([
-      {
-        id: "t1",
-        title: "Tab 1",
-        url: "http://example.com",
-        ws_url: "ws://127.0.0.1:9222/t1",
-      },
-    ]);
-    const ensureSpy = vi.spyOn(workspace, "ensureWebBrowser");
-    const createSpy = vi
-      .spyOn(workspace, "createWebTab")
-      .mockRejectedValueOnce({ code: "forbidden", detail: "no permission" });
 
     const { container } = render(<Workspace narrow={false} />);
 
@@ -192,49 +147,6 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
     const tabs = tablist.querySelectorAll('[role="tab"]');
     expect(tabs.length).toBe(3);
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
-
-    // V50-452: addTabWrap 与 fixedTabs 均在 tabStrip 横滚容器之外
-    const strip = container.querySelector('[class*="tabStrip"]');
-    const addBtn = screen.getByLabelText("新建网页标签");
-    expect(strip?.contains(tablist)).toBe(false);
-    expect(strip?.contains(addBtn)).toBe(false);
-
-    // V50-706: 新建网页遇 forbidden 不得调用 ensureWebBrowser 重试
-    fireEvent.click(addBtn);
-    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
-    expect(ensureSpy).not.toHaveBeenCalled();
-
-    // V50-460: WebTab 保持挂载（切回 files 时仅 hidden）
-    expect(
-      container.querySelector(
-        'input[type="url"], input[aria-label*="网址"], input[placeholder*="网址"]',
-      ),
-    ).toBeTruthy();
-  });
-
-  it("V50-593: useStageIme 在 IME 组词期间忽略 onPaste 派发", () => {
-    const sendInput = vi.fn().mockResolvedValue(undefined);
-    const attachedTabRef = { current: "tab-1" };
-    const { result } = renderHook(() => useStageIme({ attachedTabRef, sendInput }));
-
-    act(() => {
-      result.current.imeHandlers.onCompositionStart();
-      result.current.imeHandlers.onPaste({
-        clipboardData: { getData: () => "pasted" },
-        preventDefault: vi.fn(),
-      } as unknown as React.ClipboardEvent<HTMLInputElement>);
-    });
-    expect(sendInput).not.toHaveBeenCalled();
-
-    act(() => {
-      result.current.imeHandlers.onCompositionEnd({
-        currentTarget: { value: "" },
-      } as unknown as React.CompositionEvent<HTMLInputElement>);
-      result.current.imeHandlers.onPaste({
-        clipboardData: { getData: () => "pasted" },
-        preventDefault: vi.fn(),
-      } as unknown as React.ClipboardEvent<HTMLInputElement>);
-    });
-    expect(sendInput).toHaveBeenCalledWith("tab-1", { kind: "text", text: "pasted" });
+    expect(container.querySelector('[class*="tabStrip"]')?.contains(tablist)).toBe(true);
   });
 });

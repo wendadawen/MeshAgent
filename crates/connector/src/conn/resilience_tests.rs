@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ClientFrame, Command, Event, EventEnvelope, Reply, RpcResult, ServerFrame};
+use mesh_protocol::{ClientFrame, Command, Reply, ServerFrame};
 use mesh_transport::Dialer;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -396,7 +396,7 @@ async fn relay_only_mode_never_probes_lan_for_switchback() {
 }
 
 #[tokio::test]
-async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
+async fn replacement_cutover_drains_inflight_rpc_cleanly() {
     let dialer = Arc::new(ScriptedDialer::new());
     let (ch1, mut peer1) = mock_pair("old");
     let (ch2, mut peer2) = mock_pair("new");
@@ -413,7 +413,6 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
     let TestConn {
         mut events,
         state_rx,
-        frames,
         rpc_tx,
         cancel_tx,
         wake_tx,
@@ -423,51 +422,9 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
 
     let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
-    // 附着标签页并在旧连接上提交一条高延迟在途 RPC。
-    let attach_rx = submit_rpc(
-        &rpc_tx,
-        epoch,
-        Command::WebCdpAttach {
-            tab_id: "t1".into(),
-            session_id: "s1".into(),
-            ws_url: String::new(),
-            max_width: 100,
-            max_height: 100,
-            device_scale_factor: None,
-            mobile: None,
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-    let ClientFrame::Request { id: attach_id, .. } = peer1.next_frame().await else {
-        panic!("预期附着请求");
-    };
-    peer1.send(&ServerFrame::Response {
-        id: attach_id,
-        result: RpcResult::Ok(Box::new(Reply::Ok)),
-    });
-    assert!(matches!(timeout(BOUND, attach_rx).await, Ok(Ok(Ok(_)))));
-
     let rpc_reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
     let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
         panic!("预期在途请求");
-    };
-
-    let make_frame = |tag: &str| ServerFrame::Event {
-        envelope: EventEnvelope {
-            seq: 0,
-            ts: 1,
-            session_id: Some("s1".into()),
-            event: Event::WebScreencastFrame {
-                tab_id: "t1".into(),
-                target_url: String::new(),
-                title: String::new(),
-                image_base64: tag.into(),
-                width: 100,
-                height: 100,
-                frame_id: None,
-            },
-        },
     };
 
     // 唤醒后旧连接不回心跳，新连接 30ms 后完成握手接管（ReplacementDone）。
@@ -486,8 +443,7 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
     })
     .await;
 
-    // 排空期旧连接晚到的画面帧必须被忽略，但旧连接上的在途 RPC 响应必须安全送达。
-    peer1.send(&make_frame("stale-from-old"));
+    // 排空期旧连接上的在途 RPC 响应必须安全送达。
     peer1.send(&empty_links_response(slow_id));
     assert!(matches!(
         timeout(BOUND, rpc_reply_rx)
@@ -495,19 +451,6 @@ async fn replacement_cutover_drains_inflight_rpc_and_isolates_frame_slots() {
             .expect("等待旧连接排空响应"),
         Ok(Ok(Reply::Links { .. }))
     ));
-
-    // 新连接推来新画面帧必须立即被消费且只能收到新帧（无孤儿票据死锁、无旧帧污染）。
-    peer2.send(&make_frame("fresh-from-new"));
-    let (hub, env) = timeout(BOUND, frames.recv())
-        .await
-        .expect("等待新连接画面帧");
-    assert_eq!(hub, "hub-r");
-    match env.event {
-        Event::WebScreencastFrame { image_base64, .. } => {
-            assert_eq!(image_base64, "fresh-from-new");
-        }
-        other => panic!("预期画面帧，实际: {other:?}"),
-    }
 
     let _ = cancel_tx.send(true);
     let _ = timeout(BOUND, join).await;

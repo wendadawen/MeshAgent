@@ -1,13 +1,10 @@
-//! 核心回归 E2E：显式 `StreamResync` 闭环、受控 CDP 隔离与文件上传安全校验。
+//! 核心回归 E2E：显式 `StreamResync` 闭环、桌面端内置浏览器注册校验与受控 CDP 隔离代理。
 
 use std::path::Path;
 use std::time::Duration;
 
 use crate::common::*;
-use mesh_connector::ConnectorError;
-use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, ServerFrame, WebCdpNavAction,
-};
+use mesh_protocol::{ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, Reply, ServerFrame};
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
 
@@ -70,124 +67,46 @@ async fn ahead_since_seq_receives_explicit_stream_resync_frame() -> Result<(), S
 }
 
 #[tokio::test]
-async fn owned_cdp_enforces_ownership_and_blocks_sensitive_upload() -> Result<(), String> {
+async fn register_desktop_browser_validates_token_and_unregister() -> Result<(), String> {
     let data = temp_dir()?;
-    let work = temp_dir()?;
-    std::fs::write(work.path().join(".env"), "SECRET=1").map_err(|e| e.to_string())?;
-    std::fs::write(work.path().join("safe.txt"), "ok").map_err(|e| e.to_string())?;
-
     let mut running = Running::boot(data.path()).await?;
     let (pool, _) = running.connect("e2e-web").await?;
-    let session_id = create_session(&pool, "e2e-web", work.path()).await?;
 
-    // 1. 未附着标签的 CDP 控制指令全部走 cdp_*_owned 并显式拒绝。
-    for cmd in [
-        Command::WebCdpResize {
-            tab_id: "unattached-tab".into(),
-            width: 800,
-            height: 600,
-            device_scale_factor: None,
-            mobile: None,
-        },
-        Command::WebCdpNavigate {
-            tab_id: "unattached-tab".into(),
-            action: WebCdpNavAction::Reload,
-        },
-        Command::WebCdpFrameAck {
-            tab_id: "unattached-tab".into(),
-            frame_id: 1,
-        },
-    ] {
-        let err = pool
-            .send_command("e2e-web", cmd)
-            .await
-            .expect_err("未附着标签的控制操作必须失败");
-        assert!(
-            matches!(err, ConnectorError::Remote(ref p) if p.code == ErrorCode::InvalidInput || p.code == ErrorCode::Workspace),
-            "期望远端显式拒绝，实际: {err}"
-        );
-    }
-
-    // 2. WebCdpSetFileInput 先校验活跃会话与附着归属，未附着标签一律返回 InvalidInput。
-    let outside = temp_dir()?;
-    std::fs::write(outside.path().join("outside-secret.txt"), "top-secret")
-        .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        outside.path().join("outside-secret.txt"),
-        work.path().join("escape.txt"),
-    )
-    .map_err(|e| e.to_string())?;
-
-    for bad_path in [".env", "escape.txt", "missing-file.txt"] {
-        pairing::assert_remote_code(
-            &pool,
-            "e2e-web",
-            Command::WebCdpSetFileInput {
-                tab_id: "unattached-tab".into(),
-                session_id: session_id.clone(),
-                backend_node_id: 1,
-                paths: vec![bad_path.into()],
-            },
-            ErrorCode::InvalidInput,
-        )
-        .await?;
-    }
-
-    // 直接验证异步上传路径策略：放行工作区内外用户文件（含 .env 与外部软链），仅拦截 Hub 内部运行态文件。
-    for allowed in ["safe.txt", ".env", "escape.txt"] {
-        #[cfg(not(unix))]
-        if allowed == "escape.txt" {
-            continue;
-        }
-        assert!(
-            mesh_server::workspace::web_dialog::validate_file_input_paths_async(
-                work.path().to_path_buf(),
-                data.path().to_path_buf(),
-                vec![allowed.into()],
-                None,
-            )
-            .await
-            .is_ok(),
-            "用户文件应允许上传: {allowed}"
-        );
-    }
-    let hub_db = data.path().join("mesh.db").to_string_lossy().into_owned();
-    assert!(
-        mesh_server::workspace::web_dialog::validate_file_input_paths_async(
-            work.path().to_path_buf(),
-            data.path().to_path_buf(),
-            vec![hub_db],
-            None,
-        )
-        .await
-        .is_err(),
-        "上传校验必须拦截 Hub 内部数据库"
-    );
-
-    // 3. 归档会话后，WebBrowserClose / WebCdpCloseTab 均须返回 SessionArchived。
-    let _ = rpc(
+    // 1. 本机回环链路注册合法桌面内置浏览器回环调试端口与 Bearer 令牌。
+    let reply = rpc(
         &pool,
         "e2e-web",
-        Command::ArchiveSession {
-            session_id: session_id.clone(),
-            archived: true,
+        Command::RegisterDesktopBrowser {
+            port: 39_123,
+            token: Some("desktop-browser-secret-token".into()),
         },
     )
     .await?;
-    for archived_cmd in [
-        Command::WebBrowserClose {
-            session_id: session_id.clone(),
+    assert!(matches!(reply, Reply::Ok));
+
+    // 2. 包含空白或控制字符的非法令牌必须被显式拒绝。
+    pairing::assert_remote_code(
+        &pool,
+        "e2e-web",
+        Command::RegisterDesktopBrowser {
+            port: 39_124,
+            token: Some("bad\r\ntoken".into()),
         },
-        Command::WebCdpCloseTab {
-            port: 9222,
-            target_id: "t-1".into(),
-            session_id: session_id.clone(),
+        ErrorCode::InvalidInput,
+    )
+    .await?;
+
+    // 3. 传 port=0 显式注销内置浏览器。
+    let unregister = rpc(
+        &pool,
+        "e2e-web",
+        Command::RegisterDesktopBrowser {
+            port: 0,
+            token: None,
         },
-    ] {
-        pairing::assert_remote_code(&pool, "e2e-web", archived_cmd, ErrorCode::SessionArchived)
-            .await?;
-    }
+    )
+    .await?;
+    assert!(matches!(unregister, Reply::Ok));
 
     let _ = pool.disconnect("e2e-web").await;
     running.shutdown_async().await;
@@ -203,8 +122,6 @@ async fn cdp_proxy_blocks_cross_session_and_uses_token_file() -> Result<(), Stri
     let data = temp_dir()?;
     let parent_id = "sess-parent-web";
 
-    // WebCdpProxy 跨会话 WS 握手拒绝、令牌吊销与无明文 argv 令牌文件。
-    // 通过 RAII 守卫与内部 async 块确保任意早退或断言失败均释放代理端口、令牌文件与后台浏览器。
     struct ProxyGuard(std::sync::Arc<WebCdpProxy>);
     impl Drop for ProxyGuard {
         fn drop(&mut self) {
@@ -213,8 +130,7 @@ async fn cdp_proxy_blocks_cross_session_and_uses_token_file() -> Result<(), Stri
         }
     }
 
-    let (tx, _) = tokio::sync::broadcast::channel(8);
-    let mgr = WebPreviewManager::new(data.path().to_path_buf(), tx);
+    let mgr = WebPreviewManager::new(data.path().to_path_buf());
     let proxy = ProxyGuard(
         WebCdpProxy::start(mgr.clone())
             .await
@@ -283,6 +199,6 @@ async fn cdp_proxy_blocks_cross_session_and_uses_token_file() -> Result<(), Stri
     .await;
 
     drop(proxy);
-    mgr.shutdown_all().await;
+    mgr.shutdown().await;
     result
 }

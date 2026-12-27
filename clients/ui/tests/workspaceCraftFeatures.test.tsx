@@ -313,7 +313,7 @@ describe("核心交互与工作区能力回归", () => {
     expect(screen.getByText("这里提到了 FTS5 全文搜索实现细节")).toBeTruthy();
   });
 
-  it("TasksTab 展示会话进程监听端口胶囊并支持一键在工作区网页打开", async () => {
+  it("TasksTab 在 Electron 桌面端展示会话进程监听端口胶囊并调用原生浏览器打开", async () => {
     const s1 = testSession({ id: "s1", title: "前端联调", updated_at: 200 });
     const hub = testHub("hub-a", "Hub A");
     const proc: SessionProcessEntry = {
@@ -326,9 +326,22 @@ describe("核心交互与工作区能力回归", () => {
       is_root: false,
       listening_ports: [5173],
     };
-    const cmds: Command[] = [];
-    let createdTab = false;
+    const createTab = vi.fn(async () => "tab-5173");
     const { bridge, emit } = createTestBridge({
+      capabilities: { canNativeBrowser: true },
+      browser: {
+        getState: async () => ({ tabs: [], activeId: null, visible: false }),
+        subscribe: () => () => undefined,
+        setBounds: () => undefined,
+        setVisible: () => undefined,
+        createTab,
+        closeTab: async () => undefined,
+        activateTab: async () => undefined,
+        navigate: async () => undefined,
+        navAction: async () => undefined,
+        toggleDevTools: async () => undefined,
+        closeAllTabs: async () => undefined,
+      },
       listHubs: async () => [hub],
       connect: async () => {
         emit({
@@ -339,37 +352,8 @@ describe("核心交互与工作区能力回归", () => {
       },
       getHubState: async () => testConnectedState("hub-a", "Hub A"),
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
-        cmds.push(cmd);
         if (cmd.type === "session_process_tree") {
           return { type: "session_process_tree", processes: [proc] };
-        }
-        if (cmd.type === "web_browser_ensure") {
-          return { type: "web_browser", port: 9222, targets: [] };
-        }
-        if (cmd.type === "web_cdp_new_tab") {
-          createdTab = true;
-          return {
-            type: "web_cdp_target",
-            id: "tab-5173",
-            title: "Vite App",
-            url: cmd.url ?? "http://127.0.0.1:5173",
-            ws_url: "ws://127.0.0.1:9222/devtools/page/tab-5173",
-          };
-        }
-        if (cmd.type === "web_cdp_targets") {
-          return {
-            type: "web_cdp_targets",
-            targets: createdTab
-              ? [
-                  {
-                    id: "tab-5173",
-                    title: "Vite App",
-                    url: "http://127.0.0.1:5173",
-                    ws_url: "ws://127.0.0.1:9222/devtools/page/tab-5173",
-                  },
-                ]
-              : [],
-          };
         }
         return defaultHubReply(cmd, { name: "Hub A", sessions: [s1] });
       },
@@ -381,21 +365,9 @@ describe("核心交互与工作区能力回归", () => {
     fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
     await waitFor(() => expect(screen.getByText(":5173")).toBeTruthy());
 
-    fireEvent.click(screen.getByTitle("在工作区网页打开 http://127.0.0.1:5173"));
-    await waitFor(() =>
-      expect(cmds).toContainEqual({
-        type: "web_cdp_new_tab",
-        port: 9222,
-        session_id: "s1",
-        url: "http://127.0.0.1:5173",
-      }),
-    );
-    expect(useMesh.getState().panels.s1?.tab).toBe("web:tab-5173");
-
-    // 再次点击同端口复用已有标签，不重复新建标签页
-    fireEvent.click(screen.getByTitle("在工作区网页打开 http://127.0.0.1:5173"));
-    await waitFor(() => expect(useMesh.getState().panels.s1?.tab).toBe("web:tab-5173"));
-    expect(cmds.filter((c) => c.type === "web_cdp_new_tab")).toHaveLength(1);
+    fireEvent.click(screen.getByTitle("在网页面板打开 http://127.0.0.1:5173"));
+    await waitFor(() => expect(createTab).toHaveBeenCalledWith("http://127.0.0.1:5173/"));
+    expect(useMesh.getState().panels.s1?.tab).toBe("web");
   });
 
   it("客户端图片压缩正确计算缩放尺寸，并跳过小图与 GIF 动图", async () => {

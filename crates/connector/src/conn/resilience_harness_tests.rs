@@ -14,7 +14,6 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
 use crate::conn::{ConnArgs, ConnTiming, PendingRpc, spawn_conn};
-use crate::frames::FrameSlots;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent, NetworkMode};
 
 pub(crate) const BOUND: Duration = Duration::from_secs(3);
@@ -284,7 +283,6 @@ impl Dialer for ScriptedDialer {
 pub(crate) struct TestConn {
     pub(crate) events: broadcast::Receiver<HubEvent>,
     pub(crate) state_rx: watch::Receiver<(ConnectionState, u64)>,
-    pub(crate) frames: Arc<FrameSlots>,
     pub(crate) active_gens: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) rpc_tx: mpsc::Sender<PendingRpc>,
     pub(crate) cancel_tx: watch::Sender<bool>,
@@ -303,14 +301,12 @@ pub(crate) fn spawn_test_conn(
     let (rpc_tx, rpc_rx) = mpsc::channel(16);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (wake_tx, wake_rx) = watch::channel(0u64);
-    let frames = Arc::new(FrameSlots::default());
     let active_gens = Arc::new(Mutex::new(HashMap::from([(config.hub_id.clone(), 1u64)])));
     let join = spawn_conn(
         ConnArgs {
             config,
             dialer,
             events_tx: events,
-            frames: Arc::clone(&frames),
             cursors: Arc::new(Mutex::new(HashMap::new())),
             active_gens: Arc::clone(&active_gens),
             hub_names: Arc::new(Mutex::new(HashMap::new())),
@@ -328,7 +324,6 @@ pub(crate) fn spawn_test_conn(
     TestConn {
         events: events_rx,
         state_rx,
-        frames,
         active_gens,
         rpc_tx,
         cancel_tx,

@@ -12,7 +12,6 @@ use crate::conn::test_harness::{
     ScriptedDialer, SendGateMode, TestConn, connect_and_ack, empty_links_response, lan_config,
     mock_pair, spawn_test_conn, submit_rpc,
 };
-use crate::frames::FrameSlots;
 use crate::traits::ConnectionState;
 
 use super::super::beat::{
@@ -48,7 +47,7 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
         ch.with_progress(base, Arc::clone(&progress_us))
             .with_send_gate(SendGateMode::Request, gate_rx, None),
     );
-    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h".into());
+    let io = ConnIo::start(ch);
 
     // 先占用 writer 模拟持续分片大上传。
     let req = serde_json::to_vec(&ClientFrame::Request {
@@ -125,7 +124,7 @@ async fn probe_dead_write_is_bounded_by_probe_limit_not_heartbeat_timeout() {
     let (_gate_tx, gate_rx) = oneshot::channel();
     let (ch, _peer) = mock_pair("progress-test");
     let ch = Box::new(ch.with_send_gate(SendGateMode::Request, gate_rx, None));
-    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h".into());
+    let io = ConnIo::start(ch);
 
     let req = serde_json::to_vec(&ClientFrame::Request {
         id: 1,
@@ -292,7 +291,7 @@ async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
     let (_gate_tx, gate_rx) = oneshot::channel();
     let (ch, mut peer) = mock_pair("hb-block");
     let ch = Box::new(ch.with_send_gate(SendGateMode::Heartbeat, gate_rx, None));
-    let io = ConnIo::start(ch, Arc::new(FrameSlots::default()), "h-hb".into());
+    let io = ConnIo::start(ch);
     send_heartbeat(&io.heartbeat, 300, 1).expect("心跳入队");
     assert!(matches!(
         peer.next_frame().await,
@@ -315,10 +314,9 @@ async fn stuck_heartbeat_send_itself_times_out_at_deadline_without_doubling() {
 }
 
 #[tokio::test]
-async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_conn() {
+async fn send_rpc_full_rolls_back_pending_without_killing_healthy_conn() {
     use super::super::io::MAX_PENDING_RPCS;
     use crate::traits::ConnectorError;
-    use mesh_protocol::{Event, EventEnvelope};
     use tokio::sync::Notify;
 
     let upload_started = Arc::new(Notify::new());
@@ -337,7 +335,6 @@ async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_con
     let TestConn {
         mut events,
         state_rx,
-        frames,
         rpc_tx,
         cancel_tx,
         join,
@@ -345,21 +342,6 @@ async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_con
     } = spawn_test_conn(ScriptedDialer::single(ch), lan_config(), timing);
 
     let epoch = connect_and_ack(&mut peer, &mut events, &state_rx, 1).await;
-
-    // 先预建立一个活跃网页推流槽，验证满队列时的 WebCdpDetach / 重附着绝不破坏既有活跃槽。
-    frames.command(
-        "hub-r",
-        999,
-        &Command::WebCdpAttach {
-            tab_id: "tab-active".into(),
-            session_id: "s1".into(),
-            ws_url: String::new(),
-            max_width: 100,
-            max_height: 100,
-            device_scale_factor: None,
-            mobile: None,
-        },
-    );
 
     // 第 1 条请求占住 writer，再填满 pending(256) 与 outgoing(255/256)，并用第 257 条作确定性同步栅栏。
     let first_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
@@ -381,22 +363,8 @@ async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_con
     let _ = waiters.pop();
     waiters.push(submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await);
 
-    // 此时 outgoing 已满，提交 WebCdpAttach 必须仅返回单次 Timeout、回滚 pending/frames，且连接保持 Connected。
-    let overflow_rx = submit_rpc(
-        &rpc_tx,
-        epoch,
-        Command::WebCdpAttach {
-            tab_id: "tab-full".into(),
-            session_id: "s1".into(),
-            ws_url: String::new(),
-            max_width: 100,
-            max_height: 100,
-            device_scale_factor: None,
-            mobile: None,
-        },
-        Duration::from_secs(30),
-    )
-    .await;
+    // 此时 outgoing 已满，新提交 RPC 必须仅返回单次 Timeout、回滚 pending，且连接保持 Connected。
+    let overflow_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
     let err = timeout(Duration::from_secs(2), overflow_rx)
         .await
         .expect("满队列应立刻返回")
@@ -407,55 +375,6 @@ async fn send_rpc_full_rolls_back_pending_and_frames_without_killing_healthy_con
         state_rx.borrow().0,
         ConnectionState::Connected { .. }
     ));
-    // 预留的帧槽必须已回滚，不会接纳 tab-full 画面。
-    let probe_frame = EventEnvelope {
-        seq: 0,
-        ts: 1,
-        session_id: Some("s1".into()),
-        event: Event::WebScreencastFrame {
-            tab_id: "tab-full".into(),
-            target_url: String::new(),
-            title: String::new(),
-            image_base64: "x".into(),
-            width: 10,
-            height: 10,
-            frame_id: None,
-        },
-    };
-    assert!(frames.offer("hub-r", probe_frame).is_none());
-
-    // 满队列时对已有活跃推流槽发起 WebCdpDetach，因先 try_reserve 失败，活跃推流槽必须完好保留。
-    let detach_rx = submit_rpc(
-        &rpc_tx,
-        epoch,
-        Command::WebCdpDetach {
-            tab_id: "tab-active".into(),
-        },
-        Duration::from_secs(30),
-    )
-    .await;
-    assert!(matches!(
-        timeout(Duration::from_secs(2), detach_rx).await,
-        Ok(Ok(Err(ConnectorError::Timeout(_))))
-    ));
-    let active_frame = EventEnvelope {
-        seq: 0,
-        ts: 2,
-        session_id: Some("s1".into()),
-        event: Event::WebScreencastFrame {
-            tab_id: "tab-active".into(),
-            target_url: String::new(),
-            title: String::new(),
-            image_base64: "ok".into(),
-            width: 10,
-            height: 10,
-            frame_id: None,
-        },
-    };
-    assert!(
-        frames.offer("hub-r", active_frame).is_some(),
-        "满队列时先预留配额再改 FrameSlots，不得破坏已有活跃推流槽"
-    );
 
     // 放行 writer 后首条请求依然正常完成，证明健康连接未被销毁。
     let _ = gate_tx.send(());
@@ -478,11 +397,11 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
     // BUG-398: 更早心跳卡在发送时，休眠重发新 seq=2 仍须命中 is_writing_hb 准时判死。
     let (_g1, g1_rx) = oneshot::channel();
     let (ch, mut peer) = mock_pair("hb-seq-bypass");
-    let io = ConnIo::start(
-        Box::new(ch.with_send_gate(SendGateMode::Heartbeat, g1_rx, None)),
-        Arc::new(FrameSlots::default()),
-        "h-hb2".into(),
-    );
+    let io = ConnIo::start(Box::new(ch.with_send_gate(
+        SendGateMode::Heartbeat,
+        g1_rx,
+        None,
+    )));
     send_heartbeat(&io.heartbeat, 300, 1).expect("旧心跳");
     assert!(matches!(
         peer.next_frame().await,
@@ -516,7 +435,7 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
 
     // BUG-670 + BUG-673: wake_active 必须设 fresh_after，且不得击穿原常规心跳 deadline_cap。
     let (ch2, mut peer2) = mock_pair("wake-cap");
-    let io2 = ConnIo::start(ch2, Arc::new(FrameSlots::default()), "h-cap".into());
+    let io2 = ConnIo::start(ch2);
     let s = Instant::now();
     let mut probe = ProbeState::new(s);
     probe
@@ -571,11 +490,7 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
             "fail-write".into()
         }
     }
-    let mut io3 = ConnIo::start(
-        Box::new(FailWrite),
-        Arc::new(FrameSlots::default()),
-        "h-wf".into(),
-    );
+    let mut io3 = ConnIo::start(Box::new(FailWrite));
     send_heartbeat(&io3.heartbeat, 1, 1).expect("入队心跳");
     let got = timeout(Duration::from_secs(1), io3.incoming.recv())
         .await

@@ -5,13 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use mesh_protocol::{ClientFrame, Event, RpcResult, ServerFrame};
+use mesh_protocol::{ClientFrame, RpcResult, ServerFrame};
 use mesh_transport::Channel;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::frames::FrameSlots;
 use crate::traits::ConnectorError;
 
 use super::SessionEnd;
@@ -26,14 +25,9 @@ pub(super) struct PendingWaiter {
 
 pub(super) type Pending = HashMap<u64, PendingWaiter>;
 
-pub(super) enum Incoming {
-    Wire(Box<ServerFrame>),
-    Preview(u64),
-}
-
 pub(super) struct IncomingItem {
     pub(super) received_at: Instant,
-    pub(super) kind: Incoming,
+    pub(super) frame: Box<ServerFrame>,
 }
 
 pub(super) struct OutboundHeartbeat {
@@ -119,12 +113,11 @@ pub(super) struct ConnIo {
     pub(super) writing_hb_seq: Arc<AtomicU64>,
     pub(super) write_started_us: Arc<AtomicU64>,
     pub(super) last_write_progress_us: Arc<AtomicU64>,
-    pub(super) frame_gen: Arc<AtomicU64>,
     pub(super) tasks: Option<ConnTasks>,
 }
 
 impl ConnIo {
-    pub(super) fn start(channel: Box<dyn Channel>, frames: Arc<FrameSlots>, hub: String) -> Self {
+    pub(super) fn start(channel: Box<dyn Channel>) -> Self {
         let base = Instant::now();
         let channel: Arc<dyn Channel> = Arc::from(channel);
         let reader_ch = Arc::clone(&channel);
@@ -143,9 +136,6 @@ impl ConnIo {
         let writing_hb_writer = Arc::clone(&writing_hb_seq);
         let write_started_writer = Arc::clone(&write_started_us);
         let progress_writer = Arc::clone(&last_write_progress_us);
-        // 新建连接在握手晋升前默认不具备写 FrameSlots 权限，杜绝未晋升或排空期旧连接污染画面槽。
-        let frame_gen = Arc::new(AtomicU64::new(0));
-        let frame_gen_reader = Arc::clone(&frame_gen);
 
         // 写任务遇发送失败时立即通知读任务注入 SessionEnd::Lost，避免半开连接在握手/稳态假活等待超时。
         let (write_fail_tx, mut write_fail_rx) = oneshot::channel::<SessionEnd>();
@@ -170,42 +160,13 @@ impl ConnIo {
                 let item = match recv_res {
                     Ok(Some(bytes)) => {
                         let received_at = Instant::now();
-                        let conn_gen = frame_gen_reader.load(Ordering::Acquire);
-                        decode_server(&bytes).map(|frame| {
-                            let kind = match frame {
-                                ServerFrame::Event { envelope }
-                                    if matches!(
-                                        envelope.event,
-                                        Event::WebScreencastFrame { .. }
-                                    ) =>
-                                {
-                                    frames
-                                        .offer_for_conn(&hub, conn_gen, envelope)
-                                        .map(Incoming::Preview)
-                                }
-                                frame => {
-                                    if let ServerFrame::Event { envelope } = &frame {
-                                        match &envelope.event {
-                                            Event::WebPreviewFailed { tab_id, .. } => {
-                                                frames.detach_for_conn(&hub, conn_gen, tab_id)
-                                            }
-                                            Event::WebTargetsChanged { owner_id, .. } => {
-                                                frames.invalidate_for_conn(&hub, conn_gen, owner_id)
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    Some(Incoming::Wire(Box::new(frame)))
-                                }
-                            };
-                            kind.map(|kind| IncomingItem { received_at, kind })
+                        decode_server(&bytes).map(|frame| IncomingItem {
+                            received_at,
+                            frame: Box::new(frame),
                         })
                     }
                     Ok(None) => Err(SessionEnd::Lost("连接已关闭".into())),
                     Err(err) => Err(SessionEnd::Lost(err.to_string())),
-                };
-                let Some(item) = item.transpose() else {
-                    continue;
                 };
                 let stop = item.is_err();
                 if in_tx.send(item).await.is_err() || stop {
@@ -285,17 +246,8 @@ impl ConnIo {
             writing_hb_seq,
             write_started_us,
             last_write_progress_us,
-            frame_gen,
             tasks: Some(ConnTasks { reader, writer }),
         }
-    }
-
-    pub(super) fn activate_frames(&self, conn_gen: u64) {
-        self.frame_gen.store(conn_gen, Ordering::Release);
-    }
-
-    pub(super) fn deactivate_frames(&self) {
-        self.frame_gen.store(0, Ordering::Release);
     }
 
     /// 若写任务正在执行底层 `send()`，返回该次写入的起始单调时间戳。
@@ -402,33 +354,18 @@ pub(super) fn send_rpc(
     Ok(())
 }
 
-/// 附着指令在发送时即预建帧槽。调用方超时退出后，RPC 和它的预留槽必须一起回收。
-pub(super) fn reap_abandoned(pending: &mut Pending, frames: &FrameSlots, hub: &str) {
-    pending.retain(|&id, waiter| {
-        if waiter.reply_tx.is_closed() {
-            frames.reject(hub, id);
-            return false;
-        }
-        true
-    });
+/// 回收调用方已超时放弃的在途 RPC 等待者。
+pub(super) fn reap_abandoned(pending: &mut Pending) {
+    pending.retain(|_, waiter| !waiter.reply_tx.is_closed());
 }
 
-pub(super) fn settle_rpc_response(
-    pending: &mut Pending,
-    frames: &FrameSlots,
-    hub_id: &str,
-    id: u64,
-    result: RpcResult,
-) {
+pub(super) fn settle_rpc_response(pending: &mut Pending, id: u64, result: RpcResult) {
     if let Some(waiter) = pending.remove(&id) {
         let mapped = match result {
             RpcResult::Ok(reply) => Ok(*reply),
             RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
         };
-        let failed = mapped.is_err();
-        if waiter.reply_tx.send(mapped).is_err() || failed {
-            frames.reject(hub_id, id);
-        }
+        let _ = waiter.reply_tx.send(mapped);
     }
 }
 

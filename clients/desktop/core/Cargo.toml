@@ -1,0 +1,28 @@
+# 桌面客户端纯 Rust 核心进程（供 Electron 主进程经 stdio NDJSON 调用）：
+# 复用 mesh-connector（端到端加密连接池）、mesh-updater（镜像路由与流式 minisign 验签）与本地 Hub 托管。
+
+[package]
+name = "mesh-desktop-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+mesh-connector = { path = "../../../crates/connector" }
+mesh-protocol = { path = "../../../crates/protocol" }
+mesh-updater = { path = "../../../crates/updater", features = ["desktop"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

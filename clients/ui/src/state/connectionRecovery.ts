@@ -33,7 +33,6 @@ import {
 } from "./store";
 import { forgetTimelines } from "./timelineCache";
 import type { Alert, Timeline } from "./types";
-import { clearWebTargetSyncState } from "./ui";
 
 const CATCHUP_QUIET_MS = 1200;
 
@@ -242,7 +241,6 @@ export function invalidateLiveState(
     clearHubFlights();
     clearAllPendingSends();
     clearAllPendingModels();
-    clearWebTargetSyncState();
     clearSessionMergeState();
     const targetHub = options.hubId ?? useMesh.getState().hubId;
     notifyNav.clearNotificationTarget(targetHub ?? undefined);
@@ -293,7 +291,6 @@ export function clearHubState(
   },
 ) {
   loadingBuffers.clear();
-  clearWebTargetSyncState();
   clearSessionMergeState();
   clearQueueHeld();
   if (prevHubId) {

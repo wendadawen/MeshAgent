@@ -1,8 +1,7 @@
-// 工作区辅助套件（文件树、Git 视图、进程树观测、宿主机 Chrome 实况与服务日志）的状态操作层。
+// 工作区辅助套件（文件树、Git 视图、进程树观测与服务日志）的状态操作层。
 
 import type {
   BgTaskInfo,
-  CdpTargetInfo,
   Command,
   FileContent,
   FileEntry,
@@ -16,9 +15,6 @@ import type {
   GitStatusFile,
   Reply,
   SessionProcessEntry,
-  WebBrowserInfo,
-  WebCdpInputEvent,
-  WebCdpNavAction,
 } from "../protocol";
 import { invoke } from "./connection";
 import { expectReply } from "./rpc";
@@ -177,118 +173,6 @@ export async function readBgTaskLog(
 
 export const stopBgTask = (sessionId: string, taskId: string) =>
   callOk({ type: "bg_task_stop", session_id: sessionId, task_id: taskId });
-
-export async function getWebBrowserStatus(): Promise<WebBrowserInfo> {
-  const { type: _, ...info } = await call({ type: "web_browser_status" }, "web_browser");
-  return info;
-}
-
-export const closeWebBrowser = (sessionId: string) =>
-  callOk({ type: "web_browser_close", session_id: sessionId });
-
-export async function ensureWebBrowser(sessionId: string): Promise<WebBrowserInfo> {
-  const { type: _, ...info } = await call(
-    { type: "web_browser_ensure", session_id: sessionId },
-    "web_browser",
-  );
-  return info;
-}
-
-export async function listCdpTargets(port: number, sessionId: string): Promise<CdpTargetInfo[]> {
-  return (await call({ type: "web_cdp_targets", port, session_id: sessionId }, "web_cdp_targets"))
-    .targets;
-}
-
-export async function createWebTab(
-  port: number,
-  sessionId: string,
-  url: string | null = null,
-): Promise<CdpTargetInfo> {
-  const { type: _, ...target } = await call(
-    { type: "web_cdp_new_tab", port, url, session_id: sessionId },
-    "web_cdp_target",
-  );
-  return target;
-}
-
-export const closeCdpTab = (port: number, targetId: string, sessionId: string) =>
-  callOk({ type: "web_cdp_close_tab", port, target_id: targetId, session_id: sessionId });
-
-export const attachCdp = (
-  sessionId: string,
-  tabId: string,
-  wsUrl: string,
-  maxWidth = 1280,
-  maxHeight = 800,
-  deviceScaleFactor = 2,
-  mobile?: boolean,
-) =>
-  callOk({
-    type: "web_cdp_attach",
-    session_id: sessionId,
-    tab_id: tabId,
-    ws_url: wsUrl,
-    max_width: maxWidth,
-    max_height: maxHeight,
-    device_scale_factor: deviceScaleFactor,
-    ...(mobile !== undefined ? { mobile } : {}),
-  });
-
-export const resizeCdp = (
-  tabId: string,
-  width: number,
-  height: number,
-  deviceScaleFactor = 2,
-  mobile?: boolean,
-) =>
-  callOk({
-    type: "web_cdp_resize",
-    tab_id: tabId,
-    width,
-    height,
-    device_scale_factor: deviceScaleFactor,
-    ...(mobile !== undefined ? { mobile } : {}),
-  });
-
-export const detachCdp = (tabId: string) => callOk({ type: "web_cdp_detach", tab_id: tabId });
-
-export const sendCdpInput = (tabId: string, input: WebCdpInputEvent) =>
-  callOk({ type: "web_cdp_input", tab_id: tabId, input });
-
-export const navigateCdp = (tabId: string, action: WebCdpNavAction) =>
-  callOk({ type: "web_cdp_navigate", tab_id: tabId, action });
-
-export async function extractCdpSelection(tabId: string): Promise<string> {
-  return (await call({ type: "web_cdp_extract_selection", tab_id: tabId }, "web_cdp_text")).text;
-}
-
-export const ackCdpFrame = (tabId: string, frameId: number) =>
-  callOk({ type: "web_cdp_frame_ack", tab_id: tabId, frame_id: frameId });
-
-export const handleCdpDialog = (tabId: string, accept: boolean, promptText?: string) =>
-  callOk({
-    type: "web_cdp_handle_dialog",
-    tab_id: tabId,
-    accept,
-    ...(promptText !== undefined ? { prompt_text: promptText } : {}),
-  });
-
-export const selectCdpOption = (tabId: string, selectorId: string, indices: number[]) =>
-  callOk({ type: "web_cdp_select_option", tab_id: tabId, selector_id: selectorId, indices });
-
-export const setCdpFileInput = (
-  tabId: string,
-  sessionId: string,
-  backendNodeId: number,
-  paths: string[],
-) =>
-  callOk({
-    type: "web_cdp_set_file_input",
-    tab_id: tabId,
-    session_id: sessionId,
-    backend_node_id: backendNodeId,
-    paths,
-  });
 
 export async function readServerLog(
   tailLines = 400,

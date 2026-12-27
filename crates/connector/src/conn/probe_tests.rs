@@ -10,7 +10,6 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use crate::conn::test_harness::mock_pair;
-use crate::frames::FrameSlots;
 use crate::traits::{ConnectionState, ConnectionVia};
 
 use super::super::io::{ConnIo, Pending, PendingWaiter};
@@ -19,8 +18,7 @@ use super::{DrainContext, spawn_drain_healthy_conn};
 #[tokio::test]
 async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
     let (ch, _peer) = mock_pair("drain-test");
-    let frames = Arc::new(FrameSlots::default());
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h-drain".into());
+    let io = ConnIo::start(ch);
     let (tx, rx) = oneshot::channel();
     let pending = Pending::from([(
         7,
@@ -37,7 +35,6 @@ async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
         io,
         pending,
         DrainContext {
-            frames,
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::from([("h-drain".into(), 1u64)]))),
             state_tx,
@@ -60,8 +57,7 @@ async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
 #[tokio::test]
 async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_current_gen() {
     let (ch, peer) = mock_pair("drain-settings");
-    let frames = Arc::new(FrameSlots::default());
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h-sw".into());
+    let io = ConnIo::start(ch);
     let (tx, rx) = oneshot::channel();
     let pending = Pending::from([(
         9,
@@ -99,7 +95,6 @@ async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_cur
         io,
         pending,
         DrainContext {
-            frames,
             hub_names: Arc::clone(&hub_names),
             active_gens: Arc::clone(&active_gens),
             state_tx,
@@ -152,8 +147,7 @@ async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_cur
 #[tokio::test]
 async fn drain_healthy_conn_ignores_hub_settings_reply_for_stale_gen() {
     let (ch, peer) = mock_pair("drain-stale-gen");
-    let frames = Arc::new(FrameSlots::default());
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h-sw".into());
+    let io = ConnIo::start(ch);
     let (tx, rx) = oneshot::channel();
     let pending = Pending::from([(
         11,
@@ -175,7 +169,6 @@ async fn drain_healthy_conn_ignores_hub_settings_reply_for_stale_gen() {
         io,
         pending,
         DrainContext {
-            frames,
             hub_names: Arc::clone(&hub_names),
             active_gens,
             state_tx,
@@ -335,8 +328,7 @@ async fn switchback_stale_welcome_keeps_concurrent_rename_and_cancel_joins_drain
 #[tokio::test]
 async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
     let (ch, peer) = mock_pair("drain-rev-guard");
-    let frames = Arc::new(FrameSlots::default());
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h-rev".into());
+    let io = ConnIo::start(ch);
     let (tx, rx) = oneshot::channel();
     let pending = Pending::from([(
         21,
@@ -375,7 +367,6 @@ async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
         io,
         pending,
         DrainContext {
-            frames,
             hub_names: Arc::clone(&hub_names),
             active_gens,
             state_tx,

@@ -4,14 +4,44 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures_util::Sink;
-use serde_json::Value;
+use std::time::Duration;
+
+use futures_util::{Sink, SinkExt};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{Message, handshake::server::ErrorResponse, http::StatusCode};
 
-use crate::workspace::web_stream::send_ws_timed;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) async fn send_ws_timed(sink: &mut (impl Sink<Message> + Unpin), msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// 构造标准 CDP `-32000` JSON-RPC 错误帧（供 CDP 代理统一复用）。
+pub(super) fn cdp_error_response(
+    id: Option<&Value>,
+    session_id: Option<&Value>,
+    message: &str,
+    reason: &str,
+) -> Value {
+    let mut err = json!({
+        "id": id.cloned().unwrap_or(Value::Null),
+        "error": {
+            "code": -32000,
+            "message": message,
+            "data": { "reason": reason }
+        }
+    });
+    if let Some(sid) = session_id {
+        err["sessionId"] = sid.clone();
+    }
+    err
+}
 
 pub(super) fn is_upgrade(head: &str) -> bool {
     head.lines().skip(1).any(|line| {
@@ -169,8 +199,7 @@ mod tests {
 
     #[tokio::test]
     async fn prefixed_stream_replays_long_request_to_websocket_handshake() {
-        let (tx, _) = tokio::sync::broadcast::channel(8);
-        let web = WebPreviewManager::new(std::env::temp_dir(), tx);
+        let web = WebPreviewManager::new(std::env::temp_dir());
         let proxy = WebCdpProxy::start(web).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut client = TcpStream::connect(proxy.addr).await.unwrap();

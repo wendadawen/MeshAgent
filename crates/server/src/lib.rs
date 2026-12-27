@@ -202,7 +202,7 @@ impl StartupRollback {
             },
             async {
                 if let Some(preview) = preview {
-                    preview.shutdown_all().await;
+                    preview.shutdown().await;
                 }
             },
             async {
@@ -332,7 +332,7 @@ async fn start_server_inner(
         .map_err(ServerError::Runtime)?;
     rollback.bg_mcp = Some(Arc::clone(&bg_mcp));
 
-    let web_preview = WebPreviewManager::new(config.data_dir.clone(), ephemeral_tx.clone());
+    let web_preview = WebPreviewManager::new(config.data_dir.clone());
     // 注册动态绑定的内部回环 MCP 端口至 SSRF 禁访表（V50-946）。
     web_preview.add_blocked_loopback_port(team.listen_port());
     web_preview.add_blocked_loopback_port(bg_mcp.listen_port());

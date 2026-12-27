@@ -28,7 +28,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
   onTogglePid: (pid: number) => void;
   onToggleInternal: () => void;
   onConfirmKill: (procKey: string, pid: number) => void;
-  onOpenPort: (port: number) => void;
+  onOpenPort?: (port: number) => void;
 }) {
   const {
     treeOpen,
@@ -127,16 +127,20 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
                           const opening = busyKeys.includes(`port:${port}`);
                           return (
                             <span key={port} className={styles.portChip}>
-                              <button
-                                type="button"
-                                className={styles.portOpen}
-                                disabled={!connected || readOnly || opening}
-                                title={`在工作区网页打开 ${url}`}
-                                onClick={() => onOpenPort(port)}
-                              >
-                                <Icon name="globe" size={11} />
-                                <span>{opening ? "打开中…" : `:${port}`}</span>
-                              </button>
+                              {onOpenPort ? (
+                                <button
+                                  type="button"
+                                  className={styles.portOpen}
+                                  disabled={!connected || readOnly || opening}
+                                  title={`在网页面板打开 ${url}`}
+                                  onClick={() => onOpenPort(port)}
+                                >
+                                  <Icon name="globe" size={11} />
+                                  <span>{opening ? "打开中…" : `:${port}`}</span>
+                                </button>
+                              ) : (
+                                <span className={styles.portOpen}>:{port}</span>
+                              )}
                               <button
                                 type="button"
                                 className={styles.portCopy}

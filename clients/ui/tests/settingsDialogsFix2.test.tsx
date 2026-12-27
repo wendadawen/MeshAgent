@@ -104,6 +104,7 @@ describe("并发锁与跨 Hub 隔离", () => {
       canScanQr: false,
       canManageBatteryOptimization: false,
       canAutoUpdate: true,
+      canNativeBrowser: true,
     });
     useUpdater.setState({
       supported: true,
@@ -542,6 +543,7 @@ describe("低优先级细节与回焦", () => {
       canScanQr: false,
       canManageBatteryOptimization: true,
       canAutoUpdate: true,
+      canNativeBrowser: false,
     });
     vi.spyOn(connection, "isIgnoringBatteryOptimizations").mockResolvedValue(false);
     const reqBat = vi

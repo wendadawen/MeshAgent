@@ -18,11 +18,11 @@ pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 /// 彻底移除 `'unsafe-eval'`、脚本侧 `blob:`/`data:` 以及全部外域通配 `https:`/`http:`，
 /// 阻断任意远端与内网外传/SSRF；`connect-src` 仅保留 `data: blob:` 供本地内嵌资源解码与 Blob Worker 通信（无网络出站）；
 /// 仍严格禁止子帧、表单、插件、`<base>` 改写与跨宿主嵌入；配合 `sandbox="allow-scripts"` 彻底隔离主窗口与本地文件权限。
-/// 按 W3C CSP3，`frame-ancestors` 仅放行 Tauri 主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
+/// 按 W3C CSP3，`frame-ancestors` 仅放行 Electron 桌面端与 Tauri 移动端主窗口跨源宿主，避免 `'self'` 导致真实 WebView 拒载全部预览 iframe。
 #[cfg(not(debug_assertions))]
-const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors meshagent://app tauri://localhost http://tauri.localhost https://tauri.localhost";
 #[cfg(debug_assertions)]
-const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
+const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src data: blob:; worker-src blob:; child-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors meshagent://app tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420 http://127.0.0.1:1420";
 
 const MAX_ENTRIES: usize = 16;
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;

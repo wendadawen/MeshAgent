@@ -2,9 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createMockBridge } from "../src/bridge/mock";
 import type { Session } from "../src/protocol";
-import type { CdpTargetInfo, FileContent } from "../src/state/types";
+import type { FileContent } from "../src/state/types";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
@@ -13,18 +12,13 @@ import {
   listReviewAnnotations,
 } from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
-import { syncWebTabs } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
-import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { FileContextMenu } from "../src/views/workspace/FileContextMenu";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { HtmlDoubleBuffer } from "../src/views/workspace/HtmlDoubleBuffer";
 import { ImageZoomView } from "../src/views/workspace/ImageZoomView";
 import { ReviewBatchDock, ReviewSelectionBar } from "../src/views/workspace/ReviewQuoteBar";
-import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
-import { WebStage } from "../src/views/workspace/WebStage";
-import { WebTab } from "../src/views/workspace/WebTab";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import {
@@ -33,7 +27,6 @@ import {
   collectMarkdownTextMatches,
 } from "../src/views/workspace/markdownHighlight";
 import * as previewAssets from "../src/views/workspace/usePreviewAssets";
-import * as viewport from "../src/views/workspace/webViewport";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
@@ -45,13 +38,6 @@ const mkFile = (path: string, content: string): FileContent => ({
   binary: false,
   mime_type: null,
   data_base64: null,
-});
-
-const mkTarget = (id: string, title: string, url: string): CdpTargetInfo => ({
-  id,
-  title,
-  url,
-  ws_url: `ws://127.0.0.1:9222/${id}`,
 });
 
 const mkHtml = (html: string, title = "t.html") => (
@@ -123,28 +109,11 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(panelEl.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByTitle("退出全屏"));
     expect(panelEl.hasAttribute("data-fullscreen-child")).toBe(false);
-
-    const { container: stageHost } = render(
-      <WebStage
-        stageRef={{ current: null }}
-        attachedTabRef={{ current: null }}
-        agentPointerSinkRef={{ current: null }}
-        frameSinkRef={{ current: null }}
-        scopeKey="k1"
-      />,
-    );
-    const imeInput = document.body.querySelector('input[aria-hidden="true"][tabindex="-1"]');
-    expect(imeInput?.parentElement).toBe(document.body);
-    expect(stageHost.contains(imeInput)).toBe(false);
   });
 
   it("Workspace 不重复声明 data-workspace-panel，嵌套预览全屏命中外层 aside 且顶栏按平台显示快捷键", async () => {
     const s1 = mkSession("s1");
     mockMacCaps();
-    vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({
-      port: 0,
-      targets: [],
-    });
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
       path: "",
       entries: [{ name: "readme.md", path: "readme.md", is_dir: false, size: 12 }],
@@ -153,7 +122,7 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     useMesh.setState({
       sessions: [s1],
       activeId: "s1",
-      panels: { s1: { open: true, tab: "files", tabs: [] } },
+      panels: { s1: { open: true, tab: "files" } },
     });
 
     const { container } = render(
@@ -371,86 +340,6 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
 
     expect(dispatchBack()).toBe(true);
     await view.findByText("feat: demo");
-  });
-
-  it("WebTab 切标签清旧浮层；WebOverlayDialogs 单浮层队列且不挂 role=dialog", async () => {
-    vi.stubGlobal(
-      "Image",
-      class {
-        complete = true;
-        naturalWidth = 10;
-        decode = () => Promise.resolve();
-      },
-    );
-    vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_c, _i, z) => z);
-    vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
-
-    let attachedTabId = "";
-    const bridge = createMockBridge();
-    const rawInvoke = bridge.invoke.bind(bridge);
-    vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
-      if (cmd.type === "web_cdp_attach") attachedTabId = cmd.tab_id;
-      return rawInvoke(hubId, cmd);
-    });
-    const stop = connection.startConnection(bridge);
-    try {
-      await waitFor(() => expect(useMesh.getState().sessions.length).toBeGreaterThan(0));
-      const session = useMesh.getState().sessions[0]!;
-      const t1 = mkTarget("p1", "页 1", "https://a.test");
-      const t2 = mkTarget("p2", "页 2", "https://b.test");
-      syncWebTabs(session.id, 9222, [t1, t2], t1.id);
-      const [tab1, tab2] = useMesh.getState().panels[session.id]!.tabs;
-      const view = render(<WebTab session={session} tab={tab1!} />);
-      await waitFor(() => expect(attachedTabId).not.toBe(""));
-      act(() => {
-        emitWorkspaceEvent({
-          seq: 0,
-          ts: Date.now(),
-          session_id: session.id,
-          event: {
-            type: "web_dialog_opening",
-            tab_id: attachedTabId,
-            dialog_type: "alert",
-            message: "旧标签提示",
-            url: t1.url,
-          },
-        });
-      });
-      expect(await view.findByText("旧标签提示")).toBeTruthy();
-
-      view.rerender(<WebTab session={session} tab={tab2!} />);
-      await waitFor(() => expect(view.queryByText("旧标签提示")).toBeNull());
-    } finally {
-      stop();
-    }
-
-    const onRespond = vi.fn();
-    const qView = render(
-      <WebOverlayDialogs
-        dialog={{
-          tabId: "t1",
-          dialogType: "prompt",
-          message: "输入",
-          defaultPrompt: "abc",
-        }}
-        selectMenu={{
-          tabId: "t1",
-          selectorId: "s1",
-          multiple: false,
-          options: [{ label: "选项A", value: "a", index: 0, selected: false, disabled: false }],
-        }}
-        fileChooser={null}
-        onRespondDialog={onRespond}
-        onSubmitSelect={noop}
-        onCloseSelect={noop}
-        onSubmitFiles={noop}
-        onCancelFiles={noop}
-      />,
-    );
-    expect(qView.getByRole("dialog").getAttribute("aria-modal")).toBe("true");
-    expect(qView.queryByRole("listbox")).toBeNull();
-    fireEvent.keyDown(qView.getByLabelText("弹窗输入内容"), { key: "Enter", keyCode: 229 });
-    expect(onRespond).not.toHaveBeenCalled();
   });
 
   it("ReviewQuoteBar 按 hubId 分桶、防护输入法回车且窄屏隐藏桌面快捷键提示", () => {

@@ -9,13 +9,7 @@ import { PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
-import {
-  bumpWebSyncGen,
-  clearWebTargetSyncState,
-  getWebSyncGen,
-  syncWebTabs,
-  togglePanel,
-} from "../src/state/ui";
+import { togglePanel } from "../src/state/ui";
 import { AppShell } from "../src/views/AppShell";
 import { TopBar } from "../src/views/chat/TopBar";
 import { Composer } from "../src/views/composer/Composer";
@@ -23,7 +17,7 @@ import { FileMentionPopover } from "../src/views/composer/FileMentionPopover";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
-import { stubMatchMedia, testWebTarget } from "./fixtures/stubs";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 function readSrcCss(relPath: string): string {
   return readFileSync(resolve(process.cwd(), "src", relPath), "utf8");
@@ -62,7 +56,7 @@ describe("BUG-588：窄屏活跃会话归零防白屏死锁", () => {
       sessions: [s1],
       activeId: "s1",
       narrowView: "panel",
-      panels: { s1: { open: true, tab: "files", tabs: [] } },
+      panels: { s1: { open: true, tab: "files" } },
     });
 
     const view = render(<AppShell />);
@@ -293,33 +287,6 @@ describe("BUG-936 与 BUG-979：旋屏防复活与跨 Hub 网页同步代际单�
     expect(app.getAttribute("data-view")).toBe("chat");
     expect(main.hasAttribute("inert")).toBe(false);
     expect(panel.hasAttribute("inert")).toBe(true);
-  });
-
-  it("BUG-979：clearWebTargetSyncState 推进单调基线不归零，旧 Hub 迟到回包无法串写新 Hub panels", () => {
-    const tOld = testWebTarget("t-old", "旧 Hub 页面", "https://old.example.test");
-    const tNew = testWebTarget("t-new", "新 Hub 页面", "https://new.example.test");
-
-    const oldHubGen = getWebSyncGen("s1");
-    expect(oldHubGen).toBeGreaterThan(0);
-    const bumpedGen = bumpWebSyncGen("s1");
-    expect(bumpedGen).toBe(oldHubGen + 1);
-
-    // 切换 Hub：清空面板与同步状态，但代际基线单调递增永不归零。
-    clearWebTargetSyncState();
-    useMesh.setState({ hubId: "hub-b", panels: {} });
-
-    const newHubGen = getWebSyncGen("s1");
-    expect(newHubGen).toBeGreaterThan(bumpedGen);
-
-    // 旧 Hub 的 0、oldHubGen、bumpedGen 迟到回包均被拦截。
-    syncWebTabs("s1", 9222, [tOld], tOld.id, 0);
-    syncWebTabs("s1", 9222, [tOld], tOld.id, oldHubGen);
-    syncWebTabs("s1", 9222, [tOld], tOld.id, bumpedGen);
-    expect(useMesh.getState().panels.s1).toBeUndefined();
-
-    // 新 Hub 使用当前代际正常写入。
-    syncWebTabs("s1", 9222, [tNew], tNew.id, newHubGen);
-    expect(useMesh.getState().panels.s1?.tabs.map((t) => t.cdpTarget?.id)).toEqual(["t-new"]);
   });
 });
 

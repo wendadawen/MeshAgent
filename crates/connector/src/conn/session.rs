@@ -1,6 +1,5 @@
 //! 单次连接的建链、握手、视图切换、入站帧与事件去重处理。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
@@ -14,9 +13,7 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 
 use super::beat::Beat;
-use super::io::{
-    ConnIo, Incoming, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response,
-};
+use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
 use super::routes::{DialError, dial_candidates_ordered};
 use super::{ConnMachine, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled, wait_rewake};
 
@@ -73,7 +70,7 @@ pub(super) async fn handshake_conn_io(
         _ = until_cancelled(cancel_rx) => Err(SessionEnd::Cancelled),
         _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
         incoming = io.incoming.recv() => match incoming {
-            Some(Ok(IncomingItem { kind: Incoming::Wire(frame), .. })) => match *frame {
+            Some(Ok(IncomingItem { frame, .. })) => match *frame {
                 ServerFrame::Welcome {
                     server,
                     latest_seq,
@@ -99,9 +96,6 @@ pub(super) async fn handshake_conn_io(
                 ServerFrame::Rejected { error } => Err(SessionEnd::from_rejection(error)),
                 _ => Err(SessionEnd::Lost("握手响应无效".into())),
             },
-            Some(Ok(IncomingItem { kind: Incoming::Preview(_), .. })) => {
-                Err(SessionEnd::Lost("握手响应无效".into()))
-            }
             Some(Err(end)) => Err(end),
             None => Err(SessionEnd::Lost("读通道已关闭".into())),
         },
@@ -129,19 +123,13 @@ impl ConnMachine {
             Ok(pair) => pair,
             Err(end) => return end,
         };
-        let mut io = ConnIo::start(
-            channel,
-            Arc::clone(&self.args.frames),
-            self.hub_id().to_owned(),
-        );
+        let mut io = ConnIo::start(channel);
         let mut pending = Pending::new();
         let end = match self.handshake(&mut io, via).await {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
                 self.bump_live_conn_gen();
-                let frame_gen = self.args.frames.activate_conn(self.hub_id());
-                io.activate_frames(frame_gen);
                 self.publish_connected(&view);
                 let (end, final_via, elapsed) = self.steady(&mut io, view, &mut pending).await;
                 if final_via == ConnectionVia::Lan
@@ -162,7 +150,6 @@ impl ConnMachine {
                     self.degrade_lan();
                     if self.has_relay_fallback() {
                         io.shutdown(&end, pending, self.hub_id()).await;
-                        self.args.frames.disconnect(self.hub_id());
                         return SessionEnd::FallbackRelay;
                     }
                 }
@@ -170,7 +157,6 @@ impl ConnMachine {
             }
         };
         io.shutdown(&end, pending, self.hub_id()).await;
-        self.args.frames.disconnect(self.hub_id());
         end
     }
 
@@ -309,7 +295,7 @@ impl ConnMachine {
                 {
                     self.apply_settings_name(view, &settings.name);
                 }
-                settle_rpc_response(pending, &self.args.frames, self.hub_id(), id, result);
+                settle_rpc_response(pending, id, result);
                 Ok(InboundEffect::Activity)
             }
             ServerFrame::Event { envelope } => {

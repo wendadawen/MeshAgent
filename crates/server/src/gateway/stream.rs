@@ -15,8 +15,8 @@ use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake};
 use crate::gateway::stream_sync::{
-    CatchupPage, ChildSessionCache, OutboundWriter, SendState, control_events,
-    is_stream_body_event, reject, wait_revoked,
+    CatchupPage, ChildSessionCache, OutboundWriter, SendState, is_stream_body_event, reject,
+    wait_revoked,
 };
 
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
@@ -106,9 +106,11 @@ pub(crate) async fn handle_connection_with_cancel(
     drop(hs.unauth_permit);
     state.focus.remove(conn_id);
     let _ = cancel_tx.send(true);
-    // 等全部附着请求退出后回收，避免并发提交把已断开连接的流重新插入。
+    // 等全部附着请求退出后回收，并注销仍归属该连接的桌面端浏览器注册。
     cancel_tx.closed().await;
-    state.web_preview.detach_for_conn(conn_id).await;
+    state
+        .web_preview
+        .unregister_desktop_browser_for_conn(conn_id);
     drop(writer);
     let mut writer_task = writer_task;
     if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
@@ -159,16 +161,13 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         &conn.principal,
     );
     let mut shutdown_rx = state.shutdown_rx.clone();
-    let frames = state.web_preview.web_frames(conn.conn_id).await;
     // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
     let mut unauth = UnauthGuard::new(principal.is_some());
     // 显式读空闲截止时刻：仅收到对端入站帧时顺延，防止高频出站事件掩盖半开僵尸连接。
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
-    let mut controls = std::collections::VecDeque::new();
     let mut prefer_sync = false;
-    let mut frames_enabled = false;
     let mut catchup = CatchupPage::default();
     if sync.force_resync {
         catchup.schedule_resync(sync.catchup_until.unwrap_or(sync.last_sent));
@@ -188,11 +187,6 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         // 只在持久流确有可处理事件时让行，否则连续的瞬态通知会卡到下一条聊天事件才发送。
         let allow_controls = !prefer_sync
             || (!catching_up && events.as_ref().is_none_or(broadcast::Receiver::is_empty));
-        let enable_frames = !catching_up && principal.is_some();
-        if frames_enabled != enable_frames {
-            frames_enabled = enable_frames;
-            writer.set_frames(enable_frames.then(|| Arc::clone(&frames)));
-        }
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
@@ -246,19 +240,20 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
                     break;
                 }
             }
-            _ = async {}, if can_send_data && !controls.is_empty() && allow_controls => {
-                if let Some(event) = controls.front()
-                    && frames.forward_control(event, |envelope| matches!(
-                        writer.try_send_data(ServerFrame::Event { envelope }), SendState::Sent
-                    )) {
-                    controls.pop_front();
-                    prefer_sync = true;
-                }
-            }
-            control = next_broadcast(&mut ephemeral), if can_send_data && controls.is_empty() && allow_controls => {
+            control = next_broadcast(&mut ephemeral), if can_send_data && allow_controls => {
                 match control {
+                    Ok(envelope) => {
+                        if matches!(
+                            writer.try_send_data(ServerFrame::Event { envelope }),
+                            SendState::Sent
+                        ) {
+                            prefer_sync = true;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "瞬态控制通道滞后");
+                    }
                     Err(broadcast::error::RecvError::Closed) => ephemeral = None,
-                    event => controls.extend(control_events(&frames, event)),
                 }
             }
             (cursor, alive, done) = catchup.step_to(

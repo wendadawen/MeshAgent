@@ -8,7 +8,7 @@ import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import type { FileContent } from "../src/state/types";
-import { syncWebTabs, togglePanel } from "../src/state/ui";
+import { togglePanel } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { AppShell } from "../src/views/AppShell";
 import { ChatView } from "../src/views/chat/ChatView";
@@ -21,12 +21,7 @@ import {
   testTask,
   testTimeline,
 } from "./fixtures/domain";
-import {
-  createPdfTextLayerMock,
-  stubMatchMedia,
-  stubWebStage,
-  testWebTarget,
-} from "./fixtures/stubs";
+import { createPdfTextLayerMock, stubMatchMedia } from "./fixtures/stubs";
 
 const pdfMock = vi.hoisted(() => {
   const TextLayer = vi.fn();
@@ -239,9 +234,8 @@ describe("返回栈优先级、断点稳定性与隐藏 PDF 防幽灵拦截", ()
 });
 
 describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
-  it("窄屏离开工作区不卸载 Workspace，保留展开态并在离屏期停用返回拦截、日志轮询与 Web 画面流", async () => {
+  it("窄屏离开工作区不卸载 Workspace，保留展开态并在离屏期停用返回拦截与日志轮询", async () => {
     stubMatchMedia(true);
-    stubWebStage();
     const s1 = testSession({ id: "s1", cwd: "/repo" });
     useMesh.setState({
       sessions: [s1],
@@ -250,11 +244,6 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
       timelines: { [s1.id]: testTimeline([]) },
     });
 
-    vi.spyOn(workspace, "getWebBrowserStatus").mockResolvedValue({ port: 9222, targets: [] });
-    const webTarget = testWebTarget("t-1", "调试页", "https://example.com");
-    vi.spyOn(workspace, "listCdpTargets").mockResolvedValue([webTarget]);
-    const attachSpy = vi.spyOn(workspace, "attachCdp").mockResolvedValue(undefined);
-    const detachSpy = vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
     vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation(async (_sid, rel) => ({
       path: rel ?? "",
       entries: rel
@@ -299,20 +288,13 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
     await act(() => flushMicrotasks(3));
     expect(readLogSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
 
-    // 切到 Web 标签建立推流，然后按系统返回离开工作区回 chat：Workspace 不卸载但外层置 inert 并 detachCdp
-    act(() => {
-      syncWebTabs(s1.id, 9222, [webTarget], webTarget.id);
-    });
-    await act(() => flushMicrotasks(4));
-    expect(attachSpy).toHaveBeenCalledTimes(1);
-
+    // 按系统返回离开工作区回 chat：Workspace 不卸载但外层置 inert
     act(() => {
       expect(dispatchBack()).toBe(true);
     });
     await act(() => flushMicrotasks(3));
     expect(useMesh.getState().narrowView).toBe("chat");
     expect(panelAside.hasAttribute("inert")).toBe(true);
-    expect(detachSpy).toHaveBeenCalledTimes(1);
 
     // 离屏期切回任务标签推进 8 秒：零后台日志轮询
     act(() => {
@@ -350,7 +332,7 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
       sessions: [s1],
       activeId: s1.id,
       mode: "chat",
-      panels: { [s1.id]: { open: true, tab: "files", tabs: [] } },
+      panels: { [s1.id]: { open: true, tab: "files" } },
       timelines: { [s1.id]: testTimeline([]) },
     });
     usePrefs.setState({ panelExpanded: true, panelMaximized: true });

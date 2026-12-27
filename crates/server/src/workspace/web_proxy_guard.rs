@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 
 use serde_json::Value;
 
+use super::io_util::cdp_error_response;
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_control::cdp_error_response;
-use crate::workspace::web_dialog::validate_absolute_file_input_paths;
 use crate::workspace::web_http::parse_cdp_navigate_url;
+use crate::workspace::web_upload::validate_absolute_file_input_paths;
 
 #[path = "web_proxy_policy.rs"]
 mod policy;
@@ -94,7 +94,7 @@ async fn check_client_cdp_command(
             ResolvedTarget::Target(tid) => (false, Some(tid.to_owned())),
         };
     if let Some(tid) = resolved_tid.as_deref() {
-        if !web.is_target_strictly_owned_by(tid, owner_id) {
+        if !web.is_target_owned(tid, owner_id) {
             return fail(DENY_CROSS, "安全限制：无权操作其他会话的浏览器标签");
         }
         guard.track_known_target(tid);
@@ -270,14 +270,14 @@ fn rewrite_checked_url(
 }
 
 fn is_owned_tid(web: &WebPreviewManager, owner_id: &str, tid: Option<&str>) -> bool {
-    tid.is_some_and(|t| !t.is_empty() && web.is_target_strictly_owned_by(t, owner_id))
+    tid.is_some_and(|t| !t.is_empty() && web.is_target_owned(t, owner_id))
 }
 
 fn ensure_owned_or_inherited(web: &WebPreviewManager, owner_id: &str, info: &Value) -> bool {
     let Some(tid) = json_str(info, "/targetId") else {
         return false;
     };
-    web.is_target_strictly_owned_by(tid, owner_id)
+    web.is_target_owned(tid, owner_id)
         || json_str(info, "/openerId")
             .is_some_and(|op| web.try_inherit_tab_owner(tid, op, owner_id))
         || json_str(info, "/browserContextId")
@@ -412,14 +412,14 @@ fn handle_create_target_response(
     val: Value,
     guard: &mut ProxyGuardState,
 ) -> UpstreamAction {
-    web.release_ai_tab_reservation(owner_id);
+    web.release_owner_quota(owner_id);
     let created_tid = json_str(&val, "/result/targetId").map(str::to_owned);
     let (was_dead, destroyed_ev) = created_tid
         .as_deref()
         .map_or((false, None), |tid| guard.take_deferred_destroyed(tid));
     let target_alive = !was_dead;
     if target_alive && let Some(tid) = created_tid.as_deref() {
-        web.record_ai_tab_owner(tid, owner_id);
+        web.register_session_target(tid, owner_id);
         guard.track_known_target(tid);
     }
     let mut to_client = Vec::new();
@@ -493,7 +493,7 @@ fn filter_attached_to_target(
     let mapped_tid = if let Some(parent) = parent_sid
         && matches!(target_type, "iframe" | "worker")
         && let Some(parent_tid) = guard.session_targets.get(parent)
-        && web.is_target_strictly_owned_by(parent_tid, owner_id)
+        && web.is_target_owned(parent_tid, owner_id)
     {
         parent_tid.clone()
     } else if ensure_owned_or_inherited(web, owner_id, info) {

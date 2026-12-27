@@ -7,6 +7,7 @@ import { Lightbox, Toasts } from "../components/overlays";
 import { openNewChat, selectSession } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
+import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../state/desktopBrowser";
 import { downloadFile } from "../state/downloads";
 import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";
 import { isInteractive } from "../state/reconnectGrace";
@@ -128,7 +129,7 @@ export function AppShell() {
     const state = useMesh.getState();
     if (panelExpandedPref && state.panels[activeId] === undefined) {
       useMesh.setState((s) => ({
-        panels: { ...s.panels, [activeId]: { open: true, tab: "files", tabs: [] } },
+        panels: { ...s.panels, [activeId]: { open: true, tab: "files" } },
       }));
     }
   }, [narrow, hubId, activeId, panelExpandedPref]);
@@ -281,7 +282,16 @@ export function AppShell() {
   const effectiveView = !hasActiveSession && view === "panel" ? "list" : view;
   const panelActive = narrow ? effectiveView === "panel" : panelLayoutOpen;
   const modalOpen = dialog !== null || lightbox !== null || quickOpen;
+  const browserOverlayOpen = modalOpen || mode !== "chat";
   const panelShown = !modalOpen && panelActive;
+
+  useEffect(() => {
+    if (!browserOverlayOpen) return;
+    pushNativeBrowserOverlay();
+    return () => {
+      popNativeBrowserOverlay();
+    };
+  }, [browserOverlayOpen]);
   const sideActive = narrow ? effectiveView === "list" : !sideCollapsed;
   const sideShown = !modalOpen && sideActive;
   const mainShown = !modalOpen && !panelLayoutMax && (!narrow || effectiveView === "chat");

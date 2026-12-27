@@ -36,11 +36,9 @@ pub use reply::Reply;
 pub use serde_util::MAX_SAFE_JS_INT;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
-    BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
-    FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
-    GitDiffSource, GitFileChange, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
-    WebCdpInputEvent, WebCdpNavAction, WebDialogKind, WebFileChooserMode, WebPointerAction,
-    WebSelectOption,
+    BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileSearchMatch,
+    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
+    GitFileChange, GitStatusFile, SessionProcessEntry,
 };
 
 #[cfg(test)]
@@ -50,8 +48,8 @@ mod ts_export {
 
     use crate::{
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
-        CdpTargetInfo, CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind,
-        ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
+        CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind, ContextSample,
+        DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
         ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
         GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
         GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, ModelInfo,
@@ -59,8 +57,7 @@ mod ts_export {
         ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
         Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit,
         SessionStats, SessionStatus, StreamChannel, StreamFilter, TurnInference, TurnKind,
-        TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDialogKind,
-        WebFileChooserMode, WebPointerAction, WebSelectOption,
+        TurnUsage,
     };
 
     #[test]
@@ -149,14 +146,6 @@ mod ts_export {
             GitStatusFile,
             GitCommitDetail,
             SessionProcessEntry,
-            WebBrowserInfo,
-            CdpTargetInfo,
-            WebCdpInputEvent,
-            WebCdpNavAction,
-            WebPointerAction,
-            WebDialogKind,
-            WebSelectOption,
-            WebFileChooserMode,
         );
 
         // 同步导出 ErrorCode 用户文案表，消除前后端双写。

@@ -33,13 +33,6 @@ const KNOWN_EVENT_TYPES: &[&str] = &[
     "agent_switched",
     "context_updated",
     "turn_finished",
-    "web_screencast_frame",
-    "web_agent_pointer",
-    "web_dialog_opening",
-    "web_select_menu",
-    "web_file_chooser",
-    "web_preview_failed",
-    "web_targets_changed",
     "bg_tasks_changed",
     "user_steered",
 ];

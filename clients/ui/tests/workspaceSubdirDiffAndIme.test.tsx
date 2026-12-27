@@ -16,7 +16,6 @@ import { FilterInput } from "../src/components/FilterInput";
 import { GitCommitFilesPanel } from "../src/views/workspace/GitCommitDetail";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { GitTab } from "../src/views/workspace/GitTab";
-import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testFile, testSession } from "./fixtures/domain";
 
@@ -275,7 +274,7 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
     expect(await screen.findByRole("heading", { name: "文档标题" })).toBeTruthy();
   });
 
-  it("FilterInput 与 WebKeyboardBar 接入 useCompositionGuard 拦截中文输入法同帧伴随 Enter 与 Escape", () => {
+  it("FilterInput 接入 useCompositionGuard 拦截中文输入法同帧伴随 Enter 与 Escape", () => {
     // 1) FilterInput: compositionend 后 24ms 内的伴随 Escape 不清空输入、伴随 Enter 不误触发外部 onKeyDown
     let filterVal = "已输入关键词";
     const onFilterChange = vi.fn((next: string) => {
@@ -321,32 +320,6 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
     expect(onFilterKeyDown).toHaveBeenCalledTimes(1);
     expect(onFilterChange).toHaveBeenCalledWith("");
     filterView.unmount();
-
-    // 2) WebKeyboardBar: compositionend 后 24ms 内的伴随 Enter 不触发 sendCdpInput 提交
-    const cdpSpy = vi.spyOn(workspace, "sendCdpInput").mockResolvedValue(undefined);
-    const tabRef = { current: "cdp-tab-1" };
-    render(<WebKeyboardBar value="你好" onChange={() => undefined} attachedTabRef={tabRef} />);
-    const webInput = screen.getByPlaceholderText("输入文字到页面焦点…");
-
-    fireEvent.compositionStart(webInput);
-    const compEnd2 = new CompositionEvent("compositionend", { bubbles: true });
-    fireTimed(webInput, compEnd2, 2000);
-    const postEnter = new KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true,
-    });
-    fireTimed(webInput, postEnter, 2012);
-    expect(cdpSpy).not.toHaveBeenCalled();
-
-    // 超过拦截窗口后的真实 Enter 正常发送到 CDP
-    const realEnter = new KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true,
-    });
-    fireTimed(webInput, realEnter, 2060);
-    expect(cdpSpy).toHaveBeenCalledWith("cdp-tab-1", { kind: "text", text: "你好" });
   });
 
   it("CanvasTextField 严格区分受控与非受控模式，且受控输入在 Worker 回包前 onBlur 不丢字", () => {

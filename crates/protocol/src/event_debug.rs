@@ -1,9 +1,8 @@
-//! `Event` 手动脱敏 `fmt::Debug` 实现，避免网页事件 URL 中的凭据、查询参数与片段令牌随日志泄露。
+//! `Event` 手动 `fmt::Debug` 实现。
 
 use std::fmt;
 
 use super::Event;
-use crate::redact::redact_url_for_debug;
 
 macro_rules! fmt_event_struct {
     ($f:expr, $name:literal $(, $field:ident)* $(,)?) => {{
@@ -105,85 +104,6 @@ impl fmt::Debug for Event {
                 git_base_sha,
                 git_head_sha
             ),
-            Self::WebScreencastFrame {
-                tab_id,
-                target_url,
-                title,
-                image_base64,
-                width,
-                height,
-                frame_id,
-            } => {
-                let target_url = redact_url_for_debug(target_url);
-                let target_url = &target_url;
-                fmt_event_struct!(
-                    f,
-                    "WebScreencastFrame",
-                    tab_id,
-                    target_url,
-                    title,
-                    image_base64,
-                    width,
-                    height,
-                    frame_id
-                )
-            }
-            Self::WebAgentPointer {
-                tab_id,
-                target_id,
-                x,
-                y,
-                action,
-            } => fmt_event_struct!(f, "WebAgentPointer", tab_id, target_id, x, y, action),
-            Self::WebDialogOpening {
-                tab_id,
-                dialog_type,
-                message,
-                default_prompt,
-                url,
-            } => {
-                let url = redact_url_for_debug(url);
-                let url = &url;
-                fmt_event_struct!(
-                    f,
-                    "WebDialogOpening",
-                    tab_id,
-                    dialog_type,
-                    message,
-                    default_prompt,
-                    url
-                )
-            }
-            Self::WebSelectMenu {
-                tab_id,
-                selector_id,
-                x,
-                y,
-                multiple,
-                options,
-            } => fmt_event_struct!(
-                f,
-                "WebSelectMenu",
-                tab_id,
-                selector_id,
-                x,
-                y,
-                multiple,
-                options
-            ),
-            Self::WebFileChooser {
-                tab_id,
-                backend_node_id,
-                mode,
-                accept,
-            } => fmt_event_struct!(f, "WebFileChooser", tab_id, backend_node_id, mode, accept),
-            Self::WebPreviewFailed { tab_id, detail } => {
-                fmt_event_struct!(f, "WebPreviewFailed", tab_id, detail)
-            }
-            Self::WebTargetsChanged {
-                owner_id,
-                active_target_id,
-            } => fmt_event_struct!(f, "WebTargetsChanged", owner_id, active_target_id),
             Self::BgTasksChanged => f.write_str("BgTasksChanged"),
             Self::UserSteered {
                 turn_id,

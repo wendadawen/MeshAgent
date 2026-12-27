@@ -1,31 +1,18 @@
 // 工作区与画布修复专项单测：VirtualCodeLines 首帧窗口、WebStage 单槽背压解码、网页关标签竞态、GitTab 重命名/合并过滤与断线恢复、SVG Blob 兼容、WebKeyboardBar 与 Canvas。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import type { CdpTargetInfo, FileContent } from "../src/protocol";
+import type { FileContent } from "../src/protocol";
 import { useMesh } from "../src/state/store";
-import {
-  clearWebTargetSyncState,
-  markWebTargetClosing,
-  syncWebTabs,
-  togglePanel,
-  webTabIdForTarget,
-} from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
-import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { CanvasChart } from "../src/views/workspace/canvas/CanvasCharts";
 import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
-import { WebKeyboardBar } from "../src/views/workspace/WebKeyboardBar";
-import { WebStage } from "../src/views/workspace/WebStage";
-import * as webViewport from "../src/views/workspace/webViewport";
-import { Workspace } from "../src/views/workspace/Workspace";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
-import { deferred, type Deferred } from "./fixtures/domain";
 
 const CONNECTED_STATE = testConnectedState("hub-1", "测试 Hub", {
   server: testServerInfo("hub-1", "测试 Hub", {
@@ -38,7 +25,6 @@ const CONNECTED_STATE = testConnectedState("hub-1", "测试 Hub", {
 
 afterEach(() => {
   cleanup();
-  clearWebTargetSyncState();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -74,156 +60,6 @@ describe("P0-5: VirtualCodeLines 首次挂载窗口不退化全量渲染", () =>
     const renderedRows = container.querySelectorAll("[data-code-line]").length;
     expect(renderedRows).toBeGreaterThan(0);
     expect(renderedRows).toBeLessThanOrEqual(200);
-  });
-});
-
-describe("P1-D3: WebStage 单槽背压合并防连续帧冻结", () => {
-  it("连续高帧率下最多 1 个在途 decode，当前帧完成后立绘并跳过中间旧帧直绘最新帧", async () => {
-    const decodes: { src: string; gate: Deferred<void> }[] = [];
-    class FakeImage {
-      src = "";
-      decoding = "async";
-      complete = true;
-      naturalWidth = 800;
-      naturalHeight = 600;
-      decode() {
-        const gate = deferred<void>();
-        decodes.push({ src: this.src, gate });
-        return gate.promise;
-      }
-    }
-    vi.stubGlobal("Image", FakeImage);
-    const painted: string[] = [];
-    vi.spyOn(webViewport, "paintStageCanvas").mockImplementation((_canvas, img, zoom) => {
-      if (img instanceof FakeImage) painted.push(img.src);
-      return zoom;
-    });
-    vi.spyOn(webViewport, "clearStageCanvas").mockImplementation(() => undefined);
-
-    const stageRef = { current: null };
-    const attachedTabRef = { current: "tab-1" };
-    const frameSinkRef: { current: webViewport.StageFrameSink | null } = { current: null };
-    const push = (id: string) =>
-      frameSinkRef.current?.({ base64: id, mime: "image/jpeg", width: 800, height: 600 });
-    const stage = (scopeKey: string) => (
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSinkRef={frameSinkRef}
-        scopeKey={scopeKey}
-      />
-    );
-    const { rerender } = render(stage("scope-a"));
-    act(() => push("F1"));
-    expect(decodes).toHaveLength(1);
-    expect(decodes[0]?.src).toBe("data:image/jpeg;base64,F1");
-
-    // 解码期间连续到来 F2 与 F3，不启动并发 decode
-    act(() => {
-      push("F2");
-      push("F3");
-    });
-    expect(decodes).toHaveLength(1);
-
-    // F1 完成解码：先绘 F1，再立刻消费合并槽中的最新帧 F3（丢弃过时 F2）
-    await act(async () => {
-      decodes[0]!.gate.resolve();
-      await Promise.resolve();
-    });
-    expect(painted).toEqual(["data:image/jpeg;base64,F1"]);
-    expect(decodes).toHaveLength(2);
-    expect(decodes[1]?.src).toBe("data:image/jpeg;base64,F3");
-
-    // 切标签后旧解码完成不再污染新画布
-    rerender(stage("scope-b"));
-    await act(async () => {
-      decodes[1]!.gate.resolve();
-      await Promise.resolve();
-    });
-    expect(painted).toEqual(["data:image/jpeg;base64,F1"]);
-  });
-});
-
-describe("P1-D5: 工作区关闭网页标签三路竞态隔离", () => {
-  it("慢 listCdpTargets 不会复活已关标签，关最后标签途中点新建会过滤关闭中目标", async () => {
-    const session = makeSession({
-      id: "sess-web-race",
-      title: "网页竞态",
-      provider: "codex",
-      model: "gpt-5",
-    });
-    const t1: CdpTargetInfo = {
-      id: "t-1",
-      title: "旧标签",
-      url: "https://old.example.com/",
-      ws_url: "ws://127.0.0.1:9222/page/t-1",
-    };
-    const t2: CdpTargetInfo = {
-      id: "t-2",
-      title: "新标签",
-      url: "https://new.example.com/",
-      ws_url: "ws://127.0.0.1:9222/page/t-2",
-    };
-
-    useMesh.setState({
-      hubId: "hub-1",
-      connection: CONNECTED_STATE,
-      sessions: [session],
-      activeId: session.id,
-      mode: "chat",
-      panels: {},
-    });
-    togglePanel(session.id, false);
-    syncWebTabs(session.id, 9222, [t1], t1.id);
-
-    const slowList = deferred<CdpTargetInfo[]>();
-    const closeGate = deferred<void>();
-    vi.spyOn(workspace, "attachCdp").mockResolvedValue(undefined);
-    vi.spyOn(workspace, "detachCdp").mockResolvedValue(undefined);
-    vi.spyOn(workspace, "resizeCdp").mockResolvedValue(undefined);
-    vi.spyOn(workspace, "listCdpTargets").mockImplementation(() => slowList.promise);
-    vi.spyOn(workspace, "closeCdpTab").mockImplementation(() => closeGate.promise);
-    vi.spyOn(workspace, "ensureWebBrowser").mockResolvedValue({ port: 9222, targets: [t1] });
-    const createSpy = vi.spyOn(workspace, "createWebTab").mockResolvedValue(t2);
-
-    render(<Workspace narrow={false} />);
-
-    // 触发一次慢 syncFromHub
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 1,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
-          type: "web_targets_changed",
-          owner_id: session.id,
-          active_target_id: t1.id,
-        },
-      });
-    });
-
-    // 在慢列表回包前关闭 t1
-    fireEvent.click(screen.getByLabelText("关闭 旧标签"));
-    expect(useMesh.getState().panels[session.id]?.tabs).toHaveLength(0);
-
-    // 慢列表带着 t1 回来，因 syncGen 已递增不得复活 t1
-    await act(async () => {
-      slowList.resolve([t1]);
-      await Promise.resolve();
-    });
-    expect(useMesh.getState().panels[session.id]?.tabs).toHaveLength(0);
-
-    // 此时 closeCdpTab 仍在途（ensureWebBrowser 仍返回 t1），点新建应过滤 t1 并真正创建 t2
-    fireEvent.click(screen.getByTitle("新建网页标签"));
-    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(useMesh.getState().panels[session.id]?.tabs.map((t) => t.id)).toEqual([
-        webTabIdForTarget(t2.id),
-      ]),
-    );
-
-    markWebTargetClosing(session.id, "cleanup-check");
-    closeGate.resolve();
   });
 });
 
@@ -327,37 +163,7 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
   });
 });
 
-describe("P2-18: WebKeyboardBar、Canvas 折叠卡、输入框与图表尺寸监听", () => {
-  it("WebKeyboardBar 发送锁防重发，成功时保留用户继续输入的新后缀", async () => {
-    const sendGate = deferred<void>();
-    const sendSpy = vi.spyOn(workspace, "sendCdpInput").mockImplementation(() => sendGate.promise);
-    const attachedTabRef = { current: "tab-k" };
-    let latest = "hello";
-    const onChange = vi.fn((next: string) => {
-      latest = next;
-    });
-
-    const { rerender } = render(
-      <WebKeyboardBar value={latest} onChange={onChange} attachedTabRef={attachedTabRef} />,
-    );
-    const sendBtn = screen.getByRole("button", { name: "输入" }) as HTMLButtonElement;
-    fireEvent.click(sendBtn);
-    fireEvent.click(sendBtn);
-    expect(sendSpy).toHaveBeenCalledTimes(1);
-    expect(sendBtn.disabled).toBe(true);
-
-    // 发送期间用户继续追加输入 " world"
-    latest = "hello world";
-    rerender(<WebKeyboardBar value={latest} onChange={onChange} attachedTabRef={attachedTabRef} />);
-
-    await act(async () => {
-      sendGate.resolve();
-      await Promise.resolve();
-    });
-    expect(onChange).toHaveBeenCalledWith(" world");
-    expect(sendBtn.disabled).toBe(false);
-  });
-
+describe("P2-18: Canvas 折叠卡、输入框与图表尺寸监听", () => {
   it("Canvas 折叠 Card 不丢首节点且支持单节点 CardHeader，TextField 失焦回填受控值，Chart 从空态恢复正确绑定 ResizeObserver", () => {
     const renderer = { onEvent: vi.fn(), onOpenLink: vi.fn() };
     const tree = {

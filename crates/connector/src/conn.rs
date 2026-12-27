@@ -144,7 +144,6 @@ pub(crate) struct ConnArgs {
     pub config: HubConfig,
     pub dialer: Arc<dyn Dialer>,
     pub events_tx: crate::pool::EventBus,
-    pub frames: Arc<crate::frames::FrameSlots>,
     pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,

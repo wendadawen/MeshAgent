@@ -3,12 +3,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Command } from "../src/protocol";
-import { dispatchBack } from "../src/state/back";
 import { useMesh } from "../src/state/store";
-import type { PanelTabItem } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
-import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import CanvasPreview from "../src/views/workspace/canvas/CanvasPreview";
 import { canvasCss } from "../src/views/workspace/canvas/canvasStyle";
 import type { CanvasReply, CanvasRequest } from "../src/views/workspace/canvas/types";
@@ -27,13 +23,8 @@ import {
 } from "../src/views/workspace/markdownHighlight";
 import { acquirePage, cleanupIdlePage, releasePage } from "../src/views/workspace/usePdfNavigation";
 import { injectPreviewBridge } from "../src/views/workspace/usePreviewAssets";
-import { WebOverlayDialogs } from "../src/views/workspace/WebOverlayDialogs";
-import { WebStage } from "../src/views/workspace/WebStage";
-import { WebTab } from "../src/views/workspace/WebTab";
-import * as webViewport from "../src/views/workspace/webViewport";
 import { testConnectedState } from "./fixtures/bridge";
-import { deferred, resetMeshState, testFile, testSession } from "./fixtures/domain";
-import { bootMockBridge, stubWebStage, testWebTarget } from "./fixtures/stubs";
+import { resetMeshState, testFile, testSession } from "./fixtures/domain";
 
 describe("P0-1 & P0-2: HTML 预览桥接注入状态机与 composedPath 对齐", () => {
   it("非引号属性值与属性名内含引号时不误吞后续标签或截断脚本", () => {
@@ -149,199 +140,6 @@ describe("P1-3 & 红队 P2-1: HtmlDoubleBuffer 切屏校验与凭据钓鱼链接
     expect(
       view.container.querySelector('iframe[data-buffer-role="active"]')?.getAttribute("src"),
     ).toBe("blob:r2-1");
-  });
-});
-
-describe("P1-4 & P1-5 & P2: CDP 模块级串行 detach、单调 tabId、浮层复位与 Canvas 焦点转发", () => {
-  let stopConnection: (() => void) | null = null;
-
-  afterEach(() => {
-    cleanup();
-    stopConnection?.();
-    stopConnection = null;
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
-  it("跨实例切换网页标签严格等待前实例 detach 完成，且同毫秒生成唯一 tabId", async () => {
-    stubWebStage();
-    const detachGate = deferred<void>();
-    const order: string[] = [];
-    const attachedIds: string[] = [];
-    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-
-    const boot = await bootMockBridge({
-      mesh: { panels: {}, mode: "chat", toasts: [] },
-      wrapBridge: (b) => {
-        const rawInvoke = b.invoke.bind(b);
-        vi.spyOn(b, "invoke").mockImplementation(async (hubId, cmd: Command) => {
-          if (cmd.type === "web_cdp_attach") {
-            order.push(`attach:${cmd.tab_id}`);
-            attachedIds.push(cmd.tab_id);
-          } else if (cmd.type === "web_cdp_detach") {
-            order.push(`detach-start:${cmd.tab_id}`);
-            await detachGate.promise;
-            order.push(`detach-end:${cmd.tab_id}`);
-          }
-          return rawInvoke(hubId, cmd);
-        });
-      },
-    });
-    stopConnection = boot.stop;
-    const session = boot.sessions[0]!;
-    const tabA: PanelTabItem = {
-      id: "web:a",
-      title: "A",
-      cdpPort: 9222,
-      cdpTarget: testWebTarget("t-a", "A", "https://a.example.com"),
-    };
-    const tabB: PanelTabItem = {
-      id: "web:b",
-      title: "B",
-      cdpPort: 9222,
-      cdpTarget: testWebTarget("t-b", "B", "https://b.example.com"),
-    };
-
-    const viewA = render(<WebTab key="a" session={session} tab={tabA} />);
-    await waitFor(() => expect(attachedIds).toHaveLength(1));
-
-    // 卸载 A（detach 挂起），同时挂载全新实例 B
-    viewA.unmount();
-    render(<WebTab key="b" session={session} tab={tabB} />);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    // detach 尚未完成前，B 绝不能抢先 attach
-    expect(attachedIds).toHaveLength(1);
-
-    await act(async () => {
-      detachGate.resolve();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(attachedIds).toHaveLength(2));
-    expect(attachedIds[0]).not.toBe(attachedIds[1]);
-    expect(order.indexOf(`detach-end:${attachedIds[0]}`)).toBeLessThan(
-      order.indexOf(`attach:${attachedIds[1]}`),
-    );
-  });
-
-  it("connectTarget 失败时清理待挂浮层，selectMenu 在 busy 态禁用关闭并拦截 Escape/Back", async () => {
-    stubWebStage();
-    const attachGate = deferred<void>();
-    let pendingTab = "";
-    const boot = await bootMockBridge({
-      mesh: { panels: {}, mode: "chat", toasts: [] },
-      wrapBridge: (b) => {
-        const rawInvoke = b.invoke.bind(b);
-        vi.spyOn(b, "invoke").mockImplementation(async (hubId, cmd: Command) => {
-          if (cmd.type === "web_cdp_attach") {
-            pendingTab = cmd.tab_id;
-            await attachGate.promise;
-            throw { code: "browser_connection", detail: "failed" };
-          }
-          return rawInvoke(hubId, cmd);
-        });
-      },
-    });
-    stopConnection = boot.stop;
-    const session = boot.sessions[0]!;
-    const tab: PanelTabItem = {
-      id: "web:fail",
-      title: "Fail",
-      cdpPort: 9222,
-      cdpTarget: testWebTarget("t-fail", "Fail", "https://fail.example.com"),
-    };
-
-    const view = render(<WebTab session={session} tab={tab} />);
-    await waitFor(() => expect(pendingTab).not.toBe(""));
-
-    // attach 途中到达弹窗事件，随后 attach 失败 -> 浮层必须被复位清理
-    act(() => {
-      emitWorkspaceEvent({
-        seq: 1,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
-          type: "web_dialog_opening",
-          tab_id: pendingTab,
-          dialog_type: "alert",
-          message: "残留弹窗",
-          url: "https://fail.example.com",
-        },
-      });
-    });
-    expect(await view.findByText("残留弹窗")).toBeTruthy();
-
-    await act(async () => {
-      attachGate.resolve();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(view.queryByText("残留弹窗")).toBeNull());
-    view.unmount();
-
-    // selectMenu busy 态：关闭按钮 disabled，Escape 与 Back 拦截且不关闭
-    const onCloseSelect = vi.fn();
-    render(
-      <WebOverlayDialogs
-        active
-        busy
-        dialog={null}
-        fileChooser={null}
-        selectMenu={{
-          tabId: "t1",
-          selectorId: "s1",
-          multiple: false,
-          options: [{ label: "甲", value: "a", index: 0, selected: false, disabled: false }],
-        }}
-        onRespondDialog={vi.fn()}
-        onSubmitSelect={vi.fn()}
-        onCloseSelect={onCloseSelect}
-        onSubmitFiles={vi.fn()}
-        onCancelFiles={vi.fn()}
-      />,
-    );
-    const closeBtn = screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement;
-    expect(closeBtn.disabled).toBe(true);
-    fireEvent.keyDown(window, { key: "Escape" });
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(onCloseSelect).not.toHaveBeenCalled();
-  });
-
-  it("WebStage canvas 获得焦点时自动转发到隐藏 IME 输入框", async () => {
-    vi.stubGlobal(
-      "Image",
-      class {
-        src = "";
-        decode() {
-          return Promise.resolve();
-        }
-      },
-    );
-    vi.spyOn(webViewport, "paintStageCanvas").mockImplementation((_c, _i, z) => z);
-    vi.spyOn(webViewport, "clearStageCanvas").mockImplementation(() => undefined);
-    const frameSinkRef: { current: webViewport.StageFrameSink | null } = { current: null };
-    const view = render(
-      <WebStage
-        stageRef={{ current: null }}
-        attachedTabRef={{ current: "t1" }}
-        frameSinkRef={frameSinkRef}
-      />,
-    );
-    await act(async () => {
-      frameSinkRef.current?.({
-        base64: "iVBORw0KGgo=",
-        mime: "image/png",
-        width: 800,
-        height: 600,
-      });
-    });
-    const canvas = view.getByLabelText("浏览器实况");
-    const ime = view.baseElement.querySelector('input[aria-hidden="true"]') as HTMLInputElement;
-    const focusSpy = vi.spyOn(ime, "focus");
-    fireEvent.focus(canvas);
-    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
   });
 });
 

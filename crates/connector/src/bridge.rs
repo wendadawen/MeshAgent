@@ -3,11 +3,9 @@
 mod batch;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
 use serde::Serialize;
-use tokio::time::Instant;
 
 use crate::notify::NotifyTarget;
 use crate::pool::HubPool;
@@ -16,8 +14,6 @@ use crate::traits::{ConnectionState, HubEntry, HubEvent, HubNetworkPatch};
 
 /// 推给前端的统一 Tauri 事件通道名（桌面端与移动端共用）。
 pub const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
-/// 跨桥推送网页画面的最小节拍（≤ ~22fps）：WebView 慢于源帧率时由 `FrameSlots` 在 Rust 侧自动丢弃中间旧帧，绝不打爆 JS 主线程。
-const FRAME_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(45);
 
 /// 推给前端的统一桥接事件（桌面端与移动端共享同一线协议）。
 #[derive(Debug, Clone, Serialize)]
@@ -323,7 +319,6 @@ where
 {
     let mut input = batch::BridgeInput::new(pool.subscribe_stamped());
     // 消费者不能自己保活广播发送端；最后一个 Link 释放后靠 Closed 唤醒并退出。
-    let frames = Arc::clone(&pool.frames);
     let owner = Arc::downgrade(&pool);
     drop(pool);
     let mut name_sync = NameSyncWorker::spawn(hubs);
@@ -367,19 +362,7 @@ where
             connection: state,
         });
     };
-    let mut next_frame_at: Option<Instant> = None;
     loop {
-        let frame_ready = next_frame_at.is_none_or(|at| Instant::now() >= at);
-        if frame_ready {
-            next_frame_at = None;
-        }
-        let frame_cooldown = async {
-            if let Some(at) = next_frame_at {
-                tokio::time::sleep_until(at).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let event = tokio::select! {
             biased;
             Some((id, failed_name)) = name_sync.recv_failure() => {
@@ -435,15 +418,6 @@ where
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
-            (hub_id, envelope) = frames.recv(), if frame_ready => {
-                next_frame_at = Some(Instant::now() + FRAME_EMIT_MIN_INTERVAL);
-                emit(BridgeEventDto::Envelope { hub_id, envelope });
-                continue;
-            }
-            _ = frame_cooldown, if !frame_ready => {
-                next_frame_at = None;
-                continue;
-            }
         };
         let slot_gen = event.slot_gen;
         match event.event {

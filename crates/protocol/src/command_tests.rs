@@ -60,7 +60,6 @@ fn unit_commands_reject_extra_fields() -> Result<(), serde_json::Error> {
         "list_pending",
         "list_external_mcps",
         "list_processes",
-        "web_browser_status",
     ] {
         let plain = json!({"type": tag});
         let cmd: Command = serde_json::from_value(plain.clone())?;
@@ -96,41 +95,24 @@ fn optional_none_fields_are_omitted_on_serialize() -> Result<(), serde_json::Err
 }
 
 #[test]
-fn web_overlay_commands_roundtrip() -> Result<(), serde_json::Error> {
+fn register_desktop_browser_roundtrip_and_redacts_token() -> Result<(), serde_json::Error> {
     let cases = [
-        Command::WebBrowserClose {
-            session_id: "s-1".into(),
+        Command::RegisterDesktopBrowser {
+            port: 39123,
+            token: Some("secret-browser-token".into()),
         },
-        Command::WebCdpCloseTab {
-            port: 9222,
-            target_id: "t-1".into(),
-            session_id: "s-1".into(),
-        },
-        Command::WebCdpFrameAck {
-            tab_id: "t-1".into(),
-            frame_id: 7,
-        },
-        Command::WebCdpHandleDialog {
-            tab_id: "t-1".into(),
-            accept: true,
-            prompt_text: Some("ok".into()),
-        },
-        Command::WebCdpSelectOption {
-            tab_id: "t-1".into(),
-            selector_id: "sel-1".into(),
-            indices: vec![0, 2],
-        },
-        Command::WebCdpSetFileInput {
-            tab_id: "t-1".into(),
-            session_id: "s-1".into(),
-            backend_node_id: 42,
-            paths: vec!["docs/a.png".into()],
+        Command::RegisterDesktopBrowser {
+            port: 0,
+            token: None,
         },
     ];
-    for cmd in cases {
-        let val = serde_json::to_value(&cmd)?;
-        assert_eq!(serde_json::from_value::<Command>(val)?, cmd);
+    for cmd in &cases {
+        let val = serde_json::to_value(cmd)?;
+        assert_eq!(serde_json::from_value::<Command>(val)?, *cmd);
     }
+    let dbg = format!("{:?}", cases[0]);
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("secret-browser-token"));
     Ok(())
 }
 
@@ -414,85 +396,6 @@ fn redact_url_closes_all_debug_bypasses_and_keeps_path_handles() {
             );
         }
     }
-}
-
-#[test]
-fn web_cdp_commands_redact_urls_in_debug_while_preserving_wire() -> Result<(), serde_json::Error> {
-    use crate::WebCdpNavAction;
-
-    let raw_oauth = "https://alice:hunter2@app.example.com/cb?code=oauth_123&api_key=ak_456#access_token=tok_789";
-    let raw_ws = "wss://dev:pw/withslash@127.0.0.1:9222/devtools/page/1?token=ws_secret#frag";
-    let secrets = [
-        "alice",
-        "hunter2",
-        "oauth_123",
-        "ak_456",
-        "tok_789",
-        "dev:pw",
-        "withslash",
-        "ws_secret",
-        "frag",
-    ];
-
-    let new_tab = Command::WebCdpNewTab {
-        port: 9222,
-        url: Some(raw_oauth.into()),
-        session_id: "s-1".into(),
-    };
-    let attach = Command::WebCdpAttach {
-        session_id: "s-1".into(),
-        tab_id: "t-1".into(),
-        ws_url: raw_ws.into(),
-        max_width: 1280,
-        max_height: 720,
-        device_scale_factor: Some(2),
-        mobile: Some(false),
-    };
-    let nav_goto = Command::WebCdpNavigate {
-        tab_id: "t-1".into(),
-        action: WebCdpNavAction::Goto {
-            url: raw_oauth.into(),
-        },
-    };
-    let nav_reload = Command::WebCdpNavigate {
-        tab_id: "t-1".into(),
-        action: WebCdpNavAction::Reload,
-    };
-
-    let new_tab_dbg = format!("{new_tab:?}");
-    assert!(new_tab_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]"));
-    let attach_dbg = format!("{attach:?}");
-    assert!(
-        attach_dbg
-            .contains("wss://[REDACTED]@127.0.0.1:9222/devtools/page/1?[REDACTED]#[REDACTED]")
-    );
-    let nav_dbg = format!("{nav_goto:?}");
-    assert!(nav_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]"));
-    let direct_action_dbg = format!(
-        "{:?}",
-        WebCdpNavAction::Goto {
-            url: raw_oauth.into()
-        }
-    );
-    assert!(
-        direct_action_dbg.contains("https://[REDACTED]@app.example.com/cb?[REDACTED]#[REDACTED]")
-    );
-    assert!(format!("{nav_reload:?}").contains("Reload"));
-    assert_eq!(format!("{:?}", WebCdpNavAction::Back), "Back");
-    assert_eq!(format!("{:?}", WebCdpNavAction::Forward), "Forward");
-
-    for dbg in [&new_tab_dbg, &attach_dbg, &nav_dbg, &direct_action_dbg] {
-        for s in secrets {
-            assert!(!dbg.contains(s), "Debug 输出泄露 {s:?}: {dbg}");
-        }
-    }
-
-    // 线协议 JSON 往返不受 Debug 脱敏影响。
-    for cmd in [new_tab, attach, nav_goto, nav_reload] {
-        let val = serde_json::to_value(&cmd)?;
-        assert_eq!(serde_json::from_value::<Command>(val)?, cmd);
-    }
-    Ok(())
 }
 
 #[test]

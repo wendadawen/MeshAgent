@@ -124,6 +124,46 @@ export interface SaveFileInput {
   chunks: AsyncIterable<string>;
 }
 
+/** 原生 Chromium 浏览器单个标签页快照（由 Electron 桌面端主进程管理）。 */
+export interface DesktopBrowserTab {
+  id: string;
+  title: string;
+  url: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** 原生 Chromium 浏览器面板状态快照。 */
+export interface DesktopBrowserState {
+  tabs: DesktopBrowserTab[];
+  activeId: string | null;
+  visible: boolean;
+}
+
+/** 原生 Chromium 浏览器视口占位矩形（相对窗口的 CSS 逻辑像素）。 */
+export interface DesktopBrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Electron 桌面端原生 Chromium 浏览器控制契约。 */
+export interface DesktopBrowserBridge {
+  getState(): Promise<DesktopBrowserState>;
+  subscribe(listener: (state: DesktopBrowserState) => void): () => void;
+  setBounds(bounds: DesktopBrowserBounds): void;
+  setVisible(visible: boolean): void;
+  createTab(url?: string): Promise<string>;
+  closeTab(id: string): Promise<void>;
+  activateTab(id: string): Promise<void>;
+  navigate(url: string): Promise<void>;
+  navAction(action: "back" | "forward" | "reload"): Promise<void>;
+  toggleDevTools(): Promise<void>;
+  closeAllTabs(): Promise<void>;
+}
+
 /** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */
 export interface BridgeCapabilities {
   /** 宿主平台标识（用于快捷键符号等平台约定）。 */
@@ -141,11 +181,15 @@ export interface BridgeCapabilities {
   canScanQr: boolean;
   /** 宿主是否默认配实体键盘（触屏移动端为 false，不展示桌面快捷键配置）。 */
   hasHardwareKeyboard: boolean;
+  /** 宿主是否提供原生 Chromium 浏览器面板（仅 Electron 桌面端为 true，Tauri Android 为 false）。 */
+  canNativeBrowser: boolean;
 }
 
 /** 前端唯一允许调用的通信契约。所有方法失败时一律以 `ErrorPayload` 拒绝。 */
 export interface ClientBridge {
   readonly capabilities: BridgeCapabilities;
+  /** Electron 桌面端原生 Chromium 浏览器控制接口（不支持的平台省略）。 */
+  readonly browser?: DesktopBrowserBridge;
   /** 本 Link 保存的 Hub（按添加顺序）。 */
   listHubs(): Promise<HubEntry[]>;
   /** 用配对码添加 Hub：兑换凭证并保存在本 Link。 */

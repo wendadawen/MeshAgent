@@ -6,6 +6,7 @@ import { Markdown } from "../../components/Markdown";
 import { detectCodeLanguage } from "../../components/syntax";
 import { loadCanvasData } from "../../state/canvas";
 import { capabilities, openExternalUrl } from "../../state/connection";
+import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../../state/desktopBrowser";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import { formatBytes } from "../../lib/format";
 import {
@@ -315,6 +316,14 @@ export function FilePreviewPane(props: {
     (href: string) => openHtmlPreviewLocalLink(sessionId, href, file.path),
     [sessionId, file.path],
   );
+
+  useEffect(() => {
+    if (!ctrl.isFullscreen) return;
+    pushNativeBrowserOverlay();
+    return () => {
+      popNativeBrowserOverlay();
+    };
+  }, [ctrl.isFullscreen]);
 
   return (
     <div

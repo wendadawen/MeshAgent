@@ -78,7 +78,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             sessions,
             fs: Arc::new(LocalFileSystem::with_data_dir(data_dir.clone())),
             git: Arc::new(LocalGitOps::with_data_dir(data_dir.clone())),
-            web_preview: WebPreviewManager::new(data_dir, ephemeral_tx.clone()),
+            web_preview: WebPreviewManager::new(data_dir),
             web_proxy: None,
             bg_tasks,
             bg_mcp,

@@ -20,7 +20,6 @@ use super::routes::dial_candidates_ordered;
 use super::switchback::SwitchbackState;
 use super::test_harness::{MockChannel, SendGateMode, mock_pair};
 use super::{ConnArgs, ConnTiming, SessionEnd, spawn_conn};
-use crate::frames::FrameSlots;
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig, NetworkMode};
 
 fn server_info(name: &str) -> ServerInfo {
@@ -51,7 +50,7 @@ async fn v50_576_write_progress_extension_respects_probe_deadline_cap() {
     let (_gate_tx, gate_rx) = oneshot::channel();
     let (ch, _peer) = mock_pair("slow-drip");
     let ch = ch.with_send_gate(SendGateMode::Any, gate_rx, None);
-    let mut io = ConnIo::start(Box::new(ch), Arc::new(FrameSlots::default()), "h1".into());
+    let mut io = ConnIo::start(Box::new(ch));
     let start = Instant::now();
     let cap = start + Duration::from_secs(4);
     let mut last_ts = 0;
@@ -273,7 +272,6 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
             config: auto_cfg(),
             dialer,
             events_tx: crate::pool::EventBus::new(16),
-            frames: Arc::new(FrameSlots::default()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
@@ -331,7 +329,6 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
 
 #[tokio::test(start_paused = true)]
 async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
-    let frames = Arc::new(FrameSlots::default());
     let hub_names = Arc::new(StdMutex::new(HashMap::from([(
         "h1".into(),
         (1u64, "Old".into()),
@@ -339,7 +336,7 @@ async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
     let active_gens = Arc::new(StdMutex::new(HashMap::from([("h1".into(), 1u64)])));
     let (state_tx, _state_rx) = watch::channel((ConnectionState::Connecting, 0));
     let (ch, peer) = mock_pair("old-drain");
-    let io = ConnIo::start(ch, Arc::clone(&frames), "h1".into());
+    let io = ConnIo::start(ch);
     let (tx, rx) = oneshot::channel();
     let mut pending = Pending::new();
     pending.insert(
@@ -359,7 +356,6 @@ async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
         io,
         pending,
         super::probe::DrainContext {
-            frames,
             hub_names: Arc::clone(&hub_names),
             active_gens,
             state_tx,
@@ -436,7 +432,6 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             config: auto_cfg(),
             dialer,
             events_tx: crate::pool::EventBus::new(16),
-            frames: Arc::new(FrameSlots::default()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),

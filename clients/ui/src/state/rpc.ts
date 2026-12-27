@@ -26,6 +26,7 @@ const DEFAULT_CAPABILITIES = {
   canAutoUpdate: false,
   canScanQr: false,
   hasHardwareKeyboard: true,
+  canNativeBrowser: false,
 };
 
 let bridge: ClientBridge | null = null;

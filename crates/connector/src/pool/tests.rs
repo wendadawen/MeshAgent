@@ -5,22 +5,31 @@ use std::time::Duration;
 
 use mesh_protocol::{
     ClientFrame, Command, ErrorCode, Event, EventEnvelope, PROTOCOL_VERSION, Reply, RpcResult,
-    ServerFrame, ServerInfo,
+    ServerFrame,
 };
-use mesh_transport::{Channel, Dialer, LanListener, Listener, MeshDialer, NoiseKeypair};
+use mesh_transport::{Channel, Dialer, Listener, MeshDialer, NoiseKeypair};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
+use super::test_helpers::{
+    local_hub, next_event, read_frame, server_info, wait_event, write_frame,
+};
 use super::*;
 use crate::traits::HubEvent;
-
-#[path = "frame_tests.rs"]
-mod frame_tests;
 
 #[path = "reconnect_rpc_tests.rs"]
 mod reconnect_rpc_tests;
 
-use self::frame_tests::{local_hub, wait_event};
+fn envelope(seq: u64) -> EventEnvelope {
+    EventEnvelope {
+        seq,
+        ts: 0,
+        session_id: None,
+        event: Event::TextDelta {
+            text: format!("e{seq}"),
+        },
+    }
+}
 
 fn fast_timing() -> ConnTiming {
     ConnTiming {
@@ -38,56 +47,10 @@ fn fast_timing() -> ConnTiming {
     }
 }
 
-fn server_info() -> ServerInfo {
-    ServerInfo {
-        node_id: "node-1".into(),
-        name: "dev".into(),
-        version: "0.1.0".into(),
-        platform: "test".into(),
-        data_dir: "/tmp/.meshagent".into(),
-        log_path: "/tmp/.meshagent/server.log".into(),
-    }
-}
-
-fn envelope(seq: u64) -> EventEnvelope {
-    EventEnvelope {
-        seq,
-        ts: 0,
-        session_id: None,
-        event: Event::TextDelta {
-            text: format!("e{seq}"),
-        },
-    }
-}
-
 struct HelloReport {
     generation: u32,
     since_seq: Option<u64>,
     token: Option<String>,
-}
-
-async fn write_frame(channel: &dyn Channel, frame: &ServerFrame) {
-    let bytes = serde_json::to_vec(frame).expect("编码服务端帧");
-    channel.send(bytes).await.expect("发送服务端帧");
-}
-
-async fn read_frame(channel: &dyn Channel) -> ClientFrame {
-    let bytes = timeout(Duration::from_secs(2), channel.recv())
-        .await
-        .expect("读帧超时")
-        .expect("读帧失败")
-        .expect("对端关闭");
-    serde_json::from_slice(&bytes).expect("解码客户端帧")
-}
-
-async fn next_event(rx: &mut broadcast::Receiver<HubEvent>) -> HubEvent {
-    loop {
-        match rx.recv().await {
-            Ok(event) => return event,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(err) => panic!("订阅关闭: {err}"),
-        }
-    }
 }
 
 async fn drive_conn(

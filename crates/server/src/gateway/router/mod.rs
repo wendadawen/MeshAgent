@@ -12,7 +12,7 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::settings::SettingsPatch;
 use crate::gateway::workspace;
-use crate::workspace::{CdpControl, CdpViewport, GitDiffQuery};
+use crate::workspace::GitDiffQuery;
 use session::SessionOp;
 
 pub(super) const MAX_ID_LEN: usize = 128;
@@ -294,73 +294,8 @@ async fn dispatch_inner(
             session::run_op(state, session_id, SessionOp::Sleep).await
         }
 
-        C::WebBrowserStatus => web::browser_status(state).await,
-        C::WebBrowserClose { session_id } => web::browser_close(state, &session_id).await,
-        C::WebBrowserEnsure { session_id } => web::browser_ensure(state, &session_id).await,
-        C::WebCdpTargets { port, session_id } => web::cdp_targets(state, port, &session_id).await,
-        C::WebCdpNewTab {
-            port,
-            url,
-            session_id,
-        } => web::cdp_new_tab(state, port, url.as_deref(), &session_id).await,
-        C::WebCdpCloseTab {
-            port,
-            target_id,
-            session_id,
-        } => web::cdp_close_tab(state, port, &target_id, &session_id).await,
-        C::WebCdpAttach {
-            session_id,
-            tab_id,
-            ws_url,
-            max_width,
-            max_height,
-            device_scale_factor,
-            mobile,
-        } => {
-            let vp = CdpViewport::from_request(max_width, max_height, device_scale_factor, mobile);
-            web::cdp_attach(state, conn_id, &session_id, &tab_id, &ws_url, vp).await
-        }
-        C::WebCdpDetach { tab_id } => web::cdp_detach(state, conn_id, &tab_id).await,
-        C::WebCdpResize {
-            tab_id,
-            width,
-            height,
-            device_scale_factor,
-            mobile,
-        } => {
-            let vp = CdpViewport::from_request(width, height, device_scale_factor, mobile);
-            web::cdp_control(state, conn_id, &tab_id, CdpControl::Resize(vp)).await
-        }
-        C::WebCdpInput { tab_id, input } => {
-            web::cdp_control(state, conn_id, &tab_id, CdpControl::Input(input)).await
-        }
-        C::WebCdpNavigate { tab_id, action } => {
-            web::cdp_control(state, conn_id, &tab_id, CdpControl::Navigate(action)).await
-        }
-        C::WebCdpExtractSelection { tab_id } => {
-            web::cdp_extract_selection(state, conn_id, &tab_id).await
-        }
-        C::WebCdpFrameAck { tab_id, frame_id } => {
-            web::cdp_control(state, conn_id, &tab_id, CdpControl::FrameAck { frame_id }).await
-        }
-        C::WebCdpHandleDialog {
-            tab_id,
-            accept,
-            prompt_text,
-        } => web::cdp_handle_dialog(state, conn_id, &tab_id, accept, prompt_text).await,
-        C::WebCdpSelectOption {
-            tab_id,
-            selector_id,
-            indices,
-        } => web::cdp_select_option(state, conn_id, &tab_id, selector_id, indices).await,
-        C::WebCdpSetFileInput {
-            tab_id,
-            session_id,
-            backend_node_id,
-            paths,
-        } => {
-            web::cdp_set_file_input(state, conn_id, &tab_id, &session_id, backend_node_id, paths)
-                .await
+        C::RegisterDesktopBrowser { port, token } => {
+            web::register_desktop_browser(state, conn_id, peer, port, token).await
         }
 
         C::ListDirs { path } => workspace::list_dirs(state, path.as_deref()).await,

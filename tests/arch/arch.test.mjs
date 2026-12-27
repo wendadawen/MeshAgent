@@ -86,7 +86,7 @@ test("maskRustNonCode 对实仓高危字符字面量文件保持大括号精准�
   const files = [
     "crates/providers/src/redact.rs",
     "crates/server/src/workspace/external_files.rs",
-    "crates/server/src/workspace/web_dialog.rs",
+    "crates/server/src/workspace/web_upload.rs",
     "crates/server/src/workspace/git_diff_filter.rs",
     "crates/server/src/workspace/files.rs",
   ];

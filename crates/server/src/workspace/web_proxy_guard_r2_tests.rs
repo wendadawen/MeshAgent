@@ -4,20 +4,18 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 
 use super::policy::PAGE_FORBIDDEN_METHODS;
 use super::{
     ProxyGuardState, UpstreamAction, filter_upstream_cdp_message, inspect_client_cdp_command,
 };
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_dialog::owner_download_subdir;
+use crate::workspace::web_upload::owner_download_subdir;
 
 fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
     let dir = std::env::temp_dir().join(format!("mesh-guard-r2-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let (tx, _) = broadcast::channel(8);
-    (dir.clone(), WebPreviewManager::new(dir, tx))
+    (dir.clone(), WebPreviewManager::new(dir))
 }
 
 async fn inspect_cmd(
@@ -38,7 +36,7 @@ async fn inspect_cmd(
 #[tokio::test]
 async fn blocks_file_urls_and_ssrf_across_navigate_create_and_fetch_continue() {
     let (dir, mgr) = make_mgr("ssrf");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new().with_blocked_ports(&[9222, 41234]);
     guard
         .session_targets
@@ -100,7 +98,7 @@ async fn blocks_file_urls_and_ssrf_across_navigate_create_and_fetch_continue() {
 #[tokio::test]
 async fn enforces_owned_browser_context_on_global_methods_and_blocks_page_cookie_methods() {
     let (dir, mgr) = make_mgr("ctx-cookie");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     mgr.record_browser_context_owner("ctx-a", "sess-a");
     mgr.record_browser_context_owner("ctx-b", "sess-b");
     let mut guard = ProxyGuardState::new();
@@ -291,7 +289,7 @@ async fn rejects_dangling_symlink_download_paths() {
     use std::os::unix::fs::symlink;
 
     let (dir, mgr) = make_mgr("dangling-dl");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new();
 
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
@@ -334,7 +332,7 @@ async fn rejects_dangling_symlink_download_paths() {
 #[tokio::test]
 async fn isolates_browser_output_per_owner_and_preserves_space_filenames() {
     let (dir, mgr) = make_mgr("out-iso");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new();
 
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
@@ -414,7 +412,7 @@ async fn isolates_browser_output_per_owner_and_preserves_space_filenames() {
 #[tokio::test]
 async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
     let (dir, mgr) = make_mgr("flatten-noopener");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     mgr.record_browser_context_owner("ctx-a", "sess-a");
     let mut guard = ProxyGuardState::new();
 
@@ -450,7 +448,7 @@ async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
         filter_upstream_cdp_message(&mgr, "sess-a", created, &mut guard),
         UpstreamAction::Forward
     ));
-    assert!(mgr.is_target_strictly_owned_by("t-noopener", "sess-a"));
+    assert!(mgr.is_target_owned("t-noopener", "sess-a"));
 
     let attached = json!({
         "method": "Target.attachedToTarget",
@@ -467,7 +465,7 @@ async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
         filter_upstream_cdp_message(&mgr, "sess-a", attached, &mut guard),
         UpstreamAction::Forward
     ));
-    assert!(mgr.is_target_strictly_owned_by("t-noopener-2", "sess-a"));
+    assert!(mgr.is_target_owned("t-noopener-2", "sess-a"));
     assert_eq!(
         guard
             .session_targets
@@ -510,8 +508,8 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
 
     // V50-138 + V50-949: 无关父会话不可越权，非字符串 sessionId 必须丢弃。
     let (dir, mgr) = make_mgr("r3-hard");
-    mgr.record_ai_tab_owner("t-1", "sess-a");
-    mgr.record_ai_tab_owner("t-2", "sess-a");
+    mgr.register_session_target("t-1", "sess-a");
+    mgr.register_session_target("t-2", "sess-a");
     let mut guard = ProxyGuardState::new();
     guard.record_attached_session("s-parent", "t-1".into(), None);
     guard.record_attached_session("s-other", "t-2".into(), None);
@@ -548,7 +546,7 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
     );
 
     // V50-141: 达到 MAX_TRACKED_BROWSER_CONTEXTS 时代理拦截 createBrowserContext。
-    for i in 0..crate::workspace::web_control::MAX_TRACKED_BROWSER_CONTEXTS {
+    for i in 0..crate::workspace::web_quota::MAX_TRACKED_BROWSER_CONTEXTS {
         mgr.record_browser_context_owner(&format!("ctx-{i}"), "sess-a");
     }
     let mut create_over = json!({"id": 99, "method": "Target.createBrowserContext", "params": {}});
@@ -557,10 +555,10 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
         .expect("超过上下文上限应被代理拦截");
     assert_eq!(err["error"]["data"]["reason"], "cdp_context_limit");
 
-    // V50-145: record_ai_tab_owner 不得覆盖已归属他会话的标签。
-    assert!(mgr.record_ai_tab_owner("t-owned", "sess-a"));
-    assert!(!mgr.record_ai_tab_owner("t-owned", "sess-b"));
-    assert!(mgr.is_target_strictly_owned_by("t-owned", "sess-a"));
+    // V50-145: register_session_target 不得覆盖已归属他会话的标签。
+    assert!(mgr.register_session_target("t-owned", "sess-a"));
+    assert!(!mgr.register_session_target("t-owned", "sess-b"));
+    assert!(mgr.is_target_owned("t-owned", "sess-a"));
 
     // V50-139: deferred_destroyed 超过 64 条后仍能拦截已死新建目标复活。
     guard.pending_create_ids.insert(("".into(), "77".into()));
@@ -585,7 +583,7 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
         res,
         UpstreamAction::ForwardMany { .. } | UpstreamAction::Forward
     ));
-    assert!(!mgr.is_target_strictly_owned_by("dead-new", "sess-a"));
+    assert!(!mgr.is_target_owned("dead-new", "sess-a"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

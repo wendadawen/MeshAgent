@@ -518,6 +518,7 @@ export function createMockBridge(
       canAutoUpdate: false,
       canScanQr: false,
       hasHardwareKeyboard: true,
+      canNativeBrowser: false,
     },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),

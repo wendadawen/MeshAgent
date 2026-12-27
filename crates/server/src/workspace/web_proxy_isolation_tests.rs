@@ -6,12 +6,11 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::web::WebPreviewManager;
+use crate::workspace::web::resilience_tests::{spawn_mock_cdp, write_json};
 use crate::workspace::web_proxy::WebCdpProxy;
-use crate::workspace::web_test_support::{mock_cdp_server, write_json};
 
 async fn recv_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
@@ -43,8 +42,9 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     let upstream_log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let log_srv = Arc::clone(&upstream_log);
 
-    // 模拟上游浏览器：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
-    let (browser, chrome_port) = mock_cdp_server(
+    // 模拟上游浏览器（强制校验 Bearer 令牌）：覆盖 Playwright 握手、waitingForDebugger 释放、openerId 弹窗继承与复合 id 响应。
+    let chrome_port = spawn_mock_cdp(
+        "iso-secret-token",
         move |mut ws, _port| {
             let log_conn = Arc::clone(&log_srv);
             async move {
@@ -184,11 +184,15 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
 
     let dir = std::env::temp_dir().join(format!("mesh-web-iso-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let (tx, _) = broadcast::channel(16);
-    let mgr = WebPreviewManager::new(dir.clone(), tx);
-    mgr.attach_managed_for_test(browser).await;
-    mgr.record_ai_tab_owner("t-a", "sess-a");
-    mgr.record_ai_tab_owner("t-b", "sess-b");
+    let mgr = WebPreviewManager::new(dir.clone());
+    mgr.register_desktop_browser(
+        uuid::Uuid::new_v4(),
+        chrome_port,
+        Some("iso-secret-token".into()),
+    )
+    .expect("register desktop browser");
+    mgr.register_session_target("t-a", "sess-a");
+    mgr.register_session_target("t-b", "sess-b");
 
     let proxy = WebCdpProxy::start(mgr.clone()).await.expect("start proxy");
     let ep_a = proxy.endpoint_for_owner("sess-a");
@@ -236,7 +240,7 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     let popup_attached = recv_json(&mut ws_a).await;
     assert_eq!(popup_attached["method"], "Target.attachedToTarget");
     assert_eq!(popup_attached["params"]["sessionId"], "sid-popup");
-    assert!(mgr.is_target_strictly_owned_by("t-popup", "sess-a"));
+    assert!(mgr.is_target_owned("t-popup", "sess-a"));
 
     // 2. 先建隔离上下文 ctx-a，再验证省略 browserContextId（默认上下文）与自有 ctx-a 均放行并补齐私有目录，显式空串被拒。
     let ctx_resp = send_and_recv(
@@ -506,8 +510,8 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
     let v_ev2 = recv_json(&mut ws_a).await;
     assert_eq!(v_ev2["id"], 77);
     assert_eq!(v_ev2["result"]["targetId"], "t-new");
-    assert!(mgr.is_target_strictly_owned_by("t-new", "sess-a"));
-    assert!(!mgr.is_target_strictly_owned_by("t-user", "sess-a"));
+    assert!(mgr.is_target_owned("t-new", "sess-a"));
+    assert!(!mgr.is_target_owned("t-user", "sess-a"));
 
     // 6. 页面级 WS (/devtools/page/t-a) 阻断 Target.*/Browser.* 短路与 sessionId 多路复用，放行常规调试接口。
     let (mut ws_page, _) = tokio_tungstenite::connect_async(format!(
@@ -568,6 +572,6 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
 
     proxy.cleanup_all_tokens();
     proxy.shutdown_handle().notify_waiters();
-    mgr.shutdown_all().await;
+    mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

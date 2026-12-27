@@ -1,5 +1,4 @@
-// Hub 连接：连接本 Link 保存的 Hub（还没有 Hub 时用同机 Hub 的首次配对码自动配对）、
-// 连上后拉取会话、厂商、Hub 设置与本 Link 身份，断线时复查同机 Hub 是否在运行。
+// Hub 连接与同步管理：连接本 Link 保存的 Hub、自动配对、拉取会话与厂商设置、断线复查同机 Hub。
 
 import type { ClientBridge, HubConnectionState, HubEntry } from "../bridge/interface";
 import type { EventEnvelope, HubScope, ProviderKind } from "../protocol";
@@ -20,6 +19,7 @@ import {
   syncLagSeqWatermark,
   trackHubDisconnect,
 } from "./connectionRecovery";
+import { bindDesktopBrowser } from "./desktopBrowser";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { reportError } from "./errors";
 import { bindHubFocusSync } from "./focusSync";
@@ -62,7 +62,6 @@ import { clearSessionMergeState, onSessionsDropped } from "./sessionIndex";
 import { ingest, loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
 import { invalidateAllHydrations } from "./timelineCache";
 import { isStatusBusy } from "./types";
-import { clearWebTargetSyncState } from "./ui";
 import { initUpdater, onUpdateEvent, stopUpdater } from "./updater";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 
@@ -122,7 +121,6 @@ export function startConnection(b: ClientBridge): () => void {
   resetHubEpoch();
   rpc.resetHubGens();
   loadingBuffers.clear();
-  clearWebTargetSyncState();
   clearSessionMergeState();
   notifyNav.resetNotificationTarget();
   clearAllNotifyToasts();
@@ -230,6 +228,7 @@ export function startConnection(b: ClientBridge): () => void {
     }
   });
   const offBack = b.onBackRequest(dispatchBack);
+  const offBrowser = bindDesktopBrowser(b);
   const narrow = window.matchMedia?.(NARROW_MEDIA_QUERY);
   narrow?.addEventListener?.("change", resumeVisibleTimeline);
   const offPrefs = bindNotifyPrefs(b);
@@ -283,6 +282,7 @@ export function startConnection(b: ClientBridge): () => void {
     clearAllNotifyToasts();
     narrow?.removeEventListener?.("change", resumeVisibleTimeline);
     offBack();
+    offBrowser();
     offResume();
     off();
     catchupCtrl.cancel();

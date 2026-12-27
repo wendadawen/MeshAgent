@@ -28,6 +28,7 @@ export const DEFAULT_TEST_CAPS: BridgeCapabilities = {
   canAutoUpdate: false,
   canScanQr: false,
   hasHardwareKeyboard: true,
+  canNativeBrowser: false,
 };
 
 export function testCaps(patch?: Partial<BridgeCapabilities>): BridgeCapabilities {

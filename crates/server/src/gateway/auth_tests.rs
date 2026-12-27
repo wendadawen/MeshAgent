@@ -176,8 +176,9 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> TestResu
         Command::ReadServerLog {
             tail_lines: Some(200),
         },
-        Command::WebBrowserEnsure {
-            session_id: "s1".into(),
+        Command::RegisterDesktopBrowser {
+            port: 9333,
+            token: None,
         },
         Command::InterruptSessionAll {
             session_id: "p1".into(),

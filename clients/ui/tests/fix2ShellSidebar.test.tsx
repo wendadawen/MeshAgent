@@ -69,7 +69,7 @@ beforeEach(() => {
     narrowView: "chat",
     dialog: null,
     lightbox: null,
-    panels: { s1: { open: true, tab: "files", tabs: [] } },
+    panels: { s1: { open: true, tab: "files" } },
     toasts: [],
   });
   useUpdater.setState({

@@ -261,9 +261,6 @@ async fn invalid_ids_and_case_insensitive_mcp_conflicts_return_invalid_input() -
             Command::RevokeLink {
                 link_id: bad_id.into(),
             },
-            Command::WebBrowserEnsure {
-                session_id: bad_id.into(),
-            },
             Command::DeleteExternalMcp {
                 name: bad_id.into(),
             },
@@ -416,7 +413,7 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
             .exists()
     );
 
-    // C1/BiDi/超长填充 ID、ReorderPinnedSessions、WebCdpDetach、空白/控制符标题均返 InvalidInput（V50-618/S2-110）。
+    // C1/BiDi/超长填充 ID、ReorderPinnedSessions、空白/控制符标题均返 InvalidInput（V50-618/S2-110）。
     let padded_bad = format!("{}a\r\n", " ".repeat(200));
     for bad in ["abc\u{0085}def", "abc\u{202E}def", padded_bad.as_str()] {
         assert_eq!(
@@ -445,21 +442,6 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
                 "local",
                 Command::ReorderPinnedSessions {
                     session_ids: vec!["bad\0id".into()],
-                },
-            )
-            .await
-        ),
-        Some(ErrorCode::InvalidInput)
-    );
-    assert_eq!(
-        err_code(
-            dispatch(
-                &state,
-                uuid::Uuid::nil(),
-                Some(&principal),
-                "local",
-                Command::WebCdpDetach {
-                    tab_id: String::new(),
                 },
             )
             .await

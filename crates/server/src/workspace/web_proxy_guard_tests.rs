@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 
 use super::policy::{
     is_browser_global_allowed_method, is_globally_forbidden_method, is_reserved_client_id,
@@ -18,8 +17,7 @@ use crate::workspace::web::WebPreviewManager;
 fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
     let dir = std::env::temp_dir().join(format!("mesh-guard-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let (tx, _) = broadcast::channel(8);
-    (dir.clone(), WebPreviewManager::new(dir, tx))
+    (dir.clone(), WebPreviewManager::new(dir))
 }
 
 async fn inspect_cmd(
@@ -147,7 +145,7 @@ fn download_behavior_enforces_path_policy_and_defaults_missing_path_to_owner_dir
 #[test]
 fn attached_to_target_enforces_child_whitelist_and_releases_on_capacity_drop() {
     let (dir, mgr) = make_mgr("attach");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new();
     guard
         .session_targets
@@ -279,8 +277,8 @@ fn internal_request_ids_use_negative_fifo_without_clear() {
 #[tokio::test]
 async fn client_guard_rejects_negative_ids_null_create_id_and_allows_isolated_handshake() {
     let (dir, mgr) = make_mgr("client");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
-    mgr.record_ai_tab_owner("t-b", "sess-b");
+    mgr.register_session_target("t-a", "sess-a");
+    mgr.register_session_target("t-b", "sess-b");
     let mut guard = ProxyGuardState::new();
 
     for mut bad in [
@@ -316,8 +314,8 @@ async fn client_guard_rejects_negative_ids_null_create_id_and_allows_isolated_ha
 #[tokio::test]
 async fn get_target_info_allows_browser_self_query_and_enforces_target_ownership() {
     let (dir, mgr) = make_mgr("target-info");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
-    mgr.record_ai_tab_owner("t-b", "sess-b");
+    mgr.register_session_target("t-a", "sess-a");
+    mgr.register_session_target("t-b", "sess-b");
     let mut guard = ProxyGuardState::new();
 
     for mut msg in [
@@ -404,8 +402,8 @@ async fn create_target_replays_own_pre_reply_attached_event_and_drops_other_sess
         }
         _ => panic!("必须先回放本会话新建页附着事件再返回 createTarget 响应"),
     }
-    assert!(mgr.is_target_strictly_owned_by("t-new", "sess-a"));
-    assert!(!mgr.is_target_strictly_owned_by("t-other", "sess-a"));
+    assert!(mgr.is_target_owned("t-new", "sess-a"));
+    assert!(!mgr.is_target_owned("t-other", "sess-a"));
     assert_eq!(
         guard.session_targets.get("sid-new").map(String::as_str),
         Some("t-new")
@@ -417,7 +415,7 @@ async fn create_target_replays_own_pre_reply_attached_event_and_drops_other_sess
 #[tokio::test]
 async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
     let (dir, mgr) = make_mgr("rewrite-and-block");
-    mgr.record_ai_tab_owner("t-a", "sess-a");
+    mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new();
     guard
         .session_targets
@@ -534,8 +532,8 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
         filter_upstream_cdp_message(&mgr, "sess-a", attached, &mut guard),
         UpstreamAction::Forward
     ));
-    mgr.detach_for_session("sess-a").await;
-    assert!(!mgr.is_target_strictly_owned_by("t-a", "sess-a"));
+    mgr.cleanup_session_owner("sess-a").await;
+    assert!(!mgr.is_target_owned("t-a", "sess-a"));
     assert!(matches!(
         filter_upstream_cdp_message(
             &mgr,

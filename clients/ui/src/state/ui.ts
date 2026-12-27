@@ -8,13 +8,11 @@ import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
 import { toast, useMesh, type Dialog } from "./store";
 import type {
-  CdpTargetInfo,
   Draft,
   ImageAttachment,
   NarrowView,
   PanelState,
   PanelTab,
-  PanelTabItem,
   ReviewFileItem,
 } from "./types";
 
@@ -83,33 +81,11 @@ export function syncDraftTextForHub(hubId: string | null, sessionId: string, tex
   useMesh.setState((s) => syncHubDraftText(s, hubId, sessionId, text));
 }
 
-/** 每个会话的工作区初始状态（默认无空白占位网页标签）。 */
+/** 每个会话的工作区初始状态。 */
 export const DEFAULT_PANEL: PanelState = {
   open: false,
   tab: "files",
-  tabs: [],
 };
-
-/** 顶栏网页标签稳定 ID（直接 1 对 1 绑定 Chrome CDP target）。 */
-export function webTabIdForTarget(targetId: string): string {
-  return `web:${targetId}`;
-}
-
-/** 从真实 Chrome 页面目标提取顶栏展示标题。 */
-function formatWebTabTitle(target: Pick<CdpTargetInfo, "title" | "url">): string {
-  const rawTitle = target.title.trim();
-  if (rawTitle && rawTitle !== "about:blank") return rawTitle;
-  const rawUrl = target.url.trim();
-  if (rawUrl && rawUrl !== "about:blank" && !rawUrl.startsWith("chrome://newtab")) {
-    try {
-      const parsed = new URL(rawUrl);
-      return parsed.host || rawUrl;
-    } catch {
-      return rawUrl;
-    }
-  }
-  return "新标签页";
-}
 
 function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
   if (!isSafeKey(sessionId)) return;
@@ -181,126 +157,6 @@ export function openWorkspaceTab(sessionId: string, tab: PanelTab) {
     };
   });
   if (!narrow) usePrefs.getState().set({ panelExpanded: true });
-}
-
-export function closeTab(sessionId: string, tabId: string) {
-  updatePanel(sessionId, (p) => {
-    const index = p.tabs.findIndex((t) => t.id === tabId);
-    const remaining = p.tabs.filter((t) => t.id !== tabId);
-    const fallback = remaining[Math.max(0, index - 1)]?.id ?? "files";
-    return { ...p, tabs: remaining, tab: p.tab === tabId ? fallback : p.tab };
-  });
-}
-
-const closingWebTargets = new Map<string, Set<string>>();
-const webSyncGens = new Map<string, number>();
-let webSyncBaseGen = 1;
-let webSyncMaxGen = 1;
-
-/** 标记指定会话的网页标签正在关闭，阻止并发刷新或慢列表回包将其复活。 */
-export function markWebTargetClosing(sessionId: string, targetId: string) {
-  let set = closingWebTargets.get(sessionId);
-  if (!set) {
-    set = new Set();
-    closingWebTargets.set(sessionId, set);
-  }
-  set.add(targetId);
-}
-
-/** 结束指定网页标签的关闭中标记。 */
-export function finishWebTargetClosing(sessionId: string, targetId: string) {
-  const set = closingWebTargets.get(sessionId);
-  if (!set) return;
-  set.delete(targetId);
-  if (set.size === 0) closingWebTargets.delete(sessionId);
-}
-
-/** 判断指定网页标签是否正处于关闭流程中。 */
-export function isWebTargetClosing(sessionId: string, targetId: string): boolean {
-  return closingWebTargets.get(sessionId)?.has(targetId) ?? false;
-}
-
-/** 读取指定会话当前的网页标签同步代际号。 */
-export function getWebSyncGen(sessionId: string): number {
-  return webSyncGens.get(sessionId) ?? webSyncBaseGen;
-}
-
-/** 递增并返回指定会话的网页标签同步代际号，使更早发出的慢列表同步自动失效。 */
-export function bumpWebSyncGen(sessionId: string): number {
-  const next = getWebSyncGen(sessionId) + 1;
-  webSyncGens.set(sessionId, next);
-  if (next > webSyncMaxGen) webSyncMaxGen = next;
-  return next;
-}
-
-/** 推进全局代际基线并清空当前 Hub 的网页标签关闭中标记（切换或移除 Hub 时调用，永不归零以防跨 Hub 串写）。 */
-export function clearWebTargetSyncState() {
-  closingWebTargets.clear();
-  webSyncGens.clear();
-  webSyncBaseGen = webSyncMaxGen + 1;
-  webSyncMaxGen = webSyncBaseGen;
-}
-
-/** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不补占位空白标签）。 */
-export function syncWebTabs(
-  sessionId: string,
-  port: number,
-  targets: CdpTargetInfo[],
-  activateTargetId?: string | null,
-  expectedGen?: number,
-) {
-  if (expectedGen !== undefined && expectedGen !== getWebSyncGen(sessionId)) return;
-  const closing = closingWebTargets.get(sessionId);
-  const visibleTargets = closing?.size ? targets.filter((t) => !closing.has(t.id)) : targets;
-  updatePanel(sessionId, (p) => {
-    const targetById = new Map(visibleTargets.map((t) => [t.id, t]));
-    const seenTargetIds = new Set<string>();
-    const nextTabs: PanelTabItem[] = [];
-    let activeWasRemovedWeb = false;
-
-    for (const item of p.tabs) {
-      const tid = item.cdpTarget?.id;
-      if (!tid) continue;
-      const live = targetById.get(tid);
-      if (live) {
-        seenTargetIds.add(tid);
-        nextTabs.push({
-          ...item,
-          title: formatWebTabTitle(live),
-          cdpTarget: live,
-          cdpPort: port,
-        });
-      } else if (p.tab === item.id) {
-        activeWasRemovedWeb = true;
-      }
-    }
-
-    const addedWebTabs: PanelTabItem[] = visibleTargets
-      .filter((t) => !seenTargetIds.has(t.id))
-      .map((t) => ({
-        id: webTabIdForTarget(t.id),
-        title: formatWebTabTitle(t),
-        cdpTarget: t,
-        cdpPort: port,
-      }));
-
-    if (addedWebTabs.length > 0) {
-      nextTabs.push(...addedWebTabs);
-    }
-
-    let nextTab = p.tab;
-    const activateId =
-      activateTargetId && !isWebTargetClosing(sessionId, activateTargetId)
-        ? webTabIdForTarget(activateTargetId)
-        : null;
-    if (activateId && nextTabs.some((t) => t.id === activateId)) {
-      nextTab = activateId;
-    } else if (activeWasRemovedWeb) {
-      nextTab = nextTabs[0]?.id ?? "files";
-    }
-
-    return { ...p, tabs: nextTabs, tab: nextTab };
-  });
 }
 
 export function setNarrowView(view: NarrowView) {

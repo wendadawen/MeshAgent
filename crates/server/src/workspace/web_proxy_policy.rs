@@ -14,7 +14,7 @@ use crate::workspace::external_files::{
     expand_tilde_path, is_absolute_path_str, strip_verbatim_prefix,
 };
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_dialog::{check_path_allowed_for_owner, owner_download_subdir};
+use crate::workspace::web_upload::{check_path_allowed_for_owner, owner_download_subdir};
 
 pub(in crate::workspace::web_proxy) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
 pub(in crate::workspace::web_proxy) const MAX_PENDING_CREATE_IDS: usize = 64;
@@ -162,7 +162,7 @@ impl ProxyGuardState {
 
     pub(super) fn prune_unowned_sessions(&mut self, web: &WebPreviewManager, owner_id: &str) {
         self.session_targets
-            .retain(|_, tid| web.is_target_strictly_owned_by(tid, owner_id));
+            .retain(|_, tid| web.is_target_owned(tid, owner_id));
         self.session_parents
             .retain(|sid, _| self.session_targets.contains_key(sid));
     }

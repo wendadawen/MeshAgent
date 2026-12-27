@@ -13,8 +13,8 @@ use super::beat::{
     next_timer_deadline, resumed,
 };
 use super::io::{
-    ConnIo, Incoming, IncomingItem, MAX_PENDING_RPCS, OutboundRpc, Pending, PendingWaiter,
-    SendRpcError, encode_client_frame, reap_abandoned, try_reserve_rpc,
+    ConnIo, IncomingItem, MAX_PENDING_RPCS, OutboundRpc, Pending, PendingWaiter, SendRpcError,
+    encode_client_frame, reap_abandoned, try_reserve_rpc,
 };
 use super::probe::{
     DrainContext, ReadyConn, ReplacementArgs, ReplacementErr, retire_dead_conn,
@@ -199,22 +199,7 @@ impl ConnMachine {
                     let allow_disarm = !woke_from_sleep;
                     let hb_interval = self.args.timing.heartbeat_interval;
                     match item {
-                        Some(Ok(IncomingItem {
-                            received_at,
-                            kind: Incoming::Preview(ticket),
-                        })) => {
-                            last_inbound_at = Instant::now();
-                            self.args.frames.release(ticket);
-                            probe.ack_inbound(
-                                received_at,
-                                allow_disarm,
-                                last_inbound_at + hb_interval,
-                            );
-                        }
-                        Some(Ok(IncomingItem {
-                            received_at,
-                            kind: Incoming::Wire(frame),
-                        })) => {
+                        Some(Ok(IncomingItem { received_at, frame })) => {
                             last_inbound_at = Instant::now();
                             match self.on_frame(*frame, &mut view, pending, io, &mut probe.beat) {
                                 Ok(InboundEffect::HeartbeatAcked) => probe.replacement = None,
@@ -243,7 +228,7 @@ impl ConnMachine {
                             .send(Err(ConnectorError::Disconnected(hub_id.clone())));
                         continue;
                     }
-                    reap_abandoned(pending, &self.args.frames, &hub_id);
+                    reap_abandoned(pending);
                     if pending.len() >= MAX_PENDING_RPCS {
                         let _ = rpc
                             .reply_tx
@@ -280,9 +265,6 @@ impl ConnMachine {
                         }
                     };
                     next_id = next_id.saturating_add(1);
-                    if let ClientFrame::Request { ref command, .. } = frame {
-                        self.args.frames.command(&hub_id, id, command);
-                    }
                     pending.insert(
                         id,
                         PendingWaiter {
@@ -298,7 +280,7 @@ impl ConnMachine {
                 Wake::Timer => {
                     let tick = Instant::now();
                     let mut sent_hb = false;
-                    reap_abandoned(pending, &self.args.frames, &hub_id);
+                    reap_abandoned(pending);
                     if let Err(end) = advance_beat_on_timeout(
                         &mut probe.beat,
                         io,
@@ -396,7 +378,6 @@ impl ConnMachine {
         ReplacementArgs {
             dialer: Arc::clone(&self.args.dialer),
             config: self.args.config.clone(),
-            frames: Arc::clone(&self.args.frames),
             since_seq: self.synced.then_some(self.last_seq),
             timeout,
             lan_only,
@@ -413,11 +394,7 @@ impl ConnMachine {
     ) -> Instant {
         let hub_id = self.hub_id().to_owned();
         let old_io = std::mem::replace(target.io, ready.io);
-        old_io.deactivate_frames();
-        target
-            .io
-            .activate_frames(self.args.frames.activate_conn(&hub_id));
-        reap_abandoned(target.pending, &self.args.frames, &hub_id);
+        reap_abandoned(target.pending);
         let old_pending = std::mem::take(target.pending);
         // 先捕获切链前修订号再合并新连接视图，避免新 Welcome 推高修订号后放行旧连接滞后改名回滚。
         let pre_swap_name_rev = self
@@ -434,14 +411,13 @@ impl ConnMachine {
             ready.base_name_rev,
         );
         if !switchback && old_pending.is_empty() {
-            retire_dead_conn(old_io, old_pending, &self.args.frames, &hub_id);
+            retire_dead_conn(old_io, old_pending, &hub_id);
         } else {
             spawn_drain_healthy_conn(
                 &mut self.drain_tasks,
                 old_io,
                 old_pending,
                 DrainContext {
-                    frames: Arc::clone(&self.args.frames),
                     hub_names: Arc::clone(&self.args.hub_names),
                     active_gens: Arc::clone(&self.args.active_gens),
                     state_tx: self.state_tx.clone(),

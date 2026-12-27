@@ -239,13 +239,13 @@ async fn verify_daily(
         },
     )
     .await?;
-    // 已归档页面的延迟刷新应在访问浏览器前结束，不能重开会话资源。
+    // 已归档会话必须拒绝任何工作区与写入操作，防止重开会话资源。
     pairing::assert_remote_code(
         pool,
         hub_id,
-        Command::WebCdpTargets {
-            port: 0,
+        Command::WorkspaceListFiles {
             session_id: session_id.into(),
+            path: None,
         },
         ErrorCode::SessionArchived,
     )

@@ -12,8 +12,46 @@ mod url_guard;
 pub(super) use url_guard::{collect_blocked_ports, parse_cdp_navigate_url};
 
 pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// 桌面端内置浏览器 CDP `/json/list` 解析出的页面目标元数据（仅服务端内部使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::workspace) struct CdpTargetInfo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub ws_url: String,
+}
+
+fn parse_cdp_target(item: &serde_json::Value) -> Option<CdpTargetInfo> {
+    if item
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        != "page"
+    {
+        return None;
+    }
+    let id = item.get("id").and_then(serde_json::Value::as_str)?;
+    let raw_ws = item
+        .get("webSocketDebuggerUrl")
+        .and_then(serde_json::Value::as_str)?;
+    let ws_url = normalize_loopback_ws_url(raw_ws).ok()?;
+    Some(CdpTargetInfo {
+        id: id.to_owned(),
+        title: item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("新标签页")
+            .to_owned(),
+        url: item
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("about:blank")
+            .to_owned(),
+        ws_url,
+    })
+}
 
 fn has_forbidden_ctrl_or_ws(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -91,9 +129,13 @@ pub(super) fn parse_loopback_authority(authority: &str) -> Result<(String, u16),
     Ok((connect_host, port))
 }
 
-/// 向本机 `127.0.0.1:<port>` 的 Chrome CDP HTTP 接口发起 GET 请求。
-pub(super) async fn cdp_http_get(port: u16, path: &str) -> Result<(u16, Vec<u8>), WorkspaceError> {
-    cdp_http_request("GET", port, path, HTTP_TIMEOUT).await
+/// 向本机 `127.0.0.1:<port>` 的桌面端内置 Chromium CDP HTTP 接口发起 GET 请求。
+pub(super) async fn cdp_http_get(
+    port: u16,
+    token: Option<&str>,
+    path: &str,
+) -> Result<(u16, Vec<u8>), WorkspaceError> {
+    cdp_http_request("GET", port, token, path, HTTP_TIMEOUT).await
 }
 
 /// 有界限时读取 HTTP 头直到 `\r\n\r\n`，返回 `(已读原始字节, 头部含分隔符结束偏移)`。
@@ -134,13 +176,25 @@ pub(super) async fn read_http_head<R: tokio::io::AsyncRead + Unpin>(
     ))
 }
 
-/// 向本机 `127.0.0.1:<port>` 的 Chrome CDP HTTP 接口发起极简请求（仅支持 `Content-Length` 与 EOF 终止）。
+/// 向本机 `127.0.0.1:<port>` 的桌面端内置 Chromium CDP HTTP 接口发起极简请求（支持可选 Bearer 令牌）。
 pub(super) async fn cdp_http_request(
     method: &str,
     port: u16,
+    token: Option<&str>,
     path: &str,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), WorkspaceError> {
+    let auth_header = match token {
+        Some(t) if !t.is_empty() && !has_forbidden_ctrl_or_ws(t) => {
+            format!("Authorization: Bearer {t}\r\n")
+        }
+        Some(_) => {
+            return Err(WorkspaceError::InvalidPath(
+                "桌面端浏览器令牌包含非法字符".into(),
+            ));
+        }
+        None => String::new(),
+    };
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect(("127.0.0.1", port)))
         .await
         .map_err(|_| WorkspaceError::Io(format!("连接本机 CDP 端口 127.0.0.1:{port} 超时")))?
@@ -149,7 +203,7 @@ pub(super) async fn cdp_http_request(
         })?;
 
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: MeshAgent-Browser/1.0\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}User-Agent: MeshAgent-Browser/1.0\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
         .await
@@ -254,22 +308,12 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, WorkspaceError> {
     }
 }
 
-/// RFC 3986 查询参数百分比编码（仅保留非保留字符）。
-pub(super) fn percent_encode_query(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// 查询指定回环 CDP 端口的 `/json/version` 元数据。
-pub(super) async fn cdp_version_json(port: u16) -> Result<serde_json::Value, WorkspaceError> {
-    let (status, bytes) = cdp_http_get(port, "/json/version").await?;
+pub(super) async fn cdp_version_json(
+    port: u16,
+    token: Option<&str>,
+) -> Result<serde_json::Value, WorkspaceError> {
+    let (status, bytes) = cdp_http_get(port, token, "/json/version").await?;
     if status >= 400 {
         return Err(WorkspaceError::Io(format!(
             "CDP /json/version 返回状态码 {status}"
@@ -280,8 +324,11 @@ pub(super) async fn cdp_version_json(port: u16) -> Result<serde_json::Value, Wor
 }
 
 /// 校验并提取指定回环 CDP 端口的浏览器级调试 WebSocket 地址。
-pub(super) async fn cdp_browser_endpoint(port: u16) -> Result<String, WorkspaceError> {
-    let version = cdp_version_json(port).await?;
+pub(super) async fn cdp_browser_endpoint(
+    port: u16,
+    token: Option<&str>,
+) -> Result<String, WorkspaceError> {
+    let version = cdp_version_json(port, token).await?;
     let raw = version
         .get("webSocketDebuggerUrl")
         .and_then(serde_json::Value::as_str)
@@ -303,11 +350,12 @@ pub(super) async fn cdp_browser_endpoint(port: u16) -> Result<String, WorkspaceE
 /// 查询指定回环 CDP 端口上当前全部存活的页面目标清单。
 pub(super) async fn cdp_list_targets(
     port: u16,
-) -> Result<Vec<mesh_protocol::CdpTargetInfo>, WorkspaceError> {
+    token: Option<&str>,
+) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
     if port == 0 {
         return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
     }
-    let (status, bytes) = cdp_http_get(port, "/json/list").await?;
+    let (status, bytes) = cdp_http_get(port, token, "/json/list").await?;
     if status >= 400 {
         return Err(WorkspaceError::Io(format!(
             "CDP 端口 {port} 返回状态码 {status}"
@@ -315,10 +363,23 @@ pub(super) async fn cdp_list_targets(
     }
     let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|err| WorkspaceError::Io(format!("解析 CDP 页面列表失败: {err}")))?;
-    Ok(list
-        .iter()
-        .filter_map(crate::workspace::web_cdp::parse_cdp_target)
-        .collect())
+    Ok(list.iter().filter_map(parse_cdp_target).collect())
+}
+
+/// 关闭指定回环 CDP 端口上的单个页面目标（经 `GET /json/close/{id}` 并携带可选 Bearer 令牌）。
+pub(super) async fn cdp_close_target(
+    port: u16,
+    token: Option<&str>,
+    target_id: &str,
+) -> Result<(), WorkspaceError> {
+    let tid = validate_target_id(target_id)?;
+    let (status, _) = cdp_http_get(port, token, &format!("/json/close/{tid}")).await?;
+    if status >= 400 {
+        return Err(WorkspaceError::Io(format!(
+            "CDP 关闭标签 {tid} 返回状态码 {status}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -368,10 +429,15 @@ mod tests {
             let _ = sock.read_u8().await;
         });
 
-        let (status, bytes) =
-            cdp_http_request("GET", port, "/json/version", Duration::from_millis(500))
-                .await
-                .expect("must not wait for EOF");
+        let (status, bytes) = cdp_http_request(
+            "GET",
+            port,
+            None,
+            "/json/version",
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("must not wait for EOF");
         assert_eq!(status, 200);
         assert_eq!(bytes, br#"{"Browser":"Chrome/158.0"}"#);
         server.abort();
@@ -397,7 +463,7 @@ mod tests {
                     .unwrap();
                 let _ = sock.write_all(&vec![b'x'; size]).await;
             };
-            let (result, ()) = tokio::join!(cdp_http_get(port, "/"), serve);
+            let (result, ()) = tokio::join!(cdp_http_get(port, None, "/"), serve);
             assert!(result.is_err());
         }
     }
@@ -416,7 +482,7 @@ mod tests {
             let _ = sock.read(&mut [0u8; 512]).await.unwrap();
             sock.write_all(raw_resp.as_bytes()).await.unwrap();
         };
-        let (res, ()) = tokio::join!(cdp_http_get(port, "/json/list"), serve);
+        let (res, ()) = tokio::join!(cdp_http_get(port, None, "/json/list"), serve);
         let (status, decoded) = res.expect("chunked 应成功解码");
         assert_eq!(status, 200);
         assert_eq!(decoded, body);

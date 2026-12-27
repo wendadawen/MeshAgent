@@ -3,7 +3,6 @@
 use std::fmt;
 
 use crate::model::{ExternalMcpServer, HubSettings};
-use crate::workspace::{CdpTargetInfo, WebCdpNavAction};
 
 /// 识别字符串开头的协议头（允许自定义下划线 scheme 如 `my_scheme://`，也兼容畸形单斜杠 `https:/` 与 `\`），
 /// 返回协议分隔符后的字节偏移。拒绝含 `:` / `/` / `\` / `@` 的前缀，避免把路径或 userinfo 误判为协议头。
@@ -381,33 +380,6 @@ pub(crate) fn redact_url_for_debug(raw: &str) -> String {
         out.push_str("#[REDACTED]");
     }
     out
-}
-
-impl fmt::Debug for WebCdpNavAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Goto { url } => {
-                let url = redact_url_for_debug(url);
-                f.debug_struct("Goto").field("url", &url).finish()
-            }
-            Self::Reload => f.write_str("Reload"),
-            Self::Back => f.write_str("Back"),
-            Self::Forward => f.write_str("Forward"),
-        }
-    }
-}
-
-impl fmt::Debug for CdpTargetInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let url = redact_url_for_debug(&self.url);
-        let ws_url = redact_url_for_debug(&self.ws_url);
-        f.debug_struct("CdpTargetInfo")
-            .field("id", &self.id)
-            .field("title", &self.title)
-            .field("url", &url)
-            .field("ws_url", &ws_url)
-            .finish()
-    }
 }
 
 impl fmt::Debug for HubSettings {

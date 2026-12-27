@@ -330,7 +330,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
                 let _ = relay_task.await;
             },
             state.bg_tasks.shutdown(),
-            state.web_preview.shutdown_all(),
+            state.web_preview.shutdown(),
             state.sessions.shutdown_all(),
         );
         drop(_discovery);

@@ -176,3 +176,119 @@ impl HubPool {
         }
     }
 }
+
+use mesh_protocol::{ClientFrame, PROTOCOL_VERSION, ServerFrame, ServerInfo};
+use mesh_transport::{Channel, LanListener, Listener, NoiseKeypair};
+use tokio::time::timeout;
+
+pub(super) fn server_info() -> ServerInfo {
+    ServerInfo {
+        node_id: "node-1".into(),
+        name: "dev".into(),
+        version: "0.1.0".into(),
+        platform: "test".into(),
+        data_dir: "/tmp/.meshagent".into(),
+        log_path: "/tmp/.meshagent/server.log".into(),
+    }
+}
+
+pub(super) async fn write_frame(channel: &dyn Channel, frame: &ServerFrame) {
+    let bytes = serde_json::to_vec(frame).expect("编码服务端帧");
+    channel.send(bytes).await.expect("发送服务端帧");
+}
+
+pub(super) async fn read_frame(channel: &dyn Channel) -> ClientFrame {
+    let bytes = timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("读帧超时")
+        .expect("读帧失败")
+        .expect("对端关闭");
+    serde_json::from_slice(&bytes).expect("解码客户端帧")
+}
+
+pub(super) async fn next_event(rx: &mut broadcast::Receiver<HubEvent>) -> HubEvent {
+    loop {
+        match rx.recv().await {
+            Ok(event) => return event,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(err) => panic!("订阅关闭: {err}"),
+        }
+    }
+}
+
+pub(super) async fn local_hub(hub_id: &str, name: &str) -> (LanListener, HubConfig) {
+    let keys = Arc::new(NoiseKeypair::generate().expect("生成密钥"));
+    let key = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await.expect("监听");
+    let config = HubConfig {
+        hub_id: hub_id.into(),
+        name: name.into(),
+        lan_urls: vec![format!("ws://{}", listener.local_addr())],
+        relay_url: None,
+        hub_pub_key: Some(key),
+        token: Some("tok".into()),
+        network_mode: crate::traits::NetworkMode::LanOnly,
+    };
+    (listener, config)
+}
+
+pub(super) async fn accept_hello(listener: &LanListener) -> Box<dyn Channel> {
+    let ch = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("等待连接超时")
+        .expect("接入");
+    assert!(matches!(
+        read_frame(ch.as_ref()).await,
+        ClientFrame::Hello { .. }
+    ));
+    ch
+}
+
+pub(super) fn welcome(node_id: &str, latest_seq: u64) -> ServerFrame {
+    ServerFrame::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        server: ServerInfo {
+            node_id: node_id.into(),
+            ..server_info()
+        },
+        latest_seq,
+        link: None,
+    }
+}
+
+pub(super) async fn wait_event(
+    rx: &mut broadcast::Receiver<HubEvent>,
+    pred: impl Fn(&HubEvent) -> bool,
+) {
+    timeout(Duration::from_secs(2), async {
+        while !pred(&next_event(rx).await) {}
+    })
+    .await
+    .expect("等待连接状态超时");
+}
+
+pub(super) async fn wait_connected(rx: &mut broadcast::Receiver<HubEvent>) {
+    wait_event(rx, |ev| {
+        matches!(
+            ev,
+            HubEvent::StateChanged {
+                state: ConnectionState::Connected { .. },
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+pub(super) async fn wait_reconnecting(rx: &mut broadcast::Receiver<HubEvent>, expected: u32) {
+    wait_event(rx, |ev| {
+        matches!(
+            ev,
+            HubEvent::StateChanged {
+                state: ConnectionState::Reconnecting { attempt },
+                ..
+            } if *attempt == expected
+        )
+    })
+    .await;
+}

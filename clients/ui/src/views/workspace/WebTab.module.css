@@ -1,7 +1,112 @@
+.tabStripBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
+}
+
+.tabList {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+@media (hover: hover) {
+  .tabList::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.tabItem {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  max-width: 180px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-3);
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.tabItemOn {
+  background: var(--color-surface-sub);
+  color: var(--color-text);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+@media (hover: hover) {
+  .tabItem:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+.tabBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  font-size: var(--fs-sm);
+  color: inherit;
+}
+
+.tabIcon {
+  flex: none;
+}
+
+.tabSpin {
+  flex: none;
+  animation: web-tab-spin 0.8s linear infinite;
+}
+
+@keyframes web-tab-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tabTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tabClose {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-4);
+}
+
+@media (hover: hover) {
+  .tabClose:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
+}
+
 .navBar {
   display: flex;
   flex: none;
-  gap: 5px;
+  gap: 4px;
   align-items: center;
   padding: 6px 8px;
   border-bottom: 1px solid var(--color-line);
@@ -40,194 +145,36 @@
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
-.urlInput:disabled {
-  opacity: 0.55;
-}
-
-.stageShell {
-  position: relative;
+.emptyState {
   display: flex;
   flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-.stageBox {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-.stageWrap {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  display: flex;
-  align-items: flex-start;
-  background: var(--color-surface-sub);
-}
-
-.imeProxy {
-  position: fixed;
-  top: var(--ime-y, 0px);
-  left: var(--ime-x, -9999px);
-  width: 1px;
-  height: 1px;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.cdpCanvas {
-  display: block;
-  margin-inline: auto;
-  width: min(100%, calc(var(--frame-w, 1280) * 1px));
-  height: auto;
-  aspect-ratio: var(--frame-w, 16) / var(--frame-h, 10);
-  cursor: default;
-  user-select: none;
-  touch-action: none;
-  outline: none;
-}
-
-.cdpCanvas:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
-}
-
-.zoomBadge {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  z-index: var(--z-panel-inline);
-  padding: 4px 10px;
-  border: 1px solid var(--color-line-strong);
-  border-radius: var(--radius-full);
-  background: var(--color-surface);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text);
-  box-shadow: var(--shadow-1);
-}
-
-.inputBar {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  gap: 5px;
-  align-items: center;
-  padding: 6px 8px;
-  border-top: 1px solid var(--color-line);
-}
-
-.textInput {
-  flex: 1 1 130px;
-  min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-}
-
-.textInput:focus-visible {
-  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
-}
-
-.keyPill {
-  flex: none;
-  height: 26px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-2);
-}
-
-.errorWrap {
-  display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
-  height: 100%;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-5);
+  text-align: center;
+  background: var(--color-surface-sub);
+}
+
+.emptyIcon {
+  color: var(--color-text-4);
+}
+
+.emptyTitle {
+  font-size: var(--fs-ui);
+  font-weight: 560;
+  color: var(--color-text);
+}
+
+.emptyDesc {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.viewport {
+  flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow-y: auto;
-  padding: 24px 16px;
-  text-align: center;
-}
-
-.errorWrap > :first-child {
-  margin-top: auto;
-}
-
-.errorWrap > :last-child {
-  margin-bottom: auto;
-}
-
-.errorText {
-  max-width: 100%;
-  font-size: var(--fs-sm);
-  color: var(--color-err);
-  overflow-wrap: anywhere;
-}
-
-.stageError {
-  position: absolute;
-  inset: 0;
-  z-index: var(--z-top);
   background: var(--color-surface);
-}
-
-@media (max-width: 959px), (pointer: coarse) {
-  .zoomBadge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 28px;
-    padding: 0 10px;
-  }
-
-  .urlInput,
-  .textInput {
-    height: 34px;
-    font-size: var(--fs-input-touch);
-  }
-
-  .keyPill {
-    position: relative;
-    min-width: 32px;
-    height: 28px;
-    padding: 0 var(--space-2);
-  }
-
-  .keyPill::before {
-    content: "";
-    position: absolute;
-    inset: -6px -2px;
-  }
-}
-
-@media (max-width: 959px) {
-  .navBar {
-    flex-wrap: nowrap;
-    gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
-  }
-
-  .urlForm {
-    order: 0;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .navBar > button {
-    flex: none;
-    min-width: 30px;
-    min-height: 30px;
-  }
 }

@@ -377,9 +377,7 @@ async fn revoked_set_focus_never_pollutes_and_unattached_link_skips_web_interact
     use super::{Connection, handle_client};
     use crate::gateway::auth::Principal;
     use crate::gateway::stream_sync::OutboundWriter;
-    use mesh_protocol::{
-        ClientFrame, Command, EventEnvelope, RpcResult, StreamFilter, WebDialogKind,
-    };
+    use mesh_protocol::{ClientFrame, Command, EventEnvelope, RpcResult, StreamFilter};
     use tokio::sync::{Semaphore, watch};
 
     let (_dir, state) = test_app_state().await?;
@@ -434,21 +432,9 @@ async fn revoked_set_focus_never_pollutes_and_unattached_link_skips_web_interact
     drop(writer);
     let _ = writer_task.await;
 
-    // 2. 未附着该 tab_id 的 Link 绝不接收 WebDialogOpening，但正常接收全局 BgTasksChanged。
+    // 2. 已配对连接正常接收全局瞬态 BgTasksChanged 事件。
     let (_, active_token) = pair_link(&state, "旁观端").await;
     let (task, in_tx, mut out_rx, _) = connect(&state, None, active_token, None).await;
-    let _ = state.ephemeral_tx.send(EventEnvelope {
-        seq: 0,
-        ts: 1,
-        session_id: Some("s1".into()),
-        event: Event::WebDialogOpening {
-            tab_id: "tab-other".into(),
-            dialog_type: WebDialogKind::Alert,
-            message: "仅附着端可见".into(),
-            default_prompt: None,
-            url: "https://example.com".into(),
-        },
-    });
     let marker = EventEnvelope {
         seq: 0,
         ts: 2,

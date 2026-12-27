@@ -13,7 +13,7 @@ members = [
     "crates/connector",            # 客户端连接与重连管理
     "crates/updater",              # 桌面与移动共享的更新路由与验签引擎
     "tests/e2e",                   # 完整流程自动化测试
-    "clients/desktop/src-tauri",   # 桌面客户端原生壳（Tauri）
+    "clients/desktop/core",        # 桌面客户端纯 Rust 核心（Electron Sidecar）
     "clients/mobile/src-tauri",    # 移动端客户端原生壳（Tauri）
 ]
 # 默认编译/测试仅包含纯核心模块，保证无 GUI 依赖的 Linux 环境直接 `cargo test` 零障碍

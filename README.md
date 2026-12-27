@@ -89,7 +89,7 @@ Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--dat
 │   └── updater/     # Signed update manifest verification and mirror routing
 ├── clients/
 │   ├── ui/          # Shared React + TypeScript interface
-│   ├── desktop/     # Tauri macOS desktop shell (with embedded Hub launcher)
+│   ├── desktop/     # Electron macOS desktop shell + pure Rust core sidecar (native Chromium & embedded Hub)
 │   └── mobile/      # Tauri Android mobile shell
 └── tests/           # Architecture boundary guard and end-to-end test suites
 ```

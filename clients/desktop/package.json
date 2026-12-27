@@ -3,11 +3,22 @@
   "license": "SEE LICENSE IN ../../LICENSE",
   "private": true,
   "type": "module",
+  "main": "dist-electron/main.js",
   "scripts": {
-    "dev": "tauri dev",
-    "build": "tauri build"
+    "check": "tsc -p tsconfig.json --noEmit",
+    "build:electron": "tsc -p tsconfig.json && cp electron/preload.cjs dist-electron/preload.cjs",
+    "dev": "node scripts/dev.mjs",
+    "pack:mac": "node scripts/pack-mac.mjs"
+  },
+  "dependencies": {
+    "@playwright/mcp": "^0.0.68",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.5.0"
+    "@types/node": "^22.15.3",
+    "@types/ws": "^8.18.1",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.0.12",
+    "typescript": "^5.8.3"
   }
 }

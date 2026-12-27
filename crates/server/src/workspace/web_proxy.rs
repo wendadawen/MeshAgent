@@ -1,5 +1,5 @@
-//! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，按需拉起 Hub 托管隔离 Chrome，
-//! 支持按会话即时踢断吊销连接、受控白名单与路径策略鉴权、AI 光标精确归属与新建标签配额纳管。
+//! 极简回环 CDP 代理：复用常量时间令牌簿与并发连接上限，经 `WebPreviewManager` 代理桌面端内置 Chromium，
+//! 支持按会话即时踢断吊销连接、受控白名单与路径策略鉴权、上游 Bearer 令牌透传与新建标签配额纳管。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -15,8 +15,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Message,
+    client::IntoClientRequest,
     handshake::server::{ErrorResponse, Request, Response},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     protocol::WebSocketConfig,
 };
 
@@ -29,9 +30,7 @@ use crate::workspace::loopback_mcp::{
 };
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_control::{cdp_error_response, extract_agent_pointer};
 use crate::workspace::web_http::{read_http_head, validate_target_id};
-use crate::workspace::web_stream::send_ws_timed;
 
 #[path = "web_proxy_guard.rs"]
 mod guard;
@@ -40,11 +39,12 @@ mod http_route;
 #[path = "web_proxy_io.rs"]
 mod io_util;
 pub use guard::UpstreamAction;
-use guard::{
-    ProxyGuardState, ResolvedTarget, filter_upstream_cdp_message, inspect_client_cdp_command,
-    resolve_cdp_target_id,
-};
+use guard::{ProxyGuardState, filter_upstream_cdp_message, inspect_client_cdp_command};
 use http_route::handle_http;
+use io_util::{
+    PrefixedStream, cdp_error_response, send_all_json, send_ws_timed, split_token_path,
+    wait_revoked, ws_err,
+};
 
 /// 单条 CDP 连接的指令鉴权与上游事件过滤状态句柄。
 pub struct CdpGuardSession {
@@ -84,7 +84,6 @@ impl CdpGuardSession {
         self.state.session_targets.contains_key(sid)
     }
 }
-use io_util::{PrefixedStream, send_all_json, split_token_path, wait_revoked, ws_err};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -349,7 +348,7 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                 if validate_target_id(page_id).is_err() {
                     return Err(ws_err(StatusCode::BAD_REQUEST, "invalid target id"));
                 }
-                if !proxy.web.is_target_strictly_owned_by(page_id, &owner_id) {
+                if !proxy.web.is_target_owned(page_id, &owner_id) {
                     return Err(ws_err(StatusCode::FORBIDDEN, "cross-session target denied"));
                 }
             } else if let Some(browser_id) = rest.strip_prefix("devtools/browser/") {
@@ -378,19 +377,31 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
     if *revoked_rx.borrow() {
         return;
     }
-    let Ok(info) = proxy.web.ensure_browser().await else {
+    let Ok((up_port, up_token)) = proxy.web.desktop_browser_upstream() else {
         return;
     };
     let page_target_id = rest.strip_prefix("devtools/page/").unwrap_or("").to_owned();
-    if page_target_id.is_empty()
-        && proxy.web.current_browser_ws_path().as_deref() != Some(rest.as_str())
-    {
-        return;
+    if page_target_id.is_empty() {
+        let Ok(expected_path) = proxy.web.resolve_browser_ws_path().await else {
+            return;
+        };
+        if expected_path != rest {
+            return;
+        }
     }
-    let up_url = format!("ws://127.0.0.1:{}/{rest}", info.port);
+    let up_url = format!("ws://127.0.0.1:{up_port}/{rest}");
+    let Ok(mut req) = up_url.into_client_request() else {
+        return;
+    };
+    if let Some(tok) = up_token.as_deref() {
+        let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}")) else {
+            return;
+        };
+        req.headers_mut().insert("Authorization", val);
+    }
     let Ok(Ok((up_ws, _))) = timeout(
         WRITE_TIMEOUT,
-        tokio_tungstenite::connect_async_with_config(up_url, Some(cfg), false),
+        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
     )
     .await
     else {
@@ -399,9 +410,7 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
 
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
-    let mut last_pointer_at: Option<tokio::time::Instant> = None;
-    let mut guard =
-        ProxyGuardState::for_connection(&page_target_id, &[info.port, proxy.addr.port()]);
+    let mut guard = ProxyGuardState::for_connection(&page_target_id, &[up_port, proxy.addr.port()]);
     let mut idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
     loop {
         tokio::select! {
@@ -417,14 +426,12 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
             msg = c_rx.next() => match msg {
                 Some(Ok(m)) => {
                     idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
-                    proxy.web.touch_activity();
                     let closing = matches!(m, Message::Close(_));
                     match prepare_client_ws_msg(
                         &proxy.web,
                         &owner_id,
                         &page_target_id,
                         &mut guard,
-                        &mut last_pointer_at,
                         m,
                     )
                     .await
@@ -499,7 +506,7 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
         }
     }
     for _ in 0..guard.pending_create_ids.len() {
-        proxy.web.release_ai_tab_reservation(&owner_id);
+        proxy.web.release_owner_quota(&owner_id);
     }
 }
 
@@ -508,7 +515,6 @@ async fn prepare_client_ws_msg(
     owner_id: &str,
     page_target_id: &str,
     guard: &mut ProxyGuardState,
-    last_pointer_at: &mut Option<tokio::time::Instant>,
     msg: Message,
 ) -> Result<Message, Value> {
     match msg {
@@ -538,28 +544,6 @@ async fn prepare_client_ws_msg(
             {
                 return Err(err);
             }
-            if let Some(params) = val.get("params")
-                && let Some((x, y, action)) = extract_agent_pointer(&method, params)
-            {
-                let tid = match resolve_cdp_target_id(
-                    &method,
-                    &val,
-                    &guard.session_targets,
-                    page_target_id,
-                ) {
-                    ResolvedTarget::Target(t) => t,
-                    _ => "",
-                };
-                let now = tokio::time::Instant::now();
-                let throttle = matches!(action, mesh_protocol::WebPointerAction::Move)
-                    && last_pointer_at.is_some_and(|t| {
-                        now.saturating_duration_since(t) < Duration::from_millis(80)
-                    });
-                if !throttle {
-                    *last_pointer_at = Some(now);
-                    web.notify_agent_pointer(owner_id, tid, x, y, action);
-                }
-            }
             Ok(Message::Text(val.to_string().into()))
         }
         Message::Binary(_) => Err(cdp_error_response(
@@ -579,6 +563,20 @@ async fn handle_conn(proxy: Arc<ProxyInner>, mut stream: TcpStream) {
     };
     let head = String::from_utf8_lossy(&raw[..end]);
     if io_util::is_upgrade(&head) {
+        // 升级握手前若为已鉴权的浏览器级 WS 且尚未缓存调试路径，先拉取一次以在 HTTP 阶段拒绝错误实例 ID。
+        let should_resolve = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(split_token_path)
+            .is_some_and(|(token, rest)| {
+                proxy.resolve_token(token).is_some()
+                    && rest.trim_end_matches('/').starts_with("devtools/browser/")
+                    && proxy.web.current_browser_ws_path().is_none()
+            });
+        if should_resolve {
+            let _ = proxy.web.resolve_browser_ws_path().await;
+        }
         handle_ws(proxy, PrefixedStream::new(raw, stream)).await;
     } else {
         handle_http(proxy, stream, &head).await;
@@ -588,7 +586,3 @@ async fn handle_conn(proxy: Arc<ProxyInner>, mut stream: TcpStream) {
 #[cfg(test)]
 #[path = "web_proxy_isolation_tests.rs"]
 mod proxy_isolation_tests;
-
-#[cfg(test)]
-#[path = "web_proxy_smoke.rs"]
-mod proxy_smoke_tests;

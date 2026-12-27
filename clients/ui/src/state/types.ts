@@ -3,7 +3,6 @@
 import type { NotifyTarget } from "../bridge/interface";
 import type {
   ApprovalDecision,
-  CdpTargetInfo,
   ContextSample,
   DecisionActor,
   ErrorPayload,
@@ -18,7 +17,6 @@ import type {
 export type {
   AutoCompactSpec,
   BgTaskInfo,
-  CdpTargetInfo,
   ExternalMcpServer,
   FileContent,
   FileEntry,
@@ -46,7 +44,6 @@ export type {
   SessionProcessInfo,
   SessionSearchHit,
   SessionStatus,
-  WebCdpNavAction,
 } from "../protocol";
 
 export interface ToolPart {
@@ -294,21 +291,11 @@ export interface Toast {
   action?: { label: string; onClick: () => void };
 }
 
-export type PanelTab = string;
-
-export interface PanelTabItem {
-  id: string;
-  title: string;
-  /** 绑定到 Hub 宿主机 Chrome 的真实页面目标（与工作区顶栏网页标签一一对应）。 */
-  cdpTarget?: CdpTargetInfo;
-  /** 该网页标签所在的 Chrome CDP 调试端口。 */
-  cdpPort?: number;
-}
+export type PanelTab = "files" | "git" | "tasks" | "collab" | "web";
 
 export interface PanelState {
   open: boolean;
   tab: PanelTab;
-  tabs: PanelTabItem[];
 }
 
 export type PendingItem =

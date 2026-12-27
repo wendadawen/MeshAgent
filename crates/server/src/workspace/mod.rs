@@ -20,17 +20,10 @@ pub(crate) mod proc_tree;
 pub(crate) mod test_support;
 pub mod traits;
 pub mod web;
-mod web_browser;
-mod web_browser_lock;
-mod web_cdp;
-mod web_control;
-pub mod web_dialog;
 mod web_http;
 pub mod web_proxy;
-mod web_stream;
-#[cfg(test)]
-mod web_test_support;
-mod web_window;
+mod web_quota;
+mod web_upload;
 
 pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};
@@ -38,7 +31,4 @@ pub use files::LocalFileSystem;
 pub use git::LocalGitOps;
 pub use traits::{DirListing, GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
 pub use web::WebPreviewManager;
-pub use web_cdp::CdpViewport;
 pub use web_proxy::WebCdpProxy;
-pub use web_stream::CdpControl;
-pub(crate) use web_stream::WebFrames;

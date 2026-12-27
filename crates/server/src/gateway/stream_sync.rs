@@ -5,13 +5,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{ErrorPayload, Event, EventEnvelope, ServerFrame};
 use mesh_transport::Channel;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
 use crate::sessions::SessionError;
 use crate::storage::StoreError;
-use crate::workspace::WebFrames;
 
 /// 交错补齐单步批量上限，确保大积压重连期间及时让出给入站心跳、紧急指令与撤销。
 const CATCHUP_CHUNK_LIMIT: u32 = 16;
@@ -115,29 +114,6 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
         || matches!(event, Event::UserMessage { .. } | Event::UserSteered { .. })
 }
 
-/// 实况帧与弹窗/下拉/文件选择器等网页交互事件只走连接私有 `WebFrames` 通道，
-/// 全局 `ephemeral_tx` 即使意外收到也一律丢弃，杜绝跨连接错推；失败通知只取快照，广播滞后时补齐。
-pub(super) fn control_events(
-    frames: &WebFrames,
-    event: Result<EventEnvelope, broadcast::error::RecvError>,
-) -> Vec<EventEnvelope> {
-    match event {
-        Ok(envelope) => match &envelope.event {
-            Event::WebScreencastFrame { .. }
-            | Event::WebDialogOpening { .. }
-            | Event::WebSelectMenu { .. }
-            | Event::WebFileChooser { .. } => Vec::new(),
-            Event::WebPreviewFailed { tab_id, .. } => frames.failures(Some(tab_id)),
-            _ => vec![envelope],
-        },
-        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-            tracing::debug!(skipped, "瞬态控制通道滞后，补发已中断的网页流通知");
-            frames.failures(None)
-        }
-        Err(broadcast::error::RecvError::Closed) => Vec::new(),
-    }
-}
-
 /// 握手前告知对端拒绝原因并关闭连接（此时尚未启动并发出站写任务）。
 pub(super) async fn reject(channel: &dyn Channel, error: ErrorPayload) {
     let _ = send_frame(channel, ServerFrame::Rejected { error }).await;
@@ -156,7 +132,6 @@ type OutboundItem = (ServerFrame, Option<oneshot::Sender<bool>>);
 pub(super) struct OutboundWriter {
     control_tx: mpsc::Sender<OutboundItem>,
     data_tx: mpsc::Sender<OutboundItem>,
-    frames_tx: watch::Sender<Option<Arc<WebFrames>>>,
     heartbeat_ack: Arc<StdMutex<Option<i64>>>,
     heartbeat_notify: Arc<tokio::sync::Notify>,
     terminal_tx: Arc<StdMutex<Option<oneshot::Sender<Terminal>>>>,
@@ -173,7 +148,6 @@ impl OutboundWriter {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAP);
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
         let (terminal_tx, terminal_rx) = oneshot::channel();
-        let (frames_tx, frames_rx) = watch::channel(None);
         let heartbeat_ack = Arc::new(StdMutex::new(None));
         let heartbeat_notify = Arc::new(tokio::sync::Notify::new());
         let handle = tokio::spawn(run_writer(
@@ -183,22 +157,15 @@ impl OutboundWriter {
             Arc::clone(&heartbeat_ack),
             Arc::clone(&heartbeat_notify),
             terminal_rx,
-            frames_rx,
         ));
         let writer = Self {
             control_tx,
             data_tx,
-            frames_tx,
             heartbeat_ack,
             heartbeat_notify,
             terminal_tx: Arc::new(StdMutex::new(Some(terminal_tx))),
         };
         (writer, handle)
-    }
-
-    /// 仅在实时阶段开放画面槽；写任务空闲时才从槽里取最新帧，绝不挤占可靠数据队列。
-    pub(super) fn set_frames(&self, frames: Option<Arc<WebFrames>>) {
-        self.frames_tx.send_replace(frames);
     }
 
     pub(super) async fn send_and_wait(&self, control: bool, frame: ServerFrame) -> bool {
@@ -284,10 +251,10 @@ async fn run_writer(
     heartbeat_ack: Arc<StdMutex<Option<i64>>>,
     heartbeat_notify: Arc<tokio::sync::Notify>,
     mut terminal_rx: oneshot::Receiver<Terminal>,
-    mut frames_rx: watch::Receiver<Option<Arc<WebFrames>>>,
 ) {
-    let mut frames: Option<Arc<WebFrames>> = None;
     let mut terminal_closed = false;
+    let mut control_closed = false;
+    let mut data_closed = false;
     let mut prefer_data = false;
     loop {
         let pending_hb = crate::util::lock_unpoisoned(&heartbeat_ack).take();
@@ -327,6 +294,9 @@ async fn run_writer(
                 (ServerFrame::HeartbeatAck { ts }, None)
             }
         } else {
+            if control_closed && data_closed {
+                break;
+            }
             let notified = heartbeat_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -344,23 +314,24 @@ async fn run_writer(
                         continue;
                     }
                 },
-                Some(item) = control_rx.recv() => item,
-                _ = notified => continue,
-                Some(item) = data_rx.recv() => {
-                    prefer_data = false;
-                    item
-                }
-                changed = frames_rx.changed() => {
-                    if changed.is_err() { break; }
-                    frames = frames_rx.borrow_and_update().clone();
-                    continue;
-                }
-                envelope = async {
-                    match &frames {
-                        Some(slots) => slots.recv().await,
-                        None => std::future::pending().await,
+                item = control_rx.recv(), if !control_closed => match item {
+                    Some(item) => item,
+                    None => {
+                        control_closed = true;
+                        continue;
                     }
-                } => (ServerFrame::Event { envelope }, None),
+                },
+                _ = notified => continue,
+                item = data_rx.recv(), if !data_closed => match item {
+                    Some(item) => {
+                        prefer_data = false;
+                        item
+                    }
+                    None => {
+                        data_closed = true;
+                        continue;
+                    }
+                },
             }
         };
         let ok = send_frame(channel.as_ref(), frame).await;

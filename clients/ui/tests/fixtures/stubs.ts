@@ -1,12 +1,11 @@
-// 测试 DOM 与第三方视图桩：集中提供 matchMedia、WebStage、PDF TextLayer 与多厂商额度样本。
+// 测试 DOM 与第三方视图桩：集中提供 matchMedia、PDF TextLayer 与多厂商额度样本。
 
 import { waitFor } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { createMockBridge } from "../../src/bridge/mock";
-import type { CdpTargetInfo, ProviderQuota } from "../../src/protocol";
+import type { ProviderQuota } from "../../src/protocol";
 import { startConnection } from "../../src/state/connection";
 import { useMesh, type MeshState } from "../../src/state/store";
-import * as viewport from "../../src/views/workspace/webViewport";
 import { resetMeshState } from "./domain";
 
 /** 重置仓库并挂载 mock 桥，等待首个 Hub 连上且会话就绪。 */
@@ -33,25 +32,6 @@ export function stubMatchMedia(matches = false): void {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   }));
-}
-
-export function testWebTarget(id: string, title: string, url: string): CdpTargetInfo {
-  return { id, title, url, ws_url: `ws://127.0.0.1:9222/devtools/page/${id}` };
-}
-
-export function stubWebStage(opts?: { complete?: boolean; naturalWidth?: number }): void {
-  vi.stubGlobal(
-    "Image",
-    class {
-      complete = opts?.complete ?? true;
-      naturalWidth = opts?.naturalWidth ?? 10;
-      decode() {
-        return Promise.resolve();
-      }
-    },
-  );
-  vi.spyOn(viewport, "paintStageCanvas").mockImplementation((_canvas, _img, zoom) => zoom);
-  vi.spyOn(viewport, "clearStageCanvas").mockImplementation(() => undefined);
 }
 
 /** 构造 pdfjs-dist `TextLayer` 替身实现，将文本项逐条渲染为 `<span>`。 */

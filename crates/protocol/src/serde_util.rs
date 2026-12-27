@@ -110,15 +110,6 @@ mod tests {
         });
         assert!(serde_json::from_value::<EventEnvelope>(bad_env).is_err());
 
-        let bad_cmd = json!({
-            "type": "web_cdp_set_file_input",
-            "tab_id": "t1",
-            "session_id": "s1",
-            "backend_node_id": unsafe_seq,
-            "paths": ["a.txt"]
-        });
-        assert!(serde_json::from_value::<Command>(bad_cmd).is_err());
-
         let bad_history = json!({
             "type": "get_session_history",
             "session_id": "s1",

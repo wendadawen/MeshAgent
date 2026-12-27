@@ -19,12 +19,14 @@ use crate::fs_util::{
     ensure_runtime_subdir, open_regular_readonly, remove_verified_file, write_private_atomic,
 };
 use crate::workspace::external_files::strip_verbatim_prefix;
-use crate::workspace::web_dialog::owner_download_subdir;
+use crate::workspace::web_upload::owner_download_subdir;
 
 const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
 pub(crate) const BROWSER_OWNER_ID_ENV: &str = "MESH_BROWSER_OWNER_ID";
+const MESHAGENT_NODE_BIN_ENV: &str = "MESHAGENT_NODE_BIN";
+const MESHAGENT_PLAYWRIGHT_MCP_CLI_ENV: &str = "MESHAGENT_PLAYWRIGHT_MCP_CLI";
 
 /// 启动时清理上次异常退出遗留的 `runtime/browser-mcp/pw-*.json` 普通文件（跳过软链）。
 pub(crate) fn sweep_orphan_configs(cfg_dir: &Path) {
@@ -68,6 +70,8 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     cmd.env("PATH", &enriched_path)
         .env_remove(BROWSER_TOKEN_FILE_ENV)
         .env_remove(BROWSER_OWNER_ID_ENV)
+        .env_remove(MESHAGENT_NODE_BIN_ENV)
+        .env_remove(MESHAGENT_PLAYWRIGHT_MCP_CLI_ENV)
         .env_remove("PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS")
         .env_remove("HTTP_PROXY")
         .env_remove("http_proxy")
@@ -167,16 +171,65 @@ async fn wait_termination_signal() {
     }
 }
 
+fn env_existing_file(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    let s = raw.to_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(s);
+    path.is_file().then_some(path)
+}
+
 fn build_playwright_command(
     enriched_path: &OsString,
     config_path: &Path,
 ) -> Result<Command, String> {
-    if let Some(node) = mesh_execution::find_binary_in_path("node", enriched_path)
-        && let Some(cli_js) = find_cached_playwright_cli()
-    {
+    let override_node = env_existing_file(MESHAGENT_NODE_BIN_ENV);
+    let override_cli = env_existing_file(MESHAGENT_PLAYWRIGHT_MCP_CLI_ENV);
+    build_playwright_command_with_overrides(
+        enriched_path,
+        config_path,
+        override_node.as_deref(),
+        override_cli.as_deref(),
+    )
+}
+
+fn build_playwright_command_with_overrides(
+    enriched_path: &OsString,
+    config_path: &Path,
+    override_node: Option<&Path>,
+    override_cli: Option<&Path>,
+) -> Result<Command, String> {
+    if let Some(cli_js) = override_cli {
+        if let Some(node_bin) = override_node {
+            let mut cmd = Command::new(node_bin);
+            cmd.env("ELECTRON_RUN_AS_NODE", "1")
+                .arg(cli_js)
+                .arg("--config")
+                .arg(config_path);
+            return Ok(cmd);
+        }
+        let node = mesh_execution::find_binary_in_path("node", enriched_path)
+            .ok_or_else(|| "未找到 Node.js 可执行文件以运行内置 @playwright/mcp".to_owned())?;
         let mut cmd = Command::new(node);
         cmd.arg(cli_js).arg("--config").arg(config_path);
         return Ok(cmd);
+    }
+    if let Some(cli_js) = find_cached_playwright_cli() {
+        if let Some(node_bin) = override_node {
+            let mut cmd = Command::new(node_bin);
+            cmd.env("ELECTRON_RUN_AS_NODE", "1")
+                .arg(cli_js)
+                .arg("--config")
+                .arg(config_path);
+            return Ok(cmd);
+        }
+        if let Some(node) = mesh_execution::find_binary_in_path("node", enriched_path) {
+            let mut cmd = Command::new(node);
+            cmd.arg(cli_js).arg("--config").arg(config_path);
+            return Ok(cmd);
+        }
     }
     let npx = mesh_execution::find_binary_in_path("npx", enriched_path)
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
@@ -489,5 +542,41 @@ mod tests {
             resolve_cdp_endpoint_with_token("http://127.0.0.1:9222", "good-tok").ok(),
             Some("http://127.0.0.1:9222/good-tok".to_owned())
         );
+    }
+
+    #[test]
+    fn prefers_electron_node_and_bundled_playwright_cli_overrides() {
+        let dir = std::env::temp_dir().join(format!("mesh-bmcp-ovr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let node = dir.join("electron-bin");
+        let cli = dir.join("cli.js");
+        let cfg = dir.join("pw.json");
+        std::fs::write(&node, "").expect("node");
+        std::fs::write(&cli, "").expect("cli");
+        std::fs::write(&cfg, "{}").expect("cfg");
+
+        let cmd = build_playwright_command_with_overrides(
+            &OsString::new(),
+            &cfg,
+            Some(&node),
+            Some(&cli),
+        )
+        .expect("override cmd");
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), node.as_os_str());
+        let args: Vec<&std::ffi::OsStr> = std_cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                cli.as_os_str(),
+                std::ffi::OsStr::new("--config"),
+                cfg.as_os_str()
+            ]
+        );
+        let has_run_as_node = std_cmd
+            .get_envs()
+            .any(|(k, v)| k == "ELECTRON_RUN_AS_NODE" && v == Some(std::ffi::OsStr::new("1")));
+        assert!(has_run_as_node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,6 @@ import {
 } from "@testing-library/react";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import * as connection from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
@@ -20,8 +19,6 @@ import { FilesTab } from "../src/views/workspace/FilesTab";
 import { fileDiffKey, useGitTabState } from "../src/views/workspace/useGitTabState";
 import { acquirePage, cleanupIdlePage, releasePage } from "../src/views/workspace/usePdfNavigation";
 import { injectPreviewBridge } from "../src/views/workspace/usePreviewAssets";
-import { WebStage } from "../src/views/workspace/WebStage";
-import * as webViewport from "../src/views/workspace/webViewport";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testFile, testSession } from "./fixtures/domain";
 
@@ -203,78 +200,6 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
     expect(removeSpy).toHaveBeenCalledExactlyOnceWith("padding-top");
     expect(el.style.getPropertyValue("padding-top")).toBe("12px");
     expect(el.style.getPropertyValue("padding-bottom")).toBe("12px");
-  });
-
-  it("WebStage 移动端不设 tabIndex 且不弹软键盘，桌面端支持 Shift+Tab 逃逸不死循环", async () => {
-    vi.stubGlobal(
-      "Image",
-      class {
-        src = "";
-        decode() {
-          return Promise.resolve();
-        }
-      },
-    );
-    vi.spyOn(webViewport, "paintStageCanvas").mockImplementation((_c, _i, z) => z);
-    vi.spyOn(webViewport, "clearStageCanvas").mockImplementation(() => undefined);
-
-    // 1. 移动端（无硬件键盘）
-    const baseCaps = connection.capabilities();
-    const capSpy = vi.spyOn(connection, "capabilities").mockReturnValue({
-      ...baseCaps,
-      platform: "android",
-      hasHardwareKeyboard: false,
-    });
-    const mobileSink: { current: webViewport.StageFrameSink | null } = { current: null };
-    const mobileView = render(
-      <WebStage
-        stageRef={{ current: null }}
-        attachedTabRef={{ current: "t-mob" }}
-        frameSinkRef={mobileSink}
-      />,
-    );
-    await act(async () => {
-      mobileSink.current?.({ base64: "iVBORw0KGgo=", mime: "image/png", width: 400, height: 600 });
-    });
-    const mobileCanvas = mobileView.getByLabelText("浏览器实况");
-    const mobileIme = mobileView.baseElement.querySelector(
-      'input[aria-hidden="true"]',
-    ) as HTMLInputElement;
-    const mobileFocusSpy = vi.spyOn(mobileIme, "focus");
-    expect(mobileCanvas.getAttribute("tabindex")).toBeNull();
-    fireEvent.focus(mobileCanvas);
-    expect(mobileFocusSpy).not.toHaveBeenCalled();
-    mobileView.unmount();
-
-    // 2. 桌面端（有硬件键盘）：正向 Tab 转发焦点，反向 Shift+Tab（relatedTarget === ime）放行逃逸
-    capSpy.mockReturnValue({
-      ...baseCaps,
-      platform: "macos",
-      hasHardwareKeyboard: true,
-    });
-    const deskSink: { current: webViewport.StageFrameSink | null } = { current: null };
-    const deskView = render(
-      <WebStage
-        stageRef={{ current: null }}
-        attachedTabRef={{ current: "t-desk" }}
-        frameSinkRef={deskSink}
-      />,
-    );
-    await act(async () => {
-      deskSink.current?.({ base64: "iVBORw0KGgo=", mime: "image/png", width: 800, height: 600 });
-    });
-    const deskCanvas = deskView.getByLabelText("浏览器实况");
-    const deskIme = deskView.baseElement.querySelector(
-      'input[aria-hidden="true"]',
-    ) as HTMLInputElement;
-    const deskFocusSpy = vi.spyOn(deskIme, "focus");
-    expect(deskCanvas.getAttribute("tabindex")).toBe("0");
-
-    fireEvent.focus(deskCanvas, { relatedTarget: deskIme });
-    expect(deskFocusSpy).not.toHaveBeenCalled();
-
-    fireEvent.focus(deskCanvas, { relatedTarget: document.body });
-    expect(deskFocusSpy).toHaveBeenCalledWith({ preventScroll: true });
   });
 
   it("HTML 桥接脚本 auxclick 仅拦截中键（button === 1），放行右键（button === 2）", () => {

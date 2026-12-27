@@ -89,7 +89,7 @@ Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `ME
 │   └── updater/     # 更新镜像路由与 minisign 验签下载引擎
 ├── clients/
 │   ├── ui/          # 全端共享 React + TypeScript 界面
-│   ├── desktop/     # macOS Tauri 桌面端（内置 Hub 启动管理）
+│   ├── desktop/     # Electron macOS 桌面端 + 纯 Rust 核心（内置原生 Chromium 与本地 Hub）
 │   └── mobile/      # Android Tauri 移动端
 └── tests/           # 架构守卫脚本与端到端测试套件
 ```

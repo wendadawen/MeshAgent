@@ -31,7 +31,7 @@
   - `clients/desktop`、`clients/mobile`：仅依赖 `protocol`、`connector`、`updater`（严禁触碰 `transport` 或 `server` 内部实现）。
 - **前端 `clients/ui` 分层单向解耦**：
   - `protocol`（经 `protocol/index.ts` 统一导出 `generated/`）→ `lib`（零状态纯工具）→ `bridge/interface.ts` → `state`（内部无环）→ `components`（纯展示，禁引 `state`/`bridge`/`views`）/ `views`（禁运行时直引 `bridge` 或底层 `invoke`）。
-  - 除 `bridge/` 外严禁直接引用 Tauri、原生 WebSocket 或原生全局钩子。
+  - 除 `bridge/` 外严禁直接引用 Electron/Tauri、原生 WebSocket 或原生全局钩子。
   - 样式仅允许 `styles/reset.css`、`styles/tokens.css` 与局部 `.module.css`，禁止硬编码颜色、字号 px 与内联样式，`:hover` 与自定义滚动条必须包在 `@media (hover: hover)` 内。
 
 ## 3. 验证流程

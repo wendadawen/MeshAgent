@@ -38,7 +38,6 @@ struct HubSlot {
 pub struct HubPool {
     dialer: Arc<dyn Dialer>,
     events_tx: EventBus,
-    pub(crate) frames: Arc<crate::frames::FrameSlots>,
     hubs: StdMutex<HashMap<String, HubSlot>>,
     /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
     cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
@@ -69,7 +68,6 @@ impl HubPool {
         Self {
             dialer,
             events_tx: EventBus::new(EVENTS_BROADCAST_CAP),
-            frames: Arc::default(),
             hubs: StdMutex::new(HashMap::new()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::new())),
@@ -245,7 +243,6 @@ impl HubPool {
             config: config.clone(),
             dialer: Arc::clone(&self.dialer),
             events_tx: self.events_tx.clone(),
-            frames: Arc::clone(&self.frames),
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
             hub_names: Arc::clone(&self.hub_names),
@@ -393,7 +390,7 @@ impl HubPool {
         }
     }
 
-    /// 订阅全部 Hub 的可靠事件和连接状态；高频网页画面仅由桥接转发器消费。
+    /// 订阅全部 Hub 的可靠事件和连接状态。
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events_tx.subscribe_public()
     }
@@ -475,7 +472,6 @@ impl Drop for ConnectGuard<'_> {
             hubs.remove(self.hub_id);
         }
         drop(hubs);
-        self.pool.frames.disconnect(self.hub_id);
         if self.had_existing {
             self.pool.events_tx.send(
                 self.conn_gen,
@@ -508,7 +504,6 @@ impl StopSlotGuard<'_> {
         if let Some(join) = self.join.take() {
             join.abort();
         }
-        self.pool.frames.disconnect(self.hub_id);
         if self.clear_cursor {
             lock(&self.pool.cursors).remove(self.hub_id);
             lock(&self.pool.hub_names).remove(self.hub_id);

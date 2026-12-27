@@ -21,7 +21,7 @@ import {
 } from "../src/state/updater";
 import { runWithConcurrency } from "../src/lib/concurrency";
 import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
-import { normalizeWebUrl } from "../src/views/workspace/webViewport";
+import { normalizeDesktopBrowserUrl } from "../src/state/desktopBrowser";
 import { createTestBridge } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
 
@@ -60,15 +60,17 @@ describe("第 4 轮前端守卫", () => {
   });
 
   it("网页地址只放行 http(s)，回环补 http://", () => {
-    expect(normalizeWebUrl("javascript:alert(1)")).toBeNull();
-    expect(normalizeWebUrl("data:text/html,hi")).toBeNull();
-    expect(normalizeWebUrl("file:///etc/passwd")).toBeNull();
-    expect(normalizeWebUrl("chrome://settings")).toBeNull();
-    expect(normalizeWebUrl("localhost:3000")).toBe("http://localhost:3000");
-    expect(normalizeWebUrl("localhost:5173")).toBe("http://localhost:5173");
-    expect(normalizeWebUrl("127.0.0.1:8080")).toBe("http://127.0.0.1:8080");
-    expect(normalizeWebUrl("example.com:8080/docs")).toBe("https://example.com:8080/docs");
-    expect(normalizeWebUrl("https://example.com/a")).toBe("https://example.com/a");
+    expect(normalizeDesktopBrowserUrl("javascript:alert(1)")).toBeNull();
+    expect(normalizeDesktopBrowserUrl("data:text/html,hi")).toBeNull();
+    expect(normalizeDesktopBrowserUrl("file:///etc/passwd")).toBeNull();
+    expect(normalizeDesktopBrowserUrl("chrome://settings")).toBeNull();
+    expect(normalizeDesktopBrowserUrl("localhost:3000")).toBe("http://localhost:3000/");
+    expect(normalizeDesktopBrowserUrl("localhost:5173")).toBe("http://localhost:5173/");
+    expect(normalizeDesktopBrowserUrl("127.0.0.1:8080")).toBe("http://127.0.0.1:8080/");
+    expect(normalizeDesktopBrowserUrl("example.com:8080/docs")).toBe(
+      "https://example.com:8080/docs",
+    );
+    expect(normalizeDesktopBrowserUrl("https://example.com/a")).toBe("https://example.com/a");
   });
 
   it("同机地址忽略大小写，并覆盖 127 网段与无端口回环", () => {

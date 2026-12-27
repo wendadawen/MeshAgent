@@ -50,6 +50,7 @@ function walkFiles(dir, predicate, out = []) {
       entry.name === "node_modules" ||
       entry.name === "target" ||
       entry.name === "dist" ||
+      entry.name === "dist-electron" ||
       entry.name === ".git" ||
       (entry.name === "gen" && dir.endsWith("src-tauri"))
     ) {
@@ -82,7 +83,7 @@ function checkCargoAndConfigs() {
       "mesh-transport",
       "mesh-providers",
     ],
-    "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
+    "clients/desktop/core/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
     "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-updater"],
     "tests/e2e/Cargo.toml": [
       "mesh-connector",
@@ -147,7 +148,6 @@ function checkCargoAndConfigs() {
   }
 
   for (const file of [
-    "clients/desktop/src-tauri/tauri.conf.json",
     "clients/mobile/src-tauri/tauri.conf.json",
     "clients/package.json",
     "clients/desktop/package.json",
@@ -160,19 +160,20 @@ function checkCargoAndConfigs() {
     }
   }
 
-  const desktopTauri = JSON.parse(
-    fs.readFileSync(path.join(ROOT, "clients/desktop/src-tauri/tauri.conf.json"), "utf8"),
+  const desktopMain = fs.readFileSync(
+    path.join(ROOT, "clients/desktop/electron/main.ts"),
+    "utf8",
   );
   const mobileTauri = JSON.parse(
     fs.readFileSync(path.join(ROOT, "clients/mobile/src-tauri/tauri.conf.json"), "utf8"),
   );
-  if (desktopTauri.app?.security?.csp !== mobileTauri.app?.security?.csp) {
-    fail("config-sync", "桌面端与移动端 tauri.conf.json 的 app.security.csp 不一致");
+  if (!desktopMain.includes("frame-ancestors 'none'") || !mobileTauri.app?.security?.csp) {
+    fail("config-sync", "桌面端 Electron 与移动端必须均声明严格 CSP 策略");
   }
   const updaterLib = fs.readFileSync(path.join(ROOT, "crates/updater/src/lib.rs"), "utf8");
   const embeddedKey = updaterLib.match(/EMBEDDED_PUBKEY:\s*&str\s*=\s*"([^"]+)"/)?.[1];
-  if (!embeddedKey || embeddedKey !== desktopTauri.plugins?.updater?.pubkey) {
-    fail("config-sync", "crates/updater EMBEDDED_PUBKEY 与桌面端 tauri.conf.json 更新公钥不一致");
+  if (!embeddedKey) {
+    fail("config-sync", "crates/updater 缺少 EMBEDDED_PUBKEY 公钥声明");
   }
 
   if (msrv) {
@@ -274,19 +275,14 @@ export function extractTauriRegisteredCommands(rustSource) {
   return new Set(m ? [...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]) : []);
 }
 
-function checkTauriCommandContract() {
-  const ts = loadTypeScript(ROOT);
-  const sf = parseTs(
-    ts,
-    "tauri.ts",
-    fs.readFileSync(path.join(ROOT, "clients/ui/src/bridge/tauri.ts"), "utf8"),
-  );
-  const invoked = new Set();
+function collectInvokedMeshCommands(ts, fileRel, calleeNames) {
+  const sf = parseTs(ts, path.basename(fileRel), fs.readFileSync(path.join(ROOT, fileRel), "utf8"));
+  const out = new Set();
   const visit = (node) => {
     const first =
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      node.expression.text === "invoke"
+      calleeNames.has(node.expression.text)
         ? node.arguments[0]
         : null;
     if (
@@ -294,27 +290,49 @@ function checkTauriCommandContract() {
       (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) &&
       /^mesh_[a-z0-9_]+$/.test(first.text)
     ) {
-      invoked.add(first.text);
+      out.add(first.text);
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
+  return out;
+}
 
-  for (const [label, file, excluded] of [
-    ["desktop", "clients/desktop/src-tauri/src/lib.rs", MOBILE_ONLY_CMDS],
-    ["mobile", "clients/mobile/src-tauri/src/lib.rs", DESKTOP_ONLY_CMDS],
-  ]) {
-    const cmds = extractTauriRegisteredCommands(fs.readFileSync(path.join(ROOT, file), "utf8"));
-    for (const cmd of invoked) {
-      if (!excluded.has(cmd) && !cmds.has(cmd))
-        fail("tauri-cmd-sync", `clients/${label} 缺少命令 ${cmd}`);
-    }
-    for (const cmd of cmds) {
-      if (excluded.has(cmd))
-        fail("tauri-cmd-sync", `clients/${label} 禁止注册另一端专属命令 ${cmd}`);
-      else if (!invoked.has(cmd))
-        fail("tauri-cmd-sync", `clients/${label} 注册了未调用的死命令 ${cmd}`);
-    }
+function checkTauriCommandContract() {
+  const ts = loadTypeScript(ROOT);
+  const invoked = collectInvokedMeshCommands(ts, "clients/ui/src/bridge/tauri.ts", new Set(["invoke"]));
+  const mobileCmds = extractTauriRegisteredCommands(
+    fs.readFileSync(path.join(ROOT, "clients/mobile/src-tauri/src/lib.rs"), "utf8"),
+  );
+  for (const cmd of invoked) {
+    if (!DESKTOP_ONLY_CMDS.has(cmd) && !mobileCmds.has(cmd))
+      fail("tauri-cmd-sync", `clients/mobile 缺少命令 ${cmd}`);
+  }
+  for (const cmd of mobileCmds) {
+    if (DESKTOP_ONLY_CMDS.has(cmd))
+      fail("tauri-cmd-sync", `clients/mobile 禁止注册另一端专属命令 ${cmd}`);
+    else if (!invoked.has(cmd))
+      fail("tauri-cmd-sync", `clients/mobile 注册了未调用的死命令 ${cmd}`);
+  }
+
+  // 校验桌面端 Electron 桥（electron.ts）与纯 Rust 核心（rpc.rs）命令契约一致。
+  const electronInvoked = collectInvokedMeshCommands(
+    ts,
+    "clients/ui/src/bridge/electron.ts",
+    new Set(["call", "callLocal"]),
+  );
+  const coreRpcSrc = stripRustComments(
+    fs.readFileSync(path.join(ROOT, "clients/desktop/core/src/rpc.rs"), "utf8"),
+  );
+  const coreCmds = new Set(
+    [...coreRpcSrc.matchAll(/"(mesh_[a-z0-9_]+)"\s*=>/g)].map((m) => m[1]),
+  );
+  for (const cmd of electronInvoked) {
+    if (!coreCmds.has(cmd)) fail("desktop-rpc-sync", `clients/desktop/core/src/rpc.rs 缺少命令 ${cmd}`);
+  }
+  for (const cmd of coreCmds) {
+    if (MOBILE_ONLY_CMDS.has(cmd))
+      fail("desktop-rpc-sync", `clients/desktop/core/src/rpc.rs 禁止注册移动端专属命令 ${cmd}`);
   }
 }
 
@@ -453,7 +471,7 @@ function checkFileSizes() {
 function checkRustLintBypasses() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
-    ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri"), (f) => f.endsWith(".rs")),
+    ...walkFiles(path.join(ROOT, "clients/desktop/core"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
     path.join(ROOT, "clients/tauri_shared.rs"),
   ].filter((f) => fs.existsSync(f));
@@ -512,7 +530,7 @@ function checkTestHygiene() {
     ...e2eFiles,
     ...walkFiles(ROOT, (f) => f.endsWith("_smoke.rs")),
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
-    ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri"), (f) => f.endsWith(".rs")),
+    ...walkFiles(path.join(ROOT, "clients/desktop/core"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
   ]);
   const sharedTauri = path.join(ROOT, "clients/tauri_shared.rs");

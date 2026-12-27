@@ -12,7 +12,7 @@ use crate::model::{
     ProviderKind,
 };
 use crate::reply::Reply;
-use crate::workspace::{GitDiffScope, WebCdpInputEvent, WebCdpNavAction};
+use crate::workspace::GitDiffScope;
 
 /// 拒绝单元指令附带未知字段，避免非法参数被静默忽略。
 fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
@@ -356,96 +356,12 @@ pub enum Command {
     BgTaskStop { session_id: String, task_id: String },
     /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
-    /// 查询 Hub 宿主机托管浏览器当前状态与全部存活页面（只读，绝不自动启动浏览器）。
-    #[serde(deserialize_with = "reject_extra_fields")]
-    WebBrowserStatus,
-    /// 优雅关闭 Hub 宿主机托管浏览器并释放全部网页标签与后台内存（登录态落盘保留）。
-    WebBrowserClose { session_id: String },
-    /// 确保 Hub 宿主机托管浏览器已就绪并返回当前全部存活页面（按需拉起，共享登录态）。
-    WebBrowserEnsure { session_id: String },
-    /// 列出 Hub 本机 CDP 调试端口上当前全部存活的浏览器标签页。
-    WebCdpTargets { port: u16, session_id: String },
-    /// 在 Hub 宿主机浏览器中新建标签页（网址为空则打开空白页）。
-    WebCdpNewTab {
+    /// 桌面端向同机 Hub 注册或注销其内置 Chromium 的回环 CDP 代理端口与一次性令牌（`port = 0` 表示注销）。
+    RegisterDesktopBrowser {
         port: u16,
-        url: Option<String>,
-        session_id: String,
-    },
-    /// 关闭 Hub 宿主机浏览器中的指定标签页（最后一个页面关闭后自动退出浏览器）。
-    WebCdpCloseTab {
-        port: u16,
-        target_id: String,
-        session_id: String,
-    },
-    /// 附着指定 CDP 页面并开启按需 screencast 推流（支持动态视口与高分屏缩放）。
-    WebCdpAttach {
-        session_id: String,
-        tab_id: String,
-        ws_url: String,
-        max_width: u32,
-        max_height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
-        device_scale_factor: Option<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        mobile: Option<bool>,
-    },
-    /// 动态调整已附着 CDP 页面的视口尺寸、缩放比与移动端模式（零重连即时重排）。
-    WebCdpResize {
-        tab_id: String,
-        width: u32,
-        height: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        device_scale_factor: Option<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        mobile: Option<bool>,
-    },
-    /// 断开指定网页标签的 CDP 推流。
-    WebCdpDetach { tab_id: String },
-    /// 向已附着的 CDP 页面派发键鼠输入事件（人与 Agent 无锁同屏操作）。
-    WebCdpInput {
-        tab_id: String,
-        input: WebCdpInputEvent,
-    },
-    /// 控制已附着的 CDP 页面导航（跳转或刷新）。
-    WebCdpNavigate {
-        tab_id: String,
-        action: WebCdpNavAction,
-    },
-    /// 提取已附着 CDP 页面的当前选中文本（用于快捷键复制与剪切）。
-    WebCdpExtractSelection { tab_id: String },
-    /// 确认已解码一帧实况画面，用于服务端按 RTT 动态调节在途帧窗。
-    WebCdpFrameAck {
-        tab_id: String,
-        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
-        #[cfg_attr(test, ts(type = "number"))]
-        frame_id: u64,
-    },
-    /// 响应无头 Chrome 拦截到的 `alert` / `confirm` / `prompt` / `beforeunload` 弹窗。
-    WebCdpHandleDialog {
-        tab_id: String,
-        accept: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        prompt_text: Option<String>,
-    },
-    /// 将客户端在 `<select>` 代理浮层中选中的选项索引回填至无头页面并触发 `input`/`change`。
-    WebCdpSelectOption {
-        tab_id: String,
-        selector_id: String,
-        indices: Vec<u32>,
-    },
-    /// 向无头 Chrome 拦截的文件选择器回填工作区内受控文件路径。
-    WebCdpSetFileInput {
-        tab_id: String,
-        session_id: String,
-        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
-        #[cfg_attr(test, ts(type = "number"))]
-        backend_node_id: u64,
-        paths: Vec<String>,
+        token: Option<String>,
     },
 }
 
