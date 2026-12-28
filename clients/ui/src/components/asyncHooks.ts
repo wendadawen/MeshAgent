@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -246,6 +247,31 @@ export function observeElementResize(
     if (timer) window.clearTimeout(timer);
     observer.disconnect();
   };
+}
+
+/** 实时监听容器元素宽度（px），供工作台双栏与宽屏对照 Diff 共用。 */
+export function useElementWidth(ref: RefObject<HTMLElement | null>): number {
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const sync = () => {
+      const rectW = el.getBoundingClientRect().width;
+      const next = Math.round(rectW > 0 ? rectW : el.clientWidth);
+      setWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+    };
+    sync();
+    return observeElementResize(el, (entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (typeof w === "number" && Number.isFinite(w) && w > 0) {
+        const next = Math.round(w);
+        setWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+      } else {
+        sync();
+      }
+    });
+  }, [ref]);
+  return width;
 }
 
 type DocumentTheme = "light" | "dark";

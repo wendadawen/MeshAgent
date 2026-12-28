@@ -286,4 +286,41 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       restoreWidth();
     }
   });
+
+  it("切走会话再切回时宽屏工作台按已保存激活标签自动恢复文件正文，不残留空白引导页", async () => {
+    const restoreWidth = mockContainerWidth(960);
+    try {
+      const otherSession: Session = { ...session, id: "s-other", title: "另一个会话" };
+      vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+        path: "",
+        entries: [makeEntry("hw/tree_hub.sv")],
+      });
+      const readSpy = vi
+        .spyOn(workspace, "readWorkspaceFile")
+        .mockResolvedValue(makeFile("hw/tree_hub.sv", "module tree_hub; endmodule\n"));
+
+      const view = render(<FilesTab session={session} />);
+      fireEvent.click(await view.findByText("tree_hub.sv"));
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "module tree_hub",
+        ),
+      );
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      // 切换到其他会话再切回原会话：FilesPane 卸载重挂，仍应自动重读 tree_hub.sv 而非落回空白引导态
+      view.rerender(<FilesTab session={otherSession} />);
+      view.rerender(<FilesTab session={session} />);
+
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "module tree_hub",
+        ),
+      );
+      expect(view.queryByText(/从左侧选择文件/)).toBeNull();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      restoreWidth();
+    }
+  });
 });

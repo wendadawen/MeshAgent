@@ -32,6 +32,10 @@
   border-bottom: none;
 }
 
+.treeActions {
+  display: contents;
+}
+
 .list {
   padding: 2px 10px 16px;
 }
@@ -43,6 +47,41 @@
   box-shadow:
     var(--shadow-card),
     0 0 0 1px var(--color-line);
+}
+
+/* 宽屏双栏工作台：目录树去卡片套娃、搜索框独行通栏、隐藏低频文件大小，把宽度全部还给文件名。 */
+:global([data-split-workbench="true"]) .treeHeader {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 8px 6px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+:global([data-split-workbench="true"]) .treeActions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+:global([data-split-workbench="true"]) .list {
+  padding: 4px 6px 14px;
+}
+
+:global([data-split-workbench="true"]) .treeCard {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+:global([data-split-workbench="true"]) .size {
+  display: none;
+}
+
+:global([data-split-workbench="true"]) .previewHead {
+  min-height: 36px;
+  padding: 3px 8px;
 }
 
 .rowWrap {
@@ -112,12 +151,14 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 24px;
+  width: 0;
   height: 24px;
-  margin-right: 2px;
+  margin-right: 0;
+  overflow: hidden;
   border-radius: var(--radius-sm);
   color: var(--color-text-3);
   opacity: 0;
+  pointer-events: none;
   transition:
     opacity 0.12s var(--ease),
     background 0.12s var(--ease),
@@ -125,7 +166,10 @@
 }
 
 .refBtn:focus-visible {
+  width: 24px;
+  margin-right: 2px;
   opacity: 1;
+  pointer-events: auto;
   outline: 2px solid var(--color-accent-ring);
 }
 
@@ -139,7 +183,10 @@
     position: relative;
     width: 28px;
     height: 28px;
+    margin-right: 2px;
+    overflow: visible;
     opacity: 0.72;
+    pointer-events: auto;
   }
 
   .refBtn::before {
@@ -507,7 +554,10 @@
   }
 
   .rowWrap:hover .refBtn {
+    width: 24px;
+    margin-right: 2px;
     opacity: 1;
+    pointer-events: auto;
   }
 
   .refBtn:hover {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { observeElementResize } from "../../components/asyncHooks";
+import { useElementWidth } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import {
   closeAllCodeTabs,
@@ -86,7 +86,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const openTabs = readerScope?.tabs ?? EMPTY_TABS;
   const filesTreePinned = usePrefs((s) => s.filesTreePinned);
 
-  const [containerWidth, setContainerWidth] = useState(0);
+  const containerWidth = useElementWidth(rootRef);
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
   const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
   const historyRef = useRef<PreviewHistoryItem[]>([]);
@@ -95,24 +95,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
   const pendingReviewIdxRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const syncWidth = () => {
-      const next = el.getBoundingClientRect().width;
-      setContainerWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
-    };
-    syncWidth();
-    return observeElementResize(el, (entries) => {
-      const width = entries[0]?.contentRect.width;
-      if (typeof width === "number" && Number.isFinite(width)) {
-        setContainerWidth((prev) => (Math.abs(prev - width) >= 1 ? width : prev));
-      } else {
-        syncWidth();
-      }
-    });
-  }, []);
+  const autoRestoredRef = useRef<string | null>(null);
 
   const splitWorkbench = containerWidth >= SPLIT_WORKBENCH_MIN_WIDTH;
   const splitWorkbenchRef = useRef(splitWorkbench);
@@ -262,7 +245,9 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   const handleCloseTab = useCallback(
     (path: string) => {
-      const wasCurrent = previewRef.current?.file.path === path;
+      const curPath =
+        previewRef.current?.file.path ?? useCodeReader.getState().scopes[scopeKey]?.activePath;
+      const wasCurrent = curPath === path;
       closeCodeTab(scopeKey, path);
       if (!wasCurrent) return;
       const nextActive = useCodeReader.getState().scopes[scopeKey]?.activePath ?? null;
@@ -293,6 +278,29 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     setLoadingFile(false);
     setPreview(null);
   }, [scopeKey, guard]);
+
+  const hasPendingOpenRequest = fileOpenRequest?.sessionId === session.id;
+  // 切换会话回切或从其他标签切回时，宽屏工作台按已保存的激活标签自动恢复文件内容，避免只剩激活标签栏与空白编辑器。
+  useEffect(() => {
+    if (!activeTabPath) {
+      autoRestoredRef.current = null;
+      return;
+    }
+    if (!active || !connected || !splitWorkbench || preview || loadingFile || hasPendingOpenRequest)
+      return;
+    if (autoRestoredRef.current === activeTabPath) return;
+    autoRestoredRef.current = activeTabPath;
+    void openFile(activeTabPath, { keepHistory: true });
+  }, [
+    active,
+    connected,
+    splitWorkbench,
+    preview,
+    loadingFile,
+    hasPendingOpenRequest,
+    activeTabPath,
+    openFile,
+  ]);
 
   useEffect(() => {
     if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
@@ -420,38 +428,40 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               clearLabel="清空搜索"
               onChange={fs.setQuery}
             />
-            {session.cwd ? (
+            <div className={styles.treeActions}>
+              {session.cwd ? (
+                <IconButton
+                  active={fs.dirtyOnly}
+                  aria-pressed={fs.dirtyOnly}
+                  title={fs.dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
+                  onClick={fs.toggleDirtyOnly}
+                >
+                  <Icon name="branch" size={14} />
+                </IconButton>
+              ) : null}
               <IconButton
-                active={fs.dirtyOnly}
-                aria-pressed={fs.dirtyOnly}
-                title={fs.dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
-                onClick={fs.toggleDirtyOnly}
+                active={fs.showHidden}
+                aria-pressed={fs.showHidden}
+                title={fs.showHidden ? "隐藏点文件" : "显示隐藏文件"}
+                onClick={() => fs.setShowHidden((v) => !v)}
               >
-                <Icon name="branch" size={14} />
+                <Icon name={fs.showHidden ? "eye" : "eyeOff"} size={14} />
               </IconButton>
-            ) : null}
-            <IconButton
-              active={fs.showHidden}
-              aria-pressed={fs.showHidden}
-              title={fs.showHidden ? "隐藏点文件" : "显示隐藏文件"}
-              onClick={() => fs.setShowHidden((v) => !v)}
-            >
-              <Icon name={fs.showHidden ? "eye" : "eyeOff"} size={14} />
-            </IconButton>
-            {fs.hasExpanded && !fs.matches ? (
-              <IconButton title="折叠全部目录" onClick={fs.collapseAllDirs}>
-                <Icon name="collapseAll" size={14} />
+              {fs.hasExpanded && !fs.matches ? (
+                <IconButton title="折叠全部目录" onClick={fs.collapseAllDirs}>
+                  <Icon name="collapseAll" size={14} />
+                </IconButton>
+              ) : null}
+              {showTree ? <EditorOpenMenu sessionId={session.id} /> : null}
+              <IconButton title="刷新目录" onClick={fs.refreshOpenDirs}>
+                <Icon name="refresh" size={14} />
               </IconButton>
-            ) : null}
-            {showTree ? <EditorOpenMenu sessionId={session.id} /> : null}
-            <IconButton title="刷新目录" onClick={fs.refreshOpenDirs}>
-              <Icon name="refresh" size={14} />
-            </IconButton>
+            </div>
           </div>
 
           <div ref={listScrollRef} className={`${chrome.paneList} ${styles.list}`}>
             <div className={styles.treeCard}>
-              {loadingFile && !preview ? (
+              {!splitWorkbench && loadingFile && !preview ? (
                 <div className={chrome.paneEmpty}>正在读取文件…</div>
               ) : null}
               {fs.searching ? (
@@ -550,26 +560,30 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               }
             />
           ) : splitWorkbench ? (
-            <div className={workbenchStyles.emptyEditor}>
-              <span className={workbenchStyles.emptyIcon}>
-                <Icon name="file" size={22} />
-              </span>
-              <p className={workbenchStyles.emptyText}>
-                <span>从左侧选择文件，或按</span>
-                <kbd className={workbenchStyles.kbd}>⌘P</kbd>
-                <span>快速打开文件</span>
-              </p>
-              {!filesTreePinned ? (
-                <button
-                  type="button"
-                  className={workbenchStyles.emptyActionBtn}
-                  onClick={toggleTreePinned}
-                >
-                  <Icon name="sidebar" size={14} />
-                  <span>展开目录树</span>
-                </button>
-              ) : null}
-            </div>
+            loadingFile ? (
+              <div className={chrome.paneEmpty}>正在读取文件…</div>
+            ) : (
+              <div className={workbenchStyles.emptyEditor}>
+                <span className={workbenchStyles.emptyIcon}>
+                  <Icon name="file" size={22} />
+                </span>
+                <p className={workbenchStyles.emptyText}>
+                  <span>从左侧选择文件，或按</span>
+                  <kbd className={workbenchStyles.kbd}>⌘P</kbd>
+                  <span>快速打开文件</span>
+                </p>
+                {!filesTreePinned ? (
+                  <button
+                    type="button"
+                    className={workbenchStyles.emptyActionBtn}
+                    onClick={toggleTreePinned}
+                  >
+                    <Icon name="sidebar" size={14} />
+                    <span>展开目录树</span>
+                  </button>
+                ) : null}
+              </div>
+            )
           ) : null}
         </div>
       </div>
