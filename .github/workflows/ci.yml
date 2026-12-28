@@ -35,6 +35,7 @@ jobs:
           node --test tests/arch/*.test.mjs
           node tests/arch/check.mjs
           node --test clients/mobile/scripts/*.test.mjs
+          node --test clients/desktop/scripts/*.test.mjs
           npm --prefix clients/desktop run check
           make test-ui
           npm --prefix clients/ui run bundle

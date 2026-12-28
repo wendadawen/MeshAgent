@@ -27,7 +27,7 @@ RELEASE_CARGO_FLAGS ?= --locked
 # 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
 UI_BUILD_SCRIPT ?= build
 
-.PHONY: help install dev build release release-mac-upload fmt test test-ui clean
+.PHONY: help install dev build release release-mac-upload setup-mac-cert fmt test test-ui clean
 
 help:
 	@echo ""
@@ -38,6 +38,7 @@ help:
 	@echo "  make build              本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release            正式发版打包 macOS 安装包与自动更新签名"
 	@echo "  make release-mac-upload 本机打包 Mac 安装包上传草稿，并触发云端 Linux 补签发布"
+	@echo "  make setup-mac-cert     在本机钥匙串创建固定代码签名证书（使升级后权限与白名单保持稳定）"
 	@echo "  make fmt                格式化全部后端与前端代码"
 	@echo "  make test-ui            前端格式、类型与行为测试（开发自检）"
 	@echo "  make test               完整验收（提交前必跑）"
@@ -55,7 +56,6 @@ dev:
 REQUIRE_DARWIN = @test "$(UNAME_S)" = "Darwin" || { echo "错误：make $@ 仅支持 macOS（当前系统：$(UNAME_S)）；Linux 可用 cargo build --release -p mesh-server 或 -p mesh-wss-relay" >&2; exit 1; }
 
 ifeq ($(UNAME_S),Darwin)
-build release: export APPLE_SIGNING_IDENTITY ?= -
 # 与 Tauri 默认 macOS 最低系统版本保持一致，避免 sidecar 与桌面壳因部署目标不同把 ring 等底层依赖重复编译两遍
 build release: export MACOSX_DEPLOYMENT_TARGET ?= 10.13
 release: export CI ?= true
@@ -106,6 +106,11 @@ release-mac-upload: release
 		fi
 	@echo "已上传本机 Mac 发版包至 v$(VERSION)，云端补签流程已接管"
 
+# 在本机 macOS 登录钥匙串中创建并信任固定代码签名证书（仅信任 codeSign 策略）
+setup-mac-cert:
+	$(REQUIRE_DARWIN)
+	node clients/desktop/scripts/setup-mac-cert.mjs
+
 fmt:
 	cargo fmt --all
 	npm --prefix clients/ui run fmt
@@ -121,6 +126,7 @@ test:
 	node --test tests/arch/*.test.mjs
 	node tests/arch/check.mjs
 	node --test clients/mobile/scripts/*.test.mjs
+	node --test clients/desktop/scripts/*.test.mjs
 	cargo fmt --all -- --check
 	npm --prefix clients/ui run fmt:check
 	@mkdir -p clients/ui/dist

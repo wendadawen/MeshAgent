@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { resolveSigningIdentity, signMacApp } from "./sign-mac.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(__dirname, "..");
@@ -139,10 +140,9 @@ function main() {
   fs.rmSync(finalApp, { recursive: true, force: true });
   fs.renameSync(builtApp, finalApp);
 
-  // 3. Ad-hoc（或指定证书）深度签名，确保 codesign --verify --deep --strict 通过
-  const signIdentity = process.env.APPLE_SIGNING_IDENTITY || "-";
-  run("codesign", ["--force", "--deep", "--sign", signIdentity, finalApp]);
-  run("codesign", ["--verify", "--deep", "--strict", finalApp]);
+  // 3. 自动选择固定代码签名证书（Developer ID -> MeshAgent Local Signing -> ad-hoc）并由内向外完整签名与校验
+  const signSelection = resolveSigningIdentity();
+  signMacApp(finalApp, signSelection);
 
   if (IS_RELEASE) {
     // 4. 生成 OTA 更新归档 MeshAgent.app.tar.gz 与 minisign 签名
