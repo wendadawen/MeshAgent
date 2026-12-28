@@ -1,6 +1,8 @@
 //! 本机 VS Code 打开工作区或本机文件：仅接受已配对同机 Hub 的会话，支持项目目录、项目内相对路径与已存在的本机外部绝对/`~/`路径。
 
-use std::ffi::{OsStr, OsString};
+#[cfg(any(target_os = "macos", test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use mesh_connector::ConnectionState;
@@ -11,7 +13,7 @@ use crate::commands::{DesktopState, canonicalize_within};
 
 const VSCODE_NAME: &str = "Visual Studio Code";
 const VSCODE_CLI: &str = "code";
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MACOS_VSCODE_CLI_REL: &str =
     "Applications/Visual Studio Code.app/Contents/Resources/app/bin/code";
 #[cfg(any(windows, test))]
