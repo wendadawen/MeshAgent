@@ -1,9 +1,17 @@
-// 右侧工作区（每个会话独立）：文件、Git、任务、协作与桌面端原生 Chromium 网页标签。
+// 右侧工作区（每个会话独立）：文件、Git、任务、协作，以及直接融进顶栏的桌面端原生 Chromium 网页标签。
 
-import { memo, useRef } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { capabilities } from "../../state/connection";
+import {
+  activateDesktopBrowserTab,
+  closeDesktopBrowserTab,
+  createDesktopBrowserTab,
+  selectSessionBrowserTabs,
+  setDesktopBrowserSession,
+  useDesktopBrowser,
+} from "../../state/desktopBrowser";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -15,13 +23,26 @@ import {
   togglePanel,
   togglePanelMaximized,
 } from "../../state/ui";
-import { useEffect } from "react";
 import { CollaborationTab } from "../chat/Collaboration";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
 import { TasksTab } from "./TasksTab";
 import { WebTab } from "./WebTab";
 import styles from "./Workspace.module.css";
+
+function formatWebTabTitle(title: string, url: string): string {
+  const cleanTitle = title.trim();
+  if (cleanTitle && cleanTitle !== "about:blank") return cleanTitle;
+  const cleanUrl = url.trim();
+  if (cleanUrl && cleanUrl !== "about:blank") {
+    try {
+      return new URL(cleanUrl).host || cleanUrl;
+    } catch {
+      return cleanUrl;
+    }
+  }
+  return "新标签页";
+}
 
 export function Workspace(props: { narrow: boolean }) {
   const session = useActiveSession();
@@ -67,6 +88,22 @@ const Panel = memo(
     const caps = capabilities();
     const canNativeBrowser = caps.canNativeBrowser;
     const maxShortcut = caps.platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
+    const browserOwnerId = session.parent_id ?? session.id;
+    const allBrowserTabs = useDesktopBrowser((s) => s.tabs);
+    const browserActiveId = useDesktopBrowser((s) => s.activeId);
+    const browserActiveBySession = useDesktopBrowser((s) => s.activeBySession);
+    const { tabs: webTabs, activeTab: activeWebTab } = useMemo(
+      () =>
+        canNativeBrowser
+          ? selectSessionBrowserTabs(
+              allBrowserTabs,
+              browserActiveId,
+              browserActiveBySession,
+              browserOwnerId,
+            )
+          : { tabs: [], activeTab: null },
+      [canNativeBrowser, allBrowserTabs, browserActiveId, browserActiveBySession, browserOwnerId],
+    );
 
     const scopeKey = `${hubId ?? ""}\0${session.id}`;
     const visitedScopeRef = useRef<string>(scopeKey);
@@ -81,7 +118,7 @@ const Panel = memo(
       ...(session.cwd ? [["git", "Git"] as [PanelTab, string]] : []),
       ["tasks", "任务"],
       ...(!session.parent_id && childCount > 0 ? [["collab", "协作"] as [PanelTab, string]] : []),
-      ...(canNativeBrowser ? [["web", "网页"] as [PanelTab, string]] : []),
+      ...(canNativeBrowser && webTabs.length === 0 ? [["web", "网页"] as [PanelTab, string]] : []),
     ];
     const tab: PanelTab =
       (panel.tab === "git" && !session.cwd) ||
@@ -91,6 +128,12 @@ const Panel = memo(
         : panel.tab;
     visitedRef.current.add(tab);
     const visited = visitedRef.current;
+
+    const handleOpenNewWebTab = () => {
+      setDesktopBrowserSession(browserOwnerId);
+      selectTab(session.id, "web");
+      void createDesktopBrowserTab(undefined, browserOwnerId);
+    };
 
     return (
       <div className={styles.panel}>
@@ -119,6 +162,61 @@ const Panel = memo(
                 </button>
               ))}
             </div>
+            {canNativeBrowser && webTabs.length > 0 ? (
+              <>
+                <span className={styles.tabSep} aria-hidden="true" />
+                <div className={styles.webTabs} role="tablist" aria-label="网页标签页">
+                  {webTabs.map((t) => {
+                    const isSelected = tab === "web" && activeWebTab?.id === t.id;
+                    const title = formatWebTabTitle(t.title, t.url);
+                    return (
+                      <div
+                        key={t.id}
+                        className={
+                          isSelected ? `${styles.webTab} ${styles.webTabOn}` : styles.webTab
+                        }
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          className={styles.webTabBtn}
+                          title={title}
+                          onClick={() => {
+                            setDesktopBrowserSession(browserOwnerId);
+                            selectTab(session.id, "web");
+                            void activateDesktopBrowserTab(t.id);
+                          }}
+                        >
+                          <Icon
+                            name={t.loading ? "spin" : "globe"}
+                            size={12}
+                            className={t.loading ? styles.webTabSpin : styles.webTabIco}
+                          />
+                          <span className={styles.webTabTitle}>{title}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.webTabClose}
+                          aria-label={`关闭 ${title}`}
+                          onClick={() => void closeDesktopBrowserTab(t.id)}
+                        >
+                          <Icon name="x" size={11} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <IconButton
+                    size="sm"
+                    title="新建网页标签"
+                    aria-label="新建网页标签"
+                    onClick={handleOpenNewWebTab}
+                  >
+                    <Icon name="plus" size={13} />
+                  </IconButton>
+                </div>
+              </>
+            ) : null}
           </div>
           {props.narrow ? null : (
             <div className={styles.panelActions}>
@@ -178,8 +276,8 @@ const Panel = memo(
           {canNativeBrowser && visited.has("web") ? (
             <div hidden={tab !== "web"} className={styles.tabPane}>
               <WebTab
-                key={session.parent_id ?? session.id}
-                sessionId={session.parent_id ?? session.id}
+                key={browserOwnerId}
+                sessionId={browserOwnerId}
                 active={panelActive && tab === "web"}
               />
             </div>
@@ -193,7 +291,7 @@ const Panel = memo(
     prev.panelActive === next.panelActive &&
     prev.panel === next.panel &&
     prev.session.id === next.session.id &&
-    prev.session.cwd === next.session.cwd &&
     prev.session.parent_id === next.session.parent_id &&
+    prev.session.cwd === next.session.cwd &&
     prev.session.archived === next.session.archived,
 );

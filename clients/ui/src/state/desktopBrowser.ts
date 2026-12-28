@@ -103,13 +103,16 @@ export function bindDesktopBrowser(bridge: ClientBridge): () => void {
   const api = bridge.browser;
   if (!api) return () => undefined;
 
+  let receivedPush = false;
   const off = api.subscribe((state) => {
-    if (token === bindSeq) applyBrowserState(state);
+    if (token !== bindSeq) return;
+    receivedPush = true;
+    applyBrowserState(state);
   });
   void api
     .getState()
     .then((state) => {
-      if (token === bindSeq) applyBrowserState(state);
+      if (token === bindSeq && !receivedPush) applyBrowserState(state);
     })
     .catch(() => undefined);
 

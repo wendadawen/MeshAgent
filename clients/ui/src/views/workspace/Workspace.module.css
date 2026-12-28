@@ -95,6 +95,96 @@
   color: var(--color-text);
 }
 
+.tabSep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--color-line-strong);
+}
+
+.webTabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+}
+
+.webTab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  max-width: 176px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 4px 0 9px;
+  border-radius: var(--radius-full);
+  color: var(--color-text-3);
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.webTabOn {
+  background: var(--color-surface-sub);
+  font-weight: 560;
+  color: var(--color-text);
+}
+
+.webTabBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  font-size: var(--fs-ui);
+  color: inherit;
+}
+
+.webTabIco {
+  flex: none;
+}
+
+.webTabSpin {
+  flex: none;
+  animation: ws-web-spin 0.8s linear infinite;
+}
+
+@keyframes ws-web-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.webTabTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.webTabClose {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-full);
+  color: var(--color-text-4);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .webTab:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .webTabClose:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
+}
+
 .body {
   display: flex;
   flex: 1;

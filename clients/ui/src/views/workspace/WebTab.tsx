@@ -1,4 +1,4 @@
-// 工作区「网页」面板（仅 Electron 桌面端）：按会话隔离标签页、共享登录态，单标签单行极简导航栏，多标签才展开超薄标签条。
+// 工作区「网页」面板（仅 Electron 桌面端）：标签页已融入工作区最顶栏，面板内只保留唯一一条 34px 极简导航栏与原生 Chromium 视口。
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
@@ -7,9 +7,6 @@ import { Icon } from "../../components/Icon";
 import { useCompositionGuard } from "../../components/keys";
 import { capabilities } from "../../state/connection";
 import {
-  activateDesktopBrowserTab,
-  closeAllDesktopBrowserTabs,
-  closeDesktopBrowserTab,
   createDesktopBrowserTab,
   desktopBrowserNavAction,
   navigateDesktopBrowser,
@@ -27,20 +24,6 @@ import chrome from "./workspaceChrome.module.css";
 
 const DOM_OVERLAY_SELECTOR =
   '[role="dialog"], [role="alertdialog"], [data-fullscreen-overlay], [data-mesh-popover], [data-ss-pop]';
-
-function formatTabTitle(title: string, url: string): string {
-  const cleanTitle = title.trim();
-  if (cleanTitle && cleanTitle !== "about:blank") return cleanTitle;
-  const cleanUrl = url.trim();
-  if (cleanUrl && cleanUrl !== "about:blank") {
-    try {
-      return new URL(cleanUrl).host || cleanUrl;
-    } catch {
-      return cleanUrl;
-    }
-  }
-  return "新标签页";
-}
 
 const hasDomOverlay = () =>
   typeof document !== "undefined" && Boolean(document.querySelector(DOM_OVERLAY_SELECTOR));
@@ -145,57 +128,6 @@ export function WebTab(props: { sessionId: string; active?: boolean }) {
 
   return (
     <div className={chrome.root}>
-      {/* 仅当前会话打开 ≥ 2 个网页标签时才展示超薄标签条，单标签保持单行极简顶栏节省高度。 */}
-      {tabs.length >= 2 ? (
-        <div className={styles.tabStripBar}>
-          <div className={styles.tabList} role="tablist" aria-label="网页标签页">
-            {tabs.map((t) => {
-              const isSelected = activeTab?.id === t.id;
-              const title = formatTabTitle(t.title, t.url);
-              return (
-                <div
-                  key={t.id}
-                  className={isSelected ? `${styles.tabItem} ${styles.tabItemOn}` : styles.tabItem}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={styles.tabBtn}
-                    title={title}
-                    onClick={() => void activateDesktopBrowserTab(t.id)}
-                  >
-                    <Icon
-                      name={t.loading ? "spin" : "globe"}
-                      size={11}
-                      className={t.loading ? styles.tabSpin : styles.tabIcon}
-                    />
-                    <span className={styles.tabTitle}>{title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.tabClose}
-                    aria-label={`关闭 ${title}`}
-                    onClick={() => void closeDesktopBrowserTab(t.id)}
-                  >
-                    <Icon name="x" size={10} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            className={styles.closeAllBtn}
-            title="关闭当前会话全部标签"
-            aria-label="关闭当前会话全部标签"
-            onClick={() => void closeAllDesktopBrowserTabs(sessionId)}
-          >
-            全部关闭
-          </button>
-        </div>
-      ) : null}
-
       <div className={styles.navBar}>
         <IconButton
           size="sm"
@@ -253,17 +185,6 @@ export function WebTab(props: { sessionId: string; active?: boolean }) {
         </form>
         <IconButton
           size="sm"
-          title="新建网页标签"
-          aria-label="新建网页标签"
-          onClick={() => {
-            setDesktopBrowserSession(sessionId);
-            void createDesktopBrowserTab(undefined, sessionId);
-          }}
-        >
-          <Icon name="plus" size={13} />
-        </IconButton>
-        <IconButton
-          size="sm"
           title="开发者工具"
           aria-label="开发者工具"
           disabled={!activeTab}
@@ -271,16 +192,6 @@ export function WebTab(props: { sessionId: string; active?: boolean }) {
         >
           <Icon name="sliders" size={13} />
         </IconButton>
-        {tabs.length === 1 && activeTab ? (
-          <IconButton
-            size="sm"
-            title="关闭当前标签"
-            aria-label="关闭当前标签"
-            onClick={() => void closeDesktopBrowserTab(activeTab.id)}
-          >
-            <Icon name="x" size={13} />
-          </IconButton>
-        ) : null}
       </div>
 
       {tabs.length === 0 ? (

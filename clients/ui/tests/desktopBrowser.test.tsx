@@ -306,16 +306,15 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const { rerender, unmount } = render(<WebTab sessionId="s1" active />);
     await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
-    // 0 个标签时不渲染多余独立标签栏。
+    // WebTab 自身始终无冗余独立标签行，网页标签直接并入工作区顶栏。
     expect(screen.queryByRole("tablist", { name: "网页标签页" })).toBeNull();
 
-    // 新建第 1 个标签后保持单行导航栏（不显示独立标签栏），同时渲染视口占位区并同步矩形给 Electron 主进程。
-    fireEvent.click(screen.getAllByRole("button", { name: "新建网页标签" })[1]!);
+    // 在空态点击「新建网页标签」创建第 1 个标签，保持单行地址栏并渲染视口占位区同步矩形给 Electron 主进程。
+    fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
     await waitFor(() =>
       expect(document.querySelector('[data-browser-viewport="true"]')).toBeTruthy(),
     );
     expect(screen.queryByRole("tablist", { name: "网页标签页" })).toBeNull();
-    expect(screen.getByRole("button", { name: "关闭当前标签" })).toBeTruthy();
 
     const vp = document.querySelector('[data-browser-viewport="true"]') as HTMLDivElement;
     vi.spyOn(vp, "getBoundingClientRect").mockReturnValue({
@@ -360,9 +359,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
       expect(fakeBrowser.navigate).toHaveBeenCalledWith("http://localhost:8080/", "s1"),
     );
 
-    // 新建第 2 个标签后才显示紧凑标签条，且切到会话 s2 时完全隔离不串台。
-    fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
-    await waitFor(() => expect(screen.getByRole("tablist", { name: "网页标签页" })).toBeTruthy());
+    // 切到会话 s2 时完全隔离不串台。
     rerender(<WebTab sessionId="s2" active />);
     await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
     expect(fakeBrowser.setActiveSession).toHaveBeenLastCalledWith("s2");
@@ -374,12 +371,17 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
   });
 
-  it("Workspace 在桌面端显示「网页」标签，在手机端隐藏并把持久化 web 自动回落为 files", async () => {
+  it("Workspace 在桌面端将当前会话的网页标签直接并入顶栏消除多余标签行，在手机端隐藏并把持久化 web 自动回落为 files", async () => {
     const s1 = testSession({ id: "s1", cwd: "/repo" });
+    const fakeBrowser = createFakeBrowser();
+    const { bridge } = createTestBridge({
+      capabilities: { canNativeBrowser: true },
+      browser: fakeBrowser.api,
+    });
+    stopConn = connection.startConnection(bridge);
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
 
-    // 桌面端 Electron
-    vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: true }));
+    // 桌面端 Electron：无网页标签时顶栏保留「网页」入口
     useMesh.setState({
       sessions: [s1],
       activeId: "s1",
@@ -388,7 +390,23 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const desktopView = render(<Workspace narrow={false} />);
     expect(screen.getByRole("tab", { name: "网页" })).toBeTruthy();
     expect(screen.getByText("当前会话未打开网页")).toBeTruthy();
+
+    // 打开网页标签后，标签页直接并入 Workspace 顶栏并隐藏冗余「网页」占位按钮
+    await act(async () => {
+      await fakeBrowser.createTab("https://baidu.com/", "s1");
+    });
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "网页" })).toBeNull());
+    expect(screen.getByRole("tab", { name: "已打开页面" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "新建网页标签" })).toBeTruthy();
+
+    // 顶栏直接新建第二个网页标签并支持关闭
+    fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "新标签页" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "关闭 新标签页" }));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "新标签页" })).toBeNull());
     desktopView.unmount();
+    stopConn?.();
+    stopConn = null;
 
     // 手机端 Android
     vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: false }));
