@@ -27,20 +27,21 @@ RELEASE_CARGO_FLAGS ?= --locked
 # 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
 UI_BUILD_SCRIPT ?= build
 
-.PHONY: help install dev build release fmt test test-ui clean
+.PHONY: help install dev build release release-mac-upload fmt test test-ui clean
 
 help:
 	@echo ""
 	@echo "MeshAgent 常用命令："
 	@echo ""
-	@echo "  make install          首次拉代码后，一键安装全部前端与桌面/移动端依赖"
-	@echo "  make dev              编译后台并开发模式启动桌面端"
-	@echo "  make build            本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
-	@echo "  make release          正式发版打包 macOS 安装包与自动更新签名"
-	@echo "  make fmt              格式化全部后端与前端代码"
-	@echo "  make test-ui          前端格式、类型与行为测试（开发自检）"
-	@echo "  make test             完整验收（提交前必跑）"
-	@echo "  make clean            清理全部编译缓存"
+	@echo "  make install            首次拉代码后，一键安装全部前端与桌面/移动端依赖"
+	@echo "  make dev                编译后台并开发模式启动桌面端"
+	@echo "  make build              本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
+	@echo "  make release            正式发版打包 macOS 安装包与自动更新签名"
+	@echo "  make release-mac-upload 本机打包 Mac 安装包上传草稿，并触发云端 Linux 补签发布"
+	@echo "  make fmt                格式化全部后端与前端代码"
+	@echo "  make test-ui            前端格式、类型与行为测试（开发自检）"
+	@echo "  make test               完整验收（提交前必跑）"
+	@echo "  make clean              清理全部编译缓存"
 	@echo ""
 
 install:
@@ -88,6 +89,22 @@ release:
 	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac -- --release
 	$(VERIFY_APP)
 	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
+
+# 本机 Mac 打包并上传未签名安装包至 Draft Release，由云端 Linux 秒签补齐 .sig/latest.json（绕开 GitHub macOS 排队）
+release-mac-upload: release
+	@set -e; \
+		tag="v$(VERSION)"; \
+		dmg=$$(ls "$$TARGET_DIR/release/bundle/dmg"/MeshAgent_*.dmg 2>/dev/null | head -n 1); \
+		tarball="$$TARGET_DIR/release/bundle/macos/MeshAgent.app.tar.gz"; \
+		test -s "$$dmg" && test -s "$$tarball" || { echo "错误：未找到本机打包生成的 DMG 或 MeshAgent.app.tar.gz" >&2; exit 1; }; \
+		if ! gh release view "$$tag" >/dev/null 2>&1; then \
+			gh release create "$$tag" --draft --target "$$(git rev-parse HEAD)" --title "MeshAgent $$tag" --generate-notes; \
+		fi; \
+		gh release upload "$$tag" "$$dmg" "$$tarball" --clobber; \
+		if [ "$${TRIGGER_RELEASE:-1}" = "1" ]; then \
+			gh workflow run release.yml -f mac_mode=sign_only; \
+		fi
+	@echo "已上传本机 Mac 发版包至 v$(VERSION)，云端补签流程已接管"
 
 fmt:
 	cargo fmt --all

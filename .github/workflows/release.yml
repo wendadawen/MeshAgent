@@ -9,6 +9,15 @@ on:
     paths: ["Cargo.toml"]
   workflow_dispatch:
     inputs:
+      mac_mode:
+        description: "Mac 发版方式（auto: 已传本机包则云端秒签，否则云端打包；sign_only: 仅补签已上传的本机 Mac 包；cloud: 强制云端打包）"
+        required: false
+        type: choice
+        options:
+          - auto
+          - sign_only
+          - cloud
+        default: auto
       force_mac:
         description: "强制重打 Mac 包"
         required: false
@@ -41,6 +50,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       need_mac: ${{ steps.meta.outputs.need_mac }}
+      need_mac_sign: ${{ steps.meta.outputs.need_mac_sign }}
       need_relay: ${{ steps.meta.outputs.need_relay }}
       need_android: ${{ steps.meta.outputs.need_android }}
     steps:
@@ -52,6 +62,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          MAC_MODE: ${{ inputs.mac_mode || 'auto' }}
           FORCE_MAC: ${{ inputs.force_mac }}
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
@@ -92,13 +103,41 @@ jobs:
 
           asset_version="${version//+/.}"
           asset_tag="${tag//+/.}"
-          need_mac="true"
-          if [ "$FORCE_MAC" != "true" ] \
-            && (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
-            && has_asset "MeshAgent.app.tar.gz" \
+          has_mac_raw="false"
+          if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
+            && has_asset "MeshAgent.app.tar.gz"; then
+            has_mac_raw="true"
+          fi
+          has_mac_signed="false"
+          if [ "$has_mac_raw" = "true" ] \
             && has_asset "MeshAgent.app.tar.gz.sig" \
             && has_asset "latest.json"; then
-            need_mac="false"
+            has_mac_signed="true"
+          fi
+
+          need_mac="false"
+          need_mac_sign="false"
+          if [ "$MAC_MODE" = "sign_only" ]; then
+            if [ "$has_mac_raw" != "true" ]; then
+              echo "::error::mac_mode=sign_only 要求 Release ${tag} 已上传 MeshAgent_${asset_version}_*.dmg 与 MeshAgent.app.tar.gz（请先在本机 Mac 执行 make release-mac-upload）"
+              exit 1
+            fi
+            if [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
+              need_mac_sign="true"
+            fi
+          elif [ "$MAC_MODE" = "cloud" ] || [ "$FORCE_MAC" = "true" ]; then
+            if [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
+              need_mac="true"
+            fi
+          else
+            # auto（默认）：已签齐全则跳过；已预上传本机未签 Mac 包则改走 Linux 秒签；否则走云端 macOS 打包。
+            if [ "$has_mac_signed" != "true" ]; then
+              if [ "$has_mac_raw" = "true" ]; then
+                need_mac_sign="true"
+              else
+                need_mac="true"
+              fi
+            fi
           fi
 
           relay_tarball="mesh-wss-relay-v${version}-linux-x86_64.tar.gz"
@@ -120,7 +159,7 @@ jobs:
           # 非手动触发时若当前版本标签已存在，校验其指向提交与当前提交一致，防止未升版改动向旧标签补传新源码产物。
           tag_sha=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | tail -n 1 | awk '{print $1}')
           if [ -n "$tag_sha" ] && [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
-            if [ "$need_mac" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ]; then
+            if [ "$need_mac" = "true" ] || [ "$need_mac_sign" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ]; then
               echo "::error::标签 ${tag} 已指向历史提交 ${tag_sha}，与当前提交 ${GITHUB_SHA} 不一致；请先递增 Cargo.toml 版本号后再发版，或改用 workflow_dispatch 手动触发"
               exit 1
             fi
@@ -135,6 +174,7 @@ jobs:
             echo "version=${version}"
             echo "tag=${tag}"
             echo "need_mac=${need_mac}"
+            echo "need_mac_sign=${need_mac_sign}"
             echo "need_relay=${need_relay}"
             echo "need_android=${need_android}"
           } >> "$GITHUB_OUTPUT"
@@ -213,6 +253,71 @@ jobs:
           ls -lh "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
           rm -rf target/release/bundle target/release/incremental target/bundle-bin
+
+  sign-macos:
+    name: 补签并生成 macOS 更新清单
+    needs: prepare
+    if: needs.prepare.outputs.need_mac_sign == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
+      - name: 校验已上传 Mac 归档、补签并上传清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
+            echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          }
+          npm --prefix clients ci
+          work_dir=$(mktemp -d)
+          trap 'rm -rf "$work_dir"' EXIT
+          asset_version="${VERSION//+/.}"
+          gh release download "$TAG" \
+            --pattern "MeshAgent.app.tar.gz" \
+            --pattern "MeshAgent_${asset_version}_*.dmg" \
+            --dir "$work_dir"
+          ARTIFACT="${work_dir}/MeshAgent.app.tar.gz"
+          test -s "$ARTIFACT"
+          # 核验本机上传的归档确实包含双内置二进制且 Info.plist 版本号与目标发版一致，杜绝误签旧包。
+          tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-server"
+          tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
+          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | grep -Fq "<string>${VERSION}</string>" || {
+            echo "::error::MeshAgent.app.tar.gz 内 Info.plist 版本号与目标版本 ${VERSION} 不一致"
+            exit 1
+          }
+          dmg_name=$(basename "$(ls "${work_dir}"/MeshAgent_"${asset_version}"_*.dmg | head -n 1)")
+          case "$dmg_name" in
+            *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
+            *_x64.dmg) PLATFORM="darwin-x86_64" ;;
+            *) echo "::error::无法识别 DMG 架构后缀: ${dmg_name}"; exit 1 ;;
+          esac
+          npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
+          test -s "${ARTIFACT}.sig"
+          node -e '
+            const fs = require("node:fs");
+            const [version, platform, url, sigPath, out] = process.argv.slice(1);
+            const signature = fs.readFileSync(sigPath, "utf8").trim();
+            if (!signature) throw new Error("empty signature");
+            fs.writeFileSync(out, JSON.stringify({
+              version, pub_date: new Date().toISOString(),
+              platforms: { [platform]: { url, signature } },
+            }, null, 2) + "\n");
+          ' "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "${work_dir}/latest.json"
+          ls -lh "${ARTIFACT}.sig" "${work_dir}/latest.json"
+          gh release upload "$TAG" "${ARTIFACT}.sig" "${work_dir}/latest.json" --clobber
 
   release-wss-relay:
     name: 打包发布 Linux WSS 中继
@@ -444,11 +549,12 @@ jobs:
 
   publish:
     name: 正式发布 Release
-    needs: [prepare, release-macos, release-wss-relay, release-android]
+    needs: [prepare, release-macos, sign-macos, release-wss-relay, release-android]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped') &&
+      (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped') &&
       (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
       (needs.release-android.result == 'success' || needs.release-android.result == 'skipped')
     runs-on: ubuntu-latest
