@@ -133,11 +133,13 @@ describe("Android PDF 内嵌预览", () => {
     fireEvent.change(await view.findByLabelText("在 PDF 中查找"), {
       target: { value: "cross span" },
     });
-    await waitFor(() => expect(view.getByText("1 / 1")).toBeTruthy());
-    const spans = textLayerEl.querySelectorAll("span");
-    expect(spans.length).toBe(2);
-    expect(spans[0]?.className).toContain("textHitActive");
-    expect(spans[1]?.className).toContain("textHitActive");
+    await waitFor(() => {
+      expect(view.getByText("1 / 1")).toBeTruthy();
+      const spans = textLayerEl.querySelectorAll("span");
+      expect(spans.length).toBe(2);
+      expect(spans[0]?.className).toContain("textHitActive");
+      expect(spans[1]?.className).toContain("textHitActive");
+    });
 
     view.rerender(<PdfPreview base64="JVBERi0x" />);
     await waitFor(() => expect(view.queryByLabelText("在 PDF 中查找")).toBeNull());
