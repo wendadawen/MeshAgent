@@ -25,6 +25,11 @@ describe("全局令牌、高对比度与减弱动效规范 (V50-339 / V50-494 / 
 
     const timingCss = readStyle("views/chat/TurnTiming.module.css");
     expect(timingCss).toMatch(/\.ago\s*\{[^}]*color:\s*var\(--git-pink\);/s);
+
+    // 全局提示条与主题同色系（浅色亮白浮卡、暗色深石墨浮卡），不再使用反色黑框/白砖。
+    expect(tokens).toMatch(/--color-toast-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.94\);/);
+    expect(tokens).toMatch(/--color-toast-bg:\s*rgba\(31,\s*31,\s*35,\s*0\.94\);/);
+    expect(tokens).toMatch(/--color-toast-border:/);
   });
 
   it("reset.css 包含 scroll-behavior: auto 与 forced-colors: active 全套适配", () => {

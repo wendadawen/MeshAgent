@@ -426,7 +426,7 @@ export function Dialog(props: {
   );
 }
 
-/** 全局轻提示与独立错误提示条：错误具备明显错误语义边框与关闭按钮，带 `detail` 可展开查看。 */
+/** 全局轻提示与独立错误提示条：与主题同色系的通透浮卡，按语义柔色区分完成、提醒与错误，带 `detail` 可展开查看。 */
 export function Toasts(props: {
   items: {
     id: number;
@@ -443,7 +443,15 @@ export function Toasts(props: {
     <div className={styles.toasts}>
       {props.items.map((t) => {
         const isError = t.tone === "error";
+        const hasDetail = Boolean(t.detail);
         const interactive = Boolean(t.detail || t.action) || isError;
+        const badgeCls = isError
+          ? styles.toastBadgeErr
+          : t.icon === "check"
+            ? styles.toastBadgeOk
+            : t.icon === "alert"
+              ? styles.toastBadgeWarn
+              : undefined;
         return (
           <div
             key={t.id}
@@ -452,9 +460,12 @@ export function Toasts(props: {
               styles.toast,
               isError && styles.toastError,
               interactive && styles.toastSticky,
+              hasDetail && styles.toastWithDetail,
             )}
           >
-            <Icon name={t.icon} size={14} className={styles.toastIco} />
+            <span className={cx(styles.toastBadge, badgeCls)} aria-hidden="true">
+              <Icon name={t.icon} size={13} className={styles.toastIco} />
+            </span>
             <div className={styles.toastBody}>
               <span className={styles.toastText}>{t.text}</span>
               {t.detail ? (
@@ -465,7 +476,7 @@ export function Toasts(props: {
               ) : null}
             </div>
             {t.action ? (
-              <Button size="xs" onClick={t.action.onClick}>
+              <Button size="xs" className={styles.toastAction} onClick={t.action.onClick}>
                 {t.action.label}
               </Button>
             ) : null}

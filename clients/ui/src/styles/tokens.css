@@ -141,8 +141,9 @@
   --color-bubble: #f1f2f5;
   --color-code-bg: #f8f8fa;
   --color-term-bg: #f7f7f9;
-  --color-toast-bg: #171717;
-  --color-toast-fg: #f5f5f5;
+  --color-toast-bg: rgba(255, 255, 255, 0.94);
+  --color-toast-fg: #171717;
+  --color-toast-border: rgba(10, 10, 12, 0.11);
   --color-scrim: rgba(15, 15, 18, 0.24);
   /* 全屏摄影取景等恒定深色遮罩，亮暗主题下均保持深色避免白底白字。 */
   --color-scrim-solid: #111112;
@@ -238,8 +239,9 @@
   --color-bubble: #25262a;
   --color-code-bg: #121214;
   --color-term-bg: #121214;
-  --color-toast-bg: #f0f0f2;
-  --color-toast-fg: #141415;
+  --color-toast-bg: rgba(31, 31, 35, 0.94);
+  --color-toast-fg: #f0f0f2;
+  --color-toast-border: rgba(255, 255, 255, 0.12);
   --color-scrim: rgba(0, 0, 0, 0.54);
 
   --vendor-agy: #6f9bff;
