@@ -502,5 +502,52 @@ async fn in_process_timer_uses_monotonic_deadline_despite_wall_clock_jumps() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn active_task_session_ids_tracks_running_timers_and_pending_wakes() -> Result<(), String> {
+    let h = Harness::new();
+    let allow_wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_flag = Arc::clone(&allow_wake);
+    let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel();
+    h.mgr.set_wake_callback(Arc::new(move |n| {
+        let ok = allow_flag.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = attempt_tx.send(n.session_id);
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err("会话正忙".into())
+            }
+        })
+    }));
+
+    // 1. 运行中的定时器使会话进入活跃豁免集合，取消后立即移出。
+    let (t1, _, _) = h
+        .schedule_timer("s1", "long", Duration::from_secs(600), "later")
+        .await?;
+    assert!(h.mgr.active_task_session_ids().await.contains("s1"));
+    h.mgr.stop("s1", &t1.id).await.map_err(|e| e.to_string())?;
+    assert!(!h.mgr.active_task_session_ids().await.contains("s1"));
+
+    // 2. 定时器已到期但唤醒尚未确认送达（wake_pending）时仍保留在活跃集合内，避免唤醒前被休眠。
+    let (_t2, t2_ref, _) = h
+        .schedule_timer("s2", "short", Duration::from_millis(20), "wake")
+        .await?;
+    let seen_sid = tokio::time::timeout(Duration::from_secs(2), attempt_rx.recv())
+        .await
+        .map_err(|_| "等待首次唤醒尝试超时".to_owned())?
+        .ok_or("唤醒通道提前关闭")?;
+    assert_eq!(seen_sid, "s2");
+    wait_task_exit(&t2_ref).await?;
+    assert!(t2_ref.pending().is_some());
+    assert!(h.mgr.active_task_session_ids().await.contains("s2"));
+
+    // 3. 解除投递阻塞或归档清理后移出活跃集合。
+    allow_wake.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.mgr.stop_for_session("s2").await;
+    assert!(!h.mgr.active_task_session_ids().await.contains("s2"));
+    h.mgr.shutdown().await;
+    Ok(())
+}
+
 #[path = "bg_tasks/archive_persist_tests.rs"]
 mod archive_persist_tests;

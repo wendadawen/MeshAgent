@@ -389,6 +389,17 @@ impl SqliteStore {
         Ok(Some(round))
     }
 
+    /// 返回当前在持久化表中仍有运行中协作轮次的全部顶层父会话编号（命中 `idx_collab_turns_running` 索引）。
+    pub async fn list_running_collab_parent_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT parent_id FROM collab_turns WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn list_collab_turns(
         &self,
         parent_id: &str,

@@ -1,6 +1,6 @@
 //! 后台任务保留策略与快照裁剪辅助。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
@@ -39,6 +39,14 @@ impl SpawnReservations {
             .get(session_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub(super) fn active_session_ids(&self) -> HashSet<String> {
+        crate::util::lock_unpoisoned(&self.counts)
+            .iter()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(sid, _)| sid.clone())
+            .collect()
     }
 
     pub(super) fn reserve(&self, session_id: &str) -> SpawnSlotGuard {

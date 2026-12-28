@@ -327,6 +327,18 @@ async fn start_server_inner(
             }
         })
     }));
+    let bg_for_idle = Arc::downgrade(&bg_tasks);
+    sessions
+        .set_idle_exempt_provider(Arc::new(move || {
+            let bg = bg_for_idle.upgrade();
+            Box::pin(async move {
+                match bg {
+                    Some(bg) => bg.active_task_session_ids().await,
+                    None => std::collections::HashSet::new(),
+                }
+            })
+        }))
+        .await;
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone())
         .await
         .map_err(ServerError::Runtime)?;

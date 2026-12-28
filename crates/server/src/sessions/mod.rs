@@ -32,7 +32,7 @@ pub use collab::{
     CollabTurnOutput, DELEGATED_MODELS_KEY, PendingCollabQuestion, PendingCollabTurn,
     clean_delegated_models, clean_model_ids,
 };
-pub use engine::{ExtraMcpProvider, ToolAutoApproveChecker};
+pub use engine::{ExtraMcpProvider, IdleExemptProvider, ToolAutoApproveChecker};
 pub use error::SessionError;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
 pub use orchestration::CreateChildParams;

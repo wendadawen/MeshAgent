@@ -172,21 +172,6 @@ impl LiveSession {
         Ok(candidate)
     }
 
-    pub(in crate::sessions) async fn detach_if_idle(
-        &self,
-        engine: &Engine,
-        min_idle: Option<Duration>,
-    ) -> bool {
-        let _action = match min_idle {
-            Some(_) => match self.action.try_lock() {
-                Ok(guard) => guard,
-                Err(_) => return false,
-            },
-            None => self.action.lock().await,
-        };
-        self.detach_if_idle_locked(engine, min_idle).await
-    }
-
     /// 非阻塞尝试卸载空闲驱动（无法立刻拿到 `action` 锁则跳过，供全量标脏与按厂商回收消除队头阻塞）。
     pub(in crate::sessions) async fn try_detach_if_idle(&self, engine: &Engine) -> bool {
         let Ok(_action) = self.action.try_lock() else {

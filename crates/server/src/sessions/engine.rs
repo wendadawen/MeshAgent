@@ -1,6 +1,6 @@
 //! 会话引擎共享依赖：存储、厂商注册表、数据目录与事件广播。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,10 @@ pub type ExtraMcpProvider =
 
 /// 内置免审工具校验器（由装配层注入，严格限定顶层主会话与精确工具名白名单，避免 `sessions` 硬编码 `team` 标识）。
 pub type ToolAutoApproveChecker = Arc<dyn Fn(&Session, &str) -> bool + Send + Sync>;
+
+/// 空闲休眠豁免会话提供器（由装配层注入，例如返回仍有活跃后台命令、定时器或待投递唤醒的会话编号集合）。
+pub type IdleExemptProvider =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, HashSet<String>> + Send + Sync>;
 
 /// 全局派工授权清单（厂商 -> 允许模型 ID 列表）。
 pub(super) type DelegatedModelsMap = BTreeMap<ProviderKind, Vec<String>>;
@@ -42,6 +46,8 @@ pub(super) struct Engine {
     pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
     /// 可选的内置工具免审校验器（由 `team` 在装配层注入）。
     pub auto_approve_tool: Arc<RwLock<Option<ToolAutoApproveChecker>>>,
+    /// 可选的空闲休眠豁免会话提供器（由装配层接入 `BackgroundTaskManager::active_task_session_ids`）。
+    pub idle_exempt: Arc<RwLock<Option<IdleExemptProvider>>>,
     pub data_dir: PathBuf,
 }
 

@@ -182,15 +182,18 @@ impl SessionManager {
             browser_mcp_enabled: Arc::new(AtomicBool::new(true)),
             extra_mcps: Arc::new(RwLock::new(None)),
             auto_approve_tool: Arc::new(RwLock::new(None)),
+            idle_exempt: Arc::new(RwLock::new(None)),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
+        let dispatch_slots = Arc::new(StdMutex::new(HashMap::new()));
         let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
         let awake_sessions = Arc::new(StdMutex::new(HashMap::new()));
         let (bg_stop, bg_stop_rx) = watch::channel(false);
         let mut bg_tasks = Vec::with_capacity(2);
         if let Some(handle) = background::spawn_idle_reaper(
             Arc::downgrade(&lives),
+            Arc::downgrade(&dispatch_slots),
             engine.clone(),
             Arc::clone(&idle_minutes),
             bg_stop_rx.clone(),
@@ -211,7 +214,7 @@ impl SessionManager {
             lives,
             archive_locks: crate::util::KeyedLocks::default(),
             reorder_pin_lock: Mutex::new(()),
-            dispatch_slots: Arc::new(StdMutex::new(HashMap::new())),
+            dispatch_slots,
             dispatch_slot_locks: crate::util::KeyedLocks::default(),
             idle_minutes,
             awake_sessions,
@@ -569,10 +572,10 @@ impl SessionManager {
         Ok(updated)
     }
 
-    /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
+    /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中、待审批或等待子代理/后台任务的会话不会被回收。
     #[cfg(test)]
     pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {
-        background::sweep_idle(&self.lives, &self.engine, min_idle).await
+        background::sweep_idle(&self.lives, &self.dispatch_slots, &self.engine, min_idle).await
     }
 }
 

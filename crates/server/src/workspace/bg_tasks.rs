@@ -100,6 +100,22 @@ impl BackgroundTaskManager {
         *lock_unpoisoned(&self.on_wake) = Some(cb);
     }
 
+    /// 返回当前存在运行中任务、在途启动名额或待投递唤醒通知的全部会话编号集合（供空闲休眠豁免检查）。
+    pub async fn active_task_session_ids(&self) -> HashSet<String> {
+        let mut active = self.reserved_spawns.active_session_ids();
+        let guard = self.tasks.lock().await;
+        for (session_id, bucket) in guard.iter() {
+            if bucket
+                .items
+                .iter()
+                .any(|task| task.is_running() || task.pending().is_some())
+            {
+                active.insert(session_id.clone());
+            }
+        }
+        active
+    }
+
     pub(super) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.stopping.subscribe()
     }

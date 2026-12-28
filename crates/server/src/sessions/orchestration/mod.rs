@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use mesh_protocol::{CollabTurnStatus, PermissionMode, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker};
+use crate::sessions::engine::{self, ExtraMcpProvider, IdleExemptProvider, ToolAutoApproveChecker};
 use crate::sessions::live::is_busy;
 use crate::sessions::manager::SessionManager;
 use crate::sessions::queue_state::QueueGate;
@@ -46,6 +46,11 @@ impl SessionManager {
     /// 注入内置工具免审校验器（由 `lib.rs` 装配，严禁 `sessions` 硬编码 `team` 标识）。
     pub async fn set_auto_approve_tool(&self, checker: ToolAutoApproveChecker) {
         *self.engine.auto_approve_tool.write().await = Some(checker);
+    }
+
+    /// 注入空闲休眠豁免会话提供器（由 `lib.rs` 装配，避免等待后台命令或定时唤醒的会话被空闲休眠）。
+    pub async fn set_idle_exempt_provider(&self, provider: IdleExemptProvider) {
+        *self.engine.idle_exempt.write().await = Some(provider);
     }
 
     /// 两阶段刷新全部已加载会话的 MCP 配置：先全量标脏，再并发卸载空闲热进程；

@@ -194,3 +194,145 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
     assert!(!h.store.finish_history_page(tail, 1).await?.1);
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_reaper_exempts_parent_with_running_child_and_refreshes_grace() -> TestResult {
+    use crate::sessions::CreateChildParams;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let h = harness().await?;
+    let m = &h.manager;
+    let mut rx = m.subscribe();
+    m.set_delegated_models(BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["fake-model".into()],
+    )]))
+    .await;
+
+    let parent = m.create_session(mock_params(None, None, None)).await?;
+    run_ok(m, &mut rx, &parent.id, "预热父会话").await?;
+    assert!(m.driver_of(&parent.id).await.is_some());
+
+    // 将父会话活跃时间回拨 20 分钟，模拟已过默认空闲阈值。
+    if let Some(live) = m.lives.lock().await.get(&parent.id).cloned() {
+        live.inner.lock().await.last_active_at -= 20 * 60 * 1000;
+    }
+
+    let child = m
+        .create_child_session(CreateChildParams {
+            id: Uuid::new_v4().to_string(),
+            parent_id: parent.id.clone(),
+            title: "长任务子代理".into(),
+            provider: ProviderKind::Mock,
+            model: "fake-model".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: PermissionMode::Ask,
+            cwd: None,
+        })
+        .await?;
+    let tid = Uuid::new_v4();
+    m.dispatch_collab_turn(&parent.id, &child.id, tid, "block")
+        .await?;
+    wait_event(
+        &mut rx,
+        |e| matches!(e, Event::TurnStarted { turn_id, .. } if turn_id == &tid.to_string()),
+    )
+    .await?;
+
+    // 子代理运行期间父会话必须豁免休眠，且续期活跃基准。
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 0);
+    assert!(m.driver_of(&parent.id).await.is_some());
+
+    m.interrupt_session(&child.id).await?;
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::TurnFinished { turn_id, interrupted: true, .. } if turn_id == &tid.to_string()
+        )
+    })
+    .await?;
+
+    // 刚结束时因已续期，未满宽限期（60s）不得立刻误杀父会话；满阈值后恢复正常休眠。
+    assert_eq!(m.reap_idle_drivers(Duration::from_secs(60)).await, 0);
+    assert!(m.driver_of(&parent.id).await.is_some());
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 2);
+    assert!(m.driver_of(&parent.id).await.is_none());
+    assert!(m.driver_of(&child.id).await.is_none());
+    m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_reaper_exempts_active_bg_task_sessions_and_their_parents() -> TestResult {
+    use crate::sessions::CreateChildParams;
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Mutex as StdMutex;
+    use uuid::Uuid;
+
+    let h = harness().await?;
+    let m = &h.manager;
+    let mut rx = m.subscribe();
+    let exempt = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let exempt_read = Arc::clone(&exempt);
+    m.set_idle_exempt_provider(Arc::new(move || {
+        let snap = exempt_read.lock().expect("exempt lock").clone();
+        Box::pin(async move { snap })
+    }))
+    .await;
+    m.set_delegated_models(BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["fake-model".into()],
+    )]))
+    .await;
+
+    let parent = m.create_session(mock_params(None, None, None)).await?;
+    let other = m.create_session(mock_params(None, None, None)).await?;
+    let child = m
+        .create_child_session(CreateChildParams {
+            id: Uuid::new_v4().to_string(),
+            parent_id: parent.id.clone(),
+            title: "带后台任务的子代理".into(),
+            provider: ProviderKind::Mock,
+            model: "fake-model".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: PermissionMode::Ask,
+            cwd: None,
+        })
+        .await?;
+
+    run_ok(m, &mut rx, &parent.id, "父热身").await?;
+    run_ok(m, &mut rx, &other.id, "旁路热身").await?;
+    run_ok(m, &mut rx, &child.id, "子热身").await?;
+
+    // 父会话挂着定时/后台任务：豁免父会话，仅休眠无关的 other 与空闲 child。
+    exempt.lock().expect("exempt").insert(parent.id.clone());
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 2);
+    assert!(m.driver_of(&parent.id).await.is_some());
+    assert!(m.driver_of(&other.id).await.is_none());
+
+    // 重新热身 child 并将后台任务归属挂在 child 上：child 与 parent 双向豁免。
+    run_ok(m, &mut rx, &child.id, "子再热身").await?;
+    {
+        let mut set = exempt.lock().expect("exempt");
+        set.clear();
+        set.insert(child.id.clone());
+    }
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 0);
+    assert!(m.driver_of(&child.id).await.is_some());
+    assert!(m.driver_of(&parent.id).await.is_some());
+
+    // 全部后台任务结束后恢复正常空闲休眠。
+    exempt.lock().expect("exempt").clear();
+    assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 2);
+    assert!(m.driver_of(&child.id).await.is_none());
+    assert!(m.driver_of(&parent.id).await.is_none());
+    m.shutdown_all().await;
+    Ok(())
+}
