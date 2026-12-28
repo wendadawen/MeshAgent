@@ -109,7 +109,7 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     expect(container.querySelector('[data-code-line="1"]')?.textContent).toContain("pub fn ok()");
 
     fireEvent.click(screen.getByRole("button", { name: "Diff" }));
-    await screen.findByText("+pub fn hi() {}");
+    await waitFor(() => expect(container.textContent).toContain("+pub fn hi() {}"));
     expect(screen.getByText("已暂存变更")).toBeTruthy();
     expect(diffSpy).toHaveBeenCalledWith(session.id, "sub/src/lib.rs", {
       scope: "auto",

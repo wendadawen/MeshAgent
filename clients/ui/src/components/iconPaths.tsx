@@ -249,6 +249,20 @@ export const ICONS = {
     </>
   ),
   wrap: <path d="M4 7h16M4 12h12a3 3 0 1 1 0 6h-3M15 16l-2 2 2 2M4 17h5" />,
+  outline: (
+    <>
+      <path d="M9 6h11M9 12h11M9 18h11" />
+      <circle cx="5" cy="6" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="5" cy="18" r="1.2" fill="currentColor" stroke="none" />
+    </>
+  ),
+  split: (
+    <>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+      <path d="M12 4.5v15" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICONS;

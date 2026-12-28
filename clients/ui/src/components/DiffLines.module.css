@@ -30,6 +30,7 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   padding: 2px var(--space-1);
   font-family: var(--font-sans);
   font-size: var(--fs-2xs);
@@ -40,11 +41,23 @@
   font-variant-numeric: tabular-nums;
 }
 
+.toolbarActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
 .toolbarBtn {
   padding: 2px var(--space-3);
   border-radius: var(--radius-xs);
   font-size: var(--fs-2xs);
   color: var(--color-accent);
+}
+
+.toolbarBtnActive {
+  background: var(--color-accent-soft);
+  font-weight: 600;
 }
 
 .fileSection {
@@ -137,7 +150,7 @@
 .virtualHeaderWrap {
   position: sticky;
   left: 0;
-  z-index: 1;
+  z-index: 2;
   height: var(--diff-header-h);
   box-sizing: border-box;
 }
@@ -158,11 +171,14 @@
   min-width: max-content;
   height: var(--diff-row-h);
   line-height: var(--diff-row-h);
-  color: var(--color-text-2);
+  color: var(--color-text);
 }
 
 .gutter,
 .gutterBtn {
+  position: sticky;
+  left: 0;
+  z-index: 1;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -170,10 +186,10 @@
   height: 100%;
   padding: 0 var(--space-2) 0 var(--space-1);
   border-right: 1px solid var(--color-line);
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   font-variant-numeric: tabular-nums;
   user-select: none;
-  background: transparent;
+  background: var(--color-surface-sub);
 }
 
 .gutterBtn {
@@ -192,19 +208,69 @@
   padding: 0 var(--space-3);
 }
 
-.add {
-  background: var(--color-ok-soft);
+.markerAdd,
+.markerDel,
+.markerCtx {
+  display: inline-block;
+  width: 1ch;
+  user-select: none;
+}
+
+.markerAdd {
   color: var(--color-ok-fg);
 }
 
-.del {
-  background: color-mix(in srgb, var(--color-err) 5.5%, transparent);
+.markerDel {
   color: var(--color-err-fg);
+}
+
+.markerCtx {
+  color: var(--color-text-4);
+}
+
+.wordAdd,
+.wordDel {
+  color: inherit;
+  border-radius: 2px;
+}
+
+.wordAdd {
+  background: var(--diff-word-add-bg);
+}
+
+.wordDel {
+  background: var(--diff-word-del-bg);
+}
+
+.add {
+  background: var(--color-ok-soft);
+  color: var(--color-text);
+}
+
+.add .gutter,
+.add .gutterBtn {
+  box-shadow: inset 2px 0 0 var(--color-ok);
+}
+
+.del {
+  background: var(--color-err-soft);
+  color: var(--color-text);
+}
+
+.del .gutter,
+.del .gutterBtn {
+  box-shadow: inset 2px 0 0 var(--color-err);
 }
 
 .hunk {
   background: var(--color-accent-soft);
   color: var(--color-accent);
+}
+
+.hunk .gutter,
+.hunk .gutterBtn {
+  color: var(--color-accent);
+  box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
 .meta {
@@ -217,12 +283,109 @@
 
 .selectedRow {
   background: var(--color-accent-soft);
+}
+
+.selectedRow .gutter,
+.selectedRow .gutterBtn {
+  color: var(--color-accent);
   box-shadow: inset 2px 0 0 var(--color-accent);
+}
+
+/* 自动换行模式：取消固定行高并允许长行折行，防止高度裁切或重叠。 */
+.wrap {
+  overflow-x: hidden;
+}
+
+.wrap .row {
+  height: auto;
+  min-height: var(--diff-row-h);
+  min-width: 0;
+  align-items: stretch;
+}
+
+.wrap .gutter,
+.wrap .gutterBtn {
+  position: static;
+  height: auto;
+  align-items: flex-start;
+}
+
+.wrap .code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* 宽屏左右分栏（Side-by-Side）视图 */
+.splitBody {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-1) 0;
+}
+
+.splitRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+  min-width: 0;
+}
+
+.splitSpanRow {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  min-height: var(--diff-row-h);
+  line-height: var(--diff-row-h);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.splitCell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: var(--diff-row-h);
+  line-height: var(--diff-row-h);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  color: var(--color-text);
+}
+
+.splitCellLeft {
+  border-right: 1px solid var(--color-line);
+}
+
+.splitEmpty {
+  background: var(--color-bg-grouped);
+}
+
+.wrap .splitCell {
+  height: auto;
+  min-height: var(--diff-row-h);
+  align-items: stretch;
+  overflow-x: hidden;
+}
+
+.wrap .splitSpanRow {
+  overflow-x: hidden;
+}
+
+.loadMoreBtn {
+  align-self: center;
+  padding: var(--space-1) var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .toolbarBtn:hover,
-  .fileActionBtn:hover {
+  .fileActionBtn:hover,
+  .loadMoreBtn:hover {
     background: var(--color-hover);
   }
 
@@ -231,8 +394,19 @@
   }
 
   .gutterBtn:hover {
-    background: var(--color-hover);
+    background: var(--color-surface-hover);
     color: var(--color-accent);
+  }
+}
+
+@media (max-width: 959px) {
+  .lineNo {
+    min-width: 2.2ch;
+  }
+
+  .gutter,
+  .gutterBtn {
+    padding: 0 var(--space-1);
   }
 }
 

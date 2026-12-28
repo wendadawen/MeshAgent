@@ -19,6 +19,9 @@ import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testFile, testSession } from "./fixtures/domain";
 
+const diffLine = (expected: string) => (_: string, el: Element | null) =>
+  Boolean(el?.matches("[data-diff-kind] > span:last-child")) && el?.textContent === expected;
+
 const SUBDIR_DIFF = [
   "diff --git a/packages/web/src/index.ts b/packages/web/src/index.ts",
   "--- a/packages/web/src/index.ts",
@@ -152,7 +155,7 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       />,
     );
 
-    await screen.findByText("+export const b = 2;");
+    await screen.findByText(diffLine("+export const b = 2;"));
     expect(diffSpy).toHaveBeenCalledWith("s-sub", "packages/web/src/index.ts", {
       scope: "auto",
       pathInRepo: true,
@@ -187,7 +190,7 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
         refreshTick={0}
       />,
     );
-    await screen.findByText("+export const b = 2;");
+    await screen.findByText(diffLine("+export const b = 2;"));
   });
 
   it("GitTab 打开提交详情支持工作区相对 focusFile 匹配（兼容 loadGitGraph 晚于 loadGitCommit 返回）", async () => {
@@ -229,7 +232,7 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
     });
 
     await waitFor(() => {
-      expect(screen.getByText("+export const b = 2;")).toBeTruthy();
+      expect(screen.getByText(diffLine("+export const b = 2;"))).toBeTruthy();
     });
     expect(screen.queryByText("+newOther")).toBeNull();
   });
@@ -257,10 +260,10 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
 
     // 1) 代码文件先以 Diff 打开 -> 再通过无行号 openWorkspaceFile 打开同文件 -> 自动回切源码视图
     openWorkspaceFile(session.id, "src/app.ts", undefined, undefined, { initialDiff: true });
-    await screen.findByText("+diffLineFor_src/app.ts");
+    await screen.findByText(diffLine("+diffLineFor_src/app.ts"));
     openWorkspaceFile(session.id, "src/app.ts");
     await waitFor(() => {
-      expect(screen.queryByText("+diffLineFor_src/app.ts")).toBeNull();
+      expect(screen.queryByText(diffLine("+diffLineFor_src/app.ts"))).toBeNull();
     });
     expect(screen.getByText(/export/)).toBeTruthy();
 
@@ -268,7 +271,7 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
     openWorkspaceFile(session.id, "README.md");
     await screen.findByRole("heading", { name: "文档标题" });
     fireEvent.click(screen.getByRole("button", { name: "Diff" }));
-    await screen.findByText("+diffLineFor_README.md");
+    await screen.findByText(diffLine("+diffLineFor_README.md"));
 
     openWorkspaceFile(session.id, "README.md");
     expect(await screen.findByRole("heading", { name: "文档标题" })).toBeTruthy();

@@ -11,6 +11,9 @@ import { repoPathToWorkspacePath } from "../src/views/workspace/fileReviewHelper
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
 
+const diffLine = (expected: string) => (_: string, el: Element | null) =>
+  Boolean(el?.matches("[data-diff-kind] > span:last-child")) && el?.textContent === expected;
+
 function deferred<T>() {
   let resolveFn!: (v: T) => void;
   const promise = new Promise<T>((res) => {
@@ -67,7 +70,7 @@ describe("workspace Diff 与批注修复回归 (fix2)", () => {
         refreshTick={0}
       />,
     );
-    await screen.findByText("+export const b2 = 2;");
+    await screen.findByText(diffLine("+export const b2 = 2;"));
     const line11Btn = screen.getByRole("button", { name: /选择第 11 行/ });
     fireEvent.click(line11Btn);
     expect(screen.getByTitle("src/b.ts:L11")).toBeTruthy();
@@ -96,20 +99,20 @@ describe("workspace Diff 与批注修复回归 (fix2)", () => {
     const { rerender } = render(
       <FileDiffView sessionId="s1" path="src/a.ts" gitHeadSha="sha1" refreshTick={0} />,
     );
-    await screen.findByText("+b");
+    await screen.findByText(diffLine("+b"));
     fireEvent.click(screen.getByRole("button", { name: /选择第 2 行/ }));
     expect(document.querySelector('[data-selected="true"]')).toBeTruthy();
 
     // 切到「已暂存」模式
     fireEvent.click(screen.getByRole("button", { name: "已暂存" }));
-    await screen.findByText("+staged");
+    await screen.findByText(diffLine("+staged"));
 
     // 切换 gitHeadSha -> 不应保留旧 Diff，也不应发 scope="staged" 的陈旧请求
     rerender(<FileDiffView sessionId="s1" path="src/a.ts" gitHeadSha="sha2" refreshTick={0} />);
     await waitFor(() => {
       expect(screen.getByText("正在加载 Diff…")).toBeTruthy();
     });
-    expect(screen.queryByText("+staged")).toBeNull();
+    expect(screen.queryByText(diffLine("+staged"))).toBeNull();
     expect(diffSpy).toHaveBeenLastCalledWith("s1", "src/a.ts", {
       scope: "auto",
       pathInRepo: false,
@@ -127,7 +130,7 @@ describe("workspace Diff 与批注修复回归 (fix2)", () => {
       });
       await Promise.resolve();
     });
-    expect(await screen.findByText("+sha2")).toBeTruthy();
+    expect(await screen.findByText(diffLine("+sha2"))).toBeTruthy();
     expect(document.querySelector('[data-selected="true"]')).toBeNull();
   });
 

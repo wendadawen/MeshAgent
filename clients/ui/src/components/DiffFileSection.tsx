@@ -1,6 +1,8 @@
-// 纯展示 Diff 文件折叠区块：含文件头（+added/-removed 统计、折叠/展开、跳原文件）与旧/新双栏行号及选行回调。
+// 纯展示 Diff 文件折叠区块：含文件头（+added/-removed 统计、折叠/展开、跳原文件）与旧/新双栏行号、语法高亮、词级差异及选行回调。
 
 import { memo, type MouseEvent } from "react";
+import { highlightDiffLine } from "./diffHighlight";
+import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
 import { Icon } from "./Icon";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
 import styles from "./DiffLines.module.css";
@@ -57,11 +59,21 @@ export function isLineSelected(
 export const DiffRow = memo(function DiffRow(props: {
   filePath: string;
   line: ParsedDiffLine;
+  wordSegments?: readonly WordDiffSegment[] | null;
   selectable: boolean;
   selected: boolean;
+  keyPrefix?: string;
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
-  const { filePath, line, selectable, selected, onLineClick } = props;
+  const {
+    filePath,
+    line,
+    wordSegments,
+    selectable,
+    selected,
+    keyPrefix = "dr",
+    onLineClick,
+  } = props;
   const isDel = line.kind === "del";
   const targetNo = isDel ? line.oldLine : line.newLine;
   const clickable = selectable && targetNo !== null && Boolean(onLineClick);
@@ -76,6 +88,22 @@ export const DiffRow = memo(function DiffRow(props: {
       shiftKey: e.shiftKey,
     });
   };
+
+  const isCodeLine = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
+  const { prefix, content } = isCodeLine
+    ? splitDiffLinePrefix(line)
+    : { prefix: "", content: line.text };
+  const markCls =
+    line.kind === "add" ? styles.wordAdd : line.kind === "del" ? styles.wordDel : undefined;
+  const markerCls =
+    line.kind === "add"
+      ? styles.markerAdd
+      : line.kind === "del"
+        ? styles.markerDel
+        : styles.markerCtx;
+  const rendered = isCodeLine
+    ? highlightDiffLine(filePath, content, wordSegments, markCls, keyPrefix)
+    : line.text;
 
   return (
     <div
@@ -99,7 +127,10 @@ export const DiffRow = memo(function DiffRow(props: {
           <span className={styles.lineNo}>{line.newLine ?? ""}</span>
         </span>
       )}
-      <span className={styles.code}>{line.text || " "}</span>
+      <span className={styles.code}>
+        {prefix ? <span className={markerCls}>{prefix}</span> : null}
+        {rendered || (prefix ? "" : " ")}
+      </span>
     </div>
   );
 });
@@ -149,6 +180,9 @@ export const DiffFileHeader = memo(function DiffFileHeader(props: {
 
 export const DiffFileSection = memo(function DiffFileSection(props: {
   block: DiffFileBlock;
+  wordDiffByIndex?: ReadonlyMap<number, WordDiffSegment[]>;
+  wordWrap?: boolean;
+  maxLines?: number;
   collapsed: boolean;
   showHeader: boolean;
   selectable: boolean;
@@ -159,6 +193,9 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
 }) {
   const {
     block,
+    wordDiffByIndex,
+    wordWrap = false,
+    maxLines,
     collapsed,
     showHeader,
     selectable,
@@ -167,6 +204,12 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
     onLineClick,
     onOpenFile,
   } = props;
+
+  const visibleLines =
+    maxLines !== undefined && maxLines < block.lines.length
+      ? block.lines.slice(0, maxLines)
+      : block.lines;
+  const bodyCls = wordWrap ? `${styles.fileBody} ${styles.wrap}` : styles.fileBody;
 
   return (
     <section className={styles.fileSection} data-diff-file={block.path}>
@@ -179,14 +222,16 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
         />
       ) : null}
       {!collapsed ? (
-        <div className={styles.fileBody}>
-          {block.lines.map((line, idx) => (
+        <div className={bodyCls}>
+          {visibleLines.map((line, idx) => (
             <DiffRow
               key={idx}
               filePath={block.path}
               line={line}
+              wordSegments={wordDiffByIndex?.get(idx)}
               selectable={selectable}
               selected={isLineSelected(block.path, line, selectedRange)}
+              keyPrefix={`${block.key}:${idx}`}
               onLineClick={onLineClick}
             />
           ))}

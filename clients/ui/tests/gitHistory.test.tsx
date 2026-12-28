@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { GitCommitInfo } from "../src/protocol";
@@ -143,15 +143,15 @@ it("点击提交先就地展示变更文件数量与清单，点选文件再按�
     provider: "codex",
     model: "gpt-5",
   });
-  render(<GitTab session={session} />);
+  const { container } = render(<GitTab session={session} />);
   fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));
   expect(await screen.findByText("修改了 2 个文件")).toBeTruthy();
   expect(screen.getByText("report.html")).toBeTruthy();
   expect(screen.getByText("工作日志.md")).toBeTruthy();
-  expect(screen.queryByText("+新增日志行")).toBeNull();
+  expect(container.textContent).not.toContain("+新增日志行");
 
   fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
-  expect(await screen.findByText("+新增日志行")).toBeTruthy();
+  await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
   expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
   // 单文件本身未截断时，不显示误导性的“前 256 KB”标签。
   expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
@@ -160,6 +160,6 @@ it("点击提交先就地展示变更文件数量与清单，点选文件再按�
   fireEvent.click(screen.getByTitle("返回"));
   expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
   fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
-  expect(await screen.findByText("+新增日志行")).toBeTruthy();
+  await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
   expect(loadCommit).toHaveBeenCalledTimes(2);
 });

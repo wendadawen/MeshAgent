@@ -14,6 +14,9 @@ import { repoPathToWorkspacePath } from "../src/views/workspace/fileReviewHelper
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testFile, testSession } from "./fixtures/domain";
 
+const diffLine = (expected: string) => (_: string, el: Element | null) =>
+  Boolean(el?.matches("[data-diff-kind] > span:last-child")) && el?.textContent === expected;
+
 describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
   beforeEach(() => {
     resetMeshState();
@@ -90,7 +93,7 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
       />,
     );
 
-    await screen.findByText("+new");
+    await screen.findByText(diffLine("+new"));
     expect(screen.getByText("本轮提交 (2 笔)")).toBeTruthy();
     expect(screen.getByText("1111111..abcdef1")).toBeTruthy();
     expect(screen.getByText("fix: 提交后照样看 diff")).toBeTruthy();
@@ -118,7 +121,7 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
       });
 
     render(<FileDiffView sessionId="s1" path="src/app.ts" refreshTick={0} />);
-    await screen.findByText("+v3");
+    await screen.findByText(diffLine("+v3"));
     expect(screen.getByText("全部未提交")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "工作区" }));
     await waitFor(() =>
@@ -182,7 +185,7 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
 
     // 2) 打开已删除文件（Diff 模式），不弹窗报错，直接显示「已删除」与删除 Diff
     openWorkspaceFile(session.id, "deep/deleted.ts", undefined, undefined, { initialDiff: true });
-    await screen.findByText("-gone();");
+    await screen.findByText(diffLine("-gone();"));
     expect(screen.getByText("已删除")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "源码" })).toBeNull();
   });
@@ -239,15 +242,15 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
     fireEvent.click(screen.getByText(/修改了 2 个文件/));
     fireEvent.click(screen.getByText("a.ts"));
 
-    await screen.findByText("+new-a.ts");
+    await screen.findByText(diffLine("+new-a.ts"));
     expect(screen.getByText("1 / 2")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "下一个变更文件" }));
-    await screen.findByText("+new-b.ts");
+    await screen.findByText(diffLine("+new-b.ts"));
     expect(screen.getByText("2 / 2")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "上一个变更文件" }));
-    await screen.findByText("+new-a.ts");
+    await screen.findByText(diffLine("+new-a.ts"));
     expect(screen.getByText("1 / 2")).toBeTruthy();
   });
 
