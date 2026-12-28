@@ -35,13 +35,23 @@ mod search_worker;
 
 use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
 
+/// 数据库实例独占文件锁句柄；释放时显式调用 `unlock()`（`LOCK_UN`）再关闭 FD，
+/// 避免 Unix 并发 `fork()`..`execve()` 短暂复制打开文件描述导致 `close()` 后 `flock` 残留。
+struct DbLock(std::fs::File);
+
+impl Drop for DbLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
     pool: SqlitePool,
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
     search: search_worker::SearchIndexer,
-    db_lock: std::sync::Mutex<Option<std::fs::File>>,
+    db_lock: std::sync::Mutex<Option<DbLock>>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -50,7 +60,7 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// 获取数据库级非阻塞独占文件锁（独立于 `hub.lock`），防止双 `SqliteStore` 并发打开同一目录误删在途附件。
-    fn acquire_db_lock(data_dir: &Path) -> Result<std::fs::File, StoreError> {
+    fn acquire_db_lock(data_dir: &Path) -> Result<DbLock, StoreError> {
         let lock_path = data_dir.join("mesh.db.lock");
         crate::fs_util::verify_single_link_regular_or_missing(&lock_path)
             .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
@@ -76,7 +86,7 @@ impl SqliteStore {
         match file.try_lock() {
             Ok(()) => {
                 let _ = crate::fs_util::tighten_open_file(&file);
-                Ok(file)
+                Ok(DbLock(file))
             }
             Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Init(format!(
                 "数据目录数据库已被另一个 SqliteStore 实例占用（{}），禁止并发打开",
@@ -188,7 +198,7 @@ impl SqliteStore {
         memory: bool,
         read_only: bool,
         attachments_dir: Option<PathBuf>,
-        db_lock: Option<std::fs::File>,
+        db_lock: Option<DbLock>,
     ) -> Result<Self, StoreError> {
         // 单机 SQLite WAL 同时仅允许一路写事务，4 路连接即可打满并发读并避免多实例场景耗尽 macOS 默认 256 FD 软上限。
         let pool = SqlitePoolOptions::new()
