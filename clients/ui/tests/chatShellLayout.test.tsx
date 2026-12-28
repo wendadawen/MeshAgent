@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../src/bridge/mock";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
@@ -457,5 +458,43 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
     render(<ProcessCard online />);
     fireEvent.click(screen.getByRole("button", { name: "展开" }));
     expect(screen.getByText(/Opus 4\.6.*1M/)).toBeTruthy();
+  });
+
+  it("AppShell 先于通信桥挂载时，桥接就绪后仍能自动同步初始全屏态与后续全屏切换", async () => {
+    let emitFs: ((v: boolean) => void) | null = null;
+    const base = createMockBridge();
+    const macBridge = {
+      ...base,
+      capabilities: {
+        ...base.capabilities,
+        platform: "macos" as const,
+      },
+      isFullScreen: async () => true,
+      onFullScreenChange: (listener: (v: boolean) => void) => {
+        emitFs = listener;
+        return () => {
+          emitFs = null;
+        };
+      },
+    };
+    const { container } = render(<AppShell />);
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.getAttribute("data-fullscreen")).toBeNull();
+
+    const stop = connection.startConnection(macBridge);
+    try {
+      await waitFor(() => expect(root.getAttribute("data-fullscreen")).toBe("true"));
+      expect(root.getAttribute("data-platform")).toBe("macos");
+      act(() => {
+        emitFs?.(false);
+      });
+      expect(root.getAttribute("data-fullscreen")).toBeNull();
+      act(() => {
+        emitFs?.(true);
+      });
+      expect(root.getAttribute("data-fullscreen")).toBe("true");
+    } finally {
+      stop();
+    }
   });
 });

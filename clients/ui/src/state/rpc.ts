@@ -38,11 +38,71 @@ const hubGen = new Map<string, number>();
 const hubNetworkSeq = new Map<string, number>();
 const hubNetworkCommittedSeq = new Map<string, number>();
 const epochListeners = new Set<() => void>();
+let windowFullScreen = false;
+let fullScreenSeq = 0;
+let offBridgeFullScreen: (() => void) | null = null;
+const fullScreenListeners = new Set<(fullscreen: boolean) => void>();
+
+function emitWindowFullScreen(next: boolean) {
+  if (windowFullScreen === next) return;
+  windowFullScreen = next;
+  for (const listener of [...fullScreenListeners]) listener(next);
+}
 
 export const getBridge = () => bridge;
 export const setBridge = (next: ClientBridge | null) => {
+  offBridgeFullScreen?.();
+  offBridgeFullScreen = null;
   bridge = next;
+  const seq = (fullScreenSeq += 1);
+  if (!next) {
+    emitWindowFullScreen(false);
+    return;
+  }
+  offBridgeFullScreen =
+    next.onFullScreenChange?.((value) => {
+      if (seq === fullScreenSeq) emitWindowFullScreen(Boolean(value));
+    }) ?? null;
+  if (next.isFullScreen) {
+    void next
+      .isFullScreen()
+      .then((value) => {
+        if (seq === fullScreenSeq) emitWindowFullScreen(Boolean(value));
+      })
+      .catch(() => undefined);
+  } else {
+    emitWindowFullScreen(false);
+  }
 };
+
+export function resetWindowFullScreen() {
+  offBridgeFullScreen?.();
+  offBridgeFullScreen = null;
+  fullScreenSeq += 1;
+  emitWindowFullScreen(false);
+}
+
+export const getWindowFullScreen = (): boolean => windowFullScreen;
+
+export const isWindowFullScreen = (): Promise<boolean> => {
+  if (!bridge?.isFullScreen) return Promise.resolve(windowFullScreen);
+  const seq = fullScreenSeq;
+  return bridge
+    .isFullScreen()
+    .then((value) => {
+      const next = Boolean(value);
+      if (seq === fullScreenSeq) emitWindowFullScreen(next);
+      return next;
+    })
+    .catch(() => windowFullScreen);
+};
+
+export function subscribeWindowFullScreen(listener: (fullscreen: boolean) => void): () => void {
+  fullScreenListeners.add(listener);
+  return () => {
+    fullScreenListeners.delete(listener);
+  };
+}
 export function requireBridge(): ClientBridge {
   if (!bridge) throw new Error("通信桥未就绪");
   return bridge;

@@ -6,7 +6,12 @@ import { Lightbox, Toasts } from "../components/overlays";
 import { selectSession } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { pruneCodeReaderHubs } from "../state/codeReader";
-import { capabilities, isWindowFullScreen, subscribeWindowFullScreen } from "../state/connection";
+import {
+  capabilities,
+  getWindowFullScreen,
+  isWindowFullScreen,
+  subscribeWindowFullScreen,
+} from "../state/connection";
 import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../state/desktopBrowser";
 import { downloadFile } from "../state/downloads";
 import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";
@@ -347,10 +352,11 @@ export function AppShell() {
   }, []);
 
   const platform = capabilities().platform;
-  const [fullScreen, setFullScreen] = useState(false);
+  const [fullScreen, setFullScreen] = useState(getWindowFullScreen);
 
   useEffect(() => {
     let active = true;
+    setFullScreen(getWindowFullScreen());
     void isWindowFullScreen().then((value) => {
       if (active) setFullScreen(Boolean(value));
     });

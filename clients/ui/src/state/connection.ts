@@ -81,10 +81,12 @@ export {
   createNativeHtmlPreview,
   currentHubEpoch,
   currentHubGen,
+  getWindowFullScreen,
   invoke,
   isHubEpoch,
   isHubGen,
   isIgnoringBatteryOptimizations,
+  isWindowFullScreen,
   openExternalUrl,
   openLocalPath,
   openWorkspaceEditor,
@@ -92,12 +94,9 @@ export {
   requestIgnoreBatteryOptimizations,
   saveNativeFile,
   subscribeHostResume,
+  subscribeWindowFullScreen,
   updateHubNetwork,
 } from "./rpc";
-export const isWindowFullScreen = (): Promise<boolean> =>
-  rpc.getBridge()?.isFullScreen?.() ?? Promise.resolve(false);
-export const subscribeWindowFullScreen = (listener: (fullscreen: boolean) => void): (() => void) =>
-  rpc.getBridge()?.onFullScreenChange?.(listener) ?? (() => undefined);
 
 /** 切换/移除或同 Hub 重连时清理在途批次并递增代际号（同 Hub 重连先 sync_only 刷空尾部增量）。 */
 function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
@@ -282,6 +281,7 @@ export function startConnection(b: ClientBridge): () => void {
     off();
     catchupCtrl.cancel();
     if (rpc.isGeneration(gen)) {
+      rpc.resetWindowFullScreen();
       cancelAllCacheWrites();
       clearReviewAnnotationsForHub(useMesh.getState().hubId);
       clearQueueHeld();
