@@ -23,6 +23,19 @@ pub(super) struct PreparedInterruptAll {
 }
 
 impl SessionManager {
+    /// 返回当前正在执行或等待审批的非归档会话总数（覆盖主会话与全部子会话）。
+    pub async fn active_session_count(&self) -> usize {
+        let lives: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
+        let mut count = 0usize;
+        for live in lives {
+            let st = live.inner.lock().await;
+            if !st.session.archived && is_busy(st.session.status) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息。
     pub async fn promote_queued_message(
         &self,

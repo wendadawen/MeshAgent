@@ -30,6 +30,9 @@ export function AboutPage() {
   const {
     update,
     installing,
+    activeWork,
+    canPreserveLocalHub,
+    canDeferUntilIdle,
     notes,
     isLongNotes,
     notesExpanded,
@@ -41,6 +44,9 @@ export function AboutPage() {
     canRetryInstall,
     requestInstall,
     confirmInstall,
+    deferInstall,
+    forceInstallNow,
+    cancelDeferred,
     cancelConfirm,
   } = useUpdateAction();
 
@@ -53,6 +59,8 @@ export function AboutPage() {
 
   const appVer = formatAppVersion(update.current, connection) ?? "—";
 
+  const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（仅重启窗口，后台任务不断）" : "";
+
   const statusText = (() => {
     switch (update.status) {
       case "checking":
@@ -60,9 +68,11 @@ export function AboutPage() {
       case "up_to_date":
         return `${appVer} · 已是最新版本`;
       case "available":
-        return `${appVer} · 发现新版本 v${update.version}`;
+        return `${appVer} · 发现新版本 v${update.version}${hotSwapSuffix}`;
       case "ready":
-        return `${appVer} · v${update.version} 已就绪，重启即可生效`;
+        return `${appVer} · v${update.version} 已就绪${hotSwapSuffix || "，重启即可生效"}`;
+      case "waiting_idle":
+        return `${appVer} · 已预约空闲后自动更新至 v${update.version}（${update.activeWork} 个任务运行中）`;
       case "downloading":
         return `正在下载 v${update.version}（${update.percent}%）`;
       case "installing":
@@ -78,7 +88,8 @@ export function AboutPage() {
     checking ||
     update.status === "checking" ||
     update.status === "downloading" ||
-    update.status === "installing";
+    update.status === "installing" ||
+    update.status === "waiting_idle";
   const trimmedCustomUrl = customUrl.trim();
   const canSaveCustom =
     trimmedCustomUrl.length > 0 &&
@@ -101,7 +112,16 @@ export function AboutPage() {
       <Card>
         <Row label="MeshAgent" sub={statusText} mono={update.status === "idle"}>
           {supported ? (
-            update.status === "ready" || update.status === "available" ? (
+            update.status === "waiting_idle" ? (
+              <span className={styles.inline}>
+                <Button size="sm" disabled={installing} onClick={cancelDeferred}>
+                  取消预约
+                </Button>
+                <Button size="sm" variant="primary" disabled={installing} onClick={forceInstallNow}>
+                  强制重启
+                </Button>
+              </span>
+            ) : update.status === "ready" || update.status === "available" ? (
               <Button size="sm" variant="primary" disabled={installing} onClick={requestInstall}>
                 {installing ? "准备中…" : primaryLabel}
               </Button>
@@ -134,9 +154,20 @@ export function AboutPage() {
             <Button size="xs" disabled={installing} onClick={cancelConfirm}>
               稍后
             </Button>
-            <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
-              {installing ? "准备中…" : "确认重启更新"}
-            </Button>
+            {canDeferUntilIdle ? (
+              <>
+                <Button size="xs" disabled={installing} onClick={confirmInstall}>
+                  强制重启
+                </Button>
+                <Button size="xs" variant="primary" disabled={installing} onClick={deferInstall}>
+                  {installing ? "准备中…" : "空闲后自动更新"}
+                </Button>
+              </>
+            ) : (
+              <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
+                {installing ? "准备中…" : "确认重启更新"}
+              </Button>
+            )}
           </div>
         ) : null}
         {notes ? (

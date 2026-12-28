@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import type {
   ClientBridge,
+  InstallUpdateOptions,
   SetUpdateConfigInput,
   UpdateConfig,
   UpdateState,
@@ -35,13 +36,19 @@ function clearsDismissedOnEvent(update: UpdateState): boolean {
     update.status === "downloading" ||
     update.status === "installing" ||
     update.status === "ready" ||
+    update.status === "waiting_idle" ||
     update.status === "idle" ||
     update.status === "up_to_date"
   );
 }
 
 function isActiveOrReadyInstallState(status: UpdateState["status"]): boolean {
-  return status === "downloading" || status === "installing" || status === "ready";
+  return (
+    status === "downloading" ||
+    status === "installing" ||
+    status === "ready" ||
+    status === "waiting_idle"
+  );
 }
 
 function nextActionPhase(
@@ -171,7 +178,10 @@ export async function initUpdater(bridge: ClientBridge) {
       useUpdater.setState({ state, actionPhase: nextActionPhase(null, state, false) });
     }
     const latestState: UpdateState = useUpdater.getState().state;
-    const skipAutoCheck = latestState.status === "ready" || isInstallNotAppliedError(latestState);
+    const skipAutoCheck =
+      latestState.status === "ready" ||
+      latestState.status === "waiting_idle" ||
+      isInstallNotAppliedError(latestState);
     if (supported && configReady && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
       silentCheckRunning = true;
       const silentSeenEvents = eventSeq;
@@ -258,7 +268,7 @@ export async function checkForUpdates() {
   }
 }
 
-export async function installUpdate() {
+export async function installUpdate(options?: InstallUpdateOptions) {
   const bridge = activeBridge;
   if (!bridge || installBusy) return;
   installBusy = true;
@@ -268,7 +278,7 @@ export async function installUpdate() {
   checkBusy = false;
   useUpdater.setState({ installing: true, checking: false, dismissedVersion: null });
   try {
-    const notice = await bridge.installUpdate();
+    const notice = await bridge.installUpdate(options);
     if (activeBridge !== bridge) return;
     if (typeof notice === "string" && notice.trim()) {
       toast(notice.trim(), "alert");
@@ -298,6 +308,16 @@ export async function installUpdate() {
         actionPhase: s.state.status === "error" ? s.actionPhase : null,
       }));
     }
+  }
+}
+
+export async function cancelDeferredUpdate() {
+  const bridge = activeBridge;
+  if (!bridge?.cancelDeferredUpdate) return;
+  try {
+    await bridge.cancelDeferredUpdate();
+  } catch (err) {
+    if (activeBridge === bridge) reportError(err);
   }
 }
 

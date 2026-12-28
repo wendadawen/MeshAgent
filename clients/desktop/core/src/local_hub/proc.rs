@@ -16,6 +16,8 @@ const PORT_POLL_STEP: Duration = Duration::from_millis(50);
 const PAIRING_FILE: &str = "pairing.code";
 const MAX_PAIRING_CODE_BYTES: u64 = 1024;
 const MAX_SERVER_JSON_BYTES: u64 = 64 * 1024;
+const MAX_ACTIVITY_JSON_BYTES: u64 = 8 * 1024;
+const ACTIVITY_REL_PATH: &str = "runtime/activity.json";
 
 /// `server.json` 读取状态，区分「文件缺失」与「损坏/超限/非法软链」，避免误杀健康托管 Hub。
 #[derive(Debug)]
@@ -25,12 +27,34 @@ pub(super) enum ServerRead {
     Ready(ServerFile),
 }
 
-/// Hub 写出的服务发现文件 `server.json`（包含探活地址与必填进程号）。
-#[derive(Debug, Deserialize)]
+/// Hub 写出的服务发现文件 `server.json`（包含探活地址、进程号、版本号、协议版本与内嵌归属）。
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct ServerFile {
     ws_url: String,
     listen_addr: String,
     pub(super) pid: u32,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) protocol_version: Option<u16>,
+    #[serde(default)]
+    pub(super) embedded: bool,
+}
+
+/// 同机 Hub 实时活跃负载快照（读取自 `runtime/activity.json`）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HubActivity {
+    pub(super) active_sessions: usize,
+    pub(super) active_bg_tasks: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityFileDto {
+    pid: u32,
+    #[serde(default)]
+    active_sessions: usize,
+    #[serde(default)]
+    active_bg_tasks: usize,
 }
 
 pub(super) fn default_data_dir() -> Result<PathBuf, String> {
@@ -73,19 +97,59 @@ pub(super) async fn is_server_pid_valid(
     .unwrap_or(false)
 }
 
+/// 服务发现文件存在、记录的 PID 仍存活且确为目标 `mesh-server`、并且监听端口可连通时，返回完整元信息。
+pub(super) async fn read_ready_server(
+    dir: &Path,
+    expected_server_bin: Option<&Path>,
+    managed_pid: Option<u32>,
+) -> Option<ServerFile> {
+    let meta = read_server(dir).await?;
+    if !is_server_pid_valid(meta.pid, expected_server_bin, managed_pid).await {
+        return None;
+    }
+    probe_tcp(&tcp_target(&meta)).await.then_some(meta)
+}
+
 /// 服务发现文件存在、记录的 PID 仍存活且确为本进程托管子进程或目标 `mesh-server`、并且监听端口可连通，才算 Hub 正在运行。
 pub(super) async fn is_ready(
     dir: &Path,
     expected_server_bin: Option<&Path>,
     managed_pid: Option<u32>,
 ) -> bool {
-    let Some(meta) = read_server(dir).await else {
-        return false;
-    };
-    if !is_server_pid_valid(meta.pid, expected_server_bin, managed_pid).await {
-        return false;
-    }
-    probe_tcp(&tcp_target(&meta)).await
+    read_ready_server(dir, expected_server_bin, managed_pid)
+        .await
+        .is_some()
+}
+
+/// 读取并核验属于指定 PID 的 `runtime/activity.json`（缺失、损坏、软链或 PID 失配时回落 0）。
+pub(super) async fn read_activity(dir: &Path, expected_pid: u32) -> HubActivity {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if dir_is_symlink(&dir) {
+            return HubActivity::default();
+        }
+        let runtime_dir = dir.join("runtime");
+        if dir_is_symlink(&runtime_dir) {
+            return HubActivity::default();
+        }
+        let Ok(text) =
+            read_regular_file_capped(&dir.join(ACTIVITY_REL_PATH), MAX_ACTIVITY_JSON_BYTES)
+        else {
+            return HubActivity::default();
+        };
+        let Ok(dto) = serde_json::from_str::<ActivityFileDto>(&text) else {
+            return HubActivity::default();
+        };
+        if dto.pid != expected_pid {
+            return HubActivity::default();
+        }
+        HubActivity {
+            active_sessions: dto.active_sessions,
+            active_bg_tasks: dto.active_bg_tasks,
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<String, std::io::Error> {
@@ -200,6 +264,7 @@ pub(super) fn launch(
     // mesh-server 自身负责写入并按上限轮转 server.log，父进程不重复打开重定向，避免双写与轮转后 inode 泄漏。
     let mut cmd = Command::new(binary);
     cmd.env("MESHAGENT_HOME", data_dir)
+        .env("MESHAGENT_EMBEDDED_HUB", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -319,7 +384,7 @@ fn path_binary() -> Option<PathBuf> {
     None
 }
 
-fn server_file_name() -> &'static str {
+pub(super) fn server_file_name() -> &'static str {
     if cfg!(windows) {
         "mesh-server.exe"
     } else {

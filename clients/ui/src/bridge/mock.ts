@@ -562,6 +562,7 @@ export function createMockBridge(
     getUpdateState: async () => ({ status: "idle", current: hub.server().version }),
     checkUpdate: async () => ({ status: "up_to_date", current: hub.server().version }),
     installUpdate: noop,
+    cancelDeferredUpdate: noop,
     getUpdateConfig: async () => updateConfig,
     setUpdateConfig: async (input) => (
       (updateConfig = { ...updateConfig, ...input }),

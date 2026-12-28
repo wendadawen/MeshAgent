@@ -89,15 +89,35 @@ export interface SetUpdateConfigInput {
   autoCheck: boolean;
 }
 
+/** 安装桌面端更新时的策略参数（全部可选，缺省按协议兼容性与本机忙碌态自动分流）。 */
+export interface InstallUpdateOptions {
+  forceHubRestart?: boolean;
+  deferIfBusy?: boolean;
+  localSessionsBusy?: number;
+}
+
 /** 客户端应用内更新状态快照。 */
 export type UpdateState =
   | { status: "idle"; current: string }
   | { status: "checking"; current: string }
   | { status: "up_to_date"; current: string }
-  | { status: "available"; current: string; version: string; notes: string | null }
+  | {
+      status: "available";
+      current: string;
+      version: string;
+      notes: string | null;
+      protocolVersion?: number | null;
+    }
   | { status: "downloading"; current: string; version: string; percent: number }
   | { status: "installing"; current: string; version: string }
-  | { status: "ready"; current: string; version: string; notes: string | null }
+  | {
+      status: "ready";
+      current: string;
+      version: string;
+      notes: string | null;
+      protocolVersion?: number | null;
+    }
+  | { status: "waiting_idle"; current: string; version: string; activeWork: number }
   | { status: "error"; current: string; message: string };
 
 /** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */
@@ -105,6 +125,12 @@ export interface LocalHubStatus {
   supported: boolean;
   running: boolean;
   pairingCode: string | null;
+  version?: string | null;
+  protocolVersion?: number | null;
+  embedded?: boolean;
+  activeSessions?: number;
+  activeBgTasks?: number;
+  autoUpgradePending?: boolean;
 }
 
 /** 客户端运行的宿主平台类型。 */
@@ -261,7 +287,9 @@ export interface ClientBridge {
   /** 检查是否有新版本。 */
   checkUpdate(): Promise<UpdateState>;
   /** 下载并安装已发现的新版本（桌面端完成后重启；Android 需要引导权限时返回提示文案）。 */
-  installUpdate(): Promise<string | void>;
+  installUpdate(options?: InstallUpdateOptions): Promise<string | void>;
+  /** 取消已预约的「空闲后自动更新」（仅桌面端支持）。 */
+  cancelDeferredUpdate?(): Promise<void>;
   /** 读取更新加速与自动检查配置。 */
   getUpdateConfig(): Promise<UpdateConfig>;
   /** 保存更新加速与自动检查配置。 */

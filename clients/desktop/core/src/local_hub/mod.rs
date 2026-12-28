@@ -2,8 +2,12 @@
 //!
 //! 启动 Hub 是「这台机器能运行程序」的能力，不是 Link 特权；停止 Hub 与其它 Link 一样走协议指令。
 
+mod activity;
 mod proc;
 mod stop;
+
+pub use activity::LocalHubRuntimeSummary;
+use activity::{ensure_private_data_dir, reject_symlink_data_dir, remove_server_file_if_safe};
 
 #[cfg(windows)]
 pub(crate) use stop::CREATE_NO_WINDOW;
@@ -29,6 +33,14 @@ pub struct LocalHubStatus {
     pub supported: bool,
     pub running: bool,
     pub pairing_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u16>,
+    pub embedded: bool,
+    pub active_sessions: usize,
+    pub active_bg_tasks: usize,
+    pub auto_upgrade_pending: bool,
 }
 
 /// 启动选项（生产环境走默认数据目录与端口，集成测试可注入独立目录与随机端口）。
@@ -156,29 +168,29 @@ impl LocalHub {
     }
 
     pub async fn status(&self) -> LocalHubStatus {
-        let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {
-            let _ = self.reap_exited();
-            self.peek_managed_pid()
-        } else {
-            self.peek_managed_pid()
-        };
-        let Ok(dir) = self.data_dir() else {
-            return LocalHubStatus {
-                supported: true,
-                running: false,
-                pairing_code: None,
-            };
-        };
-        let running = proc::is_ready(&dir, self.options.server_bin.as_deref(), managed_pid).await;
-        let pairing_code = if running {
+        let summary = self.runtime_summary().await;
+        let pairing_code = if summary.running
+            && let Ok(dir) = self.data_dir()
+        {
             proc::read_pairing_code(&dir).await
         } else {
             None
         };
+        let auto_upgrade_pending = self
+            .options
+            .app_version
+            .as_deref()
+            .is_some_and(|ver| summary.is_outdated_embedded(ver));
         LocalHubStatus {
             supported: true,
-            running,
+            running: summary.running,
             pairing_code,
+            version: summary.version,
+            protocol_version: summary.protocol_version,
+            embedded: summary.embedded,
+            active_sessions: summary.active_sessions,
+            active_bg_tasks: summary.active_bg_tasks,
+            auto_upgrade_pending,
         }
     }
 
@@ -427,13 +439,14 @@ impl LocalHub {
                 return (None, Ok(false));
             }
             tracing::info!(pid, path = %expected_canon.display(), "升级前优雅停止复用态内嵌同机 Hub");
-            match stop::terminate_pid_gracefully(
-                pid,
-                &expected_canon,
-                #[cfg(unix)]
-                file_id,
-                graceful_timeout,
-            ) {
+            match stop::terminate_verified_pid(pid, graceful_timeout, || {
+                stop::process_matches_target(
+                    pid,
+                    &expected_canon,
+                    #[cfg(unix)]
+                    file_id,
+                )
+            }) {
                 stop::TerminateOutcome::Stopped => (None, Ok(true)),
                 stop::TerminateOutcome::AlreadyExited => (None, Ok(false)),
                 stop::TerminateOutcome::SkippedMismatch => (
@@ -557,41 +570,6 @@ fn lock_child(
     child: &Mutex<Option<Child>>,
 ) -> Result<std::sync::MutexGuard<'_, Option<Child>>, String> {
     child.lock().map_err(|_| "同机 Hub 状态锁异常".to_string())
-}
-
-fn reject_symlink_data_dir(dir: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err("数据目录不能是符号链接".into()),
-        Ok(meta) if !meta.is_dir() => Err("数据目录路径不是目录".into()),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("无法检查数据目录: {err}")),
-    }
-}
-
-fn ensure_private_data_dir(dir: &Path) -> Result<(), String> {
-    reject_symlink_data_dir(dir)?;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(dir)
-        .map_err(|err| format!("无法创建数据目录: {err}"))?;
-    Ok(())
-}
-
-fn remove_server_file_if_safe(dir: &Path) -> Result<(), String> {
-    reject_symlink_data_dir(dir)?;
-    let server_file = dir.join("server.json");
-    match std::fs::remove_file(server_file) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("无法清理陈旧 server.json: {err}")),
-    }
 }
 
 #[cfg(test)]

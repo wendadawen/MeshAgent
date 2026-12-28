@@ -1,8 +1,9 @@
 // 更新横幅与关于页交互单测：Ready 态更新日志展示/折叠、无活跃会话直启、有活跃会话二次确认、只读 DMG 防循环提示。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
+import { EMPTY_LOCAL_HUB } from "../src/state/localHub";
 import { useMesh } from "../src/state/store";
 import { countActiveSessions, initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
@@ -16,7 +17,13 @@ import { createTestBridge } from "./fixtures/bridge";
 
 afterEach(() => {
   cleanup();
-  useMesh.setState({ sessions: [] });
+  useMesh.setState({
+    sessions: [],
+    hubs: [],
+    hubId: null,
+    localHub: EMPTY_LOCAL_HUB,
+    connection: { state: "disconnected", reason: null },
+  });
   useUpdater.setState({
     supported: true,
     state: { status: "idle", current: "0.7.0" },
@@ -317,5 +324,170 @@ describe("updaterFlow", () => {
     expect(
       classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
     ).toBe("download");
+  });
+
+  it("桌面端本机 Hub 正忙且协议兼容时一键热更新仅重启窗口，协议变更时支持空闲后自动更新与取消预约", async () => {
+    const installUpdate = vi.fn(async () => undefined);
+    const cancelDeferredUpdate = vi.fn(async () => undefined);
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true, canStartLocalHub: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.10.4" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      installUpdate,
+      cancelDeferredUpdate,
+    });
+    await initUpdater(bridge);
+    useMesh.setState({
+      hubId: "h1",
+      hubs: [
+        {
+          hubId: "h1",
+          name: "Mac",
+          lanUrls: ["ws://127.0.0.1:39771/ws"],
+          relayUrl: null,
+          networkMode: "auto",
+        },
+      ],
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        version: "0.10.4",
+        protocolVersion: 5,
+        embedded: true,
+        activeSessions: 1,
+        activeBgTasks: 1,
+      },
+      sessions: [
+        makeSession({
+          id: "s1",
+          title: "后台编译",
+          provider: "codex",
+          model: "gpt-5",
+          status: "running",
+        }),
+      ],
+    });
+
+    // 1) 同协议版本：直显「仅重启窗口，后台任务不断」且一键即走无断流更新
+    onUpdateEvent({
+      status: "ready",
+      current: "0.10.4",
+      version: "0.10.5",
+      notes: null,
+      protocolVersion: 5,
+    });
+    const view = render(<UpdateBanner />);
+    expect(screen.getByText(/仅重启窗口，后台任务不断/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
+    await waitFor(() => expect(installUpdate).toHaveBeenCalledWith({ localSessionsBusy: 1 }));
+
+    // 2) 协议版本升级：弹出「空闲后自动更新」与「强制重启」
+    installUpdate.mockClear();
+    act(() => {
+      onUpdateEvent({
+        status: "ready",
+        current: "0.10.4",
+        version: "1.0.0",
+        notes: null,
+        protocolVersion: 6,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
+    expect(installUpdate).not.toHaveBeenCalled();
+    expect(screen.getByText(/本次更新需重启后台，当前有 2 个任务运行中/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "空闲后自动更新" }));
+    await waitFor(() =>
+      expect(installUpdate).toHaveBeenCalledWith({ deferIfBusy: true, localSessionsBusy: 1 }),
+    );
+
+    // 3) waiting_idle 态展示等待任务数，支持取消预约或强制立即重启
+    installUpdate.mockClear();
+    act(() => {
+      onUpdateEvent({
+        status: "waiting_idle",
+        current: "0.10.4",
+        version: "1.0.0",
+        activeWork: 2,
+      });
+    });
+    expect(screen.getByText(/已预约自动更新至 v1\.0\.0（等待当前 2 个任务空闲）/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消预约" }));
+    await waitFor(() => expect(cancelDeferredUpdate).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "强制重启" }));
+    await waitFor(() => expect(installUpdate).toHaveBeenCalledWith({ forceHubRestart: true }));
+    view.unmount();
+  });
+
+  it("热更新后旧版内嵌 Hub 仍在跑任务时展示空闲自动切新提示，手动点击立即重启需二次确认", async () => {
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true, canStartLocalHub: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.10.5" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        version: "0.10.4",
+        protocolVersion: 5,
+        embedded: true,
+        activeSessions: 1,
+        activeBgTasks: 1,
+      }),
+    });
+    const stopConn = (await import("../src/state/connection")).startConnection(bridge);
+    try {
+      await initUpdater(bridge);
+      useMesh.setState({
+        hubId: "h1",
+        hubs: [
+          {
+            hubId: "h1",
+            name: "Mac",
+            lanUrls: ["ws://127.0.0.1:39771/ws"],
+            relayUrl: null,
+            networkMode: "auto",
+          },
+        ],
+        connection: {
+          state: "connected",
+          server: {
+            node_id: "h1",
+            name: "Mac",
+            version: "0.10.4",
+            platform: "macos",
+            data_dir: "/tmp/mesh",
+            log_path: "/tmp/mesh/server.log",
+          },
+          link: null,
+          latestSeq: 1,
+          latencyMs: 2,
+          via: "lan",
+        },
+        localHub: {
+          supported: true,
+          running: true,
+          pairingCode: null,
+          version: "0.10.4",
+          protocolVersion: 5,
+          embedded: true,
+          activeSessions: 1,
+          activeBgTasks: 1,
+        },
+      });
+
+      render(<UpdateBanner />);
+      expect(
+        screen.getByText("本机 Hub 仍在运行旧版 v0.10.4（2 个任务运行中，空闲后自动切至 v0.10.5）"),
+      ).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "立即重启" }));
+      expect(screen.getByText("立即重启将中断运行中任务")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "确认重启" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      expect(screen.queryByText("立即重启将中断运行中任务")).toBeNull();
+    } finally {
+      stopConn();
+    }
   });
 });

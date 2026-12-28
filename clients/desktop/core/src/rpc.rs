@@ -14,6 +14,7 @@ use crate::commands::{
 };
 use crate::editor::mesh_open_workspace_editor;
 use crate::notify::NotifyTarget;
+use crate::updater::InstallOptions;
 
 /// Electron → Core 单行请求帧。
 #[derive(Debug, Deserialize)]
@@ -325,7 +326,16 @@ async fn dispatch_inner(
         "mesh_update_state" => to_json(state.updater.state_snapshot()),
         "mesh_update_check" => to_json(state.updater.check_manual().await?),
         "mesh_update_install" => {
-            state.updater.install_manual().await?;
+            let opts: InstallOptions = if params.is_null() {
+                InstallOptions::default()
+            } else {
+                parse_params(params)?
+            };
+            state.updater.install_manual(opts).await?;
+            Ok(Value::Null)
+        }
+        "mesh_update_cancel_deferred" => {
+            state.updater.cancel_deferred_install();
             Ok(Value::Null)
         }
         "mesh_update_config" => to_json(state.updater.get_config().await),

@@ -1,7 +1,9 @@
-// 顶部更新提示条：发现新版本、预下载就绪、更新异常重试或本机 Hub 落后时提供轻量操作与更新日志。
+// 顶部更新提示条：发现新版本、预下载就绪、无断流热更新、空闲预约、异常重试或本机 Hub 待切新提示。
 
+import { useEffect, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/controls";
+import { refreshLocalHub } from "../state/connection";
 import { upgradeLocalHub } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
@@ -13,10 +15,15 @@ export function UpdateBanner() {
   const dismissed = useUpdater((s) => s.dismissedVersion);
   const { localOutdated } = useHubStatus();
   const busy = useMesh((s) => s.localHubBusy);
+  const localHub = useMesh((s) => s.localHub);
+  const [confirmOutdatedRestart, setConfirmOutdatedRestart] = useState(false);
   const {
     update,
     checking,
     installing,
+    activeWork,
+    canPreserveLocalHub,
+    canDeferUntilIdle,
     notes,
     isLongNotes,
     notesExpanded,
@@ -29,14 +36,39 @@ export function UpdateBanner() {
     canRetryInstall,
     requestInstall,
     confirmInstall,
+    deferInstall,
+    forceInstallNow,
+    cancelDeferred,
     cancelConfirm,
   } = useUpdateAction();
+
+  // 旧版内嵌 Hub 等待空闲切新期间，定时同步真实活跃任务计数并在归零后自动收起确认态。
+  const outdatedKey = localOutdated
+    ? `${localOutdated.serverVersion}->${localOutdated.appVersion}`
+    : null;
+  useEffect(() => {
+    if (!outdatedKey) {
+      setConfirmOutdatedRestart(false);
+      return;
+    }
+    void refreshLocalHub().catch(() => undefined);
+    const id = window.setInterval(() => {
+      void refreshLocalHub().catch(() => undefined);
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [outdatedKey]);
+
+  useEffect(() => {
+    if (activeWork === 0 && confirmOutdatedRestart) setConfirmOutdatedRestart(false);
+  }, [activeWork, confirmOutdatedRestart]);
 
   if (
     (update.status === "ready" || update.status === "available") &&
     dismissed !== update.version
   ) {
     const isReady = update.status === "ready";
+    const hotSwapSuffix =
+      canPreserveLocalHub && activeWork > 0 ? "（仅重启窗口，后台任务不断）" : "";
     return (
       <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
         <div className={styles.row}>
@@ -44,8 +76,8 @@ export function UpdateBanner() {
             <Icon name="download" size={13} />
             <span>
               {isReady
-                ? `v${update.version} 已就绪，重启即可生效`
-                : `发现新版本 v${update.version}`}
+                ? `v${update.version} 已就绪${hotSwapSuffix || "，重启即可生效"}`
+                : `发现新版本 v${update.version}${hotSwapSuffix}`}
             </span>
           </span>
           <span className={styles.acts}>
@@ -57,9 +89,30 @@ export function UpdateBanner() {
             {confirming ? (
               <>
                 <span className={styles.confirmNote}>{confirmNote}</span>
-                <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
-                  {installing ? "准备中…" : "确认重启更新"}
-                </Button>
+                {canDeferUntilIdle ? (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={installing}
+                      onClick={deferInstall}
+                    >
+                      {installing ? "准备中…" : "空闲后自动更新"}
+                    </Button>
+                    <Button size="xs" disabled={installing} onClick={confirmInstall}>
+                      强制重启
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={installing}
+                    onClick={confirmInstall}
+                  >
+                    {installing ? "准备中…" : "确认重启更新"}
+                  </Button>
+                )}
                 <Button size="xs" disabled={installing} onClick={cancelConfirm}>
                   取消
                 </Button>
@@ -85,6 +138,27 @@ export function UpdateBanner() {
             <div className={styles.notes}>{notes}</div>
           </div>
         ) : null}
+      </div>
+    );
+  }
+
+  if (update.status === "waiting_idle") {
+    return (
+      <div className={`${styles.banner} ${styles.accent}`}>
+        <span className={styles.msg}>
+          <Icon name="spin" size={13} spin />
+          <span>
+            已预约自动更新至 v{update.version}（等待当前 {update.activeWork} 个任务空闲）
+          </span>
+        </span>
+        <span className={styles.acts}>
+          <Button size="xs" disabled={installing} onClick={cancelDeferred}>
+            取消预约
+          </Button>
+          <Button size="xs" variant="primary" disabled={installing} onClick={forceInstallNow}>
+            强制重启
+          </Button>
+        </span>
       </div>
     );
   }
@@ -171,24 +245,54 @@ export function UpdateBanner() {
   }
 
   if (localOutdated) {
+    const outdatedBusy = activeWork > 0;
+    const autoManaged = Boolean(localHub.embedded);
+    const msg = autoManaged
+      ? outdatedBusy
+        ? `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（${activeWork} 个任务运行中，空闲后自动切至 v${localOutdated.appVersion}）`
+        : `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（空闲时将自动切至 v${localOutdated.appVersion}）`
+      : `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（当前应用 v${localOutdated.appVersion}）`;
     return (
       <div className={`${styles.banner} ${styles.accent}`}>
         <span className={styles.msg}>
           <Icon name="restore" size={13} />
-          <span>
-            本机 Hub 仍在运行旧版 v{localOutdated.serverVersion}（当前应用 v
-            {localOutdated.appVersion}）
-          </span>
+          <span>{msg}</span>
         </span>
         <span className={styles.acts}>
-          <Button
-            size="xs"
-            variant="primary"
-            disabled={busy}
-            onClick={() => void upgradeLocalHub()}
-          >
-            {busy ? "重启中…" : "重启换新"}
-          </Button>
+          {confirmOutdatedRestart && outdatedBusy ? (
+            <>
+              <span className={styles.confirmNote}>立即重启将中断运行中任务</span>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmOutdatedRestart(false);
+                  void upgradeLocalHub();
+                }}
+              >
+                {busy ? "重启中…" : "确认重启"}
+              </Button>
+              <Button size="xs" disabled={busy} onClick={() => setConfirmOutdatedRestart(false)}>
+                取消
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="xs"
+              variant={autoManaged && outdatedBusy ? undefined : "primary"}
+              disabled={busy}
+              onClick={() => {
+                if (outdatedBusy) {
+                  setConfirmOutdatedRestart(true);
+                  return;
+                }
+                void upgradeLocalHub();
+              }}
+            >
+              {busy ? "重启中…" : autoManaged && outdatedBusy ? "立即重启" : "重启换新"}
+            </Button>
+          )}
         </span>
       </div>
     );

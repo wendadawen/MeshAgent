@@ -67,6 +67,7 @@ pub struct VerifiedDesktopRelease {
     pub url: Url,
     pub signature: String,
     pub notes: Option<String>,
+    pub protocol_version: Option<u16>,
     pub winning_prefix: Option<String>,
 }
 
@@ -75,6 +76,8 @@ struct DesktopManifest {
     version: String,
     #[serde(default)]
     notes: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u16>,
     #[serde(default)]
     platforms: HashMap<String, DesktopPlatformEntry>,
 }
@@ -126,6 +129,7 @@ fn parse_desktop_manifest(
         url: asset_url,
         signature: sig.to_owned(),
         notes,
+        protocol_version: manifest.protocol_version,
         winning_prefix: prefix.map(str::to_owned),
     }))
 }
@@ -399,6 +403,7 @@ mod tests {
     fn parse_desktop_manifest_validates_repo_version_and_signature() {
         let body = serde_json::json!({
             "version": "0.9.0",
+            "protocol_version": 5,
             "notes": "Electron 真浏览器升级",
             "platforms": {
                 "darwin-aarch64": {
@@ -419,6 +424,7 @@ mod tests {
         .expect("parse ok")
         .expect("found newer");
         assert_eq!(parsed.version, "0.9.0");
+        assert_eq!(parsed.protocol_version, Some(5));
         assert_eq!(parsed.notes.as_deref(), Some("Electron 真浏览器升级"));
 
         // 非官方仓库下载链接必须被拒绝。

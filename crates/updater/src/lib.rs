@@ -39,6 +39,8 @@ pub use mirror::{
     build_download_attempts, is_allowed_endpoint_download, probe_check_attempts, system_proxy_url,
 };
 pub use state::{UpdaterCore, apply_config_in_dir, load_config_in_dir};
+#[cfg(feature = "http")]
+pub use util::is_newer_version;
 pub use util::{download_progress_pct, is_same_version};
 
 /// 跨端统一的更新包缓存子目录名（桌面端与移动端共用，避免目录名漂移）。
@@ -79,6 +81,8 @@ pub enum UpdateStateDto {
         current: String,
         version: String,
         notes: Option<String>,
+        #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u16>,
     },
     Downloading {
         current: String,
@@ -89,6 +93,14 @@ pub enum UpdateStateDto {
         current: String,
         version: String,
         notes: Option<String>,
+        #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u16>,
+    },
+    WaitingIdle {
+        current: String,
+        version: String,
+        #[serde(rename = "activeWork")]
+        active_work: usize,
     },
     Installing {
         current: String,

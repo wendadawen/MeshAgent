@@ -154,7 +154,7 @@ pub fn download_progress_pct(downloaded: u64, total: u64) -> Option<u64> {
 
 /// 判断远端版本是否严格高于当前版本。
 #[cfg(any(feature = "http", test))]
-pub(crate) fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
+pub fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
     let cur = parse_semver(current)?;
     let rem = parse_semver(remote)?;
     Ok(rem.cmp_precedence(&cur).is_gt())

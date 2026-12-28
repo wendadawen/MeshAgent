@@ -187,8 +187,14 @@ export function createElectronBridge(): ClientBridge {
     getUpdateState: () =>
       callLocal<UpdateState>("mesh_update_state", undefined, "读取更新状态失败"),
     checkUpdate: () => callLocal<UpdateState>("mesh_update_check", undefined, "检查更新失败"),
-    installUpdate: () =>
-      callLocal<string | void>("mesh_update_install", undefined, "下载安装更新失败"),
+    installUpdate: (options) =>
+      callLocal<string | void>(
+        "mesh_update_install",
+        options ? { ...options } : undefined,
+        "下载安装更新失败",
+      ),
+    cancelDeferredUpdate: () =>
+      callLocal<void>("mesh_update_cancel_deferred", undefined, "取消预约更新失败"),
     getUpdateConfig: () =>
       callLocal<UpdateConfig>("mesh_update_config", undefined, "读取更新配置失败"),
     setUpdateConfig: (input: SetUpdateConfigInput) =>

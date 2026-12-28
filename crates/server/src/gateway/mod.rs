@@ -1,5 +1,6 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
+mod activity;
 pub mod auth;
 mod discovery;
 mod errors;
@@ -14,7 +15,9 @@ mod stream_sync;
 mod supervisor;
 pub(crate) mod workspace;
 
-pub(crate) use self::discovery::{Discovery, DiscoveryFile, remove_discovery_if_owned};
+pub(crate) use self::discovery::{
+    Discovery, DiscoveryFile, DiscoveryMeta, remove_discovery_if_owned,
+};
 use self::idempotency::IdempotencyCache;
 use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
 use std::path::PathBuf;
@@ -262,15 +265,18 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         .await?;
     let pid = std::process::id();
     let discovery_path = data_dir.join("server.json");
-    let discovery = Discovery::new(
-        discovery_path.clone(),
-        ws_url.clone(),
-        listen_addr.clone(),
-        info.node_id.clone(),
-        pub_key.clone(),
+    let discovery = Discovery::new(DiscoveryMeta {
+        path: discovery_path.clone(),
+        ws_url: ws_url.clone(),
+        listen_addr: listen_addr.clone(),
+        node_id: info.node_id.clone(),
+        pub_key: pub_key.clone(),
         pid,
-    );
+        version: info.version.clone(),
+        embedded: discovery::is_embedded_hub(),
+    });
     discovery.write(&current.name).await?;
+    let activity_path = data_dir.join(activity::ACTIVITY_REL_PATH);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
@@ -305,12 +311,27 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
     let handle_discovery = discovery_path.clone();
     let discovery_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_discovery_done = Arc::clone(&discovery_done);
+    let activity_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let activity_task = activity::spawn_activity_tracker(
+        activity_path.clone(),
+        pid,
+        Arc::clone(&state.sessions),
+        Arc::clone(&state.bg_tasks),
+        state.ephemeral_tx.clone(),
+        stop_rx.clone(),
+    )
+    .await;
     let relay_node_id = info.node_id.clone();
     tokio::spawn(async move {
         let _discovery = DiscoveryFile {
             path: discovery_path,
             pid,
             done: task_discovery_done,
+        };
+        let _activity = activity::ActivityFile {
+            path: activity_path,
+            pid,
+            done: activity_done,
         };
         let relay_task = tokio::spawn(relay_supervisor(
             relay_rx,
@@ -329,10 +350,14 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             async {
                 let _ = relay_task.await;
             },
+            async {
+                let _ = activity_task.await;
+            },
             state.bg_tasks.shutdown(),
             state.web_preview.shutdown(),
             state.sessions.shutdown_all(),
         );
+        drop(_activity);
         drop(_discovery);
         drop(state);
         let _ = done_tx.send(());

@@ -57,14 +57,16 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
         data_dir: data_dir.display().to_string(),
         log_path: data_dir.join("server.log").display().to_string(),
     };
-    let discovery = Discovery::new(
-        data_dir.join("server.json"),
-        "ws://127.0.0.1:0".into(),
-        "127.0.0.1:0".into(),
-        meta.node_id.clone(),
-        auth.pub_key_base64(),
-        std::process::id(),
-    );
+    let discovery = Discovery::new(DiscoveryMeta {
+        path: data_dir.join("server.json"),
+        ws_url: "ws://127.0.0.1:0".into(),
+        listen_addr: "127.0.0.1:0".into(),
+        node_id: meta.node_id.clone(),
+        pub_key: auth.pub_key_base64(),
+        pid: std::process::id(),
+        version: meta.version.clone(),
+        embedded: false,
+    });
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir.clone());
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;
     let dir = TempDir {

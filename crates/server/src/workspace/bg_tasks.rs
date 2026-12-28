@@ -116,6 +116,20 @@ impl BackgroundTaskManager {
         active
     }
 
+    /// 返回当前运行中的后台命令、待触发定时器、在途启动名额及待投递唤醒总数。
+    pub async fn active_task_count(&self) -> usize {
+        let mut count = self.reserved_spawns.active_session_ids().len();
+        let guard = self.tasks.lock().await;
+        for bucket in guard.values() {
+            count += bucket
+                .items
+                .iter()
+                .filter(|task| task.is_running() || task.pending().is_some())
+                .count();
+        }
+        count
+    }
+
     pub(super) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.stopping.subscribe()
     }

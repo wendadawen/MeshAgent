@@ -8,7 +8,24 @@ use tokio::sync::Mutex;
 
 use crate::ServerError;
 
-/// 服务发现文件 `server.json`：桌面端据此找到并连接本机 Hub。
+/// 判断当前 `mesh-server` 是否由桌面端应用包内嵌拉起（用于区分外部独立 Hub）。
+pub(crate) fn is_embedded_hub() -> bool {
+    std::env::var("MESHAGENT_EMBEDDED_HUB").is_ok_and(|v| v.trim() == "1")
+}
+
+/// 构造 `Discovery` 所需的不可变服务元信息。
+pub(crate) struct DiscoveryMeta {
+    pub path: PathBuf,
+    pub ws_url: String,
+    pub listen_addr: String,
+    pub node_id: String,
+    pub pub_key: String,
+    pub pid: u32,
+    pub version: String,
+    pub embedded: bool,
+}
+
+/// 服务发现文件 `server.json`：桌面端据此找到并连接本机 Hub，并核验版本、协议号与内嵌归属。
 pub(crate) struct Discovery {
     pub(super) path: PathBuf,
     ws_url: String,
@@ -16,25 +33,22 @@ pub(crate) struct Discovery {
     node_id: String,
     pub_key: String,
     pid: u32,
+    version: String,
+    embedded: bool,
     pub(super) write_lock: Mutex<()>,
 }
 
 impl Discovery {
-    pub(crate) fn new(
-        path: PathBuf,
-        ws_url: String,
-        listen_addr: String,
-        node_id: String,
-        pub_key: String,
-        pid: u32,
-    ) -> Self {
+    pub(crate) fn new(meta: DiscoveryMeta) -> Self {
         Self {
-            path,
-            ws_url,
-            listen_addr,
-            node_id,
-            pub_key,
-            pid,
+            path: meta.path,
+            ws_url: meta.ws_url,
+            listen_addr: meta.listen_addr,
+            node_id: meta.node_id,
+            pub_key: meta.pub_key,
+            pid: meta.pid,
+            version: meta.version,
+            embedded: meta.embedded,
             write_lock: Mutex::new(()),
         }
     }
@@ -48,6 +62,9 @@ impl Discovery {
             "node_name": name,
             "pub_key": &self.pub_key,
             "pid": self.pid,
+            "version": &self.version,
+            "protocol_version": mesh_protocol::PROTOCOL_VERSION,
+            "embedded": self.embedded,
         });
         let bytes = serde_json::to_vec_pretty(&value)
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
@@ -97,19 +114,27 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("mesh-discovery-{}", uuid::Uuid::new_v4()));
         let path = dir.join("server.json");
-        let discovery = Discovery::new(
-            path.clone(),
-            "ws://127.0.0.1:39771".into(),
-            "127.0.0.1:39771".into(),
-            "node-1".into(),
-            "pub-1".into(),
-            std::process::id(),
-        );
+        let discovery = Discovery::new(DiscoveryMeta {
+            path: path.clone(),
+            ws_url: "ws://127.0.0.1:39771".into(),
+            listen_addr: "127.0.0.1:39771".into(),
+            node_id: "node-1".into(),
+            pub_key: "pub-1".into(),
+            pid: std::process::id(),
+            version: "0.10.5".into(),
+            embedded: true,
+        });
         discovery.write("演示主机").await?;
         let raw = std::fs::read_to_string(&path)?;
         let val: serde_json::Value = serde_json::from_str(&raw)?;
         assert_eq!(val["node_name"], "演示主机");
         assert_eq!(val["pid"], std::process::id());
+        assert_eq!(val["version"], "0.10.5");
+        assert_eq!(
+            val["protocol_version"],
+            u64::from(mesh_protocol::PROTOCOL_VERSION)
+        );
+        assert_eq!(val["embedded"], true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

@@ -37,7 +37,10 @@ pub(super) fn check_install_location_writable(
     Ok(bundle.to_path_buf())
 }
 
-/// 在更新闸门保护下执行：解压验签归档 → 原子替换 `.app` → 优雅停内嵌 Hub → 写安装防循环记录。
+/// 在更新闸门保护下执行：解压验签归档 → 原子替换 `.app` → 按策略停/保留内嵌 Hub → 写安装防循环记录。
+///
+/// 当 `preserve_running_hub` 为 `true`（本机有任务运行且新旧协议兼容）时，仅原子替换磁盘 `.app`
+/// 并跳过停止正在运行的旧 `mesh-server`，让新版桌面壳重启后继续无感连回原 Hub，待空闲再平滑切新。
 pub(super) async fn execute_archive_install(
     local_hub: &LocalHub,
     app_data_dir: &Path,
@@ -45,9 +48,14 @@ pub(super) async fn execute_archive_install(
     archive_path: &Path,
     current: &str,
     version: &str,
+    preserve_running_hub: bool,
 ) -> Result<(), String> {
     let gate = local_hub.enter_update_gate();
-    let stop_plan = local_hub.prepare_embedded_stop().await;
+    let stop_plan = if preserve_running_hub {
+        None
+    } else {
+        Some(local_hub.prepare_embedded_stop().await)
+    };
 
     let bundle = app_bundle.to_path_buf();
     let archive = archive_path.to_path_buf();
@@ -61,15 +69,25 @@ pub(super) async fn execute_archive_install(
         return Err(err);
     }
 
-    let stopped = local_hub.stop_embedded_with_plan(stop_plan).await;
-    let resume_local_hub = match &stopped {
-        Ok(true) => true,
-        Ok(false) => false,
-        Err(err) => err.stopped_running,
+    let resume_local_hub = if let Some(plan) = stop_plan {
+        let stopped = local_hub.stop_embedded_with_plan(plan).await;
+        let resume = match &stopped {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(err) => err.stopped_running,
+        };
+        if let Err(err) = stopped {
+            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {}", err.message);
+        }
+        resume
+    } else {
+        tracing::info!(
+            from = current,
+            to = version,
+            "检测到本机 Hub 正忙且协议兼容，已跳过停服并保留后台任务继续运行"
+        );
+        false
     };
-    if let Err(err) = stopped {
-        tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {}", err.message);
-    }
     if let Err(err) = InstallRecord::record_attempt_in_dir(
         Some(app_data_dir),
         current,
@@ -189,6 +207,60 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(old_app.join("Contents/ver.txt"))?,
             "new"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_archive_install_preserve_hub_skips_stop_and_sets_resume_false()
+    -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let old_app = root.path().join("MeshAgent.app");
+        std::fs::create_dir_all(old_app.join("Contents"))?;
+        std::fs::write(old_app.join("Contents/ver.txt"), b"0.10.4")?;
+
+        let src_dir = tempfile::tempdir()?;
+        let new_app = src_dir.path().join("MeshAgent.app");
+        std::fs::create_dir_all(new_app.join("Contents"))?;
+        std::fs::write(new_app.join("Contents/ver.txt"), b"0.10.5")?;
+
+        let archive = root.path().join("MeshAgent.app.tar.gz");
+        let status = std::process::Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(src_dir.path())
+            .arg("MeshAgent.app")
+            .status()?;
+        assert!(status.success());
+
+        let hub = LocalHub::with_options(crate::local_hub::LocalHubOptions {
+            data_dir: Some(data_dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        execute_archive_install(
+            &hub,
+            data_dir.path(),
+            &old_app,
+            &archive,
+            "0.10.4",
+            "0.10.5",
+            true,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+
+        assert_eq!(
+            std::fs::read_to_string(old_app.join("Contents/ver.txt"))?,
+            "0.10.5"
+        );
+        let rec = mesh_updater::load_install_record_in_dir(Some(data_dir.path()))
+            .await
+            .expect("install record written");
+        assert!(
+            !rec.resume_local_hub,
+            "保留运行中 Hub 时不得标记重启后重拉 Hub"
         );
         Ok(())
     }

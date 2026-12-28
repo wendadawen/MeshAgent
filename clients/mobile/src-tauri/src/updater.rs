@@ -70,6 +70,7 @@ pub async fn mesh_update_check(
                     current,
                     version,
                     notes,
+                    protocol_version: None,
                 },
             ))
         }
@@ -85,6 +86,7 @@ pub async fn mesh_update_check(
                         current,
                         version,
                         notes,
+                        protocol_version: None,
                     },
                 ));
             }
@@ -188,6 +190,7 @@ pub async fn mesh_update_install(
             current,
             version,
             notes,
+            protocol_version: None,
         },
     );
     Ok(Some(path_str))

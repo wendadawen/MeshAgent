@@ -409,7 +409,7 @@ export function restartLocalHub() {
   );
 }
 
-function refreshLocalHub(gen = rpc.currentGeneration()) {
+export function refreshLocalHub(gen = rpc.currentGeneration()) {
   return localHub.refreshLocalHubStatus(rpc.getBridge(), () => rpc.isGeneration(gen));
 }
 

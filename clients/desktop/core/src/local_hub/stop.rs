@@ -69,12 +69,11 @@ pub(super) fn terminate_child_gracefully(child: &mut Child, timeout: Duration) -
     }
 }
 
-/// 优雅停止经可执行文件路径核验后的复用态 PID（`expected_canon` 须在磁盘替换前预规范化）。
-pub(super) fn terminate_pid_gracefully(
+/// 优雅停止经自定义校验器确认身份的目标 PID（Unix 先发 `SIGTERM` 等待退出，超时再升级 `SIGKILL`）。
+pub(super) fn terminate_verified_pid(
     pid: u32,
-    expected_canon: &Path,
-    #[cfg(unix)] expected_file_id: Option<FileId>,
     timeout: Duration,
+    matches: impl FnMut() -> bool,
 ) -> TerminateOutcome {
     if pid <= 1 || pid == std::process::id() {
         return TerminateOutcome::SkippedMismatch;
@@ -91,14 +90,7 @@ pub(super) fn terminate_pid_gracefully(
     };
     terminate_pid_with(
         PidTerminateOps {
-            matches: || {
-                process_matches_target(
-                    pid,
-                    expected_canon,
-                    #[cfg(unix)]
-                    expected_file_id,
-                )
-            },
+            matches,
             send_graceful: || send_signal(false),
             wait_exit: || wait_pid_exit(pid, timeout),
             is_alive: || is_pid_alive(pid),
@@ -571,23 +563,23 @@ fn paths_match_canonical_inner(
 }
 
 fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let parent = path.parent()?;
-    let name = path.file_name()?;
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
-    Some(canon_parent.join(name))
+    std::fs::canonicalize(path).ok().or_else(|| {
+        Some(
+            std::fs::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?),
+        )
+    })
 }
 
 fn equal_paths(left: &Path, right: &Path, ignore_case: bool) -> bool {
     if !ignore_case {
         return left == right;
     }
-    let normalize = |p: &Path| {
+    let norm = |p: &Path| {
         crate::commands::strip_windows_verbatim_str(&p.to_string_lossy()).replace('/', "\\")
     };
-    normalize(left).eq_ignore_ascii_case(&normalize(right))
+    norm(left).eq_ignore_ascii_case(&norm(right))
 }
 
 #[cfg(test)]
