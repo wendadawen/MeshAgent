@@ -3,11 +3,23 @@
 // - 自动换行模式：逐行 Grid 等高对齐，天然零横向滚动条。
 
 import { memo, useCallback, useRef, type MouseEvent } from "react";
+import {
+  applySearchHighlight,
+  type DiffGapDescriptor,
+  type ExpandDirection,
+  type ExpandedSideBySideRow,
+  type LineSearchRange,
+} from "./diffContext";
 import { highlightDiffLine } from "./diffHighlight";
-import { splitDiffLinePrefix, type SideBySideRow, type WordDiffSegment } from "./diffWord";
+import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
 import type { ParsedDiffLine } from "./diffParser";
-import type { DiffLineClickInfo, DiffSelectedRange } from "./DiffFileSection";
-import { isLineSelected } from "./DiffFileSection";
+import {
+  DiffGapRow,
+  isLineSelected,
+  type DiffLineClickInfo,
+  type DiffSelectedRange,
+} from "./DiffFileSection";
+import searchStyles from "./DiffSearchBar.module.css";
 import styles from "./DiffLines.module.css";
 
 function splitCellClass(
@@ -47,6 +59,7 @@ const SplitCell = memo(function SplitCell(props: {
   filePath: string;
   line: ParsedDiffLine | null;
   wordSegments?: readonly WordDiffSegment[] | null;
+  searchRanges?: readonly LineSearchRange[];
   isLeft: boolean;
   inGrid: boolean;
   selectable: boolean;
@@ -58,6 +71,7 @@ const SplitCell = memo(function SplitCell(props: {
     filePath,
     line,
     wordSegments,
+    searchRanges,
     isLeft,
     inGrid,
     selectable,
@@ -98,12 +112,23 @@ const SplitCell = memo(function SplitCell(props: {
       : line.kind === "del"
         ? styles.markerDel
         : styles.markerCtx;
-  const rendered = highlightDiffLine(filePath, content, wordSegments, markCls, keyPrefix);
+  const highlighted = highlightDiffLine(filePath, content, wordSegments, markCls, keyPrefix);
+  const rendered =
+    searchRanges && searchRanges.length > 0
+      ? applySearchHighlight(
+          highlighted,
+          searchRanges,
+          searchStyles.searchHit,
+          searchStyles.searchHitActive,
+          keyPrefix,
+        )
+      : highlighted;
 
   return (
     <div
       className={splitCellClass(line, selected, clickable, isLeft, inGrid)}
       data-diff-kind={line.kind}
+      data-diff-row-key={keyPrefix}
       data-selected={selected ? "true" : undefined}
     >
       {clickable ? (
@@ -130,13 +155,26 @@ const SplitCell = memo(function SplitCell(props: {
 
 export const DiffSideBySide = memo(function DiffSideBySide(props: {
   filePath: string;
-  rows: readonly SideBySideRow[];
+  rows: readonly ExpandedSideBySideRow[];
+  searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
+  loadingGapId?: string | null;
   wordWrap: boolean;
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
+  onExpandGap?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
-  const { filePath, rows, wordWrap, selectable, selectedRange, onLineClick } = props;
+  const {
+    filePath,
+    rows,
+    searchRangeMap,
+    loadingGapId,
+    wordWrap,
+    selectable,
+    selectedRange,
+    onExpandGap,
+    onLineClick,
+  } = props;
   const leftPaneRef = useRef<HTMLDivElement | null>(null);
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
   const syncingRef = useRef<"left" | "right" | null>(null);
@@ -161,6 +199,17 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
     return (
       <div className={`${styles.splitBody} ${styles.wrap}`}>
         {rows.map((row) => {
+          if (row.kind === "gap") {
+            return (
+              <div key={row.key} className={styles.splitSpanRow}>
+                <DiffGapRow
+                  gap={row.gap}
+                  loading={loadingGapId === row.gap.id}
+                  onExpand={onExpandGap}
+                />
+              </div>
+            );
+          }
           if (row.kind === "span") {
             const spanCls =
               row.line.kind === "hunk"
@@ -179,6 +228,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 filePath={filePath}
                 line={row.left}
                 wordSegments={row.wordDiff?.oldSegments}
+                searchRanges={searchRangeMap?.get(`${row.key}:l`)}
                 isLeft
                 inGrid
                 selectable={selectable}
@@ -190,6 +240,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 filePath={filePath}
                 line={row.right}
                 wordSegments={row.wordDiff?.newSegments}
+                searchRanges={searchRangeMap?.get(`${row.key}:r`)}
                 isLeft={false}
                 inGrid
                 selectable={selectable}
@@ -213,6 +264,21 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
       >
         <div className={styles.splitScrollInner}>
           {rows.map((row) => {
+            if (row.kind === "gap") {
+              return (
+                <div
+                  key={`${row.key}:l`}
+                  className={`${styles.splitSpanCell} ${styles.gapSplitCell}`}
+                >
+                  <DiffGapRow
+                    gap={row.gap}
+                    sticky
+                    loading={loadingGapId === row.gap.id}
+                    onExpand={onExpandGap}
+                  />
+                </div>
+              );
+            }
             if (row.kind === "span") {
               const spanCls =
                 row.line.kind === "hunk"
@@ -230,6 +296,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 filePath={filePath}
                 line={row.left}
                 wordSegments={row.wordDiff?.oldSegments}
+                searchRanges={searchRangeMap?.get(`${row.key}:l`)}
                 isLeft
                 inGrid={false}
                 selectable={selectable}
@@ -249,6 +316,17 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
       >
         <div className={styles.splitScrollInner}>
           {rows.map((row) => {
+            if (row.kind === "gap") {
+              return (
+                <div
+                  key={`${row.key}:r`}
+                  className={`${styles.splitSpanCell} ${styles.gapSpacer}`}
+                  aria-hidden="true"
+                >
+                  <span className={styles.code}> </span>
+                </div>
+              );
+            }
             if (row.kind === "span") {
               const spanCls =
                 row.line.kind === "hunk"
@@ -266,6 +344,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 filePath={filePath}
                 line={row.right}
                 wordSegments={row.wordDiff?.newSegments}
+                searchRanges={searchRangeMap?.get(`${row.key}:r`)}
                 isLeft={false}
                 inGrid={false}
                 selectable={selectable}

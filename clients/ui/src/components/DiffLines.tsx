@@ -1,4 +1,4 @@
-// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、自动换行、横滑贴左与宽屏左右对照。
+// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、自动换行、横滑贴左、左右对照、Diff 内搜索与上下文展开。
 
 import {
   memo,
@@ -9,11 +9,23 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type ReactNode,
 } from "react";
 import { useFontScale } from "./asyncHooks";
 import {
+  applyGapExpansion,
+  buildExpandedSideBySideRows,
+  expandBlockDisplayItems,
+  type DiffDisplayItem,
+  type DiffGapDescriptor,
+  type ExpandDirection,
+  type ExpandedSideBySideRow,
+  type GapExpansionMap,
+} from "./diffContext";
+import {
   DiffFileHeader,
   DiffFileSection,
+  DiffGapRow,
   DiffRow,
   isLineSelected,
   type DiffLineClickInfo,
@@ -25,10 +37,12 @@ import {
   type DiffFileBlock,
   type ParsedDiffLine,
 } from "./diffParser";
+import { DiffSearchBar, useDiffPaneSearch } from "./DiffSearchBar";
 import { DiffSideBySide } from "./DiffSideBySide";
 import { buildBlockDiffModel, type WordDiffSegment } from "./diffWord";
 import { useVirtualWindow } from "./useVirtualWindow";
 import syntaxStyles from "./syntax.module.css";
+import searchStyles from "./DiffSearchBar.module.css";
 import styles from "./DiffLines.module.css";
 
 export type { DiffLineClickInfo } from "./DiffFileSection";
@@ -60,11 +74,13 @@ function dispatchScrollHint(
 
 type FlatDiffRow =
   | { kind: "header"; key: string; block: DiffFileBlock }
+  | { kind: "gap"; key: string; gap: DiffGapDescriptor }
   | {
       kind: "line";
       key: string;
       filePath: string;
       line: ParsedDiffLine;
+      expanded?: boolean;
       wordSegments?: readonly WordDiffSegment[];
     };
 
@@ -91,6 +107,14 @@ export const DiffLines = memo(function DiffLines(props: {
   selectedRange?: DiffSelectedRange | null;
   wordWrap?: boolean;
   layout?: "unified" | "split";
+  /** 可选完整源码行（用于 Diff Hunk 按需展开上下文）。 */
+  sourceLines?: readonly string[] | null;
+  /** 可选懒加载源码行回调（首次点击展开上下文时才触发）。 */
+  loadSourceLines?: () => Promise<string[] | null>;
+  /** 可选受控 Diff 内搜索条开关（仅 variant="pane" 生效）。 */
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  searchFocusTick?: number;
   onLineClick?: (info: DiffLineClickInfo) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -104,10 +128,16 @@ export const DiffLines = memo(function DiffLines(props: {
     selectedRange = null,
     wordWrap = false,
     layout = "unified",
+    sourceLines = null,
+    loadSourceLines,
+    searchOpen: controlledSearchOpen,
+    onSearchOpenChange,
+    searchFocusTick = 0,
     onLineClick,
     onOpenFile,
   } = props;
 
+  const isPane = variant === "pane";
   const blocks = useMemo(
     () => parsedBlocks ?? parseUnifiedDiff(diff, filePath),
     [parsedBlocks, diff, filePath],
@@ -119,16 +149,94 @@ export const DiffLines = memo(function DiffLines(props: {
 
   const hasBlocks = blocks.length > 0;
   const showFileHeaders = collapsibleFiles && hasStructuredHeaders(blocks);
-  const isSplit = variant === "pane" && layout === "split";
+  const isSplit = isPane && layout === "split";
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
   const [wrapLimit, setWrapLimit] = useState(WRAP_BATCH_SIZE);
   const collapsedRef = useRef(collapsedMap);
   collapsedRef.current = collapsedMap;
 
+  // 上下文按需展开状态（按 blocks 切换重置，首次点击才懒加载源码）
+  const [expansions, setExpansions] = useState<GapExpansionMap>({});
+  const [loadedSource, setLoadedSource] = useState<string[] | null>(null);
+  const [sourceFailed, setSourceFailed] = useState(false);
+  const [loadingGapId, setLoadingGapId] = useState<string | null>(null);
+  const sourceGenRef = useRef(0);
+  const sourcePromiseRef = useRef<Promise<string[] | null> | null>(null);
+  const paneHostRef = useRef<HTMLDivElement | null>(null);
+  const rootRef = useRef<HTMLPreElement | null>(null);
+
   useEffect(() => {
     setCollapsedMap({});
     setWrapLimit(WRAP_BATCH_SIZE);
+    sourceGenRef.current += 1;
+    sourcePromiseRef.current = null;
+    setExpansions({});
+    setLoadedSource(null);
+    setSourceFailed(false);
+    setLoadingGapId(null);
   }, [blocks]);
+
+  const effectiveSourceLines = sourceLines ?? loadedSource;
+  const allowContextExpand =
+    isPane &&
+    blocks.length === 1 &&
+    !sourceFailed &&
+    (effectiveSourceLines !== null || Boolean(loadSourceLines));
+
+  const handleExpandGap = useCallback(
+    (gap: DiffGapDescriptor, direction: ExpandDirection) => {
+      if (effectiveSourceLines !== null) {
+        setExpansions((prev) => applyGapExpansion(prev, gap, direction));
+        return;
+      }
+      if (!loadSourceLines) return;
+      const gen = sourceGenRef.current;
+      setLoadingGapId(gap.id);
+      const pending =
+        sourcePromiseRef.current ??
+        (sourcePromiseRef.current = Promise.resolve()
+          .then(() => loadSourceLines())
+          .catch(() => null));
+      void pending.then((lines) => {
+        if (sourceGenRef.current !== gen) return;
+        setLoadingGapId((cur) => (cur === gap.id ? null : cur));
+        if (!Array.isArray(lines)) {
+          sourcePromiseRef.current = null;
+          setSourceFailed(true);
+          return;
+        }
+        setLoadedSource(lines);
+        setExpansions((prev) => applyGapExpansion(prev, gap, direction));
+      });
+    },
+    [effectiveSourceLines, loadSourceLines],
+  );
+
+  const blockItems = useMemo<DiffDisplayItem[][]>(
+    () =>
+      blocks.map((block, bi) =>
+        expandBlockDisplayItems(
+          block,
+          effectiveSourceLines,
+          expansions,
+          allowContextExpand && bi === 0,
+        ),
+      ),
+    [blocks, effectiveSourceLines, expansions, allowContextExpand],
+  );
+
+  const sideBySideBlocks = useMemo<ExpandedSideBySideRow[][]>(() => {
+    if (!isSplit) return [];
+    return blocks.map((block, bi) => {
+      const items = blockItems[bi]!;
+      const model = blockModels[bi]!;
+      const hasContextChange =
+        allowContextExpand && bi === 0 && items.some((it) => it.kind === "gap" || it.expanded);
+      return hasContextChange
+        ? buildExpandedSideBySideRows(items, model.wordDiffByIndex, block.key)
+        : model.sideBySideRows;
+    });
+  }, [isSplit, blocks, blockItems, blockModels, allowContextExpand]);
 
   const toggleFile = useCallback(
     (key: string) => {
@@ -182,10 +290,9 @@ export const DiffLines = memo(function DiffLines(props: {
     [allCollapsed, blocks],
   );
 
-  // 按未折叠总行数决定是否启用统一虚拟化布局；自动换行或左右分栏不使用固定行高虚拟定位。
   const totalUncollapsedRows = useMemo(
-    () => blocks.reduce((acc, b) => acc + (showFileHeaders ? 1 : 0) + b.lines.length, 0),
-    [blocks, showFileHeaders],
+    () => blockItems.reduce((acc, items) => acc + (showFileHeaders ? 1 : 0) + items.length, 0),
+    [blockItems, showFileHeaders],
   );
   const useUnifiedLayout = !wordWrap && !isSplit && totalUncollapsedRows > VIRTUAL_THRESHOLD;
 
@@ -195,26 +302,34 @@ export const DiffLines = memo(function DiffLines(props: {
     for (let bi = 0; bi < blocks.length; bi += 1) {
       const block = blocks[bi]!;
       const model = blockModels[bi];
-      if (showFileHeaders) {
-        out.push({ kind: "header", key: `h:${block.key}`, block });
-      }
+      const items = blockItems[bi]!;
+      if (showFileHeaders) out.push({ kind: "header", key: `h:${block.key}`, block });
       if (!collapsedMap[block.key]) {
-        for (let i = 0; i < block.lines.length; i += 1) {
-          out.push({
-            kind: "line",
-            key: `l:${block.key}:${i}`,
-            filePath: block.path,
-            line: block.lines[i]!,
-            wordSegments: model?.wordDiffByIndex.get(i),
-          });
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i]!;
+          if (item.kind === "gap") {
+            out.push({ kind: "gap", key: item.gap.id, gap: item.gap });
+          } else {
+            out.push({
+              kind: "line",
+              key: `l:${block.key}:${i}`,
+              filePath: block.path,
+              line: item.line,
+              expanded: item.expanded,
+              wordSegments:
+                item.origIndex !== undefined
+                  ? model?.wordDiffByIndex.get(item.origIndex)
+                  : undefined,
+            });
+          }
         }
       }
     }
     return out;
-  }, [useUnifiedLayout, blocks, blockModels, showFileHeaders, collapsedMap]);
+  }, [useUnifiedLayout, blocks, blockModels, blockItems, showFileHeaders, collapsedMap]);
 
   const fontScale = useFontScale();
-  const rowHeight = Math.round((variant === "pane" ? PANE_ROW_H : CARD_ROW_H) * fontScale);
+  const rowHeight = Math.round((isPane ? PANE_ROW_H : CARD_ROW_H) * fontScale);
   const headerHeight = Math.round(HEADER_ROW_H * fontScale);
   const offsets = useMemo<number[] | undefined>(() => {
     if (!useUnifiedLayout || flatRows.length === 0) return undefined;
@@ -228,7 +343,6 @@ export const DiffLines = memo(function DiffLines(props: {
     return table;
   }, [useUnifiedLayout, flatRows, headerHeight, rowHeight]);
 
-  const rootRef = useRef<HTMLPreElement | null>(null);
   useLayoutEffect(() => {
     if (!hasBlocks) return;
     rootRef.current?.style.setProperty("--diff-row-h", `${rowHeight}px`);
@@ -241,17 +355,39 @@ export const DiffLines = memo(function DiffLines(props: {
     offsets,
     threshold: VIRTUAL_THRESHOLD,
     overscan: OVERSCAN_LINES,
-    resolveScroller: () =>
-      rootRef.current ? findScrollContainer(rootRef.current, variant === "pane") : null,
+    resolveScroller: () => (rootRef.current ? findScrollContainer(rootRef.current, isPane) : null),
     anchorRef: rootRef,
     resetKey: diff,
   });
 
-  const isFlatPane = variant === "pane" && !showFileHeaders && blocks.length === 1;
+  const search = useDiffPaneSearch({
+    enabled: isPane,
+    hasBlocks,
+    isSplit,
+    wordWrap,
+    useUnifiedLayout,
+    blocks,
+    blockItems,
+    sideBySideBlocks,
+    flatRows,
+    collapsedMap,
+    offsets,
+    rowHeight,
+    wrapLimit,
+    wrapBatchSize: WRAP_BATCH_SIZE,
+    setWrapLimit,
+    controlledOpen: controlledSearchOpen,
+    onOpenChange: onSearchOpenChange,
+    externalFocusTick: searchFocusTick,
+    paneHostRef,
+    scrollerRef: rootRef,
+  });
+
+  const isFlatPane = isPane && !showFileHeaders && blocks.length === 1;
   const cls = [
     styles.root,
     syntaxStyles.syntax,
-    variant === "pane" ? styles.pane : "",
+    isPane ? styles.pane : "",
     isFlatPane ? styles.paneFlat : "",
   ]
     .filter(Boolean)
@@ -271,8 +407,9 @@ export const DiffLines = memo(function DiffLines(props: {
     </div>
   ) : null;
 
+  let content: ReactNode;
   if (useUnifiedLayout) {
-    const rows = [];
+    const rows: ReactNode[] = [];
     for (let i = start; i <= end; i += 1) {
       const item = flatRows[i];
       if (!item) continue;
@@ -287,13 +424,26 @@ export const DiffLines = memo(function DiffLines(props: {
             />
           </div>,
         );
+      } else if (item.kind === "gap") {
+        rows.push(
+          <DiffGapRow
+            key={item.key}
+            gap={item.gap}
+            sticky
+            loading={loadingGapId === item.gap.id}
+            onExpand={handleExpandGap}
+          />,
+        );
       } else {
         rows.push(
           <DiffRow
             key={item.key}
+            rowKey={item.key}
             filePath={item.filePath}
             line={item.line}
             wordSegments={item.wordSegments}
+            searchRanges={search.rangeMap?.get(item.key)}
+            expanded={item.expanded}
             selectable={selectable}
             selected={isLineSelected(item.filePath, item.line, selectedRange)}
             keyPrefix={item.key}
@@ -302,7 +452,7 @@ export const DiffLines = memo(function DiffLines(props: {
         );
       }
     }
-    return (
+    content = (
       <pre ref={rootRef} className={cls}>
         {toolbar}
         <section
@@ -317,87 +467,115 @@ export const DiffLines = memo(function DiffLines(props: {
         </section>
       </pre>
     );
+  } else {
+    let remainingWrap = wordWrap ? wrapLimit : Number.POSITIVE_INFINITY;
+    let totalRemainingLines = 0;
+
+    content = (
+      <pre ref={rootRef} className={cls}>
+        {toolbar}
+        {blocks.map((block, bi) => {
+          const collapsed = Boolean(collapsedMap[block.key]);
+          const model = blockModels[bi]!;
+          const items = blockItems[bi]!;
+          if (isSplit) {
+            const allRows = sideBySideBlocks[bi] ?? model.sideBySideRows;
+            const visibleRows =
+              !collapsed && wordWrap && allRows.length > remainingWrap
+                ? allRows.slice(0, Math.max(0, remainingWrap))
+                : allRows;
+            if (!collapsed && wordWrap) {
+              totalRemainingLines += Math.max(0, allRows.length - visibleRows.length);
+              remainingWrap = Math.max(0, remainingWrap - visibleRows.length);
+            }
+            return (
+              <section key={block.key} className={styles.fileSection} data-diff-file={block.path}>
+                {showFileHeaders ? (
+                  <DiffFileHeader
+                    block={block}
+                    collapsed={collapsed}
+                    onToggle={toggleFile}
+                    onOpenFile={onOpenFile}
+                  />
+                ) : null}
+                {!collapsed ? (
+                  <DiffSideBySide
+                    filePath={block.path}
+                    rows={visibleRows}
+                    searchRangeMap={search.rangeMap}
+                    loadingGapId={loadingGapId}
+                    wordWrap={wordWrap}
+                    selectable={selectable}
+                    selectedRange={selectedRange}
+                    onExpandGap={allowContextExpand && bi === 0 ? handleExpandGap : undefined}
+                    onLineClick={onLineClick}
+                  />
+                ) : null}
+              </section>
+            );
+          }
+
+          const blockLimit =
+            !collapsed && wordWrap && items.length > remainingWrap
+              ? Math.max(0, remainingWrap)
+              : items.length;
+          if (!collapsed && wordWrap) {
+            totalRemainingLines += Math.max(0, items.length - blockLimit);
+            remainingWrap = Math.max(0, remainingWrap - blockLimit);
+          }
+
+          return (
+            <DiffFileSection
+              key={block.key}
+              block={block}
+              items={items}
+              wordDiffByIndex={model.wordDiffByIndex}
+              searchRangeMap={search.rangeMap}
+              loadingGapId={loadingGapId}
+              wordWrap={wordWrap}
+              maxLines={wordWrap ? blockLimit : undefined}
+              collapsed={collapsed}
+              showHeader={showFileHeaders}
+              selectable={selectable}
+              selectedRange={selectedRange}
+              onToggle={toggleFile}
+              onExpandGap={allowContextExpand && bi === 0 ? handleExpandGap : undefined}
+              onLineClick={onLineClick}
+              onOpenFile={onOpenFile}
+            />
+          );
+        })}
+        {wordWrap && totalRemainingLines > 0 ? (
+          <button
+            type="button"
+            className={styles.loadMoreBtn}
+            onClick={() => setWrapLimit((prev) => prev + WRAP_BATCH_SIZE)}
+          >
+            继续加载后续 {Math.min(WRAP_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
+            {totalRemainingLines} 行）
+          </button>
+        ) : null}
+      </pre>
+    );
   }
 
-  let remainingWrap = wordWrap ? wrapLimit : Number.POSITIVE_INFINITY;
-  let totalRemainingLines = 0;
+  if (!isPane) return content;
 
   return (
-    <pre ref={rootRef} className={cls}>
-      {toolbar}
-      {blocks.map((block, bi) => {
-        const collapsed = Boolean(collapsedMap[block.key]);
-        const model = blockModels[bi]!;
-        if (isSplit) {
-          const allRows = model.sideBySideRows;
-          const visibleRows =
-            !collapsed && wordWrap && allRows.length > remainingWrap
-              ? allRows.slice(0, Math.max(0, remainingWrap))
-              : allRows;
-          if (!collapsed && wordWrap) {
-            totalRemainingLines += Math.max(0, allRows.length - visibleRows.length);
-            remainingWrap = Math.max(0, remainingWrap - visibleRows.length);
-          }
-          return (
-            <section key={block.key} className={styles.fileSection} data-diff-file={block.path}>
-              {showFileHeaders ? (
-                <DiffFileHeader
-                  block={block}
-                  collapsed={collapsed}
-                  onToggle={toggleFile}
-                  onOpenFile={onOpenFile}
-                />
-              ) : null}
-              {!collapsed ? (
-                <DiffSideBySide
-                  filePath={block.path}
-                  rows={visibleRows}
-                  wordWrap={wordWrap}
-                  selectable={selectable}
-                  selectedRange={selectedRange}
-                  onLineClick={onLineClick}
-                />
-              ) : null}
-            </section>
-          );
-        }
-
-        const blockLimit =
-          !collapsed && wordWrap && block.lines.length > remainingWrap
-            ? Math.max(0, remainingWrap)
-            : block.lines.length;
-        if (!collapsed && wordWrap) {
-          totalRemainingLines += Math.max(0, block.lines.length - blockLimit);
-          remainingWrap = Math.max(0, remainingWrap - blockLimit);
-        }
-
-        return (
-          <DiffFileSection
-            key={block.key}
-            block={block}
-            wordDiffByIndex={model.wordDiffByIndex}
-            wordWrap={wordWrap}
-            maxLines={wordWrap ? blockLimit : undefined}
-            collapsed={collapsed}
-            showHeader={showFileHeaders}
-            selectable={selectable}
-            selectedRange={selectedRange}
-            onToggle={toggleFile}
-            onLineClick={onLineClick}
-            onOpenFile={onOpenFile}
-          />
-        );
-      })}
-      {wordWrap && totalRemainingLines > 0 ? (
-        <button
-          type="button"
-          className={styles.loadMoreBtn}
-          onClick={() => setWrapLimit((prev) => prev + WRAP_BATCH_SIZE)}
-        >
-          继续加载后续 {Math.min(WRAP_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
-          {totalRemainingLines} 行）
-        </button>
+    <div ref={paneHostRef} className={searchStyles.paneHost} tabIndex={-1}>
+      {search.searchOpen ? (
+        <DiffSearchBar
+          query={search.query}
+          total={search.total}
+          activeIndex={search.activeIndex}
+          focusTick={search.focusTick}
+          onChange={search.setQuery}
+          onPrev={() => search.stepSearch(-1)}
+          onNext={() => search.stepSearch(1)}
+          onClose={search.closeSearch}
+        />
       ) : null}
-    </pre>
+      {content}
+    </div>
   );
 });

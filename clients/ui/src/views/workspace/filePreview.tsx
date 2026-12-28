@@ -9,7 +9,6 @@ import { extractCodeOutline } from "../../lib/codeOutline";
 import { formatBytes } from "../../lib/format";
 import { loadCanvasData } from "../../state/canvas";
 import { capabilities, openExternalUrl } from "../../state/connection";
-import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../../state/desktopBrowser";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import {
   canOpenDownloadOnClient,
@@ -59,6 +58,7 @@ export function FilePreviewPane(props: {
   treePinned?: boolean;
   onToggleTree?: () => void;
   onSearchSymbol?: (symbol: string) => void;
+  onRecordNav?: (loc: { path: string; line?: number }) => void;
   onBack: () => void;
   onStepReview?: (delta: -1 | 1) => void;
   onSelectDir?: (dirPath: string) => void;
@@ -161,6 +161,10 @@ export function FilePreviewPane(props: {
   );
 
   const switchToSourceMode = useCallback(() => setViewMode("source"), []);
+  const handleRecordLine = useCallback(
+    (line: number) => props.onRecordNav?.({ path: file.path, line }),
+    [props.onRecordNav, file.path],
+  );
   const ctrl = useFilePreviewSearch({
     sessionId,
     active,
@@ -173,6 +177,7 @@ export function FilePreviewPane(props: {
     rootRef,
     mdRootRef,
     onSwitchToSourceForSearch: switchToSourceMode,
+    onRecordLine: handleRecordLine,
     onBack: props.onBack,
   });
 
@@ -270,10 +275,14 @@ export function FilePreviewPane(props: {
     () => setPrefs({ diffLayout: diffLayout === "split" ? "unified" : "split" }),
     [setPrefs, diffLayout],
   );
-  const handleSelectOutline = useCallback((line: number) => {
-    setOutlineJump((prev) => ({ line, tick: (prev?.tick ?? 0) + 1 }));
-    setViewMode("source");
-  }, []);
+  const handleSelectOutline = useCallback(
+    (line: number) => {
+      setOutlineJump((prev) => ({ line, tick: (prev?.tick ?? 0) + 1 }));
+      setViewMode("source");
+      props.onRecordNav?.({ path: file.path, line });
+    },
+    [props.onRecordNav, file.path],
+  );
   const handleSelectDir = useCallback(
     (dirPath: string) => {
       if (!props.onSelectDir) return;
@@ -294,10 +303,12 @@ export function FilePreviewPane(props: {
     (next: "preview" | "source" | "diff") => {
       setDiffAutoOpened(false);
       setDiffFallbackNotice(false);
-      if (next === "diff" || (next === "preview" && !isMarkdown)) ctrl.closeSearch();
+      if (viewMode === "diff" || next === "diff" || (next === "preview" && !isMarkdown)) {
+        ctrl.closeSearch();
+      }
       setViewMode(next);
     },
-    [isMarkdown, ctrl.closeSearch],
+    [viewMode, isMarkdown, ctrl.closeSearch],
   );
   const handleTogglePrettyJson = useCallback(() => {
     if (!prettyJson && !canPrettyJson) {
@@ -347,16 +358,11 @@ export function FilePreviewPane(props: {
       ? Math.max(activeTargetLine, safeEndLine ?? activeTargetLine)
       : 0;
 
-  useEffect(() => {
-    if (!ctrl.isFullscreen) return;
-    pushNativeBrowserOverlay();
-    return () => popNativeBrowserOverlay();
-  }, [ctrl.isFullscreen]);
-
   return (
     <div
       ref={rootRef}
       tabIndex={-1}
+      data-diff-search-scope=""
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
       role={ctrl.isFullscreen ? "dialog" : undefined}
@@ -391,7 +397,7 @@ export function FilePreviewPane(props: {
         onToggleDiffLayout={handleToggleDiffLayout}
         outlineSymbols={outlineSymbols}
         onSelectOutline={handleSelectOutline}
-        targetLine={activeTargetLine}
+        targetLine={ctrl.activeSearchLine ?? activeTargetLine}
         highlightEndLine={outlineJump ? undefined : highlightEndLine}
         displayedSource={displayedSource}
         review={props.review}
@@ -407,7 +413,7 @@ export function FilePreviewPane(props: {
         onDownload={handleDownload}
       />
 
-      {ctrl.searchOpen && !isBinary && !props.deleted ? (
+      {ctrl.searchOpen && !isBinary && !props.deleted && effectiveViewMode !== "diff" ? (
         <InlineSearchBar
           query={ctrl.searchQuery}
           total={ctrl.searchTotal}
@@ -454,6 +460,10 @@ export function FilePreviewPane(props: {
           autoOpened={diffAutoOpened}
           wordWrap={wordWrap}
           layout={canSplitDiff ? diffLayout : "unified"}
+          sourceContent={!props.deleted && !isBinary && !file.truncated ? file.content : null}
+          searchOpen={ctrl.searchOpen}
+          onSearchOpenChange={ctrl.setSearchOpen}
+          searchFocusTick={ctrl.searchFocusTick}
           onEmptyAutoFallback={handleEmptyDiffFallback}
           onSwitchToSource={handleSwitchToSource}
           refreshTick={refreshTick}

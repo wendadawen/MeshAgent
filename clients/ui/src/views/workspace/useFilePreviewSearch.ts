@@ -12,6 +12,7 @@ import {
 import { isNativeImeEvent } from "../../components/keys";
 import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../../state/desktopBrowser";
 import { useMesh } from "../../state/store";
 import { findMatchingLineNumbers } from "./filePreviewHelpers";
 import {
@@ -32,6 +33,7 @@ export function useFilePreviewSearch(opts: {
   rootRef: RefObject<HTMLDivElement | null>;
   mdRootRef: RefObject<HTMLDivElement | null>;
   onSwitchToSourceForSearch: () => void;
+  onRecordLine?: (line: number) => void;
   onBack: () => void;
 }) {
   const {
@@ -46,6 +48,7 @@ export function useFilePreviewSearch(opts: {
     rootRef,
     mdRootRef,
     onSwitchToSourceForSearch,
+    onRecordLine,
     onBack,
   } = opts;
   const composerInsertTick = useMesh((s) =>
@@ -56,6 +59,7 @@ export function useFilePreviewSearch(opts: {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [searchNavTick, setSearchNavTick] = useState(0);
+  const [searchFocusTick, setSearchFocusTick] = useState(0);
   const [mdSearchTotal, setMdSearchTotal] = useState(0);
 
   const highlightOwnerRef = useRef<symbol | null>(null);
@@ -84,6 +88,12 @@ export function useFilePreviewSearch(opts: {
       setFullscreen(false);
     }
   }, [composerInsertTick, fullscreen]);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    pushNativeBrowserOverlay();
+    return () => popNativeBrowserOverlay();
+  }, [isFullscreen]);
 
   useFocusTrap(rootRef, isFullscreen, () => !skipFocusRestoreRef.current);
 
@@ -114,8 +124,8 @@ export function useFilePreviewSearch(opts: {
   }, [mdRootRef, rootRef]);
 
   useEffect(() => {
-    if (deleted && searchOpen) closeSearch();
-  }, [deleted, searchOpen, closeSearch]);
+    if (deleted && viewMode !== "diff" && searchOpen) closeSearch();
+  }, [deleted, viewMode, searchOpen, closeSearch]);
 
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
@@ -148,11 +158,12 @@ export function useFilePreviewSearch(opts: {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
+        const allowDeletedInDiff = Boolean(deleted && viewMode === "diff");
         if (
           e.defaultPrevented ||
           isNativeImeEvent(e) ||
           binary ||
-          deleted ||
+          (deleted && !allowDeletedInDiff) ||
           Array.from(
             document.querySelectorAll(
               '[role="dialog"], [role="menu"], [role="listbox"], [data-mesh-popover]',
@@ -169,6 +180,11 @@ export function useFilePreviewSearch(opts: {
         if (!isFullscreen && !inPreview) return;
         e.preventDefault();
         e.stopPropagation();
+        if (viewMode === "diff") {
+          setSearchFocusTick((t) => t + 1);
+          setSearchOpen(true);
+          return;
+        }
         if (!isMdPreview && viewMode !== "source") {
           onSwitchToSourceForSearch();
         }
@@ -213,10 +229,10 @@ export function useFilePreviewSearch(opts: {
 
   const matchedLineNos = useMemo(
     () =>
-      searchOpen && !binary && !deleted && !isMdPreview
+      searchOpen && !binary && !deleted && !isMdPreview && viewMode !== "diff"
         ? findMatchingLineNumbers(lines, searchQuery)
         : [],
-    [searchOpen, binary, deleted, isMdPreview, lines, searchQuery],
+    [searchOpen, binary, deleted, isMdPreview, viewMode, lines, searchQuery],
   );
   const matchedLineSet = useMemo(() => new Set(matchedLineNos), [matchedLineNos]);
   const safeHitIdx = matchedLineNos.length > 0 ? activeHitIdx % matchedLineNos.length : 0;
@@ -256,13 +272,18 @@ export function useFilePreviewSearch(opts: {
   }, [mdRootRef]);
 
   const toggleSearch = useCallback(() => {
-    if (binary || deleted) return;
+    if (binary || (deleted && viewMode !== "diff")) return;
     if (searchOpen) {
       closeSearch();
       return;
     }
     if (document.activeElement instanceof HTMLElement) {
       preSearchFocusRef.current = document.activeElement;
+    }
+    if (viewMode === "diff") {
+      setSearchFocusTick((t) => t + 1);
+      setSearchOpen(true);
+      return;
     }
     if (!isMdPreview && viewMode !== "source") onSwitchToSourceForSearch();
     setSearchOpen(true);
@@ -273,15 +294,22 @@ export function useFilePreviewSearch(opts: {
       const count = isMdPreview ? mdSearchTotal : matchedLineNos.length;
       if (count <= 0) return;
       setSearchNavTick((n) => n + 1);
-      setActiveHitIdx((i) => (i + delta + count) % count);
+      const nextIdx = (activeHitIdx + delta + count) % count;
+      setActiveHitIdx(nextIdx);
+      if (!isMdPreview) {
+        const nextLine = matchedLineNos[nextIdx];
+        if (nextLine && nextLine >= 1) onRecordLine?.(nextLine);
+      }
     },
-    [isMdPreview, mdSearchTotal, matchedLineNos.length],
+    [isMdPreview, mdSearchTotal, matchedLineNos, activeHitIdx, onRecordLine],
   );
 
   return {
     isFullscreen,
     setFullscreen,
     searchOpen,
+    setSearchOpen,
+    searchFocusTick,
     searchQuery,
     setSearchQuery,
     closeSearch,

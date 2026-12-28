@@ -1,10 +1,19 @@
 // 纯展示 Diff 文件折叠区块：含文件头（+added/-removed 统计、折叠/展开、跳原文件）与旧/新双栏行号、语法高亮、词级差异及选行回调。
 
 import { memo, type MouseEvent } from "react";
+import {
+  applySearchHighlight,
+  EXPAND_CHUNK_SIZE,
+  type DiffDisplayItem,
+  type DiffGapDescriptor,
+  type ExpandDirection,
+  type LineSearchRange,
+} from "./diffContext";
 import { highlightDiffLine } from "./diffHighlight";
 import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
 import { Icon } from "./Icon";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
+import searchStyles from "./DiffSearchBar.module.css";
 import styles from "./DiffLines.module.css";
 
 export interface DiffLineClickInfo {
@@ -56,22 +65,73 @@ export function isLineSelected(
   return line.kind !== "del" && line.newLine !== null && line.newLine >= s && line.newLine <= e;
 }
 
+export const DiffGapRow = memo(function DiffGapRow(props: {
+  gap: DiffGapDescriptor;
+  loading?: boolean;
+  sticky?: boolean;
+  onExpand?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
+}) {
+  const { gap, loading = false, sticky = false, onExpand } = props;
+  if (!onExpand || gap.hiddenCount <= 0) return null;
+  const chunk = Math.min(EXPAND_CHUNK_SIZE, gap.hiddenCount);
+  const canSplitBoth = gap.position === "between" && gap.hiddenCount > EXPAND_CHUNK_SIZE;
+  const cls = sticky ? `${styles.gapInner} ${styles.gapSticky}` : styles.gapInner;
+
+  return (
+    <div className={styles.gapRow} data-diff-gap={gap.position} data-hidden-count={gap.hiddenCount}>
+      <div className={cls}>
+        {loading ? (
+          <span className={styles.gapMeta}>正在加载上下文…</span>
+        ) : gap.position === "top" ? (
+          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "up")}>
+            ↑ 展开上方 {chunk} 行
+          </button>
+        ) : gap.position === "bottom" ? (
+          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "down")}>
+            ↓ 展开下方 {chunk} 行
+          </button>
+        ) : canSplitBoth ? (
+          <>
+            <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "down")}>
+              ↓ 展开下方 {EXPAND_CHUNK_SIZE} 行
+            </button>
+            <span className={styles.gapMeta}>隐藏 {gap.hiddenCount} 行</span>
+            <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "up")}>
+              ↑ 展开上方 {EXPAND_CHUNK_SIZE} 行
+            </button>
+          </>
+        ) : (
+          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "all")}>
+            展开隐藏的 {gap.hiddenCount} 行
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export const DiffRow = memo(function DiffRow(props: {
   filePath: string;
   line: ParsedDiffLine;
   wordSegments?: readonly WordDiffSegment[] | null;
+  searchRanges?: readonly LineSearchRange[];
+  expanded?: boolean;
   selectable: boolean;
   selected: boolean;
   keyPrefix?: string;
+  rowKey?: string;
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
   const {
     filePath,
     line,
     wordSegments,
+    searchRanges,
+    expanded = false,
     selectable,
     selected,
     keyPrefix = "dr",
+    rowKey,
     onLineClick,
   } = props;
   const isDel = line.kind === "del";
@@ -101,14 +161,30 @@ export const DiffRow = memo(function DiffRow(props: {
       : line.kind === "del"
         ? styles.markerDel
         : styles.markerCtx;
-  const rendered = isCodeLine
+  const highlighted = isCodeLine
     ? highlightDiffLine(filePath, content, wordSegments, markCls, keyPrefix)
     : line.text;
+  const rendered =
+    isCodeLine && searchRanges && searchRanges.length > 0
+      ? applySearchHighlight(
+          highlighted,
+          searchRanges,
+          searchStyles.searchHit,
+          searchStyles.searchHitActive,
+          keyPrefix,
+        )
+      : highlighted;
 
   return (
     <div
-      className={rowClass(line, selected, clickable)}
+      className={
+        expanded
+          ? `${rowClass(line, selected, clickable)} ${styles.expandedCtx}`
+          : rowClass(line, selected, clickable)
+      }
       data-diff-kind={line.kind}
+      data-diff-row-key={rowKey}
+      data-expanded-context={expanded ? "true" : undefined}
       data-selected={selected ? "true" : undefined}
     >
       {clickable ? (
@@ -180,7 +256,10 @@ export const DiffFileHeader = memo(function DiffFileHeader(props: {
 
 export const DiffFileSection = memo(function DiffFileSection(props: {
   block: DiffFileBlock;
+  items?: readonly DiffDisplayItem[];
   wordDiffByIndex?: ReadonlyMap<number, WordDiffSegment[]>;
+  searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
+  loadingGapId?: string | null;
   wordWrap?: boolean;
   maxLines?: number;
   collapsed: boolean;
@@ -188,12 +267,16 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
   onToggle: (key: string) => void;
+  onExpandGap?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
   onLineClick?: (info: DiffLineClickInfo) => void;
   onOpenFile?: (path: string) => void;
 }) {
   const {
     block,
+    items,
     wordDiffByIndex,
+    searchRangeMap,
+    loadingGapId,
     wordWrap = false,
     maxLines,
     collapsed,
@@ -201,14 +284,17 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
     selectable,
     selectedRange,
     onToggle,
+    onExpandGap,
     onLineClick,
     onOpenFile,
   } = props;
 
-  const visibleLines =
-    maxLines !== undefined && maxLines < block.lines.length
-      ? block.lines.slice(0, maxLines)
-      : block.lines;
+  const sourceItems: readonly DiffDisplayItem[] =
+    items ?? block.lines.map((line, origIndex) => ({ kind: "line" as const, line, origIndex }));
+  const visibleItems =
+    maxLines !== undefined && maxLines < sourceItems.length
+      ? sourceItems.slice(0, maxLines)
+      : sourceItems;
   const bodyCls = wordWrap ? `${styles.fileBody} ${styles.wrap}` : styles.fileBody;
 
   return (
@@ -223,18 +309,37 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
       ) : null}
       {!collapsed ? (
         <div className={bodyCls}>
-          {visibleLines.map((line, idx) => (
-            <DiffRow
-              key={idx}
-              filePath={block.path}
-              line={line}
-              wordSegments={wordDiffByIndex?.get(idx)}
-              selectable={selectable}
-              selected={isLineSelected(block.path, line, selectedRange)}
-              keyPrefix={`${block.key}:${idx}`}
-              onLineClick={onLineClick}
-            />
-          ))}
+          {visibleItems.map((item, idx) => {
+            if (item.kind === "gap") {
+              return (
+                <DiffGapRow
+                  key={item.gap.id}
+                  gap={item.gap}
+                  sticky={!wordWrap}
+                  loading={loadingGapId === item.gap.id}
+                  onExpand={onExpandGap}
+                />
+              );
+            }
+            const rowKey = `${block.key}:${idx}`;
+            return (
+              <DiffRow
+                key={rowKey}
+                rowKey={rowKey}
+                filePath={block.path}
+                line={item.line}
+                wordSegments={
+                  item.origIndex !== undefined ? wordDiffByIndex?.get(item.origIndex) : undefined
+                }
+                searchRanges={searchRangeMap?.get(rowKey)}
+                expanded={item.expanded}
+                selectable={selectable}
+                selected={isLineSelected(block.path, item.line, selectedRange)}
+                keyPrefix={rowKey}
+                onLineClick={onLineClick}
+              />
+            );
+          })}
         </div>
       ) : null}
     </section>

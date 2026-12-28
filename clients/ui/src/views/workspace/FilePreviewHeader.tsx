@@ -223,10 +223,10 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             </IconButton>
           </span>
         ) : null}
-        {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
+        {!props.binary && (!props.deleted || props.viewMode === "diff") ? (
           <IconButton
             size="row"
-            title="文件内搜索"
+            title={props.viewMode === "diff" ? "在 Diff 内查找" : "文件内搜索"}
             active={props.searchOpen}
             onClick={props.onToggleSearch}
           >
@@ -353,7 +353,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     label="在 VS Code 中打开"
                     onClick={() => {
                       closeMore(true);
-                      void openWorkspaceEditor(props.sessionId, props.filePath);
+                      void openWorkspaceEditor(props.sessionId, props.filePath, props.targetLine);
                     }}
                   />
                 ) : null}

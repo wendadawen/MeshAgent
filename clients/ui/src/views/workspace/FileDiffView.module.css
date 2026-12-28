@@ -120,9 +120,19 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .metaBar {
+    padding: 4px 8px;
+    gap: 4px 6px;
+  }
+
   .scopeBtn {
     height: 26px;
     padding: 0 10px;
+  }
+
+  .reviewNav {
+    gap: 0;
+    padding: 0 1px;
   }
 }
 

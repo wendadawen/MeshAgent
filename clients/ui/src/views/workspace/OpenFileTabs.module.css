@@ -293,10 +293,21 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .barCompact {
+    height: 36px;
+  }
+
   .closeBtn {
-    width: 24px;
-    height: 24px;
+    position: relative;
+    width: 26px;
+    height: 26px;
     opacity: 0.72;
+  }
+
+  .closeBtn::before {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
   }
 }
 

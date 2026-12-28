@@ -366,7 +366,9 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   padding: 14px 16px;
 }
 
@@ -374,7 +376,9 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   padding: 8px 10px;
 }
 
@@ -405,7 +409,9 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   padding: 6px 0;
   font-family: var(--font-mono);
   font-size: var(--fs-ui);
@@ -496,20 +502,25 @@
 @media (max-width: 959px) {
   .codeWrap {
     font-size: var(--fs-sm);
-    line-height: 1.58;
+    line-height: 1.56;
+  }
+
+  .codeLine {
+    padding: 0 8px 0 0;
   }
 
   .lineNo {
-    width: 44px;
-    padding: 0 8px 0 4px;
+    width: 36px;
+    padding: 0 6px 0 3px;
+    font-size: var(--fs-2xs);
   }
 
   .lineText {
-    padding-left: 10px;
+    padding-left: 8px;
   }
 
   .lineText[data-indent] {
-    background-position: 10px 0;
+    background-position: 8px 0;
   }
 }
 
@@ -521,8 +532,14 @@
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .previewHead {
+    flex-wrap: nowrap;
     gap: 2px;
+    min-height: 44px;
     padding: 4px 6px;
+  }
+
+  .previewActions {
+    gap: 2px;
   }
 }
 

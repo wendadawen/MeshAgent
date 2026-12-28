@@ -387,6 +387,11 @@
 }
 
 @media (max-width: 959px), (pointer: coarse) {
+  .gitHeader {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
   .commitRow {
     min-block-size: 36px;
   }

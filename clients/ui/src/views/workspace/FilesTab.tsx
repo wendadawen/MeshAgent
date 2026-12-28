@@ -33,6 +33,7 @@ import { FileTree } from "./FileTree";
 import { FilterInput } from "../../components/FilterInput";
 import { OpenFileTabs } from "./OpenFileTabs";
 import { useFilesTree } from "./useFilesTree";
+import { useNavHistory, type NavLocation } from "./useNavHistory";
 import styles from "./FilesTab.module.css";
 import workbenchStyles from "./OpenFileTabs.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -93,6 +94,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   previewRef.current = preview;
   const pendingReviewIdxRef = useRef<number | null>(null);
   const autoRestoredRef = useRef<string | null>(null);
+  const navPushRef = useRef<(loc: NavLocation) => void>(() => undefined);
 
   const splitWorkbench = containerWidth >= SPLIT_WORKBENCH_MIN_WIDTH;
   const splitWorkbenchRef = useRef(splitWorkbench);
@@ -135,7 +137,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const openFile = useCallback(
     async (
       rel: string,
-      opts?: OpenFileOptions,
+      opts?: OpenFileOptions & { skipNavHistory?: boolean },
     ): Promise<"ok" | "missing" | "failed" | "aborted"> => {
       const alive = guard.begin("file");
       fs.clearFocusDir();
@@ -149,6 +151,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         } else if (!opts?.pushHistory && !opts?.keepHistory) {
           updateHistory([]);
         }
+        if (!opts?.skipNavHistory) navPushRef.current({ path: file.path, line: opts?.line });
         const meta = opts?.entry ?? findTreeEntry(fs.treeRef.current, file.path);
         const curSame = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
         const gitStatus = file.git_status ?? meta?.git_status;
@@ -206,6 +209,26 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     },
     [session.id, scopeKey, guard, fs.clearFocusDir, fs.treeRef, updateHistory],
   );
+
+  const navHistory = useNavHistory({
+    scopeKey,
+    active,
+    onNavigate: (target, tick) => {
+      if (previewRef.current?.file.path === target.path) {
+        setPreview((p) =>
+          p ? { ...p, line: target.line, endLine: target.line, jumpTick: tick } : p,
+        );
+        return;
+      }
+      void openFile(target.path, {
+        line: target.line,
+        jumpTick: tick,
+        keepHistory: true,
+        skipNavHistory: true,
+      });
+    },
+  });
+  navPushRef.current = navHistory.push;
 
   const revealDir = useCallback(
     async (dirPath: string) => {
@@ -507,6 +530,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               treePinned={filesTreePinned}
               onToggleTree={splitWorkbench ? toggleTreePinned : undefined}
               onSearchSymbol={handleSearchSymbol}
+              onRecordNav={navHistory.push}
               file={preview.file}
               deleted={preview.deleted}
               highlightLine={preview.line}

@@ -18,7 +18,9 @@
   overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   overscroll-behavior-y: contain;
+  touch-action: pan-x pan-y;
   padding: var(--space-2) var(--space-2) max(var(--space-4), env(safe-area-inset-bottom));
   background: var(--color-surface);
   font-size: var(--fs-sm);
@@ -160,6 +162,7 @@
 .fileBody {
   overflow-x: auto;
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   -webkit-overflow-scrolling: touch;
   padding: var(--space-1) 0;
 }
@@ -260,6 +263,75 @@
   background: var(--diff-word-del-bg);
 }
 
+.expandedCtx {
+  background: var(--color-bg);
+}
+
+.gapRow {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: max-content;
+  height: var(--diff-row-h);
+  line-height: var(--diff-row-h);
+  background: var(--color-surface-sub);
+  border-top: 1px solid var(--color-line);
+  border-bottom: 1px solid var(--color-line);
+  box-sizing: border-box;
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.gapInner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  white-space: nowrap;
+}
+
+.gapSticky {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+
+.gapBtn {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
+  cursor: pointer;
+}
+
+.gapBtn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -2px;
+}
+
+.gapMeta {
+  color: var(--color-text-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.gapSplitCell,
+.gapSpacer {
+  background: var(--color-surface-sub);
+  border-top: 1px solid var(--color-line);
+  border-bottom: 1px solid var(--color-line);
+  box-sizing: border-box;
+}
+
+.gapSplitCell .gapRow {
+  border-top: 0;
+  border-bottom: 0;
+}
+
 .add {
   background: var(--color-ok-soft);
   color: var(--color-text);
@@ -354,6 +426,8 @@
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 
 .splitScrollPaneLeft {
@@ -435,7 +509,8 @@
 @media (hover: hover) and (pointer: fine) {
   .toolbarBtn:hover,
   .fileActionBtn:hover,
-  .loadMoreBtn:hover {
+  .loadMoreBtn:hover,
+  .gapBtn:hover {
     background: var(--color-hover);
   }
 
@@ -451,12 +526,18 @@
 
 @media (max-width: 959px) {
   .lineNo {
-    min-width: 2.2ch;
+    min-width: 2ch;
+    font-size: var(--fs-2xs);
   }
 
   .gutter,
   .gutterBtn {
+    gap: 1px;
     padding: 0 var(--space-1);
+  }
+
+  .code {
+    padding: 0 var(--space-2);
   }
 }
 
@@ -474,5 +555,21 @@
     content: "";
     position: absolute;
     inset: -6px -4px;
+  }
+
+  .gapRow {
+    height: auto;
+    min-height: calc(26px * var(--fz));
+  }
+
+  .gapBtn {
+    position: relative;
+    min-height: 26px;
+  }
+
+  .gapBtn::before {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
   }
 }

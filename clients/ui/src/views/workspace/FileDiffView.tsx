@@ -1,14 +1,15 @@
 // 单文件预览内嵌 Git Diff 视图：支持智能切换工作区/已暂存/全部(HEAD)、已提交回合精确回看与一键跳 Git 提交详情。
 
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines } from "../../components/DiffLines";
+import { splitSourceLines } from "../../components/diffContext";
 import { Button } from "../../components/controls";
 import { errorText, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/types";
 import { openWorkspaceCommit } from "../../state/ui";
-import { loadGitDiff } from "../../state/workspace";
+import { loadGitDiff, readWorkspaceFile } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
@@ -66,6 +67,10 @@ export const FileDiffView = memo(function FileDiffView(props: {
   autoOpened?: boolean;
   wordWrap?: boolean;
   layout?: "unified" | "split";
+  sourceContent?: string | null;
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  searchFocusTick?: number;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
   refreshTick: number;
@@ -83,6 +88,10 @@ export const FileDiffView = memo(function FileDiffView(props: {
     autoOpened = false,
     wordWrap,
     layout,
+    sourceContent = null,
+    searchOpen,
+    onSearchOpenChange,
+    searchFocusTick,
     onEmptyAutoFallback,
     onSwitchToSource,
     refreshTick,
@@ -238,6 +247,25 @@ export const FileDiffView = memo(function FileDiffView(props: {
     retryTick,
   ]);
 
+  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
+    if (deleted) return null;
+    try {
+      const file = await readWorkspaceFile(sessionId, workspacePath);
+      if (file.binary || file.truncated) return null;
+      return splitSourceLines(file.content);
+    } catch {
+      return null;
+    }
+  }, [deleted, sessionId, workspacePath]);
+
+  const inlineSourceLines = useMemo(
+    () =>
+      !deleted && !state.commit && state.source !== "staged" && sourceContent !== null
+        ? splitSourceLines(sourceContent)
+        : null,
+    [deleted, state.commit, state.source, sourceContent],
+  );
+
   if (state.loading && (!state.loaded || !state.diff.trim())) {
     return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
   }
@@ -352,6 +380,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
           collapsibleFiles={false}
           wordWrap={wordWrap}
           layout={layout}
+          sourceLines={inlineSourceLines}
+          loadSourceLines={!deleted ? loadSourceLines : undefined}
+          searchOpen={searchOpen}
+          onSearchOpenChange={onSearchOpenChange}
+          searchFocusTick={searchFocusTick}
         />
       )}
     </div>

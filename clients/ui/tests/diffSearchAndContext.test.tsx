@@ -1,0 +1,309 @@
+// Diff 内浮层搜索（⌘F/Ctrl+F、unified/split/虚拟化滚动居中）与 Hunk 上下文按需展开（±20 行、懒加载源码）测试。
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DiffLines } from "../src/components/DiffLines";
+import { splitSourceLines } from "../src/components/diffContext";
+import { usePrefs } from "../src/state/prefs";
+import * as workspace from "../src/state/workspace";
+import { FilePreviewPane } from "../src/views/workspace/filePreview";
+import { GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
+import { testFile } from "./fixtures/domain";
+import { bootMockBridge } from "./fixtures/stubs";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const SAMPLE_DIFF = [
+  "diff --git a/src/demo.ts b/src/demo.ts",
+  "--- a/src/demo.ts",
+  "+++ b/src/demo.ts",
+  "@@ -25,3 +25,4 @@",
+  " const alpha = 1;",
+  "-const targetValue = alpha + 1;",
+  "+const targetValue = alpha + 2;",
+  "+const secondTarget = targetValue * 2;",
+  "@@ -55,2 +56,3 @@",
+  " const middle = true;",
+  "+const finalTarget = middle;",
+].join("\n");
+
+function makeSourceLines(total: number): string[] {
+  return Array.from({ length: total }, (_, idx) => `const line_${idx + 1} = ${idx + 1};`);
+}
+
+describe("DiffLines 内置 ⌘F/Ctrl+F 浮层搜索（unified / split / 虚拟列表）", () => {
+  it("unified 模式支持 Ctrl+F 呼出浮层、高亮全部与当前命中、Enter/Shift+Enter/上下箭头跳转与 Esc 关闭", () => {
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    const view = render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+      />,
+    );
+
+    // 初始零常驻搜索条
+    expect(screen.queryByRole("search", { name: "Diff 内搜索" })).toBeNull();
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchBar = screen.getByRole("search", { name: "Diff 内搜索" });
+    const input = within(searchBar).getByLabelText("在 Diff 内查找") as HTMLInputElement;
+    expect(document.activeElement).toBe(input);
+
+    // 输入关键词：大小写不敏感命中 4 处（targetValue x3 + secondTarget + finalTarget -> "target" 共 5 处）
+    fireEvent.change(input, { target: { value: "target" } });
+    expect(within(searchBar).getByText("1 / 5")).toBeTruthy();
+    expect(view.container.querySelectorAll('[data-diff-search-hit="active"]')).toHaveLength(1);
+    expect(view.container.querySelectorAll('[data-diff-search-hit="match"]')).toHaveLength(4);
+    expect(scrollIntoViewSpy).toHaveBeenCalled();
+
+    // Enter / ArrowDown 前进，Shift+Enter / ArrowUp 后退
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(within(searchBar).getByText("2 / 5")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(within(searchBar).getByText("3 / 5")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(within(searchBar).getByText("2 / 5")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(within(searchBar).getByText("1 / 5")).toBeTruthy();
+
+    // Esc 关闭浮层并清除所有高亮 mark
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("search", { name: "Diff 内搜索" })).toBeNull();
+    expect(view.container.querySelectorAll("[data-diff-search-hit]")).toHaveLength(0);
+  });
+
+  it("split 左右对照模式同样支持搜索高亮（ctx 行不重复计数）与平滑居中滚动", () => {
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    const view = render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        layout="split"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const input = screen.getByLabelText("在 Diff 内查找");
+    // "alpha" 在 ctx 行出现 1 次（双侧同步高亮但只计 1 次），在 del 和 add 各出现 1 次 -> 共 3 次
+    fireEvent.change(input, { target: { value: "alpha" } });
+    expect(screen.getByText("1 / 3")).toBeTruthy();
+    // ctx 同步高亮双侧，因此第 1 处命中在左右列各有一个 active mark
+    expect(view.container.querySelectorAll('[data-diff-search-hit="active"]').length).toBe(2);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(view.container.querySelectorAll('[data-diff-search-hit="active"]').length).toBe(1);
+    expect(scrollIntoViewSpy).toHaveBeenCalled();
+  });
+
+  it("超 200 行虚拟列表命中后通过 scrollTo 自动平滑滚入视口居中", () => {
+    const lines = [
+      "diff --git a/big.ts b/big.ts",
+      "--- a/big.ts",
+      "+++ b/big.ts",
+      "@@ -1,240 +1,240 @@",
+    ];
+    for (let i = 1; i <= 240; i += 1) {
+      lines.push(i === 220 ? "+const needleAtBottom = 220;" : ` const filler_${i} = ${i};`);
+    }
+    const bigDiff = lines.join("\n");
+    const scrollToSpy = vi.fn();
+    const view = render(
+      <DiffLines diff={bigDiff} variant="pane" filePath="big.ts" collapsibleFiles={false} />,
+    );
+    const pre = view.container.querySelector("pre")!;
+    Object.defineProperty(pre, "clientHeight", { configurable: true, value: 300 });
+    pre.scrollTo = scrollToSpy;
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    fireEvent.change(screen.getByLabelText("在 Diff 内查找"), {
+      target: { value: "needleAtBottom" },
+    });
+
+    expect(screen.getByText("1 / 1")).toBeTruthy();
+    expect(scrollToSpy).toHaveBeenCalled();
+    const callArg = scrollToSpy.mock.calls.at(-1)?.[0] as { top: number; behavior: string };
+    expect(callArg.behavior).toBe("smooth");
+    expect(callArg.top).toBeGreaterThan(2000);
+  });
+
+  it("card 模式不响应 Ctrl+F 浮层搜索", () => {
+    render(<DiffLines diff={SAMPLE_DIFF} variant="card" filePath="src/demo.ts" />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(screen.queryByRole("search", { name: "Diff 内搜索" })).toBeNull();
+  });
+
+  it("FilePreviewPane 在 Diff 模式下点击现有 🔍 按钮直接呼出 Diff 浮层搜索而不踢回源码", async () => {
+    const boot = await bootMockBridge();
+    try {
+      vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
+        diff: SAMPLE_DIFF,
+        truncated: false,
+        source: "unstaged",
+        has_unstaged: true,
+        has_staged: false,
+      });
+      render(
+        <FilePreviewPane
+          sessionId={boot.sessions[0]!.id}
+          file={testFile("src/demo.ts", makeSourceLines(80).join("\n"))}
+          gitStatus="M"
+          initialDiff
+          onBack={vi.fn()}
+          onRefresh={vi.fn()}
+        />,
+      );
+
+      await screen.findByText(/secondTarget/);
+      fireEvent.click(screen.getByTitle("在 Diff 内查找"));
+      const input = screen.getByLabelText("在 Diff 内查找");
+      fireEvent.change(input, { target: { value: "finalTarget" } });
+      expect(screen.getByText("1 / 1")).toBeTruthy();
+      // 仍在 Diff 视图内（不出现源码行号节点）
+      expect(document.querySelector("[data-code-line]")).toBeNull();
+    } finally {
+      boot.stop();
+    }
+  });
+});
+
+describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）", () => {
+  it("首 hunk 上方、hunk 之间与末 hunk 下方支持按 20 行分步展开，首次点击才懒加载源码", async () => {
+    const allLines = makeSourceLines(85);
+    const loadSourceLines = vi.fn(async () => allLines);
+
+    render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+        loadSourceLines={loadSourceLines}
+      />,
+    );
+
+    // 首次点击前不主动加载完整源码
+    expect(loadSourceLines).not.toHaveBeenCalled();
+
+    // 首 hunk 从第 25 行开始（上方 24 行隐藏），两 hunk 间有 27 行隐藏（new 29..55）
+    const topBtn = screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!;
+    expect(screen.getByText("隐藏 27 行")).toBeTruthy();
+    // 源码总行数未知时暂不显示末 hunk 下方分隔行
+    expect(screen.queryByRole("button", { name: /展开下方 27 行/ })).toBeNull();
+
+    // 点击展开首 hunk 上方 20 行（第 5..24 行）
+    fireEvent.click(topBtn);
+    await waitFor(() => expect(loadSourceLines).toHaveBeenCalledTimes(1));
+    await screen.findByText(/line_5/);
+    const expandedRow5 = screen.getByText(/line_5/).closest("[data-expanded-context]");
+    expect(expandedRow5?.textContent).toContain("const line_5 = 5;");
+    expect(expandedRow5?.querySelector(".hljs-keyword")).not.toBeNull();
+    expect(screen.getByText(/line_24/)).toBeTruthy();
+    // 剩余 4 行 -> 按钮更新为「↑ 展开上方 4 行」
+    const topRestBtn = screen.getByRole("button", { name: "↑ 展开上方 4 行" });
+    fireEvent.click(topRestBtn);
+    expect(screen.getByText(/line_1\b/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /展开上方 4 行/ })).toBeNull();
+
+    // 源码总行数（85）已加载，末 hunk（56..58）下方应出现「↓ 展开下方 20 行」
+    const downBtns = screen.getAllByRole("button", { name: "↓ 展开下方 20 行" });
+    expect(downBtns.length).toBe(2);
+
+    // 点击两 hunk 之间的「↓ 展开下方 20 行」-> 剩余 7 行合并为单个「展开隐藏的 7 行」
+    fireEvent.click(downBtns[0]!);
+    expect(screen.getByText(/line_29/)).toBeTruthy();
+    expect(screen.getByText(/line_48/)).toBeTruthy();
+    const restBetweenBtn = screen.getByRole("button", { name: "展开隐藏的 7 行" });
+    fireEvent.click(restBetweenBtn);
+    expect(screen.getByText(/line_55/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "展开隐藏的 7 行" })).toBeNull();
+
+    // 点击末 hunk 下方两次（20 行 + 剩余 7 行）直到文末
+    fireEvent.click(screen.getByRole("button", { name: "↓ 展开下方 20 行" }));
+    expect(screen.getByText(/line_59/)).toBeTruthy();
+    expect(screen.getByText(/line_78/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "↓ 展开下方 7 行" }));
+    expect(screen.getByText(/line_85/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /展开下方/ })).toBeNull();
+
+    // 全程仅懒加载一次源码
+    expect(loadSourceLines).toHaveBeenCalledTimes(1);
+  });
+
+  it("split 左右对照模式同样支持展开上下文并保持双栏行号准确", async () => {
+    const allLines = makeSourceLines(40);
+    const diff = [
+      "diff --git a/src/s.ts b/src/s.ts",
+      "--- a/src/s.ts",
+      "+++ b/src/s.ts",
+      "@@ -10,2 +10,3 @@",
+      " const a = 10;",
+      "+const added = 11;",
+      " const b = 12;",
+    ].join("\n");
+
+    const view = render(
+      <DiffLines
+        diff={diff}
+        variant="pane"
+        layout="split"
+        filePath="src/s.ts"
+        collapsibleFiles={false}
+        sourceLines={allLines}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "↑ 展开上方 9 行" }));
+    const leftAndRight = view.container.querySelectorAll('[class*="splitScrollPane"]');
+    expect(leftAndRight).toHaveLength(2);
+    expect(leftAndRight[0]!.textContent).toContain("line_1 = 1;");
+    expect(leftAndRight[1]!.textContent).toContain("line_1 = 1;");
+  });
+
+  it("GitDirtyDiffPane 首次点击展开上下文时复用 readWorkspaceFile 懒加载源码，并支持顶部搜索按钮", async () => {
+    const boot = await bootMockBridge();
+    try {
+      usePrefs.setState({ codeWrap: false, diffLayout: "unified" });
+      const src = makeSourceLines(40).join("\n") + "\n";
+      expect(splitSourceLines(src)).toHaveLength(40);
+      const readSpy = vi
+        .spyOn(workspace, "readWorkspaceFile")
+        .mockResolvedValue(testFile("src/demo.ts", src));
+
+      render(
+        <GitDirtyDiffPane
+          sessionId={boot.sessions[0]!.id}
+          title="src/demo.ts"
+          path="src/demo.ts"
+          diff={SAMPLE_DIFF}
+          truncated={false}
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(readSpy).not.toHaveBeenCalled();
+      fireEvent.click(screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!);
+      await waitFor(() =>
+        expect(readSpy).toHaveBeenCalledWith(boot.sessions[0]!.id, "src/demo.ts"),
+      );
+      await screen.findByText(/line_5/);
+
+      // 顶栏搜索按钮同样可打开 Diff 浮层搜索
+      fireEvent.click(screen.getByTitle("在 Diff 内查找"));
+      expect(screen.getByRole("search", { name: "Diff 内搜索" })).toBeTruthy();
+    } finally {
+      boot.stop();
+    }
+  });
+});
