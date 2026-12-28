@@ -334,11 +334,13 @@ export function cancelAllCacheWrites() {
   pendingWrites.clear();
 }
 
-/** 立即刷空全部在途防抖写入（单测或退出前无需固定 sleep）。 */
+/** 立即刷空全部在途防抖写入与已触发的异步落盘队列（单测或退出前无需固定 sleep）。 */
 export async function flushOfflineCacheWrites(): Promise<void> {
   const tasks = Array.from(pendingWrites.values(), (v) => v.task);
   cancelAllCacheWrites();
   await Promise.allSettled(tasks.map((fn) => Promise.resolve().then(fn)));
+  const active = [...Array.from(hubWriteQueues.values()), globalEvictQueue];
+  if (active.length) await Promise.allSettled(active);
 }
 
 /** 清理指定 Hub 的全部持久化离线缓存分桶，通过同 Hub 串行队列确保旧写失效、deleteHub 先于新代写执行。 */
