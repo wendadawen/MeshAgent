@@ -28,6 +28,20 @@
   padding: 0 var(--space-3);
 }
 
+:global([data-platform="macos"]) .header {
+  -webkit-app-region: drag;
+}
+
+:global([data-platform="macos"])
+  .header
+  :is(button, a, input, select, textarea, [role="button"], [role="tab"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+
+:global([data-platform="macos"][data-collapsed]:not([data-fullscreen]):not([data-narrow])) .header {
+  padding-left: calc(var(--macos-traffic-w) + 12px);
+}
+
 .header button {
   min-width: var(--touch-target);
   min-height: var(--touch-target);

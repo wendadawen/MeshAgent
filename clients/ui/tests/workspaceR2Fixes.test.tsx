@@ -189,13 +189,13 @@ describe("P1-6, P1-7 & P2: PDF 共享租约、全屏插路径不抢焦点、Mark
     const view = render(
       <FilePreviewPane sessionId="s-f" file={file} onBack={vi.fn()} onRefresh={vi.fn()} />,
     );
-    const enterBtn = view.getByTitle("全屏阅读");
-    enterBtn.focus();
-    const restoreSpy = vi.spyOn(enterBtn, "focus");
-    fireEvent.click(enterBtn);
+    const moreBtn = view.getByTitle("更多操作");
+    fireEvent.click(moreBtn);
+    fireEvent.click(view.getByRole("menuitem", { name: "全屏阅读" }));
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).not.toBeNull();
+    const restoreSpy = vi.spyOn(moreBtn, "focus");
 
-    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(moreBtn);
     fireEvent.click(view.getByText("插入路径到输入框"));
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
     expect(useMesh.getState().composerInsert?.text).toBe("@src/main.ts");

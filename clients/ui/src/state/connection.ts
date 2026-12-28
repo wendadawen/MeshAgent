@@ -94,6 +94,10 @@ export {
   subscribeHostResume,
   updateHubNetwork,
 } from "./rpc";
+export const isWindowFullScreen = (): Promise<boolean> =>
+  rpc.getBridge()?.isFullScreen?.() ?? Promise.resolve(false);
+export const subscribeWindowFullScreen = (listener: (fullscreen: boolean) => void): (() => void) =>
+  rpc.getBridge()?.onFullScreenChange?.(listener) ?? (() => undefined);
 
 /** 切换/移除或同 Hub 重连时清理在途批次并递增代际号（同 Hub 重连先 sync_only 刷空尾部增量）。 */
 function resetHubEpoch(drainMode: "discard" | "sync_only" = "discard") {
@@ -195,25 +199,20 @@ export function startConnection(b: ClientBridge): () => void {
     if (!rpc.isGeneration(gen)) return;
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
     if (event.kind === "stream_lagged") return onStreamLagged(event.hubId);
-    if (event.kind === "notification_clicked") {
-      handleNotificationClick(event.target);
-      return;
-    }
+    if (event.kind === "notification_clicked") return void handleNotificationClick(event.target);
     if (event.hubId !== useMesh.getState().hubId) return;
     if (event.kind === "state_changed") {
       if (pending.length > 0 && pendingHubId === event.hubId) drain("flush");
       return onConnection(event.connection);
     }
     if (event.kind === "envelope_batch") {
-      // 原生已经按时限、条数和字节拆好批次；旧的单件仍须排在前面。
       if (!event.envelopes.length) return;
       if (!pending.length) {
         pendingHubId = event.hubId;
         pendingEpoch = rpc.currentHubEpoch();
       }
       for (const envelope of event.envelopes) pending.push(envelope);
-      drain();
-      return;
+      return drain();
     }
     if (isEphemeralWorkspaceEvent(event.envelope)) {
       if (pending.length) drain();
@@ -249,12 +248,8 @@ export function startConnection(b: ClientBridge): () => void {
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     recoverActiveSessionOnResume();
-    const shouldWake =
-      connection.state === "connecting" ||
-      connection.state === "reconnecting" ||
-      connection.state === "connected" ||
-      (connection.state === "disconnected" && connection.reason === null);
-    if (shouldWake) void b.connect(hubId).catch(() => undefined);
+    const wake = connection.state !== "disconnected" || connection.reason === null;
+    if (wake) void b.connect(hubId).catch(() => undefined);
   });
   useMesh.setState({
     sessions: [],

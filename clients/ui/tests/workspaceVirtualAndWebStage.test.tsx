@@ -326,12 +326,14 @@ it("全屏文件打开更多菜单后，Escape 只关闭最上层", () => {
   const view = render(
     <FilePreviewPane sessionId="s" file={file} onBack={vi.fn()} onRefresh={vi.fn()} />,
   );
-  fireEvent.click(view.getByTitle("全屏阅读"));
+  fireEvent.click(view.getByTitle("更多操作"));
+  fireEvent.click(view.getByRole("menuitem", { name: "全屏阅读" }));
   fireEvent.click(view.getByTitle("更多操作"));
   expect(document.querySelector("[data-mesh-popover]")).not.toBeNull();
   fireEvent.keyDown(window, { key: "Escape" });
   expect(document.querySelector("[data-mesh-popover]")).toBeNull();
   expect(view.getByTitle("退出全屏")).toBeTruthy();
   fireEvent.keyDown(window, { key: "Escape" });
-  expect(view.getByTitle("全屏阅读")).toBeTruthy();
+  expect(view.queryByTitle("退出全屏")).toBeNull();
+  expect(view.getByTitle("返回文件树")).toBeTruthy();
 });

@@ -252,8 +252,10 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
 
     const { rerender } = render(<Workspace narrow={false} />);
     await screen.findByText("1 项未提交");
-    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    // 未提交改动默认展开，手动收起后切 cwd 应彻底卸载重挂并恢复默认展开新仓库的未提交文件。
     expect(screen.getByText("a.ts")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    expect(screen.queryByText("a.ts")).toBeNull();
 
     graphSpy.mockResolvedValueOnce(mkGraph("wt/new", "/repo-b", "b.ts"));
     act(() => {
@@ -262,7 +264,7 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
     rerender(<Workspace narrow={false} />);
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
     expect(screen.queryByText("a.ts")).toBeNull();
-    expect(screen.queryByText("b.ts")).toBeNull();
+    expect(await screen.findByText("b.ts")).toBeTruthy();
   });
 });
 
@@ -329,7 +331,8 @@ describe("P1: markdownHighlight 持有者隔离、全屏不重挂与 FileContext
     const panel = container.querySelector('[data-workspace-panel="true"]') as HTMLElement;
     const nodeBefore = panel.firstElementChild as HTMLElement;
 
-    fireEvent.click(screen.getByTitle("全屏阅读"));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(panel.firstElementChild).toBe(nodeBefore);
     expect(panel.getAttribute("data-fullscreen-child")).toBe("true");
     expect(nodeBefore.contains(document.activeElement)).toBe(true);

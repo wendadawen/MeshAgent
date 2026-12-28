@@ -212,6 +212,10 @@ export interface ClientBridge {
   onBackRequest(handler: () => boolean): () => void;
   /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
   onHostResume(handler: () => void): () => void;
+  /** 查询桌面主窗口当前是否处于全屏状态（不支持的平台省略）。 */
+  isFullScreen?: () => Promise<boolean>;
+  /** 订阅桌面主窗口全屏状态变化，返回取消订阅函数（不支持的平台省略）。 */
+  onFullScreenChange?: (listener: (fullscreen: boolean) => void) => () => void;
   /** 同机 Hub 状态（不能在本机启动 Hub 的平台返回 supported: false）。 */
   localHubStatus(): Promise<LocalHubStatus>;
   /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */

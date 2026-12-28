@@ -15,11 +15,14 @@ import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connect
 import { isOnThisMachine } from "../../state/localHub";
 import { toast, useMesh } from "../../state/store";
 import { copyText, insertToComposer } from "../../state/ui";
-import { useDismiss } from "../hooks";
-import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { formatFileMention } from "../../lib/format";
+import type { OutlineSymbol } from "../../lib/codeOutline";
+import { useDismiss, useNarrow } from "../hooks";
+import { CodeOutlinePopover } from "./CodeOutlinePopover";
+import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { gitStatusLabel } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
+import readerStyles from "./CodeReader.module.css";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -42,6 +45,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   searchOpen: boolean;
   isFullscreen: boolean;
   canStepBack?: boolean;
+  embeddedInSplit?: boolean;
+  treePinned?: boolean;
+  onToggleTree?: () => void;
+  wordWrap?: boolean;
+  onToggleWrap?: () => void;
+  outlineSymbols?: readonly OutlineSymbol[];
+  onSelectOutline?: (line: number) => void;
   targetLine?: number;
   highlightEndLine?: number;
   displayedSource: string;
@@ -59,14 +69,18 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onDownload: () => void;
 }) {
   const { active = true } = props;
+  const narrow = useNarrow();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const outlineRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const restoreMoreFocusRef = useRef(false);
   const closeMore = useCallback((restoreFocus = false) => {
     restoreMoreFocusRef.current = restoreFocus;
     setMoreOpen(false);
   }, []);
+  const closeOutline = useCallback(() => setOutlineOpen(false), []);
   const dismissMore = useCallback(() => closeMore(true), [closeMore]);
   useDismiss(moreRef, moreOpen, dismissMore);
 
@@ -97,7 +111,12 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
 
   useEffect(() => {
     if (!active && moreOpen) closeMore(false);
-  }, [active, moreOpen, closeMore]);
+    if ((!active || props.viewMode !== "source") && outlineOpen) setOutlineOpen(false);
+  }, [active, moreOpen, closeMore, props.viewMode, outlineOpen]);
+
+  useEffect(() => {
+    setOutlineOpen(false);
+  }, [props.filePath]);
 
   useEffect(() => {
     if (moreOpen || !restoreMoreFocusRef.current) return;
@@ -118,15 +137,47 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const review = props.review;
   const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
 
+  const showOutlineBtn = Boolean(
+    !props.deleted &&
+    !props.binary &&
+    props.viewMode === "source" &&
+    props.outlineSymbols &&
+    props.outlineSymbols.length > 0 &&
+    props.onSelectOutline,
+  );
+  const showWrapBtn = Boolean(
+    !props.binary &&
+    (props.viewMode === "source" || props.viewMode === "diff") &&
+    props.onToggleWrap,
+  );
+  const showTreeToggle = Boolean(
+    !props.isFullscreen && props.embeddedInSplit && props.onToggleTree,
+  );
+
   return (
     <div className={styles.previewHead}>
-      <IconButton
-        size="row"
-        title={props.isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
-        onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
-      >
-        <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
-      </IconButton>
+      {showTreeToggle ? (
+        <IconButton
+          size="row"
+          title={props.treePinned ? "收起目录树" : "展开目录树"}
+          aria-label={props.treePinned ? "收起目录树" : "展开目录树"}
+          aria-pressed={Boolean(props.treePinned)}
+          active={Boolean(props.treePinned)}
+          onClick={props.onToggleTree}
+        >
+          <Icon name="sidebar" size={14} />
+        </IconButton>
+      ) : (
+        <IconButton
+          size="row"
+          title={
+            props.isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"
+          }
+          onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
+        >
+          <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
+        </IconButton>
+      )}
       {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
       {props.deleted ? <span className={diffStyles.deletedChip}>已删除</span> : null}
       <PathBreadcrumbs
@@ -219,6 +270,41 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             {props.prettyJson ? "原文" : "格式化"}
           </Button>
         ) : null}
+        {showOutlineBtn && props.outlineSymbols && props.onSelectOutline ? (
+          <div className={readerStyles.outlineAnchor} ref={outlineRef}>
+            <IconButton
+              size="row"
+              title="符号大纲"
+              aria-label="符号大纲"
+              aria-haspopup="listbox"
+              aria-expanded={outlineOpen}
+              active={outlineOpen}
+              onClick={() => setOutlineOpen((v) => !v)}
+            >
+              <Icon name="outline" size={14} />
+            </IconButton>
+            <CodeOutlinePopover
+              symbols={props.outlineSymbols}
+              activeLine={props.targetLine}
+              open={outlineOpen}
+              onClose={closeOutline}
+              onSelect={props.onSelectOutline}
+              anchorRef={outlineRef}
+            />
+          </div>
+        ) : null}
+        {showWrapBtn ? (
+          <IconButton
+            size="row"
+            title={props.wordWrap ? "关闭自动换行" : "自动换行"}
+            aria-label="自动换行"
+            aria-pressed={Boolean(props.wordWrap)}
+            active={Boolean(props.wordWrap)}
+            onClick={props.onToggleWrap}
+          >
+            <Icon name="wrap" size={14} />
+          </IconButton>
+        ) : null}
         {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
           <IconButton
             size="row"
@@ -229,11 +315,11 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             <Icon name="search" size={14} />
           </IconButton>
         ) : null}
-        {props.isFullscreen ? null : (
+        {!props.isFullscreen && narrow ? (
           <IconButton size="row" title="全屏阅读" onClick={props.onEnterFullscreen}>
             <Icon name="maximize" size={14} />
           </IconButton>
-        )}
+        ) : null}
         <div className={styles.moreAnchor} ref={moreRef}>
           <IconButton
             size="row"
@@ -254,6 +340,20 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
+                {!props.isFullscreen && !narrow ? (
+                  <MenuItem
+                    icon="maximize"
+                    label="全屏阅读"
+                    onClick={() => {
+                      // 先将焦点移回「更多操作」触发按钮，确保 useFocusTrap 记录存活节点并在退出全屏后正确归还焦点。
+                      moreRef.current
+                        ?.querySelector<HTMLButtonElement>("button")
+                        ?.focus({ preventScroll: true });
+                      closeMore(false);
+                      props.onEnterFullscreen();
+                    }}
+                  />
+                ) : null}
                 {canOpenEditor ? (
                   <MenuItem
                     icon="compose"

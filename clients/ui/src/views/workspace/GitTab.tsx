@@ -34,6 +34,29 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     ? git.fileDiffCache.get(fileDiffKey(git.activeFileDiff.sha, git.activeFileDiff.path))
     : undefined;
   const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff);
+  const dirtyIdx =
+    git.dirtyDiff && git.dirtyDiff.path !== null
+      ? git.visibleDirtyFiles.findIndex(
+          (f) =>
+            f.path === git.dirtyDiff?.path && Boolean(f.staged) === Boolean(git.dirtyDiff?.staged),
+        )
+      : -1;
+  const canStepDirty =
+    git.dirtyDiff !== null &&
+    git.dirtyDiff.path !== null &&
+    git.visibleDirtyFiles.length >= 2 &&
+    dirtyIdx >= 0;
+  const activeCommitDetail = git.activeFileDiff
+    ? git.commitDetails.get(git.activeFileDiff.sha)
+    : undefined;
+  const commitFileIdx =
+    git.activeFileDiff && activeCommitDetail
+      ? activeCommitDetail.files.findIndex((f) => f.path === git.activeFileDiff?.path)
+      : -1;
+  const canStepCommit =
+    Boolean(activeCommitDetail) &&
+    (activeCommitDetail?.files.length ?? 0) >= 2 &&
+    commitFileIdx >= 0;
 
   return (
     <>
@@ -46,6 +69,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           repoPrefix={git.graph?.repo_prefix}
           diff={git.dirtyDiff.diff}
           truncated={git.dirtyDiff.truncated}
+          fileIndex={canStepDirty ? dirtyIdx : undefined}
+          fileCount={canStepDirty ? git.visibleDirtyFiles.length : undefined}
+          onStepFile={
+            canStepDirty
+              ? (delta) => {
+                  const next = git.visibleDirtyFiles[dirtyIdx + delta];
+                  if (next) void git.openDirtyDiff(next);
+                }
+              : undefined
+          }
           onClose={git.closeDirtyDiff}
         />
       ) : git.activeFileDiff ? (
@@ -58,6 +91,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           truncated={Boolean(activeDiffEntry?.truncated)}
           loading={git.loadingFileDiff}
           error={git.fileDiffErr}
+          fileIndex={canStepCommit ? commitFileIdx : undefined}
+          fileCount={canStepCommit ? activeCommitDetail?.files.length : undefined}
+          onStepFile={
+            canStepCommit && activeCommitDetail
+              ? (delta) => {
+                  const next = activeCommitDetail.files[commitFileIdx + delta];
+                  if (next) git.fetchSingleFileDiff(activeCommitDetail.sha, next.path);
+                }
+              : undefined
+          }
           onClose={git.closeActiveFileDiff}
           onRetry={() => {
             if (!git.activeFileDiff) return;
@@ -95,7 +138,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               className={
                 git.dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip
               }
-              onClick={() => git.setDirtyOpen((v) => !v)}
+              onClick={git.toggleDirtyOpen}
             >
               {git.graph.dirty_files.length} 项未提交
             </button>

@@ -158,16 +158,23 @@ describe("Electron 桥接与 native browser 能力探测", () => {
     });
     const onBridgeEvent = vi.fn(() => () => undefined);
     const onHostResume = vi.fn(() => () => undefined);
+    const isFullScreen = vi.fn(async () => false);
+    const onFullScreenChange = vi.fn(() => () => undefined);
 
     (window as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__ = {
       platform: "macos",
       invoke,
       onBridgeEvent,
       onHostResume,
+      window: {
+        isFullScreen,
+        onFullScreenChange,
+      },
       browser: fakeBrowser.api,
     };
 
     const bridge = createElectronBridge();
+    await expect(bridge.isFullScreen?.()).resolves.toBe(false);
     expect(bridge.capabilities).toEqual({
       platform: "macos",
       canStartLocalHub: true,

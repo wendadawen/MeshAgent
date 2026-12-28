@@ -2,30 +2,18 @@
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
-import { isEditableTarget, isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
-import { openNewChat, selectSession } from "../state/actions";
+import { selectSession } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
-import { capabilities } from "../state/connection";
+import { pruneCodeReaderHubs } from "../state/codeReader";
+import { capabilities, isWindowFullScreen, subscribeWindowFullScreen } from "../state/connection";
 import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../state/desktopBrowser";
 import { downloadFile } from "../state/downloads";
 import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";
-import { isInteractive } from "../state/reconnectGrace";
 import { sessionById } from "../state/sessionIndex";
 import { dismissToast, useMesh } from "../state/store";
-import {
-  getNextTriageSession,
-  getPingPongTarget,
-  recordMruSession,
-  resetMruSessions,
-} from "../state/triage";
-import {
-  closeDialog,
-  openLightbox,
-  openSettings,
-  setNarrowView,
-  togglePanelMaximized,
-} from "../state/ui";
+import { recordMruSession, resetMruSessions } from "../state/triage";
+import { closeDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -33,6 +21,8 @@ import { Dialogs } from "./dialogs/AddHubDialog";
 import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
 import { QuickSwitcher } from "./sidebar/QuickSwitcher";
 import { Sidebar } from "./sidebar/Sidebar";
+import { useShellShortcuts } from "./useShellShortcuts";
+import { QuickFileOpen } from "./workspace/QuickFileOpen";
 import styles from "./AppShell.module.css";
 
 const SettingsView = lazy(() =>
@@ -78,6 +68,7 @@ export function AppShell() {
   const panelExpandedPref = usePrefs((s) => s.panelExpanded);
   const panelMaximized = usePrefs((s) => s.panelMaximized);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [quickFileOpen, setQuickFileOpen] = useState(false);
   const appRef = useRef<HTMLDivElement | null>(null);
   const sideRef = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -101,19 +92,25 @@ export function AppShell() {
   const lightbox = useMesh((s) => s.lightbox);
   const setPrefs = usePrefs((s) => s.set);
   const sideCollapsed = !narrow && collapsed;
-  const setCollapsed = (next: boolean | ((v: boolean) => boolean)) => {
-    const cur = usePrefs.getState().sideCollapsed;
-    setPrefs({ sideCollapsed: typeof next === "function" ? next(cur) : next });
-  };
+  const setCollapsed = useCallback(
+    (next: boolean | ((v: boolean) => boolean)) => {
+      const cur = usePrefs.getState().sideCollapsed;
+      setPrefs({ sideCollapsed: typeof next === "function" ? next(cur) : next });
+    },
+    [setPrefs],
+  );
 
   useEffect(() => {
     resetMruSessions();
+    if (hubId) pruneCodeReaderHubs(hubId);
     hydratedPanelRef.current = false;
     setQuickOpen(false);
+    setQuickFileOpen(false);
   }, [hubId]);
 
   useEffect(() => {
     recordMruSession(activeId);
+    setQuickFileOpen(false);
   }, [activeId]);
 
   // 活跃会话归零或已被移除时，窄屏面板视图立即复位为列表，防止三栏全 inert 白屏死锁。
@@ -161,6 +158,7 @@ export function AppShell() {
 
   useModalBack(() => openLightbox(null), lightbox !== null, BACK_PRIORITY.lightbox);
   useModalBack(() => setQuickOpen(false), quickOpen);
+  useModalBack(() => setQuickFileOpen(false), quickFileOpen);
 
   useEffect(
     () => () => {
@@ -183,105 +181,20 @@ export function AppShell() {
     el.style.setProperty("--main-min-w", `${MAIN_SAFE_MIN_WIDTH}px`);
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat || isNativeImeEvent(e)) return;
-      const isMacPlatform = capabilities().platform === "macos";
-      const mod = isMacPlatform ? e.metaKey && !e.ctrlKey : e.ctrlKey;
-      const key = e.key.toLowerCase();
-      const s = useMesh.getState();
-      const hasFullscreenOverlay = () =>
-        Boolean(document.querySelector("[data-fullscreen-overlay]"));
-      const hasModalDialog = () => Boolean(document.querySelector('[role="dialog"]'));
-      const hasPopover = () => Boolean(document.querySelector("[data-mesh-popover]"));
-
-      // Ctrl+Tab 在最近两个会话间快速乒乓切回（Mac 与其他平台均用物理 Ctrl+Tab，避免冲突系统 Cmd+Tab）。
-      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "Tab") {
-        if (
-          s.dialog ||
-          s.lightbox ||
-          quickOpen ||
-          hasFullscreenOverlay() ||
-          hasModalDialog() ||
-          hasPopover()
-        ) {
-          return;
-        }
-        const targetId = getPingPongTarget(s.sessions, s.activeId);
-        if (!targetId) return;
-        e.preventDefault();
-        selectSession(targetId);
-        return;
-      }
-
-      // Mod+K 唤出 / 关闭会话快切面板（全屏预览、浮层或其他模态弹窗打开时阻断）。
-      if (mod && !e.shiftKey && !e.altKey && key === "k") {
-        if (
-          s.dialog ||
-          s.lightbox ||
-          hasFullscreenOverlay() ||
-          (!quickOpen && (hasModalDialog() || hasPopover()))
-        ) {
-          return;
-        }
-        e.preventDefault();
-        setQuickOpen((v) => !v);
-        return;
-      }
-
-      if (quickOpen || hasModalDialog() || hasFullscreenOverlay() || hasPopover()) return;
-
-      // Mod+Shift+J 一键跳到下一待处理会话。
-      if (mod && e.shiftKey && !e.altKey && key === "j") {
-        const next = getNextTriageSession(s.sessions, s.activeId);
-        if (!next) return;
-        e.preventDefault();
-        selectSession(next.session.id);
-        return;
-      }
-
-      // Mod+Alt+E 切换桌面端右侧工作区最大化 / 还原（优先匹配物理键位 KeyE，兼容 macOS Option+E 死键）。
-      // Windows/Linux 的 AltGr+E 会同时置 ctrlKey + altKey（或 AltGraph），必须放行给欧洲键盘输入 €。
-      const isAltGraph =
-        (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) ||
-        (!isMacPlatform && e.ctrlKey && e.altKey);
-      const isKeyE = e.code === "KeyE" || key === "e";
-      if (
-        mod &&
-        e.altKey &&
-        !isAltGraph &&
-        !e.shiftKey &&
-        isKeyE &&
-        !narrow &&
-        s.mode === "chat" &&
-        s.activeId
-      ) {
-        e.preventDefault();
-        togglePanelMaximized(s.activeId);
-        return;
-      }
-
-      if (!mod || e.shiftKey || e.altKey) return;
-      if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
-        e.preventDefault();
-        openNewChat();
-      } else if (key === "b" && !narrow && !isEditableTarget(e.target)) {
-        e.preventDefault();
-        setCollapsed((v) => !v);
-      } else if (key === "," && !s.dialog && !s.lightbox) {
-        e.preventDefault();
-        openSettings();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [narrow, quickOpen]);
+  useShellShortcuts({
+    narrow,
+    quickOpen,
+    quickFileOpen,
+    setQuickOpen,
+    setQuickFileOpen,
+    setCollapsed,
+  });
 
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelLayoutMax = panelLayoutOpen && panelMaximized;
   const effectiveView = !hasActiveSession && view === "panel" ? "list" : view;
   const panelActive = narrow ? effectiveView === "panel" : panelLayoutOpen;
-  const modalOpen = dialog !== null || lightbox !== null || quickOpen;
+  const modalOpen = dialog !== null || lightbox !== null || quickOpen || quickFileOpen;
   const browserOverlayOpen = modalOpen || mode !== "chat";
   const panelShown = !modalOpen && panelActive;
 
@@ -434,26 +347,40 @@ export function AppShell() {
   }, []);
 
   const platform = capabilities().platform;
-  const isMac = platform === "macos";
+  const [fullScreen, setFullScreen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void isWindowFullScreen().then((value) => {
+      if (active) setFullScreen(Boolean(value));
+    });
+    const off = subscribeWindowFullScreen((value) => {
+      setFullScreen(Boolean(value));
+    });
+    return () => {
+      active = false;
+      off();
+    };
+  }, []);
+
   const panelMount = narrow
     ? (hasActiveSession && panelOpen) || effectiveView === "panel"
     : panelLayoutOpen;
 
   const closeQuickSwitcher = useCallback(() => setQuickOpen(false), []);
+  const closeQuickFileOpen = useCallback(() => setQuickFileOpen(false), []);
   return (
     <div
       ref={appRef}
       className={styles.app}
       data-platform={platform}
+      data-fullscreen={fullScreen || undefined}
       data-narrow={narrow || undefined}
       data-view={narrow ? effectiveView : undefined}
       data-collapsed={sideCollapsed || undefined}
       data-panel={panelLayoutOpen || undefined}
       data-panel-max={panelLayoutMax || undefined}
     >
-      {isMac ? (
-        <div className={styles.macDragBar} data-tauri-drag-region aria-hidden="true" />
-      ) : null}
       {narrow ? (
         <div className={styles.narrowBanners} inert={modalOpen}>
           <ConnBanner />
@@ -548,6 +475,12 @@ export function AppShell() {
         </aside>
       </div>
       <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
+      <QuickFileOpen
+        open={quickFileOpen}
+        sessionId={activeId}
+        hubId={hubId}
+        onClose={closeQuickFileOpen}
+      />
       <ErrorBoundary onReset={closeDialog}>
         <Dialogs />
       </ErrorBoundary>

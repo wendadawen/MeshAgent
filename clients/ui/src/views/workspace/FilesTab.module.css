@@ -7,8 +7,12 @@
   background: var(--color-surface);
 }
 
-:global([data-platform="macos"]) .fullscreen {
-  padding-top: max(var(--macos-titlebar-h), env(safe-area-inset-top, 0px));
+:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen .previewHead {
+  padding-left: calc(var(--macos-traffic-w) + 12px);
 }
 
 .docFrame {

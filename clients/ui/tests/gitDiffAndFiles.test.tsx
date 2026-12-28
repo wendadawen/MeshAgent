@@ -11,6 +11,9 @@ import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
 
+const diffLine = (expected: string) => (_: string, el: Element | null) =>
+  Boolean(el?.matches("[data-diff-kind] > span:last-child")) && el?.textContent === expected;
+
 const MULTI_FILE_DIFF = [
   "diff --git a/src/a.ts b/src/a.ts",
   "--- a/src/a.ts",
@@ -55,13 +58,13 @@ it("DiffLines 渲染双栏行号、增删统计、按文件折叠与打开原文
   // 折叠单个文件后其代码行应隐藏
   const toggleA = screen.getByRole("button", { name: "src/a.ts" });
   fireEvent.click(toggleA);
-  expect(screen.queryByText("+const c = 4;")).toBeNull();
-  expect(screen.getByText("+export const y = 2;")).toBeTruthy();
+  expect(screen.queryByText(diffLine("+const c = 4;"))).toBeNull();
+  expect(screen.getByText(diffLine("+export const y = 2;"))).toBeTruthy();
 
   // 一键全部展开后恢复
   fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }));
   fireEvent.click(screen.getByRole("button", { name: "全部展开" }));
-  expect(screen.getByText("+const c = 4;")).toBeTruthy();
+  expect(screen.getByText(diffLine("+const c = 4;"))).toBeTruthy();
 
   // 打开原文件回调
   const openBtns = screen.getAllByRole("button", { name: "打开文件" });
@@ -87,7 +90,7 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
   });
 
   render(<FileDiffView sessionId="s1" path="src/a.ts" preferStaged={false} refreshTick={0} />);
-  await screen.findByText("+const b = 2;");
+  await screen.findByText(diffLine("+const b = 2;"));
   expect(diffSpy).toHaveBeenCalledWith("s1", "src/a.ts", {
     scope: "auto",
     pathInRepo: false,
@@ -151,9 +154,9 @@ it("GitTab 单行顶栏支持未提交跳文件面板，且不展示分支总改
 
   render(<GitTab session={s1} />);
 
-  // 未提交列表一键跳到 FilesTab
-  fireEvent.click(await screen.findByRole("button", { name: "1 项未提交" }));
-  fireEvent.click(screen.getByTitle("在文件面板打开"));
+  // 未提交列表默认展开，一键跳到 FilesTab
+  expect(await screen.findByRole("button", { name: "1 项未提交" })).toBeTruthy();
+  fireEvent.click(await screen.findByTitle("在文件面板打开"));
   expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
   expect(useMesh.getState().panels.s1?.tab).toBe("files");
 

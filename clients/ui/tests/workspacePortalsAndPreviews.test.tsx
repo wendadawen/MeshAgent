@@ -102,7 +102,8 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     );
     const panelEl = previewHost.querySelector('[data-workspace-panel="true"]') as HTMLElement;
     const beforeRoot = panelEl.firstElementChild;
-    fireEvent.click(screen.getByTitle("全屏阅读"));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     const fsOverlay = document.querySelector('[data-fullscreen-overlay="true"]') as HTMLElement;
     expect(fsOverlay).toBe(beforeRoot);
     expect(previewHost.contains(fsOverlay)).toBe(true);
@@ -141,7 +142,8 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(screen.getByTitle("还原工作区（⌘⌥E）")).toBeTruthy();
 
     fireEvent.click(await screen.findByText("readme.md"));
-    fireEvent.click(await screen.findByTitle("全屏阅读"));
+    fireEvent.click(await screen.findByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeTruthy();
 
@@ -167,7 +169,8 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
         },
       }));
     });
-    fireEvent.click(await screen.findByTitle("全屏阅读"));
+    fireEvent.click(await screen.findByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByTitle("更多操作"));
     fireEvent.click(screen.getByText("插入路径到输入框"));

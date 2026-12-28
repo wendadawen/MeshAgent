@@ -1,6 +1,6 @@
 // 工作区预览、下拉选择返回键与图片实际尺寸平移回归单测（覆盖缺陷 6/7/8）。
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Select } from "../src/components/Select";
 import { dispatchBack, registerBackHandler } from "../src/state/back";
@@ -115,7 +115,7 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
 
     // 首次点击「Diff」应稳定留在 Diff 视图，不能弹回源码。
     fireEvent.click(view.getByRole("button", { name: "Diff" }));
-    expect(await view.findByText("+new")).toBeTruthy();
+    await waitFor(() => expect(view.container.textContent).toContain("+new"));
 
     // 首次点击「预览」也应稳定留在预览视图。
     fireEvent.click(view.getByRole("button", { name: "预览" }));
@@ -132,7 +132,8 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
     const panel = container.querySelector('[data-workspace-panel="true"]') as HTMLElement;
 
     // 1. 全屏下选行 -> 点击「直接引用」自动退出全屏并写入 composerInsert。
-    fireEvent.click(screen.getByTitle("全屏阅读"));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(panel.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "选择第 1 行" }));
     fireEvent.click(screen.getByRole("button", { name: "直接引用" }));
@@ -149,7 +150,8 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
       endLine: 2,
       note: "检查边界",
     });
-    fireEvent.click(screen.getByTitle("全屏阅读"));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(panel.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "一键汇总回流输入框" }));
     expect(panel.hasAttribute("data-fullscreen-child")).toBe(false);

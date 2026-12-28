@@ -180,7 +180,8 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
         onRefresh={onRefresh}
       />,
     );
-    fireEvent.click(screen.getByTitle("全屏阅读"));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     const moreBtn = screen.getByTitle("更多操作");
     fireEvent.click(moreBtn);
 

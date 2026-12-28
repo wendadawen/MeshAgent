@@ -47,9 +47,9 @@
   --panel-w: 420px;
   --input-min: 0px;
   --top-h: max(48px, calc(48px * var(--fz)));
-  --macos-titlebar-h: 32px;
+  --macos-traffic-w: 76px;
   --touch-target: 44px;
-  --read-w: 740px;
+  --read-w: 860px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -119,6 +119,8 @@
   --color-err: #e5484d;
   --color-err-fg: #c22026;
   --color-err-soft: rgba(229, 72, 77, 0.09);
+  --diff-word-add-bg: rgba(31, 157, 85, 0.24);
+  --diff-word-del-bg: rgba(229, 72, 77, 0.22);
   --color-search-active-bg: var(--color-warn-fg);
   --color-search-active-fg: var(--color-on-accent);
 
@@ -215,6 +217,8 @@
   --color-err: #f2555a;
   --color-err-fg: #f87171;
   --color-err-soft: rgba(242, 85, 90, 0.14);
+  --diff-word-add-bg: rgba(46, 204, 113, 0.28);
+  --diff-word-del-bg: rgba(248, 113, 113, 0.28);
   --color-search-active-bg: var(--color-warn-fg);
   --color-search-active-fg: var(--color-bg);
 

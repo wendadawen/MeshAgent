@@ -1,0 +1,227 @@
+/* 源码阅读器增强样式：粘性行号、自动换行、符号大纲弹层与标识符全仓搜引用提示条。 */
+
+.lineNoSticky {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: var(--color-bg);
+}
+
+.lineNoHit {
+  background-color: var(--color-bg);
+  background-image: linear-gradient(var(--color-accent-soft), var(--color-accent-soft));
+  box-shadow: inset 2px 0 0 var(--color-accent);
+  color: var(--color-accent);
+}
+
+.lineNoMatch {
+  background-color: var(--color-bg);
+  background-image: linear-gradient(var(--color-warn-soft), var(--color-warn-soft));
+}
+
+.codeWrapOn {
+  overflow-x: hidden;
+}
+
+.codeLineWrap {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  align-items: stretch;
+}
+
+.lineNoStatic {
+  position: static;
+  flex-shrink: 0;
+}
+
+.lineTextWrap {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.loadMoreWrap {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) var(--space-4) var(--space-4);
+}
+
+.loadMoreBtn {
+  padding: var(--space-1) var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--color-accent);
+}
+
+.symbolBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.symbolSearchBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  text-align: left;
+  color: var(--color-accent);
+  font-size: var(--fs-sm);
+}
+
+.symbolSearchLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.symbolName {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.outlineAnchor {
+  position: relative;
+  flex: none;
+}
+
+.outlinePop {
+  width: 280px;
+  max-width: calc(100vw - 24px);
+  padding: var(--space-2);
+}
+
+.outlineSearchWrap {
+  padding-bottom: var(--space-2);
+}
+
+.outlineSearchInput {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--fs-sm);
+}
+
+.outlineSearchInput:focus-visible {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+.outlineList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.outlineItem {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  text-align: left;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+.outlineItem[data-depth="1"] {
+  padding-left: calc(var(--space-2) + var(--space-4));
+}
+
+.outlineItem[data-depth="2"] {
+  padding-left: calc(var(--space-2) + var(--space-7));
+}
+
+.outlineItemActive {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.outlineKind {
+  flex: none;
+  min-width: 26px;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--color-text-3);
+}
+
+.outlineItemName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+
+.outlineLine {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+}
+
+.outlineEmpty {
+  padding: var(--space-4) var(--space-2);
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .loadMoreBtn:hover,
+  .symbolSearchBtn:hover,
+  .outlineItem:hover {
+    background: var(--color-hover);
+  }
+
+  .outlineItemActive:hover {
+    background: var(--color-accent-soft);
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .outlinePop {
+    width: auto;
+    max-width: none;
+    padding: var(--space-1) 0;
+  }
+
+  .outlineSearchInput {
+    min-height: 36px;
+    font-size: var(--fs-input-touch);
+  }
+
+  .outlineItem {
+    min-height: 36px;
+  }
+}

@@ -30,6 +30,21 @@
   padding: 0 var(--space-4);
 }
 
+:global([data-platform="macos"]) .welcomeBar {
+  -webkit-app-region: drag;
+}
+
+:global([data-platform="macos"])
+  .welcomeBar
+  :is(button, a, input, select, textarea, [role="button"], [role="tab"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+
+:global([data-platform="macos"][data-collapsed]:not([data-fullscreen]):not([data-narrow]))
+  .welcomeBar {
+  padding-left: calc(var(--macos-traffic-w) + 12px);
+}
+
 .welcome {
   display: flex;
   flex: 1;

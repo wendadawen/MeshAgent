@@ -34,15 +34,15 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
   it("FilesTab 默认渲染 Markdown 预览，切源码后仅展示只读行号且不插入引用", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { container, findByText, getByTitle, queryByRole, queryByText, queryByTitle } = render(
-      <FilesTab session={session} />,
-    );
+    const { container, findByText, getByRole, getByTitle, queryByRole, queryByText, queryByTitle } =
+      render(<FilesTab session={session} />);
     fireEvent.click(await findByText("README.md"));
     await findByText("多端同步的 AI Agent 协作桌面与移动工作台。");
-    // 顶部工具栏保持精简：无引用入口，全屏后仅保留唯一退出按钮，刷新/下载/复制归入「更多操作」
+    // 顶部工具栏保持精简：无引用入口，桌面端全屏与刷新/下载/复制归入「更多操作」
     expect(queryByRole("button", { name: "引用" })).toBeNull();
     expect(queryByText("引用")).toBeNull();
-    fireEvent.click(getByTitle("全屏阅读"));
+    fireEvent.click(getByTitle("更多操作"));
+    fireEvent.click(getByRole("menuitem", { name: "全屏阅读" }));
     expect(getByTitle("退出全屏")).toBeTruthy();
     fireEvent.click(getByTitle("退出全屏"));
     fireEvent.click(getByTitle("更多操作"));
@@ -61,10 +61,10 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
   it("GitTab 支持查看未提交改动 Diff 以及单次提交详情", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText, findByTitle } = render(<GitTab session={session} />);
-    fireEvent.click(await findByText("1 项未提交"));
+    const { container, findByText, findByTitle } = render(<GitTab session={session} />);
+    await findByText("1 项未提交");
     fireEvent.click(await findByTitle("crates/server/src/lib.rs"));
-    await findByText('+println!("updated");');
+    await waitFor(() => expect(container.textContent).toContain('+println!("updated");'));
     fireEvent.click(await findByText("引用"));
     expect(useMesh.getState().composerInsert?.text).toBe("@crates/server/src/lib.rs");
   });

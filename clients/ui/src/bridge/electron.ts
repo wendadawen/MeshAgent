@@ -26,6 +26,10 @@ interface ElectronHostApi {
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>;
   onBridgeEvent(listener: (event: unknown) => void): () => void;
   onHostResume(listener: () => void): () => void;
+  window: {
+    isFullScreen(): Promise<boolean>;
+    onFullScreenChange(listener: (fullscreen: boolean) => void): () => void;
+  };
   browser: DesktopBrowserBridge;
 }
 
@@ -152,6 +156,9 @@ export function createElectronBridge(): ClientBridge {
         offDom();
       };
     },
+    isFullScreen: () => host.window.isFullScreen(),
+    onFullScreenChange: (listener: (fullscreen: boolean) => void) =>
+      host.window.onFullScreenChange(listener),
     localHubStatus: () => call<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => callLocal<void>("mesh_start_local_hub", undefined, "无法启动本机 Hub"),
     notify: (title: string, body: string, target?: NotifyTarget) =>

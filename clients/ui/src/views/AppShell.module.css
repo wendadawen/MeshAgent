@@ -27,16 +27,6 @@
   );
 }
 
-/* macOS 融顶栏在宽窄屏均保留红绿灯避让高度与顶部拖拽区，三栏顶线对齐且不影响移动端安全区。 */
-.macDragBar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: var(--z-drag);
-  height: var(--macos-titlebar-h);
-}
-
 .stage {
   position: relative;
   display: flex;
@@ -51,25 +41,9 @@
   flex: none;
 }
 
-.app[data-platform="macos"]:not([data-narrow]) .sideIn {
-  padding-top: var(--macos-titlebar-h);
-}
-
-.app[data-platform="macos"]:not([data-narrow]) .main {
-  margin-top: var(--macos-titlebar-h);
-}
-
-.app[data-platform="macos"]:not([data-narrow]) .panel {
-  top: var(--macos-titlebar-h);
-}
-
-.app[data-platform="macos"]:not([data-narrow]) .sideDrag {
-  top: var(--macos-titlebar-h);
-}
-
 .side {
   position: absolute;
-  top: 0;
+  top: 8px;
   bottom: env(safe-area-inset-bottom, 0px);
   left: 0;
   z-index: var(--z-side);
@@ -284,9 +258,32 @@
   overflow: clip;
 }
 
-/* macOS 窄屏以 max() 合并标题栏与安全区顶距，防止顶部横幅与三栏被红绿灯遮挡或产生双倍留白。 */
-.app[data-platform="macos"][data-narrow] {
-  padding-top: max(var(--macos-titlebar-h), env(safe-area-inset-top, 0px));
+/* macOS 宽屏窗口态顶部 8px 留白带同样支持拖动窗口，且不遮挡三栏顶栏交互。 */
+.app[data-platform="macos"]:not([data-fullscreen]):not([data-narrow])::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: var(--z-drag);
+  height: 8px;
+  -webkit-app-region: drag;
+}
+
+/* macOS 窄屏窗口态保留紧凑顶部红绿灯避让区与拖拽带，全屏态顶距归零。 */
+.app[data-platform="macos"][data-narrow]:not([data-fullscreen]) {
+  padding-top: max(46px, env(safe-area-inset-top, 0px));
+}
+
+.app[data-platform="macos"][data-narrow]:not([data-fullscreen])::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: var(--z-drag);
+  height: max(46px, env(safe-area-inset-top, 0px));
+  -webkit-app-region: drag;
 }
 
 .app[data-narrow] .stage {

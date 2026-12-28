@@ -1,0 +1,361 @@
+/* 多文件标签栏与宽屏双栏「左目录树 + 右代码」工作台布局样式。 */
+
+.workbench {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.treeSidebar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 248px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--color-line);
+  background: var(--color-bg-grouped);
+}
+
+.editorArea {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+
+.singlePane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.singleTree {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.singleEditor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.treeSidebar[hidden],
+.singleTree[hidden],
+.singleEditor[hidden] {
+  display: none;
+}
+
+.emptyEditor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  min-height: 0;
+  padding: var(--space-7) var(--space-5);
+  text-align: center;
+  color: var(--color-text-3);
+}
+
+.emptyIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
+}
+
+.emptyText {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  margin: 0;
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+  color: var(--color-text-2);
+}
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.4;
+  color: var(--color-text-2);
+  box-shadow: var(--shadow-1);
+}
+
+.emptyActionBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 30px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  cursor: pointer;
+  transition: background-color 0.14s var(--ease);
+}
+
+.emptyActionBtn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+}
+
+.bar {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  min-width: 0;
+  height: 34px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg-grouped);
+}
+
+.bar [data-git="M"] {
+  --git-fg: var(--color-warn-fg);
+}
+
+.bar [data-git="U"],
+.bar [data-git="A"] {
+  --git-fg: var(--color-ok-fg);
+}
+
+.bar [data-git="R"] {
+  --git-fg: var(--color-accent);
+}
+
+.bar [data-git="D"],
+.bar [data-git="C"] {
+  --git-fg: var(--color-err-fg);
+}
+
+.barCompact {
+  height: 32px;
+  background: var(--color-surface-sub);
+}
+
+.scroller {
+  display: flex;
+  flex: 1;
+  align-items: stretch;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.tab {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  max-width: 220px;
+  min-width: 0;
+  padding-right: 4px;
+  border-right: 1px solid var(--color-line);
+  background: transparent;
+  color: var(--color-text-3);
+  transition:
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.tabCompact {
+  max-width: 176px;
+}
+
+.tab[data-active="true"] {
+  background: var(--color-bg);
+  color: var(--color-text);
+  box-shadow:
+    inset 0 2px 0 var(--color-accent),
+    0 1px 0 var(--color-bg);
+}
+
+.tabMain {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  text-align: left;
+  font-size: var(--fs-sm);
+  color: inherit;
+  cursor: pointer;
+}
+
+.tabMain:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -2px;
+}
+
+.tabIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.tabTitle {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab[data-active="true"] .tabTitle {
+  font-weight: 560;
+}
+
+.tab[data-git] .tabTitle {
+  color: var(--git-fg, inherit);
+}
+
+.tabDir {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.gitDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--git-fg, var(--color-text-3));
+}
+
+.closeBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  color: var(--color-text-3);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.12s var(--ease),
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.tab[data-active="true"] .closeBtn,
+.tab:focus-within .closeBtn {
+  opacity: 0.78;
+}
+
+.closeBtn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--color-accent-ring);
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+  border-left: 1px solid var(--color-line);
+}
+
+.actionBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.actionBtn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .closeBtn {
+    width: 24px;
+    height: 24px;
+    opacity: 0.72;
+  }
+}
+
+@media (hover: hover) {
+  .scroller::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab:hover:not([data-active="true"]) {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
+
+  .tab:hover .closeBtn {
+    opacity: 0.85;
+  }
+
+  .closeBtn:hover {
+    opacity: 1;
+    background: var(--color-active);
+    color: var(--color-text);
+  }
+
+  .actionBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .emptyActionBtn:hover {
+    background: var(--color-hover);
+  }
+}

@@ -1,0 +1,289 @@
+// 工作区「文件」宽屏双栏工作台、多文件标签栏与符号引用搜索联动测试。
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeCodeReaderScopeKey, useCodeReader } from "../src/state/codeReader";
+import { usePrefs } from "../src/state/prefs";
+import { useMesh } from "../src/state/store";
+import type { FileEntry, Session } from "../src/state/types";
+import { openWorkspaceSearch } from "../src/state/ui";
+import * as workspace from "../src/state/workspace";
+import { FilesTab } from "../src/views/workspace/FilesTab";
+import { computeTabParents } from "../src/views/workspace/OpenFileTabs";
+import { testFile as makeFile } from "./fixtures/domain";
+import { bootMockBridge } from "./fixtures/stubs";
+
+function makeEntry(path: string, isDir = false, gitStatus?: string): FileEntry {
+  return {
+    name: path.split("/").pop() ?? path,
+    path,
+    is_dir: isDir,
+    size: isDir ? 0 : 42,
+    git_status: gitStatus,
+  };
+}
+
+function mockContainerWidth(width: number): () => void {
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => ({
+      width,
+      height: 600,
+      top: 0,
+      left: 0,
+      right: width,
+      bottom: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }));
+  return () => rectSpy.mockRestore();
+}
+
+describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", () => {
+  let stopBoot: (() => void) | null = null;
+  let session: Session;
+
+  beforeEach(async () => {
+    useCodeReader.setState({ scopes: Object.create(null), scopeOrder: [] });
+    usePrefs.getState().set({ filesTreePinned: true });
+    const boot = await bootMockBridge({
+      mesh: { panels: {}, mode: "chat", toasts: [], fileOpenRequest: null },
+    });
+    stopBoot = boot.stop;
+    session = boot.sessions[0]!;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+    stopBoot?.();
+    stopBoot = null;
+  });
+
+  it("computeTabParents 仅对同名文件附带最短区分父目录后缀", () => {
+    const hints = computeTabParents([
+      { path: "src/app/index.ts", title: "index.ts", lastOpenedAt: 1 },
+      { path: "src/lib/index.ts", title: "index.ts", lastOpenedAt: 2 },
+      { path: "README.md", title: "README.md", lastOpenedAt: 3 },
+      { path: "packages/a/util/helper.ts", title: "helper.ts", lastOpenedAt: 4 },
+      { path: "packages/b/util/helper.ts", title: "helper.ts", lastOpenedAt: 5 },
+    ]);
+    expect(hints.get("src/app/index.ts")).toBe("app");
+    expect(hints.get("src/lib/index.ts")).toBe("lib");
+    expect(hints.get("README.md")).toBeUndefined();
+    expect(hints.get("packages/a/util/helper.ts")).toBe("a/util");
+    expect(hints.get("packages/b/util/helper.ts")).toBe("b/util");
+  });
+
+  it("宽屏双栏同时展示左目录树与右代码，支持多标签切换、同名消歧、中键关闭、关闭其他与全部关闭回到空态", async () => {
+    const restoreWidth = mockContainerWidth(960);
+    try {
+      vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+        path: "",
+        entries: [
+          makeEntry("src/a/index.ts", false, "M"),
+          makeEntry("src/b/index.ts"),
+          makeEntry("README.md"),
+        ],
+      });
+      vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(async (_sid, path) => {
+        if (path === "src/a/index.ts")
+          return makeFile(path, "export const a = 1;", { git_status: "M" });
+        if (path === "src/b/index.ts") return makeFile(path, "export const b = 2;");
+        return makeFile(path, "# 说明文档");
+      });
+
+      const view = render(<FilesTab session={session} />);
+      expect(view.container.querySelector('[data-split-workbench="true"]')).not.toBeNull();
+      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
+      expect(view.getByText("⌘P")).toBeTruthy();
+
+      // 依次打开两个同名文件 + README，左树与右代码始终并存
+      const tree = await view.findByRole("tree", { name: "工作区文件树" });
+      const getTreeItems = () => within(tree).getAllByRole("treeitem");
+      await waitFor(() => expect(getTreeItems()).toHaveLength(3));
+
+      fireEvent.click(getTreeItems()[0]!);
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "export const a = 1;",
+        ),
+      );
+      expect(view.getByRole("tree", { name: "工作区文件树" })).toBeTruthy();
+
+      fireEvent.click(getTreeItems()[1]!);
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "export const b = 2;",
+        ),
+      );
+      fireEvent.click(getTreeItems()[2]!);
+      await view.findByText("说明文档");
+
+      const tabList = view.getByRole("tablist", { name: "已打开的文件" });
+      const tabs = within(tabList).getAllByRole("tab");
+      expect(tabs).toHaveLength(3);
+      expect(within(tabList).getByText("a")).toBeTruthy();
+      expect(within(tabList).getByText("b")).toBeTruthy();
+
+      // 点击标签平滑切换回 src/a/index.ts
+      fireEvent.click(tabs[0]!);
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "export const a = 1;",
+        ),
+      );
+      expect(tabs[0]!.getAttribute("aria-selected")).toBe("true");
+
+      // 鼠标中键关闭 src/b/index.ts，不影响当前激活的 src/a/index.ts
+      fireEvent(
+        tabs[1]!,
+        new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }),
+      );
+      await waitFor(() => expect(within(tabList).getAllByRole("tab")).toHaveLength(2));
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "export const a = 1;",
+      );
+
+      // 点击「关闭其他」仅保留当前激活标签
+      fireEvent.click(view.getByRole("button", { name: "关闭其他" }));
+      expect(within(tabList).getAllByRole("tab")).toHaveLength(1);
+      expect(view.queryByRole("button", { name: "关闭其他" })).toBeNull();
+
+      // 关闭最后一个标签后回到空态引导
+      fireEvent.click(within(tabList).getByRole("button", { name: "关闭 index.ts" }));
+      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
+      expect(view.queryByRole("tablist")).toBeNull();
+
+      // 再次打开两个文件并点击「全部关闭」
+      fireEvent.click(getTreeItems()[0]!);
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "export const a = 1;",
+        ),
+      );
+      fireEvent.click(getTreeItems()[2]!);
+      await view.findByText("说明文档");
+      fireEvent.click(view.getByRole("button", { name: "全部关闭" }));
+      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
+      const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
+      expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(0);
+    } finally {
+      restoreWidth();
+    }
+  });
+
+  it("窄屏单栏打开第 2 个文件时顶部出现紧凑可切换标签条，关闭当前标签自动切回相邻文件并在全关后回到目录树", async () => {
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [makeEntry("one.ts"), makeEntry("two.ts")],
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(async (_sid, path) =>
+      path === "one.ts" ? makeFile(path, "const one = 1;") : makeFile(path, "const two = 2;"),
+    );
+
+    const view = render(<FilesTab session={session} />);
+    expect(view.container.querySelector('[data-split-workbench="true"]')).toBeNull();
+
+    // 仅打开 1 个文件时不展示顶部标签栏
+    fireEvent.click(await view.findByText("one.ts"));
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "const one = 1;",
+      ),
+    );
+    expect(view.queryByRole("tablist")).toBeNull();
+
+    // 返回树并打开第 2 个文件后出现紧凑版标签栏
+    fireEvent.click(view.getByTitle("返回文件树"));
+    fireEvent.click(await view.findByText("two.ts"));
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "const two = 2;",
+      ),
+    );
+    const tabList = view.getByRole("tablist", { name: "已打开的文件" });
+    expect(within(tabList).getAllByRole("tab")).toHaveLength(2);
+
+    // 无需退回目录树即可通过标签栏直接切回 one.ts
+    fireEvent.click(within(tabList).getByRole("tab", { name: /one\.ts/ }));
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "const one = 1;",
+      ),
+    );
+
+    // 关闭 one.ts 自动切换到 two.ts（此时仅剩 1 个标签，标签栏自动收起）
+    fireEvent.click(within(tabList).getByRole("button", { name: "关闭 one.ts" }));
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "const two = 2;",
+      ),
+    );
+    expect(view.queryByRole("tablist")).toBeNull();
+
+    // 通过 store 关闭最后一个标签（模拟全部关闭）回到文件树
+    const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
+    expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(1);
+  });
+
+  it("fileOpenRequest.kind === 'search' 在窄屏自动退出预览并触发全仓搜索展示匹配", async () => {
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [makeEntry("src/main.ts")],
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
+      makeFile("src/main.ts", "export function targetSymbol() {}"),
+    );
+    const searchSpy = vi
+      .spyOn(workspace, "searchWorkspaceFiles")
+      .mockResolvedValue([{ path: "src/caller.ts", line: 12, preview: "targetSymbol();" }]);
+
+    const view = render(<FilesTab session={session} />);
+    fireEvent.click(await view.findByText("main.ts"));
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+        "export function targetSymbol",
+      ),
+    );
+
+    act(() => {
+      openWorkspaceSearch(session.id, "targetSymbol");
+    });
+
+    const input = view.getByPlaceholderText("搜索文件或内容…") as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe("targetSymbol"));
+    await waitFor(() => expect(searchSpy).toHaveBeenCalledWith(session.id, "targetSymbol"));
+    expect(await view.findByText("src/caller.ts:L12")).toBeTruthy();
+    expect(view.queryByTitle("返回文件树")).toBeNull();
+  });
+
+  it("宽屏双栏目录树折叠时空态显示「展开目录树」按钮，且 search 请求会自动展开左侧目录树", async () => {
+    const restoreWidth = mockContainerWidth(960);
+    try {
+      usePrefs.getState().set({ filesTreePinned: false });
+      vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+        path: "",
+        entries: [makeEntry("src/app.ts")],
+      });
+      const searchSpy = vi
+        .spyOn(workspace, "searchWorkspaceFiles")
+        .mockResolvedValue([{ path: "src/app.ts", line: 3, preview: "needleSymbol" }]);
+
+      const view = render(<FilesTab session={session} />);
+      expect(await view.findByRole("button", { name: "展开目录树" })).toBeTruthy();
+
+      act(() => {
+        openWorkspaceSearch(session.id, "needleSymbol");
+      });
+
+      await waitFor(() => expect(usePrefs.getState().filesTreePinned).toBe(true));
+      await waitFor(() => expect(searchSpy).toHaveBeenCalledWith(session.id, "needleSymbol"));
+      expect(await view.findByText("src/app.ts:L3")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "展开目录树" })).toBeNull();
+    } finally {
+      restoreWidth();
+    }
+  });
+});

@@ -28,6 +28,16 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
     ipcRenderer.on("mesh:host-resume", handler);
     return () => ipcRenderer.removeListener("mesh:host-resume", handler);
   },
+  window: {
+    isFullScreen() {
+      return ipcRenderer.invoke("mesh:window-is-fullscreen");
+    },
+    onFullScreenChange(listener) {
+      const handler = (_event, fullscreen) => listener(Boolean(fullscreen));
+      ipcRenderer.on("mesh:window-fullscreen", handler);
+      return () => ipcRenderer.removeListener("mesh:window-fullscreen", handler);
+    },
+  },
   browser: {
     getState() {
       return ipcRenderer.invoke("mesh:browser-get-state");

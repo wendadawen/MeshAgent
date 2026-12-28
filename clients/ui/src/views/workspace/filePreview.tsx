@@ -1,23 +1,36 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { detectCodeLanguage } from "../../components/syntax";
+import { extractCodeOutline } from "../../lib/codeOutline";
+import { formatBytes } from "../../lib/format";
 import { loadCanvasData } from "../../state/canvas";
 import { capabilities, openExternalUrl } from "../../state/connection";
 import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../../state/desktopBrowser";
 import { downloadWorkspaceFile } from "../../state/downloads";
-import { formatBytes } from "../../lib/format";
 import {
   canOpenDownloadOnClient,
   handleMarkdownLink,
   isAbsoluteFilePath,
   openHtmlPreviewLocalLink,
 } from "../../state/linkRouter";
+import { resolveCodeWrap, usePrefs } from "../../state/prefs";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
+import { useNarrow } from "../hooks";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
 import { fileExt, fileName, parseDelimitedWithMeta } from "./filePreviewHelpers";
@@ -51,6 +64,11 @@ export function FilePreviewPane(props: {
   jumpTick?: number;
   canStepBack?: boolean;
   active?: boolean;
+  scopeKey?: string;
+  embeddedInSplit?: boolean;
+  treePinned?: boolean;
+  onToggleTree?: () => void;
+  onSearchSymbol?: (symbol: string) => void;
   onBack: () => void;
   onStepReview?: (delta: -1 | 1) => void;
   onSelectDir?: (dirPath: string) => void;
@@ -81,9 +99,7 @@ export function FilePreviewPane(props: {
   const hubId = useMesh((s) => s.hubId);
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
-  const isImage = Boolean(
-    file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && isBinary,
-  );
+  const isImage = Boolean(file.mime_type?.startsWith("image/") && file.data_base64 && isBinary);
   const isExternal = isAbsoluteFilePath(file.path);
   const parsedTable = useMemo(
     () =>
@@ -92,40 +108,55 @@ export function FilePreviewPane(props: {
         : { rows: [], truncated: false },
     [isTable, file.content, ext],
   );
-  const parsedTableRows = parsedTable.rows;
   // 二进制 SVG 与空 CSV/TSV 无可切换的富预览/源码对偶视图，避免顶栏按钮空转或锁死。
   const hasRichPreview =
     !props.deleted &&
     (isHtml ||
       isMarkdown ||
       (isSvg && !isBinary) ||
-      (isTable && parsedTableRows.length > 0) ||
+      (isTable && parsedTable.rows.length > 0) ||
       isCanvas);
   const canDiff = Boolean(
     !isBinary &&
     (props.deleted ||
-      (!isExternal &&
-        (gitStatus || props.initialDiff || Boolean(props.gitHeadSha) || Boolean(props.review))) ||
+      (!isExternal && (gitStatus || props.initialDiff || props.gitHeadSha || props.review)) ||
       props.fallbackDiff),
   );
-
-  const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
+  const resolveInitialMode = () =>
     (props.deleted || props.initialDiff) && canDiff
       ? "diff"
       : hasRichPreview && !targetLine
         ? "preview"
-        : "source",
-  );
+        : "source";
+
+  const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(resolveInitialMode);
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
+  const [outlineJump, setOutlineJump] = useState<{ line: number; tick: number } | null>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
+  const narrow = useNarrow();
+  const codeWrapPref = usePrefs((s) => s.codeWrap);
+  const diffLayout = usePrefs((s) => s.diffLayout);
+  const setPrefs = usePrefs((s) => s.set);
+  const wordWrap = resolveCodeWrap(codeWrapPref, narrow);
+  const canSplitDiff = containerWidth >= 760;
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
+
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const sync = () =>
+      setContainerWidth((prev) => (prev === el.clientWidth ? prev : el.clientWidth));
+    sync();
+    return observeElementResize(el, sync);
+  }, []);
 
   const prettyJsonResult = useMemo(() => {
     if (!isJson || isBinary || file.truncated) return null;
@@ -164,22 +195,16 @@ export function FilePreviewPane(props: {
     onBack: props.onBack,
   });
 
-  // 复用组件实例切换 file.path 时主动重置搜索态与 JSON 格式化状态。
   const prevFilePathRef = useRef(file.path);
   useEffect(() => {
     if (prevFilePathRef.current === file.path) return;
     prevFilePathRef.current = file.path;
     ctrl.closeSearch();
     setPrettyJson(false);
+    setOutlineJump(null);
     setDiffAutoOpened(Boolean(props.initialDiff && canDiff));
     setDiffFallbackNotice(false);
-    setViewMode(
-      (props.deleted || props.initialDiff) && canDiff
-        ? "diff"
-        : hasRichPreview && !targetLine
-          ? "preview"
-          : "source",
-    );
+    setViewMode(resolveInitialMode());
   }, [
     file.path,
     props.initialDiff,
@@ -201,21 +226,14 @@ export function FilePreviewPane(props: {
       return;
     }
     if (props.jumpTick !== undefined && props.jumpTick !== prevTick) {
-      // 同文件跨视图/行号跳转时立即关闭搜索条，避免旧搜索高亮吞没目标行或在 Diff/HTML 中空转。
       ctrl.closeSearch();
-      if (props.initialDiff && canDiff) {
-        setDiffAutoOpened(true);
-        setDiffFallbackNotice(false);
-        return setViewMode("diff");
-      }
-      if (targetLine && targetLine >= 1) {
-        setDiffAutoOpened(false);
-        setDiffFallbackNotice(false);
-        return setViewMode("source");
-      }
-      setDiffAutoOpened(false);
+      setOutlineJump(null);
+      setDiffAutoOpened(Boolean(props.initialDiff && canDiff));
       setDiffFallbackNotice(false);
-      return setViewMode(hasRichPreview ? "preview" : "source");
+      if (props.initialDiff && canDiff) return setViewMode("diff");
+      return setViewMode(
+        targetLine && targetLine >= 1 ? "source" : hasRichPreview ? "preview" : "source",
+      );
     }
     if (targetLine && targetLine >= 1 && targetLine !== prev && viewMode !== "source") {
       setViewMode("source");
@@ -252,13 +270,29 @@ export function FilePreviewPane(props: {
     active && hasSvgInline && effectiveViewMode === "preview" ? file.content : null,
     "image/svg+xml",
   );
-  const pdfUrl = pdfState.url;
-  const svgBlobUrl = svgState.url;
-
   const lang = useMemo(
     () => detectCodeLanguage(file.path, isBinary ? undefined : file.content),
     [file.path, isBinary, file.content],
   );
+  const outlineSymbols = useMemo(
+    () =>
+      !isBinary && !props.deleted && (effectiveViewMode === "source" || isMarkdown)
+        ? extractCodeOutline(lines, lang, file.path)
+        : [],
+    [isBinary, props.deleted, effectiveViewMode, isMarkdown, lines, lang, file.path],
+  );
+  const handleToggleWrap = useCallback(
+    () => setPrefs({ codeWrap: !wordWrap }),
+    [setPrefs, wordWrap],
+  );
+  const handleToggleDiffLayout = useCallback(
+    () => setPrefs({ diffLayout: diffLayout === "split" ? "unified" : "split" }),
+    [setPrefs, diffLayout],
+  );
+  const handleSelectOutline = useCallback((line: number) => {
+    setOutlineJump((prev) => ({ line, tick: (prev?.tick ?? 0) + 1 }));
+    setViewMode("source");
+  }, []);
   const handleSelectDir = useCallback(
     (dirPath: string) => {
       if (!props.onSelectDir) return;
@@ -267,43 +301,34 @@ export function FilePreviewPane(props: {
     },
     [props.onSelectDir, ctrl.setFullscreen],
   );
-
-  const tableRows = isTable && effectiveViewMode === "preview" ? parsedTableRows : [];
-
+  const tableRows = isTable && effectiveViewMode === "preview" ? parsedTable.rows : [];
   const imgSrc =
     file.mime_type && file.data_base64
       ? `data:${file.mime_type};base64,${file.data_base64}`
       : isSvgType && file.data_base64
         ? `data:image/svg+xml;base64,${file.data_base64}`
-        : svgBlobUrl;
+        : svgState.url;
 
-  const handleDownload = () => {
-    void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
-  };
-
-  const safeEndLine =
-    typeof highlightEndLine === "number" && Number.isFinite(highlightEndLine)
-      ? highlightEndLine
-      : targetLine;
-  const endLine =
-    targetLine && Number.isFinite(targetLine) && targetLine >= 1
-      ? Math.max(targetLine, safeEndLine ?? targetLine)
-      : 0;
-  const openMdLink = useCallback(
-    (url: string) => handleMarkdownLink(sessionId, url, file.path),
-    [sessionId, file.path],
+  const handleSetViewMode = useCallback(
+    (next: "preview" | "source" | "diff") => {
+      setDiffAutoOpened(false);
+      setDiffFallbackNotice(false);
+      if (next === "diff" || (next === "preview" && !isMarkdown)) ctrl.closeSearch();
+      setViewMode(next);
+    },
+    [isMarkdown, ctrl.closeSearch],
   );
-
-  const canvasPath = file.path;
-  const readCanvasData = useCallback(
-    () => loadCanvasData(sessionId, canvasPath),
-    [sessionId, canvasPath],
-  );
-
-  const handleCopyPreviewLink = useCallback((url: string) => {
-    copyText(url, "已复制链接");
-  }, []);
-
+  const handleTogglePrettyJson = useCallback(() => {
+    if (!prettyJson && !canPrettyJson) {
+      toast("JSON 内容无效或已截断，无法格式化", "alert", "", "error");
+      return;
+    }
+    setPrettyJson((v) => !v);
+  }, [prettyJson, canPrettyJson]);
+  const handleRefresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+    props.onRefresh();
+  }, [props.onRefresh]);
   const handleOpenPreviewExternal = useCallback((url: string) => {
     if (!canOpenDownloadOnClient(url)) {
       toast("该链接属于 Hub 本地地址，无法在当前 Link 打开", "alert", "", "error");
@@ -311,18 +336,40 @@ export function FilePreviewPane(props: {
     }
     openExternalUrl(url);
   }, []);
-
   const handleOpenPreviewLocal = useCallback(
     (href: string) => openHtmlPreviewLocalLink(sessionId, href, file.path),
     [sessionId, file.path],
   );
+  const handleCopyPreviewLink = useCallback((url: string) => copyText(url, "已复制链接"), []);
+  const handleDownload = useCallback(
+    () => void downloadWorkspaceFile(sessionId, file.path, fileName(file.path)),
+    [sessionId, file.path],
+  );
+  const openMdLink = useCallback(
+    (url: string) => handleMarkdownLink(sessionId, url, file.path),
+    [sessionId, file.path],
+  );
+  const readCanvasData = useCallback(
+    () => loadCanvasData(sessionId, file.path),
+    [sessionId, file.path],
+  );
+
+  const activeTargetLine = outlineJump ? outlineJump.line : targetLine;
+  const activeJumpTick = outlineJump ? 1_000_000 + outlineJump.tick : props.jumpTick;
+  const safeEndLine = outlineJump
+    ? outlineJump.line
+    : typeof highlightEndLine === "number" && Number.isFinite(highlightEndLine)
+      ? highlightEndLine
+      : targetLine;
+  const endLine =
+    activeTargetLine && Number.isFinite(activeTargetLine) && activeTargetLine >= 1
+      ? Math.max(activeTargetLine, safeEndLine ?? activeTargetLine)
+      : 0;
 
   useEffect(() => {
     if (!ctrl.isFullscreen) return;
     pushNativeBrowserOverlay();
-    return () => {
-      popNativeBrowserOverlay();
-    };
+    return () => popNativeBrowserOverlay();
   }, [ctrl.isFullscreen]);
 
   return (
@@ -353,8 +400,15 @@ export function FilePreviewPane(props: {
         searchOpen={ctrl.searchOpen}
         isFullscreen={ctrl.isFullscreen}
         canStepBack={props.canStepBack}
-        targetLine={targetLine}
-        highlightEndLine={highlightEndLine}
+        embeddedInSplit={props.embeddedInSplit}
+        treePinned={props.treePinned}
+        onToggleTree={props.onToggleTree}
+        wordWrap={wordWrap}
+        onToggleWrap={handleToggleWrap}
+        outlineSymbols={outlineSymbols}
+        onSelectOutline={handleSelectOutline}
+        targetLine={activeTargetLine}
+        highlightEndLine={outlineJump ? undefined : highlightEndLine}
         displayedSource={displayedSource}
         review={props.review}
         onStepReview={props.onStepReview}
@@ -363,24 +417,10 @@ export function FilePreviewPane(props: {
         onExitFullscreenForComposer={ctrl.exitFullscreenForComposer}
         onEnterFullscreen={() => ctrl.setFullscreen(true)}
         onSelectDir={props.onSelectDir ? handleSelectDir : undefined}
-        onSetViewMode={(next) => {
-          setDiffAutoOpened(false);
-          setDiffFallbackNotice(false);
-          if (next === "diff" || (next === "preview" && !isMarkdown)) ctrl.closeSearch();
-          setViewMode(next);
-        }}
-        onTogglePrettyJson={() => {
-          if (!prettyJson && !canPrettyJson) {
-            toast("JSON 内容无效或已截断，无法格式化", "alert", "", "error");
-            return;
-          }
-          setPrettyJson((v) => !v);
-        }}
+        onSetViewMode={handleSetViewMode}
+        onTogglePrettyJson={handleTogglePrettyJson}
         onToggleSearch={ctrl.toggleSearch}
-        onRefresh={() => {
-          setRefreshTick((t) => t + 1);
-          props.onRefresh();
-        }}
+        onRefresh={handleRefresh}
         onDownload={handleDownload}
       />
 
@@ -430,6 +470,11 @@ export function FilePreviewPane(props: {
             gitHeadSha={props.gitHeadSha}
             fallbackDiff={props.fallbackDiff}
             autoOpened={diffAutoOpened}
+            wordWrap={wordWrap}
+            layout={canSplitDiff ? diffLayout : "unified"}
+            canSplit={canSplitDiff}
+            onToggleWrap={handleToggleWrap}
+            onToggleLayout={handleToggleDiffLayout}
             onEmptyAutoFallback={handleEmptyDiffFallback}
             onSwitchToSource={handleSwitchToSource}
             refreshTick={refreshTick}
@@ -439,8 +484,8 @@ export function FilePreviewPane(props: {
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
           <PdfPreview base64={file.data_base64} active={active} />
         </Suspense>
-      ) : isPdf && pdfUrl ? (
-        <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
+      ) : isPdf && pdfState.url ? (
+        <iframe title={file.path} src={pdfState.url} className={styles.docFrame} />
       ) : isPdf && !inlinePdf && pdfState.failed ? (
         <div className={chrome.paneEmpty}>PDF 文件数据无效或预览资源创建失败，请下载原文件查看</div>
       ) : (isImage || (isSvg && effectiveViewMode === "preview")) && imgSrc ? (
@@ -532,13 +577,16 @@ export function FilePreviewPane(props: {
         <FullscreenExitContext.Provider value={ctrl.exitFullscreenForComposer}>
           <VirtualCodeLines
             sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
+            scopeKey={props.scopeKey}
+            wordWrap={wordWrap}
+            onSearchSymbol={props.onSearchSymbol}
             filePath={file.path}
             lines={lines}
             sourceLength={displayedSource.length}
             lang={lang}
-            targetLine={targetLine}
+            targetLine={activeTargetLine}
             endLine={endLine}
-            jumpTick={props.jumpTick}
+            jumpTick={activeJumpTick}
             matchedLineSet={ctrl.matchedLineSet}
             activeSearchLine={ctrl.activeSearchLine}
             searchJumpKey={ctrl.searchJumpKey}

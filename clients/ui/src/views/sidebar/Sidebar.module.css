@@ -19,6 +19,20 @@
   padding: 0 10px;
 }
 
+:global([data-platform="macos"]) .top {
+  -webkit-app-region: drag;
+}
+
+:global([data-platform="macos"])
+  .top
+  :is(button, a, input, select, textarea, [role="button"], [role="tab"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+
+:global([data-platform="macos"]:not([data-fullscreen]):not([data-narrow])) .top {
+  padding-left: calc(var(--macos-traffic-w) + 6px);
+}
+
 .actions {
   display: flex;
   flex: none;

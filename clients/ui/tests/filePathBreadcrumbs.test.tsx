@@ -97,7 +97,8 @@ describe("路径面包屑拆分与点击跳转目录", () => {
     expect(view.queryByRole("button", { name: /main\.py/ })).toBeNull();
 
     // 切到全屏后再点中间路径，也应平滑退出全屏并落到目标目录。
-    fireEvent.click(view.getByTitle("全屏阅读"));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "全屏阅读" }));
     expect(view.container.querySelector('[data-fullscreen-overlay="true"]')).not.toBeNull();
 
     fireEvent.click(runtimeBtn);

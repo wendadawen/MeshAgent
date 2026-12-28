@@ -211,8 +211,8 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
   });
 });
 
-describe("P0-3 & P1-1: macOS 窄屏融顶栏与移除悬浮还原按钮", () => {
-  it("macOS 窗口缩窄至 <=959px 时仍挂载 data-tauri-drag-region 拖拽区", () => {
+describe("P0-3 & P1-1: macOS 原生融顶栏零空白与移除旧 Tauri 拖拽条", () => {
+  it("macOS 窗口缩窄至 <=959px 时保持 data-platform/data-narrow 标记且不再挂载遗留 data-tauri-drag-region", () => {
     stubMatchMedia(true);
     mockCaps({ platform: "macos" });
     const s1 = makeSession({ id: "s1" });
@@ -222,16 +222,19 @@ describe("P0-3 & P1-1: macOS 窄屏融顶栏与移除悬浮还原按钮", () => 
     const root = container.firstElementChild as HTMLElement;
     expect(root.getAttribute("data-platform")).toBe("macos");
     expect(root.getAttribute("data-narrow")).toBe("true");
-    expect(container.querySelector("[data-tauri-drag-region]")).not.toBeNull();
+    expect(container.querySelector("[data-tauri-drag-region]")).toBeNull();
   });
 
-  it("Android 端不挂载 macOS 顶部拖拽区", () => {
+  it("Android 端仅挂载 android 平台标识且无全屏标记", () => {
     stubMatchMedia(true);
     mockCaps({ platform: "android", hasHardwareKeyboard: false });
     const s1 = makeSession({ id: "s1" });
     useMesh.setState({ sessions: [s1], activeId: s1.id, narrowView: "list" });
 
     const { container } = render(<AppShell />);
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.getAttribute("data-platform")).toBe("android");
+    expect(root.getAttribute("data-fullscreen")).toBeNull();
     expect(container.querySelector("[data-tauri-drag-region]")).toBeNull();
   });
 });

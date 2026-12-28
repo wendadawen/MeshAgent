@@ -185,16 +185,15 @@ describe("workspace Git 修复回归 (fix2)", () => {
       };
     });
 
-    render(<GitTab session={testSession()} />);
-    const dirtyChip = await screen.findByRole("button", { name: "1 项未提交" });
-    fireEvent.click(dirtyChip);
-    fireEvent.click(screen.getByTitle("dirty.ts"));
+    const { container } = render(<GitTab session={testSession()} />);
+    await screen.findByRole("button", { name: "1 项未提交" });
+    fireEvent.click(await screen.findByTitle("dirty.ts"));
 
     // 切入提交单文件 Diff（应作废慢速 dirty 槽位）
     fireEvent.click(screen.getByRole("button", { name: /feat: first/ }));
     const fileBtn = await screen.findByTitle("src/a.ts");
     fireEvent.click(fileBtn);
-    await screen.findByText("+commit line");
+    await waitFor(() => expect(container.textContent).toContain("+commit line"));
 
     await act(async () => {
       slowDirty.resolve({
@@ -207,8 +206,8 @@ describe("workspace Git 修复回归 (fix2)", () => {
       await Promise.resolve();
     });
 
-    expect(screen.getByText("+commit line")).toBeTruthy();
-    expect(screen.queryByText("+stale dirty")).toBeNull();
+    expect(container.textContent).toContain("+commit line");
+    expect(container.textContent).not.toContain("+stale dirty");
   });
 
   it("V50-906/V50-707: 单文件 Diff 加载中遇断线给出错误与重试；RPC 失败仅内联展示详情不重复弹 Toast", async () => {

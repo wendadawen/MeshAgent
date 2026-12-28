@@ -1,0 +1,334 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { GitCommitDetail, GitStatusFile } from "../src/protocol";
+import {
+  makeCodeReaderScopeKey,
+  openCodeTab,
+  pruneCodeReaderHubs,
+  useCodeReader,
+} from "../src/state/codeReader";
+import { useDesktopBrowser } from "../src/state/desktopBrowser";
+import { usePrefs } from "../src/state/prefs";
+import { useMesh } from "../src/state/store";
+import * as workspace from "../src/state/workspace";
+import { AppShell } from "../src/views/AppShell";
+import { GitTab } from "../src/views/workspace/GitTab";
+import { QuickFileOpen } from "../src/views/workspace/QuickFileOpen";
+import { testConnectedState } from "./fixtures/bridge";
+import { resetMeshState, testSession } from "./fixtures/domain";
+
+const diffLine = (expected: string) => (_: string, el: Element | null) =>
+  Boolean(el?.matches("[data-diff-kind] > span:last-child")) && el?.textContent === expected;
+
+function makeDetail(sha: string, files: GitCommitDetail["files"], diff = ""): GitCommitDetail {
+  return {
+    sha,
+    author: "Tester",
+    timestamp: Date.now() - 60_000,
+    message: "feat: demo commit",
+    files,
+    diff,
+    truncated: false,
+  };
+}
+
+beforeEach(() => {
+  vi.useRealTimers();
+  resetMeshState({ hubId: "hub-1", connection: testConnectedState("hub-1", "Hub 1") });
+  usePrefs.setState({ codeWrap: null, diffLayout: "split" });
+  useDesktopBrowser.setState({ overlayCount: 0 });
+  pruneCodeReaderHubs("__none__");
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("GitTab 未提交改动默认展开与连续翻阅", () => {
+  it("首次加载到未提交文件默认展开，手动收起后刷新不回弹，切分支或换会话后重置", async () => {
+    const s1 = testSession({ id: "s1", cwd: "/repo" });
+    const s2 = testSession({ id: "s2", cwd: "/repo-2" });
+    const dirtyFiles: GitStatusFile[] = [{ path: "src/auto.ts", status: "M", staged: false }];
+    const graphSpy = vi.spyOn(workspace, "loadGitGraph").mockImplementation(async (sid) => {
+      if (sid === "s2") {
+        return {
+          branch: "dev",
+          dirty_files: [{ path: "src/other.ts", status: "A", staged: false }],
+          branches: [],
+          commits: [],
+        };
+      }
+      return {
+        branch: "main",
+        dirty_files: dirtyFiles,
+        branches: [
+          { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
+          { name: "feat/x", current: false, remote: false, ahead: 0, behind: 0 },
+        ],
+        commits: [],
+      };
+    });
+
+    const { rerender } = render(<GitTab session={s1} />);
+    // 首次加载自动展开，直接可见未提交文件
+    expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
+
+    // 用户手动点击未提交徽章收起
+    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
+
+    // 刷新后仍保持收起，尊重用户操作不自动弹回
+    fireEvent.click(screen.getByTitle("刷新"));
+    await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
+
+    // 切分支时重置用户折叠状态，重新加载到未提交改动后默认展开
+    fireEvent.click(screen.getByRole("button", { name: /全部分支/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
+    expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
+
+    // 再次手动收起后换会话，同样重置并默认展开新会话的未提交改动
+    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
+    rerender(<GitTab session={s2} />);
+    expect(await screen.findByTitle("src/other.ts")).toBeTruthy();
+  });
+
+  it("未提交改动单文件 Diff 顶栏支持上一个/下一个连续翻阅与新 Diff 引擎换行开关", async () => {
+    const s1 = testSession({ id: "s1", cwd: "/repo" });
+    const dirtyFiles: GitStatusFile[] = [
+      { path: "src/one.ts", status: "M", staged: false },
+      { path: "src/two.ts", status: "M", staged: true },
+      { path: "src/three.ts", status: "A", staged: false },
+    ];
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: "main",
+      dirty_files: dirtyFiles,
+      branches: [],
+      commits: [],
+    });
+    vi.spyOn(workspace, "loadGitDiff").mockImplementation(async (_sid, filePath, opts) => ({
+      diff: `--- a/${filePath}\n+++ b/${filePath}\n@@ -1 +1 @@\n+line from ${filePath} (${opts?.scope})`,
+      truncated: false,
+      source: opts?.scope === "staged" ? "staged" : "unstaged",
+      has_unstaged: true,
+      has_staged: false,
+    }));
+
+    render(<GitTab session={s1} />);
+    fireEvent.click(await screen.findByTitle("src/one.ts"));
+    await screen.findByText(diffLine("+line from src/one.ts (unstaged)"));
+
+    const stepper = screen.getByRole("group", { name: "切换变更文件" });
+    const prevBtn = within(stepper).getByRole("button", {
+      name: "上一个变更文件",
+    }) as HTMLButtonElement;
+    const nextBtn = within(stepper).getByRole("button", {
+      name: "下一个变更文件",
+    }) as HTMLButtonElement;
+    expect(within(stepper).getByText("1 / 3")).toBeTruthy();
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(false);
+
+    // 接入新 DiffLines 引擎的自动换行切换直接写入 prefs
+    const wrapBtn = screen.getByRole("button", { name: "自动换行" });
+    fireEvent.click(wrapBtn);
+    expect(usePrefs.getState().codeWrap).toBe(true);
+
+    // 下一个 -> 第 2 个（暂存文件）
+    fireEvent.click(nextBtn);
+    await screen.findByText(diffLine("+line from src/two.ts (staged)"));
+    expect(within(stepper).getByText("2 / 3")).toBeTruthy();
+    expect(prevBtn.disabled).toBe(false);
+    expect(nextBtn.disabled).toBe(false);
+
+    // 下一个 -> 第 3 个（末尾禁用）
+    fireEvent.click(nextBtn);
+    await screen.findByText(diffLine("+line from src/three.ts (unstaged)"));
+    expect(within(stepper).getByText("3 / 3")).toBeTruthy();
+    expect(nextBtn.disabled).toBe(true);
+
+    // 上一个 -> 回到第 2 个
+    fireEvent.click(prevBtn);
+    await screen.findByText(diffLine("+line from src/two.ts (staged)"));
+    expect(within(stepper).getByText("2 / 3")).toBeTruthy();
+  });
+
+  it("提交单文件 Diff 顶栏支持上一个/下一个连续翻阅", async () => {
+    const s1 = testSession({ id: "s1", cwd: "/repo" });
+    const sha = "1111222233334444555566667777888899990000";
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: "main",
+      dirty_files: [],
+      branches: [],
+      commits: [
+        {
+          sha,
+          short_sha: sha.slice(0, 8),
+          author: "Alice",
+          timestamp: Date.now() - 10_000,
+          message: "feat: two files",
+          parents: [],
+          refs: [],
+        },
+      ],
+    });
+    vi.spyOn(workspace, "loadGitCommit").mockImplementation(async (_sid, targetSha, filePath) => {
+      if (!filePath) {
+        return makeDetail(targetSha, [
+          { path: "src/first.ts", status: "M", additions: 1, deletions: 0 },
+          { path: "src/second.ts", status: "M", additions: 2, deletions: 1 },
+        ]);
+      }
+      return makeDetail(
+        targetSha,
+        [],
+        `--- a/${filePath}\n+++ b/${filePath}\n@@ -1 +1 @@\n+commit change ${filePath}`,
+      );
+    });
+
+    render(<GitTab session={s1} />);
+    fireEvent.click(await screen.findByRole("button", { name: /feat: two files/ }));
+    fireEvent.click(await screen.findByTitle("src/first.ts"));
+    await screen.findByText(diffLine("+commit change src/first.ts"));
+
+    const stepper = screen.getByRole("group", { name: "切换变更文件" });
+    const prevBtn = within(stepper).getByRole("button", {
+      name: "上一个变更文件",
+    }) as HTMLButtonElement;
+    const nextBtn = within(stepper).getByRole("button", {
+      name: "下一个变更文件",
+    }) as HTMLButtonElement;
+    expect(within(stepper).getByText("1 / 2")).toBeTruthy();
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(false);
+
+    fireEvent.click(nextBtn);
+    await screen.findByText(diffLine("+commit change src/second.ts"));
+    expect(within(stepper).getByText("2 / 2")).toBeTruthy();
+    expect(prevBtn.disabled).toBe(false);
+    expect(nextBtn.disabled).toBe(true);
+  });
+});
+
+describe("QuickFileOpen 与 AppShell Mod+P 集成", () => {
+  it("空词展示最近打开标签与去重根目录文件，回车打开并关闭", async () => {
+    const scopeKey = makeCodeReaderScopeKey("hub-1", "s1");
+    openCodeTab(scopeKey, { path: "src/old.ts", title: "old.ts", lastOpenedAt: 100 });
+    openCodeTab(scopeKey, { path: "README.md", title: "README.md", lastOpenedAt: 200 });
+    expect(useCodeReader.getState().scopes[scopeKey]?.tabs.length).toBe(2);
+
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [
+        { name: "src", path: "src", is_dir: true, size: 0 },
+        { name: "README.md", path: "README.md", is_dir: false, size: 100 },
+        { name: "Cargo.toml", path: "Cargo.toml", is_dir: false, size: 50 },
+      ],
+    });
+    const onClose = vi.fn();
+
+    render(<QuickFileOpen open sessionId="s1" hubId="hub-1" onClose={onClose} />);
+    expect(await screen.findByText("最近打开")).toBeTruthy();
+    expect(await screen.findByText("工作区根目录")).toBeTruthy();
+
+    const options = screen.getAllByRole("option");
+    expect(options.map((el) => el.getAttribute("data-file-path"))).toEqual([
+      "README.md",
+      "src/old.ts",
+      "Cargo.toml",
+    ]);
+
+    const input = screen.getByRole("combobox", { name: "搜索文件" });
+    fireEvent.keyDown(input, { key: "End" });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("Cargo.toml");
+    expect(useMesh.getState().fileOpenRequest?.line).toBeUndefined();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("搜索词防抖 140ms 调用 searchWorkspaceFiles，按文件名/路径/内容优先级排序并携带行号打开", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue([
+      { path: "src/notes.md", line: 42, preview: "alpha match line" },
+      { path: "src/alpha/helper.ts", line: null, preview: null },
+      { path: "src/alpha.ts", line: null, preview: null },
+    ]);
+    const onClose = vi.fn();
+
+    render(<QuickFileOpen open sessionId="s1" hubId="hub-1" onClose={onClose} />);
+    const input = screen.getByRole("combobox", { name: "搜索文件" });
+    fireEvent.change(input, { target: { value: "alpha" } });
+
+    expect(searchSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(140);
+    });
+    expect(searchSpy).toHaveBeenCalledWith("s1", "alpha");
+
+    const options = screen.getAllByRole("option");
+    expect(options.map((el) => el.getAttribute("data-file-path"))).toEqual([
+      "src/alpha.ts",
+      "src/alpha/helper.ts",
+      "src/notes.md",
+    ]);
+    expect(screen.getByText("L42")).toBeTruthy();
+    expect(screen.getByText("alpha match line")).toBeTruthy();
+
+    // IME 组合态下 Enter 不触发打开
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+
+    // 移动至内容命中行并回车打开指定行号
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("src/notes.md");
+    expect(useMesh.getState().fileOpenRequest?.line).toBe(42);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("AppShell 支持 Mod+P 切换快开文件、管理原生浏览器遮罩并与 Mod+K 互斥", async () => {
+    const s1 = testSession({ id: "s1", cwd: "/repo" });
+    useMesh.setState({ sessions: [s1], activeId: "s1", mode: "chat" });
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+
+    render(<AppShell />);
+    expect(useDesktopBrowser.getState().overlayCount).toBe(0);
+
+    // Ctrl+P 打开快开文件
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(await screen.findByRole("dialog", { name: "快速打开文件" })).toBeTruthy();
+    expect(useDesktopBrowser.getState().overlayCount).toBeGreaterThan(0);
+
+    // 按 Ctrl+K 互斥切到会话快切（关闭快开文件）
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "快速打开文件" })).toBeNull();
+    expect(await screen.findByRole("dialog", { name: "快速切换会话" })).toBeTruthy();
+
+    // 再按 Ctrl+P 切回快开文件并关闭会话快切
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "快速切换会话" })).toBeNull();
+    expect(await screen.findByRole("dialog", { name: "快速打开文件" })).toBeTruthy();
+
+    // 再次按 Ctrl+P 关闭并释放原生浏览器遮罩
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "快速打开文件" })).toBeNull();
+    expect(useDesktopBrowser.getState().overlayCount).toBe(0);
+  });
+
+  it("无工作区会话时 Mod+P 不打开快开文件", () => {
+    const sNoCwd = testSession({ id: "s-nocwd", cwd: null });
+    useMesh.setState({ sessions: [sNoCwd], activeId: "s-nocwd", mode: "chat" });
+
+    render(<AppShell />);
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "快速打开文件" })).toBeNull();
+  });
+});

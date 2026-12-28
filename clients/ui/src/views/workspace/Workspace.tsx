@@ -53,6 +53,8 @@ const Panel = memo(
     const { session, panel, panelActive } = props;
     const hubId = useMesh((s) => s.hubId);
     const panelMaximized = usePrefs((s) => s.panelMaximized);
+    const sideCollapsed = usePrefs((s) => s.sideCollapsed);
+    const setPrefs = usePrefs((s) => s.set);
     const childCount = useMesh((s) => {
       if (session.parent_id) return 0;
       const fromCollab = s.collabs[session.id]?.length ?? 0;
@@ -96,6 +98,10 @@ const Panel = memo(
           {props.narrow ? (
             <IconButton title="返回" onClick={() => setNarrowView("chat")}>
               <Icon name="back" size={15} />
+            </IconButton>
+          ) : sideCollapsed && panelMaximized ? (
+            <IconButton title="展开侧栏" onClick={() => setPrefs({ sideCollapsed: false })}>
+              <Icon name="sidebar" size={14} />
             </IconButton>
           ) : null}
           <div className={styles.tabStrip}>

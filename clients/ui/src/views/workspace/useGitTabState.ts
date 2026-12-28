@@ -56,7 +56,7 @@ export function useGitTabState(session: Session, active: boolean) {
   const [selectedBranch, setSelectedBranch] = useState("");
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
-  const [dirtyOpen, setDirtyOpen] = useState(false);
+  const [dirtyCollapsed, setDirtyCollapsed] = useState(false);
   const [dirtyFilter, setDirtyFilter] = useState("");
   const [dirtyDiff, setDirtyDiff] = useState<{
     title: string;
@@ -83,6 +83,7 @@ export function useGitTabState(session: Session, active: boolean) {
   const guard = useHubSlotGuard<"graph" | "commit" | "dirty" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
+  const prevSessionIdRef = useRef(session.id);
   const graphRef = useRef(graph);
   graphRef.current = graph;
   const commitDetailsRef = useRef(commitDetails);
@@ -407,9 +408,26 @@ export function useGitTabState(session: Session, active: boolean) {
   }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
 
   const dirtyCount = graph?.dirty_files.length ?? 0;
+  // 有未提交改动时首帧即展开（零二次渲染闪烁）；用户手动收起后在当前会话/分支内保持收起。
+  const dirtyOpen = dirtyCount > 0 && !dirtyCollapsed;
+  useEffect(() => {
+    if (prevSessionIdRef.current !== session.id) {
+      prevSessionIdRef.current = session.id;
+      setDirtyCollapsed(false);
+      setDirtyFilter("");
+      setSelectedBranch("");
+      setLimit(80);
+      setGraph(null);
+    }
+  }, [session.id]);
+
   useEffect(() => {
     if (dirtyCount < 6 && dirtyFilter) setDirtyFilter("");
   }, [dirtyCount, dirtyFilter]);
+
+  const toggleDirtyOpen = useCallback(() => {
+    setDirtyCollapsed((v) => !v);
+  }, []);
 
   const dirtyKeyword = dirtyCount >= 6 ? dirtyFilter.trim().toLowerCase() : "";
   const visibleDirtyFiles = useMemo(() => {
@@ -441,7 +459,8 @@ export function useGitTabState(session: Session, active: boolean) {
       fileDiffCacheRef.current = new Map();
       setCommitDetails(new Map());
       setFileDiffCache(new Map());
-      setGraph((prev) => (prev ? { ...prev, commits: [] } : null));
+      setDirtyCollapsed(false);
+      setGraph((prev) => (prev ? { ...prev, commits: [], dirty_files: [] } : null));
       setSelectedBranch(nextBranch);
       setLimit(80);
     },
@@ -480,7 +499,7 @@ export function useGitTabState(session: Session, active: boolean) {
     setLimit,
     loadMore,
     dirtyOpen,
-    setDirtyOpen,
+    toggleDirtyOpen,
     dirtyFilter,
     setDirtyFilter,
     dirtyDiff,

@@ -1,0 +1,146 @@
+// 应用骨架全局键盘快捷键 Hook（从 AppShell.tsx 拆出保持单文件精简）：会话乒乓、Mod+K 快切、Mod+P 快开文件、待处理跳转与布局操作。
+
+import { useEffect, type Dispatch, type SetStateAction } from "react";
+import { isEditableTarget, isNativeImeEvent } from "../components/keys";
+import { openNewChat, selectSession } from "../state/actions";
+import { capabilities } from "../state/connection";
+import { isInteractive } from "../state/reconnectGrace";
+import { sessionById } from "../state/sessionIndex";
+import { useMesh } from "../state/store";
+import { getNextTriageSession, getPingPongTarget } from "../state/triage";
+import { openSettings, togglePanelMaximized } from "../state/ui";
+
+export function useShellShortcuts(opts: {
+  narrow: boolean;
+  quickOpen: boolean;
+  quickFileOpen: boolean;
+  setQuickOpen: Dispatch<SetStateAction<boolean>>;
+  setQuickFileOpen: Dispatch<SetStateAction<boolean>>;
+  setCollapsed: (next: boolean | ((v: boolean) => boolean)) => void;
+}) {
+  const { narrow, quickOpen, quickFileOpen, setQuickOpen, setQuickFileOpen, setCollapsed } = opts;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || isNativeImeEvent(e)) return;
+      const isMacPlatform = capabilities().platform === "macos";
+      const mod = isMacPlatform ? e.metaKey && !e.ctrlKey : e.ctrlKey;
+      const key = e.key.toLowerCase();
+      const s = useMesh.getState();
+      const hasFullscreenOverlay = () =>
+        Boolean(document.querySelector("[data-fullscreen-overlay]"));
+      const hasModalDialog = () => Boolean(document.querySelector('[role="dialog"]'));
+      const hasPopover = () => Boolean(document.querySelector("[data-mesh-popover]"));
+
+      // Ctrl+Tab 在最近两个会话间快速乒乓切回（Mac 与其他平台均用物理 Ctrl+Tab，避免冲突系统 Cmd+Tab）。
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "Tab") {
+        if (
+          s.dialog ||
+          s.lightbox ||
+          quickOpen ||
+          quickFileOpen ||
+          hasFullscreenOverlay() ||
+          hasModalDialog() ||
+          hasPopover()
+        ) {
+          return;
+        }
+        const targetId = getPingPongTarget(s.sessions, s.activeId);
+        if (!targetId) return;
+        e.preventDefault();
+        selectSession(targetId);
+        return;
+      }
+
+      // Mod+K 唤出 / 关闭会话快切面板（与快开文件互斥，避免双弹层叠加）。
+      if (mod && !e.shiftKey && !e.altKey && key === "k") {
+        if (
+          s.dialog ||
+          s.lightbox ||
+          hasFullscreenOverlay() ||
+          (!quickOpen && !quickFileOpen && (hasModalDialog() || hasPopover()))
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setQuickFileOpen(false);
+        setQuickOpen((v) => !v);
+        return;
+      }
+
+      // Mod+P 唤出 / 关闭全局快开文件弹层（与会话快切互斥，非聊天态/未连接/无工作区时阻断）。
+      if (!e.shiftKey && !e.altKey && (e.metaKey || e.ctrlKey) && key === "p") {
+        if (
+          s.dialog ||
+          s.lightbox ||
+          hasFullscreenOverlay() ||
+          (!quickFileOpen && !quickOpen && (hasModalDialog() || hasPopover()))
+        ) {
+          return;
+        }
+        const activeSession = s.activeId ? sessionById(s.sessions, s.activeId) : undefined;
+        const canOpen =
+          s.mode === "chat" && Boolean(activeSession?.cwd) && s.connection.state === "connected";
+        if (!quickFileOpen && !canOpen) return;
+        e.preventDefault();
+        setQuickOpen(false);
+        setQuickFileOpen((v) => !v);
+        return;
+      }
+
+      if (
+        quickOpen ||
+        quickFileOpen ||
+        hasModalDialog() ||
+        hasFullscreenOverlay() ||
+        hasPopover()
+      ) {
+        return;
+      }
+
+      // Mod+Shift+J 一键跳到下一待处理会话。
+      if (mod && e.shiftKey && !e.altKey && key === "j") {
+        const next = getNextTriageSession(s.sessions, s.activeId);
+        if (!next) return;
+        e.preventDefault();
+        selectSession(next.session.id);
+        return;
+      }
+
+      // Mod+Alt+E 切换桌面端右侧工作区最大化 / 还原（优先匹配物理键位 KeyE，兼容 macOS Option+E 死键）。
+      // Windows/Linux 的 AltGr+E 会同时置 ctrlKey + altKey（或 AltGraph），必须放行给欧洲键盘输入 €。
+      const isAltGraph =
+        (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) ||
+        (!isMacPlatform && e.ctrlKey && e.altKey);
+      const isKeyE = e.code === "KeyE" || key === "e";
+      if (
+        mod &&
+        e.altKey &&
+        !isAltGraph &&
+        !e.shiftKey &&
+        isKeyE &&
+        !narrow &&
+        s.mode === "chat" &&
+        s.activeId
+      ) {
+        e.preventDefault();
+        togglePanelMaximized(s.activeId);
+        return;
+      }
+
+      if (!mod || e.shiftKey || e.altKey) return;
+      if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
+        e.preventDefault();
+        openNewChat();
+      } else if (key === "b" && !narrow && !isEditableTarget(e.target)) {
+        e.preventDefault();
+        setCollapsed((v) => !v);
+      } else if (key === "," && !s.dialog && !s.lightbox) {
+        e.preventDefault();
+        openSettings();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [narrow, quickOpen, quickFileOpen, setQuickOpen, setQuickFileOpen, setCollapsed]);
+}

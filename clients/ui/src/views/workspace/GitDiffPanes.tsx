@@ -1,18 +1,101 @@
 // Git 单文件提交差异视图与未提交差异视图（从 GitCommitDetail.tsx 拆出保持单文件精简）。
 
-import { memo, useCallback, useEffect, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
+import { formatFileMention } from "../../lib/format";
+import { resolveCodeWrap, usePrefs } from "../../state/prefs";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { toast } from "../../state/store";
 import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
+import { useNarrow } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { formatFileMention } from "../../lib/format";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import styles from "./GitCommitDetail.module.css";
 import chrome from "./workspaceChrome.module.css";
+
+const SPLIT_MIN_WIDTH = 760;
+
+function useGitDiffViewPrefs(containerRef: RefObject<HTMLDivElement | null>) {
+  const narrow = useNarrow();
+  const codeWrapPref = usePrefs((s) => s.codeWrap);
+  const diffLayout = usePrefs((s) => s.diffLayout);
+  const setPrefs = usePrefs((s) => s.set);
+  const [width, setWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      setWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    return observeElementResize(el, measure);
+  }, [containerRef]);
+
+  const wordWrap = resolveCodeWrap(codeWrapPref, narrow);
+  const canSplit = width >= SPLIT_MIN_WIDTH;
+  const layout = canSplit ? diffLayout : "unified";
+
+  const onToggleWrap = useCallback(() => {
+    setPrefs({ codeWrap: !wordWrap });
+  }, [setPrefs, wordWrap]);
+
+  const onToggleLayout = useCallback(() => {
+    setPrefs({ diffLayout: layout === "split" ? "unified" : "split" });
+  }, [layout, setPrefs]);
+
+  return { wordWrap, layout, canSplit, onToggleWrap, onToggleLayout };
+}
+
+function DiffFileStepper(props: {
+  fileIndex: number;
+  fileCount: number;
+  onStepFile: (delta: -1 | 1) => void;
+}) {
+  const { fileIndex, fileCount, onStepFile } = props;
+  const atStart = fileIndex <= 0;
+  const atEnd = fileIndex >= fileCount - 1;
+  return (
+    <div className={styles.fileStepper} role="group" aria-label="切换变更文件">
+      <button
+        type="button"
+        className={styles.stepBtn}
+        title="上一个变更文件"
+        aria-label="上一个变更文件"
+        disabled={atStart}
+        onClick={() => onStepFile(-1)}
+      >
+        <Icon name="chevR" size={12} className={styles.stepPrevIcon} />
+      </button>
+      <span className={styles.stepCount} aria-live="polite">
+        {fileIndex + 1} / {fileCount}
+      </span>
+      <button
+        type="button"
+        className={styles.stepBtn}
+        title="下一个变更文件"
+        aria-label="下一个变更文件"
+        disabled={atEnd}
+        onClick={() => onStepFile(1)}
+      >
+        <Icon name="chevR" size={12} />
+      </button>
+    </div>
+  );
+}
 
 function useGitDiffSelection(sessionId: string, repoPrefix: string | undefined, resetKey: string) {
   const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
@@ -67,11 +150,22 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   repoPrefix?: string;
   diff: string;
   truncated: boolean;
+  fileIndex?: number;
+  fileCount?: number;
+  onStepFile?: (delta: -1 | 1) => void;
   onClose: () => void;
 }) {
-  const { sessionId, path, staged, repoPrefix, diff, truncated } = props;
+  const { sessionId, path, staged, repoPrefix, diff, truncated, fileIndex, fileCount, onStepFile } =
+    props;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const diffView = useGitDiffViewPrefs(bodyRef);
   const { selection, setSelection, handleLineClick, handleOpenFile, handleQuoteFile } =
     useGitDiffSelection(sessionId, repoPrefix, `${path ?? ""}\0${diff}`);
+  const showStepper =
+    onStepFile !== undefined &&
+    fileIndex !== undefined &&
+    fileCount !== undefined &&
+    fileCount >= 2;
 
   return (
     <div className={chrome.root}>
@@ -88,6 +182,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           }
         />
         {staged ? <Tag accent>已暂存</Tag> : null}
+        {showStepper ? (
+          <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
+        ) : null}
         {path ? (
           <>
             <Button size="xs" onClick={() => handleOpenFile(path)}>
@@ -106,11 +203,14 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           onClear={() => setSelection(null)}
         />
       ) : null}
-      <div className={styles.detailBody}>
-        {truncated ? <div className={styles.sectionLabel}>前 256 KB</div> : null}
+      <div ref={bodyRef} className={styles.detailBody}>
+        {truncated ? (
+          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>前 256 KB</div>
+        ) : null}
         {diff ? (
           <DiffLines
             diff={diff}
+            variant="pane"
             filePath={path ?? ""}
             selectable
             selectedRange={
@@ -122,6 +222,11 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
                   }
                 : null
             }
+            wordWrap={diffView.wordWrap}
+            layout={diffView.layout}
+            canSplit={diffView.canSplit}
+            onToggleWrap={diffView.onToggleWrap}
+            onToggleLayout={diffView.onToggleLayout}
             onLineClick={handleLineClick}
             onOpenFile={handleOpenFile}
           />
@@ -144,12 +249,34 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   truncated: boolean;
   loading: boolean;
   error: string | null;
+  fileIndex?: number;
+  fileCount?: number;
+  onStepFile?: (delta: -1 | 1) => void;
   onClose: () => void;
   onRetry?: () => void;
 }) {
-  const { sessionId, sha, filePath, repoPrefix, diff, truncated, loading, error } = props;
+  const {
+    sessionId,
+    sha,
+    filePath,
+    repoPrefix,
+    diff,
+    truncated,
+    loading,
+    error,
+    fileIndex,
+    fileCount,
+    onStepFile,
+  } = props;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const diffView = useGitDiffViewPrefs(bodyRef);
   const { selection, setSelection, handleLineClick, handleOpenFile, handleQuoteFile } =
     useGitDiffSelection(sessionId, repoPrefix, `${sha}\0${filePath}\0${diff ?? ""}`);
+  const showStepper =
+    onStepFile !== undefined &&
+    fileIndex !== undefined &&
+    fileCount !== undefined &&
+    fileCount >= 2;
 
   return (
     <div className={chrome.root}>
@@ -169,6 +296,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         >
           {sha.slice(0, 8)}
         </button>
+        {showStepper ? (
+          <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
+        ) : null}
         <Button size="xs" onClick={() => handleOpenFile(filePath)}>
           打开文件
         </Button>
@@ -183,8 +313,12 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           onClear={() => setSelection(null)}
         />
       ) : null}
-      <div className={styles.detailBody}>
-        {truncated ? <div className={styles.sectionLabel}>Diff（前 256 KB）</div> : null}
+      <div ref={bodyRef} className={styles.detailBody}>
+        {truncated ? (
+          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>
+            Diff（前 256 KB）
+          </div>
+        ) : null}
         {loading && diff === null ? (
           <div className={chrome.paneEmpty}>正在加载文件 Diff…</div>
         ) : error && diff === null ? (
@@ -201,6 +335,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         ) : diff ? (
           <DiffLines
             diff={diff}
+            variant="pane"
             filePath={filePath}
             selectable
             selectedRange={
@@ -212,6 +347,11 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
                   }
                 : null
             }
+            wordWrap={diffView.wordWrap}
+            layout={diffView.layout}
+            canSplit={diffView.canSplit}
+            onToggleWrap={diffView.onToggleWrap}
+            onToggleLayout={diffView.onToggleLayout}
             onLineClick={handleLineClick}
             onOpenFile={handleOpenFile}
           />

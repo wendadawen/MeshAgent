@@ -361,6 +361,12 @@ app.whenReady().then(async () => {
     minWidth: 860,
     minHeight: 560,
     title: "MeshAgent",
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 18, y: 25 },
+        }
+      : {}),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -388,6 +394,17 @@ app.whenReady().then(async () => {
 
   win.on("focus", () => {
     void core.invoke("mesh_window_focused").catch(() => undefined);
+  });
+
+  win.on("enter-full-screen", () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send("mesh:window-fullscreen", true);
+    }
+  });
+  win.on("leave-full-screen", () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send("mesh:window-fullscreen", false);
+    }
   });
 
   // macOS 点红叉隐藏至后台保活（退出全屏动画结束后再隐藏，杜绝黑屏 Space）。
@@ -431,6 +448,7 @@ app.whenReady().then(async () => {
       }
     },
   );
+  ipcMain.handle("mesh:window-is-fullscreen", () => win.isFullScreen());
   ipcMain.handle("mesh:browser-get-state", () => tabManager.snapshot());
   ipcMain.on("mesh:browser-set-bounds", (_e, rect: DesktopBrowserBounds) =>
     tabManager.setBounds(rect),

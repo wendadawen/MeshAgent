@@ -1,0 +1,228 @@
+/* Mod+P 快开文件弹层样式：与 QuickSwitcher 一致的轻量居中面板，仅引用设计令牌。 */
+
+.ovl {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: max(min(14dvh, 112px), calc(env(safe-area-inset-top, 0px) + var(--space-4)))
+    calc(var(--space-5) + env(safe-area-inset-right, 0px))
+    calc(var(--space-5) + env(safe-area-inset-bottom, 0px))
+    calc(var(--space-5) + env(safe-area-inset-left, 0px));
+  background: var(--color-scrim);
+  backdrop-filter: blur(4px);
+  animation: fade 0.16s var(--ease-spring);
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  width: min(600px, 100%);
+  max-height: min(480px, calc(100dvh - 140px));
+  overflow: hidden;
+  border-radius: var(--radius-2xl);
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-line);
+  animation: pop 0.18s var(--ease-spring);
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+
+.inputWrap {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--top-h);
+  padding: 0 var(--space-5);
+  border-bottom: 1px solid var(--color-line);
+  color: var(--color-text-3);
+}
+
+.inputWrap:focus-within {
+  box-shadow: inset 0 -2px 0 var(--color-accent-ring);
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-body);
+  color: var(--color-text);
+}
+
+.input::placeholder {
+  color: var(--color-text-4);
+}
+
+.hint {
+  flex: none;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  padding: var(--space-2);
+  overflow-y: auto;
+}
+
+.sec {
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-4);
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 38px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  text-align: left;
+  color: var(--color-text-2);
+}
+
+.itemActive {
+  background: var(--color-active);
+  color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+  .itemActive:hover {
+    background: var(--color-active);
+  }
+}
+
+.iconWrap {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-3);
+}
+
+.body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rowTop {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+}
+
+.dir {
+  flex: 1 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+}
+
+.preview {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+}
+
+.lineTag {
+  flex: none;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
+.empty {
+  padding: var(--space-8) var(--space-5);
+  font-size: var(--fs-sm);
+  color: var(--color-text-4);
+  text-align: center;
+}
+
+@media (max-width: 959px) {
+  .ovl {
+    align-items: flex-end;
+    padding: calc(var(--space-4) + env(safe-area-inset-top, 0px))
+      calc(var(--space-3) + env(safe-area-inset-right, 0px))
+      calc(var(--space-3) + env(safe-area-inset-bottom, 0px))
+      calc(var(--space-3) + env(safe-area-inset-left, 0px));
+    backdrop-filter: none;
+  }
+  .panel {
+    width: 100%;
+    max-height: 80dvh;
+  }
+  .hint {
+    display: none;
+  }
+  .item {
+    min-height: var(--touch-target);
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .inputWrap:focus-within {
+    box-shadow: inset 0 -2px 0 var(--color-accent-ring);
+  }
+
+  .input {
+    font-size: var(--fs-input-touch);
+  }
+}

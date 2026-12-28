@@ -18,6 +18,20 @@
   background: var(--color-bg);
 }
 
+:global([data-platform="macos"]) .top {
+  -webkit-app-region: drag;
+}
+
+:global([data-platform="macos"])
+  .top
+  :is(button, a, input, select, textarea, [role="button"], [role="tab"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+
+:global([data-platform="macos"][data-collapsed]:not([data-fullscreen]):not([data-narrow])) .top {
+  padding-left: calc(var(--macos-traffic-w) + 12px);
+}
+
 .topTitle {
   min-width: 0;
   overflow: hidden;

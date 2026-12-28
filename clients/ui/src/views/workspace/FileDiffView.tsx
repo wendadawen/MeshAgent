@@ -66,6 +66,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
   gitHeadSha?: string;
   fallbackDiff?: string;
   autoOpened?: boolean;
+  wordWrap?: boolean;
+  layout?: "unified" | "split";
+  canSplit?: boolean;
+  onToggleWrap?: () => void;
+  onToggleLayout?: () => void;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
   refreshTick: number;
@@ -81,6 +86,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
     gitHeadSha,
     fallbackDiff,
     autoOpened = false,
+    wordWrap,
+    layout,
+    canSplit,
+    onToggleWrap,
+    onToggleLayout,
     onEmptyAutoFallback,
     onSwitchToSource,
     refreshTick,
@@ -389,6 +399,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
           diff={state.diff}
           variant="pane"
           filePath={workspacePath}
+          wordWrap={wordWrap}
+          layout={layout}
+          canSplit={canSplit}
+          onToggleWrap={onToggleWrap}
+          onToggleLayout={onToggleLayout}
           selectable={!state.loading}
           selectedRange={
             selection

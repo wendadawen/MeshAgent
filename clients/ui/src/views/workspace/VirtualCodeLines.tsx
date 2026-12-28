@@ -1,4 +1,4 @@
-// 大文件源码虚拟滚动渲染器：仅挂载视口及缓冲行，并对可见行按需语法高亮，保持万行大文件零卡顿。
+// 大文件源码虚拟滚动渲染器：支持粘性行号、自动换行、滚动位置记忆、标识符全仓搜引用与按需语法高亮。
 
 import {
   memo,
@@ -10,10 +10,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { Icon } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
 import { observeElementResize } from "../../components/asyncHooks";
 import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
+import { extractIdentifierFromSelection } from "../../lib/codeOutline";
+import { getFileScroll, saveFileScroll } from "../../state/codeReader";
 import { usePrefs } from "../../state/prefs";
 import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
+import { openWorkspaceSearch } from "../../state/ui";
 import {
   highlightDocumentLines,
   highlightLine,
@@ -23,9 +28,11 @@ import {
 } from "./filePreviewHelpers";
 import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import syntaxStyles from "../../components/syntax.module.css";
+import readerStyles from "./CodeReader.module.css";
 import styles from "./FilesTab.module.css";
 
 const VIRTUAL_THRESHOLD = 200;
+const WRAP_BATCH_SIZE = 600;
 const OVERSCAN_LINES = 40;
 const DEFAULT_ROW_HEIGHT = 19;
 const MAX_HIGHLIGHT_CACHE = 1500;
@@ -72,8 +79,22 @@ export function computeLineWindow(
   return { start, end, topPx, bottomPx };
 }
 
+function flushScrollTrack(track: {
+  scopeKey: string;
+  filePath: string;
+  lastTop: number;
+  dirty: boolean;
+}) {
+  if (!track.dirty || !track.scopeKey || !track.filePath) return;
+  track.dirty = false;
+  saveFileScroll(track.scopeKey, track.filePath, track.lastTop);
+}
+
 export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   sessionId?: string;
+  scopeKey?: string;
+  wordWrap?: boolean;
+  onSearchSymbol?: (symbol: string) => void;
   filePath: string;
   lines: readonly string[];
   sourceLength: number;
@@ -87,6 +108,9 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
 }) {
   const {
     sessionId,
+    scopeKey,
+    wordWrap = false,
+    onSearchSymbol,
     filePath,
     lines,
     sourceLength,
@@ -100,10 +124,16 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   } = props;
   const fontScalePref = usePrefs((s) => s.fontScale);
   const canSelectLines = Boolean(sessionId && sourceLength > 0);
+  const canSearchSymbol = Boolean(sessionId || onSearchSymbol);
   const [selection, setSelection] = useState<LineSelection | null>(null);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [wrapLimit, setWrapLimit] = useState(WRAP_BATCH_SIZE);
+
   useEffect(() => {
     setSelection(null);
-  }, [sessionId, filePath, lines]);
+    setSelectedSymbol(null);
+  }, [sessionId, filePath, lines, canSearchSymbol]);
+
   const handleSelectLine = useCallback(
     (lineNo: number, shiftKey: boolean) => {
       if (!canSelectLines || lineNo < 1 || lineNo > lines.length) return;
@@ -111,12 +141,24 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     },
     [canSelectLines, filePath, lines.length],
   );
+
+  const syncSelectedSymbol = useCallback(() => {
+    if (!canSearchSymbol) {
+      setSelectedSymbol(null);
+      return;
+    }
+    const raw = window.getSelection?.()?.toString() ?? "";
+    setSelectedSymbol(extractIdentifierFromSelection(raw));
+  }, [canSearchSymbol]);
+
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
   const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
   const hitLineRef = useRef<HTMLDivElement | null>(null);
   const searchHitRef = useRef<HTMLDivElement | null>(null);
   const jumped = useRef({ target: "", search: "" });
+  const scrollTrackRef = useRef({ scopeKey: "", filePath: "", lastTop: 0, dirty: false });
+  const pendingRestoreRef = useRef<{ key: string; top: number } | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(0);
   const [rowHeight, setRowHeight] = useState(DEFAULT_ROW_HEIGHT);
@@ -131,20 +173,38 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const indentStep = useMemo(() => detectIndentStep(lines, lang), [lines, lang]);
   const lineIndents = useMemo(() => computeLineIndents(lines, indentStep), [lines, indentStep]);
 
-  // 切换文件时归零滚动位置，避免沿用上一个大文件的滚顶偏移。
+  // 切换文件或作用域时先刷入旧文件滚动位置，再按需恢复新文件上次阅读位置（存在显式行号跳转时让位给定位）。
   useLayoutEffect(() => {
-    setScrollTop(0);
-    if (wrapRef.current) wrapRef.current.scrollTop = 0;
-  }, [filePath]);
+    flushScrollTrack(scrollTrackRef.current);
+    setWrapLimit(WRAP_BATCH_SIZE);
+    const hasJumpTarget = Boolean(
+      (activeSearchLine && activeSearchLine >= 1) || (targetLine && targetLine >= 1),
+    );
+    const saved = !hasJumpTarget && scopeKey ? getFileScroll(scopeKey, filePath) : 0;
+    const initialTop = saved > 0 ? saved : 0;
+    pendingRestoreRef.current =
+      initialTop > 0 && scopeKey ? { key: `${scopeKey}\0${filePath}`, top: initialTop } : null;
+    scrollTrackRef.current = {
+      scopeKey: scopeKey ?? "",
+      filePath,
+      lastTop: initialTop,
+      dirty: false,
+    };
+    setScrollTop(initialTop);
+    if (wrapRef.current) wrapRef.current.scrollTop = initialTop;
+  }, [filePath, scopeKey]);
 
-  // 监测滚动容器可视高度与真实行高（从隐藏态恢复或字号/布局变化时同步重测行高）。
+  // 卸载时强制刷入尚未被 rAF 提交的最后滚动位置。
+  useEffect(() => () => flushScrollTrack(scrollTrackRef.current), []);
+
+  // 监测滚动容器可视高度与真实行高（从隐藏态恢复或字号/换行切换时同步重测行高）。
   useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const syncMetrics = () => {
       const ch = el.clientHeight;
       setViewHeight((prev) => (prev === ch ? prev : ch));
-      if (ch <= 0) return;
+      if (ch <= 0 || wordWrap) return;
       const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
       if (!firstLine) return;
       const h = firstLine.getBoundingClientRect().height;
@@ -159,35 +219,59 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       window.cancelAnimationFrame(raf);
       stopResize();
     };
-  }, [filePath, lines.length, fontScalePref]);
+  }, [filePath, lines.length, fontScalePref, wordWrap]);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     let raf: number | null = null;
     const onScroll = () => {
+      const curTop = el.scrollTop;
+      scrollTrackRef.current.lastTop = curTop;
+      scrollTrackRef.current.dirty = Boolean(scrollTrackRef.current.scopeKey);
+      pendingRestoreRef.current = null;
       if (raf !== null) return;
       raf = window.requestAnimationFrame(() => {
         raf = null;
-        setScrollTop(el.scrollTop);
+        const latestTop = el.scrollTop;
+        setScrollTop(latestTop);
+        scrollTrackRef.current.lastTop = latestTop;
+        flushScrollTrack(scrollTrackRef.current);
       });
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       el.removeEventListener("scroll", onScroll);
       if (raf !== null) window.cancelAnimationFrame(raf);
+      flushScrollTrack(scrollTrackRef.current);
     };
   }, []);
 
-  const win = useMemo(
-    () => computeLineWindow(lines.length, scrollTop, viewHeight, rowHeight),
-    [lines.length, scrollTop, viewHeight, rowHeight],
-  );
+  const focusLine = activeSearchLine ?? targetLine;
+  const effectiveWrapLimit = useMemo(() => {
+    if (!wordWrap || lines.length <= WRAP_BATCH_SIZE) return lines.length;
+    const needed =
+      focusLine && focusLine >= 1 ? Math.ceil(focusLine / WRAP_BATCH_SIZE) * WRAP_BATCH_SIZE : 0;
+    return Math.min(lines.length, Math.max(wrapLimit, needed));
+  }, [wordWrap, lines.length, wrapLimit, focusLine]);
+
+  const win = useMemo<VirtualWindow>(() => {
+    if (wordWrap) {
+      return { start: 0, end: effectiveWrapLimit - 1, topPx: 0, bottomPx: 0 };
+    }
+    return computeLineWindow(lines.length, scrollTop, viewHeight, rowHeight);
+  }, [wordWrap, effectiveWrapLimit, lines.length, scrollTop, viewHeight, rowHeight]);
 
   useLayoutEffect(() => {
     topSpacerRef.current?.style.setProperty("--v-h", `${win.topPx}px`);
     bottomSpacerRef.current?.style.setProperty("--v-h", `${win.bottomPx}px`);
-  }, [win.topPx, win.bottomPx]);
+    const pending = pendingRestoreRef.current;
+    const curKey = `${scopeKey ?? ""}\0${filePath}`;
+    if (pending && pending.key === curKey && wrapRef.current && !targetLine && !activeSearchLine) {
+      wrapRef.current.scrollTop = pending.top;
+      pendingRestoreRef.current = null;
+    }
+  }, [win.topPx, win.bottomPx, scopeKey, filePath, targetLine, activeSearchLine]);
 
   // 两阶段精准定位：先用实测 DOM 行高将目标行滚入虚拟窗口，待目标 DOM 挂载后再像素级居中校准，彻底消除大文件偏行。
   useLayoutEffect(() => {
@@ -205,7 +289,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     // 容器隐藏时 clientHeight 为 0，严禁沿用过期 viewHeight 或对不可见节点调用空转 scrollIntoView 后误标已完成。
     const ch = el.clientHeight;
     if (ch <= 0) return;
-    if (lines.length > VIRTUAL_THRESHOLD) {
+    if (!wordWrap && lines.length > VIRTUAL_THRESHOLD) {
       const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
       const measuredH = firstLine?.getBoundingClientRect().height ?? 0;
       const effectiveRowH = measuredH >= 12 && measuredH <= 64 ? measuredH : rowHeight;
@@ -249,6 +333,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     jumpTick,
     filePath,
     lines.length,
+    wordWrap,
     rowHeight,
     viewHeight,
     win.start,
@@ -293,12 +378,24 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       no >= selection.startLine &&
       no <= selection.endLine,
     );
-    const lineCls =
-      isSelected || isSearchActive || isTargetHit
-        ? `${styles.codeLine} ${styles.codeLineHit}`
-        : isSearchMatch
-          ? `${styles.codeLine} ${styles.codeLineMatch}`
-          : styles.codeLine;
+    const isHit = isSelected || isSearchActive || isTargetHit;
+    const lineCls = [
+      styles.codeLine,
+      wordWrap ? readerStyles.codeLineWrap : "",
+      isHit ? styles.codeLineHit : isSearchMatch ? styles.codeLineMatch : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const lineNoCls = [
+      styles.lineNo,
+      wordWrap ? readerStyles.lineNoStatic : readerStyles.lineNoSticky,
+      isHit ? readerStyles.lineNoHit : isSearchMatch ? readerStyles.lineNoMatch : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const lineTextCls = wordWrap
+      ? `${styles.lineText} ${readerStyles.lineTextWrap}`
+      : styles.lineText;
     const lineRef =
       no === targetLine && isSearchActive
         ? (el: HTMLDivElement | null) => {
@@ -321,21 +418,26 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         {canSelectLines ? (
           <button
             type="button"
-            className={styles.lineNo}
+            className={lineNoCls}
             aria-label={`选择第 ${no} 行`}
             onClick={(e) => handleSelectLine(no, e.shiftKey)}
           >
             {no}
           </button>
         ) : (
-          <span className={styles.lineNo}>{no}</span>
+          <span className={lineNoCls}>{no}</span>
         )}
-        <span className={styles.lineText} data-indent={lineIndents[i] ? lineIndents[i] : undefined}>
+        <span className={lineTextCls} data-indent={lineIndents[i] ? lineIndents[i] : undefined}>
           {renderLine(i)}
         </span>
       </div>,
     );
   }
+
+  const remainingWrapLines = wordWrap ? Math.max(0, lines.length - effectiveWrapLimit) : 0;
+  const wrapCls = [styles.codeWrap, syntaxStyles.syntax, wordWrap ? readerStyles.codeWrapOn : ""]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <>
@@ -346,14 +448,59 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
           onClear={() => setSelection(null)}
         />
       ) : null}
+      {selectedSymbol && canSearchSymbol ? (
+        <div className={readerStyles.symbolBar} role="region" aria-label="标识符引用搜索">
+          <button
+            type="button"
+            className={readerStyles.symbolSearchBtn}
+            onClick={() => {
+              const sym = selectedSymbol;
+              setSelectedSymbol(null);
+              if (onSearchSymbol) onSearchSymbol(sym);
+              else if (sessionId) openWorkspaceSearch(sessionId, sym);
+            }}
+          >
+            <Icon name="search" size={13} />
+            <span className={readerStyles.symbolSearchLabel}>
+              查找「<span className={readerStyles.symbolName}>{selectedSymbol}</span>」的全仓引用
+            </span>
+          </button>
+          <IconButton
+            size="sm"
+            title="关闭"
+            aria-label="关闭"
+            onClick={() => setSelectedSymbol(null)}
+          >
+            <Icon name="x" size={12} />
+          </IconButton>
+        </div>
+      ) : null}
       <div
-        className={`${styles.codeWrap} ${syntaxStyles.syntax}`}
+        className={wrapCls}
         data-indent-step={indentStep}
+        data-word-wrap={wordWrap ? "true" : undefined}
         ref={wrapRef}
+        onDoubleClick={syncSelectedSymbol}
+        onMouseUp={syncSelectedSymbol}
       >
         {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
         {rows}
         {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
+        {remainingWrapLines > 0 ? (
+          <div className={readerStyles.loadMoreWrap}>
+            <button
+              type="button"
+              className={readerStyles.loadMoreBtn}
+              onClick={() =>
+                setWrapLimit((prev) =>
+                  Math.min(lines.length, Math.max(prev, effectiveWrapLimit) + WRAP_BATCH_SIZE),
+                )
+              }
+            >
+              继续加载更多行（剩余 {remainingWrapLines} 行）
+            </button>
+          </div>
+        ) : null}
       </div>
       {sessionId ? <ReviewBatchDock sessionId={sessionId} /> : null}
     </>
