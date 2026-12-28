@@ -73,34 +73,37 @@
 
 .sideDrag {
   position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
+  top: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  left: calc(var(--side-open-w) - 7px);
   z-index: var(--z-resize);
-  width: 10px;
+  width: 14px;
   cursor: col-resize;
   touch-action: none;
+  transition: left 0.26s var(--ease-spring);
 }
 
 .sideDrag::after {
   content: "";
   position: absolute;
   top: 50%;
-  right: 3px;
+  left: 50%;
   width: 3px;
-  height: 44px;
+  height: 48px;
   border-radius: var(--radius-full);
   background: transparent;
-  transform: translateY(-50%);
+  transform: translate(-50%, -50%);
   transition:
-    background 0.18s var(--ease-spring),
-    height 0.18s var(--ease-spring);
+    background 0.16s var(--ease-spring),
+    width 0.16s var(--ease-spring),
+    height 0.16s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .sideDrag:hover::after {
-    height: 64px;
-    background: var(--color-line-strong);
+    width: 4px;
+    height: 72px;
+    background: var(--color-text-4);
   }
 }
 
@@ -212,40 +215,49 @@
 
 .panelDrag {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
+  top: 8px;
+  right: calc(var(--panel-open-w) - 3px);
+  bottom: max(8px, env(safe-area-inset-bottom, 0px));
   z-index: var(--z-resize);
-  width: 10px;
+  width: 14px;
   cursor: col-resize;
   touch-action: none;
+  transition: right 0.26s var(--ease-spring);
+}
+
+.app:not([data-panel]) .panelDrag {
+  display: none;
 }
 
 .panelDrag::after {
   content: "";
   position: absolute;
   top: 50%;
-  left: 3px;
+  left: 5px;
   width: 3px;
-  height: 44px;
+  height: 48px;
   border-radius: var(--radius-full);
   background: transparent;
   transform: translateY(-50%);
   transition:
-    background 0.18s var(--ease-spring),
-    height 0.18s var(--ease-spring);
+    background 0.16s var(--ease-spring),
+    width 0.16s var(--ease-spring),
+    height 0.16s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .panelDrag:hover::after {
-    height: 64px;
-    background: var(--color-line-strong);
+    width: 4px;
+    height: 72px;
+    background: var(--color-text-4);
   }
 }
 
 :global(body[data-dragging]) .side,
+:global(body[data-dragging]) .sideDrag,
 :global(body[data-dragging]) .main,
 :global(body[data-dragging]) .panel,
+:global(body[data-dragging]) .panelDrag,
 :global(body[data-dragging]) .panelIn {
   transition: none;
 }

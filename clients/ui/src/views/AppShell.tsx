@@ -392,13 +392,13 @@ export function AppShell() {
           <div className={styles.sideIn}>
             <Sidebar narrow={narrow} active={sideShown} onCollapse={handleCollapse} />
           </div>
-          <div
-            className={styles.sideDrag}
-            title="拖动调整宽度，双击还原"
-            onPointerDown={dragSide}
-            onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
-          />
         </aside>
+        <div
+          className={styles.sideDrag}
+          title="拖动调整宽度，双击还原"
+          onPointerDown={dragSide}
+          onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
+        />
         <main ref={mainRef} tabIndex={-1} className={styles.main} inert={!mainShown}>
           {narrow ? null : (
             <>
@@ -438,6 +438,12 @@ export function AppShell() {
             )}
           </div>
         </main>
+        <div
+          className={styles.panelDrag}
+          title="拖动调整宽度，双击还原"
+          onPointerDown={dragPanel}
+          onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
+        />
         <aside
           ref={panelRef}
           tabIndex={-1}
@@ -445,12 +451,6 @@ export function AppShell() {
           data-workspace-panel="true"
           inert={!panelShown}
         >
-          <div
-            className={styles.panelDrag}
-            title="拖动调整宽度，双击还原"
-            onPointerDown={dragPanel}
-            onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
-          />
           <div className={styles.panelIn}>
             <ErrorBoundary
               onReset={() => {
