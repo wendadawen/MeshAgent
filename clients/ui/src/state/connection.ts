@@ -21,7 +21,7 @@ import {
 } from "./connectionRecovery";
 import { bindDesktopBrowser } from "./desktopBrowser";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
-import { reportError } from "./errors";
+import { fail, reportError } from "./errors";
 import { bindHubFocusSync } from "./focusSync";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import {
@@ -413,17 +413,22 @@ export function refreshLocalHub(gen = rpc.currentGeneration()) {
   return localHub.refreshLocalHubStatus(rpc.getBridge(), () => rpc.isGeneration(gen));
 }
 
-export async function pairHub(code: string): Promise<HubEntry> {
+async function pairWith(run: (b: ClientBridge) => Promise<HubEntry>): Promise<HubEntry> {
   const b = rpc.requireBridge();
   const gen = rpc.currentGeneration();
-  const entry = await b.pairHub(code);
-  if (!rpc.isGeneration(gen)) return entry;
-  const hubs = await refreshHubList(b, gen);
-  if (!hubs) return entry;
+  const entry = await run(b);
+  if (!rpc.isGeneration(gen) || !(await refreshHubList(b, gen))) return entry;
   const currentHubId = useMesh.getState().hubId;
   if (!currentHubId || currentHubId === entry.hubId) await connectHub(entry.hubId);
   return entry;
 }
+
+export const pairHub = (code: string) => pairWith((b) => b.pairHub(code));
+export const pairLocalHub = () =>
+  pairWith((b) => {
+    if (!b.pairLocalHub) throw fail("unsupported", "当前端不支持同机一键直连");
+    return b.pairLocalHub();
+  });
 
 export async function removeHub(hubId: string) {
   const b = rpc.requireBridge();

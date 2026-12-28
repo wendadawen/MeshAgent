@@ -22,6 +22,7 @@ mod attachments;
 mod attachments_io;
 mod codec;
 mod collab;
+mod hygiene;
 mod links;
 mod pages;
 mod queries;
@@ -152,6 +153,16 @@ impl SqliteStore {
             tighten_private_file(&wal_path).map_err(fs_err)?;
             tighten_private_file(&shm_path).map_err(fs_err)?;
             tighten_private_file(&journal_path).map_err(fs_err)?;
+            // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件。
+            match store.purge_invalid_provider_sessions().await {
+                Ok(0) => {}
+                Ok(purged) => {
+                    tracing::info!(purged, "已自动清理无效厂商历史会话及关联孤儿记录");
+                }
+                Err(err) => {
+                    tracing::warn!("启动清理无效厂商历史会话失败: {err}");
+                }
+            }
             // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
             if let Err(err) = store.prune_orphan_attachments().await {
                 tracing::warn!("启动清理孤儿图片附件失败: {err}");

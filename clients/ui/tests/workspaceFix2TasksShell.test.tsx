@@ -142,10 +142,10 @@ describe("workspace 任务、外壳与输入法修复回归 (fix2)", () => {
 
     const { container } = render(<Workspace narrow={false} />);
 
-    // V50-722: 固定标签具备 tablist / tab / aria-selected
+    // V50-722: 固定标签具备 tablist / tab / aria-selected（含移动端远程网页查看标签）
     const tablist = screen.getByRole("tablist", { name: "工作区标签页" });
     const tabs = tablist.querySelectorAll('[role="tab"]');
-    expect(tabs.length).toBe(3);
+    expect(tabs.length).toBe(4);
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector('[class*="tabStrip"]')?.contains(tablist)).toBe(true);
   });

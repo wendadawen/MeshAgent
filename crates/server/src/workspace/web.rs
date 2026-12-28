@@ -347,6 +347,20 @@ impl WebPreviewManager {
         let _ = quota.take_session_tabs(owner_id);
         quota.clear_pending_ai_create(owner_id);
     }
+
+    /// 供移动端/远端只读拉取指定会话归属的桌面端浏览器实时快照。
+    pub async fn fetch_remote_snapshot(
+        &self,
+        owner_id: &str,
+        tab_id: Option<&str>,
+        max_width: Option<u32>,
+        quality: Option<u8>,
+    ) -> Result<mesh_protocol::RemoteBrowserSnapshot, WorkspaceError> {
+        crate::workspace::web_remote::fetch_remote_snapshot(
+            self, owner_id, tab_id, max_width, quality,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

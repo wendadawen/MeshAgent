@@ -60,6 +60,8 @@ fn unit_commands_reject_extra_fields() -> Result<(), serde_json::Error> {
         "list_pending",
         "list_external_mcps",
         "list_processes",
+        "get_hub_storage",
+        "cleanup_hub_storage",
     ] {
         let plain = json!({"type": tag});
         let cmd: Command = serde_json::from_value(plain.clone())?;
@@ -113,6 +115,16 @@ fn register_desktop_browser_roundtrip_and_redacts_token() -> Result<(), serde_js
     let dbg = format!("{:?}", cases[0]);
     assert!(dbg.contains("[REDACTED]"));
     assert!(!dbg.contains("secret-browser-token"));
+
+    let pair_local = Command::PairLocalHost {
+        secret: "top-secret-local-claim".into(),
+        link_name: "Mac".into(),
+    };
+    let pair_val = serde_json::to_value(&pair_local)?;
+    assert_eq!(serde_json::from_value::<Command>(pair_val)?, pair_local);
+    let pair_dbg = format!("{pair_local:?}");
+    assert!(pair_dbg.contains("[REDACTED]"));
+    assert!(!pair_dbg.contains("top-secret-local-claim"));
     Ok(())
 }
 

@@ -129,6 +129,7 @@ export function createElectronBridge(): ClientBridge {
     browser: host.browser,
     listHubs: () => call<HubEntry[]>("mesh_list_hubs"),
     pairHub: (code: string) => call<HubEntry>("mesh_pair_hub", { code }),
+    pairLocalHub: () => callLocal<HubEntry>("mesh_pair_local_hub", undefined, "连接本机 Hub 失败"),
     removeHub: (hubId: string) => call<void>("mesh_remove_hub", { hubId }),
     updateHubNetwork: (hubId: string, patch: HubNetworkPatch) =>
       callLocal<HubEntry>("mesh_update_hub_network", { hubId, patch }, "更新 Hub 网络配置失败"),
@@ -174,10 +175,10 @@ export function createElectronBridge(): ClientBridge {
       callLocal<void>("mesh_open_external", { url }, "无法打开外部链接"),
     openLocalPath: (path: string) =>
       callLocal<void>("mesh_open_local_path", { path }, "无法打开本地路径"),
-    openWorkspaceEditor: (hubId: string, sessionId: string, filePath?: string) =>
+    openWorkspaceEditor: (hubId: string, sessionId: string, filePath?: string, line?: number) =>
       callLocal<void>(
         "mesh_open_workspace_editor",
-        { hubId, sessionId, filePath },
+        { hubId, sessionId, filePath, ...(line && line > 0 ? { line } : {}) },
         "无法打开编辑器",
       ),
     saveFile: saveDesktopFile,

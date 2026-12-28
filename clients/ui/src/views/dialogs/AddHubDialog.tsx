@@ -7,8 +7,13 @@ import { Button, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import { toast, useMesh } from "../../state/store";
-import { capabilities, currentHubEpoch, requestCamera } from "../../state/connection";
-import { addHub } from "../../state/hubActions";
+import {
+  capabilities,
+  currentHubEpoch,
+  refreshLocalHub,
+  requestCamera,
+} from "../../state/connection";
+import { addHub, connectLocalHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
 import { useModalBack } from "../hooks";
 import styles from "./Dialogs.module.css";
@@ -32,6 +37,15 @@ export function Dialogs() {
 
 export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
+  const localHub = useMesh((s) => s.localHub);
+  const hubs = useMesh((s) => s.hubs);
+  const localNodeId = localHub.nodeId ?? null;
+  const showQuickConnect =
+    capabilities().canStartLocalHub &&
+    localHub.running &&
+    Boolean(localHub.canQuickConnect) &&
+    Boolean(localNodeId) &&
+    !hubs.some((h) => h.hubId === localNodeId);
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -48,6 +62,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
       timeoutRef.current = null;
     }
   };
+
+  useEffect(() => {
+    if (capabilities().canStartLocalHub) void refreshLocalHub();
+  }, []);
 
   useEffect(
     () => () => {
@@ -71,17 +89,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     else abortAndClose();
   });
 
-  const connectWith = (raw: string) => {
-    if (busyRef.current) return;
-    const clean = sanitizePairingCode(raw);
-    if (!clean) {
-      setError("请输入配对码");
-      return;
-    }
-    if (!PAIR_CODE_RE.test(clean)) {
-      setError("无效配对码，需以 ma1- 开头");
-      return;
-    }
+  const runPairAttempt = (task: () => Promise<boolean>, fallbackError: string) => {
     setError("");
     const prevState = useMesh.getState();
     const prevHubId = prevState.hubId;
@@ -102,7 +110,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
       setError("配对超时，请检查配对码与网络后重试");
     }, PAIR_TIMEOUT_MS);
 
-    void addHub(clean).then(
+    void task().then(
       (added) => {
         if (!mountedRef.current || attemptSeqRef.current !== seq) return;
         clearPairTimer();
@@ -129,7 +137,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           ? errToast.detail
             ? `${errToast.text}：${errToast.detail}`
             : errToast.text
-          : "配对失败，请检查配对码后重试";
+          : fallbackError;
         setError(message);
       },
       () => {
@@ -137,9 +145,28 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         clearPairTimer();
         busyRef.current = false;
         setBusy(false);
-        setError("配对失败，请检查配对码后重试");
+        setError(fallbackError);
       },
     );
+  };
+
+  const connectWith = (raw: string) => {
+    if (busyRef.current) return;
+    const clean = sanitizePairingCode(raw);
+    if (!clean) {
+      setError("请输入配对码");
+      return;
+    }
+    if (!PAIR_CODE_RE.test(clean)) {
+      setError("无效配对码，需以 ma1- 开头");
+      return;
+    }
+    runPairAttempt(() => addHub(clean), "配对失败，请检查配对码后重试");
+  };
+
+  const quickConnectLocal = () => {
+    if (busyRef.current) return;
+    runPairAttempt(connectLocalHub, "连接本机 Hub 失败，请重试");
   };
 
   if (scanning) {
@@ -176,6 +203,17 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         </>
       }
     >
+      {showQuickConnect ? (
+        <div className={styles.quickCard}>
+          <div className={styles.quickMeta}>
+            <div className={styles.quickTitle}>检测到本机 Hub</div>
+            <div className={styles.quickDesc}>免输入配对码，直接通过本机回环安全接入</div>
+          </div>
+          <Button variant="primary" disabled={busy} onClick={quickConnectLocal}>
+            {busy ? "连接中…" : "连接本机 Hub"}
+          </Button>
+        </div>
+      ) : null}
       <div className={styles.label}>配对码</div>
       <div className={styles.scanRow}>
         <TextInput

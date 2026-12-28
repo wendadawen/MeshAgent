@@ -7,6 +7,7 @@ pub mod commands;
 pub mod editor;
 pub mod file_saves;
 pub mod local_hub;
+pub mod local_pair;
 pub mod notify;
 pub mod rpc;
 pub mod updater;

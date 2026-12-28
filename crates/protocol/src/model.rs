@@ -531,3 +531,32 @@ pub struct ExternalMcpServer {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
 }
+
+/// Hub 数据目录各分类磁盘占用统计（单位：字节）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct HubStorageStats {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub db_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub browser_cache_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub browser_output_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub logs_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub other_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub total_bytes: u64,
+}
+
+/// Hub 存储一键瘦身结果（返回释放字节数、清理僵尸会话行数与最新占用快照）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct HubStorageCleanupResult {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub reclaimed_bytes: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub purged_zombie_sessions: u64,
+    pub storage: HubStorageStats,
+}

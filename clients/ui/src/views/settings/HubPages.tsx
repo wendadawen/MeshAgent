@@ -28,6 +28,7 @@ import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts
 import { ProcessCard } from "./ProcessCard";
 import { validateRelayUrl } from "./relayUrl";
 import { ServerLogModal } from "./ServerLogModal";
+import { StorageCard } from "./StorageCard";
 import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -239,6 +240,7 @@ export function HubServicePage() {
         </Row>
       </Card>
       <ProcessCard online={online} />
+      <StorageCard online={online} />
       {logOpen ? (
         <ServerLogModal
           logPath={server?.log_path ?? null}

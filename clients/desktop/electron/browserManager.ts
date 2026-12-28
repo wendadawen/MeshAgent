@@ -23,6 +23,15 @@ export interface CdpTargetInfoLike {
   openerId?: string;
 }
 
+export interface RemoteSessionTab {
+  id: string;
+  targetId: string | null;
+  title: string;
+  url: string;
+  active: boolean;
+  webContents: Electron.WebContents;
+}
+
 interface ManagedTab {
   id: string;
   sessionId: string | null;
@@ -177,6 +186,29 @@ export class BrowserTabManager {
     if (fallback) this.activeBySession.set(key, fallback);
     else this.activeBySession.delete(key);
     return fallback;
+  }
+
+  /** 仅供远端只读抓屏查询当前会话归属的标签页（绝不改动焦点、可见性或内部激活状态）。 */
+  getSessionTabsForRemote(ownerId: string): RemoteSessionTab[] {
+    const owner = normalizeSessionId(ownerId);
+    if (!owner) return [];
+    const scoped = this.tabs.filter(
+      (tab) => tab.sessionId === owner && !tab.view.webContents.isDestroyed(),
+    );
+    if (scoped.length === 0) return [];
+    const savedActive = this.activeBySession.get(owner);
+    const activeId =
+      savedActive && scoped.some((tab) => tab.id === savedActive)
+        ? savedActive
+        : scoped[0].id;
+    return scoped.map((tab) => ({
+      id: tab.id,
+      targetId: tab.targetId,
+      title: tab.title || tab.url || "新标签页",
+      url: tab.url,
+      active: tab.id === activeId,
+      webContents: tab.view.webContents,
+    }));
   }
 
   snapshot(): DesktopBrowserState {

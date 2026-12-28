@@ -20,6 +20,7 @@ import {
   readOwnerHeader,
   timingSafeBearerMatch,
 } from "./cdpHelpers.js";
+import { captureSessionSnapshot } from "./remoteSnapshot.js";
 
 interface CdpVersionJson {
   webSocketDebuggerUrl?: string;
@@ -101,6 +102,43 @@ export async function startCdpIsolationProxy(
       try {
         const urlObj = new URL(req.url ?? "/", `http://127.0.0.1:${proxyPort}`);
         const pathname = urlObj.pathname.replace(/\/+$/, "") || "/";
+
+        if (pathname === "/mesh/snapshot") {
+          if (req.method !== "GET") {
+            res.writeHead(405, { "Content-Type": "text/plain" });
+            res.end("Method Not Allowed");
+            return;
+          }
+          const owner = (urlObj.searchParams.get("owner") ?? "").trim();
+          if (!isSafeQueryToken(owner)) {
+            res.writeHead(400, { "Content-Type": "text/plain" });
+            res.end("Invalid owner");
+            return;
+          }
+          const rawTabId = urlObj.searchParams.get("tabId");
+          const tabId = rawTabId !== null && rawTabId.length > 0 ? rawTabId.trim() : undefined;
+          if (tabId !== undefined && !isSafeQueryToken(tabId)) {
+            res.writeHead(400, { "Content-Type": "text/plain" });
+            res.end("Invalid tabId");
+            return;
+          }
+          const maxWidth = parseOptionalPositiveInt(urlObj.searchParams.get("maxWidth"));
+          const quality = parseOptionalPositiveInt(urlObj.searchParams.get("quality"));
+          const snap = await captureSessionSnapshot(
+            tabManager,
+            upstreamPort,
+            owner,
+            tabId,
+            maxWidth,
+            quality,
+          );
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          res.end(JSON.stringify(snap));
+          return;
+        }
 
         if (pathname === "/json/version") {
           const rawVer = await fetchUpstreamJson("/json/version");
@@ -524,4 +562,20 @@ function bridgeBrowserWs(
   clientWs.on("error", closeBoth);
   upstreamWs.on("close", closeBoth);
   upstreamWs.on("error", closeBoth);
+}
+
+function isSafeQueryToken(val: string): boolean {
+  if (!val || val.length > 128) return false;
+  for (let i = 0; i < val.length; i += 1) {
+    const c = val.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f) return false;
+  }
+  return true;
+}
+
+function parseOptionalPositiveInt(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  if (!/^\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }

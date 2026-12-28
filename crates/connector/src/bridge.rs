@@ -97,6 +97,30 @@ impl HubClient {
                 .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
         };
         let hub = self.pool.pair(code, &link_name).await?;
+        self.persist_paired_hub(hub).await
+    }
+
+    /// 凭同机私有目录密钥一键直连配对本机 Hub，复用与 `pair_hub` 相同的槽位锁与落盘语义。
+    pub async fn pair_local_hub(
+        &self,
+        name: &str,
+        node_id: &str,
+        hub_pub_key: &str,
+        lan_url: &str,
+        secret: &str,
+        link_name: &str,
+    ) -> Result<HubEntry, ErrorPayload> {
+        let hub = self
+            .pool
+            .pair_local(name, node_id, hub_pub_key, lan_url, secret, link_name)
+            .await?;
+        self.persist_paired_hub(hub).await
+    }
+
+    async fn persist_paired_hub(
+        &self,
+        hub: crate::traits::HubConfig,
+    ) -> Result<HubEntry, ErrorPayload> {
         let guard = self.pool.lock_hub(&hub.hub_id).await;
         if matches!(
             self.pool.state(&hub.hub_id).await,

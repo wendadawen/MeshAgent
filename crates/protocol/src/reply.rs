@@ -9,13 +9,14 @@ use ts_rs::TS;
 use crate::collab::CollabChild;
 use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings, LinkInfo, ProviderInfo,
-    ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionSearchHit,
-    SessionStats,
+    ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings, HubStorageCleanupResult,
+    HubStorageStats, LinkInfo, ProviderInfo, ProviderQuota, QuestionRequest, QueuedMessage,
+    Session, SessionProcessInfo, SessionSearchHit, SessionStats,
 };
 use crate::workspace::{
     BgTaskInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile, SessionProcessEntry,
+    GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile, RemoteBrowserSnapshot,
+    SessionProcessEntry,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -189,6 +190,9 @@ pub enum Reply {
         #[cfg_attr(test, ts(type = "number"))]
         size_bytes: u64,
     },
+    HubStorage(HubStorageStats),
+    HubStorageCleanup(HubStorageCleanupResult),
+    WebRemoteSnapshot(RemoteBrowserSnapshot),
 }
 
 macro_rules! fmt_reply_struct {
@@ -323,6 +327,18 @@ impl fmt::Debug for Reply {
                 truncated,
                 size_bytes,
             } => fmt_reply_struct!(f, "ServerLog", path, content, truncated, size_bytes),
+            Self::HubStorage(v) => f.debug_tuple("HubStorage").field(v).finish(),
+            Self::HubStorageCleanup(v) => f.debug_tuple("HubStorageCleanup").field(v).finish(),
+            Self::WebRemoteSnapshot(snap) => f
+                .debug_struct("WebRemoteSnapshot")
+                .field("available", &snap.available)
+                .field("tabs", &snap.tabs.len())
+                .field("active_tab_id", &snap.active_tab_id)
+                .field("url", &snap.url)
+                .field("width", &snap.width)
+                .field("height", &snap.height)
+                .field("image_base64_len", &snap.image_base64.len())
+                .finish(),
         }
     }
 }

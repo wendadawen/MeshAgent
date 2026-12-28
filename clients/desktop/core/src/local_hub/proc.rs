@@ -32,6 +32,12 @@ pub(super) enum ServerRead {
 pub(super) struct ServerFile {
     ws_url: String,
     listen_addr: String,
+    #[serde(default)]
+    pub(super) node_id: Option<String>,
+    #[serde(default)]
+    pub(super) node_name: Option<String>,
+    #[serde(default)]
+    pub(super) pub_key: Option<String>,
     pub(super) pid: u32,
     #[serde(default)]
     pub(super) version: Option<String>,
@@ -152,7 +158,10 @@ pub(super) async fn read_activity(dir: &Path, expected_pid: u32) -> HubActivity 
     .unwrap_or_default()
 }
 
-fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<String, std::io::Error> {
+pub(super) fn read_regular_file_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, std::io::Error> {
     use std::io::Read;
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
@@ -196,7 +205,7 @@ fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<String, std::
     String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
-fn dir_is_symlink(dir: &Path) -> bool {
+pub(super) fn dir_is_symlink(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 

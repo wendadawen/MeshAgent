@@ -33,3 +33,17 @@ pub(super) async fn register_desktop_browser(
         .register_desktop_browser(conn_id, port, token)?;
     Ok(Reply::Ok)
 }
+
+pub(super) async fn web_remote_snapshot(
+    state: &AppState,
+    owner_id: &str,
+    tab_id: Option<&str>,
+    max_width: Option<u32>,
+    quality: Option<u8>,
+) -> Result<Reply, ErrorPayload> {
+    let snapshot = state
+        .web_preview
+        .fetch_remote_snapshot(owner_id, tab_id, max_width, quality)
+        .await?;
+    Ok(Reply::WebRemoteSnapshot(snapshot))
+}

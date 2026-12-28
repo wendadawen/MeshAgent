@@ -3,11 +3,13 @@
 //! 启动 Hub 是「这台机器能运行程序」的能力，不是 Link 特权；停止 Hub 与其它 Link 一样走协议指令。
 
 mod activity;
+mod pair;
 mod proc;
 mod stop;
 
 pub use activity::LocalHubRuntimeSummary;
 use activity::{ensure_private_data_dir, reject_symlink_data_dir, remove_server_file_if_safe};
+pub use pair::LocalPairBundle;
 
 #[cfg(windows)]
 pub(crate) use stop::CREATE_NO_WINDOW;
@@ -33,6 +35,8 @@ pub struct LocalHubStatus {
     pub supported: bool,
     pub running: bool,
     pub pairing_code: Option<String>,
+    pub node_id: Option<String>,
+    pub can_quick_connect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +180,7 @@ impl LocalHub {
         } else {
             None
         };
+        let (node_id, can_quick_connect) = self.quick_connect_info(summary.running).await;
         let auto_upgrade_pending = self
             .options
             .app_version
@@ -185,6 +190,8 @@ impl LocalHub {
             supported: true,
             running: summary.running,
             pairing_code,
+            node_id,
+            can_quick_connect,
             version: summary.version,
             protocol_version: summary.protocol_version,
             embedded: summary.embedded,

@@ -270,3 +270,35 @@ pub struct BgTaskInfo {
     #[cfg_attr(test, ts(type = "number | null"))]
     pub fire_at: Option<i64>,
 }
+
+/// 移动端远程只读观看桌面端浏览器时的单个会话标签页摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct RemoteBrowserTab {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+/// 移动端远程只读观看桌面端 Agent 正在操控网页的画面快照（按会话严格隔离）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct RemoteBrowserSnapshot {
+    /// 桌面端内置浏览器当前是否已注册在线。
+    pub available: bool,
+    /// 当前会话归属的标签页列表。
+    pub tabs: Vec<RemoteBrowserTab>,
+    /// 本帧画面对应的标签页 ID（会话尚无打开网页时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub active_tab_id: Option<String>,
+    pub title: String,
+    pub url: String,
+    pub mime_type: String,
+    pub image_base64: String,
+    pub width: u32,
+    pub height: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub captured_at: i64,
+}

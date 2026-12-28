@@ -1,6 +1,8 @@
 //! 将 `Command` 穷尽分发至 Hub 控制面、会话、网页与工作区处理模块（零 `_ =>` 通配死分支）。
 
 mod hub;
+mod hub_storage;
+mod local_pair;
 mod session;
 mod web;
 
@@ -87,7 +89,10 @@ async fn dispatch_inner(
     let current_link = if let Some(principal) = principal {
         // 不信任握手时的快照，已撤销连接上的后续指令必须失败。
         Some(state.auth.link(&principal.link_id).await?)
-    } else if !matches!(command, C::RedeemPairingCode { .. }) {
+    } else if !matches!(
+        command,
+        C::RedeemPairingCode { .. } | C::PairLocalHost { .. }
+    ) {
         return Err(ErrorCode::Unauthorized.into());
     } else {
         None
@@ -129,6 +134,15 @@ async fn dispatch_inner(
             }
             hub::redeem_pairing_code(state, peer, code, link_name).await
         }
+        C::PairLocalHost { secret, link_name } => {
+            if current_link.is_some() {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "已配对连接不能重复执行本机配对",
+                ));
+            }
+            local_pair::pair_local_host(state, peer, secret, link_name).await
+        }
         C::ListLinks => hub::list_links(state).await,
         C::RenameCurrentLink { name } => hub::rename_current_link(state, link_id, name).await,
         C::RevokeLink { link_id: target } => hub::revoke_link(state, link_id, target).await,
@@ -138,6 +152,8 @@ async fn dispatch_inner(
         C::SaveExternalMcp { server } => hub::save_external_mcp(state, link_id, server).await,
         C::DeleteExternalMcp { name } => hub::delete_external_mcp(state, link_id, name).await,
         C::ReadServerLog { tail_lines } => hub::read_server_log(state, tail_lines).await,
+        C::GetHubStorage => hub_storage::get_hub_storage(state).await,
+        C::CleanupHubStorage => hub_storage::cleanup_hub_storage(state).await,
 
         // `SetFocus` 仅允许由连接主循环按序更新 `FocusRegistry`，禁止经异步 `dispatch` 静默返回 `Ok`。
         C::SetFocus { .. } => Err(ErrorPayload::new(
@@ -296,6 +312,16 @@ async fn dispatch_inner(
 
         C::RegisterDesktopBrowser { port, token } => {
             web::register_desktop_browser(state, conn_id, peer, port, token).await
+        }
+        C::WebRemoteSnapshot {
+            session_id,
+            tab_id,
+            max_width,
+            quality,
+        } => {
+            let active = require_active_session(state, &session_id).await?;
+            let owner_id = active.parent_id.as_deref().unwrap_or(&active.id);
+            web::web_remote_snapshot(state, owner_id, tab_id.as_deref(), max_width, quality).await
         }
 
         C::ListDirs { path } => workspace::list_dirs(state, path.as_deref()).await,

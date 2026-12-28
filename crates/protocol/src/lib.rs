@@ -26,11 +26,11 @@ pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
-    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
-    MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode,
-    ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest,
-    QueuedMessage, QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionSearchHit,
-    SessionStats, SessionStatus, TurnInference, TurnUsage,
+    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, HubStorageCleanupResult,
+    HubStorageStats, ImageAttachment, LinkInfo, MAX_TURN_INFERENCES, ModelInfo, ModelPref,
+    ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
+    QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, ServerInfo, Session,
+    SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus, TurnInference, TurnUsage,
 };
 pub use reply::Reply;
 pub use serde_util::MAX_SAFE_JS_INT;
@@ -38,7 +38,7 @@ pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileSearchMatch,
     GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
-    GitFileChange, GitStatusFile, SessionProcessEntry,
+    GitFileChange, GitStatusFile, RemoteBrowserSnapshot, RemoteBrowserTab, SessionProcessEntry,
 };
 
 #[cfg(test)]
@@ -52,12 +52,13 @@ mod ts_export {
         DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
         ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
         GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
-        GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, ModelInfo,
-        ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
-        ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
-        Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit,
-        SessionStats, SessionStatus, StreamChannel, StreamFilter, TurnInference, TurnKind,
-        TurnUsage,
+        GitFileChange, GitStatusFile, HubScope, HubSettings, HubStorageCleanupResult,
+        HubStorageStats, ImageAttachment, LinkInfo, ModelInfo, ModelPref, ModelPrefs,
+        ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem,
+        QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, RemoteBrowserSnapshot,
+        RemoteBrowserTab, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
+        SessionSearchHit, SessionStats, SessionStatus, StreamChannel, StreamFilter, TurnInference,
+        TurnKind, TurnUsage,
     };
 
     #[test]
@@ -114,6 +115,8 @@ mod ts_export {
             LinkInfo,
             ServerInfo,
             HubSettings,
+            HubStorageStats,
+            HubStorageCleanupResult,
             CollabTurnStatus,
             CollabTurn,
             CollabChild,
@@ -146,6 +149,8 @@ mod ts_export {
             GitStatusFile,
             GitCommitDetail,
             SessionProcessEntry,
+            RemoteBrowserTab,
+            RemoteBrowserSnapshot,
         );
 
         // 同步导出 ErrorCode 用户文案表，消除前后端双写。

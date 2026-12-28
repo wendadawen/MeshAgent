@@ -17,6 +17,8 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEntry, HubEve
 
 #[path = "pool/event_bus.rs"]
 mod event_bus;
+#[path = "pool/local_pair.rs"]
+mod local_pair;
 
 pub(crate) use self::event_bus::{
     EVENTS_BROADCAST_CAP, EventBus, StampedHubEvent, StampedReceiver,

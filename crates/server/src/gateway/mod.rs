@@ -9,6 +9,7 @@ mod idempotency;
 mod mcp;
 mod router;
 mod settings;
+mod storage_hygiene;
 mod stream;
 mod stream_handshake;
 mod stream_sync;
@@ -240,6 +241,10 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         .map(|s| s.id)
         .collect();
     bg_tasks.restore(&active_sessions).await;
+    let sweep_dir = data_dir.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        storage_hygiene::startup_sweep(&sweep_dir);
+    }));
 
     let relay_rx = settings.subscribe_relay();
     let current = settings.get().await;

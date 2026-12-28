@@ -8,6 +8,8 @@ export const EMPTY_LOCAL_HUB: LocalHubStatus = {
   supported: false,
   running: false,
   pairingCode: null,
+  nodeId: null,
+  canQuickConnect: false,
 };
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
@@ -37,12 +39,18 @@ export async function refreshLocalHubStatus(
   }
 }
 
-/** 本 Link 还没有任何 Hub、而同机 Hub 正在等待首次配对时，用首次配对码把本 Link 配对上。 */
+/** 本 Link 还没有任何 Hub 时，优先使用首次配对码；否则在支持同机密钥直连时免粘贴一键接入。 */
 export async function adoptLocalHubWith(b: ClientBridge): Promise<HubEntry[]> {
-  const code = useMesh.getState().localHub.pairingCode;
-  if (!code) return [];
-  await b.pairHub(code);
-  return b.listHubs();
+  const { pairingCode, canQuickConnect } = useMesh.getState().localHub;
+  if (pairingCode) {
+    await b.pairHub(pairingCode);
+    return b.listHubs();
+  }
+  if (canQuickConnect && b.pairLocalHub) {
+    await b.pairLocalHub();
+    return b.listHubs();
+  }
+  return [];
 }
 
 async function runLocalHubLifecycle(

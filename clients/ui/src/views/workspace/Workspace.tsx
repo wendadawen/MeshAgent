@@ -118,12 +118,11 @@ const Panel = memo(
       ...(session.cwd ? [["git", "Git"] as [PanelTab, string]] : []),
       ["tasks", "任务"],
       ...(!session.parent_id && childCount > 0 ? [["collab", "协作"] as [PanelTab, string]] : []),
-      ...(canNativeBrowser && webTabs.length === 0 ? [["web", "网页"] as [PanelTab, string]] : []),
+      ...(!canNativeBrowser || webTabs.length === 0 ? [["web", "网页"] as [PanelTab, string]] : []),
     ];
     const tab: PanelTab =
       (panel.tab === "git" && !session.cwd) ||
-      (panel.tab === "collab" && (session.parent_id || childCount === 0)) ||
-      (panel.tab === "web" && !canNativeBrowser)
+      (panel.tab === "collab" && (session.parent_id || childCount === 0))
         ? "files"
         : panel.tab;
     visitedRef.current.add(tab);
@@ -273,11 +272,12 @@ const Panel = memo(
               />
             </div>
           ) : null}
-          {canNativeBrowser && visited.has("web") ? (
+          {visited.has("web") ? (
             <div hidden={tab !== "web"} className={styles.tabPane}>
               <WebTab
-                key={browserOwnerId}
-                sessionId={browserOwnerId}
+                key={canNativeBrowser ? browserOwnerId : session.id}
+                sessionId={session.id}
+                ownerId={browserOwnerId}
                 active={panelActive && tab === "web"}
               />
             </div>

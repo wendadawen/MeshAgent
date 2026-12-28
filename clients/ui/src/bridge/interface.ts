@@ -125,6 +125,8 @@ export interface LocalHubStatus {
   supported: boolean;
   running: boolean;
   pairingCode: string | null;
+  nodeId?: string | null;
+  canQuickConnect?: boolean;
   version?: string | null;
   protocolVersion?: number | null;
   embedded?: boolean;
@@ -224,6 +226,8 @@ export interface ClientBridge {
   listHubs(): Promise<HubEntry[]>;
   /** 用配对码添加 Hub：兑换凭证并保存在本 Link。 */
   pairHub(code: string): Promise<HubEntry>;
+  /** 桌面端凭本机私有目录密钥免配对码一键直连同机 Hub（不支持的平台省略）。 */
+  pairLocalHub?(): Promise<HubEntry>;
   /** 从本 Link 移除 Hub（断开并删除凭证）。 */
   removeHub(hubId: string): Promise<void>;
   /** 更新单个 Hub 在本 Link 保存的网络偏好（局域网优先、中继回退与中继地址）。 */
@@ -270,8 +274,13 @@ export interface ClientBridge {
   openExternal(url: string): Promise<void>;
   /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件（仅桌面端可用）。 */
   openLocalPath?(path: string): Promise<void>;
-  /** 用本机 VS Code 打开已连接同机 Hub 会话的项目目录或指定的项目内相对路径。 */
-  openWorkspaceEditor?(hubId: string, sessionId: string, filePath?: string): Promise<void>;
+  /** 用本机 VS Code 打开已连接同机 Hub 会话的项目目录或指定的项目内相对路径（可选精确行号）。 */
+  openWorkspaceEditor?(
+    hubId: string,
+    sessionId: string,
+    filePath?: string,
+    line?: number,
+  ): Promise<void>;
   /** 通过宿主原生能力将文件写入本机下载目录（Android MediaStore / 桌面端 Downloads），返回保存后的展示文件名。 */
   saveFile?(input: SaveFileInput): Promise<string>;
   /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题；返回 null 时回退 Web 链路）。 */

@@ -408,7 +408,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     stopConn?.();
     stopConn = null;
 
-    // 手机端 Android
+    // 手机端 Android：支持通过「网页」标签远程只读观看桌面端 Agent 正在操控的网页画面
     vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: false }));
     useMesh.setState({
       sessions: [s1],
@@ -416,8 +416,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
       panels: { s1: { open: true, tab: "web" } },
     });
     render(<Workspace narrow={false} />);
-    expect(screen.queryByRole("tab", { name: "网页" })).toBeNull();
-    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "网页" }).getAttribute("aria-selected")).toBe("true");
   });
 
   it("TasksTab 仅在 canNativeBrowser 为 true 时显示监听端口打开按钮", async () => {

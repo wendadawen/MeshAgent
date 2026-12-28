@@ -96,6 +96,8 @@ pub enum Command {
     CreatePairingCode,
     /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, link_name: String },
+    /// 同机桌面端凭 Hub 私有目录（`0o700`）中的本机密钥经回环连接一键配对，绝不放行局域网或中继来源。
+    PairLocalHost { secret: String, link_name: String },
     /// 列出已配对 Link。
     #[serde(deserialize_with = "reject_extra_fields")]
     ListLinks,
@@ -356,12 +358,31 @@ pub enum Command {
     BgTaskStop { session_id: String, task_id: String },
     /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
+    /// 查询 Hub 数据目录各分类磁盘占用（数据库、浏览器缓存、快照输出、日志）。
+    #[serde(deserialize_with = "reject_extra_fields")]
+    GetHubStorage,
+    /// 一键清理 Hub 冗余缓存、浏览器快照与历史僵尸记录并执行数据库压缩（不动活跃会话与浏览器登录态）。
+    #[serde(deserialize_with = "reject_extra_fields")]
+    CleanupHubStorage,
     /// 桌面端向同机 Hub 注册或注销其内置 Chromium 的回环 CDP 代理端口与一次性令牌（`port = 0` 表示注销）。
     RegisterDesktopBrowser {
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         token: Option<String>,
+    },
+    /// 远程只读拉取当前会话在桌面端内置浏览器中打开的网页画面快照（按会话严格隔离）。
+    WebRemoteSnapshot {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        tab_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        max_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        quality: Option<u8>,
     },
 }
 

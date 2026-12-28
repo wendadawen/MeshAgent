@@ -8,6 +8,7 @@ import {
   invoke,
   isHubEpoch,
   pairHub,
+  pairLocalHub,
   removeHub,
   restartLocalHub,
   startLocalHub,
@@ -51,6 +52,17 @@ export async function upgradeLocalHub() {
 export async function addHub(code: string): Promise<boolean> {
   try {
     await pairHub(code.trim());
+    return true;
+  } catch (err) {
+    alertError(err);
+    return false;
+  }
+}
+
+/** 免配对码一键直连本机 Hub，成功返回 true。 */
+export async function connectLocalHub(): Promise<boolean> {
+  try {
+    await pairLocalHub();
     return true;
   } catch (err) {
     alertError(err);

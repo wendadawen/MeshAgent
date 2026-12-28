@@ -310,9 +310,13 @@ export function openLocalPath(path: string) {
   void bridge.openLocalPath(clean).catch(reportError);
 }
 
-export function openWorkspaceEditor(sessionId: string, filePath?: string) {
+export function openWorkspaceEditor(sessionId: string, filePath?: string, line?: number) {
   const hubId = useMesh.getState().hubId;
   if (hubId && bridge?.openWorkspaceEditor) {
-    void bridge.openWorkspaceEditor(hubId, sessionId, filePath).catch(reportError);
+    const req =
+      line !== undefined
+        ? bridge.openWorkspaceEditor(hubId, sessionId, filePath, line)
+        : bridge.openWorkspaceEditor(hubId, sessionId, filePath);
+    void req.catch(reportError);
   }
 }

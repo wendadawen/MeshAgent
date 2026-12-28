@@ -19,6 +19,7 @@ import {
   useDesktopBrowser,
 } from "../../state/desktopBrowser";
 import { toast, useMesh } from "../../state/store";
+import { RemoteWebView } from "./RemoteWebView";
 import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -28,9 +29,17 @@ const DOM_OVERLAY_SELECTOR =
 const hasDomOverlay = () =>
   typeof document !== "undefined" && Boolean(document.querySelector(DOM_OVERLAY_SELECTOR));
 
-export function WebTab(props: { sessionId: string; active?: boolean }) {
-  const { sessionId, active = true } = props;
-  const supported = capabilities().canNativeBrowser;
+export function WebTab(props: { sessionId: string; ownerId?: string; active?: boolean }) {
+  const { sessionId, ownerId, active = true } = props;
+  if (!capabilities().canNativeBrowser) {
+    return <RemoteWebView sessionId={sessionId} active={active} />;
+  }
+  return <NativeWebTab sessionId={ownerId ?? sessionId} active={active} />;
+}
+
+function NativeWebTab(props: { sessionId: string; active: boolean }) {
+  const { sessionId, active } = props;
+  const supported = true;
   const allTabs = useDesktopBrowser((s) => s.tabs);
   const activeId = useDesktopBrowser((s) => s.activeId);
   const activeBySession = useDesktopBrowser((s) => s.activeBySession);
@@ -108,8 +117,6 @@ export function WebTab(props: { sessionId: string; active?: boolean }) {
       setDesktopBrowserVisible(false);
     };
   }, [supported, canShow, activeTab?.id, sessionId, tabs.length]);
-
-  if (!supported) return null;
 
   const submitUrl = () => {
     const raw = urlInput.trim();

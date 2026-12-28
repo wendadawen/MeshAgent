@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 #[path = "auth_cache.rs"]
 mod cache;
+#[path = "auth_local.rs"]
+mod local_pair;
 #[cfg(test)]
 use cache::AUTH_FAIL_LIMIT;
 use cache::{FailureLimiter, TokenHashIndex, rate_limit_bucket};
@@ -30,6 +32,8 @@ const PAIRING_LIMIT: usize = 16;
 const LINK_NAME_MAX_CHARS: usize = 32;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
+/// 本机运行期直连配对密钥文件（仅 `0o700` 私有目录下的本机同用户可读）。
+pub const LOCAL_PAIR_SECRET_REL_PATH: &str = "runtime/local-pair.secret";
 const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
 const MAX_NOISE_KEY_BYTES: u64 = 4096;
 
@@ -77,6 +81,7 @@ pub struct AuthService {
     node_id: String,
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
+    local_pair_secret: String,
     pending: Mutex<VecDeque<PendingCode>>,
     auth_failures: Mutex<FailureLimiter>,
     valid_token_hashes: RwLock<TokenHashIndex>,
@@ -100,6 +105,8 @@ impl AuthService {
         };
         let key_path = data_dir.join(NOISE_KEY_REL_PATH);
         let keypair = load_or_create_keypair(&key_path)?;
+        let local_pair_secret = random_token();
+        local_pair::write_local_pair_secret(data_dir, &local_pair_secret)?;
         let existing_links: HashMap<String, LinkInfo> = store
             .list_links()
             .await
@@ -118,6 +125,7 @@ impl AuthService {
             node_id,
             keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
+            local_pair_secret,
             pending: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(FailureLimiter::default()),
             valid_token_hashes: RwLock::new(valid_token_hashes),
@@ -279,6 +287,18 @@ impl AuthService {
             }
             item
         };
+        match self.persist_new_link(link_name).await {
+            Ok(pair) => Ok(pair),
+            Err(err) => {
+                // 落盘失败时回滚待用配对码，避免一次性配对码被静默消耗。
+                self.pending.lock().await.push_front(consumed);
+                Err(err.into())
+            }
+        }
+    }
+
+    /// 生成平等的新 Link 凭证并落盘、更新内存哈希与缓存，同时清除残留的首次配对码。
+    async fn persist_new_link(&self, link_name: String) -> Result<(LinkInfo, String), StoreError> {
         let token = random_token();
         let seen = now_ms();
         let info = LinkInfo {
@@ -289,20 +309,13 @@ impl AuthService {
         let hash = token_hash(&token);
         // 落盘与回填缓存受 `write_lock` 串行保护，杜绝并发 `revoke_link` 后把已撤销设备写回缓存幽灵项。
         let _write_guard = self.write_lock.lock().await;
-        if let Err(err) = self
-            .store
+        self.store
             .save_link(&StoredLink {
                 info: info.clone(),
                 token_hash: hash.clone(),
                 paired_at: seen,
             })
-            .await
-        {
-            drop(_write_guard);
-            // 落盘失败时回滚待用配对码，避免一次性配对码被静默消耗。
-            self.pending.lock().await.push_front(consumed);
-            return Err(err.into());
-        }
+            .await?;
         self.valid_token_hashes
             .write()
             .await

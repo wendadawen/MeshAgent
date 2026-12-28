@@ -16,11 +16,14 @@ import type { GitDiffCommitRef } from "./GitDiffCommitRef";
 import type { GitDiffSource } from "./GitDiffSource";
 import type { GitStatusFile } from "./GitStatusFile";
 import type { HubSettings } from "./HubSettings";
+import type { HubStorageCleanupResult } from "./HubStorageCleanupResult";
+import type { HubStorageStats } from "./HubStorageStats";
 import type { LinkInfo } from "./LinkInfo";
 import type { ProviderInfo } from "./ProviderInfo";
 import type { ProviderQuota } from "./ProviderQuota";
 import type { QuestionRequest } from "./QuestionRequest";
 import type { QueuedMessage } from "./QueuedMessage";
+import type { RemoteBrowserSnapshot } from "./RemoteBrowserSnapshot";
 import type { Session } from "./Session";
 import type { SessionProcessEntry } from "./SessionProcessEntry";
 import type { SessionProcessInfo } from "./SessionProcessInfo";
@@ -54,4 +57,4 @@ collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<E
 /**
  * 会话工作目录相对 Git 仓库根目录的前缀（仅会话位于子目录时下发，供 Git 页精确映射打开文件路径）。
  */
-repo_prefix?: string, dirty_files: Array<GitStatusFile>, dirty_dirs?: Array<string>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, };
+repo_prefix?: string, dirty_files: Array<GitStatusFile>, dirty_dirs?: Array<string>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "hub_storage" } & HubStorageStats | { "type": "hub_storage_cleanup" } & HubStorageCleanupResult | { "type": "web_remote_snapshot" } & RemoteBrowserSnapshot;

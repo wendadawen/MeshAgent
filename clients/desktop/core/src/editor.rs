@@ -1,5 +1,6 @@
 //! 本机 VS Code 打开工作区或本机文件：仅接受已配对同机 Hub 的会话，支持项目目录、项目内相对路径与已存在的本机外部绝对/`~/`路径。
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use mesh_connector::ConnectionState;
@@ -9,10 +10,52 @@ use serde::Deserialize;
 use crate::commands::{DesktopState, canonicalize_within};
 
 const VSCODE_NAME: &str = "Visual Studio Code";
-#[cfg(not(target_os = "macos"))]
 const VSCODE_CLI: &str = "code";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_VSCODE_CLI_REL: &str =
+    "Applications/Visual Studio Code.app/Contents/Resources/app/bin/code";
 #[cfg(any(windows, test))]
 const VSCODE_WINDOWS_EXE: &str = "Code.exe";
+
+/// 构造 VS Code CLI 参数：打开文件且指定有效行号（>0）时传 `-g <path>:<line>`，否则仅传路径。
+fn build_vscode_cli_args(target: &Path, is_file: bool, line: Option<u32>) -> Vec<OsString> {
+    if is_file && let Some(line_no) = line.filter(|&n| n > 0) {
+        let mut goto = target.as_os_str().to_os_string();
+        goto.push(format!(":{line_no}"));
+        return vec![OsString::from("-g"), goto];
+    }
+    vec![target.as_os_str().to_os_string()]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_vscode_cli_in(
+    app_candidates: &[PathBuf],
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    for candidate in app_candidates {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(VSCODE_CLI);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_vscode_cli() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("/").join(MACOS_VSCODE_CLI_REL)];
+    if let Some(home) = home_dir() {
+        candidates.push(home.join(MACOS_VSCODE_CLI_REL));
+    }
+    resolve_macos_vscode_cli_in(&candidates, std::env::var_os("PATH").as_deref())
+}
 
 #[cfg(any(windows, test))]
 fn resolve_vscode_exe_from_cmd(cmd_path: &Path) -> Option<PathBuf> {
@@ -192,6 +235,7 @@ pub async fn mesh_open_workspace_editor(
     hub_id: String,
     session_id: String,
     file_path: Option<String>,
+    line: Option<u32>,
 ) -> Result<(), ErrorPayload> {
     let data_dir = state
         .local_hub
@@ -233,14 +277,35 @@ pub async fn mesh_open_workspace_editor(
         return Err(ErrorPayload::new(ErrorCode::NotFound, "会话不存在"));
     }
     let root = session.cwd;
-    let target = tokio::task::spawn_blocking(move || {
-        resolve_target(root.as_deref().map(Path::new), file_path.as_deref())
+    let valid_line = line.filter(|&n| n > 0);
+    let (target, is_file, macos_cli) = tokio::task::spawn_blocking(move || {
+        let target = resolve_target(root.as_deref().map(Path::new), file_path.as_deref())?;
+        let is_file = target.is_file();
+        #[cfg(target_os = "macos")]
+        let cli = if is_file && valid_line.is_some() {
+            resolve_macos_vscode_cli()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cli: Option<PathBuf> = None;
+        Ok::<_, ErrorPayload>((target, is_file, cli))
     })
     .await
     .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, format!("路径校验任务异常: {err}")))??;
 
     #[cfg(target_os = "macos")]
     {
+        if let Some(cli) = macos_cli {
+            let mut cmd = tokio::process::Command::new(cli);
+            cmd.args(build_vscode_cli_args(&target, is_file, valid_line));
+            crate::commands::spawn_detached(
+                cmd,
+                ErrorCode::Workspace,
+                &format!("无法打开 {VSCODE_NAME}"),
+            )?;
+            return Ok(());
+        }
         let status = tokio::process::Command::new("/usr/bin/open")
             .args(["-a", VSCODE_NAME])
             .arg(&target)
@@ -258,17 +323,19 @@ pub async fn mesh_open_workspace_editor(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = macos_cli;
         #[cfg(windows)]
         let cmd = {
             let mut c = tokio::process::Command::new(resolve_windows_vscode());
             c.creation_flags(crate::local_hub::CREATE_NO_WINDOW);
-            c.arg(crate::commands::strip_windows_verbatim(&target));
+            let stripped = crate::commands::strip_windows_verbatim(&target);
+            c.args(build_vscode_cli_args(&stripped, is_file, valid_line));
             c
         };
         #[cfg(not(windows))]
         let cmd = {
             let mut c = tokio::process::Command::new(VSCODE_CLI);
-            c.arg(&target);
+            c.args(build_vscode_cli_args(&target, is_file, valid_line));
             c
         };
         crate::commands::spawn_detached(
@@ -336,6 +403,60 @@ mod tests {
         std::fs::write(&vscode_cmd, b"@echo off")?;
         std::fs::write(&vscode_exe, b"exe")?;
         assert_eq!(resolve_vscode_exe_from_cmd(&vscode_cmd), Some(vscode_exe));
+        Ok(())
+    }
+
+    #[test]
+    fn build_vscode_cli_args_formats_goto_line_only_for_files_with_positive_line() {
+        let target = Path::new("/repo/src/main.rs");
+        assert_eq!(
+            build_vscode_cli_args(target, true, Some(42)),
+            vec![OsString::from("-g"), OsString::from("/repo/src/main.rs:42")]
+        );
+        assert_eq!(
+            build_vscode_cli_args(target, true, Some(0)),
+            vec![OsString::from("/repo/src/main.rs")]
+        );
+        assert_eq!(
+            build_vscode_cli_args(target, true, None),
+            vec![OsString::from("/repo/src/main.rs")]
+        );
+        assert_eq!(
+            build_vscode_cli_args(Path::new("/repo"), false, Some(42)),
+            vec![OsString::from("/repo")]
+        );
+    }
+
+    #[test]
+    fn resolves_macos_vscode_cli_by_app_bundle_then_path() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app_cli = dir.path().join("app-bin").join("code");
+        let path_dir = dir.path().join("path-bin");
+        let path_cli = path_dir.join("code");
+        std::fs::create_dir_all(app_cli.parent().unwrap())?;
+        std::fs::create_dir_all(&path_dir)?;
+        std::fs::write(&path_cli, b"#!/bin/sh")?;
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+
+        // App bundle 缺失时回退 PATH 中的 code
+        assert_eq!(
+            resolve_macos_vscode_cli_in(std::slice::from_ref(&app_cli), Some(path_env.as_os_str())),
+            Some(path_cli.clone())
+        );
+
+        // App bundle 存在时优先命中 App bundle CLI
+        std::fs::write(&app_cli, b"#!/bin/sh")?;
+        assert_eq!(
+            resolve_macos_vscode_cli_in(std::slice::from_ref(&app_cli), Some(path_env.as_os_str())),
+            Some(app_cli)
+        );
+
+        // 均不存在时返回 None，触发上层回退 /usr/bin/open -a
+        let missing = dir.path().join("missing-code");
+        assert_eq!(
+            resolve_macos_vscode_cli_in(&[missing], Some(OsStr::new(""))),
+            None
+        );
         Ok(())
     }
 }

@@ -49,6 +49,14 @@ impl fmt::Debug for Command {
                 .field("code", &"[REDACTED]")
                 .field("link_name", link_name)
                 .finish(),
+            Self::PairLocalHost {
+                secret: _,
+                link_name,
+            } => f
+                .debug_struct("PairLocalHost")
+                .field("secret", &"[REDACTED]")
+                .field("link_name", link_name)
+                .finish(),
             Self::ListLinks => f.write_str("ListLinks"),
             Self::RenameCurrentLink { name } => fmt_cmd_struct!(f, "RenameCurrentLink", name),
             Self::RevokeLink { link_id } => fmt_cmd_struct!(f, "RevokeLink", link_id),
@@ -288,11 +296,26 @@ impl fmt::Debug for Command {
                 task_id,
             } => fmt_cmd_struct!(f, "BgTaskStop", session_id, task_id),
             Self::ReadServerLog { tail_lines } => fmt_cmd_struct!(f, "ReadServerLog", tail_lines),
+            Self::GetHubStorage => f.write_str("GetHubStorage"),
+            Self::CleanupHubStorage => f.write_str("CleanupHubStorage"),
             Self::RegisterDesktopBrowser { port, token } => {
                 let token = token.as_ref().map(|_| "[REDACTED]");
                 let token = &token;
                 fmt_cmd_struct!(f, "RegisterDesktopBrowser", port, token)
             }
+            Self::WebRemoteSnapshot {
+                session_id,
+                tab_id,
+                max_width,
+                quality,
+            } => fmt_cmd_struct!(
+                f,
+                "WebRemoteSnapshot",
+                session_id,
+                tab_id,
+                max_width,
+                quality
+            ),
         }
     }
 }

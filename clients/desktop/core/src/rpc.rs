@@ -13,6 +13,7 @@ use crate::commands::{
     mesh_local_hub_status, mesh_open_external, mesh_open_local_path, mesh_start_local_hub,
 };
 use crate::editor::mesh_open_workspace_editor;
+use crate::local_pair::mesh_pair_local_hub;
 use crate::notify::NotifyTarget;
 use crate::updater::InstallOptions;
 
@@ -136,11 +137,20 @@ struct PathParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PairLocalParams {
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OpenEditorParams {
     hub_id: String,
     session_id: String,
     #[serde(default)]
     file_path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +230,14 @@ async fn dispatch_inner(
                 .await?;
             to_json(entry)
         }
+        "mesh_pair_local_hub" => {
+            let p: PairLocalParams = if params.is_null() {
+                PairLocalParams { device_name: None }
+            } else {
+                parse_params(params)?
+            };
+            to_json(mesh_pair_local_hub(state, p.device_name).await?)
+        }
         "mesh_remove_hub" => {
             let p: HubIdParams = parse_params(params)?;
             state.notify.clear_hub(&p.hub_id);
@@ -281,7 +299,7 @@ async fn dispatch_inner(
         }
         "mesh_open_workspace_editor" => {
             let p: OpenEditorParams = parse_params(params)?;
-            mesh_open_workspace_editor(state, p.hub_id, p.session_id, p.file_path).await?;
+            mesh_open_workspace_editor(state, p.hub_id, p.session_id, p.file_path, p.line).await?;
             Ok(Value::Null)
         }
         "mesh_register_html_preview" => {
