@@ -1,4 +1,4 @@
-// 文件预览顶栏（从 FilePreview.tsx 拆出保持单文件精简）：克制单栏排版，核心切换留在顶栏，低频操作统一收进更多菜单。
+// 文件预览顶栏（极简单行）：顶栏仅留路径、搜索与 `···` 入口，视图切换与阅读操作全部收敛进 `···` 菜单。
 
 import {
   memo,
@@ -9,20 +9,18 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { isOnThisMachine } from "../../state/localHub";
-import { toast, useMesh } from "../../state/store";
-import { copyText, insertToComposer } from "../../state/ui";
-import { formatFileMention } from "../../lib/format";
+import { useMesh } from "../../state/store";
+import { copyText } from "../../state/ui";
 import type { OutlineSymbol } from "../../lib/codeOutline";
 import { useDismiss, useNarrow } from "../hooks";
 import { CodeOutlinePopover } from "./CodeOutlinePopover";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { gitStatusLabel } from "./filesTreeHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
-import readerStyles from "./CodeReader.module.css";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -62,7 +60,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onStepReview?: (delta: -1 | 1) => void;
   onBack: () => void;
   onExitFullscreen: () => void;
-  onExitFullscreenForComposer?: () => void;
   onEnterFullscreen: () => void;
   onSelectDir?: (dirPath: string) => void;
   onSetViewMode: (mode: "preview" | "source" | "diff") => void;
@@ -76,7 +73,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const [moreOpen, setMoreOpen] = useState(false);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
-  const outlineRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const restoreMoreFocusRef = useRef(false);
   const closeMore = useCallback((restoreFocus = false) => {
@@ -129,7 +125,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
 
   const session = useMesh((s) => s.sessions.find((item) => item.id === props.sessionId));
   const sessionCwd = session?.cwd ?? null;
-  const archived = Boolean(session?.archived);
   const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
   const canOpenEditor = Boolean(
     !props.deleted &&
@@ -140,7 +135,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   const review = props.review;
   const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
 
-  const showOutlineBtn = Boolean(
+  const showOutline = Boolean(
     !props.deleted &&
     !props.binary &&
     props.viewMode === "source" &&
@@ -148,10 +143,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
     props.outlineSymbols.length > 0 &&
     props.onSelectOutline,
   );
-  const showWrapBtn = Boolean(
+  const showWrap = Boolean(
     !props.binary &&
     (props.viewMode === "source" || props.viewMode === "diff") &&
     props.onToggleWrap,
+  );
+  const showSplit = Boolean(
+    props.viewMode === "diff" && props.canSplitDiff && props.onToggleDiffLayout,
   );
   const showTreeToggle = Boolean(
     !props.isFullscreen && props.embeddedInSplit && props.onToggleTree,
@@ -225,101 +223,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             </IconButton>
           </span>
         ) : null}
-        {props.canDiff && props.viewMode !== "diff" ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            className={styles.previewModeBtn}
-            onClick={() => props.onSetViewMode("diff")}
-          >
-            Diff
-          </Button>
-        ) : null}
-        {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            className={styles.previewModeBtn}
-            onClick={() => props.onSetViewMode("preview")}
-          >
-            预览
-          </Button>
-        ) : null}
-        {!props.deleted &&
-        (props.canDiff || props.hasRichPreview) &&
-        props.viewMode !== "source" ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            className={styles.previewModeBtn}
-            onClick={() => props.onSetViewMode("source")}
-          >
-            源码
-          </Button>
-        ) : null}
-        {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            className={styles.previewModeBtn}
-            disabled={!props.prettyJson && props.canPrettyJson === false}
-            title={
-              !props.prettyJson && props.canPrettyJson === false
-                ? "JSON 内容无效或已截断，无法格式化"
-                : undefined
-            }
-            onClick={props.onTogglePrettyJson}
-          >
-            {props.prettyJson ? "原文" : "格式化"}
-          </Button>
-        ) : null}
-        {showOutlineBtn && props.outlineSymbols && props.onSelectOutline ? (
-          <div className={readerStyles.outlineAnchor} ref={outlineRef}>
-            <IconButton
-              size="row"
-              title="符号大纲"
-              aria-label="符号大纲"
-              aria-haspopup="listbox"
-              aria-expanded={outlineOpen}
-              active={outlineOpen}
-              onClick={() => setOutlineOpen((v) => !v)}
-            >
-              <Icon name="outline" size={14} />
-            </IconButton>
-            <CodeOutlinePopover
-              symbols={props.outlineSymbols}
-              activeLine={props.targetLine}
-              open={outlineOpen}
-              onClose={closeOutline}
-              onSelect={props.onSelectOutline}
-              anchorRef={outlineRef}
-            />
-          </div>
-        ) : null}
-        {showWrapBtn ? (
-          <IconButton
-            size="row"
-            title={props.wordWrap ? "关闭自动换行" : "自动换行"}
-            aria-label="自动换行"
-            aria-pressed={Boolean(props.wordWrap)}
-            active={Boolean(props.wordWrap)}
-            onClick={props.onToggleWrap}
-          >
-            <Icon name="wrap" size={14} />
-          </IconButton>
-        ) : null}
-        {props.viewMode === "diff" && props.canSplitDiff && props.onToggleDiffLayout ? (
-          <IconButton
-            size="row"
-            title={props.diffLayout === "split" ? "单栏视图" : "左右对照"}
-            aria-label={props.diffLayout === "split" ? "单栏视图" : "左右对照"}
-            aria-pressed={props.diffLayout === "split"}
-            active={props.diffLayout === "split"}
-            onClick={props.onToggleDiffLayout}
-          >
-            <Icon name="split" size={14} />
-          </IconButton>
-        ) : null}
         {!props.deleted && !props.binary && props.viewMode !== "diff" ? (
           <IconButton
             size="row"
@@ -342,8 +245,11 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             aria-label="更多操作"
             aria-haspopup="menu"
             aria-expanded={moreOpen}
-            active={moreOpen}
-            onClick={() => setMoreOpen((v) => !v)}
+            active={moreOpen || outlineOpen}
+            onClick={() => {
+              setOutlineOpen(false);
+              setMoreOpen((v) => !v);
+            }}
           >
             <Icon name="more" size={14} />
           </IconButton>
@@ -355,12 +261,84 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
+                {props.canDiff && props.viewMode !== "diff" ? (
+                  <MenuItem
+                    icon="branch"
+                    label="查看 Diff"
+                    onClick={() => {
+                      closeMore(false);
+                      props.onSetViewMode("diff");
+                    }}
+                  />
+                ) : null}
+                {!props.deleted && props.hasRichPreview && props.viewMode !== "preview" ? (
+                  <MenuItem
+                    icon="eye"
+                    label="预览"
+                    onClick={() => {
+                      closeMore(false);
+                      props.onSetViewMode("preview");
+                    }}
+                  />
+                ) : null}
+                {!props.deleted &&
+                (props.canDiff || props.hasRichPreview) &&
+                props.viewMode !== "source" ? (
+                  <MenuItem
+                    icon="file"
+                    label="源码"
+                    onClick={() => {
+                      closeMore(false);
+                      props.onSetViewMode("source");
+                    }}
+                  />
+                ) : null}
+                {!props.deleted && props.isJson && props.viewMode !== "diff" ? (
+                  <MenuItem
+                    icon="file"
+                    label={props.prettyJson ? "原文" : "格式化"}
+                    disabled={!props.prettyJson && props.canPrettyJson === false}
+                    onClick={() => {
+                      closeMore(true);
+                      props.onTogglePrettyJson();
+                    }}
+                  />
+                ) : null}
+                {showWrap ? (
+                  <MenuItem
+                    icon="wrap"
+                    label={props.wordWrap ? "关闭自动换行" : "自动换行"}
+                    onClick={() => {
+                      closeMore(true);
+                      props.onToggleWrap?.();
+                    }}
+                  />
+                ) : null}
+                {showSplit ? (
+                  <MenuItem
+                    icon="split"
+                    label={props.diffLayout === "split" ? "单栏视图" : "左右对照"}
+                    onClick={() => {
+                      closeMore(true);
+                      props.onToggleDiffLayout?.();
+                    }}
+                  />
+                ) : null}
+                {showOutline ? (
+                  <MenuItem
+                    icon="outline"
+                    label="符号大纲"
+                    onClick={() => {
+                      closeMore(false);
+                      setOutlineOpen(true);
+                    }}
+                  />
+                ) : null}
                 {!props.isFullscreen && !narrow ? (
                   <MenuItem
                     icon="maximize"
                     label="全屏阅读"
                     onClick={() => {
-                      // 先将焦点移回「更多操作」触发按钮，确保 useFocusTrap 记录存活节点并在退出全屏后正确归还焦点。
                       moreRef.current
                         ?.querySelector<HTMLButtonElement>("button")
                         ?.focus({ preventScroll: true });
@@ -388,18 +366,11 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                   }}
                 />
                 <MenuItem
-                  icon="inter"
-                  label="插入路径到输入框"
-                  disabled={archived}
+                  icon="copy"
+                  label="复制路径"
                   onClick={() => {
-                    closeMore(false);
-                    if (archived) return;
-                    (props.onExitFullscreenForComposer ?? props.onExitFullscreen)();
-                    insertToComposer(
-                      props.sessionId,
-                      formatFileMention(props.filePath, props.targetLine, props.highlightEndLine),
-                    );
-                    toast("已插入路径到输入框", "check");
+                    closeMore(true);
+                    copyText(props.filePath, "已复制相对路径");
                   }}
                 />
                 {!props.deleted ? (
@@ -424,6 +395,16 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                 ) : null}
               </div>
             </Popover>
+          ) : null}
+          {showOutline && props.outlineSymbols && props.onSelectOutline ? (
+            <CodeOutlinePopover
+              symbols={props.outlineSymbols}
+              activeLine={props.targetLine}
+              open={outlineOpen}
+              onClose={closeOutline}
+              onSelect={props.onSelectOutline}
+              anchorRef={moreRef}
+            />
           ) : null}
         </div>
       </div>

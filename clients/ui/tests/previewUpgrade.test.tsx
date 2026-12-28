@@ -365,7 +365,7 @@ describe("Markdown 渲染态原地搜索（CSS.highlights 与安全回落）", (
     // 仍处于渲染态预览，未强制切回源码模式
     const input = await view.findByLabelText("在渲染正文内查找");
     expect(view.getByRole("heading", { name: "标题 Alpha" })).toBeTruthy();
-    expect(view.getByRole("button", { name: "源码" })).toBeTruthy();
+    expect(view.container.querySelector('[data-code-line="1"]')).toBeNull();
 
     fireEvent.change(input, { target: { value: "alpha" } });
     await waitFor(() => expect(view.getByText("1 / 3")).toBeTruthy());

@@ -39,6 +39,10 @@ interface Prefs {
   diffLayout: DiffLayout;
   /** 桌面宽屏双栏工作区是否展开左侧目录树。 */
   filesTreePinned: boolean;
+  /** 宽屏「文件」左侧目录树宽度（px）。 */
+  filesTreeWidth: number;
+  /** 宽屏「Git」左侧提交图谱宽度（px）。 */
+  gitSidebarWidth: number;
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
   lastHubId: string | null;
   notify: NotifyPrefs;
@@ -56,6 +60,8 @@ interface Prefs {
 export const SIZE = {
   side: { def: 268, min: 220, max: 440 },
   panel: { def: 520, min: 280 },
+  filesTree: { def: 260, min: 180, max: 520 },
+  gitSidebar: { def: 300, min: 220, max: 560 },
 } as const;
 
 const PREFS_STORAGE_KEY = "meshagent.v4.prefs";
@@ -98,6 +104,8 @@ const SCALAR_KEYS = [
   "codeWrap",
   "diffLayout",
   "filesTreePinned",
+  "filesTreeWidth",
+  "gitSidebarWidth",
   "lastHubId",
 ] as const;
 
@@ -107,6 +115,9 @@ const clampPositive = (val: unknown, fallback: number, min: number, max: number)
   typeof val === "number" && Number.isFinite(val) && val > 0
     ? Math.min(max, Math.max(min, val))
     : fallback;
+
+const clampSize = (val: unknown, spec: { def: number; min: number; max: number }): number =>
+  clampPositive(val, spec.def, spec.min, spec.max);
 
 const clampNonNeg = (val: unknown, fallback: number, max: number): number =>
   typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.min(max, val) : fallback;
@@ -153,7 +164,7 @@ function sanitizePersistedFields(raw: unknown, base: PersistedPrefs): PersistedP
     theme: src.theme === "light" || src.theme === "dark" ? src.theme : "system",
     fontScale: clampPositive(src.fontScale, 1, FONT_SCALE_MIN, FONT_SCALE_MAX),
     sendKey: src.sendKey === "mod" ? "mod" : "enter",
-    sideWidth: clampPositive(src.sideWidth, SIZE.side.def, SIZE.side.min, SIZE.side.max),
+    sideWidth: clampSize(src.sideWidth, SIZE.side),
     sideCollapsed: typeof src.sideCollapsed === "boolean" ? src.sideCollapsed : false,
     panelWidth: clampPositive(src.panelWidth, SIZE.panel.def, SIZE.panel.min, PANEL_WIDTH_MAX),
     panelExpanded: typeof src.panelExpanded === "boolean" ? src.panelExpanded : false,
@@ -161,6 +172,8 @@ function sanitizePersistedFields(raw: unknown, base: PersistedPrefs): PersistedP
     codeWrap: typeof src.codeWrap === "boolean" ? src.codeWrap : null,
     diffLayout: src.diffLayout === "unified" ? "unified" : "split",
     filesTreePinned: typeof src.filesTreePinned === "boolean" ? src.filesTreePinned : true,
+    filesTreeWidth: clampSize(src.filesTreeWidth, SIZE.filesTree),
+    gitSidebarWidth: clampSize(src.gitSidebarWidth, SIZE.gitSidebar),
     lastHubId:
       typeof src.lastHubId === "string" && src.lastHubId.trim() && isSafeKey(src.lastHubId)
         ? src.lastHubId
@@ -183,6 +196,8 @@ const DEFAULT_PERSISTED: PersistedPrefs = {
   codeWrap: null,
   diffLayout: "split",
   filesTreePinned: true,
+  filesTreeWidth: SIZE.filesTree.def,
+  gitSidebarWidth: SIZE.gitSidebar.def,
   lastHubId: null,
   notify: DEFAULT_NOTIFY,
   last: DEFAULT_LAST,
@@ -206,28 +221,15 @@ export function resolveLastChoice(
 
 function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
   if (!persisted || typeof persisted !== "object" || Array.isArray(persisted)) return current;
-  const clean = sanitizePersistedFields(persisted, {
-    theme: current.theme,
-    fontScale: current.fontScale,
-    sendKey: current.sendKey,
-    sideWidth: current.sideWidth,
-    sideCollapsed: current.sideCollapsed,
-    panelWidth: current.panelWidth,
-    panelExpanded: current.panelExpanded,
-    inputMin: current.inputMin,
-    codeWrap: current.codeWrap,
-    diffLayout: current.diffLayout,
-    filesTreePinned: current.filesTreePinned,
-    lastHubId: current.lastHubId,
-    notify: current.notify,
-    last: current.last,
-    lastByHub: current.lastByHub,
-  });
-  return {
-    ...current,
-    ...clean,
-    panelMaximized: current.panelMaximized,
-  };
+  const {
+    panelMaximized,
+    set: _set,
+    setNotify: _setNotify,
+    setLastForHub: _setLastForHub,
+    clearHubPrefs: _clearHubPrefs,
+    ...base
+  } = current;
+  return { ...current, ...sanitizePersistedFields(persisted, base), panelMaximized };
 }
 
 function parseEnvelope(raw: string | null): { state: PersistedPrefs; version: number } | null {
@@ -362,19 +364,8 @@ const safePrefsStorage = createJSONStorage(() => ({
 export const usePrefs = create<Prefs>()(
   persist(
     (set) => ({
-      theme: "system",
-      fontScale: 1,
-      sendKey: "enter",
-      sideWidth: SIZE.side.def,
-      sideCollapsed: false,
-      panelWidth: SIZE.panel.def,
-      panelExpanded: false,
+      ...DEFAULT_PERSISTED,
       panelMaximized: false,
-      inputMin: 0,
-      codeWrap: null,
-      diffLayout: "split",
-      filesTreePinned: true,
-      lastHubId: null,
       notify: { ...DEFAULT_NOTIFY },
       last: { ...DEFAULT_LAST },
       lastByHub: nullRecord<LastChoice>(),
@@ -390,6 +381,12 @@ export const usePrefs = create<Prefs>()(
           if (hasOwn(patch, "filesTreePinned")) {
             safePatch.filesTreePinned =
               typeof patch.filesTreePinned === "boolean" ? patch.filesTreePinned : true;
+          }
+          if (hasOwn(patch, "filesTreeWidth")) {
+            safePatch.filesTreeWidth = clampSize(patch.filesTreeWidth, SIZE.filesTree);
+          }
+          if (hasOwn(patch, "gitSidebarWidth")) {
+            safePatch.gitSidebarWidth = clampSize(patch.gitSidebarWidth, SIZE.gitSidebar);
           }
           if (hasOwn(patch, "lastHubId")) {
             safePatch.lastHubId =
@@ -497,6 +494,8 @@ export function useApplyPrefs() {
   const fontScale = usePrefs((s) => s.fontScale);
   const sideWidth = usePrefs((s) => s.sideWidth);
   const panelWidth = usePrefs((s) => s.panelWidth);
+  const filesTreeWidth = usePrefs((s) => s.filesTreeWidth);
+  const gitSidebarWidth = usePrefs((s) => s.gitSidebarWidth);
   const inputMin = usePrefs((s) => s.inputMin);
 
   useEffect(() => {
@@ -541,14 +540,13 @@ export function useApplyPrefs() {
   useEffect(() => {
     const root = document.documentElement.style;
     root.setProperty("--fz", String(clampPositive(fontScale, 1, FONT_SCALE_MIN, FONT_SCALE_MAX)));
-    root.setProperty(
-      "--side-w",
-      `${clampPositive(sideWidth, SIZE.side.def, SIZE.side.min, SIZE.side.max)}px`,
-    );
+    root.setProperty("--side-w", `${clampSize(sideWidth, SIZE.side)}px`);
     root.setProperty(
       "--panel-w",
       `${clampPositive(panelWidth, SIZE.panel.def, SIZE.panel.min, PANEL_WIDTH_MAX)}px`,
     );
+    root.setProperty("--files-tree-w", `${clampSize(filesTreeWidth, SIZE.filesTree)}px`);
+    root.setProperty("--git-sidebar-w", `${clampSize(gitSidebarWidth, SIZE.gitSidebar)}px`);
     root.setProperty("--input-min", `${clampNonNeg(inputMin, 0, INPUT_MIN_MAX)}px`);
-  }, [fontScale, sideWidth, panelWidth, inputMin]);
+  }, [fontScale, sideWidth, panelWidth, filesTreeWidth, gitSidebarWidth, inputMin]);
 }

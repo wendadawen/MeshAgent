@@ -52,7 +52,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     expect(targetRow?.getAttribute("data-ignored")).toBe("true");
 
     // 开启「仅看 Git 改动」：隐藏干净与忽略项，自动展开含改动目录并渲染缩进引导线与角标。
-    fireEvent.click(screen.getByTitle("仅看 Git 改动"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "仅看 Git 改动" }));
     await waitFor(() => expect(screen.getByText("app.ts")).toBeTruthy());
     expect(screen.getByText("new.ts")).toBeTruthy();
     expect(screen.queryByText("README.md")).toBeNull();
@@ -65,7 +66,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     expect(appRow?.getAttribute("data-depth")).toBe("1");
 
     // 点击「折叠全部目录」立即收起已展开子树。
-    fireEvent.click(screen.getByTitle("折叠全部目录"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "折叠全部目录" }));
     expect(screen.queryByText("app.ts")).toBeNull();
   });
 
@@ -108,7 +110,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     expect(headerPath.textContent).toBe("src/lib.rs");
     expect(container.querySelector('[data-code-line="1"]')?.textContent).toContain("pub fn ok()");
 
-    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看 Diff" }));
     await waitFor(() => expect(container.textContent).toContain("+pub fn hi() {}"));
     expect(screen.getByText("已暂存变更")).toBeTruthy();
     expect(diffSpy).toHaveBeenCalledWith(session.id, "sub/src/lib.rs", {
@@ -119,7 +122,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     });
 
     // 切回源码正常还原。
-    fireEvent.click(screen.getByRole("button", { name: "源码" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "源码" }));
     await waitFor(() =>
       expect(container.querySelector('[data-code-line="1"]')?.textContent).toContain("pub fn ok()"),
     );
@@ -194,9 +198,11 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     await screen.findByText(".gitignore");
 
     // 切换隐藏点文件开关。
-    fireEvent.click(screen.getByTitle("隐藏点文件"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "隐藏点文件" }));
     expect(screen.queryByText(".gitignore")).toBeNull();
-    fireEvent.click(screen.getByTitle("显示隐藏文件"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "显示隐藏文件" }));
     expect(screen.getByText(".gitignore")).toBeTruthy();
 
     // 单击 crates 自动穿透展开单子目录链并合并为一行显示 crates / server / src。
@@ -258,7 +264,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
 
     listSpy.mockClear();
     gateRefresh = true;
-    fireEvent.click(screen.getByTitle("刷新目录"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新目录" }));
 
     await waitFor(() => expect(pending.length).toBe(4));
     expect(maxInFlight).toBeLessThanOrEqual(4);
@@ -374,26 +381,32 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     srcFile = "fresh.ts";
     goneDeleted = true;
     listSpy.mockClear();
-    fireEvent.click(screen.getByTitle("刷新目录"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新目录" }));
     await waitFor(() => expect(screen.queryByText("gone")).toBeNull());
     expect(useMesh.getState().toasts).toHaveLength(0);
 
     // 再次刷新不再请求已移除的 gone；重新展开 src 拿到新文件 fresh.ts。
     listSpy.mockClear();
-    fireEvent.click(screen.getByTitle("刷新目录"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新目录" }));
     await waitFor(() => expect(listSpy).toHaveBeenCalledWith(session.id, null));
     expect(listSpy.mock.calls.some(([, rel]) => rel === "gone")).toBe(false);
     fireEvent.click(screen.getByText("src"));
     await screen.findByText("fresh.ts");
     expect(screen.queryByText("old.ts")).toBeNull();
 
-    // 打开脏文件 a.rs 显示脏标与 Diff 按钮；变干净后刷新预览立即清除脏标与 Diff 按钮。
+    // 打开脏文件 a.rs 显示脏标并在更多菜单提供查看 Diff；变干净后刷新预览立即清除脏标与查看 Diff。
     fireEvent.click(screen.getByText("a.rs"));
-    await screen.findByRole("button", { name: "Diff" });
-    expect(document.querySelector('[class*="gitChip"]')?.textContent).toBe("M");
+    await waitFor(() =>
+      expect(document.querySelector('[class*="gitChip"]')?.textContent).toBe("M"),
+    );
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getByRole("menuitem", { name: "查看 Diff" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
 
     aDirty = false;
-    // 经由会话由忙转闲触发目录静默刷新更新 tree，再点预览「刷新」验证脏标与 Diff 按钮被清除。
+    // 经由会话由忙转闲触发目录静默刷新更新 tree，再点预览「刷新」验证脏标与查看 Diff 被清除。
     act(() => {
       useMesh.setState((state) => ({
         sessions: state.sessions.map((s) =>
@@ -411,8 +424,9 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     await waitFor(() => expect(listSpy).toHaveBeenCalled());
     fireEvent.click(screen.getByTitle("更多操作"));
     fireEvent.click(await screen.findByText("刷新"));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Diff" })).toBeNull());
-    expect(document.querySelector('[class*="gitChip"]')).toBeNull();
+    await waitFor(() => expect(document.querySelector('[class*="gitChip"]')).toBeNull());
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.queryByRole("menuitem", { name: "查看 Diff" })).toBeNull();
   });
 
   it("仅看改动超出 MAX_DIRTY_AUTO_FETCH 预算时，绝不对未拉取目录强标展开", async () => {
@@ -443,7 +457,8 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
 
     render(<FilesTab session={session} />);
     await screen.findByText("m0");
-    fireEvent.click(screen.getByTitle("仅看 Git 改动"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "仅看 Git 改动" }));
 
     await waitFor(() => expect(screen.getByText("m19.rs")).toBeTruthy());
     expect(fetched.size).toBe(20);

@@ -95,11 +95,6 @@
   font-weight: 600;
 }
 
-.outlineAnchor {
-  position: relative;
-  flex: none;
-}
-
 .outlinePop {
   width: 280px;
   max-width: calc(100vw - 24px);

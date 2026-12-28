@@ -75,11 +75,6 @@ export function useFilePreviewSearch(opts: {
     if (!active && fullscreen) setFullscreen(false);
   }, [active, fullscreen]);
 
-  const exitFullscreenForComposer = useCallback(() => {
-    skipFocusRestoreRef.current = true;
-    setFullscreen(false);
-  }, []);
-
   // 外部插入路径到输入框时同步退出全屏并摘除 data-fullscreen-overlay，避免焦点被遮罩吞掉。
   useLayoutEffect(() => {
     const prev = prevInsertTickRef.current;
@@ -286,7 +281,6 @@ export function useFilePreviewSearch(opts: {
   return {
     isFullscreen,
     setFullscreen,
-    exitFullscreenForComposer,
     searchOpen,
     searchQuery,
     setSearchQuery,

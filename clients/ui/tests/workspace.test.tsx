@@ -53,20 +53,25 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(queryByTitle("README.md:L1")).toBeNull();
     expect(queryByRole("button", { name: "1" })).toBeNull();
     const line1 = container.querySelector('[class*="lineNo"]');
-    expect(line1?.tagName).toBe("BUTTON");
+    expect(line1?.tagName).toBe("SPAN");
     expect(line1?.textContent).toBe("1");
     fireEvent.click(line1!);
     expect(useMesh.getState().composerInsert).toBeNull();
   });
 
-  it("GitTab 支持查看未提交改动 Diff 以及单次提交详情", async () => {
+  it("GitTab 支持查看未提交改动 Diff 并通过更多菜单打开文件（不展示引用按钮）", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { container, findByText, findByTitle } = render(<GitTab session={session} />);
+    const { container, findByText, findByTitle, getByRole, getByTitle, queryByRole } = render(
+      <GitTab session={session} />,
+    );
     await findByText("1 项未提交");
     fireEvent.click(await findByTitle("crates/server/src/lib.rs"));
     await waitFor(() => expect(container.textContent).toContain('+println!("updated");'));
-    fireEvent.click(await findByText("引用"));
-    expect(useMesh.getState().composerInsert?.text).toBe("@crates/server/src/lib.rs");
+    expect(queryByRole("button", { name: "引用" })).toBeNull();
+    expect(queryByRole("button", { name: "打开文件" })).toBeNull();
+    fireEvent.click(getByTitle("更多操作"));
+    fireEvent.click(getByRole("menuitem", { name: "打开文件" }));
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("crates/server/src/lib.rs");
   });
 
   it("TasksTab 展示会话进程树单行摘要，点击展开完整命令并可两步确认终止派生子进程", async () => {

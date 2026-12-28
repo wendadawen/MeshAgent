@@ -71,7 +71,7 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
   await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
   const session = useMesh.getState().sessions.find((item) => item.cwd)!;
   const source = 'export default function Canvas() { return "preview"; }';
-  const { findByRole, getByText, queryByRole, findByText, getByTitle } = render(
+  const { findByRole, getByRole, getByText, queryByRole, findByText, getByTitle } = render(
     <FilePreviewPane
       sessionId={session.id}
       file={{
@@ -108,10 +108,12 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
       expect.objectContaining({ type: "load", data: '{"metric":43}' }),
     ),
   );
-  fireEvent.click(getByText("源码"));
+  fireEvent.click(getByTitle("更多操作"));
+  fireEvent.click(getByRole("menuitem", { name: "源码" }));
   expect(queryByRole("switch")).toBeNull();
   expect(workers[0]?.terminate).toHaveBeenCalled();
-  expect(getByText("预览")).toBeTruthy();
+  fireEvent.click(getByTitle("更多操作"));
+  expect(getByRole("menuitem", { name: "预览" })).toBeTruthy();
 });
 
 it("保留图表、筛选、本地点击与安全链接，移除并忽略宿主动作回传", async () => {

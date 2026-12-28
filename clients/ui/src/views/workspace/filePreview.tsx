@@ -28,7 +28,6 @@ import { fileExt, fileName, parseDelimitedWithMeta } from "./filePreviewHelpers"
 import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
-import { FullscreenExitContext } from "./ReviewQuoteBar";
 import { useFilePreviewSearch } from "./useFilePreviewSearch";
 import { useMarkdownImages, usePreviewUrlState } from "./usePreviewAssets";
 import { VirtualCodeLines } from "./VirtualCodeLines";
@@ -399,7 +398,6 @@ export function FilePreviewPane(props: {
         onStepReview={props.onStepReview}
         onBack={props.onBack}
         onExitFullscreen={() => ctrl.setFullscreen(false)}
-        onExitFullscreenForComposer={ctrl.exitFullscreenForComposer}
         onEnterFullscreen={() => ctrl.setFullscreen(true)}
         onSelectDir={props.onSelectDir ? handleSelectDir : undefined}
         onSetViewMode={handleSetViewMode}
@@ -443,25 +441,23 @@ export function FilePreviewPane(props: {
       ) : null}
 
       {canDiff && viewMode === "diff" ? (
-        <FullscreenExitContext.Provider value={ctrl.exitFullscreenForComposer}>
-          <FileDiffView
-            sessionId={sessionId}
-            path={file.path}
-            gitPath={props.gitPath}
-            pathInRepo={Boolean(props.gitPath)}
-            preferStaged={Boolean(props.gitStaged)}
-            deleted={props.deleted}
-            gitBaseSha={props.gitBaseSha}
-            gitHeadSha={props.gitHeadSha}
-            fallbackDiff={props.fallbackDiff}
-            autoOpened={diffAutoOpened}
-            wordWrap={wordWrap}
-            layout={canSplitDiff ? diffLayout : "unified"}
-            onEmptyAutoFallback={handleEmptyDiffFallback}
-            onSwitchToSource={handleSwitchToSource}
-            refreshTick={refreshTick}
-          />
-        </FullscreenExitContext.Provider>
+        <FileDiffView
+          sessionId={sessionId}
+          path={file.path}
+          gitPath={props.gitPath}
+          pathInRepo={Boolean(props.gitPath)}
+          preferStaged={Boolean(props.gitStaged)}
+          deleted={props.deleted}
+          gitBaseSha={props.gitBaseSha}
+          gitHeadSha={props.gitHeadSha}
+          fallbackDiff={props.fallbackDiff}
+          autoOpened={diffAutoOpened}
+          wordWrap={wordWrap}
+          layout={canSplitDiff ? diffLayout : "unified"}
+          onEmptyAutoFallback={handleEmptyDiffFallback}
+          onSwitchToSource={handleSwitchToSource}
+          refreshTick={refreshTick}
+        />
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
           <PdfPreview base64={file.data_base64} active={active} />
@@ -556,24 +552,22 @@ export function FilePreviewPane(props: {
           </div>
         </>
       ) : (
-        <FullscreenExitContext.Provider value={ctrl.exitFullscreenForComposer}>
-          <VirtualCodeLines
-            sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
-            scopeKey={props.scopeKey}
-            wordWrap={wordWrap}
-            onSearchSymbol={props.onSearchSymbol}
-            filePath={file.path}
-            lines={lines}
-            sourceLength={displayedSource.length}
-            lang={lang}
-            targetLine={activeTargetLine}
-            endLine={endLine}
-            jumpTick={activeJumpTick}
-            matchedLineSet={ctrl.matchedLineSet}
-            activeSearchLine={ctrl.activeSearchLine}
-            searchJumpKey={ctrl.searchJumpKey}
-          />
-        </FullscreenExitContext.Provider>
+        <VirtualCodeLines
+          sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
+          scopeKey={props.scopeKey}
+          wordWrap={wordWrap}
+          onSearchSymbol={props.onSearchSymbol}
+          filePath={file.path}
+          lines={lines}
+          sourceLength={displayedSource.length}
+          lang={lang}
+          targetLine={activeTargetLine}
+          endLine={endLine}
+          jumpTick={activeJumpTick}
+          matchedLineSet={ctrl.matchedLineSet}
+          activeSearchLine={ctrl.activeSearchLine}
+          searchJumpKey={ctrl.searchJumpKey}
+        />
       )}
     </div>
   );

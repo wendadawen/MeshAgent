@@ -30,11 +30,6 @@ import {
   patchQuestionDraft,
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
-import {
-  addReviewAnnotation,
-  clearReviewAnnotationsForHub,
-  listReviewAnnotations,
-} from "../src/state/reviewAnnotations";
 import { dismissToast, useMesh } from "../src/state/store";
 import { fillComposer } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
@@ -47,8 +42,6 @@ beforeEach(() => {
   window.localStorage.clear();
   resetQuestionDraftsForTest();
   clearAllNotifyToasts();
-  clearReviewAnnotationsForHub("hub-a");
-  clearReviewAnnotationsForHub("hub-b");
   usePrefs.setState({ lastHubId: null, lastByHub: {} });
   resetMeshState();
 });
@@ -85,7 +78,7 @@ describe("R1-1B 持久化统一、删 Hub 清理与操作型 Toast", () => {
     expect(activeNotifyToastKeys()).toHaveLength(0);
   });
 
-  it("removeHub 彻底清理 questionDrafts、prefs.lastByHub/lastHubId 与 reviewAnnotations", async () => {
+  it("removeHub 彻底清理 questionDrafts 与 prefs.lastByHub/lastHubId", async () => {
     const hubs = [HUB_A, HUB_B];
     const t = createTestBridge({
       listHubs: async () => [...hubs],
@@ -118,32 +111,12 @@ describe("R1-1B 持久化统一、删 Hub 清理与操作型 Toast", () => {
       usePrefs.getState().setLastForHub("hub-b", { permission: "ask", dir: "/secret/path" });
       usePrefs.getState().set({ lastHubId: "hub-b" });
       patchQuestionDraft("hub-b", "s1", "q1", { singleDraft: "未提交回答" });
-      addReviewAnnotation({
-        hubId: "hub-a",
-        sessionId: "same",
-        path: "a.ts",
-        startLine: 1,
-        endLine: 1,
-        note: "A 批注",
-      });
-      addReviewAnnotation({
-        hubId: "hub-b",
-        sessionId: "same",
-        path: "b.ts",
-        startLine: 2,
-        endLine: 2,
-        note: "B 批注",
-      });
-      expect(listReviewAnnotations("same", "hub-a")).toHaveLength(1);
-      expect(listReviewAnnotations("same", "hub-b")).toHaveLength(1);
 
-      // 删除非当前 Hub B，其全部持久化切片与内存批注必须清空且不影响 Hub A
+      // 删除非当前 Hub B，其全部持久化切片必须清空且不影响 Hub A
       await removeHub("hub-b");
       expect(usePrefs.getState().lastByHub["hub-b"]).toBeUndefined();
       expect(usePrefs.getState().lastHubId).toBeNull();
       expect(getQuestionDraft("hub-b", "s1", "q1").singleDraft).toBe("");
-      expect(listReviewAnnotations("same", "hub-b")).toHaveLength(0);
-      expect(listReviewAnnotations("same", "hub-a")).toHaveLength(1);
 
       // fillComposer 同步落盘草稿
       fillComposer("s-fill", "建议填充文案");

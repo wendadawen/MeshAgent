@@ -178,16 +178,20 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
 
     render(<FilesTab session={session} active />);
 
-    // 1) 打开未展开深层目录文件（源码模式），后端下发的 git_status 使顶栏保留 Diff 按钮
+    // 1) 打开未展开深层目录文件（源码模式），后端下发的 git_status 使「更多操作」菜单保留「查看 Diff」
     openWorkspaceFile(session.id, "deep/mod.ts");
     await screen.findByTitle("deep/mod.ts");
-    expect(screen.getByRole("button", { name: "Diff" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Diff" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getByRole("menuitem", { name: "查看 Diff" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
 
-    // 2) 打开已删除文件（Diff 模式），不弹窗报错，直接显示「已删除」与删除 Diff
+    // 2) 打开已删除文件（Diff 模式），不弹窗报错，直接显示「已删除」与删除 Diff，且无「源码」菜单项
     openWorkspaceFile(session.id, "deep/deleted.ts", undefined, undefined, { initialDiff: true });
     await screen.findByText(diffLine("-gone();"));
     expect(screen.getByText("已删除")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "源码" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.queryByRole("menuitem", { name: "源码" })).toBeNull();
   });
 
   it("TurnChangesBar 发起多文件连续审阅，FilesTab 顶部支持 1/2 与 上一个/下一个 流畅翻阅", async () => {

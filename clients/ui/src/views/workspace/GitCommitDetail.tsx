@@ -4,11 +4,9 @@ import { memo, useCallback, useMemo } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { relAgo } from "../../lib/format";
-import { toast } from "../../state/store";
 import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
-import { copyText, insertToComposer, openWorkspaceFile } from "../../state/ui";
+import { copyText, openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { formatFileMention } from "../../lib/format";
 import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
 import { FilterInput } from "../../components/FilterInput";
 import type { GraphRow } from "./gitGraph";
@@ -393,19 +391,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
                     onClick={() => handleOpenFile(f.path)}
                   >
                     <Icon name="external" size={12} />
-                  </IconButton>
-                  <IconButton
-                    size="sm"
-                    title="引用文件路径"
-                    onClick={() => {
-                      const mention = formatFileMention(
-                        repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                      );
-                      insertToComposer(sessionId, mention);
-                      toast(`已插入引用 ${sanitizeBidiDisplay(mention)}`, "check");
-                    }}
-                  >
-                    <Icon name="inter" size={12} />
                   </IconButton>
                 </span>
               </div>

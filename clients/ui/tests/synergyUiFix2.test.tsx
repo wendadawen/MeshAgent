@@ -23,11 +23,6 @@ import {
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
 import { clearQueueHeld, getQueueSeq, isQueueHeld, setQueueHeld } from "../src/state/queueMeta";
-import {
-  addReviewAnnotation,
-  clearReviewAnnotationsForHub,
-  listReviewAnnotations,
-} from "../src/state/reviewAnnotations";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
@@ -41,8 +36,6 @@ beforeEach(() => {
   clearAllPendingSends();
   clearQueueHeld();
   resetQuestionDraftsForTest();
-  clearReviewAnnotationsForHub("hub-1");
-  clearReviewAnnotationsForHub("hub-2");
   loadingBuffers.clear();
   useMesh.setState({
     hubId: "hub-1",
@@ -79,8 +72,6 @@ afterEach(() => {
   clearAllPendingSends();
   clearQueueHeld();
   resetQuestionDraftsForTest();
-  clearReviewAnnotationsForHub("hub-1");
-  clearReviewAnnotationsForHub("hub-2");
 });
 
 describe("State 跨模块持久化与清理接线 (V50-163 / V50-164 / V50-431 / V50-1042)", () => {
@@ -100,7 +91,7 @@ describe("State 跨模块持久化与清理接线 (V50-163 / V50-164 / V50-431 /
     expect(hasPendingSends("s2")).toBe(true);
   });
 
-  it("runRestoreSessionList 裁剪已删除会话的 queueMeta / reviewAnnotations / questionDrafts / pendingSends", () => {
+  it("runRestoreSessionList 裁剪已删除会话的 queueMeta / questionDrafts / pendingSends", () => {
     const keep = makeSession({
       id: "keep-s",
       title: "keep",
@@ -118,22 +109,6 @@ describe("State 跨模块持久化与清理接线 (V50-163 / V50-164 / V50-431 /
     useMesh.setState({ sessions: [keep, drop] });
     setQueueHeld("keep-s", true, 5);
     setQueueHeld("drop-s", true, 8);
-    addReviewAnnotation({
-      sessionId: "keep-s",
-      hubId: "hub-1",
-      path: "a.ts",
-      startLine: 1,
-      endLine: 1,
-      note: "keep note",
-    });
-    addReviewAnnotation({
-      sessionId: "drop-s",
-      hubId: "hub-1",
-      path: "b.ts",
-      startLine: 1,
-      endLine: 1,
-      note: "drop note",
-    });
     patchQuestionDraft("hub-1", "drop-s", "q1", { singleDraft: "stale" });
     addPendingSend({ key: "pk1", sessionId: "drop-s", text: "pending", images: [], ts: 3 });
 
@@ -143,8 +118,6 @@ describe("State 跨模块持久化与清理接线 (V50-163 / V50-164 / V50-431 /
     expect(getQueueSeq("keep-s")).toBe(5);
     expect(isQueueHeld("drop-s")).toBe(false);
     expect(getQueueSeq("drop-s")).toBe(0);
-    expect(listReviewAnnotations("keep-s", "hub-1")).toHaveLength(1);
-    expect(listReviewAnnotations("drop-s", "hub-1")).toHaveLength(0);
     expect(getQuestionDraft("hub-1", "drop-s", "q1").singleDraft).toBe("");
     expect(hasPendingSends("drop-s")).toBe(false);
   });

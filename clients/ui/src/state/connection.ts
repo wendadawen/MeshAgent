@@ -56,7 +56,6 @@ import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearQueueHeld } from "./queueMeta";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
-import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import * as rpc from "./rpc";
 import { clearSessionMergeState, onSessionsDropped } from "./sessionIndex";
 import { ingest, loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
@@ -283,7 +282,6 @@ export function startConnection(b: ClientBridge): () => void {
     if (rpc.isGeneration(gen)) {
       rpc.resetWindowFullScreen();
       cancelAllCacheWrites();
-      clearReviewAnnotationsForHub(useMesh.getState().hubId);
       clearQueueHeld();
       hubListSeq += 1;
       rpc.nextGeneration();
@@ -435,7 +433,6 @@ export async function removeHub(hubId: string) {
   notifyNav.clearNotificationTarget(hubId);
   dismissNotifyToastsForHub(hubId);
   clearQuestionDraftsForHub(hubId);
-  clearReviewAnnotationsForHub(hubId);
   usePrefs.getState().clearHubPrefs(hubId);
   const cacheCleared = clearHubOfflineCache(hubId);
   alertBatch.clearHub(hubId);

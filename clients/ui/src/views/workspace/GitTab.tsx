@@ -6,8 +6,9 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
 import { relAgo } from "../../lib/format";
+import { SIZE, usePrefs } from "../../state/prefs";
 import type { Session } from "../../state/types";
-import { useNow } from "../hooks";
+import { useNow, useSplitPaneDrag } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
 import {
   CommitContinuationRail,
@@ -21,16 +22,29 @@ import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const SPLIT_GIT_MIN_WIDTH = 760;
+const DIFF_SAFE_MIN_WIDTH = 340;
 
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
   const now = useNow(active ? 60_000 : null);
   const git = useGitTabState(session, active);
+  const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const containerWidth = useElementWidth(rootRef);
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const splitGit = containerWidth >= SPLIT_GIT_MIN_WIDTH;
+
+  const onSidebarDrag = useSplitPaneDrag({
+    containerRef: rootRef,
+    cssVar: "--git-sidebar-w",
+    min: SIZE.gitSidebar.min,
+    max: SIZE.gitSidebar.max,
+    reserveRight: DIFF_SAFE_MIN_WIDTH,
+    disabled: !splitGit || !sidebarOpen,
+    getWidth: () => usePrefs.getState().gitSidebarWidth,
+    commitWidth: (gitSidebarWidth) => setPrefs({ gitSidebarWidth }),
+  });
 
   const expandedInGraph = useMemo(
     () => Boolean(git.expandedSha && git.rows.some((r) => r.commit.sha === git.expandedSha)),
@@ -140,7 +154,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             <div className={styles.headerTop}>
               <div className={styles.branchSelect}>
                 <SearchableSelect
-                  value={git.selectedBranch}
+                  value={git.activeBranchValue}
                   groups={git.branchGroups}
                   icon="branch"
                   sheetTitle="切换分支"
@@ -321,6 +335,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             )}
           </div>
         </div>
+
+        {splitGit && sidebarOpen ? (
+          <div
+            className={chrome.splitDrag}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整提交列表宽度"
+            onPointerDown={onSidebarDrag}
+          />
+        ) : null}
 
         <div hidden={!splitGit && !showingSub} className={styles.gitDiffArea}>
           {diffPane ??

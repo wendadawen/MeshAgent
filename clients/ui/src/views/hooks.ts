@@ -17,7 +17,12 @@ import { currentHubEpoch, isHubEpoch } from "../state/connection";
 import { reportError } from "../state/errors";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { useMesh } from "../state/store";
-export { useDragSize, type DragSizeOptions } from "./hooksDrag";
+export {
+  useDragSize,
+  useSplitPaneDrag,
+  type DragSizeOptions,
+  type SplitPaneDragOptions,
+} from "./hooksDrag";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));

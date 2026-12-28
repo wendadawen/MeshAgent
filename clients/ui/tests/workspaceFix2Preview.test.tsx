@@ -11,7 +11,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { dispatchBack } from "../src/state/back";
 import { usePrefs } from "../src/state/prefs";
-import { clearReviewAnnotations } from "../src/state/reviewAnnotations";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import {
   highlightDocumentLines,
@@ -25,7 +24,6 @@ import { resetMeshState, testFile } from "./fixtures/domain";
 
 beforeEach(() => {
   resetMeshState({ connection: testConnectedState("hub", "Hub") });
-  clearReviewAnnotations("s1");
   usePrefs.setState({ fontScale: 1 });
 });
 
@@ -126,9 +124,11 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
     fireEvent.change(input, { target: { value: "world" } });
 
     // 预览 -> 源码 -> 预览 均保留搜索
-    fireEvent.click(screen.getByRole("button", { name: "源码" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "源码" }));
     expect((screen.getByPlaceholderText("在文件内查找…") as HTMLInputElement).value).toBe("world");
-    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "预览" }));
     expect((screen.getByPlaceholderText("在文件内查找…") as HTMLInputElement).value).toBe("world");
 
     // 切换 file.path 重置搜索态
@@ -143,8 +143,11 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
     await waitFor(() => expect(screen.queryByPlaceholderText("在文件内查找…")).toBeNull());
 
     // 开启 JSON 格式化 -> 内容变非法 -> 修复为合法 JSON，保持原文态而不静默跳回格式化
-    fireEvent.click(screen.getByRole("button", { name: "格式化" }));
-    expect(screen.getByRole("button", { name: "原文" })).toBeTruthy();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "格式化" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getByRole("menuitem", { name: "原文" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
 
     rerender(
       <FilePreviewPane
@@ -154,10 +157,12 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
         onRefresh={() => {}}
       />,
     );
+    fireEvent.click(screen.getByTitle("更多操作"));
     await waitFor(() => {
-      const btn = screen.getByRole("button", { name: "格式化" }) as HTMLButtonElement;
+      const btn = screen.getByRole("menuitem", { name: "格式化" }) as HTMLButtonElement;
       expect(btn.disabled).toBe(true);
     });
+    fireEvent.keyDown(window, { key: "Escape" });
 
     rerender(
       <FilePreviewPane
@@ -167,7 +172,9 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
         onRefresh={() => {}}
       />,
     );
-    expect(screen.getByRole("button", { name: "格式化" })).toBeTruthy();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    const fmtRecovered = screen.getByRole("menuitem", { name: "格式化" }) as HTMLButtonElement;
+    expect(fmtRecovered.disabled).toBe(false);
   });
 
   it("V50-281/V50-672/V50-671: 更多菜单键盘导航、刷新归还焦点、打开菜单时阻断 Mod+F", async () => {
@@ -209,24 +216,8 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
     await waitFor(() => expect(document.activeElement).toBe(moreBtn));
   });
 
-  it("V50-438/S2-88: 同行数刷新清空选区、空文件禁用选择第 1 行、fontScale 变更重测行高", () => {
-    const empty = render(
-      <VirtualCodeLines
-        sessionId="s1"
-        filePath="empty.ts"
-        lines={[""]}
-        sourceLength={0}
-        lang="typescript"
-        endLine={0}
-        matchedLineSet={new Set()}
-        activeSearchLine={null}
-        searchJumpKey=""
-      />,
-    );
-    expect(empty.queryByRole("button", { name: /选择第 1 行/ })).toBeNull();
-    empty.unmount();
-
-    const { rerender, container } = render(
+  it("V50-438/S2-88: 行号保持纯只读展示且 fontScale 变更重测行高", () => {
+    const { container } = render(
       <VirtualCodeLines
         sessionId="s1"
         filePath="a.ts"
@@ -239,23 +230,7 @@ describe("workspace 文件预览、搜索与 PDF 导航修复回归 (fix2)", () 
         searchJumpKey=""
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "选择第 1 行" }));
-    expect(container.querySelector('[data-selected="true"]')).toBeTruthy();
-
-    // 同行数内容变更 -> 选区清空
-    rerender(
-      <VirtualCodeLines
-        sessionId="s1"
-        filePath="a.ts"
-        lines={["c", "d"]}
-        sourceLength={3}
-        lang="typescript"
-        endLine={0}
-        matchedLineSet={new Set()}
-        activeSearchLine={null}
-        searchJumpKey=""
-      />,
-    );
+    expect(screen.queryByRole("button", { name: /选择第 1 行/ })).toBeNull();
     expect(container.querySelector('[data-selected="true"]')).toBeNull();
 
     // fontScale 变化时应重新测量行高

@@ -5,11 +5,15 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { Icon } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
 import {
   MenuItem,
+  Popover,
   clampToViewport,
   getViewportRect,
   registerEscapeHandler,
@@ -17,7 +21,12 @@ import {
   useViewportReposition,
 } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
+import { isOnThisMachine } from "../../state/localHub";
+import { useMesh } from "../../state/store";
 import type { FileEntry } from "../../state/types";
+import { useDismiss } from "../hooks";
+import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 export interface FileContextMenuState {
@@ -165,5 +174,100 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       ) : null}
     </div>,
     document.body,
+  );
+});
+
+/** 目录树顶栏单入口 `···` 菜单：收纳改动筛选、隐藏文件、折叠全部、打开编辑器与刷新，避免多图标挤占顶栏。 */
+export const FileTreeMoreMenu = memo(function FileTreeMoreMenu(props: {
+  sessionId: string;
+  hasCwd: boolean;
+  active: boolean;
+  dirtyOnly: boolean;
+  showHidden: boolean;
+  canCollapse: boolean;
+  onToggleDirtyOnly: () => void;
+  onToggleShowHidden: () => void;
+  onCollapseAll: () => void;
+  onRefresh: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(anchorRef, open, close);
+
+  useEffect(() => {
+    if (!props.active) setOpen(false);
+  }, [props.active]);
+
+  const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
+  const canOpenEditor = Boolean(props.hasCwd && canOpenWorkspaceEditor() && isOnThisMachine(hub));
+
+  return (
+    <div className={styles.moreAnchor} ref={anchorRef}>
+      <IconButton
+        size="row"
+        title="目录操作"
+        aria-label="目录操作"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        active={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Icon name="more" size={14} />
+        {props.dirtyOnly ? <span className={styles.treeMoreDot} aria-hidden="true" /> : null}
+      </IconButton>
+      {open ? (
+        <Popover placement="below-end" mobileSheet sheetTitle="目录操作" onDismiss={close}>
+          <div role="menu" aria-label="目录操作">
+            {props.hasCwd ? (
+              <MenuItem
+                icon="branch"
+                label={props.dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
+                onClick={() => {
+                  close();
+                  props.onToggleDirtyOnly();
+                }}
+              />
+            ) : null}
+            <MenuItem
+              icon={props.showHidden ? "eyeOff" : "eye"}
+              label={props.showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              onClick={() => {
+                close();
+                props.onToggleShowHidden();
+              }}
+            />
+            {props.canCollapse ? (
+              <MenuItem
+                icon="collapseAll"
+                label="折叠全部目录"
+                onClick={() => {
+                  close();
+                  props.onCollapseAll();
+                }}
+              />
+            ) : null}
+            {canOpenEditor ? (
+              <MenuItem
+                icon="compose"
+                label="在 VS Code 中打开"
+                onClick={() => {
+                  close();
+                  void openWorkspaceEditor(props.sessionId);
+                }}
+              />
+            ) : null}
+            <MenuItem
+              icon="refresh"
+              label="刷新目录"
+              onClick={() => {
+                close();
+                props.onRefresh();
+              }}
+            />
+          </div>
+        </Popover>
+      ) : null}
+    </div>
   );
 });

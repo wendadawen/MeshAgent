@@ -72,8 +72,9 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     });
 
     const { rerender } = render(<GitTab session={s1} />);
-    // 首次加载自动展开，直接可见未提交文件
+    // 首次加载默认查询项目当前检出分支（HEAD）并自动展开未提交文件
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
+    expect(graphSpy).toHaveBeenCalledWith("s1", 80, "HEAD", null);
 
     // 用户手动点击未提交徽章收起
     fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
@@ -84,8 +85,9 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
     expect(screen.queryByTitle("src/auto.ts")).toBeNull();
 
-    // 切分支时重置用户折叠状态，重新加载到未提交改动后默认展开
-    fireEvent.click(screen.getByRole("button", { name: /全部分支/ }));
+    // 默认显示当前分支「* main」，下拉里仍保留「全部分支」；切分支时重置折叠状态并默认展开未提交改动
+    fireEvent.click(screen.getByRole("button", { name: /\* main/ }));
+    expect(await screen.findByRole("option", { name: "全部分支" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
 
@@ -132,9 +134,14 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     expect(prevBtn.disabled).toBe(true);
     expect(nextBtn.disabled).toBe(false);
 
-    // 接入新 DiffLines 引擎的自动换行切换直接写入 prefs
-    const wrapBtn = screen.getByRole("button", { name: "自动换行" });
-    fireEvent.click(wrapBtn);
+    // 顶栏极简：不再外露自动换行/打开文件/引用/批注，自动换行通过「更多操作」菜单写入 prefs
+    expect(screen.queryByRole("button", { name: "自动换行" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开文件" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "引用" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "直接引用" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加批注" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "自动换行" }));
     expect(usePrefs.getState().codeWrap).toBe(true);
 
     // 下一个 -> 第 2 个（暂存文件）
@@ -256,6 +263,14 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
       );
       expect(screen.getByTitle("src/b.ts")).toBeTruthy();
       expect(screen.queryByTitle("返回")).toBeNull();
+
+      // 拖拽左侧提交图谱与右侧 Diff 之间的分隔线可实时调整并持久化宽度
+      const sep = screen.getByRole("separator", { name: "调整提交列表宽度" });
+      usePrefs.getState().set({ gitSidebarWidth: 300 });
+      fireEvent.pointerDown(sep, { clientX: 300, pointerId: 2 });
+      fireEvent.pointerMove(document, { clientX: 390, pointerId: 2 });
+      fireEvent.pointerUp(document, { clientX: 390, pointerId: 2 });
+      expect(usePrefs.getState().gitSidebarWidth).toBe(390);
 
       // 直接点击左侧第二个文件原地切换 Diff，且可收起/展开左侧提交列表
       fireEvent.click(screen.getByTitle("src/b.ts"));

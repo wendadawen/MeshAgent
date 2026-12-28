@@ -157,8 +157,10 @@ describe("路径面包屑拆分与点击跳转目录", () => {
     await waitFor(() => expect(view.getByText("index.ts")).toBeTruthy());
 
     // 先关闭隐藏文件并开启仅看改动。
-    fireEvent.click(view.getByTitle("隐藏点文件"));
-    fireEvent.click(view.getByTitle("仅看 Git 改动"));
+    fireEvent.click(view.getByTitle("目录操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "隐藏点文件" }));
+    fireEvent.click(view.getByTitle("目录操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "仅看 Git 改动" }));
     expect(view.queryByText(".github")).toBeNull();
 
     openWorkspaceFile(baseSession.id, ".github/workflows/ci.yml");

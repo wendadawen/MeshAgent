@@ -536,7 +536,7 @@ describe("核心交互与工作区能力回归", () => {
     expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
   });
 
-  it("有改动的 Markdown 文件在 Diff 视图下显示「预览」与「源码」，不出现重复的「预览」按钮", async () => {
+  it("有改动的 Markdown 文件在 Diff 视图下于更多菜单显示「预览」与「源码」，不出现重复项或外露按钮", async () => {
     const md = testFile("README.md", "# 标题\n");
     render(
       <FilePreviewPane
@@ -549,8 +549,11 @@ describe("核心交互与工作区能力回归", () => {
         onRefresh={() => undefined}
       />,
     );
-    expect(screen.getAllByRole("button", { name: "预览" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "源码" })).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: "Diff" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "预览" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "源码" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getAllByRole("menuitem", { name: "预览" })).toHaveLength(1);
+    expect(screen.getAllByRole("menuitem", { name: "源码" })).toHaveLength(1);
+    expect(screen.queryByRole("menuitem", { name: "查看 Diff" })).toBeNull();
   });
 });

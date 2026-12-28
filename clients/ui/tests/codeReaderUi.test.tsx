@@ -68,14 +68,16 @@ describe("源码阅读器全面升级 UI 回归", () => {
       <FilePreviewPane sessionId="s1" file={file} onBack={() => {}} onRefresh={() => {}} />,
     );
 
-    const wrapBtn = view.getByRole("button", { name: "自动换行" });
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(view.queryByRole("button", { name: "自动换行" })).toBeNull();
     expect(view.container.querySelector('[data-word-wrap="true"]')).toBeNull();
 
-    // 开启自动换行：持久化 codeWrap = true，首屏分批仅渲染前 600 行并提供「继续加载更多行」
-    fireEvent.click(wrapBtn);
+    // 通过「更多操作」开启自动换行：持久化 codeWrap = true，首屏分批仅渲染前 600 行并提供「继续加载更多行」
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "自动换行" }));
     expect(usePrefs.getState().codeWrap).toBe(true);
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(view.getByTitle("更多操作"));
+    expect(view.getByRole("menuitem", { name: "关闭自动换行" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(view.container.querySelector('[data-word-wrap="true"]')).not.toBeNull();
     expect(view.container.querySelector('[data-code-line="600"]')).not.toBeNull();
     expect(view.container.querySelector('[data-code-line="601"]')).toBeNull();
@@ -205,7 +207,8 @@ describe("源码阅读器全面升级 UI 回归", () => {
       />,
     );
 
-    fireEvent.click(view.getByRole("button", { name: "符号大纲" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "符号大纲" }));
     const filterInput = await screen.findByLabelText("筛选符号");
     expect(screen.getByRole("option", { name: /BetaService/ })).toBeTruthy();
     expect(screen.getByText("cls")).toBeTruthy();
@@ -332,11 +335,13 @@ describe("源码阅读器全面升级 UI 回归", () => {
         />,
       );
 
-      const wrapBtn = await view.findByRole("button", { name: "自动换行" });
-      const layoutBtn = view.getByRole("button", { name: "单栏视图" });
-      expect(layoutBtn.getAttribute("aria-pressed")).toBe("true");
-      fireEvent.click(wrapBtn);
-      fireEvent.click(layoutBtn);
+      expect(view.queryByRole("button", { name: "自动换行" })).toBeNull();
+      expect(view.queryByRole("button", { name: "单栏视图" })).toBeNull();
+
+      fireEvent.click(await view.findByTitle("更多操作"));
+      fireEvent.click(view.getByRole("menuitem", { name: "自动换行" }));
+      fireEvent.click(view.getByTitle("更多操作"));
+      fireEvent.click(view.getByRole("menuitem", { name: "单栏视图" }));
       expect(usePrefs.getState().codeWrap).toBe(true);
       expect(usePrefs.getState().diffLayout).toBe("unified");
     } finally {

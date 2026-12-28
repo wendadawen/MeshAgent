@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import { clearReviewAnnotations } from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
 import type { GitCommitDetail, GitStatusFile } from "../src/state/types";
 import * as uiState from "../src/state/ui";
@@ -79,7 +78,6 @@ function testSession() {
 
 beforeEach(() => {
   resetMeshState({ connection: testConnectedState("hub", "Hub") });
-  clearReviewAnnotations("s1");
 });
 
 afterEach(() => {
@@ -263,7 +261,7 @@ describe("workspace Git 修复回归 (fix2)", () => {
     await screen.findByText("feat: first");
 
     // 切分支触发失败后，旧分支提交不得残留
-    const branchBtn = screen.getByTitle("全部分支");
+    const branchBtn = screen.getByTitle("* main");
     fireEvent.click(branchBtn);
     fireEvent.click(await screen.findByRole("option", { name: "feat" }));
     await waitFor(() => {
@@ -271,12 +269,12 @@ describe("workspace Git 修复回归 (fix2)", () => {
     });
     expect(loadSpy).toHaveBeenCalledWith("s1", 80, "feat", null);
 
-    // 返回空分支列表时，下一次刷新应回退到 branch=null
+    // 返回空分支列表时，下一次刷新应回退到当前默认分支 HEAD
     loadSpy.mockResolvedValueOnce(makeGraph({ branches: [] }));
     loadSpy.mockResolvedValueOnce(makeGraph({ branches: [] }));
     fireEvent.click(screen.getByTitle("刷新"));
     await waitFor(() => {
-      expect(loadSpy).toHaveBeenLastCalledWith("s1", 80, null, null);
+      expect(loadSpy).toHaveBeenLastCalledWith("s1", 80, "HEAD", null);
     });
   });
 
@@ -300,21 +298,21 @@ describe("workspace Git 修复回归 (fix2)", () => {
     render(<GitTab session={testSession()} />);
     await screen.findByText("commit 0");
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
-    await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, null, null));
+    await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", null));
 
     const searchInput = screen.getByPlaceholderText("搜索提交或 SHA");
     fireEvent.change(searchInput, { target: { value: "needle" } });
-    await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, null, "needle"));
+    await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", "needle"));
 
     // 再点刷新，确认 limit 仍为 140（未被失败的搜索错误回滚为 80）
     loadSpy.mockResolvedValueOnce(makeGraph({ commits: commits80 }));
     fireEvent.click(screen.getByTitle("刷新"));
-    await waitFor(() => expect(loadSpy).toHaveBeenLastCalledWith("s1", 140, null, "needle"));
+    await waitFor(() => expect(loadSpy).toHaveBeenLastCalledWith("s1", 140, "HEAD", "needle"));
   });
 
-  it("V50-914: GitDirtyDiffPane 在 repoPrefix 或 sessionId 变更时清空行选区", () => {
+  it("V50-914: GitDirtyDiffPane 保持极简只读（无选行/引用按钮），打开文件与复制路径收敛在更多菜单", () => {
     const diff = ["--- a/src/a.ts", "+++ b/src/a.ts", "@@ -1,1 +1,2 @@", " a", "+b"].join("\n");
-    const { rerender } = render(
+    render(
       <GitDirtyDiffPane
         sessionId="s1"
         title="src/a.ts"
@@ -325,21 +323,12 @@ describe("workspace Git 修复回归 (fix2)", () => {
         onClose={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /选择第 2 行/ }));
-    expect(document.querySelector('[data-selected="true"]')).toBeTruthy();
-
-    rerender(
-      <GitDirtyDiffPane
-        sessionId="s1"
-        title="src/a.ts"
-        path="src/a.ts"
-        repoPrefix="other"
-        diff={diff}
-        truncated={false}
-        onClose={() => {}}
-      />,
-    );
-    expect(document.querySelector('[data-selected="true"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /选择第 2 行/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开文件" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "引用" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getByRole("menuitem", { name: "打开文件" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "复制路径" })).toBeTruthy();
   });
 
   it("S2-88/V50-208/V50-564: Git 与 workspaceChrome CSS 文本状态色统一使用 -fg 令牌且触控热区达标", () => {

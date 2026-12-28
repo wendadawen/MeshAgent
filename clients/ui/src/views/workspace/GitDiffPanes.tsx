@@ -1,19 +1,16 @@
-// Git 单文件提交差异视图与未提交差异视图（从 GitCommitDetail.tsx 拆出保持单文件精简）。
+// Git 单文件提交差异视图与未提交差异视图：极简单行顶栏，次级操作统一收敛进 `···` 菜单。
 
-import { memo, useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useRef, useState, type RefObject } from "react";
 import { useElementWidth } from "../../components/asyncHooks";
-import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
+import { DiffLines } from "../../components/DiffLines";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
-import { formatFileMention } from "../../lib/format";
+import { MenuItem, Popover } from "../../components/overlays";
 import { resolveCodeWrap, usePrefs } from "../../state/prefs";
-import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
-import { toast } from "../../state/store";
-import { copyText, insertToComposer, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
-import { useNarrow } from "../hooks";
+import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
+import { useDismiss, useNarrow } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
-import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import styles from "./GitCommitDetail.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -78,49 +75,80 @@ function DiffFileStepper(props: {
   );
 }
 
-function useGitDiffSelection(sessionId: string, repoPrefix: string | undefined, resetKey: string) {
-  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
-    null,
+function GitDiffMoreMenu(props: {
+  wordWrap: boolean;
+  layout: "unified" | "split";
+  canSplit: boolean;
+  filePath?: string | null;
+  onToggleWrap: () => void;
+  onToggleLayout: () => void;
+  onOpenFile?: () => void;
+  onCopyPath?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(anchorRef, open, close);
+
+  return (
+    <div className={styles.moreAnchor} ref={anchorRef}>
+      <IconButton
+        size="row"
+        title="更多操作"
+        aria-label="更多操作"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        active={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Icon name="more" size={14} />
+      </IconButton>
+      {open ? (
+        <Popover placement="below-end" mobileSheet sheetTitle="差异操作" onDismiss={close}>
+          <div role="menu" aria-label="差异操作">
+            <MenuItem
+              icon="wrap"
+              label={props.wordWrap ? "关闭自动换行" : "自动换行"}
+              onClick={() => {
+                close();
+                props.onToggleWrap();
+              }}
+            />
+            {props.canSplit ? (
+              <MenuItem
+                icon="split"
+                label={props.layout === "split" ? "单栏视图" : "左右对照"}
+                onClick={() => {
+                  close();
+                  props.onToggleLayout();
+                }}
+              />
+            ) : null}
+            {props.filePath && props.onOpenFile ? (
+              <MenuItem
+                icon="external"
+                label="打开文件"
+                onClick={() => {
+                  close();
+                  props.onOpenFile?.();
+                }}
+              />
+            ) : null}
+            {props.filePath && props.onCopyPath ? (
+              <MenuItem
+                icon="copy"
+                label="复制路径"
+                onClick={() => {
+                  close();
+                  props.onCopyPath?.();
+                }}
+              />
+            ) : null}
+          </div>
+        </Popover>
+      ) : null}
+    </div>
   );
-
-  useEffect(() => {
-    setSelection(null);
-  }, [sessionId, repoPrefix, resetKey]);
-
-  const handleLineClick = useCallback(
-    (info: DiffLineClickInfo) => {
-      const wsPath = repoPathToWorkspacePath(info.filePath, repoPrefix);
-      setSelection((prev) => {
-        // 多文件 Diff 跨文件 Shift+点击不合并选区，重置为目标文件当前行。
-        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
-        const next = nextLineSelection(
-          sameFile ? (prev?.range ?? null) : null,
-          wsPath,
-          info.line,
-          sameFile && info.shiftKey,
-        );
-        return next ? { range: next, rawPath: info.filePath } : null;
-      });
-    },
-    [repoPrefix],
-  );
-
-  const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
-    [sessionId, repoPrefix],
-  );
-
-  const handleQuoteFile = useCallback(
-    (targetPath: string) => {
-      const mention = formatFileMention(repoPathToWorkspacePath(targetPath, repoPrefix));
-      insertToComposer(sessionId, mention);
-      toast(`已插入引用 ${mention}`, "check");
-    },
-    [sessionId, repoPrefix],
-  );
-
-  return { selection, setSelection, handleLineClick, handleOpenFile, handleQuoteFile };
 }
 
 export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
@@ -155,8 +183,11 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   } = props;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const diffView = useGitDiffViewPrefs(bodyRef);
-  const { selection, setSelection, handleLineClick, handleOpenFile, handleQuoteFile } =
-    useGitDiffSelection(sessionId, repoPrefix, `${path ?? ""}\0${diff}`);
+  const handleOpenFile = useCallback(
+    (targetPath: string) =>
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    [sessionId, repoPrefix],
+  );
   const showStepper =
     onStepFile !== undefined &&
     fileIndex !== undefined &&
@@ -195,46 +226,21 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         {showStepper ? (
           <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
         ) : null}
-        <IconButton
-          size="row"
-          title={diffView.wordWrap ? "关闭自动换行" : "自动换行"}
-          aria-label="自动换行"
-          aria-pressed={diffView.wordWrap}
-          active={diffView.wordWrap}
-          onClick={diffView.onToggleWrap}
-        >
-          <Icon name="wrap" size={14} />
-        </IconButton>
-        {diffView.canSplit ? (
-          <IconButton
-            size="row"
-            title={diffView.layout === "split" ? "单栏视图" : "左右对照"}
-            aria-label={diffView.layout === "split" ? "单栏视图" : "左右对照"}
-            aria-pressed={diffView.layout === "split"}
-            active={diffView.layout === "split"}
-            onClick={diffView.onToggleLayout}
-          >
-            <Icon name="split" size={14} />
-          </IconButton>
-        ) : null}
-        {path ? (
-          <>
-            <Button size="xs" onClick={() => handleOpenFile(path)}>
-              打开文件
-            </Button>
-            <Button size="xs" onClick={() => handleQuoteFile(path)}>
-              引用
-            </Button>
-          </>
-        ) : null}
-      </div>
-      {selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection.range}
-          onClear={() => setSelection(null)}
+        <GitDiffMoreMenu
+          wordWrap={diffView.wordWrap}
+          layout={diffView.layout}
+          canSplit={diffView.canSplit}
+          filePath={path}
+          onToggleWrap={diffView.onToggleWrap}
+          onToggleLayout={diffView.onToggleLayout}
+          onOpenFile={path ? () => handleOpenFile(path) : undefined}
+          onCopyPath={
+            path
+              ? () => copyText(repoPathToWorkspacePath(path, repoPrefix), "已复制相对路径")
+              : undefined
+          }
         />
-      ) : null}
+      </div>
       <div ref={bodyRef} className={styles.detailBody}>
         {truncated ? (
           <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>前 256 KB</div>
@@ -245,31 +251,19 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             variant="pane"
             filePath={path ?? ""}
             collapsibleFiles={path === null}
-            selectable
-            selectedRange={
-              selection
-                ? {
-                    filePath: selection.rawPath,
-                    startLine: selection.range.startLine,
-                    endLine: selection.range.endLine,
-                  }
-                : null
-            }
             wordWrap={diffView.wordWrap}
             layout={diffView.layout}
-            onLineClick={handleLineClick}
             onOpenFile={handleOpenFile}
           />
         ) : (
           <div className={chrome.paneEmpty}>无文本差异</div>
         )}
       </div>
-      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });
 
-/** 单个提交文件的差异详情页：按需加载单文件 Diff，支持选行批注、跳转原文件与返回已展开的提交列表。 */
+/** 单个提交文件的差异详情页：按需加载单文件 Diff，极简顶栏与 `···` 收敛菜单。 */
 export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   sessionId: string;
   sha: string;
@@ -306,8 +300,11 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   } = props;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const diffView = useGitDiffViewPrefs(bodyRef);
-  const { selection, setSelection, handleLineClick, handleOpenFile, handleQuoteFile } =
-    useGitDiffSelection(sessionId, repoPrefix, `${sha}\0${filePath}\0${diff ?? ""}`);
+  const handleOpenFile = useCallback(
+    (targetPath: string) =>
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    [sessionId, repoPrefix],
+  );
   const showStepper =
     onStepFile !== undefined &&
     fileIndex !== undefined &&
@@ -349,42 +346,19 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         {showStepper ? (
           <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
         ) : null}
-        <IconButton
-          size="row"
-          title={diffView.wordWrap ? "关闭自动换行" : "自动换行"}
-          aria-label="自动换行"
-          aria-pressed={diffView.wordWrap}
-          active={diffView.wordWrap}
-          onClick={diffView.onToggleWrap}
-        >
-          <Icon name="wrap" size={14} />
-        </IconButton>
-        {diffView.canSplit ? (
-          <IconButton
-            size="row"
-            title={diffView.layout === "split" ? "单栏视图" : "左右对照"}
-            aria-label={diffView.layout === "split" ? "单栏视图" : "左右对照"}
-            aria-pressed={diffView.layout === "split"}
-            active={diffView.layout === "split"}
-            onClick={diffView.onToggleLayout}
-          >
-            <Icon name="split" size={14} />
-          </IconButton>
-        ) : null}
-        <Button size="xs" onClick={() => handleOpenFile(filePath)}>
-          打开文件
-        </Button>
-        <Button size="xs" onClick={() => handleQuoteFile(filePath)}>
-          引用
-        </Button>
-      </div>
-      {selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection.range}
-          onClear={() => setSelection(null)}
+        <GitDiffMoreMenu
+          wordWrap={diffView.wordWrap}
+          layout={diffView.layout}
+          canSplit={diffView.canSplit}
+          filePath={filePath}
+          onToggleWrap={diffView.onToggleWrap}
+          onToggleLayout={diffView.onToggleLayout}
+          onOpenFile={() => handleOpenFile(filePath)}
+          onCopyPath={() =>
+            copyText(repoPathToWorkspacePath(filePath, repoPrefix), "已复制相对路径")
+          }
         />
-      ) : null}
+      </div>
       <div ref={bodyRef} className={styles.detailBody}>
         {truncated ? (
           <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>
@@ -410,26 +384,14 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
             variant="pane"
             filePath={filePath}
             collapsibleFiles={false}
-            selectable
-            selectedRange={
-              selection
-                ? {
-                    filePath: selection.rawPath,
-                    startLine: selection.range.startLine,
-                    endLine: selection.range.endLine,
-                  }
-                : null
-            }
             wordWrap={diffView.wordWrap}
             layout={diffView.layout}
-            onLineClick={handleLineClick}
             onOpenFile={handleOpenFile}
           />
         ) : (
           <div className={chrome.paneEmpty}>无文本差异</div>
         )}
       </div>
-      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });

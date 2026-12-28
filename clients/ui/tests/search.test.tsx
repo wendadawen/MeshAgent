@@ -81,12 +81,12 @@ describe("搜索与筛选能力", () => {
     expect(onChange).toHaveBeenCalledWith("backup/release-prep-v1");
   });
 
-  it("GitTab 支持按关键词搜索并切换分支视图", async () => {
+  it("GitTab 默认定位当前项目分支，支持按关键词搜索并切换分支视图", async () => {
     const session = useMesh.getState().sessions[0]!;
     const { findByTitle, getByPlaceholderText, findByText, queryByText } = render(
       <GitTab session={session} />,
     );
-    const trigger = await findByTitle("全部分支");
+    const trigger = await findByTitle("* main");
     fireEvent.click(trigger);
     const input = getByPlaceholderText("搜索分支…");
     fireEvent.change(input, { target: { value: "origin" } });

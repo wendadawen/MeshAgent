@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  closeAllCodeTabs,
   closeCodeTab,
-  closeOtherCodeTabs,
   getFileScroll,
   makeCodeReaderScopeKey,
   MAX_OPEN_TABS,
@@ -75,7 +73,7 @@ describe("codeReader store", () => {
     expect(paths).not.toContain("f1.ts");
   });
 
-  it("selects adjacent tab when closing active tab, and supports closeOther / closeAll", () => {
+  it("selects adjacent tab when closing active tab and retains scroll memory", () => {
     const k = makeCodeReaderScopeKey("h1", "s1");
     openCodeTab(k, { path: "a.ts", title: "a.ts", lastOpenedAt: 1 });
     openCodeTab(k, { path: "b.ts", title: "b.ts", lastOpenedAt: 2 });
@@ -87,17 +85,11 @@ describe("codeReader store", () => {
     closeCodeTab(k, "c.ts");
     expect(useCodeReader.getState().scopes[k]?.activePath).toBe("a.ts");
 
-    openCodeTab(k, { path: "d.ts", title: "d.ts", lastOpenedAt: 4 });
-    openCodeTab(k, { path: "e.ts", title: "e.ts", lastOpenedAt: 5 });
-    closeOtherCodeTabs(k, "d.ts");
-    expect(useCodeReader.getState().scopes[k]?.tabs.map((t) => t.path)).toEqual(["d.ts"]);
-    expect(useCodeReader.getState().scopes[k]?.activePath).toBe("d.ts");
-
-    saveFileScroll(k, "d.ts", 256);
-    closeAllCodeTabs(k);
+    saveFileScroll(k, "a.ts", 256);
+    closeCodeTab(k, "a.ts");
     expect(useCodeReader.getState().scopes[k]?.tabs).toEqual([]);
     expect(useCodeReader.getState().scopes[k]?.activePath).toBeNull();
-    expect(getFileScroll(k, "d.ts")).toBe(256);
+    expect(getFileScroll(k, "a.ts")).toBe(256);
   });
 
   it("ignores activating unopened tab and supports clearing activePath with null", () => {

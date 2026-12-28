@@ -1,17 +1,15 @@
-// 单文件预览内嵌 Git Diff 视图：支持智能切换工作区/已暂存/全部(HEAD)、已提交回合精确回看、一键跳 Git 提交详情与选行批注。
+// 单文件预览内嵌 Git Diff 视图：支持智能切换工作区/已暂存/全部(HEAD)、已提交回合精确回看与一键跳 Git 提交详情。
 
 import { memo, useCallback, useEffect, useState } from "react";
-import { DiffLines, type DiffLineClickInfo } from "../../components/DiffLines";
+import { DiffLines } from "../../components/DiffLines";
 import { Button } from "../../components/controls";
 import { errorText, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
-import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { useMesh } from "../../state/store";
 import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/types";
 import { openWorkspaceCommit } from "../../state/ui";
 import { loadGitDiff } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
-import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -104,9 +102,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     [scopeKey],
   );
   const [retryTick, setRetryTick] = useState(0);
-  const [selection, setSelection] = useState<{ range: LineSelection; rawPath: string } | null>(
-    null,
-  );
   const [state, setState] = useState<DiffState>({
     loaded: false,
     loading: true,
@@ -119,19 +114,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     error: null,
   });
   const guard = useHubSlotGuard<"diff">(hubId);
-
-  useEffect(() => {
-    setSelection(null);
-  }, [
-    sessionId,
-    workspacePath,
-    gitQueryPath,
-    gitBaseSha,
-    gitHeadSha,
-    scopeMode,
-    refreshTick,
-    retryTick,
-  ]);
 
   useEffect(() => {
     const valid = guard.begin("diff");
@@ -256,25 +238,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     retryTick,
   ]);
 
-  const handleLineClick = useCallback(
-    (info: DiffLineClickInfo) => {
-      const targetPath =
-        info.filePath && info.filePath !== gitQueryPath ? info.filePath : workspacePath;
-      setSelection((prev) => {
-        // 跨文件 Shift+点击不合并选区，直接以新文件当前行作为新起点。
-        const sameFile = Boolean(prev && prev.rawPath === info.filePath);
-        const next = nextLineSelection(
-          sameFile ? (prev?.range ?? null) : null,
-          targetPath,
-          info.line,
-          sameFile && info.shiftKey,
-        );
-        return next ? { range: next, rawPath: info.filePath || targetPath } : null;
-      });
-    },
-    [gitQueryPath, workspacePath],
-  );
-
   if (state.loading && (!state.loaded || !state.diff.trim())) {
     return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
   }
@@ -351,13 +314,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
           </div>
         </div>
       ) : null}
-      {selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection.range}
-          onClear={() => setSelection(null)}
-        />
-      ) : null}
       {state.error ? (
         <div className={chrome.paneEmpty}>
           <div>加载 Diff 失败：{state.error}</div>
@@ -396,20 +352,8 @@ export const FileDiffView = memo(function FileDiffView(props: {
           collapsibleFiles={false}
           wordWrap={wordWrap}
           layout={layout}
-          selectable={!state.loading}
-          selectedRange={
-            selection
-              ? {
-                  filePath: selection.rawPath,
-                  startLine: selection.range.startLine,
-                  endLine: selection.range.endLine,
-                }
-              : null
-          }
-          onLineClick={handleLineClick}
         />
       )}
-      <ReviewBatchDock sessionId={sessionId} />
     </div>
   );
 });

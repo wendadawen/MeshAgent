@@ -14,12 +14,6 @@ import {
 } from "../src/views/workspace/HtmlDoubleBuffer";
 import { injectPreviewBridge } from "../src/views/workspace/usePreviewAssets";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
-import { ReviewBatchDock, ReviewSelectionBar } from "../src/views/workspace/ReviewQuoteBar";
-import {
-  addReviewAnnotation,
-  clearReviewAnnotations,
-  useReviewAnnotations,
-} from "../src/state/reviewAnnotations";
 
 function makeFile(path: string, content: string, overrides?: Partial<FileContent>): FileContent {
   return {
@@ -89,8 +83,8 @@ describe("Batch 1: filePreviewHelpers / HtmlDoubleBuffer / VirtualCodeLines", ()
     expect(nanWin.end).toBeGreaterThanOrEqual(0);
   });
 
-  it("BUG-402/822/843: VirtualCodeLines 忽略负 targetLine 并在切会话时清空行选区", () => {
-    const { rerender, container } = render(
+  it("BUG-402/822/843: VirtualCodeLines 忽略负 targetLine 且行号保持只读无选行批注条", () => {
+    const { container } = render(
       <VirtualCodeLines
         sessionId="s1"
         filePath="a.ts"
@@ -105,74 +99,8 @@ describe("Batch 1: filePreviewHelpers / HtmlDoubleBuffer / VirtualCodeLines", ()
       />,
     );
     expect(container.querySelectorAll('[class*="codeLineHit"]').length).toBe(0);
-    fireEvent.click(container.querySelector('button[aria-label="选择第 2 行"]')!);
-    expect(container.querySelector('[aria-label="选行引用与批注"]')).not.toBeNull();
-
-    rerender(
-      <VirtualCodeLines
-        sessionId="s2"
-        filePath="a.ts"
-        lines={["l1", "l2", "l3", "l4"]}
-        sourceLength={12}
-        lang="ts"
-        targetLine={-5}
-        endLine={3}
-        matchedLineSet={new Set()}
-        activeSearchLine={null}
-        searchJumpKey="0:0"
-      />,
-    );
+    expect(container.querySelector('button[aria-label^="选择第"]')).toBeNull();
     expect(container.querySelector('[aria-label="选行引用与批注"]')).toBeNull();
-  });
-
-  it("BUG-267: ReviewSelectionBar 切换选区时重置未提交批注草稿", () => {
-    const { rerender, getByText, queryByPlaceholderText } = render(
-      <ReviewSelectionBar
-        sessionId="s1"
-        selection={{ path: "a.ts", startLine: 1, endLine: 2 }}
-        onClear={vi.fn()}
-      />,
-    );
-    fireEvent.click(getByText("添加批注"));
-    const input = queryByPlaceholderText(/输入行内审查批注/) as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "旧文件草稿" } });
-    expect(input.value).toBe("旧文件草稿");
-
-    rerender(
-      <ReviewSelectionBar
-        sessionId="s1"
-        selection={{ path: "b.ts", startLine: 5, endLine: 6 }}
-        onClear={vi.fn()}
-      />,
-    );
-    expect(queryByPlaceholderText(/输入行内审查批注/)).toBeNull();
-  });
-
-  it("BUG-738: 归档会话禁用 ReviewBatchDock 汇总回流按钮且不清空批注", async () => {
-    const stop = startConnection(createMockBridge());
-    await waitFor(() => expect(useMesh.getState().sessions.length).toBeGreaterThan(0));
-    const base = useMesh.getState().sessions[0]!;
-    const hubId = useMesh.getState().hubId;
-    useMesh.setState({
-      sessions: [{ ...base, id: "s-arch", archived: true }],
-    });
-    try {
-      clearReviewAnnotations("s-arch", hubId);
-      addReviewAnnotation({
-        sessionId: "s-arch",
-        hubId,
-        path: "a.ts",
-        startLine: 1,
-        endLine: 1,
-        note: "重要批注",
-      });
-      const { getByRole } = render(<ReviewBatchDock sessionId="s-arch" />);
-      const btn = getByRole("button", { name: "一键汇总回流输入框" }) as HTMLButtonElement;
-      expect(btn.disabled).toBe(true);
-      clearReviewAnnotations("s-arch", hubId);
-    } finally {
-      stop();
-    }
   });
 
   it("BUG-819/820/595/599: FilePreviewPane 正确处理损坏 JSON、空 CSV、坏 PDF 与二进制 SVG", async () => {
@@ -188,7 +116,8 @@ describe("Batch 1: filePreviewHelpers / HtmlDoubleBuffer / VirtualCodeLines", ()
           onRefresh={vi.fn()}
         />,
       );
-      const fmtBtn = badJson.getByRole("button", { name: "格式化" }) as HTMLButtonElement;
+      fireEvent.click(badJson.getByTitle("更多操作"));
+      const fmtBtn = badJson.getByRole("menuitem", { name: "格式化" }) as HTMLButtonElement;
       expect(fmtBtn.disabled).toBe(true);
       badJson.unmount();
 
@@ -275,4 +204,3 @@ describe("Batch 1: filePreviewHelpers / HtmlDoubleBuffer / VirtualCodeLines", ()
 });
 
 // 保留类型引用检查（避免未用导出警告）。
-export type { useReviewAnnotations };

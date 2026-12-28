@@ -2,7 +2,6 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { DiffLines } from "../src/components/DiffLines";
-import { clearReviewAnnotations } from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import { FileDiffView } from "../src/views/workspace/FileDiffView";
@@ -33,8 +32,6 @@ const MULTI_FILE_DIFF = [
 
 beforeEach(() => {
   resetMeshState({ connection: testConnectedState("hub", "Hub") });
-  clearReviewAnnotations("s1");
-  clearReviewAnnotations("s2");
 });
 
 afterEach(() => {
@@ -72,7 +69,7 @@ it("DiffLines 渲染双栏行号、增删统计、按文件折叠与打开原文
   expect(onOpenFile).toHaveBeenCalledWith("src/a.ts");
 });
 
-it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批量回流输入框", async () => {
+it("FileDiffView 自动加载工作区单文件 Diff 且不再渲染选行批注横幅", async () => {
   const diffSpy = vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
     diff: [
       "--- a/src/a.ts",
@@ -97,34 +94,8 @@ it("FileDiffView 支持 -w 切换、Shift+点击区间选行与多条批注批�
     baseSha: undefined,
     headSha: undefined,
   });
-
-  // 单行选择并 Shift+点击扩展至区间 L2-L3
-  fireEvent.click(await screen.findByRole("button", { name: "选择第 2 行" }));
-  fireEvent.click(screen.getByRole("button", { name: "选择第 3 行" }), { shiftKey: true });
-  expect(screen.getByText("src/a.ts:L2-L3")).toBeTruthy();
-
-  // 暂存第一条批注
-  fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
-  const input1 = screen.getByPlaceholderText(/输入行内审查批注/);
-  fireEvent.change(input1, { target: { value: "请合并这两行" } });
-  fireEvent.click(screen.getByRole("button", { name: "暂存批注" }));
-
-  // 暂存第二条批注
-  fireEvent.click(screen.getByRole("button", { name: "选择第 4 行" }));
-  fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
-  const input2 = screen.getByPlaceholderText(/输入行内审查批注/);
-  fireEvent.change(input2, { target: { value: "建议改为默认导出" } });
-  fireEvent.click(screen.getByRole("button", { name: "暂存批注" }));
-
-  // 浮条显示 2 条批注，一键汇总回流输入框
-  expect(screen.getByText("已收集 2 条批注")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "一键汇总回流输入框" }));
-
-  const inserted = useMesh.getState().composerInsert;
-  expect(inserted?.sessionId).toBe("s1");
-  expect(inserted?.text).toContain("@src/a.ts:L2-L3：请合并这两行");
-  expect(inserted?.text).toContain("@src/a.ts:L4：建议改为默认导出");
-  expect(screen.queryByText(/已收集/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "选择第 2 行" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "添加批注" })).toBeNull();
 });
 
 it("GitTab 单行顶栏支持未提交跳文件面板，且不展示分支总改动、忽略空白、Worktree 入口与同仓库横幅", async () => {
@@ -218,7 +189,8 @@ it("FilesTab 文件树支持右键菜单、目录引用与脏目录深层展开"
   fireEvent.keyDown(window, { key: "Escape" });
 
   // 仅看 Git 改动走后端 dirty_dirs 直接展开 src
-  fireEvent.click(screen.getByTitle("仅看 Git 改动"));
+  fireEvent.click(screen.getByTitle("目录操作"));
+  fireEvent.click(screen.getByRole("menuitem", { name: "仅看 Git 改动" }));
   expect(await screen.findByText("deep.ts")).toBeTruthy();
   expect(dirBtn).toBeTruthy();
 });

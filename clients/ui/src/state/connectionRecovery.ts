@@ -20,7 +20,6 @@ import { cancelHubCacheWrites } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearQueueHeld } from "./queueMeta";
-import { clearReviewAnnotationsForHub } from "./reviewAnnotations";
 import { clearSessionMergeState } from "./sessionIndex";
 import {
   createEmptyHubState,
@@ -245,7 +244,6 @@ export function invalidateLiveState(
     const targetHub = options.hubId ?? useMesh.getState().hubId;
     notifyNav.clearNotificationTarget(targetHub ?? undefined);
     dismissNotifyToastsForHub(targetHub);
-    clearReviewAnnotationsForHub(targetHub);
     clearQuestionDraftsForHub(targetHub);
   }
   loadingBuffers.clear();
@@ -297,9 +295,7 @@ export function clearHubState(
     alertBatch.leaveHub(prevHubId);
     cancelHubCacheWrites(prevHubId);
     dismissNotifyToastsForHub(prevHubId);
-    clearReviewAnnotationsForHub(prevHubId);
   }
-  if (dropHubId && dropHubId !== prevHubId) clearReviewAnnotationsForHub(dropHubId);
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
     ...(dropHubId

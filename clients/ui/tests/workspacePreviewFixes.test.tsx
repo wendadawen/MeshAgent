@@ -4,8 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Select } from "../src/components/Select";
 import { dispatchBack, registerBackHandler } from "../src/state/back";
-import { addReviewAnnotation, clearReviewAnnotationsForHub } from "../src/state/reviewAnnotations";
-import { useMesh } from "../src/state/store";
 import type { FileContent } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { ImageZoomView, clampImagePan } from "../src/views/workspace/ImageZoomView";
@@ -25,7 +23,6 @@ const mkFile = (path: string, content: string): FileContent => ({
 
 describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 100% 边缘平移", () => {
   beforeEach(() => {
-    clearReviewAnnotationsForHub("hub-fix");
     resetMeshState({
       hubId: "hub-fix",
       connection: testConnectedState("hub-fix", "HubFix"),
@@ -34,7 +31,6 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
   });
 
   afterEach(() => {
-    clearReviewAnnotationsForHub("hub-fix");
     cleanup();
     vi.restoreAllMocks();
   });
@@ -113,50 +109,15 @@ describe("Select 返回键、FilePreviewPane 审阅连贯性与 ImageZoomView 10
     );
     expect(view.queryByRole("heading", { name: "Title" })).toBeNull();
 
-    // 首次点击「Diff」应稳定留在 Diff 视图，不能弹回源码。
-    fireEvent.click(view.getByRole("button", { name: "Diff" }));
+    // 首次点击「查看 Diff」应稳定留在 Diff 视图，不能弹回源码。
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "查看 Diff" }));
     await waitFor(() => expect(view.container.textContent).toContain("+new"));
 
     // 首次点击「预览」也应稳定留在预览视图。
-    fireEvent.click(view.getByRole("button", { name: "预览" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "预览" }));
     expect(view.getByRole("heading", { name: "Title" })).toBeTruthy();
-  });
-
-  it("全屏审阅中点击直接引用或一键汇总回流批注时自动退出全屏，不遮挡输入框", () => {
-    const file = mkFile("src/demo.ts", "const a = 1;\nconst b = 2;\n");
-    const { container } = render(
-      <aside data-workspace-panel="true">
-        <FilePreviewPane sessionId="s1" file={file} onBack={() => {}} onRefresh={() => {}} />
-      </aside>,
-    );
-    const panel = container.querySelector('[data-workspace-panel="true"]') as HTMLElement;
-
-    // 1. 全屏下选行 -> 点击「直接引用」自动退出全屏并写入 composerInsert。
-    fireEvent.click(screen.getByTitle("更多操作"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
-    expect(panel.getAttribute("data-fullscreen-child")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "选择第 1 行" }));
-    fireEvent.click(screen.getByRole("button", { name: "直接引用" }));
-    expect(panel.hasAttribute("data-fullscreen-child")).toBe(false);
-    expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
-    expect(useMesh.getState().composerInsert?.text).toContain("@src/demo.ts:L1");
-
-    // 2. 暂存批注后再次进入全屏 -> 点击「一键汇总回流输入框」自动退出全屏。
-    addReviewAnnotation({
-      sessionId: "s1",
-      hubId: "hub-fix",
-      path: "src/demo.ts",
-      startLine: 2,
-      endLine: 2,
-      note: "检查边界",
-    });
-    fireEvent.click(screen.getByTitle("更多操作"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
-    expect(panel.getAttribute("data-fullscreen-child")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "一键汇总回流输入框" }));
-    expect(panel.hasAttribute("data-fullscreen-child")).toBe(false);
-    expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
-    expect(useMesh.getState().composerInsert?.text).toContain("检查边界");
   });
 
   it("clampImagePan 与 ImageZoomView 在 100% 实际尺寸下允许拖到大图真实边缘", () => {

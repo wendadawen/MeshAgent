@@ -7,10 +7,6 @@ import type { FileContent } from "../src/state/types";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
-import {
-  clearReviewAnnotationsForHub,
-  listReviewAnnotations,
-} from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import { FileContextMenu } from "../src/views/workspace/FileContextMenu";
@@ -18,7 +14,6 @@ import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { HtmlDoubleBuffer } from "../src/views/workspace/HtmlDoubleBuffer";
 import { ImageZoomView } from "../src/views/workspace/ImageZoomView";
-import { ReviewBatchDock, ReviewSelectionBar } from "../src/views/workspace/ReviewQuoteBar";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import {
@@ -160,7 +155,7 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
 
-    // 切回文件标签重新进入全屏并点击「插入路径到输入框」，应同步退出全屏并推送插入请求。
+    // 切回文件标签重新进入全屏：更多菜单提供「复制路径」且无「插入路径到输入框」，退出全屏清零面板属性。
     act(() => {
       useMesh.setState((s) => ({
         panels: {
@@ -173,9 +168,11 @@ describe("P0-1/P0-4/P1-1: Portal 浮层、容器标记与顶栏最大化按钮",
     fireEvent.click(screen.getByRole("menuitem", { name: "全屏阅读" }));
     expect(outerAside.getAttribute("data-fullscreen-child")).toBe("true");
     fireEvent.click(screen.getByTitle("更多操作"));
-    fireEvent.click(screen.getByText("插入路径到输入框"));
+    expect(screen.queryByRole("menuitem", { name: "插入路径到输入框" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "复制路径" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByTitle("退出全屏"));
     expect(outerAside.hasAttribute("data-fullscreen-child")).toBe(false);
-    expect(useMesh.getState().composerInsert?.text).toContain("readme.md");
   });
 });
 
@@ -343,42 +340,5 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
 
     expect(dispatchBack()).toBe(true);
     await view.findByText("feat: demo");
-  });
-
-  it("ReviewQuoteBar 按 hubId 分桶、防护输入法回车且窄屏隐藏桌面快捷键提示", () => {
-    clearReviewAnnotationsForHub("hub-1");
-    clearReviewAnnotationsForHub("hub-2");
-    useMesh.setState({ hubId: "hub-1" });
-    const origMM = window.matchMedia;
-    window.matchMedia = vi.fn().mockReturnValue({
-      matches: true,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }) as unknown as typeof window.matchMedia;
-
-    try {
-      const view = render(
-        <>
-          <ReviewSelectionBar
-            sessionId="s1"
-            selection={{ path: "a.ts", startLine: 1, endLine: 2 }}
-            onClear={() => {}}
-          />
-          <ReviewBatchDock sessionId="s1" />
-        </>,
-      );
-      expect(view.queryByText(/Shift\+点击/)).toBeNull();
-      fireEvent.click(view.getByRole("button", { name: "添加批注" }));
-      const input = view.getByPlaceholderText("输入行内审查批注…");
-      fireEvent.change(input, { target: { value: "需要优化" } });
-      fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-      expect(listReviewAnnotations("s1", "hub-1").length).toBe(0);
-      fireEvent.keyDown(input, { key: "Enter" });
-      expect(listReviewAnnotations("s1", "hub-1").length).toBe(1);
-      expect(listReviewAnnotations("s1", "hub-2").length).toBe(0);
-    } finally {
-      window.matchMedia = origMM;
-      clearReviewAnnotationsForHub("hub-1");
-    }
   });
 });

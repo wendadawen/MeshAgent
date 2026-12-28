@@ -1,6 +1,12 @@
 // 指针拖动调整尺寸钩子：拖动期间直改 CSS 变量避免高频落盘，支持持有者令牌防串清与断连/卸载安全取消。
 
-import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 
 let activeDragToken: symbol | null = null;
 
@@ -127,4 +133,75 @@ export function useDragSize(opts: DragSizeOptions) {
     document.addEventListener("pointercancel", onUp);
     window.addEventListener("blur", onBlur);
   };
+}
+
+export interface SplitPaneDragOptions {
+  containerRef: RefObject<HTMLElement | null>;
+  cssVar: string;
+  min: number;
+  max: number;
+  reserveRight?: number;
+  disabled?: boolean;
+  getWidth: () => number;
+  commitWidth: (width: number) => void;
+}
+
+/** 宽屏双栏工作台（左树/左图谱 ↔ 右代码/右 Diff）通用的中缝拖动调宽 Hook：rAF 直改 CSS 变量、松手单次持久化。 */
+export function useSplitPaneDrag(opts: SplitPaneDragOptions) {
+  const {
+    containerRef,
+    cssVar,
+    min,
+    max,
+    reserveRight = 320,
+    disabled,
+    getWidth,
+    commitWidth,
+  } = opts;
+  const rafRef = useRef<number | null>(null);
+  const pendingRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const clampWidth = useCallback(
+    (w: number) => {
+      const total = containerRef.current?.getBoundingClientRect().width ?? 0;
+      const cap = total > 0 ? Math.min(max, Math.max(min, total - reserveRight)) : max;
+      return Math.max(min, Math.min(cap, Math.round(w)));
+    },
+    [containerRef, min, max, reserveRight],
+  );
+
+  return useDragSize({
+    axis: "x",
+    sign: 1,
+    disabled,
+    get: getWidth,
+    apply: (w) => {
+      pendingRef.current = clampWidth(w);
+      if (rafRef.current !== null) return;
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        containerRef.current?.style.setProperty(cssVar, `${pendingRef.current}px`);
+      });
+    },
+    commit: (w) => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      const next = clampWidth(w);
+      document.documentElement.style.setProperty(cssVar, `${next}px`);
+      containerRef.current?.style.removeProperty(cssVar);
+      commitWidth(next);
+    },
+  });
 }

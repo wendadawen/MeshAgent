@@ -23,7 +23,8 @@ it("文件工具栏与预览顶栏一键用 VS Code 打开项目与文件，不�
   const hubId = useMesh.getState().hubId;
   const view = render(<FilesTab session={session} />);
 
-  fireEvent.click(view.getByTitle("在 VS Code 中打开"));
+  fireEvent.click(view.getByTitle("目录操作"));
+  fireEvent.click(view.getByRole("menuitem", { name: "在 VS Code 中打开" }));
   expect(open).toHaveBeenCalledWith(hubId, session.id, undefined);
   expect(view.queryByText("Cursor")).toBeNull();
 

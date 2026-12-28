@@ -76,7 +76,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     expect(hints.get("packages/b/util/helper.ts")).toBe("b/util");
   });
 
-  it("宽屏双栏同时展示左目录树与右代码，支持多标签切换、同名消歧、中键关闭、关闭其他与全部关闭回到空态", async () => {
+  it("宽屏双栏同时展示左目录树与右代码，支持多标签切换、同名消歧、中键关闭与拖拽调节目录树宽度（不显示批量关闭）", async () => {
     const restoreWidth = mockContainerWidth(960);
     try {
       vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
@@ -146,27 +146,28 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
         "export const a = 1;",
       );
 
-      // 点击「关闭其他」仅保留当前激活标签
-      fireEvent.click(view.getByRole("button", { name: "关闭其他" }));
-      expect(within(tabList).getAllByRole("tab")).toHaveLength(1);
+      // 不再渲染「关闭其他」和「全部关闭」批量操作按钮，且左侧工具栏收进单行「目录操作」菜单
       expect(view.queryByRole("button", { name: "关闭其他" })).toBeNull();
+      expect(view.queryByRole("button", { name: "全部关闭" })).toBeNull();
+      expect(view.getByTitle("目录操作")).toBeTruthy();
+      expect(view.queryByTitle("仅看 Git 改动")).toBeNull();
+      expect(view.queryByTitle("隐藏点文件")).toBeNull();
+      expect(view.queryByTitle("刷新目录")).toBeNull();
 
-      // 关闭最后一个标签后回到空态引导
+      // 拖拽左树与右代码之间的分隔线可实时调整并持久化目录树宽度
+      const sep = view.getByRole("separator", { name: "调整目录树宽度" });
+      usePrefs.getState().set({ filesTreeWidth: 260 });
+      fireEvent.pointerDown(sep, { clientX: 260, pointerId: 1 });
+      fireEvent.pointerMove(document, { clientX: 340, pointerId: 1 });
+      fireEvent.pointerUp(document, { clientX: 340, pointerId: 1 });
+      expect(usePrefs.getState().filesTreeWidth).toBe(340);
+
+      // 逐个关闭剩余标签后回到空态引导
+      fireEvent.click(within(tabList).getByRole("button", { name: "关闭 README.md" }));
+      expect(within(tabList).getAllByRole("tab")).toHaveLength(1);
       fireEvent.click(within(tabList).getByRole("button", { name: "关闭 index.ts" }));
       expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
       expect(view.queryByRole("tablist")).toBeNull();
-
-      // 再次打开两个文件并点击「全部关闭」
-      fireEvent.click(getTreeItems()[0]!);
-      await waitFor(() =>
-        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-          "export const a = 1;",
-        ),
-      );
-      fireEvent.click(getTreeItems()[2]!);
-      await view.findByText("说明文档");
-      fireEvent.click(view.getByRole("button", { name: "全部关闭" }));
-      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
       const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
       expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(0);
     } finally {

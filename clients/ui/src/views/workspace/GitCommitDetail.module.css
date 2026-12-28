@@ -155,6 +155,11 @@
   padding: 6px 12px 0;
 }
 
+.moreAnchor {
+  position: relative;
+  flex: none;
+}
+
 .fileStepper {
   display: inline-flex;
   flex: none;

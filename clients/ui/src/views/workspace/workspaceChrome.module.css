@@ -163,6 +163,46 @@
   color: var(--color-text-3);
 }
 
+/* 工作区双栏中缝拖拽条（文件树 ↔ 代码、Git 图谱 ↔ Diff 共用）：1px 视觉细线 + 13px 易抓热区。 */
+.splitDrag {
+  position: relative;
+  flex: none;
+  width: 1px;
+  background: var(--color-line);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  z-index: var(--z-resize);
+}
+
+.splitDrag::before {
+  content: "";
+  position: absolute;
+  inset: 0 -6px;
+}
+
+.splitDrag::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 3px;
+  background: transparent;
+  transform: translateX(-50%);
+  transition: background-color 0.14s var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .splitDrag:hover::after {
+    background: var(--color-accent-ring);
+  }
+}
+
+.splitDrag:active::after {
+  background: var(--color-accent);
+}
+
 .contextMenu {
   position: fixed;
   left: var(--ctx-x, 12px);

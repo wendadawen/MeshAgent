@@ -81,7 +81,8 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
       detail: "受保护的敏感凭据路径",
     });
     fireEvent.change(view.getByPlaceholderText("搜索文件或内容…"), { target: { value: "" } });
-    fireEvent.click(view.getByTitle("刷新目录"));
+    fireEvent.click(view.getByTitle("目录操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "刷新目录" }));
     fireEvent.click(await view.findByText(".env"));
     await waitFor(() =>
       expect(
@@ -324,12 +325,14 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(blob1.type).toBe("text/html;charset=utf-8");
 
     // 切到源码模式：卸载 iframe 并立即释放首个 Blob URL
-    fireEvent.click(view.getByRole("button", { name: "源码" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "源码" }));
     await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith("blob:html-preview-1"));
     expect(view.container.querySelector("iframe")).toBeNull();
 
     // 切回预览模式：重新构造新的 Blob URL 并保持沙箱策略
-    fireEvent.click(view.getByRole("button", { name: "预览" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "预览" }));
     await waitFor(() => {
       const frame = view.container.querySelector("iframe");
       expect(frame?.getAttribute("src")).toBe("blob:html-preview-2");
@@ -406,11 +409,13 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(createUrl).not.toHaveBeenCalled();
 
     // 切到源码模式：释放句柄 1
-    fireEvent.click(view.getByRole("button", { name: "源码" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "源码" }));
     await waitFor(() => expect(revokeHtmlPreview).toHaveBeenCalledWith("preview-1"));
 
     // 切回预览并更新内容：先注册句柄 2，更新后释放句柄 2 并注册句柄 3
-    fireEvent.click(view.getByRole("button", { name: "预览" }));
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(view.getByRole("menuitem", { name: "预览" }));
     await waitFor(() => {
       expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
         "meshpreview://localhost/preview-2",

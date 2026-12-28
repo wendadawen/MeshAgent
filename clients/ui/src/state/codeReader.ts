@@ -169,42 +169,6 @@ export function closeCodeTab(scopeKey: string, path: string): void {
   });
 }
 
-/** 仅保留指定路径的标签页并激活它（若目标不存在则忽略）。 */
-export function closeOtherCodeTabs(scopeKey: string, keepPath: string): void {
-  if (!isSafeKey(scopeKey)) return;
-  useCodeReader.setState((state) => {
-    if (!hasOwn(state.scopes, scopeKey)) return state;
-    const prev = state.scopes[scopeKey]!;
-    const target = prev.tabs.find((item) => item.path === keepPath);
-    if (!target) return state;
-    if (prev.tabs.length === 1 && prev.activePath === keepPath) return state;
-    const nextScope: CodeReaderScope = {
-      ...prev,
-      tabs: [target],
-      activePath: keepPath,
-      lastUsedAt: Date.now(),
-    };
-    return commitScope(state, scopeKey, nextScope);
-  });
-}
-
-/** 关闭指定作用域下的全部标签页（保留滚动位置记忆供重开复用）。 */
-export function closeAllCodeTabs(scopeKey: string): void {
-  if (!isSafeKey(scopeKey)) return;
-  useCodeReader.setState((state) => {
-    if (!hasOwn(state.scopes, scopeKey)) return state;
-    const prev = state.scopes[scopeKey]!;
-    if (prev.tabs.length === 0 && prev.activePath === null) return state;
-    const nextScope: CodeReaderScope = {
-      ...prev,
-      tabs: [],
-      activePath: null,
-      lastUsedAt: Date.now(),
-    };
-    return commitScope(state, scopeKey, nextScope);
-  });
-}
-
 /** 切换当前激活标签页（传 null 清空激活态；仅允许激活已打开的标签页）。 */
 export function setActiveCodeTab(scopeKey: string, path: string | null): void {
   if (!isSafeKey(scopeKey)) return;

@@ -3,7 +3,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import CanvasPreview from "../src/views/workspace/canvas/CanvasPreview";
 import { canvasCss } from "../src/views/workspace/canvas/canvasStyle";
@@ -179,7 +178,7 @@ describe("P1-6, P1-7 & P2: PDF 共享租约、全屏插路径不抢焦点、Mark
     expect(cleanupSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("全屏预览「插入路径到输入框」经 exitFullscreenForComposer 退出全屏且不抢回触发按钮焦点", () => {
+  it("全屏预览更多菜单仅保留精简操作（无插入路径到输入框），点退出全屏正常关闭覆盖层", () => {
     resetMeshState({
       hubId: "hub-focus",
       connection: testConnectedState("hub-focus", "Hub"),
@@ -193,13 +192,12 @@ describe("P1-6, P1-7 & P2: PDF 共享租约、全屏插路径不抢焦点、Mark
     fireEvent.click(moreBtn);
     fireEvent.click(view.getByRole("menuitem", { name: "全屏阅读" }));
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).not.toBeNull();
-    const restoreSpy = vi.spyOn(moreBtn, "focus");
 
     fireEvent.click(moreBtn);
-    fireEvent.click(view.getByText("插入路径到输入框"));
+    expect(view.queryByRole("menuitem", { name: "插入路径到输入框" })).toBeNull();
+    expect(view.getByRole("menuitem", { name: "复制路径" })).toBeTruthy();
+    fireEvent.click(view.getByTitle("退出全屏"));
     expect(document.querySelector('[data-fullscreen-overlay="true"]')).toBeNull();
-    expect(useMesh.getState().composerInsert?.text).toBe("@src/main.ts");
-    expect(restoreSpy).not.toHaveBeenCalled();
   });
 
   it("Markdown 搜索处理含 U+0130 (İ) 文本不越界并准确映射后续文本偏移", () => {
@@ -369,7 +367,8 @@ describe("P1-6, P1-7 & P2: PDF 共享租约、全屏插路径不抢焦点、Mark
     });
     render(<FilesTab session={session} active />);
     await screen.findByText("b");
-    fireEvent.click(screen.getByTitle("仅看 Git 改动"));
+    fireEvent.click(screen.getByTitle("目录操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "仅看 Git 改动" }));
     await waitFor(() => expect(listSpy).toHaveBeenCalledWith("s-dirty", "b"));
   });
 });

@@ -72,16 +72,29 @@ function branchTrackMeta(b: { ahead: number; behind: number }): string | undefin
   return track || undefined;
 }
 
-/** 构造 Git 分支下拉分组（全部分支 / 本地分支 / 远程分支）。 */
-export function buildBranchGroups(branches: readonly GitBranchInfo[]) {
+/** 默认分支哨兵值：由后端按当前检出 HEAD 解析默认分支，无需二次往返即可直接加载当前分支提交。 */
+export const CURRENT_BRANCH_VALUE = "HEAD";
+
+/** 构造 Git 分支下拉分组（当前分支 / 本地分支 / 远程分支 / 全部分支）。 */
+export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBranch?: string) {
   const local = [...branches.filter((b) => !b.remote)].sort((a, b) =>
     a.current === b.current ? 0 : a.current ? -1 : 1,
   );
   const remote = branches.filter((b) => b.remote);
+  const hasCurrentInLocal = Boolean(currentBranch && local.some((b) => b.name === currentBranch));
+  const scopeOptions: { value: string; label: string; meta?: string }[] = [];
+  if (!hasCurrentInLocal) {
+    scopeOptions.push({
+      value: CURRENT_BRANCH_VALUE,
+      label: currentBranch ? `* ${currentBranch}` : "当前分支",
+    });
+  }
+  scopeOptions.push({ value: "", label: "全部分支" });
+
   const groups: {
     label: string;
     options: { value: string; label: string; meta?: string }[];
-  }[] = [{ label: "范围", options: [{ value: "", label: "全部分支" }] }];
+  }[] = [{ label: "范围", options: scopeOptions }];
   if (local.length > 0) {
     groups.push({
       label: `本地分支 (${local.length})`,

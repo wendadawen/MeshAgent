@@ -47,14 +47,6 @@ import {
   patchQuestionDraft,
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
-import {
-  addReviewAnnotation,
-  clearReviewAnnotationsForHub,
-  flushReviewAnnotationsToComposer,
-  formatLineRangeLabel,
-  listReviewAnnotations,
-  nextLineSelection,
-} from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
 
 describe("lib 纯工具边界与解析回归", () => {
@@ -367,11 +359,9 @@ describe("草稿持久化与提问草稿原型防护、配额淘汰与跨页同�
   });
 });
 
-describe("prefs 校验/降级/增量合并与 reviewAnnotations 隔离", () => {
+describe("prefs 校验/降级/增量合并", () => {
   beforeEach(() => {
     window.localStorage.clear();
-    clearReviewAnnotationsForHub("hub-a");
-    clearReviewAnnotationsForHub("hub-b");
     useMesh.setState({ hubId: "hub-a", drafts: {} });
   });
 
@@ -426,42 +416,5 @@ describe("prefs 校验/降级/增量合并与 reviewAnnotations 隔离", () => {
     });
     expect(() => usePrefs.getState().set({ theme: "dark" })).not.toThrow();
     expect(usePrefs.getState().theme).toBe("dark");
-  });
-
-  it("BUG-024/906: reviewAnnotations 拒收双端 NaN 行号并阻止跨 Hub 注入输入框", () => {
-    expect(
-      addReviewAnnotation({
-        hubId: "hub-a",
-        sessionId: "s1",
-        path: "src/app.ts",
-        startLine: Number.NaN,
-        endLine: Number.NaN,
-        note: "坏行号",
-      }),
-    ).toBeNull();
-    expect(formatLineRangeLabel("src/app.ts", Number.NaN, Number.NaN)).toBe("src/app.ts:L1");
-    expect(formatLineRangeLabel("src/app.ts", 5, Number.NaN)).toBe("src/app.ts:L5");
-    expect(nextLineSelection(null, "src/app.ts", Number.NaN, false)).toEqual({
-      path: "src/app.ts",
-      startLine: 1,
-      endLine: 1,
-    });
-
-    addReviewAnnotation({
-      hubId: "hub-a",
-      sessionId: "same",
-      path: "src/app.ts",
-      startLine: 3,
-      endLine: 5,
-      note: "Hub A 批注",
-    });
-    useMesh.setState({ hubId: "hub-b", composerInsert: null });
-    expect(flushReviewAnnotationsToComposer("same", "hub-a")).toBe(0);
-    expect(useMesh.getState().composerInsert).toBeNull();
-    expect(listReviewAnnotations("same", "hub-a")).toHaveLength(1);
-
-    useMesh.setState({ hubId: "hub-a", composerInsert: null });
-    expect(flushReviewAnnotationsToComposer("same", "hub-a")).toBe(1);
-    expect(useMesh.getState().composerInsert?.text).toContain("@src/app.ts:L3-L5");
   });
 });

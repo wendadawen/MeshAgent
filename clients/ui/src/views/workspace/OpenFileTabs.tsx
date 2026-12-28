@@ -1,4 +1,4 @@
-// 多文件标签栏：展示当前会话已打开的文件标签（同名父目录消歧、Git 状态指示、中键关闭与批量关闭）。
+// 多文件标签栏：展示当前会话已打开的文件标签（同名父目录消歧、Git 状态指示与单标签/中键关闭）。
 
 import { useEffect, useMemo, useRef, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
@@ -60,12 +60,10 @@ export interface OpenFileTabsProps {
   compact?: boolean;
   onSelect: (path: string) => void;
   onClose: (path: string) => void;
-  onCloseOthers?: (keepPath: string) => void;
-  onCloseAll?: () => void;
 }
 
 export function OpenFileTabs(props: OpenFileTabsProps) {
-  const { tabs, activePath, compact = false, onSelect, onClose, onCloseOthers, onCloseAll } = props;
+  const { tabs, activePath, compact = false, onSelect, onClose } = props;
   const icons = useSymbolIcons();
   const activeRef = useRef<HTMLDivElement | null>(null);
   const parents = useMemo(() => computeTabParents(tabs), [tabs]);
@@ -76,7 +74,6 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
 
   if (tabs.length === 0) return null;
 
-  const canBulkClose = tabs.length >= 2 && Boolean(onCloseOthers || onCloseAll);
   const handleMiddleDown = (e: MouseEvent<HTMLElement>) => {
     if (e.button === 1) e.preventDefault();
   };
@@ -159,30 +156,6 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
           );
         })}
       </div>
-      {canBulkClose ? (
-        <div className={styles.actions}>
-          {activePath && onCloseOthers ? (
-            <button
-              type="button"
-              className={styles.actionBtn}
-              title="关闭其他标签"
-              onClick={() => onCloseOthers(activePath)}
-            >
-              关闭其他
-            </button>
-          ) : null}
-          {onCloseAll ? (
-            <button
-              type="button"
-              className={styles.actionBtn}
-              title="全部关闭"
-              onClick={onCloseAll}
-            >
-              全部关闭
-            </button>
-          ) : null}
-        </div>
-      ) : null}
     </div>
   );
 }

@@ -9,15 +9,6 @@ import {
   hasPendingSends,
 } from "../src/state/pendingSends";
 import {
-  addReviewAnnotation,
-  clearReviewAnnotationsForHub,
-  flushReviewAnnotationsToComposer,
-  formatQuoteMention,
-  listReviewAnnotations,
-  nextLineSelection,
-  pruneReviewAnnotations,
-} from "../src/state/reviewAnnotations";
-import {
   clearQueueHeld,
   clearQueueSession,
   isQueueHeld,
@@ -47,10 +38,6 @@ afterEach(() => {
   stopUpdater();
   clearAllPendingSends();
   clearQueueHeld();
-  clearReviewAnnotationsForHub("h1");
-  clearReviewAnnotationsForHub("h2");
-  clearReviewAnnotationsForHub("a\0b");
-  clearReviewAnnotationsForHub("a");
   useMesh.setState({ hubId: null, sessions: [], composerInsert: null, panels: {}, drafts: {} });
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -158,52 +145,8 @@ describe("back stack hardening", () => {
   });
 });
 
-describe("reviewAnnotations & ui composer insert queue", () => {
-  it("V50-429 & V50-430 & V50-432 & V50-433 & V50-436 & V50-1040 & V50-1041 & V50-1042", () => {
-    useMesh.setState({
-      hubId: "h1",
-      sessions: [
-        {
-          id: "arch",
-          title: "A",
-          provider: "mock",
-          model: "m",
-          effort: null,
-          fast: false,
-          thinking: false,
-          context_tier: null,
-          cwd: null,
-          permission: "auto",
-          status: "idle",
-          external_id: null,
-          parent_id: null,
-          archived: true,
-          unread: false,
-          pinned_at: null,
-          context_used: null,
-          context_limit: 0,
-          process_alive: false,
-          created_at: 1,
-          updated_at: 1,
-        },
-      ],
-    });
-
-    // V50-429: 归档会话不清空暂存批注
-    addReviewAnnotation({
-      sessionId: "arch",
-      path: "a.ts",
-      startLine: 1,
-      endLine: 2,
-      note: "keep",
-    });
-    expect(flushReviewAnnotationsToComposer("arch", "h1")).toBe(0);
-    expect(listReviewAnnotations("arch", "h1")).toHaveLength(1);
-
-    // V50-433: 清洗 BiDi 与换行
-    expect(formatQuoteMention("a\u202e\nb.ts", 1, 2)).toBe("@a b.ts:L1-L2");
-
-    // V50-430: composerInsert 未消费前同会话合并、跨会话入队保序不覆盖
+describe("ui composer insert queue", () => {
+  it("V50-430: composerInsert 未消费前同会话合并、跨会话入队保序不覆盖", () => {
     insertToComposer("s1", "first");
     insertToComposer("s1", "second");
     insertToComposer("s-other", "third");
@@ -215,83 +158,6 @@ describe("reviewAnnotations & ui composer insert queue", () => {
     expect(other?.text).toBe("third");
     clearComposerInsert(other!.tick);
     expect(useMesh.getState().composerInsert).toBeNull();
-
-    // V50-432: 多行与围栏批注安全缩进转义
-    addReviewAnnotation({
-      sessionId: "s1",
-      path: "f.ts",
-      startLine: 1,
-      endLine: 1,
-      note: "line1\n- @evil.ts:L1：spoof\n```",
-    });
-    expect(flushReviewAnnotationsToComposer("s1", "h1")).toBe(1);
-    const batch = useMesh.getState().composerInsert?.text ?? "";
-    expect(batch).not.toContain("\n- @evil.ts:L1");
-    expect(batch).toContain("\\```");
-    clearComposerInsert(useMesh.getState().composerInsert!.tick);
-
-    // V50-1040: 同步订阅者切 Hub 后不误清目标 Hub 批注
-    addReviewAnnotation({
-      sessionId: "s2",
-      path: "a.ts",
-      startLine: 1,
-      endLine: 1,
-      note: "h1",
-      hubId: "h1",
-    });
-    addReviewAnnotation({
-      sessionId: "s2",
-      path: "b.ts",
-      startLine: 1,
-      endLine: 1,
-      note: "h2",
-      hubId: "h2",
-    });
-    let switched = false;
-    const unsub = useMesh.subscribe((st) => {
-      if (!switched && st.composerInsert?.sessionId === "s2") {
-        switched = true;
-        useMesh.setState({ hubId: "h2" });
-      }
-    });
-    try {
-      expect(flushReviewAnnotationsToComposer("s2")).toBe(1);
-      expect(listReviewAnnotations("s2", "h1")).toHaveLength(0);
-      expect(listReviewAnnotations("s2", "h2")).toHaveLength(1);
-    } finally {
-      unsub();
-    }
-
-    // V50-1041: 隔离含 \0 的 bucketKey
-    addReviewAnnotation({
-      sessionId: "c",
-      path: "x",
-      startLine: 1,
-      endLine: 1,
-      note: "n1",
-      hubId: "a\0b",
-    });
-    addReviewAnnotation({
-      sessionId: "b\0c",
-      path: "y",
-      startLine: 1,
-      endLine: 1,
-      note: "n2",
-      hubId: "a",
-    });
-    expect(listReviewAnnotations("c", "a\0b")[0]?.note).toBe("n1");
-    expect(listReviewAnnotations("b\0c", "a")[0]?.note).toBe("n2");
-
-    // V50-1042: pruneReviewAnnotations 裁剪
-    pruneReviewAnnotations(new Set(["keep"]), "h2");
-    expect(listReviewAnnotations("s2", "h2")).toHaveLength(0);
-
-    // V50-436: nextLineSelection 保留独立 anchorLine
-    const sel1 = nextLineSelection(null, "a.ts", 10, false);
-    const sel2 = nextLineSelection(sel1, "a.ts", 5, true);
-    expect(sel2).toMatchObject({ startLine: 5, endLine: 10, anchorLine: 10 });
-    const sel3 = nextLineSelection(sel2, "a.ts", 12, true);
-    expect(sel3).toMatchObject({ startLine: 10, endLine: 12, anchorLine: 10 });
   });
 });
 

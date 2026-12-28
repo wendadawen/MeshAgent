@@ -1,13 +1,10 @@
-// 工作区「文件」标签页：窄屏单栏目录树/预览，宽屏（≥720px）自动进化为左树右码双栏工作台与多文件标签栏。
+// 工作区「文件」标签页：窄屏单栏目录树/预览，宽屏（≥720px）自动进化为可拖宽左树右码双栏工作台与多文件标签栏。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { useElementWidth } from "../../components/asyncHooks";
-import { IconButton } from "../../components/controls";
 import {
-  closeAllCodeTabs,
   closeCodeTab,
-  closeOtherCodeTabs,
   makeCodeReaderScopeKey,
   openCodeTab,
   setActiveCodeTab,
@@ -15,14 +12,13 @@ import {
   type OpenFileTab,
 } from "../../state/codeReader";
 import { reportError, toError } from "../../state/errors";
-import { usePrefs } from "../../state/prefs";
+import { SIZE, usePrefs } from "../../state/prefs";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, Session } from "../../state/types";
 import { clearFileOpenRequest, copyText, insertToComposer } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
-import { useHubSlotGuard } from "../hooks";
-import { EditorOpenMenu } from "./EditorOpenMenu";
-import { FileContextMenu, type FileContextMenuState } from "./FileContextMenu";
+import { useHubSlotGuard, useSplitPaneDrag } from "../hooks";
+import { FileContextMenu, FileTreeMoreMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
   FileSearchResults,
@@ -36,7 +32,6 @@ import { findTreeEntry } from "./filesTreeHelpers";
 import { FileTree } from "./FileTree";
 import { FilterInput } from "../../components/FilterInput";
 import { OpenFileTabs } from "./OpenFileTabs";
-import { ReviewBatchDock } from "./ReviewQuoteBar";
 import { useFilesTree } from "./useFilesTree";
 import styles from "./FilesTab.module.css";
 import workbenchStyles from "./OpenFileTabs.module.css";
@@ -44,6 +39,7 @@ import chrome from "./workspaceChrome.module.css";
 
 const MAX_HISTORY_CONTENT_CHARS = 256 * 1024;
 const SPLIT_WORKBENCH_MIN_WIDTH = 720;
+const EDITOR_SAFE_MIN_WIDTH = 320;
 const EMPTY_TABS: readonly OpenFileTab[] = [];
 
 type PreviewHistoryItem = PreviewEntry & { needsReload?: boolean };
@@ -85,6 +81,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const readerScope = useCodeReader((s) => s.scopes[scopeKey]);
   const openTabs = readerScope?.tabs ?? EMPTY_TABS;
   const filesTreePinned = usePrefs((s) => s.filesTreePinned);
+  const setPrefs = usePrefs((s) => s.set);
 
   const containerWidth = useElementWidth(rootRef);
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
@@ -102,6 +99,17 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   splitWorkbenchRef.current = splitWorkbench;
   const showTree = splitWorkbench ? filesTreePinned : !preview;
   const activeTabPath = preview?.file.path ?? readerScope?.activePath ?? null;
+
+  const onTreeDrag = useSplitPaneDrag({
+    containerRef: rootRef,
+    cssVar: "--files-tree-w",
+    min: SIZE.filesTree.min,
+    max: SIZE.filesTree.max,
+    reserveRight: EDITOR_SAFE_MIN_WIDTH,
+    disabled: !splitWorkbench || !showTree,
+    getWidth: () => usePrefs.getState().filesTreeWidth,
+    commitWidth: (filesTreeWidth) => setPrefs({ filesTreeWidth }),
+  });
 
   const toggleTreePinned = useCallback(() => {
     usePrefs.getState().set({ filesTreePinned: !usePrefs.getState().filesTreePinned });
@@ -262,23 +270,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     [scopeKey, guard, openFile],
   );
 
-  const handleCloseOtherTabs = useCallback(
-    (keepPath: string) => {
-      closeOtherCodeTabs(scopeKey, keepPath);
-      if (previewRef.current?.file.path !== keepPath) {
-        void openFile(keepPath, { keepHistory: true });
-      }
-    },
-    [scopeKey, openFile],
-  );
-
-  const handleCloseAllTabs = useCallback(() => {
-    closeAllCodeTabs(scopeKey);
-    guard.invalidate("file");
-    setLoadingFile(false);
-    setPreview(null);
-  }, [scopeKey, guard]);
-
   const hasPendingOpenRequest = fileOpenRequest?.sessionId === session.id;
   // 切换会话回切或从其他标签切回时，宽屏工作台按已保存的激活标签自动恢复文件内容，避免只剩激活标签栏与空白编辑器。
   useEffect(() => {
@@ -338,7 +329,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       const nextIdx = baseIdx + delta;
       const nextItem = review.files[nextIdx];
       if (!nextItem) return;
-      // 同步推进暂存下标，避免连点「下一个变更文件」重复读取旧 index。
       pendingReviewIdxRef.current = nextIdx;
       void openFile(nextItem.path, {
         initialDiff: true,
@@ -383,7 +373,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         jumpTick: prev.jumpTick,
         keepHistory: true,
       }).then((status) => {
-        // 已删除大文件（missing）不回压历史栈，避免困住用户；瞬态失败或被中断则回填历史项。
         if (
           (status === "failed" || status === "aborted") &&
           historyRef.current === nextStack &&
@@ -428,35 +417,18 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               clearLabel="清空搜索"
               onChange={fs.setQuery}
             />
-            <div className={styles.treeActions}>
-              {session.cwd ? (
-                <IconButton
-                  active={fs.dirtyOnly}
-                  aria-pressed={fs.dirtyOnly}
-                  title={fs.dirtyOnly ? "显示全部文件" : "仅看 Git 改动"}
-                  onClick={fs.toggleDirtyOnly}
-                >
-                  <Icon name="branch" size={14} />
-                </IconButton>
-              ) : null}
-              <IconButton
-                active={fs.showHidden}
-                aria-pressed={fs.showHidden}
-                title={fs.showHidden ? "隐藏点文件" : "显示隐藏文件"}
-                onClick={() => fs.setShowHidden((v) => !v)}
-              >
-                <Icon name={fs.showHidden ? "eye" : "eyeOff"} size={14} />
-              </IconButton>
-              {fs.hasExpanded && !fs.matches ? (
-                <IconButton title="折叠全部目录" onClick={fs.collapseAllDirs}>
-                  <Icon name="collapseAll" size={14} />
-                </IconButton>
-              ) : null}
-              {showTree ? <EditorOpenMenu sessionId={session.id} /> : null}
-              <IconButton title="刷新目录" onClick={fs.refreshOpenDirs}>
-                <Icon name="refresh" size={14} />
-              </IconButton>
-            </div>
+            <FileTreeMoreMenu
+              sessionId={session.id}
+              hasCwd={Boolean(session.cwd)}
+              active={active && showTree}
+              dirtyOnly={fs.dirtyOnly}
+              showHidden={fs.showHidden}
+              canCollapse={fs.hasExpanded && !fs.matches}
+              onToggleDirtyOnly={fs.toggleDirtyOnly}
+              onToggleShowHidden={() => fs.setShowHidden((v) => !v)}
+              onCollapseAll={fs.collapseAllDirs}
+              onRefresh={fs.refreshOpenDirs}
+            />
           </div>
 
           <div ref={listScrollRef} className={`${chrome.paneList} ${styles.list}`}>
@@ -499,8 +471,17 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               onViewDiff={(entry) => void openFile(entry.path, { entry, initialDiff: true })}
             />
           ) : null}
-          {!preview ? <ReviewBatchDock sessionId={session.id} /> : null}
         </div>
+
+        {splitWorkbench && showTree ? (
+          <div
+            className={chrome.splitDrag}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整目录树宽度"
+            onPointerDown={onTreeDrag}
+          />
+        ) : null}
 
         <div hidden={!splitWorkbench && !preview} className={editorClass}>
           {showTabBar ? (
@@ -510,8 +491,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               compact={!splitWorkbench}
               onSelect={handleSelectTab}
               onClose={handleCloseTab}
-              onCloseOthers={handleCloseOtherTabs}
-              onCloseAll={handleCloseAllTabs}
             />
           ) : null}
           {loadingFile && preview ? (

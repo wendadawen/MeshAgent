@@ -17,7 +17,6 @@ import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnh
 import { extractIdentifierFromSelection } from "../../lib/codeOutline";
 import { getFileScroll, saveFileScroll } from "../../state/codeReader";
 import { usePrefs } from "../../state/prefs";
-import { nextLineSelection, type LineSelection } from "../../state/reviewAnnotations";
 import { openWorkspaceSearch } from "../../state/ui";
 import {
   highlightDocumentLines,
@@ -26,7 +25,6 @@ import {
   MAX_LINE_HIGHLIGHT_LEN,
   renderSyntaxNodes,
 } from "./filePreviewHelpers";
-import { ReviewBatchDock, ReviewSelectionBar } from "./ReviewQuoteBar";
 import syntaxStyles from "../../components/syntax.module.css";
 import readerStyles from "./CodeReader.module.css";
 import styles from "./FilesTab.module.css";
@@ -123,24 +121,13 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     searchJumpKey,
   } = props;
   const fontScalePref = usePrefs((s) => s.fontScale);
-  const canSelectLines = Boolean(sessionId && sourceLength > 0);
   const canSearchSymbol = Boolean(sessionId || onSearchSymbol);
-  const [selection, setSelection] = useState<LineSelection | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [wrapLimit, setWrapLimit] = useState(WRAP_BATCH_SIZE);
 
   useEffect(() => {
-    setSelection(null);
     setSelectedSymbol(null);
   }, [sessionId, filePath, lines, canSearchSymbol]);
-
-  const handleSelectLine = useCallback(
-    (lineNo: number, shiftKey: boolean) => {
-      if (!canSelectLines || lineNo < 1 || lineNo > lines.length) return;
-      setSelection((prev) => nextLineSelection(prev, filePath, lineNo, shiftKey));
-    },
-    [canSelectLines, filePath, lines.length],
-  );
 
   const syncSelectedSymbol = useCallback(() => {
     if (!canSearchSymbol) {
@@ -372,13 +359,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const isSearchActive = activeSearchLine === no;
     const isSearchMatch = matchedLineSet.has(no);
     const isTargetHit = Boolean(targetLine && targetLine >= 1 && no >= targetLine && no <= endLine);
-    const isSelected = Boolean(
-      selection &&
-      selection.path === filePath &&
-      no >= selection.startLine &&
-      no <= selection.endLine,
-    );
-    const isHit = isSelected || isSearchActive || isTargetHit;
+    const isHit = isSearchActive || isTargetHit;
     const lineCls = [
       styles.codeLine,
       wordWrap ? readerStyles.codeLineWrap : "",
@@ -408,25 +389,8 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
             ? searchHitRef
             : undefined;
     rows.push(
-      <div
-        key={no}
-        data-code-line={no}
-        data-selected={isSelected ? "true" : undefined}
-        ref={lineRef}
-        className={lineCls}
-      >
-        {canSelectLines ? (
-          <button
-            type="button"
-            className={lineNoCls}
-            aria-label={`选择第 ${no} 行`}
-            onClick={(e) => handleSelectLine(no, e.shiftKey)}
-          >
-            {no}
-          </button>
-        ) : (
-          <span className={lineNoCls}>{no}</span>
-        )}
+      <div key={no} data-code-line={no} ref={lineRef} className={lineCls}>
+        <span className={lineNoCls}>{no}</span>
         <span className={lineTextCls} data-indent={lineIndents[i] ? lineIndents[i] : undefined}>
           {renderLine(i)}
         </span>
@@ -441,13 +405,6 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
 
   return (
     <>
-      {sessionId && selection ? (
-        <ReviewSelectionBar
-          sessionId={sessionId}
-          selection={selection}
-          onClear={() => setSelection(null)}
-        />
-      ) : null}
       {selectedSymbol && canSearchSymbol ? (
         <div className={readerStyles.symbolBar} role="region" aria-label="标识符引用搜索">
           <button
@@ -502,7 +459,6 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
           </div>
         ) : null}
       </div>
-      {sessionId ? <ReviewBatchDock sessionId={sessionId} /> : null}
     </>
   );
 });

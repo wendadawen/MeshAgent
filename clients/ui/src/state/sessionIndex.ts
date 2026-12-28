@@ -203,7 +203,7 @@ type ReconciledSessionsListener = (hubId: string | null, keepIds: ReadonlySet<st
 const droppedListeners = new Set<DroppedSessionsListener>();
 const reconciledListeners = new Set<ReconciledSessionsListener>();
 
-/** 注册会话列表权威裁剪后的清理回调（解开 ingest 与 notifyToast/reviewAnnotations 之间的环依赖）。 */
+/** 注册会话列表权威裁剪后的清理回调（解开 ingest 与 notifyToast 之间的环依赖）。 */
 export function onSessionsDropped(listener: DroppedSessionsListener): () => void {
   droppedListeners.add(listener);
   return () => {

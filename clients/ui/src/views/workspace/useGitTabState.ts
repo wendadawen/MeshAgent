@@ -14,7 +14,7 @@ import {
 } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { buildBranchGroups, layoutGitGraph } from "./gitGraph";
+import { buildBranchGroups, CURRENT_BRANCH_VALUE, layoutGitGraph } from "./gitGraph";
 
 export const fileDiffKey = (sha: string, path: string) => `${sha}\0${path}`;
 
@@ -53,7 +53,7 @@ export function useGitTabState(session: Session, active: boolean) {
   const connected = useMesh((s) => s.connection.state === "connected");
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [loading, setLoading] = useState(false);
-  const [selectedBranch, setSelectedBranch] = useState("");
+  const [selectedBranch, setSelectedBranch] = useState(CURRENT_BRANCH_VALUE);
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
   const [dirtyCollapsed, setDirtyCollapsed] = useState(false);
@@ -119,10 +119,14 @@ export function useGitTabState(session: Session, active: boolean) {
         );
         if (!alive()) return;
         prevLimitRef.current = null;
-        // 若所选分支已被外部删除或仓库已无可用分支，自动回退至「全部分支」避免持续携带无效分支参数。
-        if (branchVal && !data.branches.some((b) => b.name === branchVal)) {
+        // 若用户显式选中的命名分支已被外部删除，自动回退至当前默认分支避免持续携带无效参数。
+        if (
+          branchVal &&
+          branchVal !== CURRENT_BRANCH_VALUE &&
+          !data.branches.some((b) => b.name === branchVal)
+        ) {
           setGraph(data);
-          setSelectedBranch("");
+          setSelectedBranch(CURRENT_BRANCH_VALUE);
           return;
         }
         setGraph(data);
@@ -415,7 +419,7 @@ export function useGitTabState(session: Session, active: boolean) {
       prevSessionIdRef.current = session.id;
       setDirtyCollapsed(false);
       setDirtyFilter("");
-      setSelectedBranch("");
+      setSelectedBranch(CURRENT_BRANCH_VALUE);
       setLimit(80);
       setGraph(null);
     }
@@ -436,7 +440,22 @@ export function useGitTabState(session: Session, active: boolean) {
     return files.filter((f) => f.path.toLowerCase().includes(dirtyKeyword));
   }, [graph?.dirty_files, dirtyKeyword]);
 
-  const branchGroups = useMemo(() => buildBranchGroups(graph?.branches ?? []), [graph?.branches]);
+  const currentBranchName = useMemo(
+    () =>
+      graph?.branches.find((b) => b.current && !b.remote)?.name ??
+      (graph?.branch && graph.branch !== CURRENT_BRANCH_VALUE ? graph.branch : undefined),
+    [graph],
+  );
+  const branchGroups = useMemo(
+    () => buildBranchGroups(graph?.branches ?? [], currentBranchName),
+    [graph?.branches, currentBranchName],
+  );
+  const activeBranchValue =
+    selectedBranch === CURRENT_BRANCH_VALUE &&
+    currentBranchName &&
+    graph?.branches.some((b) => !b.remote && b.name === currentBranchName)
+      ? currentBranchName
+      : selectedBranch;
   const rows = useMemo(() => layoutGitGraph(graph?.commits ?? []), [graph?.commits]);
 
   const selectBranch = useCallback(
@@ -492,6 +511,7 @@ export function useGitTabState(session: Session, active: boolean) {
     graph,
     loading,
     selectedBranch,
+    activeBranchValue,
     selectBranch,
     searchText,
     setSearchText,

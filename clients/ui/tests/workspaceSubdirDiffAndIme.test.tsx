@@ -2,7 +2,6 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearReviewAnnotations } from "../src/state/reviewAnnotations";
 import { useMesh } from "../src/state/store";
 import type { FileContent, GitCommitDetail } from "../src/state/types";
 import { openWorkspaceCommit, openWorkspaceFile } from "../src/state/ui";
@@ -33,7 +32,6 @@ const SUBDIR_DIFF = [
 ].join("\n");
 
 beforeEach(() => {
-  clearReviewAnnotations("s-sub");
   resetMeshState({
     hubId: "hub-b6-ws",
     connection: testConnectedState("hub-b6-ws", "Hub B6 WS"),
@@ -41,14 +39,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  clearReviewAnnotations("s-sub");
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", () => {
-  it("GitDirtyDiffPane 与 GitCommitDetailPane 引用按钮及选行批注统一换算为工作区相对路径，同时保持 Diff 行高亮", () => {
+  it("GitDirtyDiffPane 与 GitCommitDetailPane 的更多菜单「打开文件」统一换算为工作区相对路径，且不显示冗余引用与选行横幅", () => {
     const dirtyView = render(
       <GitDirtyDiffPane
         sessionId="s-sub"
@@ -61,17 +58,11 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "引用" }));
-    expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts");
-    useMesh.setState({ composerInsert: null });
-
-    // 点击第 2 行行号：选区条显示工作区路径 src/index.ts:L2，且 Diff 行保持 data-selected="true"
-    fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }));
-    expect(screen.getByText("src/index.ts:L2")).toBeTruthy();
-    expect(dirtyView.container.querySelectorAll('[data-selected="true"]')).toHaveLength(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "直接引用" }));
-    expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts:L2");
+    expect(screen.queryByRole("button", { name: "引用" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "选择第 2 行" })).toBeNull();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "打开文件" }));
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
     dirtyView.unmount();
 
     const detail: GitCommitDetail = {
@@ -99,13 +90,11 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       />,
     );
 
-    const quoteBtns = screen.getAllByTitle("引用文件路径");
-    useMesh.setState({ composerInsert: null });
-    fireEvent.click(quoteBtns[0]!);
-    expect(useMesh.getState().composerInsert?.text).toBe("@src/index.ts");
-    useMesh.setState({ composerInsert: null });
-    fireEvent.click(quoteBtns[1]!);
-    expect(useMesh.getState().composerInsert?.text).toBe("@../../docs/arch.md");
+    const openBtns = screen.getAllByTitle("在文件面板打开");
+    fireEvent.click(openBtns[0]!);
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
+    fireEvent.click(openBtns[1]!);
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("../../docs/arch.md");
     filesView.unmount();
 
     const commitView = render(
@@ -122,12 +111,14 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }));
-    expect(screen.getByText("src/index.ts:L2")).toBeTruthy();
-    expect(commitView.container.querySelectorAll('[data-selected="true"]')).toHaveLength(1);
+    expect(commitView.queryByRole("button", { name: "引用" })).toBeNull();
+    expect(commitView.queryByRole("button", { name: "选择第 2 行" })).toBeNull();
+    fireEvent.click(commitView.getByTitle("更多操作"));
+    fireEvent.click(commitView.getByRole("menuitem", { name: "打开文件" }));
+    expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
   });
 
-  it("FileDiffView 拆分 workspacePath 与 gitQueryPath，请求用仓库路径而选行引用/批注归属用工作区路径", async () => {
+  it("FileDiffView 拆分 workspacePath 与 gitQueryPath，请求用仓库路径", async () => {
     const diffSpy = vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
       diff: SUBDIR_DIFF,
       truncated: false,
@@ -163,22 +154,10 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       headSha: undefined,
     });
 
-    // 选行并Shift扩展区间：Diff 行正常高亮，选区与批注回流一律使用 src/index.ts 而非 packages/web/src/index.ts
-    fireEvent.click(screen.getByRole("button", { name: "选择第 1 行" }));
-    fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }), { shiftKey: true });
-    expect(screen.getByText("src/index.ts:L1-L2")).toBeTruthy();
-    expect(view.container.querySelectorAll('[data-selected="true"]')).toHaveLength(2);
-
-    fireEvent.click(screen.getByRole("button", { name: "添加批注" }));
-    fireEvent.change(screen.getByPlaceholderText(/输入行内审查批注/), {
-      target: { value: "核对子目录导出" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "暂存批注" }));
-    fireEvent.click(screen.getByRole("button", { name: "一键汇总回流输入框" }));
-    expect(useMesh.getState().composerInsert?.text).toContain(
-      "@src/index.ts:L1-L2：核对子目录导出",
-    );
-    expect(useMesh.getState().composerInsert?.text).not.toContain("packages/web");
+    // Diff 视图不再暴露行选择、直接引用或添加批注控件
+    expect(screen.queryByRole("button", { name: /选择第 1 行/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "直接引用" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加批注" })).toBeNull();
 
     // 单独挂载 FileDiffView 验证直接传 path + gitPath 行为一致
     view.unmount();
@@ -270,7 +249,8 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
     // 2) Markdown 文件手动切到 Diff 后 -> 再通过无行号 openWorkspaceFile 打开同文件 -> 自动回切渲染预览视图
     openWorkspaceFile(session.id, "README.md");
     await screen.findByRole("heading", { name: "文档标题" });
-    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看 Diff" }));
     await screen.findByText(diffLine("+diffLineFor_README.md"));
 
     openWorkspaceFile(session.id, "README.md");
