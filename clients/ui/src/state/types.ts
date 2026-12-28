@@ -241,7 +241,7 @@ export interface ReviewFileItem {
 export interface FileOpenRequest {
   sessionId: string;
   path: string;
-  kind?: "file" | "dir";
+  kind?: "file" | "dir" | "search";
   line?: number;
   endLine?: number;
   initialDiff?: boolean;

@@ -8,6 +8,7 @@ import type { PermissionMode } from "./types";
 
 export type ThemePref = "system" | "light" | "dark";
 export type SendKey = "enter" | "mod";
+export type DiffLayout = "unified" | "split";
 
 export interface NotifyPrefs {
   approval: boolean;
@@ -32,6 +33,12 @@ interface Prefs {
   panelExpanded: boolean;
   panelMaximized: boolean;
   inputMin: number;
+  /** 代码视图自动换行覆盖：null 表示跟随默认（窄屏开、桌面关）。 */
+  codeWrap: boolean | null;
+  /** Diff 审阅布局偏好（仅容器够宽时生效 split，窄屏始终 unified）。 */
+  diffLayout: DiffLayout;
+  /** 桌面宽屏双栏工作区是否展开左侧目录树。 */
+  filesTreePinned: boolean;
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
   lastHubId: string | null;
   notify: NotifyPrefs;
@@ -48,7 +55,7 @@ interface Prefs {
 
 export const SIZE = {
   side: { def: 268, min: 220, max: 440 },
-  panel: { def: 420, min: 280 },
+  panel: { def: 520, min: 280 },
 } as const;
 
 const PREFS_STORAGE_KEY = "meshagent.v4.prefs";
@@ -88,6 +95,9 @@ const SCALAR_KEYS = [
   "panelWidth",
   "panelExpanded",
   "inputMin",
+  "codeWrap",
+  "diffLayout",
+  "filesTreePinned",
   "lastHubId",
 ] as const;
 
@@ -148,6 +158,9 @@ function sanitizePersistedFields(raw: unknown, base: PersistedPrefs): PersistedP
     panelWidth: clampPositive(src.panelWidth, SIZE.panel.def, SIZE.panel.min, PANEL_WIDTH_MAX),
     panelExpanded: typeof src.panelExpanded === "boolean" ? src.panelExpanded : false,
     inputMin: clampNonNeg(src.inputMin, 0, INPUT_MIN_MAX),
+    codeWrap: typeof src.codeWrap === "boolean" ? src.codeWrap : null,
+    diffLayout: src.diffLayout === "unified" ? "unified" : "split",
+    filesTreePinned: typeof src.filesTreePinned === "boolean" ? src.filesTreePinned : true,
     lastHubId:
       typeof src.lastHubId === "string" && src.lastHubId.trim() && isSafeKey(src.lastHubId)
         ? src.lastHubId
@@ -167,11 +180,19 @@ const DEFAULT_PERSISTED: PersistedPrefs = {
   panelWidth: SIZE.panel.def,
   panelExpanded: false,
   inputMin: 0,
+  codeWrap: null,
+  diffLayout: "split",
+  filesTreePinned: true,
   lastHubId: null,
   notify: DEFAULT_NOTIFY,
   last: DEFAULT_LAST,
   lastByHub: nullRecord<LastChoice>(),
 };
+
+/** 解析当前视口下代码视图是否自动换行（未手动覆盖时窄屏默认开启、桌面默认关闭）。 */
+export function resolveCodeWrap(pref: boolean | null, narrow: boolean): boolean {
+  return pref === null ? narrow : pref;
+}
 
 /** 结合当前 Hub 历史与全局默认偏好生成新建会话初始值（纯函数，避免在 Zustand selector 中构造新引用）。 */
 export function resolveLastChoice(
@@ -194,6 +215,9 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
     panelWidth: current.panelWidth,
     panelExpanded: current.panelExpanded,
     inputMin: current.inputMin,
+    codeWrap: current.codeWrap,
+    diffLayout: current.diffLayout,
+    filesTreePinned: current.filesTreePinned,
     lastHubId: current.lastHubId,
     notify: current.notify,
     last: current.last,
@@ -347,6 +371,9 @@ export const usePrefs = create<Prefs>()(
       panelExpanded: false,
       panelMaximized: false,
       inputMin: 0,
+      codeWrap: null,
+      diffLayout: "split",
+      filesTreePinned: true,
       lastHubId: null,
       notify: { ...DEFAULT_NOTIFY },
       last: { ...DEFAULT_LAST },
@@ -354,6 +381,16 @@ export const usePrefs = create<Prefs>()(
       set: (patch) =>
         set((s) => {
           const safePatch = { ...patch };
+          if (hasOwn(patch, "codeWrap")) {
+            safePatch.codeWrap = typeof patch.codeWrap === "boolean" ? patch.codeWrap : null;
+          }
+          if (hasOwn(patch, "diffLayout")) {
+            safePatch.diffLayout = patch.diffLayout === "unified" ? "unified" : "split";
+          }
+          if (hasOwn(patch, "filesTreePinned")) {
+            safePatch.filesTreePinned =
+              typeof patch.filesTreePinned === "boolean" ? patch.filesTreePinned : true;
+          }
           if (hasOwn(patch, "lastHubId")) {
             safePatch.lastHubId =
               typeof patch.lastHubId === "string" &&

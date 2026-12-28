@@ -12,7 +12,7 @@ import {
   switchHubDrafts,
   syncHubDraftText,
 } from "../src/state/drafts";
-import { usePrefs } from "../src/state/prefs";
+import { resolveCodeWrap, SIZE, usePrefs } from "../src/state/prefs";
 import {
   flushQuestionDrafts,
   getQuestionDraft,
@@ -294,5 +294,38 @@ describe("prefs hardening", () => {
       false,
     );
     expect(usePrefs.getState().lastByHub.ok?.dir).toBe("/ok");
+  });
+
+  it("code reading prefs default values, resolveCodeWrap, and persistence sanitization", () => {
+    expect(SIZE.panel.def).toBe(520);
+    expect(SIZE.panel.min).toBe(280);
+    expect(resolveCodeWrap(null, true)).toBe(true);
+    expect(resolveCodeWrap(null, false)).toBe(false);
+    expect(resolveCodeWrap(true, false)).toBe(true);
+    expect(resolveCodeWrap(false, true)).toBe(false);
+
+    window.localStorage.setItem(
+      "meshagent.v4.prefs",
+      JSON.stringify({
+        state: { codeWrap: "bad", diffLayout: "invalid", filesTreePinned: 1 },
+        version: 0,
+      }),
+    );
+    usePrefs.persist.rehydrate();
+    expect(usePrefs.getState().codeWrap).toBeNull();
+    expect(usePrefs.getState().diffLayout).toBe("split");
+    expect(usePrefs.getState().filesTreePinned).toBe(true);
+
+    usePrefs.getState().set({
+      codeWrap: true,
+      diffLayout: "unified",
+      filesTreePinned: false,
+    });
+    const saved = JSON.parse(window.localStorage.getItem("meshagent.v4.prefs") ?? "{}") as {
+      state?: { codeWrap?: boolean | null; diffLayout?: string; filesTreePinned?: boolean };
+    };
+    expect(saved.state?.codeWrap).toBe(true);
+    expect(saved.state?.diffLayout).toBe("unified");
+    expect(saved.state?.filesTreePinned).toBe(false);
   });
 });
