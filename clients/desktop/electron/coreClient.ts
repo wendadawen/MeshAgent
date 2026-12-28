@@ -20,10 +20,10 @@ export interface CorePaths {
 }
 
 export function resolveCorePaths(): CorePaths {
-  const appDataDir = path.join(app.getPath("appData"), "dev.meshagent.desktop");
+  const appDataDir = app.getPath("userData");
   const appCacheDir =
     process.platform === "darwin"
-      ? path.join(app.getPath("home"), "Library", "Caches", "dev.meshagent.desktop")
+      ? path.join(app.getPath("home"), "Library", "Caches", "MeshAgent")
       : path.join(app.getPath("userData"), "cache");
   const downloadsDir = app.getPath("downloads");
   let appBundlePath: string | null = null;

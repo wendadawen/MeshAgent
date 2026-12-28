@@ -44,22 +44,22 @@ pub fn config_from_env() -> CoreConfig {
     let app_data_dir = env_path("MESHAGENT_APP_DATA_DIR").unwrap_or_else(|| {
         #[cfg(target_os = "macos")]
         {
-            home.join("Library/Application Support/dev.meshagent.desktop")
+            home.join("Library/Application Support/MeshAgent")
         }
         #[cfg(not(target_os = "macos"))]
         {
-            home.join(".config/dev.meshagent.desktop")
+            home.join(".config/MeshAgent")
         }
     });
 
     let app_cache_dir = env_path("MESHAGENT_APP_CACHE_DIR").unwrap_or_else(|| {
         #[cfg(target_os = "macos")]
         {
-            home.join("Library/Caches/dev.meshagent.desktop")
+            home.join("Library/Caches/MeshAgent")
         }
         #[cfg(not(target_os = "macos"))]
         {
-            home.join(".cache/dev.meshagent.desktop")
+            home.join(".cache/MeshAgent")
         }
     });
 
