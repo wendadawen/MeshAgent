@@ -1,6 +1,8 @@
-// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：独立单栏行号、语法高亮、词级差异与自动换行。
+// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：
+// - 不换行模式：整文件仅左右两列各自拥有统一横向滚动区并双向同步横滚，彻底消除行内滚动条与文本裁切；
+// - 自动换行模式：逐行 Grid 等高对齐，天然零横向滚动条。
 
-import { memo, type MouseEvent } from "react";
+import { memo, useCallback, useRef, type MouseEvent } from "react";
 import { highlightDiffLine } from "./diffHighlight";
 import { splitDiffLinePrefix, type SideBySideRow, type WordDiffSegment } from "./diffWord";
 import type { ParsedDiffLine } from "./diffParser";
@@ -13,9 +15,10 @@ function splitCellClass(
   selected: boolean,
   clickable: boolean,
   isLeft: boolean,
+  inGrid: boolean,
 ): string {
   const parts = [styles.splitCell];
-  if (isLeft) parts.push(styles.splitCellLeft);
+  if (inGrid && isLeft) parts.push(styles.splitCellLeft);
   if (!line) {
     parts.push(styles.splitEmpty);
     return parts.join(" ");
@@ -45,16 +48,28 @@ const SplitCell = memo(function SplitCell(props: {
   line: ParsedDiffLine | null;
   wordSegments?: readonly WordDiffSegment[] | null;
   isLeft: boolean;
+  inGrid: boolean;
   selectable: boolean;
   selected: boolean;
   keyPrefix: string;
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
-  const { filePath, line, wordSegments, isLeft, selectable, selected, keyPrefix, onLineClick } =
-    props;
+  const {
+    filePath,
+    line,
+    wordSegments,
+    isLeft,
+    inGrid,
+    selectable,
+    selected,
+    keyPrefix,
+    onLineClick,
+  } = props;
 
   if (!line) {
-    return <div className={splitCellClass(null, false, false, isLeft)} aria-hidden="true" />;
+    return (
+      <div className={splitCellClass(null, false, false, isLeft, inGrid)} aria-hidden="true" />
+    );
   }
 
   const lineNo = isLeft ? line.oldLine : line.newLine;
@@ -87,7 +102,7 @@ const SplitCell = memo(function SplitCell(props: {
 
   return (
     <div
-      className={splitCellClass(line, selected, clickable, isLeft)}
+      className={splitCellClass(line, selected, clickable, isLeft, inGrid)}
       data-diff-kind={line.kind}
       data-selected={selected ? "true" : undefined}
     >
@@ -122,48 +137,146 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
   const { filePath, rows, wordWrap, selectable, selectedRange, onLineClick } = props;
-  const bodyCls = wordWrap ? `${styles.splitBody} ${styles.wrap}` : styles.splitBody;
+  const leftPaneRef = useRef<HTMLDivElement | null>(null);
+  const rightPaneRef = useRef<HTMLDivElement | null>(null);
+  const syncingRef = useRef<"left" | "right" | null>(null);
 
-  return (
-    <div className={bodyCls}>
-      {rows.map((row) => {
-        if (row.kind === "span") {
-          const spanCls =
-            row.line.kind === "hunk"
-              ? `${styles.splitSpanRow} ${styles.hunk}`
-              : `${styles.splitSpanRow} ${styles.meta}`;
+  const handlePaneScroll = useCallback((source: "left" | "right") => {
+    if (syncingRef.current && syncingRef.current !== source) {
+      syncingRef.current = null;
+      return;
+    }
+    const from = source === "left" ? leftPaneRef.current : rightPaneRef.current;
+    const to = source === "left" ? rightPaneRef.current : leftPaneRef.current;
+    if (!from || !to) return;
+    const maxScroll = Math.max(0, to.scrollWidth - to.clientWidth);
+    const next = Math.min(from.scrollLeft, maxScroll);
+    if (to.scrollLeft !== next) {
+      syncingRef.current = source;
+      to.scrollLeft = next;
+    }
+  }, []);
+
+  if (wordWrap) {
+    return (
+      <div className={`${styles.splitBody} ${styles.wrap}`}>
+        {rows.map((row) => {
+          if (row.kind === "span") {
+            const spanCls =
+              row.line.kind === "hunk"
+                ? `${styles.splitSpanRow} ${styles.hunk}`
+                : `${styles.splitSpanRow} ${styles.meta}`;
+            return (
+              <div key={row.key} className={spanCls} data-diff-kind={row.line.kind}>
+                <span className={styles.code}>{row.line.text || " "}</span>
+              </div>
+            );
+          }
+
           return (
-            <div key={row.key} className={spanCls} data-diff-kind={row.line.kind}>
-              <span className={styles.code}>{row.line.text || " "}</span>
+            <div key={row.key} className={styles.splitRow}>
+              <SplitCell
+                filePath={filePath}
+                line={row.left}
+                wordSegments={row.wordDiff?.oldSegments}
+                isLeft
+                inGrid
+                selectable={selectable}
+                selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
+                keyPrefix={`${row.key}:l`}
+                onLineClick={onLineClick}
+              />
+              <SplitCell
+                filePath={filePath}
+                line={row.right}
+                wordSegments={row.wordDiff?.newSegments}
+                isLeft={false}
+                inGrid
+                selectable={selectable}
+                selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
+                keyPrefix={`${row.key}:r`}
+                onLineClick={onLineClick}
+              />
             </div>
           );
-        }
+        })}
+      </div>
+    );
+  }
 
-        return (
-          <div key={row.key} className={styles.splitRow}>
-            <SplitCell
-              filePath={filePath}
-              line={row.left}
-              wordSegments={row.wordDiff?.oldSegments}
-              isLeft
-              selectable={selectable}
-              selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
-              keyPrefix={`${row.key}:l`}
-              onLineClick={onLineClick}
-            />
-            <SplitCell
-              filePath={filePath}
-              line={row.right}
-              wordSegments={row.wordDiff?.newSegments}
-              isLeft={false}
-              selectable={selectable}
-              selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
-              keyPrefix={`${row.key}:r`}
-              onLineClick={onLineClick}
-            />
-          </div>
-        );
-      })}
+  return (
+    <div className={styles.splitColumns}>
+      <div
+        ref={leftPaneRef}
+        className={`${styles.splitScrollPane} ${styles.splitScrollPaneLeft}`}
+        onScroll={() => handlePaneScroll("left")}
+      >
+        <div className={styles.splitScrollInner}>
+          {rows.map((row) => {
+            if (row.kind === "span") {
+              const spanCls =
+                row.line.kind === "hunk"
+                  ? `${styles.splitSpanCell} ${styles.hunk}`
+                  : `${styles.splitSpanCell} ${styles.meta}`;
+              return (
+                <div key={`${row.key}:l`} className={spanCls} data-diff-kind={row.line.kind}>
+                  <span className={styles.code}>{row.line.text || " "}</span>
+                </div>
+              );
+            }
+            return (
+              <SplitCell
+                key={`${row.key}:l`}
+                filePath={filePath}
+                line={row.left}
+                wordSegments={row.wordDiff?.oldSegments}
+                isLeft
+                inGrid={false}
+                selectable={selectable}
+                selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
+                keyPrefix={`${row.key}:l`}
+                onLineClick={onLineClick}
+              />
+            );
+          })}
+        </div>
+      </div>
+
+      <div
+        ref={rightPaneRef}
+        className={styles.splitScrollPane}
+        onScroll={() => handlePaneScroll("right")}
+      >
+        <div className={styles.splitScrollInner}>
+          {rows.map((row) => {
+            if (row.kind === "span") {
+              const spanCls =
+                row.line.kind === "hunk"
+                  ? `${styles.splitSpanCell} ${styles.hunk}`
+                  : `${styles.splitSpanCell} ${styles.meta}`;
+              return (
+                <div key={`${row.key}:r`} className={spanCls} aria-hidden="true">
+                  <span className={styles.code}> </span>
+                </div>
+              );
+            }
+            return (
+              <SplitCell
+                key={`${row.key}:r`}
+                filePath={filePath}
+                line={row.right}
+                wordSegments={row.wordDiff?.newSegments}
+                isLeft={false}
+                inGrid={false}
+                selectable={selectable}
+                selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
+                keyPrefix={`${row.key}:r`}
+                onLineClick={onLineClick}
+              />
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 });

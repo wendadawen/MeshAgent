@@ -251,7 +251,7 @@ describe("buildBlockDiffModel Side-by-Side 配对与补位", () => {
   });
 });
 
-describe("DiffLines 视图增强（语法高亮、自动换行、分栏与工具栏回调）", () => {
+describe("DiffLines 视图增强（语法高亮、自动换行、整列横滚左右对照）", () => {
   const sampleDiff = [
     "diff --git a/src/sample.ts b/src/sample.ts",
     "--- a/src/sample.ts",
@@ -263,15 +263,11 @@ describe("DiffLines 视图增强（语法高亮、自动换行、分栏与工具
     " export { base, count };",
   ].join("\n");
 
-  it("Unified 模式下渲染语法高亮、词级 <mark> 并保留完整 textContent 供测试查询", () => {
-    const onToggleWrap = vi.fn();
-    const onToggleLayout = vi.fn();
+  it("Unified 模式下渲染语法高亮、词级 <mark> 并保留完整 textContent，单文件不绘制多余工具栏行", () => {
     const { container } = render(
       createElement(DiffLines, {
         diff: sampleDiff,
         variant: "pane",
-        onToggleWrap,
-        onToggleLayout,
       }),
     );
 
@@ -284,14 +280,11 @@ describe("DiffLines 视图增强（语法高亮、自动换行、分栏与工具
     ).toBeTruthy();
     expect(container.querySelector(".hljs-keyword")).not.toBeNull();
     expect(container.querySelectorAll("mark")).toHaveLength(2);
-
-    fireEvent.click(screen.getByRole("button", { name: "自动换行" }));
-    fireEvent.click(screen.getByRole("button", { name: "左右对照" }));
-    expect(onToggleWrap).toHaveBeenCalledTimes(1);
-    expect(onToggleLayout).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "自动换行" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "左右对照" })).toBeNull();
   });
 
-  it("仅 variant='pane' 且 layout='split' 启用左右对照视图并支持点击选行", () => {
+  it("仅 variant='pane' 且 layout='split' 启用左右对照视图：不换行时采用左右整列同步横滚并支持点击选行", () => {
     const onLineClick = vi.fn();
     const cardView = render(
       createElement(DiffLines, {
@@ -316,6 +309,17 @@ describe("DiffLines 视图增强（语法高亮、自动换行、分栏与工具
     );
     expect(splitView.container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(4);
     expect(splitView.container.querySelectorAll("mark")).toHaveLength(2);
+    const panes = splitView.container.querySelectorAll('[class*="splitScrollPane"]');
+    expect(panes).toHaveLength(2);
+
+    const [leftPane, rightPane] = Array.from(panes) as HTMLDivElement[];
+    Object.defineProperty(leftPane!, "scrollWidth", { value: 900, configurable: true });
+    Object.defineProperty(leftPane!, "clientWidth", { value: 400, configurable: true });
+    Object.defineProperty(rightPane!, "scrollWidth", { value: 900, configurable: true });
+    Object.defineProperty(rightPane!, "clientWidth", { value: 400, configurable: true });
+    leftPane!.scrollLeft = 180;
+    fireEvent.scroll(leftPane!);
+    expect(rightPane!.scrollLeft).toBe(180);
 
     fireEvent.click(screen.getByRole("button", { name: "选择第 2 行" }));
     expect(onLineClick).toHaveBeenCalledWith(

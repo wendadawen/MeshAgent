@@ -1,4 +1,77 @@
-/* 工作区 Git 标签页主列表与顶栏样式（拓扑轨道与文件详情已拆至 GitCommitDetail.module.css）。 */
+/* 工作区 Git 标签页主列表、宽屏左图右 Diff 分栏与顶栏样式（拓扑轨道与文件详情已拆至 GitCommitDetail.module.css）。 */
+
+.gitWorkbench {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.gitSinglePane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.gitSidebar {
+  flex: none;
+  width: 300px;
+  border-right: 1px solid var(--color-line);
+}
+
+.gitDiffArea {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+
+.gitSidebar[hidden],
+.gitDiffArea[hidden] {
+  display: none;
+}
+
+.gitEmptyDiff {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-7) var(--space-5);
+  text-align: center;
+  color: var(--color-text-3);
+}
+
+.gitEmptyIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
+}
+
+.gitEmptyText {
+  margin: 0;
+  font-size: var(--fs-ui);
+  color: var(--color-text-2);
+}
+
+.gitEmptyActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
 
 .gitRoot {
   container-type: inline-size;
@@ -9,6 +82,10 @@
   flex-wrap: wrap;
   padding: 8px 10px 6px;
   border-bottom: none;
+}
+
+.headerTop {
+  display: contents;
 }
 
 .branchSelect {
@@ -173,6 +250,97 @@
 .refPill > span {
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.refInline {
+  flex: 0 1 auto;
+  max-width: 92px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--color-accent-soft);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 16px;
+  color: var(--color-accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 宽屏分栏左侧提交图谱：双行清爽顶栏 + 无外框卡片平铺 + 仿 VS Code 紧凑 28px 单行提交。 */
+[data-split-git="true"] .gitHeader {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+[data-split-git="true"] .headerTop {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+[data-split-git="true"] .branchSelect {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+
+[data-split-git="true"] .branchSelect button[aria-haspopup="listbox"] {
+  width: 100%;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+[data-split-git="true"] .dirtyChip {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+}
+
+[data-split-git="true"] .searchInput {
+  flex: none;
+  width: 100%;
+}
+
+[data-split-git="true"] .list {
+  gap: 0;
+  padding: 0 0 16px;
+}
+
+[data-split-git="true"] .commitCard {
+  padding: 4px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+[data-split-git="true"] .commitRow {
+  gap: 5px;
+  min-block-size: 28px;
+  padding-inline: 4px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-sm);
+  line-height: 18px;
+}
+
+[data-split-git="true"] .commitContent {
+  padding: 5px 0;
+  gap: 0;
+}
+
+[data-split-git="true"] .commitMain {
+  min-height: 18px;
+  gap: 5px;
+}
+
+[data-split-git="true"] .expandedWrap {
+  gap: 5px;
+  padding-inline: 4px 4px;
 }
 
 .commitMeta {

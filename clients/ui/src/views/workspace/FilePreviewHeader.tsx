@@ -50,6 +50,9 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onToggleTree?: () => void;
   wordWrap?: boolean;
   onToggleWrap?: () => void;
+  canSplitDiff?: boolean;
+  diffLayout?: "unified" | "split";
+  onToggleDiffLayout?: () => void;
   outlineSymbols?: readonly OutlineSymbol[];
   onSelectOutline?: (line: number) => void;
   targetLine?: number;
@@ -303,6 +306,18 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             onClick={props.onToggleWrap}
           >
             <Icon name="wrap" size={14} />
+          </IconButton>
+        ) : null}
+        {props.viewMode === "diff" && props.canSplitDiff && props.onToggleDiffLayout ? (
+          <IconButton
+            size="row"
+            title={props.diffLayout === "split" ? "单栏视图" : "左右对照"}
+            aria-label={props.diffLayout === "split" ? "单栏视图" : "左右对照"}
+            aria-pressed={props.diffLayout === "split"}
+            active={props.diffLayout === "split"}
+            onClick={props.onToggleDiffLayout}
+          >
+            <Icon name="split" size={14} />
           </IconButton>
         ) : null}
         {!props.deleted && !props.binary && props.viewMode !== "diff" ? (

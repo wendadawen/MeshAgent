@@ -20,10 +20,18 @@ const RAIL_NODE_Y = 17;
 const laneX = (lane: number) => 6 + lane * LANE_W;
 
 /** 提交拓扑轨道：绝对定位随行高延展，避免无 viewBox 的 SVG 触发 150px 固有高度撑大行高。 */
-export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
+export const CommitRail = memo(function CommitRail({
+  row,
+  compact = false,
+}: {
+  row: GraphRow;
+  compact?: boolean;
+}) {
   const width = row.columns * LANE_W;
   const x = laneX(row.lane);
   const merge = row.commit.parents.length > 1;
+  const baseH = compact ? 28 : RAIL_BASE_H;
+  const nodeY = compact ? 14 : RAIL_NODE_Y;
   const bottomExtensions = useMemo(() => {
     const seen = new Set<number>();
     const list: { lane: number; color: number }[] = [];
@@ -42,37 +50,30 @@ export const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
         {row.edges.map(({ from, to, color, part }, i) => {
           const a = laneX(from);
           const b = laneX(to);
-          const start = part === "out" ? RAIL_NODE_Y : 0;
-          const end = part === "in" ? RAIL_NODE_Y : RAIL_BASE_H;
+          const start = part === "out" ? nodeY : 0;
+          const end = part === "in" ? nodeY : baseH;
           const d =
             a === b
               ? `M${a} ${start}V${end}`
               : part === "in"
-                ? `M${a} 0 Q${a} ${RAIL_NODE_Y} ${b} ${RAIL_NODE_Y}`
-                : `M${a} ${RAIL_NODE_Y} Q${b} ${RAIL_NODE_Y} ${b} ${RAIL_BASE_H}`;
+                ? `M${a} 0 Q${a} ${nodeY} ${b} ${nodeY}`
+                : `M${a} ${nodeY} Q${b} ${nodeY} ${b} ${baseH}`;
           return <path key={i} d={d} data-track={color} />;
         })}
         {bottomExtensions.map(({ lane, color }) => {
           const bx = laneX(lane);
           return (
-            <line
-              key={`ext-${lane}`}
-              x1={bx}
-              y1={RAIL_BASE_H}
-              x2={bx}
-              y2="100%"
-              data-track={color}
-            />
+            <line key={`ext-${lane}`} x1={bx} y1={baseH} x2={bx} y2="100%" data-track={color} />
           );
         })}
         <g data-track={row.color}>
           <circle
             cx={x}
-            cy={RAIL_NODE_Y}
-            r={merge ? 4.5 : 4}
+            cy={nodeY}
+            r={merge ? (compact ? 4 : 4.5) : compact ? 3.5 : 4}
             className={merge ? styles.merge : styles.node}
           />
-          {merge ? <circle cx={x} cy={RAIL_NODE_Y} r={1.9} fill="currentColor" /> : null}
+          {merge ? <circle cx={x} cy={nodeY} r={1.8} fill="currentColor" /> : null}
         </g>
       </svg>
       <svg className={styles.railSizer} width={width} height={1} />
@@ -126,11 +127,13 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   files: readonly GitStatusFile[];
   totalCount: number;
   repoPrefix?: string;
+  selectedPath?: string | null;
+  selectedStaged?: boolean;
   filter: string;
   onFilterChange: (value: string) => void;
   onOpenDiff: (file: GitStatusFile | null) => void;
 }) {
-  const { sessionId, files, totalCount, repoPrefix, filter } = props;
+  const { sessionId, files, totalCount, repoPrefix, selectedPath, selectedStaged, filter } = props;
   return (
     <div className={styles.dirtyBox}>
       <div className={styles.dirtyHead}>
@@ -154,11 +157,16 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
         const safePath = sanitizeBidiDisplay(f.path);
         const safeName = sanitizeBidiDisplay(name);
         const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
+        const isSelected =
+          selectedPath !== null &&
+          selectedPath !== undefined &&
+          selectedPath === f.path &&
+          Boolean(selectedStaged) === Boolean(f.staged);
         return (
           <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
             <button
               type="button"
-              className={styles.fileRow}
+              className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
               title={safePath}
               onClick={() => props.onOpenDiff(f)}
             >
@@ -182,18 +190,20 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
               </span>
               {f.staged ? <Tag accent>暂存</Tag> : null}
             </button>
-            <IconButton
-              size="sm"
-              title="在文件面板打开"
-              onClick={() =>
-                openWorkspaceFile(
-                  sessionId,
-                  repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                )
-              }
-            >
-              <Icon name="external" size={12} />
-            </IconButton>
+            <span className={styles.rowActions}>
+              <IconButton
+                size="sm"
+                title="在文件面板打开"
+                onClick={() =>
+                  openWorkspaceFile(
+                    sessionId,
+                    repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                  )
+                }
+              >
+                <Icon name="external" size={12} />
+              </IconButton>
+            </span>
           </div>
         );
       })}
@@ -210,13 +220,23 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   selectedFile?: string | null;
   filter: string;
   standalone?: boolean;
+  compact?: boolean;
   rowSubject?: string;
   onFilterChange: (value: string) => void;
   onSelectFile: (path: string) => void;
   onClose?: () => void;
 }) {
-  const { sessionId, detail, repoPrefix, now, selectedFile, filter, standalone, rowSubject } =
-    props;
+  const {
+    sessionId,
+    detail,
+    repoPrefix,
+    now,
+    selectedFile,
+    filter,
+    standalone,
+    compact = false,
+    rowSubject,
+  } = props;
   const extraMessage = useMemo(() => {
     const full = detail.message.trim();
     if (!full) return "";
@@ -270,18 +290,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
         <span className={styles.expandedAuthor}>
           {detail.author} · {relAgo(detail.timestamp, now)}
         </span>
-        {standalone && props.onClose ? (
-          <IconButton size="sm" title="收起提交" onClick={props.onClose}>
-            <Icon name="x" size={12} />
-          </IconButton>
-        ) : null}
-      </div>
-
-      {extraMessage ? <div className={styles.detailMsg}>{extraMessage}</div> : null}
-
-      <div className={styles.sectionLabel}>
-        <span>修改了 {detail.files.length} 个文件</span>
-        {totals.additions > 0 || totals.deletions > 0 ? (
+        {compact && !standalone && (totals.additions > 0 || totals.deletions > 0) ? (
           <span className={styles.totalStats}>
             {totals.additions > 0 ? (
               <span className={styles.statAdd}>+{totals.additions}</span>
@@ -291,7 +300,30 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
             ) : null}
           </span>
         ) : null}
+        {standalone && props.onClose ? (
+          <IconButton size="sm" title="收起提交" onClick={props.onClose}>
+            <Icon name="x" size={12} />
+          </IconButton>
+        ) : null}
       </div>
+
+      {extraMessage ? <div className={styles.detailMsg}>{extraMessage}</div> : null}
+
+      {!compact || standalone ? (
+        <div className={styles.sectionLabel}>
+          <span>修改了 {detail.files.length} 个文件</span>
+          {totals.additions > 0 || totals.deletions > 0 ? (
+            <span className={styles.totalStats}>
+              {totals.additions > 0 ? (
+                <span className={styles.statAdd}>+{totals.additions}</span>
+              ) : null}
+              {totals.deletions > 0 ? (
+                <span className={styles.statDel}>-{totals.deletions}</span>
+              ) : null}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {detail.files.length >= 6 ? (
         <FilterInput
@@ -354,22 +386,28 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
                     ) : null}
                   </span>
                 </button>
-                <IconButton size="sm" title="在文件面板打开" onClick={() => handleOpenFile(f.path)}>
-                  <Icon name="external" size={12} />
-                </IconButton>
-                <IconButton
-                  size="sm"
-                  title="引用文件路径"
-                  onClick={() => {
-                    const mention = formatFileMention(
-                      repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                    );
-                    insertToComposer(sessionId, mention);
-                    toast(`已插入引用 ${sanitizeBidiDisplay(mention)}`, "check");
-                  }}
-                >
-                  <Icon name="inter" size={12} />
-                </IconButton>
+                <span className={styles.rowActions}>
+                  <IconButton
+                    size="sm"
+                    title="在文件面板打开"
+                    onClick={() => handleOpenFile(f.path)}
+                  >
+                    <Icon name="external" size={12} />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    title="引用文件路径"
+                    onClick={() => {
+                      const mention = formatFileMention(
+                        repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                      );
+                      insertToComposer(sessionId, mention);
+                      toast(`已插入引用 ${sanitizeBidiDisplay(mention)}`, "check");
+                    }}
+                  >
+                    <Icon name="inter" size={12} />
+                  </IconButton>
+                </span>
               </div>
             );
           })}

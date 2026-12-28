@@ -1,16 +1,7 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { observeElementResize } from "../../components/asyncHooks";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useElementWidth } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { detectCodeLanguage } from "../../components/syntax";
@@ -135,8 +126,8 @@ export function FilePreviewPane(props: {
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [outlineJump, setOutlineJump] = useState<{ line: number; tick: number } | null>(null);
-  const [containerWidth, setContainerWidth] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const containerWidth = useElementWidth(rootRef);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
@@ -145,18 +136,9 @@ export function FilePreviewPane(props: {
   const diffLayout = usePrefs((s) => s.diffLayout);
   const setPrefs = usePrefs((s) => s.set);
   const wordWrap = resolveCodeWrap(codeWrapPref, narrow);
-  const canSplitDiff = containerWidth >= 760;
+  const canSplitDiff = containerWidth >= 620;
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
-
-  useLayoutEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const sync = () =>
-      setContainerWidth((prev) => (prev === el.clientWidth ? prev : el.clientWidth));
-    sync();
-    return observeElementResize(el, sync);
-  }, []);
 
   const prettyJsonResult = useMemo(() => {
     if (!isJson || isBinary || file.truncated) return null;
@@ -405,6 +387,9 @@ export function FilePreviewPane(props: {
         onToggleTree={props.onToggleTree}
         wordWrap={wordWrap}
         onToggleWrap={handleToggleWrap}
+        canSplitDiff={canSplitDiff}
+        diffLayout={canSplitDiff ? diffLayout : "unified"}
+        onToggleDiffLayout={handleToggleDiffLayout}
         outlineSymbols={outlineSymbols}
         onSelectOutline={handleSelectOutline}
         targetLine={activeTargetLine}
@@ -472,9 +457,6 @@ export function FilePreviewPane(props: {
             autoOpened={diffAutoOpened}
             wordWrap={wordWrap}
             layout={canSplitDiff ? diffLayout : "unified"}
-            canSplit={canSplitDiff}
-            onToggleWrap={handleToggleWrap}
-            onToggleLayout={handleToggleDiffLayout}
             onEmptyAutoFallback={handleEmptyDiffFallback}
             onSwitchToSource={handleSwitchToSource}
             refreshTick={refreshTick}

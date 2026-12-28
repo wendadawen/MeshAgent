@@ -344,6 +344,66 @@
   min-width: 0;
 }
 
+.rowActions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 宽屏左图右 Diff 分栏模式：去卡片嵌套、压缩留白，仿 VS Code 紧凑清晰列表。 */
+[data-split-git="true"] .dirtyBox {
+  padding: 6px 6px 8px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border-bottom: 1px solid var(--color-line);
+}
+
+[data-split-git="true"] .dirtyHead {
+  margin-bottom: 4px;
+  padding: 0 4px;
+  font-size: var(--fs-2xs);
+}
+
+[data-split-git="true"] .dirtyBox .fileRow {
+  background: transparent;
+}
+
+[data-split-git="true"] .expandedPanel {
+  gap: 4px;
+  margin: 0 0 4px;
+  padding: 4px 4px 6px 8px;
+  border-left: 1px solid var(--color-line-strong);
+  border-radius: 0;
+  background: transparent;
+}
+
+[data-split-git="true"] .fileList {
+  gap: 1px;
+}
+
+[data-split-git="true"] .fileRow {
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font-size: var(--fs-sm);
+}
+
+[data-split-git="true"] .fileRowOn {
+  background: var(--color-accent-soft);
+  box-shadow: none;
+}
+
+[data-split-git="true"] .node {
+  stroke: var(--color-bg-grouped);
+}
+
+[data-split-git="true"] .merge {
+  fill: var(--color-bg-grouped);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .fileRow:hover {
     background: var(--color-hover);
@@ -352,6 +412,21 @@
   .stepBtn:not(:disabled):hover {
     background: var(--color-hover);
     color: var(--color-text);
+  }
+
+  [data-split-git="true"] .rowActions {
+    width: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  [data-split-git="true"] .fileRowWrap:hover .rowActions,
+  [data-split-git="true"] .fileRowWrap:focus-within .rowActions {
+    width: auto;
+    overflow: visible;
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 

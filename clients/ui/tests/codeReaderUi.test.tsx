@@ -279,7 +279,7 @@ describe("源码阅读器全面升级 UI 回归", () => {
     });
   });
 
-  it("FileDiffView 正确透传 wordWrap、split 布局与切换回调到 DiffLines", async () => {
+  it("FileDiffView 正确透传 wordWrap 与 split 布局到 DiffLines，且不在正文中冗余绘制第二行开关条", async () => {
     vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
       diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n",
       truncated: false,
@@ -287,33 +287,61 @@ describe("源码阅读器全面升级 UI 回归", () => {
       has_unstaged: true,
       has_staged: false,
     });
-    const onToggleWrap = vi.fn();
-    const onToggleLayout = vi.fn();
 
     const view = render(
-      <FileDiffView
-        sessionId="s1"
-        path="src/a.ts"
-        wordWrap
-        layout="split"
-        canSplit
-        onToggleWrap={onToggleWrap}
-        onToggleLayout={onToggleLayout}
-        refreshTick={0}
-      />,
+      <FileDiffView sessionId="s1" path="src/a.ts" wordWrap layout="split" refreshTick={0} />,
     );
 
-    const wrapBtn = await view.findByRole("button", { name: "自动换行" });
-    const layoutBtn = view.getByRole("button", { name: "单栏视图" });
-    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(layoutBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(view.container.querySelector('[class*="splitRow"]')).not.toBeNull();
+    await waitFor(() => expect(view.container.querySelector('[class*="splitRow"]')).not.toBeNull());
     expect(view.container.querySelector('[class*="wrap"]')).not.toBeNull();
+    expect(view.queryByRole("button", { name: "自动换行" })).toBeNull();
+    expect(view.queryByRole("button", { name: "单栏视图" })).toBeNull();
+  });
 
-    fireEvent.click(wrapBtn);
-    fireEvent.click(layoutBtn);
-    expect(onToggleWrap).toHaveBeenCalledTimes(1);
-    expect(onToggleLayout).toHaveBeenCalledTimes(1);
+  it("FilePreviewPane 在宽屏 Diff 模式下于单行顶栏提供换行与左右对照图标开关", async () => {
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(() => ({
+        width: 820,
+        height: 600,
+        top: 0,
+        left: 0,
+        right: 820,
+        bottom: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }));
+    try {
+      vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
+        diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n",
+        truncated: false,
+        source: "unstaged",
+        has_unstaged: true,
+        has_staged: false,
+      });
+
+      const view = render(
+        <FilePreviewPane
+          sessionId="s1"
+          file={testFile("src/a.ts", "const a = 2;\n", { git_status: "M" })}
+          gitStatus="M"
+          initialDiff
+          onBack={() => {}}
+          onRefresh={() => {}}
+        />,
+      );
+
+      const wrapBtn = await view.findByRole("button", { name: "自动换行" });
+      const layoutBtn = view.getByRole("button", { name: "单栏视图" });
+      expect(layoutBtn.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(wrapBtn);
+      fireEvent.click(layoutBtn);
+      expect(usePrefs.getState().codeWrap).toBe(true);
+      expect(usePrefs.getState().diffLayout).toBe("unified");
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it("桌面端将全屏阅读收进更多菜单消除双放大按钮混淆，双栏模式左侧显示目录树开关", async () => {

@@ -91,9 +91,6 @@ export const DiffLines = memo(function DiffLines(props: {
   selectedRange?: DiffSelectedRange | null;
   wordWrap?: boolean;
   layout?: "unified" | "split";
-  onToggleWrap?: () => void;
-  onToggleLayout?: () => void;
-  canSplit?: boolean;
   onLineClick?: (info: DiffLineClickInfo) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -107,9 +104,6 @@ export const DiffLines = memo(function DiffLines(props: {
     selectedRange = null,
     wordWrap = false,
     layout = "unified",
-    onToggleWrap,
-    onToggleLayout,
-    canSplit = true,
     onLineClick,
     onOpenFile,
   } = props;
@@ -253,55 +247,29 @@ export const DiffLines = memo(function DiffLines(props: {
     resetKey: diff,
   });
 
-  const cls = [styles.root, syntaxStyles.syntax, variant === "pane" ? styles.pane : ""]
+  const isFlatPane = variant === "pane" && !showFileHeaders && blocks.length === 1;
+  const cls = [
+    styles.root,
+    syntaxStyles.syntax,
+    variant === "pane" ? styles.pane : "",
+    isFlatPane ? styles.paneFlat : "",
+  ]
     .filter(Boolean)
     .join(" ");
 
   if (!hasBlocks) return null;
 
   const showFileToggle = showFileHeaders && blocks.length >= 2;
-  const showWrapToggle = Boolean(onToggleWrap);
-  const showSplitToggle = variant === "pane" && Boolean(onToggleLayout) && canSplit;
-
-  const toolbar =
-    showFileToggle || showWrapToggle || showSplitToggle ? (
-      <div className={styles.toolbar}>
-        <span className={styles.toolbarMeta}>
-          {showFileToggle ? `共 ${blocks.length} 个文件` : ""}
-        </span>
-        <div className={styles.toolbarActions}>
-          {showWrapToggle ? (
-            <button
-              type="button"
-              className={
-                wordWrap ? `${styles.toolbarBtn} ${styles.toolbarBtnActive}` : styles.toolbarBtn
-              }
-              aria-pressed={wordWrap}
-              onClick={onToggleWrap}
-            >
-              自动换行
-            </button>
-          ) : null}
-          {showSplitToggle ? (
-            <button
-              type="button"
-              className={
-                isSplit ? `${styles.toolbarBtn} ${styles.toolbarBtnActive}` : styles.toolbarBtn
-              }
-              aria-pressed={isSplit}
-              onClick={onToggleLayout}
-            >
-              {isSplit ? "单栏视图" : "左右对照"}
-            </button>
-          ) : null}
-          {showFileToggle ? (
-            <button type="button" className={styles.toolbarBtn} onClick={toggleAll}>
-              {allCollapsed ? "全部展开" : "全部折叠"}
-            </button>
-          ) : null}
-        </div>
+  const toolbar = showFileToggle ? (
+    <div className={styles.toolbar}>
+      <span className={styles.toolbarMeta}>共 {blocks.length} 个文件</span>
+      <div className={styles.toolbarActions}>
+        <button type="button" className={styles.toolbarBtn} onClick={toggleAll}>
+          {allCollapsed ? "全部展开" : "全部折叠"}
+        </button>
       </div>
-    ) : null;
+    </div>
+  ) : null;
 
   if (useUnifiedLayout) {
     const rows = [];

@@ -68,9 +68,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   autoOpened?: boolean;
   wordWrap?: boolean;
   layout?: "unified" | "split";
-  canSplit?: boolean;
-  onToggleWrap?: () => void;
-  onToggleLayout?: () => void;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
   refreshTick: number;
@@ -88,9 +85,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     autoOpened = false,
     wordWrap,
     layout,
-    canSplit,
-    onToggleWrap,
-    onToggleLayout,
     onEmptyAutoFallback,
     onSwitchToSource,
     refreshTick,
@@ -399,11 +393,9 @@ export const FileDiffView = memo(function FileDiffView(props: {
           diff={state.diff}
           variant="pane"
           filePath={workspacePath}
+          collapsibleFiles={false}
           wordWrap={wordWrap}
           layout={layout}
-          canSplit={canSplit}
-          onToggleWrap={onToggleWrap}
-          onToggleLayout={onToggleLayout}
           selectable={!state.loading}
           selectedRange={
             selection

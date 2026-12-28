@@ -211,6 +211,64 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     expect(prevBtn.disabled).toBe(false);
     expect(nextBtn.disabled).toBe(true);
   });
+
+  it("宽屏（≥760px）自动切为左提交图谱 + 右实时对照 Diff 双栏工作台，支持左侧直接切文件与收起/展开侧栏", async () => {
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(() => ({
+        width: 1020,
+        height: 640,
+        top: 0,
+        left: 0,
+        right: 1020,
+        bottom: 640,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }));
+    try {
+      const s1 = testSession({ id: "s1", cwd: "/repo" });
+      vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+        branch: "main",
+        dirty_files: [
+          { path: "src/a.ts", status: "M", staged: false },
+          { path: "src/b.ts", status: "M", staged: false },
+        ],
+        branches: [{ name: "main", current: true, remote: false, ahead: 0, behind: 0 }],
+        commits: [],
+      });
+      vi.spyOn(workspace, "loadGitDiff").mockImplementation(async (_sid, filePath) => ({
+        diff: `--- a/${filePath}\n+++ b/${filePath}\n@@ -1 +1 @@\n-const oldVal = 1;\n+const newVal = "${filePath}";`,
+        truncated: false,
+        source: "unstaged",
+        has_unstaged: true,
+        has_staged: false,
+      }));
+
+      const view = render(<GitTab session={s1} />);
+      expect(view.container.querySelector('[data-split-git="true"]')).not.toBeNull();
+      expect(await screen.findByText("从左侧选择未提交改动或提交文件查看 Diff")).toBeTruthy();
+
+      // 点击左侧未提交文件后右侧实时打开左右对照 Diff，左侧列表仍保持可见
+      fireEvent.click(await screen.findByTitle("src/a.ts"));
+      await waitFor(() =>
+        expect(view.container.querySelectorAll('[class*="splitScrollPane"]')).toHaveLength(2),
+      );
+      expect(screen.getByTitle("src/b.ts")).toBeTruthy();
+      expect(screen.queryByTitle("返回")).toBeNull();
+
+      // 直接点击左侧第二个文件原地切换 Diff，且可收起/展开左侧提交列表
+      fireEvent.click(screen.getByTitle("src/b.ts"));
+      await waitFor(() =>
+        expect(view.container.textContent).toContain('const newVal = "src/b.ts";'),
+      );
+      const toggleBtn = screen.getByTitle("收起提交列表");
+      fireEvent.click(toggleBtn);
+      expect(screen.getByTitle("展开提交列表")).toBeTruthy();
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });
 
 describe("QuickFileOpen 与 AppShell Mod+P 集成", () => {

@@ -25,6 +25,29 @@
   line-height: var(--diff-row-h);
 }
 
+/* 单文件面板 Diff：贴边平铺无外框与重复文件头，保持与 VS Code 一致的满幅阅读感。 */
+.paneFlat {
+  padding: 0 0 max(var(--space-4), env(safe-area-inset-bottom));
+  background: var(--color-bg);
+}
+
+.paneFlat .fileSection {
+  border-radius: 0;
+  background: var(--color-bg);
+  box-shadow: none;
+}
+
+.paneFlat .gutter,
+.paneFlat .gutterBtn {
+  background: var(--color-bg);
+}
+
+.paneFlat .fileBody,
+.paneFlat .splitColumns,
+.paneFlat .splitBody {
+  padding: 0;
+}
+
 .toolbar {
   display: flex;
   flex: none;
@@ -53,11 +76,6 @@
   border-radius: var(--radius-xs);
   font-size: var(--fs-2xs);
   color: var(--color-accent);
-}
-
-.toolbarBtnActive {
-  background: var(--color-accent-soft);
-  font-weight: 600;
 }
 
 .fileSection {
@@ -317,11 +335,36 @@
   word-break: break-word;
 }
 
-/* 宽屏左右分栏（Side-by-Side）视图 */
+/* 宽屏左右分栏（Side-by-Side）视图：不换行时左右两列各自整块横滚且双向同步，彻底杜绝行内滚动条。 */
 .splitBody {
   display: flex;
   flex-direction: column;
   padding: var(--space-1) 0;
+}
+
+.splitColumns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  min-width: 0;
+  padding: var(--space-1) 0;
+}
+
+.splitScrollPane {
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+
+.splitScrollPaneLeft {
+  border-right: 1px solid var(--color-line);
+}
+
+.splitScrollInner {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: max-content;
 }
 
 .splitRow {
@@ -338,17 +381,23 @@
   min-height: var(--diff-row-h);
   line-height: var(--diff-row-h);
   min-width: 0;
-  overflow-x: auto;
+  overflow: hidden;
+}
+
+.splitSpanCell {
+  display: flex;
+  align-items: center;
+  height: var(--diff-row-h);
+  line-height: var(--diff-row-h);
+  min-width: 100%;
 }
 
 .splitCell {
   display: flex;
   align-items: center;
-  min-width: 0;
+  min-width: 100%;
   height: var(--diff-row-h);
   line-height: var(--diff-row-h);
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
   color: var(--color-text);
 }
 
@@ -361,6 +410,7 @@
 }
 
 .wrap .splitCell {
+  min-width: 0;
   height: auto;
   min-height: var(--diff-row-h);
   align-items: stretch;
