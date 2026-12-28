@@ -25,6 +25,7 @@ export interface CdpTargetInfoLike {
 
 interface ManagedTab {
   id: string;
+  sessionId: string | null;
   targetId: string | null;
   view: WebContentsView;
   title: string;
@@ -33,6 +34,14 @@ interface ManagedTab {
   canGoBack: boolean;
   canGoForward: boolean;
 }
+
+const SESSION_KEY_NONE = "";
+const normalizeSessionId = (raw?: string | null): string | null => {
+  const s = (raw ?? "").trim();
+  return s ? s : null;
+};
+const sessionMapKey = (sessionId: string | null): string =>
+  sessionId ?? SESSION_KEY_NONE;
 
 interface TargetInfoCommandResult {
   targetInfo?: CdpTargetInfoLike;
@@ -82,12 +91,14 @@ export class BrowserTabManager {
   private readonly win: BrowserWindow;
   private readonly onStateChanged: (state: DesktopBrowserState) => void;
   private readonly tabs: ManagedTab[] = [];
-  private activeId: string | null = null;
+  private currentSessionId: string | null = null;
+  private readonly activeBySession = new Map<string, string>();
   private bounds: DesktopBrowserBounds = { x: 0, y: 0, width: 1, height: 1 };
   private visible = false;
   private seq = 1;
   private mainTargetId: string | null = null;
   private browserContextId: string | null = null;
+  private preserveMainFocusUntil = 0;
   private readonly ownedTargetIds = new Set<string>();
   private readonly knownSubTargets = new Set<string>();
 
@@ -132,12 +143,57 @@ export class BrowserTabManager {
     return false;
   }
 
+  /** AI 自动化操控网页前记录主窗口焦点状态，在短时间窗内阻止子 WebContentsView 抢走输入框光标。 */
+  guardMainFocus(durationMs = 450): void {
+    if (this.win.isDestroyed()) return;
+    if (this.win.webContents.isFocused()) {
+      this.preserveMainFocusUntil = Math.max(
+        this.preserveMainFocusUntil,
+        Date.now() + durationMs,
+      );
+    }
+  }
+
+  private restoreMainFocusIfGuarded(): void {
+    if (
+      Date.now() < this.preserveMainFocusUntil &&
+      !this.win.isDestroyed() &&
+      !this.win.webContents.isFocused()
+    ) {
+      this.win.webContents.focus();
+    }
+  }
+
+  private resolveActiveIdFor(sessionId: string | null): string | null {
+    const key = sessionMapKey(sessionId);
+    const saved = this.activeBySession.get(key);
+    if (
+      saved &&
+      this.tabs.some((t) => t.id === saved && t.sessionId === sessionId)
+    ) {
+      return saved;
+    }
+    const fallback = this.tabs.find((t) => t.sessionId === sessionId)?.id ?? null;
+    if (fallback) this.activeBySession.set(key, fallback);
+    else this.activeBySession.delete(key);
+    return fallback;
+  }
+
   snapshot(): DesktopBrowserState {
+    const activeBySession: Record<string, string> = {};
+    for (const [k, v] of this.activeBySession) {
+      if (this.tabs.some((t) => t.id === v && sessionMapKey(t.sessionId) === k)) {
+        activeBySession[k] = v;
+      }
+    }
     return {
-      activeId: this.activeId,
+      activeId: this.resolveActiveIdFor(this.currentSessionId),
+      activeSessionId: this.currentSessionId,
+      activeBySession,
       visible: this.visible,
       tabs: this.tabs.map((tab) => ({
         id: tab.id,
+        sessionId: tab.sessionId,
         title: tab.title || tab.url || "新标签页",
         url: tab.url,
         loading: tab.loading,
@@ -158,14 +214,28 @@ export class BrowserTabManager {
     const hasArea = width >= 2 && height >= 2;
     const x = Math.max(0, Math.round(this.bounds.x));
     const y = Math.max(0, Math.round(this.bounds.y));
+    const shownId = this.resolveActiveIdFor(this.currentSessionId);
 
     for (const tab of this.tabs) {
-      const show = this.visible && hasArea && tab.id === this.activeId;
+      const show =
+        this.visible &&
+        hasArea &&
+        tab.sessionId === this.currentSessionId &&
+        tab.id === shownId;
       tab.view.setVisible(show);
       if (show) {
         tab.view.setBounds({ x, y, width, height });
       }
     }
+    this.restoreMainFocusIfGuarded();
+  }
+
+  setActiveSession(sessionId: string | null): void {
+    const next = normalizeSessionId(sessionId);
+    if (this.currentSessionId === next) return;
+    this.currentSessionId = next;
+    this.applyLayout();
+    this.emitState();
   }
 
   setBounds(bounds: DesktopBrowserBounds): void {
@@ -183,9 +253,18 @@ export class BrowserTabManager {
 
   async createTab(
     rawUrl?: string,
-    options: { activate?: boolean } = {},
+    options: {
+      activate?: boolean;
+      sessionId?: string | null;
+      fromAutomation?: boolean;
+    } = {},
   ): Promise<{ id: string; targetId: string | null; url: string }> {
     const activate = options.activate ?? true;
+    const ownerSessionId =
+      options.sessionId !== undefined
+        ? normalizeSessionId(options.sessionId)
+        : this.currentSessionId;
+    if (options.fromAutomation) this.guardMainFocus(600);
     const targetUrl = sanitizeNavigationUrl(rawUrl);
     const id = `tab-${this.seq++}`;
     const view = new WebContentsView({
@@ -211,6 +290,7 @@ export class BrowserTabManager {
 
     const tab: ManagedTab = {
       id,
+      sessionId: ownerSessionId,
       targetId,
       view,
       title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
@@ -230,6 +310,9 @@ export class BrowserTabManager {
       this.emitState();
     };
 
+    wc.on("focus", () => {
+      this.restoreMainFocusIfGuarded();
+    });
     wc.on("did-start-loading", () => {
       tab.loading = true;
       syncMeta();
@@ -244,21 +327,26 @@ export class BrowserTabManager {
     wc.on("destroyed", () => {
       const idx = this.tabs.findIndex((item) => item.id === id);
       if (idx >= 0) {
-        this.tabs.splice(idx, 1);
+        const [removed] = this.tabs.splice(idx, 1);
         if (targetId) this.ownedTargetIds.delete(targetId);
-        if (this.activeId === id) {
-          this.activeId = this.tabs[Math.max(0, idx - 1)]?.id ?? null;
+        const key = sessionMapKey(removed.sessionId);
+        if (this.activeBySession.get(key) === id) {
+          this.activeBySession.delete(key);
+          this.resolveActiveIdFor(removed.sessionId);
         }
         this.applyLayout();
         this.emitState();
       }
     });
 
-    // 拦截 target=_blank / window.open，直接作为面板内新标签打开。
+    // 拦截 target=_blank / window.open，直接作为同会话面板内新标签打开。
     wc.setWindowOpenHandler(({ url: nextUrl }) => {
       const safe = sanitizeNavigationUrl(nextUrl);
       if (safe !== "about:blank") {
-        void this.createTab(safe, { activate: true });
+        void this.createTab(safe, {
+          activate: true,
+          sessionId: tab.sessionId,
+        });
       }
       return { action: "deny" };
     });
@@ -311,39 +399,57 @@ export class BrowserTabManager {
       Menu.buildFromTemplate(items).popup({ window: this.win });
     });
 
-    if (activate || !this.activeId) {
-      this.activeId = id;
+    const key = sessionMapKey(ownerSessionId);
+    if (activate || !this.activeBySession.has(key)) {
+      this.activeBySession.set(key, id);
     }
     this.applyLayout();
     this.emitState();
 
     // 即使是 about:blank 也显式 loadURL 以触发渲染进程提交，确保 Playwright ctx.newPage() 不挂死。
     wc.loadURL(targetUrl).catch(() => undefined);
+    this.restoreMainFocusIfGuarded();
     return { id, targetId, url: targetUrl };
   }
 
   activateTab(id: string): boolean {
-    if (!this.tabs.some((tab) => tab.id === id)) return false;
-    this.activeId = id;
+    const tab = this.tabs.find((item) => item.id === id);
+    if (!tab) return false;
+    this.activeBySession.set(sessionMapKey(tab.sessionId), tab.id);
     this.applyLayout();
     this.emitState();
     return true;
   }
 
-  activateByTargetId(targetId: string): boolean {
+  activateByTargetId(targetId: string, fromAutomation = false): boolean {
     const tab = this.tabs.find((item) => item.targetId === targetId);
-    return tab ? this.activateTab(tab.id) : false;
+    if (!tab) return false;
+    if (fromAutomation) this.guardMainFocus(450);
+    this.activeBySession.set(sessionMapKey(tab.sessionId), tab.id);
+    // 后台会话的 AI 切换其内部标签时仅更新该会话记录，绝不打断用户当前查看的其他会话网页。
+    if (tab.sessionId === this.currentSessionId) {
+      this.applyLayout();
+    }
+    this.emitState();
+    return true;
   }
 
-  activeTab(): ManagedTab | null {
-    return this.tabs.find((item) => item.id === this.activeId) ?? null;
+  activeTab(sessionId?: string | null): ManagedTab | null {
+    const targetSession =
+      sessionId !== undefined
+        ? normalizeSessionId(sessionId)
+        : this.currentSessionId;
+    const activeId = this.resolveActiveIdFor(targetSession);
+    return activeId
+      ? (this.tabs.find((item) => item.id === activeId) ?? null)
+      : null;
   }
 
-  async navigateActive(rawUrl: string): Promise<void> {
+  async navigateActive(rawUrl: string, sessionId?: string | null): Promise<void> {
     const safeUrl = sanitizeNavigationUrl(rawUrl);
-    const active = this.activeTab();
+    const active = this.activeTab(sessionId);
     if (!active) {
-      await this.createTab(safeUrl, { activate: true });
+      await this.createTab(safeUrl, { activate: true, sessionId });
       return;
     }
     if (!active.view.webContents.isDestroyed()) {
@@ -351,8 +457,8 @@ export class BrowserTabManager {
     }
   }
 
-  navAction(action: DesktopNavAction): void {
-    const wc = this.activeTab()?.view.webContents;
+  navAction(action: DesktopNavAction, sessionId?: string | null): void {
+    const wc = this.activeTab(sessionId)?.view.webContents;
     if (!wc || wc.isDestroyed()) return;
     if (action === "back" && wc.navigationHistory.canGoBack()) {
       wc.navigationHistory.goBack();
@@ -363,8 +469,8 @@ export class BrowserTabManager {
     }
   }
 
-  toggleDevTools(): void {
-    const wc = this.activeTab()?.view.webContents;
+  toggleDevTools(sessionId?: string | null): void {
+    const wc = this.activeTab(sessionId)?.view.webContents;
     if (!wc || wc.isDestroyed()) return;
     if (wc.isDevToolsOpened()) wc.closeDevTools();
     else wc.openDevTools({ mode: "detach" });
@@ -389,8 +495,17 @@ export class BrowserTabManager {
     } catch {
       // 忽略已关闭视图异常
     }
-    if (this.activeId === id) {
-      this.activeId = this.tabs[Math.max(0, idx - 1)]?.id ?? null;
+    const key = sessionMapKey(tab.sessionId);
+    if (this.activeBySession.get(key) === id) {
+      const sibling =
+        this.tabs
+          .slice(0, idx)
+          .reverse()
+          .find((item) => item.sessionId === tab.sessionId) ??
+        this.tabs.find((item) => item.sessionId === tab.sessionId) ??
+        null;
+      if (sibling) this.activeBySession.set(key, sibling.id);
+      else this.activeBySession.delete(key);
     }
     this.applyLayout();
     this.emitState();
@@ -402,8 +517,12 @@ export class BrowserTabManager {
     return tab ? this.closeTab(tab.id) : false;
   }
 
-  async closeAllTabs(): Promise<void> {
-    const ids = this.tabs.map((tab) => tab.id);
+  async closeAllTabs(sessionId?: string | null): Promise<void> {
+    const scoped =
+      sessionId !== undefined ? normalizeSessionId(sessionId) : undefined;
+    const ids = this.tabs
+      .filter((tab) => scoped === undefined || tab.sessionId === scoped)
+      .map((tab) => tab.id);
     for (const id of ids) {
       await this.closeTab(id);
     }

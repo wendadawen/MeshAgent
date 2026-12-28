@@ -158,7 +158,11 @@ async fn mock_desktop_cdp_server(
                                 .headers()
                                 .get("authorization")
                                 .and_then(|v| v.to_str().ok())
-                                == Some(auth.as_str());
+                                == Some(auth.as_str())
+                                && matches!(
+                                    req.headers().get("x-mesh-owner").and_then(|v| v.to_str().ok()),
+                                    Some("sess-a" | "sess-b")
+                                );
                             if ok {
                                 Ok(resp)
                             } else {

@@ -9,6 +9,8 @@ import type {
 } from "../bridge/interface";
 import { reportError } from "./errors";
 import { getBridge } from "./rpc";
+import { sessionById } from "./sessionIndex";
+import { useMesh } from "./store";
 import { openWorkspaceTab } from "./ui";
 
 export interface DesktopBrowserStoreState extends DesktopBrowserState {
@@ -19,6 +21,8 @@ export interface DesktopBrowserStoreState extends DesktopBrowserState {
 const EMPTY_STATE: DesktopBrowserStoreState = {
   tabs: [],
   activeId: null,
+  activeSessionId: null,
+  activeBySession: {},
   visible: false,
   overlayCount: 0,
 };
@@ -37,12 +41,38 @@ function applyBrowserState(next: DesktopBrowserState) {
   useDesktopBrowser.setState({
     tabs: Array.isArray(next.tabs) ? next.tabs : [],
     activeId: next.activeId ?? null,
+    activeSessionId: next.activeSessionId ?? null,
+    activeBySession: next.activeBySession ?? {},
     visible: Boolean(next.visible),
   });
 }
 
 const browserApi = () => getBridge()?.browser ?? null;
 const runTask = (task: Promise<unknown> | undefined) => task?.catch((err) => reportError(err));
+
+/** 统一解析浏览器归属根会话 ID（子代理与父会话共享同一份任务网页，与后端 CDP 代理 owner_id 对齐）。 */
+export function resolveBrowserOwnerSessionId(sessionId: string): string {
+  const session = sessionById(useMesh.getState().sessions, sessionId);
+  return session?.parent_id ?? sessionId;
+}
+
+/** 从全局快照中筛选属于指定会话的网页标签及当前激活标签。 */
+export function selectSessionBrowserTabs(
+  tabs: readonly DesktopBrowserTab[],
+  activeId: string | null,
+  activeBySession: Record<string, string> | undefined,
+  sessionId: string | null,
+): { tabs: DesktopBrowserTab[]; activeTab: DesktopBrowserTab | null } {
+  const target = sessionId?.trim() || null;
+  const scoped = tabs.filter((tab) => {
+    const owner = tab.sessionId?.trim() || null;
+    return target === null ? owner === null : owner === target;
+  });
+  const preferredId = (target ? activeBySession?.[target] : activeBySession?.[""]) ?? activeId;
+  const activeTab =
+    (preferredId ? scoped.find((tab) => tab.id === preferredId) : null) ?? scoped[0] ?? null;
+  return { tabs: scoped, activeTab };
+}
 
 /** 规范化地址栏输入为可导航 URL（拒绝危险协议与控制字符）。 */
 export function normalizeDesktopBrowserUrl(raw: string): string | null {
@@ -102,6 +132,10 @@ export function popNativeBrowserOverlay() {
   useDesktopBrowser.setState((s) => ({ overlayCount: Math.max(0, s.overlayCount - 1) }));
 }
 
+export function setDesktopBrowserSession(sessionId: string | null) {
+  browserApi()?.setActiveSession?.(sessionId);
+}
+
 export function setDesktopBrowserBounds(bounds: DesktopBrowserBounds) {
   browserApi()?.setBounds({
     x: Math.round(bounds.x),
@@ -115,11 +149,14 @@ export function setDesktopBrowserVisible(visible: boolean) {
   browserApi()?.setVisible(visible && useDesktopBrowser.getState().overlayCount === 0);
 }
 
-export async function createDesktopBrowserTab(url?: string): Promise<string | null> {
+export async function createDesktopBrowserTab(
+  url?: string,
+  sessionId?: string | null,
+): Promise<string | null> {
   const api = browserApi();
   if (!api) return null;
   try {
-    return await api.createTab(url);
+    return await api.createTab(url, sessionId);
   } catch (err) {
     reportError(err);
     return null;
@@ -129,19 +166,26 @@ export async function createDesktopBrowserTab(url?: string): Promise<string | nu
 export const closeDesktopBrowserTab = async (id: string) => runTask(browserApi()?.closeTab(id));
 export const activateDesktopBrowserTab = async (id: string) =>
   runTask(browserApi()?.activateTab(id));
-export const navigateDesktopBrowser = async (url: string) => runTask(browserApi()?.navigate(url));
-export const desktopBrowserNavAction = async (action: "back" | "forward" | "reload") =>
-  runTask(browserApi()?.navAction(action));
-export const toggleDesktopBrowserDevTools = async () => runTask(browserApi()?.toggleDevTools());
-export const closeAllDesktopBrowserTabs = async () => runTask(browserApi()?.closeAllTabs());
+export const navigateDesktopBrowser = async (url: string, sessionId?: string | null) =>
+  runTask(browserApi()?.navigate(url, sessionId));
+export const desktopBrowserNavAction = async (
+  action: "back" | "forward" | "reload",
+  sessionId?: string | null,
+) => runTask(browserApi()?.navAction(action, sessionId));
+export const toggleDesktopBrowserDevTools = async (sessionId?: string | null) =>
+  runTask(browserApi()?.toggleDevTools(sessionId));
+export const closeAllDesktopBrowserTabs = async (sessionId?: string | null) =>
+  runTask(browserApi()?.closeAllTabs(sessionId));
 
-/** 打开工作区「网页」标签并创建原生 Chromium 标签加载目标 URL。 */
+/** 打开工作区「网页」标签并在该会话名下创建原生 Chromium 标签加载目标 URL。 */
 export async function openDesktopBrowserUrl(sessionId: string, url: string): Promise<void> {
   if (!browserApi()) return;
   const safeUrl = normalizeDesktopBrowserUrl(url);
   if (!safeUrl) return;
+  const ownerId = resolveBrowserOwnerSessionId(sessionId);
+  setDesktopBrowserSession(ownerId);
   openWorkspaceTab(sessionId, "web");
-  await createDesktopBrowserTab(safeUrl);
+  await createDesktopBrowserTab(safeUrl, ownerId);
 }
 
 export type { DesktopBrowserBounds, DesktopBrowserState, DesktopBrowserTab };

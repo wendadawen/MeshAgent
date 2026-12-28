@@ -6,12 +6,20 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import { WebSocket, WebSocketServer, type RawData } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import {
   type BrowserTabManager,
   type CdpTargetInfoLike,
   sanitizeNavigationUrl,
 } from "./browserManager.js";
+import {
+  bridgePageWs,
+  FOCUS_GUARD_CDP_METHODS,
+  isRecord,
+  rawDataToUtf8,
+  readOwnerHeader,
+  timingSafeBearerMatch,
+} from "./cdpHelpers.js";
 
 interface CdpVersionJson {
   webSocketDebuggerUrl?: string;
@@ -48,30 +56,6 @@ export interface CdpIsolationProxyHandle {
   port: number;
   token: string;
   close(): Promise<void>;
-}
-
-function timingSafeBearerMatch(
-  headerValue: string | undefined,
-  expectedToken: string,
-): boolean {
-  if (!headerValue) return false;
-  const prefix = "Bearer ";
-  if (!headerValue.startsWith(prefix)) return false;
-  const actual = Buffer.from(headerValue.slice(prefix.length), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (actual.length !== expected.length) return false;
-  return crypto.timingSafeEqual(actual, expected);
-}
-
-function rawDataToUtf8(data: RawData): string {
-  if (typeof data === "string") return data;
-  if (Buffer.isBuffer(data)) return data.toString("utf8");
-  if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
-  return Buffer.from(data).toString("utf8");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 export async function startCdpIsolationProxy(
@@ -138,9 +122,10 @@ export async function startCdpIsolationProxy(
           const rawTarget = urlObj.search
             ? decodeURIComponent(urlObj.search.slice(1))
             : "about:blank";
+          const ownerId = readOwnerHeader(req);
           const tab = await tabManager.createTab(
             sanitizeNavigationUrl(rawTarget),
-            { activate: true },
+            { activate: true, sessionId: ownerId, fromAutomation: true },
           );
           const list = await getAllowedTargets();
           const match = list.find((item) => item.id === tab.targetId);
@@ -219,8 +204,9 @@ export async function startCdpIsolationProxy(
           socket.destroy();
           return;
         }
+        const ownerId = readOwnerHeader(req);
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          bridgeBrowserWs(clientWs, wsUrl, tabManager);
+          bridgeBrowserWs(clientWs, wsUrl, tabManager, ownerId);
         });
         return;
       }
@@ -234,7 +220,7 @@ export async function startCdpIsolationProxy(
         }
         const upstreamWsUrl = `ws://127.0.0.1:${upstreamPort}/devtools/page/${targetId}`;
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          bridgePageWs(clientWs, upstreamWsUrl);
+          bridgePageWs(clientWs, upstreamWsUrl, tabManager);
         });
         return;
       }
@@ -277,50 +263,11 @@ export async function startCdpIsolationProxy(
   };
 }
 
-function bridgePageWs(clientWs: WebSocket, upstreamWsUrl: string): void {
-  const upstreamWs = new WebSocket(upstreamWsUrl);
-  const queue: (string | Buffer)[] = [];
-
-  upstreamWs.on("open", () => {
-    for (const msg of queue) upstreamWs.send(msg);
-    queue.length = 0;
-  });
-  clientWs.on("message", (data, isBinary) => {
-    const payload = isBinary
-      ? Buffer.isBuffer(data)
-        ? data
-        : Buffer.from(rawDataToUtf8(data))
-      : rawDataToUtf8(data);
-    if (upstreamWs.readyState === WebSocket.OPEN) upstreamWs.send(payload);
-    else if (upstreamWs.readyState === WebSocket.CONNECTING) queue.push(payload);
-  });
-  upstreamWs.on("message", (data, isBinary) => {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(isBinary ? data : rawDataToUtf8(data));
-    }
-  });
-  const closeBoth = () => {
-    try {
-      clientWs.close();
-    } catch {
-      // ignore
-    }
-    try {
-      upstreamWs.close();
-    } catch {
-      // ignore
-    }
-  };
-  clientWs.on("close", closeBoth);
-  clientWs.on("error", closeBoth);
-  upstreamWs.on("close", closeBoth);
-  upstreamWs.on("error", closeBoth);
-}
-
 function bridgeBrowserWs(
   clientWs: WebSocket,
   upstreamWsUrl: string,
   tabManager: BrowserTabManager,
+  ownerId: string | null,
 ): void {
   const upstreamWs = new WebSocket(upstreamWsUrl);
   const queue: string[] = [];
@@ -381,6 +328,14 @@ function bridgeBrowserWs(
         });
         return;
       }
+      // 拦截 flattened session 内的 Page.bringToFront，防止 Playwright 每次点击/输入/快照抢走主窗口打字光标。
+      if (msg.method === "Page.bringToFront") {
+        sendClient({ id: msg.id, sessionId: msg.sessionId, result: {} });
+        return;
+      }
+      if (msg.method && FOCUS_GUARD_CDP_METHODS.has(msg.method)) {
+        tabManager.guardMainFocus();
+      }
       sendUpstream(raw);
       return;
     }
@@ -395,7 +350,11 @@ function bridgeBrowserWs(
     if (method === "Target.createTarget") {
       try {
         const targetUrl = sanitizeNavigationUrl(msg.params?.url);
-        const tab = await tabManager.createTab(targetUrl, { activate: true });
+        const tab = await tabManager.createTab(targetUrl, {
+          activate: true,
+          sessionId: ownerId,
+          fromAutomation: true,
+        });
         await waitTargetAttached(tab.targetId, 1500);
         sendClient({ id: msg.id, result: { targetId: tab.targetId } });
       } catch (err) {
@@ -436,7 +395,7 @@ function bridgeBrowserWs(
         });
         return;
       }
-      tabManager.activateByTargetId(targetId);
+      tabManager.activateByTargetId(targetId, true);
       sendClient({ id: msg.id, result: {} });
       return;
     }

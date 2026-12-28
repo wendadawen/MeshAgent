@@ -366,7 +366,7 @@ describe("核心交互与工作区能力回归", () => {
     await waitFor(() => expect(screen.getByText(":5173")).toBeTruthy());
 
     fireEvent.click(screen.getByTitle("在网页面板打开 http://127.0.0.1:5173"));
-    await waitFor(() => expect(createTab).toHaveBeenCalledWith("http://127.0.0.1:5173/"));
+    await waitFor(() => expect(createTab).toHaveBeenCalledWith("http://127.0.0.1:5173/", "s1"));
     expect(useMesh.getState().panels.s1?.tab).toBe("web");
   });
 

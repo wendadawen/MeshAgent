@@ -37,21 +37,36 @@ function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
   let state: DesktopBrowserState = {
     tabs: [],
     activeId: null,
+    activeSessionId: null,
+    activeBySession: {},
     visible: false,
     ...initial,
   };
   const listeners = new Set<(next: DesktopBrowserState) => void>();
+  const setActiveSession = vi.fn<(sessionId: string | null) => void>((sessionId) => {
+    const key = sessionId ?? "";
+    state = {
+      ...state,
+      activeSessionId: sessionId,
+      activeId: state.activeBySession?.[key] ?? null,
+    };
+    for (const fn of listeners) fn(state);
+  });
   const setBounds = vi.fn<(bounds: DesktopBrowserBounds) => void>();
   const setVisible = vi.fn<(visible: boolean) => void>();
-  const createTab = vi.fn(async (url?: string) => {
+  const createTab = vi.fn(async (url?: string, sessionId?: string | null) => {
     const id = `tab-${state.tabs.length + 1}`;
+    const owner = sessionId ?? state.activeSessionId ?? null;
+    const key = owner ?? "";
     state = {
       ...state,
       activeId: id,
+      activeBySession: { ...(state.activeBySession ?? {}), [key]: id },
       tabs: [
         ...state.tabs,
         {
           id,
+          sessionId: owner,
           title: url ? "已打开页面" : "新标签页",
           url: url ?? "about:blank",
           loading: false,
@@ -69,20 +84,32 @@ function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
     for (const fn of listeners) fn(state);
   });
   const activateTab = vi.fn(async (id: string) => {
-    state = { ...state, activeId: id };
-    for (const fn of listeners) fn(state);
-  });
-  const navigate = vi.fn(async (url: string) => {
+    const tab = state.tabs.find((t) => t.id === id);
+    const key = tab?.sessionId ?? "";
     state = {
       ...state,
-      tabs: state.tabs.map((t) => (t.id === state.activeId ? { ...t, url } : t)),
+      activeId: id,
+      activeBySession: { ...(state.activeBySession ?? {}), [key]: id },
+    };
+    for (const fn of listeners) fn(state);
+  });
+  const navigate = vi.fn(async (url: string, sessionId?: string | null) => {
+    const targetSession = sessionId ?? state.activeSessionId ?? null;
+    const targetId = state.activeBySession?.[targetSession ?? ""] ?? state.activeId;
+    state = {
+      ...state,
+      tabs: state.tabs.map((t) => (t.id === targetId ? { ...t, url } : t)),
     };
     for (const fn of listeners) fn(state);
   });
   const navAction = vi.fn(async () => undefined);
   const toggleDevTools = vi.fn(async () => undefined);
-  const closeAllTabs = vi.fn(async () => {
-    state = { ...state, tabs: [], activeId: null, visible: false };
+  const closeAllTabs = vi.fn(async (sessionId?: string | null) => {
+    const nextTabs =
+      sessionId === undefined
+        ? []
+        : state.tabs.filter((t) => (t.sessionId ?? null) !== (sessionId ?? null));
+    state = { ...state, tabs: nextTabs, activeId: nextTabs[0]?.id ?? null, visible: false };
     for (const fn of listeners) fn(state);
   });
 
@@ -94,6 +121,7 @@ function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
         listeners.delete(listener);
       };
     },
+    setActiveSession,
     setBounds,
     setVisible,
     createTab,
@@ -113,6 +141,7 @@ function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
   return {
     api,
     emitState,
+    setActiveSession,
     setBounds,
     setVisible,
     createTab,
@@ -253,7 +282,8 @@ describe("desktopBrowser 状态层与遮罩计数", () => {
     await openDesktopBrowserUrl("s1", "127.0.0.1:3000");
     expect(useMesh.getState().panels.s1?.open).toBe(true);
     expect(useMesh.getState().panels.s1?.tab).toBe("web");
-    expect(fakeBrowser.createTab).toHaveBeenCalledWith("http://127.0.0.1:3000/");
+    expect(fakeBrowser.setActiveSession).toHaveBeenCalledWith("s1");
+    expect(fakeBrowser.createTab).toHaveBeenCalledWith("http://127.0.0.1:3000/", "s1");
 
     expect(normalizeDesktopBrowserUrl("javascript:alert(1)")).toBeNull();
     expect(normalizeDesktopBrowserUrl("about:blank")).toBe("about:blank");
@@ -273,15 +303,19 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     });
     stopConn = connection.startConnection(bridge);
 
-    const { rerender, unmount } = render(<WebTab active />);
-    await waitFor(() => expect(screen.getByText("未打开任何网页标签")).toBeTruthy());
+    const { rerender, unmount } = render(<WebTab sessionId="s1" active />);
+    await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+    // 0 个标签时不渲染多余独立标签栏。
+    expect(screen.queryByRole("tablist", { name: "网页标签页" })).toBeNull();
 
-    // 新建标签后渲染视口占位区并同步矩形给 Electron 主进程。
+    // 新建第 1 个标签后保持单行导航栏（不显示独立标签栏），同时渲染视口占位区并同步矩形给 Electron 主进程。
     fireEvent.click(screen.getAllByRole("button", { name: "新建网页标签" })[1]!);
     await waitFor(() =>
       expect(document.querySelector('[data-browser-viewport="true"]')).toBeTruthy(),
     );
+    expect(screen.queryByRole("tablist", { name: "网页标签页" })).toBeNull();
+    expect(screen.getByRole("button", { name: "关闭当前标签" })).toBeTruthy();
 
     const vp = document.querySelector('[data-browser-viewport="true"]') as HTMLDivElement;
     vi.spyOn(vp, "getBoundingClientRect").mockReturnValue({
@@ -317,17 +351,24 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     }
     await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true));
 
-    // 地址栏回车触发导航。
+    // 地址栏回车触发导航并透传当前会话 ID。
     const urlInput = screen.getByLabelText("网页地址") as HTMLInputElement;
     fireEvent.focus(urlInput);
     fireEvent.change(urlInput, { target: { value: "localhost:8080" } });
     fireEvent.submit(urlInput.closest("form")!);
     await waitFor(() =>
-      expect(fakeBrowser.navigate).toHaveBeenCalledWith("http://localhost:8080/"),
+      expect(fakeBrowser.navigate).toHaveBeenCalledWith("http://localhost:8080/", "s1"),
     );
 
+    // 新建第 2 个标签后才显示紧凑标签条，且切到会话 s2 时完全隔离不串台。
+    fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
+    await waitFor(() => expect(screen.getByRole("tablist", { name: "网页标签页" })).toBeTruthy());
+    rerender(<WebTab sessionId="s2" active />);
+    await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
+    expect(fakeBrowser.setActiveSession).toHaveBeenLastCalledWith("s2");
+
     // 失活或卸载时必定隐藏原生视图。
-    rerender(<WebTab active={false} />);
+    rerender(<WebTab sessionId="s1" active={false} />);
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
     unmount();
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
@@ -346,7 +387,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     });
     const desktopView = render(<Workspace narrow={false} />);
     expect(screen.getByRole("tab", { name: "网页" })).toBeTruthy();
-    expect(screen.getByText("未打开任何网页标签")).toBeTruthy();
+    expect(screen.getByText("当前会话未打开网页")).toBeTruthy();
     desktopView.unmount();
 
     // 手机端 Android

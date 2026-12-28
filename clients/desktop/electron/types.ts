@@ -2,6 +2,7 @@
 
 export interface DesktopBrowserTab {
   id: string;
+  sessionId: string | null;
   title: string;
   url: string;
   loading: boolean;
@@ -12,6 +13,8 @@ export interface DesktopBrowserTab {
 export interface DesktopBrowserState {
   tabs: DesktopBrowserTab[];
   activeId: string | null;
+  activeSessionId: string | null;
+  activeBySession: Record<string, string>;
   visible: boolean;
 }
 

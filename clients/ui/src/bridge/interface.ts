@@ -127,6 +127,7 @@ export interface SaveFileInput {
 /** 原生 Chromium 浏览器单个标签页快照（由 Electron 桌面端主进程管理）。 */
 export interface DesktopBrowserTab {
   id: string;
+  sessionId?: string | null;
   title: string;
   url: string;
   loading: boolean;
@@ -138,6 +139,8 @@ export interface DesktopBrowserTab {
 export interface DesktopBrowserState {
   tabs: DesktopBrowserTab[];
   activeId: string | null;
+  activeSessionId?: string | null;
+  activeBySession?: Record<string, string>;
   visible: boolean;
 }
 
@@ -153,15 +156,16 @@ export interface DesktopBrowserBounds {
 export interface DesktopBrowserBridge {
   getState(): Promise<DesktopBrowserState>;
   subscribe(listener: (state: DesktopBrowserState) => void): () => void;
+  setActiveSession?(sessionId: string | null): void;
   setBounds(bounds: DesktopBrowserBounds): void;
   setVisible(visible: boolean): void;
-  createTab(url?: string): Promise<string>;
+  createTab(url?: string, sessionId?: string | null): Promise<string>;
   closeTab(id: string): Promise<void>;
   activateTab(id: string): Promise<void>;
-  navigate(url: string): Promise<void>;
-  navAction(action: "back" | "forward" | "reload"): Promise<void>;
-  toggleDevTools(): Promise<void>;
-  closeAllTabs(): Promise<void>;
+  navigate(url: string, sessionId?: string | null): Promise<void>;
+  navAction(action: "back" | "forward" | "reload", sessionId?: string | null): Promise<void>;
+  toggleDevTools(sessionId?: string | null): Promise<void>;
+  closeAllTabs(sessionId?: string | null): Promise<void>;
 }
 
 /** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */

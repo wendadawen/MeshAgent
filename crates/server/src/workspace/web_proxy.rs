@@ -399,6 +399,14 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
         };
         req.headers_mut().insert("Authorization", val);
     }
+    // 透传归属根会话 ID 给桌面端 CDP 代理，使 AI 新建的网页标签精准归属到对应会话而不跨会话串台。
+    if !owner_id.is_empty()
+        && owner_id.len() <= 128
+        && owner_id.bytes().all(|b| b > 0x20 && b < 0x7f)
+        && let Ok(val) = HeaderValue::from_str(&owner_id)
+    {
+        req.headers_mut().insert("X-Mesh-Owner", val);
+    }
     let Ok(Ok((up_ws, _))) = timeout(
         WRITE_TIMEOUT,
         tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),

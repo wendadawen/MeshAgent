@@ -450,14 +450,21 @@ app.whenReady().then(async () => {
   );
   ipcMain.handle("mesh:window-is-fullscreen", () => win.isFullScreen());
   ipcMain.handle("mesh:browser-get-state", () => tabManager.snapshot());
+  ipcMain.on("mesh:browser-set-session", (_e, sessionId: string | null) =>
+    tabManager.setActiveSession(sessionId),
+  );
   ipcMain.on("mesh:browser-set-bounds", (_e, rect: DesktopBrowserBounds) =>
     tabManager.setBounds(rect),
   );
   ipcMain.on("mesh:browser-set-visible", (_e, visible: boolean) =>
     tabManager.setVisible(visible),
   );
-  ipcMain.handle("mesh:browser-create-tab", (_e, url?: string) =>
-    tabManager.createTab(url, { activate: true }).then((tab) => tab.id),
+  ipcMain.handle(
+    "mesh:browser-create-tab",
+    (_e, url?: string, sessionId?: string | null) =>
+      tabManager
+        .createTab(url, { activate: true, sessionId })
+        .then((tab) => tab.id),
   );
   ipcMain.handle("mesh:browser-close-tab", (_e, id: string) =>
     tabManager.closeTab(id).then(() => undefined),
@@ -465,17 +472,26 @@ app.whenReady().then(async () => {
   ipcMain.handle("mesh:browser-activate-tab", (_e, id: string) => {
     tabManager.activateTab(id);
   });
-  ipcMain.handle("mesh:browser-navigate", (_e, url: string) =>
-    tabManager.navigateActive(url),
+  ipcMain.handle(
+    "mesh:browser-navigate",
+    (_e, url: string, sessionId?: string | null) =>
+      tabManager.navigateActive(url, sessionId),
   );
-  ipcMain.handle("mesh:browser-nav-action", (_e, action: DesktopNavAction) => {
-    tabManager.navAction(action);
-  });
-  ipcMain.handle("mesh:browser-toggle-devtools", () => {
-    tabManager.toggleDevTools();
-  });
-  ipcMain.handle("mesh:browser-close-all-tabs", () =>
-    tabManager.closeAllTabs(),
+  ipcMain.handle(
+    "mesh:browser-nav-action",
+    (_e, action: DesktopNavAction, sessionId?: string | null) => {
+      tabManager.navAction(action, sessionId);
+    },
+  );
+  ipcMain.handle(
+    "mesh:browser-toggle-devtools",
+    (_e, sessionId?: string | null) => {
+      tabManager.toggleDevTools(sessionId);
+    },
+  );
+  ipcMain.handle(
+    "mesh:browser-close-all-tabs",
+    (_e, sessionId?: string | null) => tabManager.closeAllTabs(sessionId),
   );
 
   // 订阅桌面核心事件：桥接事件转发前端、原生系统通知、自动更新重启。

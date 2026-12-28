@@ -3,7 +3,8 @@
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-1) var(--space-2);
+  height: 28px;
+  padding: 0 var(--space-2);
   border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
 }
@@ -12,14 +13,15 @@
   display: flex;
   flex: 1;
   align-items: center;
-  gap: var(--space-1);
+  gap: 3px;
   min-width: 0;
+  height: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .tabList::-webkit-scrollbar {
     display: none;
   }
@@ -30,11 +32,11 @@
   flex: none;
   align-items: center;
   gap: 2px;
-  max-width: 180px;
+  max-width: 168px;
   min-width: 0;
-  height: 28px;
-  padding: 0 4px 0 8px;
-  border-radius: var(--radius-md);
+  height: 22px;
+  padding: 0 3px 0 7px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-3);
   transition:
@@ -48,7 +50,7 @@
   box-shadow: 0 0 0 1px var(--color-line);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .tabItem:hover {
     background: var(--color-hover);
     color: var(--color-text);
@@ -58,10 +60,10 @@
 .tabBtn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   height: 100%;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-2xs);
   color: inherit;
 }
 
@@ -90,15 +92,35 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-sm);
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-xs);
   color: var(--color-text-4);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .tabClose:hover {
     background: var(--color-active);
+    color: var(--color-text);
+  }
+}
+
+.closeAllBtn {
+  flex: none;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  white-space: nowrap;
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .closeAllBtn:hover {
+    background: var(--color-hover);
     color: var(--color-text);
   }
 }
@@ -106,25 +128,28 @@
 .navBar {
   display: flex;
   flex: none;
-  gap: 4px;
+  gap: 2px;
   align-items: center;
-  padding: 6px 8px;
+  height: 34px;
+  padding: 0 6px;
   border-bottom: 1px solid var(--color-line);
+  background: var(--color-bg);
 }
 
 .urlForm {
   display: flex;
   flex: 1;
   min-width: 0;
+  margin: 0 2px;
 }
 
 .urlInput {
   flex: 1;
   width: 100%;
   min-width: 0;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-md);
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
   box-shadow: 0 0 0 1px var(--color-line);
   font-family: var(--font-mono);

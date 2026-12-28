@@ -47,14 +47,17 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
       ipcRenderer.on("mesh:browser-state", handler);
       return () => ipcRenderer.removeListener("mesh:browser-state", handler);
     },
+    setActiveSession(sessionId) {
+      ipcRenderer.send("mesh:browser-set-session", sessionId ?? null);
+    },
     setBounds(bounds) {
       ipcRenderer.send("mesh:browser-set-bounds", bounds);
     },
     setVisible(visible) {
       ipcRenderer.send("mesh:browser-set-visible", visible);
     },
-    createTab(url) {
-      return ipcRenderer.invoke("mesh:browser-create-tab", url);
+    createTab(url, sessionId) {
+      return ipcRenderer.invoke("mesh:browser-create-tab", url, sessionId);
     },
     closeTab(id) {
       return ipcRenderer.invoke("mesh:browser-close-tab", id);
@@ -62,17 +65,17 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
     activateTab(id) {
       return ipcRenderer.invoke("mesh:browser-activate-tab", id);
     },
-    navigate(url) {
-      return ipcRenderer.invoke("mesh:browser-navigate", url);
+    navigate(url, sessionId) {
+      return ipcRenderer.invoke("mesh:browser-navigate", url, sessionId);
     },
-    navAction(action) {
-      return ipcRenderer.invoke("mesh:browser-nav-action", action);
+    navAction(action, sessionId) {
+      return ipcRenderer.invoke("mesh:browser-nav-action", action, sessionId);
     },
-    toggleDevTools() {
-      return ipcRenderer.invoke("mesh:browser-toggle-devtools");
+    toggleDevTools(sessionId) {
+      return ipcRenderer.invoke("mesh:browser-toggle-devtools", sessionId);
     },
-    closeAllTabs() {
-      return ipcRenderer.invoke("mesh:browser-close-all-tabs");
+    closeAllTabs(sessionId) {
+      return ipcRenderer.invoke("mesh:browser-close-all-tabs", sessionId);
     },
   },
 });

@@ -177,7 +177,11 @@ const Panel = memo(
           ) : null}
           {canNativeBrowser && visited.has("web") ? (
             <div hidden={tab !== "web"} className={styles.tabPane}>
-              <WebTab active={panelActive && tab === "web"} />
+              <WebTab
+                key={session.parent_id ?? session.id}
+                sessionId={session.parent_id ?? session.id}
+                active={panelActive && tab === "web"}
+              />
             </div>
           ) : null}
         </div>
