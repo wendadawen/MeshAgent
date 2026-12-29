@@ -1,4 +1,4 @@
-// R2-Perf-HotPath 与 R3-F 回归单测：大文件历史按需重读/并发返回/失败回填、Git 24 条 LRU、applyCanvasStyle 简分写顺序、WebStage 移动/桌面焦点、auxclick 过滤与 PDF 并发租约。
+// R2-Perf-HotPath 与 R3-F 回归单测：大文件历史按需重读/并发返回/失败回填、Git 24 条 LRU、auxclick 过滤与 PDF 并发租约。
 
 import {
   act,
@@ -14,7 +14,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useMesh } from "../src/state/store";
 import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
-import { applyCanvasStyle } from "../src/views/workspace/canvas/canvasStyle";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { fileDiffKey, useGitTabState } from "../src/views/workspace/useGitTabState";
 import { acquirePage, cleanupIdlePage, releasePage } from "../src/views/workspace/usePdfNavigation";
@@ -174,32 +173,6 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
     expect(result.current.fileDiffCache.size).toBe(0);
     expect(result.current.activeFileDiff).toBeNull();
     expect(useMesh.getState().sessions).toHaveLength(1);
-  });
-
-  it("applyCanvasStyle 先移除旧属性再写入新属性，消除 padding 与 paddingTop 双向切换互删", () => {
-    const el = document.createElement("div");
-    const removeSpy = vi.spyOn(el.style, "removeProperty");
-
-    // 方向一：{ padding: 12 } → { paddingTop: 20 }
-    applyCanvasStyle(el, { style: { padding: 12 } });
-    expect(removeSpy).not.toHaveBeenCalled();
-    expect(el.style.getPropertyValue("padding-top")).toBe("12px");
-
-    applyCanvasStyle(el, { style: { paddingTop: 20 } });
-    expect(removeSpy).toHaveBeenCalledExactlyOnceWith("padding");
-    expect(el.style.getPropertyValue("padding-top")).toBe("20px");
-    expect(el.style.getPropertyValue("padding-bottom")).toBe("");
-
-    // 方向二：{ padding: 12, paddingTop: 20 } → { padding: 12 }
-    removeSpy.mockClear();
-    applyCanvasStyle(el, { style: { padding: 12, paddingTop: 20 } });
-    expect(el.style.getPropertyValue("padding-top")).toBe("20px");
-    expect(el.style.getPropertyValue("padding-bottom")).toBe("12px");
-
-    applyCanvasStyle(el, { style: { padding: 12 } });
-    expect(removeSpy).toHaveBeenCalledExactlyOnceWith("padding-top");
-    expect(el.style.getPropertyValue("padding-top")).toBe("12px");
-    expect(el.style.getPropertyValue("padding-bottom")).toBe("12px");
   });
 
   it("HTML 桥接脚本 auxclick 仅拦截中键（button === 1），放行右键（button === 2）", () => {

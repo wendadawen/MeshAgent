@@ -308,7 +308,7 @@ function subscribeDocumentTheme(listener: () => void): () => void {
   };
 }
 
-/** 单例订阅根节点的 data-theme 属性，供 Mermaid / HTML 预览 / Canvas 共用。 */
+/** 单例订阅根节点的 data-theme 属性，供 Mermaid 与 HTML 预览共用。 */
 export function useDocumentTheme(): DocumentTheme {
   return useSyncExternalStore(subscribeDocumentTheme, readDocumentTheme, () => "light");
 }

@@ -7,7 +7,6 @@ import { Markdown } from "../../components/Markdown";
 import { detectCodeLanguage } from "../../components/syntax";
 import { extractCodeOutline } from "../../lib/codeOutline";
 import { formatBytes } from "../../lib/format";
-import { loadCanvasData } from "../../state/canvas";
 import { capabilities, openExternalUrl } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import {
@@ -34,7 +33,6 @@ import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
-const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
 
 export function FilePreviewPane(props: {
   sessionId: string;
@@ -85,7 +83,6 @@ export function FilePreviewPane(props: {
   const isSvg = isSvgType && (Boolean(file.data_base64) || hasSvgInline);
   const isTable = (ext === "csv" || ext === "tsv") && !isBinary;
   const isJson = ext === "json" && !isBinary;
-  const isCanvas = file.path.toLowerCase().endsWith(".canvas.tsx") && !isBinary;
   const hubId = useMesh((s) => s.hubId);
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
@@ -101,11 +98,7 @@ export function FilePreviewPane(props: {
   // 二进制 SVG 与空 CSV/TSV 无可切换的富预览/源码对偶视图，避免顶栏按钮空转或锁死。
   const hasRichPreview =
     !props.deleted &&
-    (isHtml ||
-      isMarkdown ||
-      (isSvg && !isBinary) ||
-      (isTable && parsedTable.rows.length > 0) ||
-      isCanvas);
+    (isHtml || isMarkdown || (isSvg && !isBinary) || (isTable && parsedTable.rows.length > 0));
   const canDiff = Boolean(
     !isBinary &&
     (props.deleted ||
@@ -341,10 +334,6 @@ export function FilePreviewPane(props: {
     (url: string) => handleMarkdownLink(sessionId, url, file.path),
     [sessionId, file.path],
   );
-  const readCanvasData = useCallback(
-    () => loadCanvasData(sessionId, file.path),
-    [sessionId, file.path],
-  );
 
   const activeTargetLine = outlineJump ? outlineJump.line : targetLine;
   const activeJumpTick = outlineJump ? 1_000_000 + outlineJump.tick : props.jumpTick;
@@ -489,21 +478,6 @@ export function FilePreviewPane(props: {
             ? `文件超过 20 MB 预览上限（${formatBytes(file.size)}）`
             : `二进制文件 · ${formatBytes(file.size)}`}
         </div>
-      ) : isCanvas && effectiveViewMode === "preview" ? (
-        file.truncated ? (
-          <div className={chrome.paneEmpty}>画布源文件超过完整预览上限，请查看源码</div>
-        ) : (
-          <Suspense fallback={<div className={chrome.paneEmpty}>正在加载画布…</div>}>
-            <CanvasPreview
-              source={file.content}
-              identity={JSON.stringify([hubId, sessionId, file.path])}
-              loadData={readCanvasData}
-              refreshTick={refreshTick}
-              onOpenLink={openMdLink}
-              onSource={() => setViewMode("source")}
-            />
-          </Suspense>
-        )
       ) : isHtml && effectiveViewMode === "preview" ? (
         file.truncated ? (
           <div className={chrome.paneEmpty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>

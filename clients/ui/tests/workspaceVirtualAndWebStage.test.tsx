@@ -1,4 +1,4 @@
-// 工作区与画布修复专项单测：VirtualCodeLines 首帧窗口、WebStage 单槽背压解码、网页关标签竞态、GitTab 重命名/合并过滤与断线恢复、SVG Blob 兼容、WebKeyboardBar 与 Canvas。
+// 工作区修复专项单测：VirtualCodeLines 首帧窗口、GitTab 与 FilesTab 断线恢复、SVG Blob 兼容与全屏菜单 Escape 层级。
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,8 +6,6 @@ import { makeSession } from "../src/bridge/mockData";
 import type { FileContent } from "../src/protocol";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
-import { CanvasChart } from "../src/views/workspace/canvas/CanvasCharts";
-import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
@@ -160,107 +158,6 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
 
     unmount();
     expect(revokeUrl).toHaveBeenCalledWith("blob:svg-preview-1");
-  });
-});
-
-describe("P2-18: Canvas 折叠卡、输入框与图表尺寸监听", () => {
-  it("Canvas 折叠 Card 不丢首节点且支持单节点 CardHeader，TextField 失焦回填受控值，Chart 从空态恢复正确绑定 ResizeObserver", () => {
-    const renderer = { onEvent: vi.fn(), onOpenLink: vi.fn() };
-    const tree = {
-      marker: "mesh-canvas-node" as const,
-      type: "Stack",
-      props: {
-        children: [
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "Card",
-            props: {
-              collapsible: true,
-              open: true,
-              children: [
-                {
-                  marker: "mesh-canvas-node" as const,
-                  type: "Text",
-                  props: { children: "首段内容" },
-                },
-                {
-                  marker: "mesh-canvas-node" as const,
-                  type: "Text",
-                  props: { children: "次段内容" },
-                },
-              ],
-            },
-          },
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "Card",
-            props: {
-              collapsible: true,
-              children: {
-                marker: "mesh-canvas-node" as const,
-                type: "CardHeader",
-                props: { title: "单节点标题" },
-              },
-            },
-          },
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "TextInput",
-            props: { value: "规范值", placeholder: "输入测试", onChange: { event: "1" } },
-          },
-        ],
-      },
-    };
-    const makeTree = (val: string) => ({
-      ...tree,
-      props: {
-        children: [
-          tree.props.children[0],
-          tree.props.children[1],
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "TextInput",
-            props: { value: val, placeholder: "输入测试", onChange: { event: "1" } },
-          },
-        ],
-      },
-    });
-    const view = render(<CanvasContent value={makeTree("规范值")} renderer={renderer} />);
-    expect(screen.getByText("首段内容")).toBeTruthy();
-    expect(screen.getByText("次段内容")).toBeTruthy();
-    expect(screen.getByText("单节点标题")).toBeTruthy();
-
-    const input = screen.getByPlaceholderText("输入测试") as HTMLInputElement;
-    fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: "临时脏值" } });
-    expect(input.value).toBe("临时脏值");
-    // Worker 尚未回包期间失焦不丢字；后续远端 value 同步到达后再对齐规范值。
-    fireEvent.blur(input);
-    expect(input.value).toBe("临时脏值");
-    view.rerender(<CanvasContent value={makeTree("已规范化值")} renderer={renderer} />);
-    expect(input.value).toBe("已规范化值");
-
-    // CanvasChart 从空数据恢复后通过回调 ref 挂载 ResizeObserver
-    const observed: Element[] = [];
-    class FakeResizeObserver {
-      observe(el: Element) {
-        observed.push(el);
-      }
-      disconnect() {}
-    }
-    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-
-    const { rerender } = render(
-      <CanvasChart type="BarChart" props={{ categories: [], series: [] }} />,
-    );
-    expect(observed).toHaveLength(0);
-    rerender(
-      <CanvasChart
-        type="BarChart"
-        props={{ categories: ["A"], series: [{ name: "S", data: [10] }] }}
-      />,
-    );
-    expect(observed).toHaveLength(1);
   });
 });
 

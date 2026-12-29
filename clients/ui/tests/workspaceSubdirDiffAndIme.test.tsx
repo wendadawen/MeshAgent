@@ -1,4 +1,4 @@
-// 工作区子目录路径、Diff 回切、IME 拦截与画布输入回归。
+// 工作区子目录路径、Diff 回切与 IME 拦截回归。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,8 +6,6 @@ import { useMesh } from "../src/state/store";
 import type { FileContent, GitCommitDetail } from "../src/state/types";
 import { openWorkspaceCommit, openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
-import { CanvasTextField } from "../src/views/workspace/canvas/canvasFields";
-import { CanvasContent } from "../src/views/workspace/canvas/CanvasNodes";
 import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
@@ -217,7 +215,7 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
   });
 });
 
-describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防丢字", () => {
+describe("文件预览 Diff 回切与输入法同帧拦截", () => {
   it("文件预览处于 Diff 模式时，点击无行号文件链接或查看源文件自动回切源码/富预览视图", async () => {
     const session = testSession({ id: "s-sub", cwd: "/repo" });
     useMesh.setState({ sessions: [session], activeId: session.id });
@@ -303,93 +301,5 @@ describe("文件预览 Diff 回切、输入法同帧拦截与画布输入框防�
     expect(onFilterKeyDown).toHaveBeenCalledTimes(1);
     expect(onFilterChange).toHaveBeenCalledWith("");
     filterView.unmount();
-  });
-
-  it("CanvasTextField 严格区分受控与非受控模式，且受控输入在 Worker 回包前 onBlur 不丢字", () => {
-    const renderer = { onEvent: vi.fn(), onOpenLink: vi.fn() };
-
-    // 1) 非受控模式（value 未定义，按 defaultValue 初始化）：重绘与失焦均不清空用户输入
-    const makeUncontrolledTree = (tick: number) => ({
-      marker: "mesh-canvas-node" as const,
-      type: "Stack",
-      props: {
-        children: [
-          { marker: "mesh-canvas-node" as const, type: "Text", props: { children: `帧-${tick}` } },
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "TextInput",
-            props: {
-              defaultValue: "默认草稿",
-              placeholder: "非受控单行",
-              onChange: { event: "101" },
-            },
-          },
-          {
-            marker: "mesh-canvas-node" as const,
-            type: "TextArea",
-            props: { defaultValue: "多行初值", placeholder: "非受控多行" },
-          },
-        ],
-      },
-    });
-
-    const unctrlView = render(
-      <CanvasContent value={makeUncontrolledTree(1)} renderer={renderer} />,
-    );
-    const singleInput = screen.getByPlaceholderText("非受控单行") as HTMLInputElement;
-    const multiInput = screen.getByPlaceholderText("非受控多行") as HTMLTextAreaElement;
-    expect(singleInput.value).toBe("默认草稿");
-    expect(multiInput.value).toBe("多行初值");
-
-    fireEvent.focus(singleInput);
-    fireEvent.change(singleInput, { target: { value: "用户自由输入" } });
-    expect(renderer.onEvent).toHaveBeenCalledWith("101", "用户自由输入");
-    fireEvent.blur(singleInput);
-    expect(singleInput.value).toBe("用户自由输入");
-
-    unctrlView.rerender(<CanvasContent value={makeUncontrolledTree(2)} renderer={renderer} />);
-    expect(singleInput.value).toBe("用户自由输入");
-    unctrlView.unmount();
-
-    // 2) 受控模式：输入发往 Worker 在途期间立即失焦保留本地新值，收到远端 props.value 同步或无在途输入失焦时精确对齐
-    const onChange = vi.fn();
-    const ctrlView = render(
-      <CanvasTextField
-        props={{ value: "hel", placeholder: "受控单行" }}
-        multiline={false}
-        onChange={onChange}
-      />,
-    );
-    const ctrlInput = screen.getByPlaceholderText("受控单行") as HTMLInputElement;
-    expect(ctrlInput.value).toBe("hel");
-
-    // 用户输入 "hello" 后立刻失焦（此时 Worker 尚未返回新 props.value）：绝不能回退丢掉 "lo"
-    fireEvent.focus(ctrlInput);
-    fireEvent.change(ctrlInput, { target: { value: "hello" } });
-    fireEvent.blur(ctrlInput);
-    expect(ctrlInput.value).toBe("hello");
-
-    // 随后 Worker 回包将 props.value 更新为大写规范值 "HELLO"：失焦态立即同步对齐
-    ctrlView.rerender(
-      <CanvasTextField
-        props={{ value: "HELLO", placeholder: "受控单行" }}
-        multiline={false}
-        onChange={onChange}
-      />,
-    );
-    expect(ctrlInput.value).toBe("HELLO");
-
-    // 聚焦期间无在途未回包输入时，若远端推送新值 "EXTERNAL"，失焦后立即对齐到 "EXTERNAL"
-    fireEvent.focus(ctrlInput);
-    ctrlView.rerender(
-      <CanvasTextField
-        props={{ value: "EXTERNAL", placeholder: "受控单行" }}
-        multiline={false}
-        onChange={onChange}
-      />,
-    );
-    expect(ctrlInput.value).toBe("HELLO");
-    fireEvent.blur(ctrlInput);
-    expect(ctrlInput.value).toBe("EXTERNAL");
   });
 });
