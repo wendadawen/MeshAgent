@@ -187,6 +187,7 @@ pub enum Reply {
         path: String,
         content: String,
         truncated: bool,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         size_bytes: u64,
     },
@@ -334,7 +335,7 @@ impl fmt::Debug for Reply {
                 .field("available", &snap.available)
                 .field("tabs", &snap.tabs.len())
                 .field("active_tab_id", &snap.active_tab_id)
-                .field("url", &snap.url)
+                .field("url", &crate::redact::redact_url_for_debug(&snap.url))
                 .field("width", &snap.width)
                 .field("height", &snap.height)
                 .field("image_base64_len", &snap.image_base64.len())

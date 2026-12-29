@@ -109,6 +109,7 @@ pub enum Event {
     /// 底层流式断流重试，撤回对应通道末尾尚未落定的指定字符数草稿（按 Unicode 标量值计数）。
     StreamRollback {
         channel: StreamChannel,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         chars: u64,
     },
@@ -155,9 +156,11 @@ pub enum Event {
     },
     /// 上下文窗口占用更新。
     ContextUpdated {
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         used: u64,
         // 上下文上限 token 数；0 表示尚未接入。
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         limit: u64,
         // 未测量时只记录边界或说明该历史水位不可验证。
@@ -176,10 +179,16 @@ pub enum Event {
         interrupted: bool,
         // 失败原因；成功或被打断时为空。
         error: Option<ErrorPayload>,
-        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+        #[serde(
+            default,
+            deserialize_with = "crate::model::deserialize_safe_u64_or_null"
+        )]
         #[cfg_attr(test, ts(type = "number"))]
         duration_ms: u64,
-        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+        #[serde(
+            default,
+            deserialize_with = "crate::model::deserialize_safe_u64_or_null"
+        )]
         #[cfg_attr(test, ts(type = "number"))]
         wait_ms: u64,
         #[serde(default)]

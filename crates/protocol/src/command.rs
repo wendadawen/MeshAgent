@@ -300,6 +300,7 @@ pub enum Command {
     WorkspaceReadFileChunk {
         session_id: String,
         path: String,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         #[cfg_attr(test, ts(type = "number"))]
         offset: u64,
         revision: Option<String>,

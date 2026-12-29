@@ -12,6 +12,7 @@ pub struct FileEntry {
     /// 相对会话根目录的正斜杠路径（如 `src/main.rs`）。
     pub path: String,
     pub is_dir: bool,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     /// Git 变更状态（文件直出或目录子树冒泡聚合）：`"M"` / `"A"` / `"U"` / `"R"` / `"D"` / `"C"`，无改动时省略。
@@ -48,6 +49,7 @@ pub struct FileContent {
     pub content: String,
     pub truncated: bool,
     pub binary: bool,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     /// 图片等可渲染二进制文件的 MIME 类型（如 `image/png`、`image/svg+xml`）。
@@ -80,9 +82,11 @@ pub struct FileContent {
 pub struct FileChunk {
     pub file_name: String,
     pub mime_type: String,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
     pub revision: String,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub offset: u64,
     pub data_base64: String,
@@ -217,6 +221,7 @@ pub struct SessionProcessEntry {
     pub ppid: u32,
     pub command: String,
     pub cpu_percent_tenths: u32,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub memory_bytes: u64,
     pub elapsed: String,
@@ -272,7 +277,7 @@ pub struct BgTaskInfo {
 }
 
 /// 移动端远程只读观看桌面端浏览器时的单个会话标签页摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct RemoteBrowserTab {
     pub id: String,
@@ -282,7 +287,7 @@ pub struct RemoteBrowserTab {
 }
 
 /// 移动端远程只读观看桌面端 Agent 正在操控网页的画面快照（按会话严格隔离）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct RemoteBrowserSnapshot {
     /// 桌面端内置浏览器当前是否已注册在线。

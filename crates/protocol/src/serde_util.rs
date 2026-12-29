@@ -101,6 +101,8 @@ mod tests {
 
     #[test]
     fn safe_u64_fields_reject_js_precision_loss_values() {
+        use crate::{Event, FileChunk};
+
         let unsafe_seq = MAX_SAFE_JS_INT + 2; // 9007199254740993
         let bad_env = json!({
             "seq": unsafe_seq,
@@ -116,6 +118,70 @@ mod tests {
             "before_seq": MAX_SAFE_JS_INT + 1
         });
         assert!(serde_json::from_value::<Command>(bad_history).is_err());
+
+        let bad_chunk_cmd = json!({
+            "type": "workspace_read_file_chunk",
+            "session_id": "s1",
+            "path": "a.bin",
+            "offset": MAX_SAFE_JS_INT + 1,
+            "revision": null
+        });
+        assert!(serde_json::from_value::<Command>(bad_chunk_cmd).is_err());
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "type": "workspace_read_file_chunk",
+                "session_id": "s1",
+                "path": "a.bin",
+                "offset": MAX_SAFE_JS_INT,
+                "revision": null
+            }))
+            .is_ok()
+        );
+
+        let bad_file_chunk_size = json!({
+            "file_name": "a.bin",
+            "mime_type": "application/octet-stream",
+            "size": MAX_SAFE_JS_INT + 1,
+            "revision": "r1",
+            "offset": 0,
+            "data_base64": ""
+        });
+        assert!(serde_json::from_value::<FileChunk>(bad_file_chunk_size).is_err());
+        let bad_file_chunk_offset = json!({
+            "file_name": "a.bin",
+            "mime_type": "application/octet-stream",
+            "size": 100,
+            "revision": "r1",
+            "offset": MAX_SAFE_JS_INT + 1,
+            "data_base64": ""
+        });
+        assert!(serde_json::from_value::<FileChunk>(bad_file_chunk_offset).is_err());
+        assert!(
+            serde_json::from_value::<FileChunk>(json!({
+                "file_name": "a.bin",
+                "mime_type": "application/octet-stream",
+                "size": MAX_SAFE_JS_INT,
+                "revision": "r1",
+                "offset": MAX_SAFE_JS_INT,
+                "data_base64": ""
+            }))
+            .is_ok()
+        );
+
+        let bad_rollback = json!({
+            "type": "stream_rollback",
+            "channel": "text",
+            "chars": MAX_SAFE_JS_INT + 1
+        });
+        assert!(serde_json::from_value::<Event>(bad_rollback).is_err());
+        assert!(
+            serde_json::from_value::<Event>(json!({
+                "type": "stream_rollback",
+                "channel": "text",
+                "chars": MAX_SAFE_JS_INT
+            }))
+            .is_ok()
+        );
 
         let ok_env = json!({
             "seq": MAX_SAFE_JS_INT,

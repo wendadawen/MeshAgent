@@ -1,386 +1,15 @@
-//! 协议层含密模型与中继地址的零依赖 `fmt::Debug` 脱敏实现。
+//! 协议层含密模型与远程浏览器快照的零依赖 `fmt::Debug` 脱敏实现。
+
+#[path = "redact_url.rs"]
+mod url;
 
 use std::fmt;
 
 use crate::model::{ExternalMcpServer, HubSettings};
+use crate::workspace::{RemoteBrowserSnapshot, RemoteBrowserTab};
 
-/// 识别字符串开头的协议头（允许自定义下划线 scheme 如 `my_scheme://`，也兼容畸形单斜杠 `https:/` 与 `\`），
-/// 返回协议分隔符后的字节偏移。拒绝含 `:` / `/` / `\` / `@` 的前缀，避免把路径或 userinfo 误判为协议头。
-fn leading_scheme_end(s: &str) -> Option<usize> {
-    let colon = s.find(':')?;
-    let mut bytes = s[..colon].bytes();
-    if !bytes.next()?.is_ascii_alphabetic() {
-        return None;
-    }
-    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_')) {
-        return None;
-    }
-    let after = &s[colon + 1..];
-    if after.starts_with('/') || after.starts_with('\\') {
-        Some(colon + 1)
-    } else {
-        None
-    }
-}
-
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok()
-}
-
-/// 判断不含 `@` 的主机名是否形如带点域名、`localhost` 或 `[ipv6]`。
-fn is_dotted_localhost_or_ipv6(host: &str) -> bool {
-    if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return !ipv6.is_empty();
-    }
-    host.contains('.') || host.eq_ignore_ascii_case("localhost")
-}
-
-/// 判断不含 `@` 的主机片段是否像标准 `host` 或 `host:port`（含点域名、`localhost` 或 `[ipv6]`）。
-fn is_standard_host_port(segment: &str) -> bool {
-    if segment.is_empty() {
-        return false;
-    }
-    if let Some(ipv6) = segment.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return !ipv6.is_empty();
-    }
-    if let Some((host, port)) = segment.rsplit_once(':') {
-        if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            return !ipv6.is_empty() && is_valid_port(port);
-        }
-        return !host.is_empty()
-            && !host.contains(':')
-            && is_valid_port(port)
-            && is_dotted_localhost_or_ipv6(host);
-    }
-    is_dotted_localhost_or_ipv6(segment)
-}
-
-/// 判断不含 `@` 的主机片段是否像被 `/` 或 `\` 截断的 userinfo（如 `user:p`、`user:ht:`、`user:1234`）。
-fn looks_like_truncated_userinfo(segment: &str) -> bool {
-    let Some((host, port)) = segment.rsplit_once(':') else {
-        return false;
-    };
-    if host.is_empty() {
-        return true;
-    }
-    if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return ipv6.is_empty() || !is_valid_port(port);
-    }
-    if host.contains(':') || !is_valid_port(port) {
-        return true;
-    }
-    // 无点号且非 `localhost` 的 `name:digits` 仍可能是数字密码（如 `user:1234/5678@host`）。
-    !host.contains('.') && !host.eq_ignore_ascii_case("localhost")
-}
-
-/// 判断 `@` 后方片段是否像主机名（而非 `@1.2.3` 这类纯版本号或空串）。
-fn looks_like_host_after_at(after: &str) -> bool {
-    if after.is_empty() {
-        return false;
-    }
-    let bytes = after.as_bytes();
-    if bytes[0] == b'[' {
-        return after.contains(']');
-    }
-    after.bytes().any(|b| b.is_ascii_alphabetic())
-}
-
-/// 判断 `tail` 是否紧跟单斜杠即出现 `{nonempty}@{host}`（如 `/secret@relay.example.com/ws`），
-/// 排除 `/@alice` 路径句柄与 `/users/alice@example.com` 多段路径。
-fn tail_starts_with_userinfo_at(tail: &str) -> bool {
-    let bytes = tail.as_bytes();
-    if bytes.is_empty() || !matches!(bytes[0], b'/' | b'\\') {
-        return false;
-    }
-    if bytes.len() >= 2 && matches!(bytes[1], b'/' | b'\\') {
-        return false;
-    }
-    let inner = &tail[1..];
-    let seg_end = inner.find(['/', '\\']).unwrap_or(inner.len());
-    let seg = &inner[..seg_end];
-    if let Some((before, after)) = seg.rsplit_once('@') {
-        !before.is_empty() && looks_like_host_after_at(after)
-    } else {
-        false
-    }
-}
-
-/// 预计算 `s` 中最后一个**非路径句柄** `@` 的字节偏移，单次 `O(N)`。
-/// 跳过 `wss://myhub:39780/ws/@alice` 这类路径句柄，但保留 `wss://user:pass/@relay.example.com/ws`
-/// （首段为被截断的 userinfo 且紧跟 `/@host`）的 `@`。
-fn last_non_handle_at(s: &str) -> Option<usize> {
-    let first_slash = s.find(['/', '\\']);
-    let bytes = s.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate().rev() {
-        if b != b'@' {
-            continue;
-        }
-        let preceded_by_slash = idx > 0 && matches!(bytes[idx - 1], b'/' | b'\\');
-        if !preceded_by_slash {
-            return Some(idx);
-        }
-        if first_slash == Some(idx - 1)
-            && looks_like_truncated_userinfo(&s[..idx - 1])
-            && looks_like_host_after_at(&s[idx + 1..])
-        {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-/// 判定 `rest` 的首个 `/` 或 `\` 之前是否存在包含未编码 `?` 或 `#` 的 userinfo（如 `user:p?ss@host`），
-/// 若存在则直接返回对应 `@` 字节偏移以便整段脱敏。
-fn unencoded_qh_userinfo_at(rest: &str) -> Option<usize> {
-    let first_slash = rest.find(['/', '\\']).unwrap_or(rest.len());
-    let first_seg = &rest[..first_slash];
-    let last_at = first_seg.rfind('@')?;
-    if last_at == 0 {
-        return None;
-    }
-    let before_at = &first_seg[..last_at];
-    let qh = before_at.find(['?', '#'])?;
-    let before_qh = &before_at[..qh];
-    if !is_standard_host_port(before_qh) {
-        Some(last_at)
-    } else {
-        None
-    }
-}
-
-/// 判断是否需要继续把 `tail` 中直到 `last_at` 的内容并入 userinfo 脱敏。
-fn should_swallow_tail_as_userinfo(
-    authority: &str,
-    host_after_at: Option<&str>,
-    tail: &str,
-    tail_has_non_handle_at: bool,
-) -> bool {
-    if !tail_has_non_handle_at {
-        return false;
-    }
-    let is_backslash_tail = tail.starts_with('\\');
-    let first_seg_at = tail_starts_with_userinfo_at(tail);
-    let candidate = host_after_at.unwrap_or(authority);
-
-    if host_after_at.is_some() {
-        // authority 已含 `@`（如 `user@p@ss/word@relay.example.com/ws`）：
-        // 若 `@` 后中段像被截断的凭据、反斜杠路径或首段紧跟 `part@host` 且中段不是标准主机，则继续吞至末个 `@`。
-        if looks_like_truncated_userinfo(candidate) {
-            return first_seg_at || !tail_is_multi_seg_path(tail);
-        }
-        if first_seg_at && (is_backslash_tail || !is_standard_host_port(candidate)) {
-            return true;
-        }
-        return false;
-    }
-
-    // authority 不含 `@`：
-    if is_backslash_tail {
-        return true;
-    }
-    if looks_like_truncated_userinfo(candidate) {
-        // 短内网主机 `myhost:8080/users/alice@example.com`：合法端口 + 多段路径时不误脱敏；
-        // `user:1234/5678@relay.example.com` 或无效端口 `user:p/ass@relay.example.com` 则脱敏。
-        let has_valid_port_short_host = candidate
-            .rsplit_once(':')
-            .is_some_and(|(h, p)| !h.is_empty() && !h.contains(':') && is_valid_port(p));
-        if has_valid_port_short_host {
-            return first_seg_at;
-        }
-        return true;
-    }
-    // `alice.smith:1234/secret@relay.example.com/ws` 或 `user/pass@relay.example.com/ws`
-    if first_seg_at {
-        if candidate.contains(':') {
-            return true;
-        }
-        if !is_dotted_localhost_or_ipv6(candidate) {
-            return true;
-        }
-    }
-    false
-}
-
-/// 判断 `tail` 在首个斜杠之后是否还包含至少一个斜杠，且首个 `@` 不在第一段。
-fn tail_is_multi_seg_path(tail: &str) -> bool {
-    let inner = match tail.as_bytes().first() {
-        Some(b'/' | b'\\') => &tail[1..],
-        _ => return false,
-    };
-    let seg_end = inner.find(['/', '\\']).unwrap_or(inner.len());
-    !inner[..seg_end].contains('@') && seg_end < inner.len()
-}
-
-/// 对一段处于 authority 起始位置的字符串做一次 `O(1)` 检查 + 单次推进脱敏。
-/// `base_offset` 为 `input` 相对 `last_at_global` 所在基串的起始字节偏移。
-/// 返回尚未处理的剩余 `(tail, next_offset)`（`None` 表示已输出至末尾）。
-fn redact_authority<'a>(
-    input: &'a str,
-    base_offset: usize,
-    last_at_global: Option<usize>,
-    out: &mut String,
-) -> Option<(&'a str, usize)> {
-    let auth_end = input.find(['/', '\\']).unwrap_or(input.len());
-    let (authority, tail) = input.split_at(auth_end);
-    let tail_offset = base_offset + auth_end;
-    let tail_last_at = last_at_global.filter(|&pos| pos >= tail_offset);
-
-    if let Some((_, host_port)) = authority.rsplit_once('@') {
-        if let Some(last_at) = tail_last_at
-            && should_swallow_tail_as_userinfo(authority, Some(host_port), tail, true)
-        {
-            out.push_str("[REDACTED]@");
-            out.push_str(&input[last_at - base_offset + 1..]);
-            return None;
-        }
-        out.push_str("[REDACTED]@");
-        out.push_str(host_port);
-        return Some((tail, tail_offset));
-    }
-
-    if let Some(last_at) = tail_last_at
-        && should_swallow_tail_as_userinfo(authority, None, tail, true)
-    {
-        out.push_str("[REDACTED]@");
-        out.push_str(&input[last_at - base_offset + 1..]);
-        return None;
-    }
-
-    out.push_str(authority);
-    Some((tail, tail_offset))
-}
-
-/// 消耗前导连续 `/` 或 `\` 并返回剩余部分。
-fn split_leading_slashes(s: &str) -> (&str, &str) {
-    let end = s
-        .bytes()
-        .position(|b| b != b'/' && b != b'\\')
-        .unwrap_or(s.len());
-    s.split_at(end)
-}
-
-/// 判断是否以双斜杠（`//`、`\\`、`/\\`、`\\/`）开头。
-fn starts_with_double_slash(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\')
-}
-
-/// 脱敏已剥离 query/hash 的路径尾部（严格 `O(N)`）。
-fn redact_path_tail(mut path: &str, mut offset: usize, last_at: Option<usize>, out: &mut String) {
-    while !path.is_empty() {
-        let Some(target_at) = last_at.filter(|&pos| pos >= offset) else {
-            out.push_str(path);
-            break;
-        };
-        if starts_with_double_slash(path) {
-            let (slashes, inner) = split_leading_slashes(path);
-            out.push_str(slashes);
-            match redact_authority(inner, offset + slashes.len(), last_at, out) {
-                Some((next, next_offset)) => {
-                    path = next;
-                    offset = next_offset;
-                }
-                None => break,
-            }
-            continue;
-        }
-        let seg_end = path.find(['/', '\\']).unwrap_or(path.len());
-        if seg_end == 0 {
-            out.push_str(&path[..1]);
-            path = &path[1..];
-            offset += 1;
-            continue;
-        }
-        let (seg, tail) = path.split_at(seg_end);
-        let tail_offset = offset + seg_end;
-        if let Some((userinfo, host)) = seg.rsplit_once('@')
-            && userinfo.contains(':')
-        {
-            out.push_str("[REDACTED]@");
-            out.push_str(host);
-        } else if !seg.contains('@')
-            && target_at >= tail_offset
-            && looks_like_truncated_userinfo(seg)
-            && tail_starts_with_userinfo_at(tail)
-        {
-            // 路径内嵌套含 `/` 的 userinfo（如 `.../user:p/ass@evil.com/ws`）
-            let rel_at = target_at - offset;
-            let next_at = if let Some(after_slash) = tail.get(1..) {
-                after_slash
-                    .find('@')
-                    .map(|p| seg_end + 1 + p)
-                    .unwrap_or(rel_at)
-            } else {
-                rel_at
-            };
-            out.push_str("[REDACTED]@");
-            let remain = &path[next_at + 1..];
-            out.push_str(remain);
-            break;
-        } else {
-            out.push_str(seg);
-        }
-        path = tail;
-        offset = tail_offset;
-    }
-}
-
-/// 零外部依赖脱敏 URL 供 `Debug` 输出（严格线性 `O(N)`）：
-/// - 遮蔽 authority（含协议相对 `//`、单斜杠 `https:/`、三斜杠 `wss:///`、密码含 `/`、`\`、`@`、`?`、`#`、`://`）中 `@` 前的 userinfo；
-/// - 迭代脱敏路径中嵌套的 `://`、`//`、`user:pass@` 与 `user:p/ass@` 片段，保留普通 `@handle`、短内网主机与含下划线 scheme；
-/// - 将 `?` 后的查询串与 `#` 后的片段分别替换为 `?[REDACTED]` / `#[REDACTED]`。
-pub(crate) fn redact_url_for_debug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 24);
-    let ws_end = raw.len() - raw.trim_start().len();
-    let (leading_ws, trimmed) = raw.split_at(ws_end);
-    out.push_str(leading_ws);
-
-    let (prefix, after_prefix) = if let Some(idx) = leading_scheme_end(trimmed) {
-        let (scheme, after) = trimmed.split_at(idx);
-        out.push_str(scheme);
-        split_leading_slashes(after)
-    } else if starts_with_double_slash(trimmed) {
-        split_leading_slashes(trimmed)
-    } else {
-        ("", trimmed)
-    };
-    out.push_str(prefix);
-
-    // 若 authority 中出现未编码 `?`/`#` 且后接 `@`（如 `wss://user:p?ss@relay/ws`），先遮蔽整段 userinfo 再脱敏剩余 query/hash。
-    let rest_raw = if let Some(at_pos) = unencoded_qh_userinfo_at(after_prefix) {
-        out.push_str("[REDACTED]@");
-        &after_prefix[at_pos + 1..]
-    } else {
-        after_prefix
-    };
-
-    let (before_hash, has_hash) = match rest_raw.split_once('#') {
-        Some((head, _)) => (head, true),
-        None => (rest_raw, false),
-    };
-    let (base, has_query) = match before_hash.split_once('?') {
-        Some((head, _)) => (head, true),
-        None => (before_hash, false),
-    };
-
-    let last_at = last_non_handle_at(base);
-    if last_at.is_none() {
-        out.push_str(base);
-    } else if let Some((path, offset)) = redact_authority(base, 0, last_at, &mut out) {
-        redact_path_tail(path, offset, last_at, &mut out);
-    }
-
-    if has_query {
-        out.push_str("?[REDACTED]");
-    }
-    if has_hash {
-        out.push_str("#[REDACTED]");
-    }
-    out
-}
+pub(crate) use url::redact_url_for_debug;
+use url::{has_single_slash_scheme_userinfo, leading_scheme_end, starts_with_double_slash};
 
 impl fmt::Debug for HubSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -397,6 +26,34 @@ impl fmt::Debug for HubSettings {
     }
 }
 
+impl fmt::Debug for RemoteBrowserTab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBrowserTab")
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field("url", &redact_url_for_debug(&self.url))
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RemoteBrowserSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBrowserSnapshot")
+            .field("available", &self.available)
+            .field("tabs", &self.tabs)
+            .field("active_tab_id", &self.active_tab_id)
+            .field("title", &self.title)
+            .field("url", &redact_url_for_debug(&self.url))
+            .field("mime_type", &self.mime_type)
+            .field("image_base64_len", &self.image_base64.len())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("captured_at", &self.captured_at)
+            .finish()
+    }
+}
+
 struct RedactedEnv<'a>(&'a [(String, String)]);
 
 impl fmt::Debug for RedactedEnv<'_> {
@@ -407,17 +64,41 @@ impl fmt::Debug for RedactedEnv<'_> {
     }
 }
 
+/// 拆分 `-`/`_`/`.`/空白及 camelCase/缩写词边界并统一小写，用于识别 `--accessToken`、`APIKey` 等键名。
+fn split_key_words(raw_key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for seg in raw_key.trim_start_matches('-').split(['-', '_', '.', ' ']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let bytes = seg.as_bytes();
+        let mut start = 0;
+        for i in 1..bytes.len() {
+            let prev = bytes[i - 1];
+            let cur = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            let lower_to_upper =
+                (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && cur.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            if lower_to_upper || acronym_end {
+                words.push(seg[start..i].to_ascii_lowercase());
+                start = i;
+            }
+        }
+        words.push(seg[start..].to_ascii_lowercase());
+    }
+    words
+}
+
 fn is_sensitive_key(raw_key: &str) -> bool {
-    let trimmed = raw_key.trim_start_matches('-').to_ascii_lowercase();
-    let parts: Vec<&str> = trimmed
-        .split(['-', '_', '.'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    for (idx, &part) in parts.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| parts[i]);
-        let next = parts.get(idx + 1).copied();
+    let parts = split_key_words(raw_key);
+    for (idx, part) in parts.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| parts[i].as_str());
+        let next = parts.get(idx + 1).map(String::as_str);
         if matches!(
-            part,
+            part.as_str(),
             "secret"
                 | "password"
                 | "passwd"
@@ -440,7 +121,7 @@ fn is_sensitive_key(raw_key: &str) -> bool {
             return true;
         }
         if matches!(
-            (part, next),
+            (part.as_str(), next),
             ("api", Some("key"))
                 | ("access", Some("key"))
                 | ("private", Some("key"))
@@ -459,7 +140,7 @@ fn is_sensitive_key(raw_key: &str) -> bool {
 }
 
 fn is_header_flag(arg: &str) -> bool {
-    matches!(arg, "-H" | "--header")
+    matches!(arg, "-H" | "--header" | "--headers")
 }
 
 fn redact_header_value(val: &str) -> Option<String> {
@@ -471,31 +152,269 @@ fn redact_header_value(val: &str) -> Option<String> {
     }
 }
 
+fn is_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+}
+
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_')
+}
+
+fn find_scheme_start(s: &str, colon: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut start = colon;
+    while start > 0 && is_scheme_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    (start < colon && bytes[start].is_ascii_alphabetic()).then_some(start)
+}
+
+fn starts_with_bearer_ci(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 7 || !bytes[..6].eq_ignore_ascii_case(b"bearer") {
+        return None;
+    }
+    if !matches!(bytes[6], b' ' | b'\t') {
+        return None;
+    }
+    let mut ws_end = 6;
+    while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+        ws_end += 1;
+    }
+    (ws_end < bytes.len() && !is_secret_delim(bytes[ws_end])).then_some(ws_end)
+}
+
+/// 按标准 JSON 转义层级判断 `bs_run` 个前导反斜杠后的引号是否闭合 `open_bs` 层开引号：
+/// - `0`（`"`）：偶数闭合（`bs_run % 2 == 0`）；
+/// - `2^k - 1`（如 `1`=`\"`、`3`=`\\\"`）：模 `2 * (open_bs + 1)` 闭合（值内 `\\\"` 的 `3 % 4 != 1` 不提前截断）；
+/// - 非 `2^k - 1`（如双反斜杠 `2`=`\\"`）：按 `next_power_of_two(open_bs + 1)` 步进闭合，保证值内转义不截断。
+fn is_closing_quote(open_bs: usize, bs_run: usize) -> bool {
+    if open_bs == 0 {
+        return bs_run.is_multiple_of(2);
+    }
+    let base = open_bs.saturating_add(1);
+    let step = if base.is_power_of_two() {
+        base.checked_mul(2)
+    } else {
+        base.checked_next_power_of_two()
+    };
+    match step {
+        Some(m) => bs_run >= open_bs && (bs_run - open_bs).is_multiple_of(m),
+        None => bs_run == open_bs,
+    }
+}
+
+fn scan_closing_quote(bytes: &[u8], open_pos: usize, open_bs: usize) -> Option<usize> {
+    let mut bs_run = 0usize;
+    let mut idx = open_pos + 1;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' => bs_run += 1,
+            b'"' => {
+                if is_closing_quote(open_bs, bs_run) {
+                    return Some(idx);
+                }
+                bs_run = 0;
+            }
+            _ => bs_run = 0,
+        }
+        idx += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct CachedClose {
+    open_bs: usize,
+    from: usize,
+    close: Option<usize>,
+}
+
+/// 固定栈槽惰性单调闭合游标：`O(1)` 额外堆内存，避免重复引号与未闭合字符串上的 Θ(N²) 回扫。
+struct QuoteCursor {
+    slots: [Option<CachedClose>; 5],
+}
+
+impl QuoteCursor {
+    fn new() -> Self {
+        Self { slots: [None; 5] }
+    }
+
+    fn next_close(&mut self, bytes: &[u8], open_pos: usize, open_bs: usize) -> Option<usize> {
+        let slot_idx = open_bs.min(4);
+        if let Some(c) = self.slots[slot_idx]
+            && c.open_bs == open_bs
+            && open_pos >= c.from
+            && c.close.is_none_or(|close_pos| open_pos < close_pos)
+        {
+            return c.close;
+        }
+        let close = scan_closing_quote(bytes, open_pos, open_bs);
+        self.slots[slot_idx] = Some(CachedClose {
+            open_bs,
+            from: open_pos,
+            close,
+        });
+        close
+    }
+}
+
+fn count_trailing_backslashes(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut count = 0;
+    let mut idx = end;
+    while idx > start && bytes[idx - 1] == b'\\' {
+        count += 1;
+        idx -= 1;
+    }
+    count
+}
+
+/// 线性脱敏参数值中的内嵌 URL（`scheme://...`）、大小写不敏感 `Bearer <tok>` 及 JSON 凭据键
+/// （支持多层转义键名与值内转义引号；`O(1)` 额外堆内存；敏感字符串值未闭合时 fail-closed 遮蔽至末尾）。
+fn redact_embedded_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut quotes = QuoteCursor::new();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0;
+    let mut bs_run = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"'
+            && let Some(key_end) = quotes.next_close(bytes, i, bs_run)
+        {
+            let key = input[i + 1..key_end].trim_end_matches('\\');
+            let mut j = key_end + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if is_sensitive_key(key) && j < bytes.len() {
+                    let mut val_open = j;
+                    while val_open < bytes.len() && bytes[val_open] == b'\\' {
+                        val_open += 1;
+                    }
+                    if val_open < bytes.len() && bytes[val_open] == b'"' {
+                        let val_open_bs = val_open - j;
+                        let maybe_val_end = quotes.next_close(bytes, val_open, val_open_bs);
+                        out.push_str(&input[i..=val_open]);
+                        out.push_str("[REDACTED]");
+                        if let Some(val_end) = maybe_val_end {
+                            let keep = count_trailing_backslashes(bytes, val_open + 1, val_end)
+                                .min(val_open_bs);
+                            out.push_str(&input[val_end - keep..=val_end]);
+                            i = val_end + 1;
+                            bs_run = 0;
+                            continue;
+                        }
+                        break;
+                    } else if !matches!(bytes[j], b'{' | b'[' | b'}' | b']' | b',') {
+                        let mut val_end = j;
+                        while val_end < bytes.len() && !is_secret_delim(bytes[val_end]) {
+                            val_end += 1;
+                        }
+                        if val_end > j {
+                            out.push_str(&input[i..j]);
+                            out.push_str("[REDACTED]");
+                            bs_run = count_trailing_backslashes(bytes, j, val_end);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+                // 确认为 JSON 键后再跳过键名，继续扫描值以脱敏嵌套对象或内嵌 URL。
+                out.push_str(&input[i..=key_end]);
+                i = key_end + 1;
+                bs_run = 0;
+                continue;
+            }
+        }
+        if bytes[i] == b':'
+            && input[i..].starts_with("://")
+            && let Some(start) = find_scheme_start(input, i)
+            && out.ends_with(&input[start..i])
+        {
+            out.truncate(out.len() - (i - start));
+            let mut end = i + 3;
+            while end < bytes.len() && !is_secret_delim(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(&redact_url_for_debug(&input[start..end]));
+            bs_run = count_trailing_backslashes(bytes, start, end);
+            i = end;
+            continue;
+        }
+        let at_word_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_word_boundary && let Some(tok_start) = starts_with_bearer_ci(&input[i..]) {
+            let abs_tok_start = i + tok_start;
+            let mut tok_end = abs_tok_start;
+            while tok_end < bytes.len() && !is_secret_delim(bytes[tok_end]) {
+                tok_end += 1;
+            }
+            out.push_str(&input[i..abs_tok_start]);
+            out.push_str("[REDACTED]");
+            bs_run = count_trailing_backslashes(bytes, abs_tok_start, tok_end);
+            i = tok_end;
+            continue;
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            bs_run += 1;
+        } else {
+            bs_run = 0;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_standalone_url(s: &str) -> bool {
+    leading_scheme_end(s).is_some()
+        || starts_with_double_slash(s)
+        || has_single_slash_scheme_userinfo(s)
+}
+
 fn redact_arg(arg: &str, prev_sensitive_flag: bool, prev_header_flag: bool) -> String {
     if prev_sensitive_flag {
         return "[REDACTED]".to_owned();
     }
-    if prev_header_flag && let Some(redacted) = redact_header_value(arg) {
-        return redacted;
+    if prev_header_flag {
+        return redact_header_value(arg).unwrap_or_else(|| redact_embedded_secrets(arg));
     }
-    if leading_scheme_end(arg).is_some() || starts_with_double_slash(arg) {
+    if let Some(attached) = arg.strip_prefix("-H")
+        && !attached.is_empty()
+        && !attached.starts_with('=')
+    {
+        let redacted =
+            redact_header_value(attached).unwrap_or_else(|| redact_embedded_secrets(attached));
+        return format!("-H{redacted}");
+    }
+    if is_standalone_url(arg) {
         return redact_url_for_debug(arg);
     }
-    if let Some((key, val)) = arg.split_once('=') {
-        if is_header_flag(key)
-            && let Some(redacted) = redact_header_value(val)
-        {
+    if let Some((key, val)) = arg.split_once('=')
+        && !key.bytes().any(|b| b.is_ascii_whitespace())
+        && !key.contains(['"', '{', '?', '#'])
+        && !key.contains("://")
+    {
+        if is_header_flag(key) {
+            let redacted = redact_header_value(val).unwrap_or_else(|| redact_embedded_secrets(val));
             return format!("{key}={redacted}");
         }
         if is_sensitive_key(key) {
             return format!("{key}=[REDACTED]");
         }
-        if leading_scheme_end(val).is_some() || starts_with_double_slash(val) {
+        if is_standalone_url(val) {
             return format!("{key}={}", redact_url_for_debug(val));
         }
-        return arg.to_owned();
+        return format!("{key}={}", redact_embedded_secrets(val));
     }
-    arg.to_owned()
+    redact_embedded_secrets(arg)
 }
 
 struct RedactedArgs<'a>(&'a [String]);
@@ -511,7 +430,7 @@ impl fmt::Debug for RedactedArgs<'_> {
             if prev_sensitive || prev_header {
                 prev_sensitive = false;
                 prev_header = false;
-            } else if !arg.contains('=') {
+            } else if !arg.contains(['=', ':']) && !arg.bytes().any(|b| b.is_ascii_whitespace()) {
                 prev_header = is_header_flag(arg);
                 prev_sensitive = !prev_header && arg.starts_with('-') && is_sensitive_key(arg);
             }
@@ -534,3 +453,6 @@ impl fmt::Debug for ExternalMcpServer {
 #[cfg(test)]
 #[path = "redact_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "redact_url_tests.rs"]
+mod url_tests;

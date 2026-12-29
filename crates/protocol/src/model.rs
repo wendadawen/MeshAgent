@@ -9,6 +9,14 @@ use ts_rs::TS;
 pub use crate::model_prefs::{ModelPref, ModelPrefs, ModelSelection};
 pub use crate::usage::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 
+/// 反序列化须在 JS 安全整数范围内的 `u64`（缺失或 `null` 归零，超 `2^53 - 1` 拒绝）。
+pub(crate) fn deserialize_safe_u64_or_null<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(crate::serde_util::deserialize_opt_safe_u64(deserializer)?.unwrap_or(0))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -200,14 +208,19 @@ pub struct Session {
     #[cfg_attr(test, ts(type = "number | null"))]
     pub pinned_at: Option<i64>,
     /// 当前上下文已使用 token 数（若厂商上报）。
+    #[serde(deserialize_with = "crate::serde_util::deserialize_opt_safe_u64")]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub context_used: Option<u64>,
     /// 模型上下文上限 token 数；0 表示尚未接入。
-    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    #[serde(default, deserialize_with = "deserialize_safe_u64_or_null")]
     #[cfg_attr(test, ts(type = "number"))]
     pub context_limit: u64,
     /// 权威推算的自动压缩触发水位 token 数（仅已知且小于 `context_limit` 时非空，纯运行态不落盘）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
     #[cfg_attr(test, ts(type = "number", optional))]
     pub auto_compact_threshold: Option<u64>,
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
@@ -248,6 +261,7 @@ pub struct SessionProcessInfo {
     /// 操作系统进程 ID（拉起中或测试驱动可能为空）。
     pub pid: Option<u32>,
     /// 进程树常驻内存（RSS，字节）；平台不支持或进程刚退出时为空。
+    #[serde(deserialize_with = "crate::serde_util::deserialize_opt_safe_u64")]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub memory_bytes: Option<u64>,
     /// 最近一次活跃的 Unix 毫秒时间戳。
@@ -381,8 +395,10 @@ pub struct ContextSample {
     pub seq: u64,
     #[cfg_attr(test, ts(type = "number"))]
     pub ts: i64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub used: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub limit: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,7 +423,11 @@ pub struct SessionStats {
     pub has_usage: bool,
     pub context_history: Vec<ContextSample>,
     // 统计基于原始事件，与曲线展示采样无关。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
     #[cfg_attr(test, ts(type = "number", optional))]
     pub context_peak: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,7 +510,11 @@ pub struct QuotaBucket {
     #[cfg_attr(test, ts(optional))]
     pub scope: Option<String>,
     /// 额度窗口总时长（分钟），用于计算消耗节奏。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
     #[cfg_attr(test, ts(type = "number", optional))]
     pub window_duration_mins: Option<u64>,
     pub label: String,
@@ -536,16 +560,22 @@ pub struct ExternalMcpServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct HubStorageStats {
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub db_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub browser_cache_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub browser_output_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub logs_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub other_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub total_bytes: u64,
 }
@@ -554,8 +584,10 @@ pub struct HubStorageStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct HubStorageCleanupResult {
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub reclaimed_bytes: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub purged_zombie_sessions: u64,
     pub storage: HubStorageStats,
