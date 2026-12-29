@@ -1,6 +1,6 @@
 // 侧栏精简（去除筛选栏）与置顶会话拖拽/键盘重排测试：覆盖乐观重排、RPC 落盘、防误触打开与失败回滚。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as connection from "../src/state/connection";
 import { clearPinnedTop } from "../src/state/sessionIndex";
@@ -195,5 +195,44 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     await reorderPinned(["a2", "a1"]);
     const resetTop = useMesh.getState().sessions.find((s) => s.id === "a2")?.pinned_at ?? 0;
     expect(resetTop).toBeLessThan(farFuture);
+  });
+
+  it("后台断线与重连切换期间保持置顶左侧缩进与抓手槽位稳定，不发生左右跳动", () => {
+    const invokeSpy = vi
+      .spyOn(connection, "invoke")
+      .mockResolvedValue({ type: "sessions", sessions: [] });
+
+    const view = render(<Sidebar narrow onCollapse={() => {}} />);
+    const item = () => view.container.querySelector('[data-pin-id="p1"]') as HTMLElement;
+    const handle = () =>
+      view.container.querySelector('[data-pin-handle="p1"]') as HTMLButtonElement;
+
+    const initialClass = item().className;
+    expect(initialClass).toContain("itemDraggable");
+    expect(handle().disabled).toBe(false);
+
+    // 切后台触发 reconnecting / disconnected：缩进类与抓手槽位保持不变，仅禁用拖拽交互。
+    act(() => {
+      useMesh.setState({ connection: { state: "reconnecting", attempt: 1 } });
+    });
+    expect(item().className).toBe(initialClass);
+    expect(handle().disabled).toBe(true);
+    fireEvent.keyDown(handle(), { key: "ArrowDown" });
+    expect(invokeSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "reorder_pinned_sessions" }),
+    );
+
+    act(() => {
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
+    });
+    expect(item().className).toBe(initialClass);
+    expect(handle().disabled).toBe(true);
+
+    // 恢复连接后保持完全一致的排版类名并立即恢复可排序。
+    act(() => {
+      useMesh.setState({ connection: testConnectedState("hub-1", "本机 Hub") });
+    });
+    expect(item().className).toBe(initialClass);
+    expect(handle().disabled).toBe(false);
   });
 });

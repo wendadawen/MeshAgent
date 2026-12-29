@@ -80,7 +80,8 @@ export function PinnedList(props: {
   onReorder: (sessionIds: string[]) => void;
 }) {
   const { items, enabled, renderItem, onReorder } = props;
-  const canDrag = enabled && items.length >= 2;
+  const hasReorderSlot = items.length >= 2;
+  const canDrag = enabled && hasReorderSlot;
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const onReorderRef = useRef(onReorder);
@@ -362,7 +363,7 @@ export function PinnedList(props: {
       ref={listRef}
       className={styles.list}
       onClickCapture={(e) => {
-        // 豁免键盘激活（Enter/Space 触发 detail === 0），防止拖拽后误吞键盘操作（V50-937）。
+        // 豁免键盘激活（Enter/Space 触发 detail === 0），防止拖拽后误吞键盘操作。
         if (e.detail === 0) return;
         if (Date.now() < suppressClickUntilRef.current) {
           e.preventDefault();
@@ -390,7 +391,7 @@ export function PinnedList(props: {
         }
         const itemCls = [
           styles.item,
-          canDrag ? styles.itemDraggable : "",
+          hasReorderSlot ? styles.itemDraggable : "",
           isDragging ? styles.dragging : "",
         ]
           .filter(Boolean)
@@ -408,15 +409,18 @@ export function PinnedList(props: {
             data-shift={shift}
             onPointerDown={canDrag ? (e) => handlePointerDown(e, session, index, false) : undefined}
           >
-            {canDrag ? (
+            {hasReorderSlot ? (
               <button
                 type="button"
                 className={styles.handle}
                 data-pin-handle={session.id}
+                disabled={!canDrag}
                 aria-label={`拖动排序 ${session.title || "未命名会话"}`}
                 title="拖动调整置顶顺序（或按上下键）"
-                onPointerDown={(e) => handlePointerDown(e, session, index, true)}
-                onKeyDown={(e) => handleKeyReorder(e, index)}
+                onPointerDown={
+                  canDrag ? (e) => handlePointerDown(e, session, index, true) : undefined
+                }
+                onKeyDown={canDrag ? (e) => handleKeyReorder(e, index) : undefined}
               >
                 <Icon name="grip" size={14} />
               </button>

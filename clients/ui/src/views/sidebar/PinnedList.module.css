@@ -54,7 +54,11 @@
     color 0.14s var(--ease);
 }
 
-.handle:active,
+.handle:disabled {
+  cursor: default;
+}
+
+.handle:active:not(:disabled),
 .dragging .handle {
   opacity: 1;
   color: var(--color-accent);
