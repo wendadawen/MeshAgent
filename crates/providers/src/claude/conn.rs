@@ -111,9 +111,23 @@ impl ClaudeState {
 
     /// 主动摘槽回收常驻通道、广播 `alive: false` 并清空已应用模型态。
     pub(super) async fn detach_channel_and_reset_applied(&self, ch: &Arc<NdjsonChannel>) {
-        self.channel
+        let detached = self
+            .channel
             .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, ch), &self.events, &self.flags)
             .await;
+        if detached {
+            let mut active = self
+                .active_channel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, ch))
+            {
+                active.take();
+            }
+        }
         self.model_state.lock().await.clear_applied();
     }
 
@@ -517,6 +531,7 @@ impl ClaudeState {
     /// `ClaudeSession::drop` 异步兜底回收：先立刻关停通道避免干等 STOP_DRAIN_TIMEOUT（V50-243），再清空待决请求表。
     pub(super) async fn shutdown_for_drop(&self) {
         self.channel.shutdown().await;
+        let _ = self.abort_channel_sync();
         let _ = self.approvals.drain().await;
         let _ = self.questions.drain().await;
         self.in_flight_control_ids

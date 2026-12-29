@@ -68,7 +68,6 @@ impl AcpSession {
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(1),
-            live_pid: std::sync::atomic::AtomicU32::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
@@ -312,10 +311,23 @@ impl DriverSession for AcpSession {
         &self,
         model: &str,
         effort: Option<&str>,
-        _fast: bool,
-        _thinking: bool,
-        _context_tier: Option<&str>,
+        fast: bool,
+        thinking: bool,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
+        if fast {
+            return Err(ProviderError::InvalidInput("ACP 不支持 fast 模式".into()));
+        }
+        if thinking {
+            return Err(ProviderError::InvalidInput(
+                "ACP 不支持显式 thinking 开关".into(),
+            ));
+        }
+        if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty()) {
+            return Err(ProviderError::InvalidInput(format!(
+                "ACP 不支持自定义 context_tier 参数值: {tier}"
+            )));
+        }
         let my_seq = self.state.model_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let next = DesiredModel {
             model: model.to_string(),
@@ -377,7 +389,6 @@ impl DriverSession for AcpSession {
         let _ = self.state.stopped_tx.send(true);
         self.state.abort_warm_task();
         // 先关闭底层连接立即唤醒 `shutdown_tx` 中止在途阻塞写帧，再清理待决状态。
-        self.state.live_pid.store(0, Ordering::SeqCst);
         self.state.conn.shutdown().await;
         self.state.active_steer.lock().await.take();
         self.state.active_prompt.lock().await.take();

@@ -268,7 +268,7 @@ async fn finish_cancelled_compact(state: &CodexState, turn_gen: u64) {
 }
 
 pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &TurnInput) {
-    let live = tokio::select! {
+    let mut live = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
             state.finish_turn(turn_gen, false, true, None).await;
@@ -287,6 +287,40 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         state.finish_turn(turn_gen, false, true, None).await;
         return;
     }
+    let model = state.model.lock().await.clone();
+    let effort = state.effort.lock().await.clone();
+    // 持久线程曾下发显式 model/effort 后切回 default/None 时，先拆链重建避免沿用旧覆盖。
+    if live.needs_reset_for(&model, effort.as_deref()).await {
+        state
+            .conn
+            .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &state.events, &state.flags)
+            .await;
+        live = tokio::select! {
+            biased;
+            _ = state.flags.wait_cancelled(turn_gen) => {
+                state.finish_turn(turn_gen, false, true, None).await;
+                return;
+            }
+            res = state.ensure_ready() => match res {
+                Ok(rebuilt) => rebuilt,
+                Err(err) => {
+                    finish_start_failure(
+                        state,
+                        turn_gen,
+                        None,
+                        &err,
+                        ErrorCode::ProviderUnavailable,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        if !state.flags.running(turn_gen) {
+            state.finish_turn(turn_gen, false, true, None).await;
+            return;
+        }
+    }
     let Some(conn_gen) = state.conn.bind_turn(&live, &state.flags, turn_gen).await else {
         let err = ProviderError::Process("Codex 连接在发送前已断开".into());
         finish_start_failure(state, turn_gen, Some(&live), &err, ErrorCode::AgentExited).await;
@@ -304,8 +338,6 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         state.finish_turn(turn_gen, false, true, None).await;
         return;
     }
-    let model = state.model.lock().await.clone();
-    let effort = state.effort.lock().await.clone();
     let fast = *state.fast.lock().await;
     let policy = approval_policy(*state.permission.lock().await);
     let mut params = json!({
@@ -314,14 +346,16 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         "approvalPolicy": policy,
         "sandboxPolicy": sandbox_policy(),
     });
-    let trimmed_model = model.trim();
-    if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
-        params["model"] = Value::String(trimmed_model.to_string());
+    let explicit_model = crate::codex::conn::explicit_codex_model(&model);
+    if let Some(ref m) = explicit_model {
+        params["model"] = Value::String(m.clone());
     }
-    if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        params["effort"] = Value::String(eff.to_string());
+    let explicit_effort = crate::session_kit::trim_non_empty(effort.as_deref());
+    if let Some(ref eff) = explicit_effort {
+        params["effort"] = Value::String(eff.clone());
     }
     params["serviceTier"] = Value::String(if fast { "fast" } else { "default" }.to_string());
+    live.record_override(explicit_model, explicit_effort).await;
     {
         let mut gate = state.start_gate.lock().await;
         if !state.flags.running(turn_gen) {

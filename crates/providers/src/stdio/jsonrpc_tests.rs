@@ -315,3 +315,47 @@ async fn matches_integral_float_id_fails_id_null_error_and_rejects_malformed_fra
     assert!(err3.to_string().contains("Parse error"));
     rpc.shutdown().await;
 }
+
+#[tokio::test]
+async fn inbound_byte_budget_overflow_closes_channel_clears_queue_and_fails_pending() {
+    let (ch, raw_rx, peer) = duplex_ndjson_raw(64 * 1024);
+    let (rpc, mut inbound) = JsonRpcClient::with_redactor_and_budget(ch, raw_rx, None, 2048);
+    let rpc = Arc::new(rpc);
+    let pending_call = tokio::spawn({
+        let rpc = Arc::clone(&rpc);
+        async move {
+            rpc.call("slow", json!({}), Some(Duration::from_secs(5)))
+                .await
+        }
+    });
+    let (mut server_r, mut server_w) = peer.split();
+    let mut req_line = String::new();
+    let _ = tokio::io::AsyncBufReadExt::read_line(&mut server_r, &mut req_line)
+        .await
+        .expect("等待 slow 请求落槽");
+    let payload = "x".repeat(1200);
+    let line =
+        format!("{{\"jsonrpc\":\"2.0\",\"method\":\"spam\",\"params\":{{\"d\":\"{payload}\"}}}}\n");
+    for _ in 0..8 {
+        if server_w.write_all(line.as_bytes()).await.is_err() {
+            break;
+        }
+    }
+    let _ = server_w.flush().await;
+    let err = tokio::time::timeout(Duration::from_secs(2), pending_call)
+        .await
+        .expect("字节预算溢出应迅速断开")
+        .expect("join")
+        .expect_err("字节预算溢出必须失败");
+    assert!(err.to_string().contains("积压超限"), "got: {err}");
+    assert!(rpc.is_closed());
+    let mut saw_closed = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), inbound.recv()).await {
+        if let RpcInbound::Closed { stderr } = ev {
+            assert!(stderr.contains("积压超限"), "got: {stderr}");
+            saw_closed = true;
+            break;
+        }
+    }
+    assert!(saw_closed, "必须收到 Closed 事件");
+}

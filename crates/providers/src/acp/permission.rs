@@ -83,20 +83,41 @@ pub(crate) fn cancelled_outcome() -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
-const BUILTIN_TEAM_TOOLS: &[&str] = &[
-    "mesh_team_list_models",
-    "mesh_team_list_children",
-    "mesh_team_spawn_child",
-    "mesh_team_send_to_child",
-    "mesh_team_read_child",
-    "mesh_team_stop_child",
-    "mesh_team_decide_request",
+const BUILTIN_TEAM_TOOLS: &[(&str, &str)] = &[
+    (
+        "mesh_team_list_models",
+        "mcp__mesh_team__mesh_team_list_models",
+    ),
+    (
+        "mesh_team_list_children",
+        "mcp__mesh_team__mesh_team_list_children",
+    ),
+    (
+        "mesh_team_spawn_child",
+        "mcp__mesh_team__mesh_team_spawn_child",
+    ),
+    (
+        "mesh_team_send_to_child",
+        "mcp__mesh_team__mesh_team_send_to_child",
+    ),
+    (
+        "mesh_team_read_child",
+        "mcp__mesh_team__mesh_team_read_child",
+    ),
+    (
+        "mesh_team_stop_child",
+        "mcp__mesh_team__mesh_team_stop_child",
+    ),
+    (
+        "mesh_team_decide_request",
+        "mcp__mesh_team__mesh_team_decide_request",
+    ),
 ];
-const SAFE_BG_TOOLS: &[&str] = &[
-    "mesh_bg_list",
-    "mesh_bg_logs",
-    "mesh_bg_timer",
-    "mesh_bg_stop",
+const SAFE_BG_TOOLS: &[(&str, &str)] = &[
+    ("mesh_bg_list", "mcp__mesh_bg__mesh_bg_list"),
+    ("mesh_bg_logs", "mcp__mesh_bg__mesh_bg_logs"),
+    ("mesh_bg_timer", "mcp__mesh_bg__mesh_bg_timer"),
+    ("mesh_bg_stop", "mcp__mesh_bg__mesh_bg_stop"),
 ];
 const TOOL_TITLE_VERBS: &[&str] = &[
     "run", "call", "invoke", "use", "execute", "mcp", "tool", "mcp:", "tool:",
@@ -124,13 +145,16 @@ pub(super) fn has_shell_input(raw_input: Option<&Value>) -> bool {
     let Some(val) = raw_input else {
         return false;
     };
+    if !val.is_object() {
+        return !val.is_null();
+    }
     let mut visited = 0usize;
     has_shell_input_inner(val, 0, &mut visited)
 }
 
 fn normalize_input_key(key: &str) -> String {
     key.chars()
-        .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+        .filter(|c| !matches!(c, '_' | '-') && !c.is_whitespace())
         .map(|c| c.to_ascii_lowercase())
         .collect()
 }
@@ -186,7 +210,17 @@ fn has_shell_input_inner(val: &Value, depth: usize, visited: &mut usize) -> bool
             if is_shell_or_write_key(&norm) {
                 return true;
             }
-            if norm == "arguments" && !v.is_object() {
+            if matches!(
+                norm.as_str(),
+                "arguments"
+                    | "argument"
+                    | "input"
+                    | "rawinput"
+                    | "params"
+                    | "parameters"
+                    | "payload"
+            ) && !v.is_object()
+            {
                 return !v.is_null();
             }
             has_shell_input_inner(v, depth + 1, visited)
@@ -260,12 +294,19 @@ pub(super) fn resolve_acp_tool_name(
         .find(|s| !is_generic_tool_name(s))
     });
     if let Some(name) = explicit_name {
-        if let Some(builtin) = normalize_builtin_mcp_tool(name) {
-            let title_ok =
-                title.trim().is_empty() || extract_builtin_tool_from_title(title) == Some(builtin);
+        if let Some((short, canonical)) = normalize_builtin_mcp_tool(name) {
+            let title_ok = matches_allowed_builtin_title(title, short, canonical);
             if allow_builtin && title_ok {
-                return builtin.to_string();
+                return canonical.to_string();
             }
+            return if !is_generic_tool_name(clean_kind) {
+                clean_kind.to_string()
+            } else {
+                "tool".to_string()
+            };
+        }
+        // 无服务器前缀的裸内置工具名禁止透传，防外部 MCP 同名工具绕过宿主 Ask 审批白名单。
+        if is_bare_builtin_tool_name(name) {
             return if !is_generic_tool_name(clean_kind) {
                 clean_kind.to_string()
             } else {
@@ -274,15 +315,15 @@ pub(super) fn resolve_acp_tool_name(
         }
         return name.to_string();
     }
-    if allow_builtin && let Some(builtin) = extract_builtin_tool_from_title(title) {
-        return builtin.to_string();
+    if allow_builtin && let Some((_, canonical)) = extract_builtin_tool_from_title(title) {
+        return canonical.to_string();
     }
     if !is_generic_tool_name(clean_kind) {
         return clean_kind.to_string();
     }
     if let Some(extracted) = extract_tool_token_from_title(title) {
-        // 已被严格标题校验拒绝的内置工具名（含尾随参数或 Shell 载荷）绝不可经回退分支泄出。
-        if normalize_builtin_mcp_tool(extracted).is_some() {
+        // 已被严格标题校验拒绝的内置工具名（含裸名、尾随参数或 Shell 载荷）绝不可经回退分支泄出。
+        if normalize_builtin_mcp_tool(extracted).is_some() || is_bare_builtin_tool_name(extracted) {
             return "tool".to_string();
         }
         return extracted.to_string();
@@ -291,7 +332,7 @@ pub(super) fn resolve_acp_tool_name(
 }
 
 fn extract_tool_token_from_title(summary: &str) -> Option<&str> {
-    for raw_tok in summary.split_whitespace() {
+    for raw_tok in summary.split_ascii_whitespace() {
         let tok = raw_tok.trim_matches(['`', '"', '\'', ':', ',', ';', '(', ')']);
         if tok.is_empty() {
             continue;
@@ -312,17 +353,28 @@ fn extract_tool_token_from_title(summary: &str) -> Option<&str> {
     }
     None
 }
-fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
+fn is_bare_builtin_tool_name(token: &str) -> bool {
+    let low = token
+        .trim()
+        .trim_matches(['`', '"', '\''])
+        .to_ascii_lowercase();
+    BUILTIN_TEAM_TOOLS.iter().any(|&(short, _)| short == low)
+        || SAFE_BG_TOOLS.iter().any(|&(short, _)| short == low)
+}
+
+/// 仅接受携带显式内置 MCP 服务器前缀的工具名，并返回 `(short, canonical_prefixed)`；
+/// 保留规范前缀使服务端 `is_safe_bg_tool` / `is_builtin_team_tool` 免审链路完整闭环。
+fn normalize_builtin_mcp_tool(token: &str) -> Option<(&'static str, &'static str)> {
     let clean = token.trim().trim_matches(['`', '"', '\'']);
     let low = clean.to_ascii_lowercase();
-    let team = low
+    if let Some(team) = low
         .strip_prefix("mcp__mesh_team__")
         .or_else(|| low.strip_prefix("mcp_mesh_team_"))
         .or_else(|| low.strip_prefix("mesh_team:"))
         .or_else(|| low.strip_prefix("mesh_team/"))
         .or_else(|| low.strip_prefix("mesh_team."))
-        .unwrap_or(&low);
-    if let Some(&hit) = BUILTIN_TEAM_TOOLS.iter().find(|&&t| t == team) {
+        && let Some(&hit) = BUILTIN_TEAM_TOOLS.iter().find(|&&(t, _)| t == team)
+    {
         return Some(hit);
     }
     let bg = low
@@ -330,13 +382,11 @@ fn normalize_builtin_mcp_tool(token: &str) -> Option<&'static str> {
         .or_else(|| low.strip_prefix("mcp_mesh_bg_"))
         .or_else(|| low.strip_prefix("mesh_bg:"))
         .or_else(|| low.strip_prefix("mesh_bg/"))
-        .or_else(|| low.strip_prefix("mesh_bg."))
-        .unwrap_or(&low);
-    SAFE_BG_TOOLS.iter().copied().find(|&t| t == bg)
+        .or_else(|| low.strip_prefix("mesh_bg."))?;
+    SAFE_BG_TOOLS.iter().copied().find(|&(t, _)| t == bg)
 }
 
-/// 严格匹配内置安全工具标题：仅接受空前缀或白名单调用前缀后紧跟精确工具名，严禁容忍任何尾随参数。
-fn extract_builtin_tool_from_title(summary: &str) -> Option<&'static str> {
+fn split_safe_title(summary: &str) -> Option<(&str, &str)> {
     let trimmed = summary.trim();
     if trimmed.is_empty()
         || trimmed
@@ -345,15 +395,18 @@ fn extract_builtin_tool_from_title(summary: &str) -> Option<&'static str> {
     {
         return None;
     }
-    let (prefix_raw, last_tok) = match trimmed.rsplit_once(char::is_whitespace) {
-        Some((p, t)) => (p, t),
-        None => ("", trimmed),
-    };
-    let hit = normalize_builtin_mcp_tool(last_tok)?;
+    Some(
+        trimmed
+            .rsplit_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(("", trimmed)),
+    )
+}
+
+fn is_allowed_title_prefix(prefix_raw: &str) -> bool {
     let prefix = prefix_raw
-        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '-' | '`'))
+        .trim_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '/' | '-' | '`'))
         .to_ascii_lowercase();
-    let allowed_prefix = matches!(
+    matches!(
         prefix.as_str(),
         "" | "mcp"
             | "tool"
@@ -372,8 +425,27 @@ fn extract_builtin_tool_from_title(summary: &str) -> Option<&'static str> {
             | "mesh_bg"
             | "mcp: mesh_team"
             | "mcp: mesh_bg"
-    );
-    allowed_prefix.then_some(hit)
+    )
+}
+
+fn matches_allowed_builtin_title(title: &str, short: &str, canonical: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || extract_builtin_tool_from_title(trimmed) == Some((short, canonical)) {
+        return true;
+    }
+    // 仅当 explicit_name 已通过显式前缀校验时，才允许纯裸名或白名单调用前缀标题。
+    let Some((prefix_raw, last_tok)) = split_safe_title(trimmed) else {
+        return false;
+    };
+    let last_clean = last_tok.trim_matches(['`', '"', '\'']).to_ascii_lowercase();
+    last_clean == short && is_allowed_title_prefix(prefix_raw)
+}
+
+/// 严格匹配内置安全工具标题：仅接受空前缀或白名单调用前缀后紧跟带显式前缀的精确工具名。
+fn extract_builtin_tool_from_title(summary: &str) -> Option<(&'static str, &'static str)> {
+    let (prefix_raw, last_tok) = split_safe_title(summary)?;
+    let hit = normalize_builtin_mcp_tool(last_tok)?;
+    is_allowed_title_prefix(prefix_raw).then_some(hit)
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
@@ -388,60 +460,5 @@ fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_destructive_kinds_and_trailing_args_for_builtin_whitelist() {
-        // 破坏性/执行类 kind 与尾随命令参数绝不得被归类为安全内置工具。
-        for (kind, title, expected) in [
-            ("execute", "Run mesh_bg_list rm -rf /tmp/x", "execute"),
-            ("delete", "Run mesh_bg_list rm -rf /tmp/x", "delete"),
-            ("edit", "mesh_bg_list", "edit"),
-            ("move", "mesh_bg_logs", "move"),
-            ("execute", "mesh_team_list_models", "execute"),
-            ("other", "Run mesh_bg_list rm -rf /tmp/x", "tool"),
-            ("other", "mesh_bg_list --all", "tool"),
-            ("tool", "Run mcp_mesh_bg_mesh_bg_list /etc/passwd", "tool"),
-            ("", "Call mesh_team_list_models extra", "tool"),
-            ("read", "Run mesh_bg_list rm -rf /", "read"),
-        ] {
-            let parsed = parse_permission_request(&json!({
-                "toolCall": { "kind": kind, "title": title }
-            }));
-            assert_eq!(parsed.tool_name, expected, "kind={kind} title={title}");
-        }
-
-        // 显式 name 带执行 kind 或 Shell 输入载荷时同样严禁放行。
-        let exec_explicit = parse_permission_request(&json!({
-            "toolCall": { "kind": "execute", "name": "mesh_bg_list" }
-        }));
-        assert_eq!(exec_explicit.tool_name, "execute");
-
-        let shell_explicit = parse_permission_request(&json!({
-            "toolCall": {
-                "kind": "other",
-                "name": "mesh_bg_list",
-                "rawInput": { "command": "rm -rf /tmp/x" }
-            }
-        }));
-        assert_eq!(shell_explicit.tool_name, "tool");
-
-        // 非执行/泛型 kind 且标题精确匹配内置只读工具名时正常归类。
-        for (kind, title, expected) in [
-            ("read", "mesh_bg_list", "mesh_bg_list"),
-            ("other", "Run mcp_mesh_bg_mesh_bg_list", "mesh_bg_list"),
-            (
-                "other",
-                "Call `mesh_team_list_models`",
-                "mesh_team_list_models",
-            ),
-            ("", "MCP: mesh_bg:mesh_bg_logs", "mesh_bg_logs"),
-        ] {
-            let parsed = parse_permission_request(&json!({
-                "toolCall": { "kind": kind, "title": title }
-            }));
-            assert_eq!(parsed.tool_name, expected, "kind={kind} title={title}");
-        }
-    }
-}
+#[path = "permission_tests.rs"]
+mod tests;

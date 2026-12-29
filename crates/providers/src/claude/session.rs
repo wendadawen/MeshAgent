@@ -141,18 +141,23 @@ impl Drop for ClaudeSession {
     fn drop(&mut self) {
         self.state.flags.mark_stopped();
         let _ = self.state.stopped_tx.send(true);
-        // 无论是否存在 Tokio runtime，同步终止通道并强杀进程组，避免孤儿与僵尸残留（V50-062 / V50-243）。
-        if let Some(ch) = self.state.abort_channel_sync() {
-            ch.abort_sync();
-            if let Some(pid) = ch.pid() {
-                mesh_execution::kill_process_group_now(pid);
-            }
-        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // 有 Tokio runtime 时保留槽位中的通道交给异步任务执行 `shutdown()` -> `terminate_with_turn`，
+            // 避免提前摘空导致脱离进程组的 `setsid` 孙进程漏收；仅单独收尾尚未入槽的握手期通道。
+            let handshake_ch = self.state.abort_channel_sync();
             let state = Arc::clone(&self.state);
             handle.spawn(async move {
                 state.shutdown_for_drop().await;
+                if let Some(ch) = handshake_ch {
+                    ch.shutdown().await;
+                }
             });
+        } else {
+            // 无 Tokio runtime 时同步摘槽并仅对仍未 `wait()` 回收的进程组发强杀。
+            let _ = self.state.channel.abort_and_kill_sync(true);
+            if let Some(ch) = self.state.abort_channel_sync() {
+                ch.abort_and_kill_sync();
+            }
         }
     }
 }
@@ -468,6 +473,7 @@ impl DriverSession for ClaudeSession {
         )
         .await;
         self.state.channel.shutdown().await;
+        let _ = self.state.abort_channel_sync();
         // 摘空槽位后立即收尾活跃轮次，避免等待审批/提问期间 stop() 吞掉 TurnFinished。
         if let Some(turn_gen) = self.state.flags.current() {
             self.state

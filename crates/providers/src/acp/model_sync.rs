@@ -95,10 +95,15 @@ impl AcpState {
         };
         if is_default_req {
             if let Some(default_model) = live.default_model.as_ref() {
-                let effort = desired
-                    .effort
-                    .as_deref()
-                    .or(default_model.effort.as_deref());
+                // 参数化模式下未显式传 effort 时传 None，由 `parameters::apply` 以非显式 fallback 语义处理默认档位。
+                let effort = if parameterized {
+                    desired.effort.as_deref()
+                } else {
+                    desired
+                        .effort
+                        .as_deref()
+                        .or(default_model.effort.as_deref())
+                };
                 let (resolved_def, eff_def) = if parameterized {
                     (default_model.model.clone(), effort.map(str::to_owned))
                 } else {

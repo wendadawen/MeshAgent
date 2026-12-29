@@ -5,6 +5,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+#[cfg(any(unix, test))]
+use std::time::SystemTime;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -461,6 +463,31 @@ fn is_safe_temp_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+const STALE_TEMP_MIN_AGE: Duration = Duration::from_secs(60);
+
+#[cfg(any(unix, test))]
+/// 解析 `{prefix}-{pid}-{uuid}.{ext}` 中的属主 PID；严格拒绝不符合格式的任意文件名。
+fn parse_private_temp_owner_pid(name: &str, prefix: &str, ext: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?
+        .strip_suffix(ext)?
+        .strip_suffix('.')?;
+    let (pid_str, uuid_str) = rest.split_once('-')?;
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || uuid::Uuid::parse_str(uuid_str).is_err()
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&pid| pid > 1)
+}
+
+#[cfg(any(unix, test))]
+fn is_stale_age(now: SystemTime, modified: SystemTime, min_age: Duration) -> bool {
+    min_age.is_zero() || matches!(now.duration_since(modified), Ok(age) if age >= min_age)
+}
+
 impl PrivateTempFile {
     pub(crate) fn create(prefix: &str, ext: &str, contents: &str) -> Result<Self, ProviderError> {
         use std::io::Write;
@@ -469,7 +496,10 @@ impl PrivateTempFile {
                 "私有临时文件前缀或扩展名包含非法字符".into(),
             ));
         }
-        let path = std::env::temp_dir().join(format!("{prefix}-{}.{ext}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir();
+        Self::cleanup_stale_once(&dir, prefix, ext);
+        let pid = std::process::id();
+        let path = dir.join(format!("{prefix}-{pid}-{}.{ext}", uuid::Uuid::new_v4()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -488,6 +518,68 @@ impl PrivateTempFile {
             )));
         }
         Ok(Self { path })
+    }
+
+    fn cleanup_stale_once(dir: &Path, prefix: &str, ext: &str) {
+        use std::{collections::HashSet, sync::Mutex, sync::OnceLock};
+        static CLEANED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+        let set = CLEANED.get_or_init(|| Mutex::new(HashSet::new()));
+        let key = (prefix.to_owned(), ext.to_owned());
+        if set.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            let _ = Self::cleanup_stale(dir, prefix, ext, STALE_TEMP_MIN_AGE);
+        }
+    }
+
+    /// 清理残留的 `{prefix}-{pid}-{uuid}.{ext}` 私有临时文件（非 Unix 保守跳过防误删在用文件）。
+    #[cfg(not(unix))]
+    pub(crate) fn cleanup_stale(_: &Path, _: &str, _: &str, _: Duration) -> usize {
+        0
+    }
+
+    /// 清理残留的 `{prefix}-{pid}-{uuid}.{ext}` 私有临时文件。
+    #[cfg(unix)]
+    pub(crate) fn cleanup_stale(dir: &Path, prefix: &str, ext: &str, min_age: Duration) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        if !is_safe_temp_segment(prefix) || !is_safe_temp_segment(ext) {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let self_pid = std::process::id();
+        let self_uid = mesh_execution::current_effective_uid();
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(owner_pid) = name
+                .to_str()
+                .and_then(|s| parse_private_temp_owner_pid(s, prefix, ext))
+            else {
+                continue;
+            };
+            if owner_pid == self_pid || mesh_execution::is_process_alive(owner_pid) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || self_uid.is_some_and(|uid| meta.uid() != uid) {
+                continue;
+            }
+            if !min_age.is_zero()
+                && !meta
+                    .modified()
+                    .is_ok_and(|modified| is_stale_age(now, modified, min_age))
+            {
+                continue;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub(crate) fn path(&self) -> &Path {

@@ -135,6 +135,10 @@ impl LiveProcess for LiveConn {
         self.rpc.pid()
     }
 
+    fn abort_and_kill_sync(&self) {
+        self.rpc.abort_and_kill_sync();
+    }
+
     async fn shutdown(&self) {
         self.rpc.shutdown().await;
     }
@@ -213,8 +217,6 @@ pub(super) struct AcpState {
     pub warm_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
     pub session_owners: AtomicUsize,
-    /// 当前存活子进程 PID（无 Tokio runtime 普通线程 `Drop` 时用于同步强杀兜底，V50-243）。
-    pub live_pid: std::sync::atomic::AtomicU32,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub active_steer: Mutex<Option<SteerHandle>>,
 }
@@ -383,8 +385,6 @@ impl AcpState {
             guard.disarm();
             return Err(err);
         }
-        self.live_pid
-            .store(rpc.pid().unwrap_or(0), Ordering::SeqCst);
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
             .await?;
@@ -412,7 +412,7 @@ impl AcpState {
     fn spawn_guarded_pump(
         self: &Arc<Self>,
         rpc: Arc<JsonRpcClient>,
-        inbound_rx: mpsc::Receiver<crate::stdio::jsonrpc::RpcInbound>,
+        inbound_rx: crate::stdio::ndjson::BoundedRx<crate::stdio::jsonrpc::RpcInbound>,
     ) {
         let (state, rpc_abort, mut stopped_rx) = (
             Arc::clone(self),
@@ -461,7 +461,6 @@ impl AcpState {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(self);
             handle.spawn(async move {
-                state.live_pid.store(0, Ordering::SeqCst);
                 state.conn.shutdown().await;
                 state.active_steer.lock().await.take();
                 state.active_prompt.lock().await.take();
@@ -469,10 +468,8 @@ impl AcpState {
                 let _ = state.questions.drain().await;
             });
         } else {
-            let pid = self.live_pid.swap(0, Ordering::SeqCst);
-            if pid > 1 && pid <= i32::MAX as u32 {
-                mesh_execution::kill_process_group_now(pid);
-            }
+            // 仅对仍驻留在 ConnSlot 中且尚未回收的进程组强杀；stop()/detach_* 摘槽后绝不触碰旧 PID。
+            let _ = self.conn.abort_and_kill_sync(true);
         }
     }
 
@@ -551,7 +548,6 @@ impl AcpState {
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
             session_owners: AtomicUsize::new(0),
-            live_pid: std::sync::atomic::AtomicU32::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });

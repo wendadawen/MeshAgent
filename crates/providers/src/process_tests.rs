@@ -159,3 +159,54 @@ fn v50_075_098_103_992_temp_file_escape_version_and_truncate_guards() {
     assert_eq!(trunc, "abc…");
     assert_eq!(truncate_chars("abcd", 4), "abcd");
 }
+
+#[cfg(unix)]
+#[test]
+fn private_temp_file_cleanup_stale_only_removes_dead_owner_regular_files() {
+    let dir = std::env::temp_dir().join(format!("mesh-stale-dir-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let self_pid = std::process::id();
+    let mut short = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .expect("spawn short child");
+    let dead_pid = short.id();
+    let _ = short.wait().expect("reap short child");
+    let alive_file = dir.join(format!("mesh-mcp-{self_pid}-{}.json", uuid::Uuid::new_v4()));
+    let dead_file = dir.join(format!("mesh-mcp-{dead_pid}-{}.json", uuid::Uuid::new_v4()));
+    let other_file = dir.join("mesh-mcp-keep-me.json");
+    std::fs::write(&alive_file, "{}").expect("write alive");
+    std::fs::write(&dead_file, "{}").expect("write dead");
+    std::fs::write(&other_file, "{}").expect("write other");
+    #[cfg(unix)]
+    let link_file = dir.join(format!("mesh-mcp-{dead_pid}-{}.json", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other_file, &link_file).expect("symlink");
+
+    let removed = PrivateTempFile::cleanup_stale(&dir, "mesh-mcp", "json", Duration::ZERO);
+    assert_eq!(removed, 1);
+    assert!(!dead_file.exists());
+    assert!(alive_file.exists());
+    assert!(other_file.exists());
+    #[cfg(unix)]
+    assert!(link_file.symlink_metadata().is_ok());
+
+    // 墙钟回拨（modified > now）与未满 min_age 时均必须保守跳过不删。
+    let now = std::time::SystemTime::now();
+    assert!(!is_stale_age(
+        now,
+        now + Duration::from_secs(60),
+        Duration::from_secs(60)
+    ));
+    assert!(!is_stale_age(
+        now,
+        now - Duration::from_secs(10),
+        Duration::from_secs(60)
+    ));
+    assert!(is_stale_age(
+        now,
+        now - Duration::from_secs(120),
+        Duration::from_secs(60)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

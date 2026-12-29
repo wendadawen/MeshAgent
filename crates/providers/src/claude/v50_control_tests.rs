@@ -237,3 +237,297 @@ async fn v50_986_send_turn_broken_pipe_waits_for_structured_429_result() {
         "应等待并分类尾部 429 错误帧，实得: {ev:?}"
     );
 }
+
+#[tokio::test]
+async fn handle_control_request_releases_in_flight_ids_on_auto_allow_and_bad_question() {
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+    let turn_gen = state.flags.try_begin_turn().expect("begin");
+    assert!(
+        state
+            .channel
+            .bind_turn(&ch, &state.flags, turn_gen)
+            .await
+            .is_some()
+    );
+    *state.sent_turn.lock().await = turn_gen;
+
+    // 1) Auto 自动放行分支：回包后必须释放 request_id，同轮再次收到相同 id 仍可正常回包。
+    let auto_req = json!({
+        "type": "control_request",
+        "request_id": "req-auto-1",
+        "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } }
+    });
+    handle_inbound_message(&state, &ch, &auto_req).await;
+    let r1 = peer.recv().await;
+    assert_eq!(r1["response"]["request_id"], "req-auto-1");
+    assert_eq!(r1["response"]["response"]["behavior"], "allow");
+    assert!(state.in_flight_control_ids.lock().unwrap().is_empty());
+
+    handle_inbound_message(&state, &ch, &auto_req).await;
+    let r2 = peer.recv().await;
+    assert_eq!(r2["response"]["request_id"], "req-auto-1");
+
+    // 2) 畸形 AskUserQuestion 拒绝分支：回包后同样必须释放 request_id。
+    let bad_q = json!({
+        "type": "control_request",
+        "request_id": "req-q-1",
+        "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {} }
+    });
+    handle_inbound_message(&state, &ch, &bad_q).await;
+    let q1 = peer.recv().await;
+    assert_eq!(q1["response"]["request_id"], "req-q-1");
+    assert_eq!(q1["response"]["response"]["behavior"], "deny");
+    assert!(state.in_flight_control_ids.lock().unwrap().is_empty());
+
+    handle_inbound_message(&state, &ch, &bad_q).await;
+    let q2 = peer.recv().await;
+    assert_eq!(q2["response"]["request_id"], "req-q-1");
+    ch.shutdown().await;
+}
+
+#[test]
+fn resume_session_missing_blocks_transient_and_auth_and_sanitize_image_utf8_safe() {
+    use crate::claude::control::{
+        EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing, sanitize_image_attachment,
+    };
+
+    for msg in [
+        format!("{RESULT_ERROR_PREFIX}: 429 session not found due to rate limit"),
+        format!("{EXIT_REASON_PREFIX}退出: 401 unauthorized session not found"),
+        format!("{RESULT_ERROR_PREFIX}: 403 forbidden failed to load session"),
+        format!("{RESULT_ERROR_PREFIX}: 529 overloaded session not found"),
+        format!("{RESULT_ERROR_PREFIX}: 503 timed out failed to load session"),
+        format!("{EXIT_REASON_PREFIX}退出: econnreset no conversation found"),
+    ] {
+        assert!(
+            !resume_session_missing(&ProviderError::Process(msg.clone())),
+            "瞬态/鉴权错误不得误清空 external_id: {msg}"
+        );
+    }
+    assert!(resume_session_missing(&ProviderError::Process(format!(
+        "{RESULT_ERROR_PREFIX}: No conversation found with session id s1"
+    ))));
+
+    for bad in ["dataé", "中文数据", "你好世界,"] {
+        assert!(
+            sanitize_image_attachment("image/png", bad).is_none(),
+            "多字节非 base64 不得 panic 且应拒绝: {bad}"
+        );
+    }
+    assert_eq!(
+        sanitize_image_attachment("", "data:image/jpg;base64,iVBORw0KGgo="),
+        Some(("image/jpeg".into(), "iVBORw0KGgo=".into()))
+    );
+    assert_eq!(
+        sanitize_image_attachment("image/jpeg", "data:image/jpg;BASE64,iVBORw0KGgo="),
+        Some(("image/jpeg".into(), "iVBORw0KGgo=".into()))
+    );
+    for bad_uri in [
+        ("image/png", "data:image/png,iVBORw0KGgo="),
+        ("image/png", "data:image/png;notbase64,iVBORw0KGgo="),
+        ("image/png", "data:image/png;base64;notbase64,iVBORw0KGgo="),
+        ("image/png", "data:image/png;foo\r\nbar;base64,iVBORw0KGgo="),
+        ("image/png", "data:image/png;base64 ,iVBORw0KGgo="),
+        ("image/png", "data:image/svg+xml;base64,iVBORw0KGgo="),
+        ("image/png", "data:image/jpeg;base64,iVBORw0KGgo="),
+        (
+            "image/png",
+            "data:image/png;charset=utf-8;charset=us-ascii;base64,iVBORw0KGgo=",
+        ),
+        ("", "data:;base64,iVBORw0KGgo="),
+    ] {
+        assert!(
+            sanitize_image_attachment(bad_uri.0, bad_uri.1).is_none(),
+            "非法 data URI 必须拒绝: {bad_uri:?}"
+        );
+    }
+    assert_eq!(
+        sanitize_image_attachment(
+            "image/png",
+            "data:image/png;charset=utf-8;base64,iVBORw0KGgo="
+        ),
+        Some(("image/png".into(), "iVBORw0KGgo=".into()))
+    );
+}
+
+#[test]
+fn pending_tool_blocks_preserve_old_on_overflow_and_tracker_caps_anon_started() {
+    use crate::claude::stream::{MAX_TRACKED_ITEMS, PendingToolBlocks};
+    use crate::claude::usage::ClaudeToolTracker;
+
+    let mut pending = PendingToolBlocks::default();
+    let keep = json!({ "type": "tool_use", "id": "k1", "name": "Read" });
+    pending.insert(0, &keep);
+    let before_bytes = pending.total_bytes();
+    let huge = json!({ "type": "tool_use", "id": "k1", "pad": "z".repeat(4 * 1024 * 1024 + 32) });
+    pending.insert(0, &huge);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.total_bytes(), before_bytes);
+    assert_eq!(pending.take_block(0).expect("保留旧块")["id"], "k1");
+
+    // 显式撞名 claude-tool-1 后再到达匿名工具，须跳过已占用 ID 分配 claude-tool-2，且双向终态同步清理 anon_started。
+    let mut collide = ClaudeToolTracker::default();
+    assert!(
+        collide
+            .record_started(&json!({ "type": "tool_use", "id": "claude-tool-1", "name": "Read" }))
+            .is_some()
+    );
+    let anon_ev = collide
+        .record_started(&json!({ "type": "tool_use", "name": "Read" }))
+        .expect("匿名工具应避让 claude-tool-1");
+    assert!(matches!(
+        anon_ev,
+        DriverEvent::ToolStarted { ref call_id, .. } if call_id == "claude-tool-2"
+    ));
+    assert_eq!(collide.anon_started_len(), 1);
+    let explicit_done = collide.collect_user_results(
+        &json!({ "message": { "content": [{ "type": "tool_result", "tool_use_id": "claude-tool-1", "content": "ok1" }] } }),
+        false,
+        || {},
+    );
+    assert_eq!(explicit_done.len(), 1);
+    assert_eq!(collide.anon_started_len(), 1);
+    let anon_done = collide.collect_user_results(
+        &json!({ "message": { "content": [{ "type": "tool_result", "content": "ok2" }] } }),
+        false,
+        || {},
+    );
+    assert!(matches!(
+        anon_done.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: true, .. }] if call_id == "claude-tool-2"
+    ));
+    assert_eq!(collide.anon_started_len(), 0);
+
+    let mut tracker = ClaudeToolTracker::default();
+    for _ in 0..(MAX_TRACKED_ITEMS + 10) {
+        let _ = tracker.record_started(&json!({ "type": "tool_use", "name": "Read" }));
+    }
+    assert_eq!(tracker.anon_started_len(), MAX_TRACKED_ITEMS);
+}
+
+#[test]
+fn parses_approval_and_question_control_requests() {
+    use crate::claude::control::{
+        build_permission_response, parse_control_approval, parse_control_question,
+    };
+    use mesh_protocol::ApprovalDecision;
+
+    let req = json!({
+        "type": "control_request",
+        "request_id": "req-42",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "rm -rf /tmp/demo" },
+            "decision_reason": "destructive shell command"
+        }
+    });
+    let parsed = parse_control_approval(&req).expect("should parse approval");
+    assert_eq!(parsed.tool_name, "Bash");
+    let allow = build_permission_response(
+        &parsed.request_id,
+        ApprovalDecision::Allow,
+        &parsed.input,
+        false,
+    );
+    assert_eq!(allow["response"]["response"]["behavior"], "allow");
+
+    let q = json!({
+        "type": "control_request",
+        "request_id": "q-1",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "questions": [{ "question": "选择方案？", "options": [{ "label": "A" }, { "label": "B" }] }]
+            }
+        }
+    });
+    let parsed_q = parse_control_question(&q).expect("should parse question");
+    assert_eq!(parsed_q.parsed.items.len(), 1);
+    assert_eq!(parsed_q.parsed.items[0].prompt, "选择方案？");
+    assert_eq!(parsed_q.parsed.items[0].options.len(), 2);
+
+    // 兼容顶层 `question` 字段；无法解析的提问工具绝不降级成普通工具审批。
+    let top_q = json!({
+        "type": "control_request",
+        "request_id": "q-2",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "input": { "question": "确认继续？", "options": [{ "label": "继续" }] }
+        }
+    });
+    let parsed_top = parse_control_question(&top_q).expect("should parse top-level question");
+    assert_eq!(parsed_top.parsed.items[0].prompt, "确认继续？");
+    assert_eq!(parsed_top.parsed.items[0].options.len(), 1);
+
+    let broken_q = json!({
+        "type": "control_request",
+        "request_id": "q-3",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "AskQuestion",
+            "input": {}
+        }
+    });
+    assert!(parse_control_question(&broken_q).is_none());
+    assert!(parse_control_approval(&broken_q).is_none());
+}
+
+#[test]
+fn claude_args_use_equals_form_and_reject_dash_prefixed_injection() {
+    use crate::claude::control::{ClaudeLaunchArgs, build_claude_args_with_options};
+
+    let ok = build_claude_args_with_options(&ClaudeLaunchArgs {
+        resume_id: Some("sid-123"),
+        model: "opus[1m]",
+        effort: Some("high"),
+        mcp_config_path: Some("/tmp/mcp.json"),
+        auto_compact_tokens: Some("200000"),
+        system_prompt: Some("- markdown bullet rule"),
+        fast: false,
+        thinking: false,
+    })
+    .expect("合法参数应生成成功");
+    assert!(ok.iter().any(|a| a == "--resume=sid-123"));
+    assert!(ok.iter().any(|a| a == "--model=opus[1m]"));
+    assert!(ok.iter().any(|a| a == "--effort=high"));
+    assert!(ok.iter().any(|a| a == "--autocompact=200000"));
+    assert!(ok.iter().any(|a| a == "--mcp-config=/tmp/mcp.json"));
+    assert!(
+        ok.iter()
+            .any(|a| a == "--append-system-prompt=- markdown bullet rule")
+    );
+
+    for bad in [
+        ClaudeLaunchArgs {
+            model: "--dangerously-skip-permissions",
+            ..Default::default()
+        },
+        ClaudeLaunchArgs {
+            model: "sonnet --extra",
+            ..Default::default()
+        },
+        ClaudeLaunchArgs {
+            model: "sonnet",
+            effort: Some("-x"),
+            ..Default::default()
+        },
+        ClaudeLaunchArgs {
+            model: "sonnet",
+            resume_id: Some("--mcp-config=/evil.json"),
+            ..Default::default()
+        },
+        ClaudeLaunchArgs {
+            model: "sonnet",
+            auto_compact_tokens: Some("-100"),
+            ..Default::default()
+        },
+    ] {
+        let err = build_claude_args_with_options(&bad).expect_err("非法注入参数必须拒绝");
+        assert!(matches!(err, ProviderError::InvalidInput(_)));
+    }
+}

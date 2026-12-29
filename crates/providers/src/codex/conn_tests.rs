@@ -46,7 +46,6 @@ impl CodexState {
             stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(5_000),
-            live_pid: std::sync::atomic::AtomicU32::new(0),
         };
         (state, rx)
     }
@@ -85,6 +84,7 @@ impl crate::codex::session::CodexSession {
             .set(Arc::new(super::LiveCodex {
                 rpc,
                 thread_id: thread_id.into(),
+                applied_override: Mutex::new((None, None)),
             }))
             .await;
         (Self { state }, events, peer)
@@ -123,6 +123,7 @@ async fn handle_thread_closed_ignores_stale_conn_and_preserves_new_external_id()
         .set(Arc::new(super::LiveCodex {
             rpc: Arc::clone(&new_rpc),
             thread_id: "new-thread".into(),
+            applied_override: Mutex::new((None, None)),
         }))
         .await;
     *state.external_id.lock().await = Some("new-thread".into());
@@ -145,6 +146,7 @@ async fn turn_completed_reset_detaches_conn_before_finishing_turn() {
     let live = Arc::new(super::LiveCodex {
         rpc: Arc::clone(&rpc),
         thread_id: "t-broken".into(),
+        applied_override: Mutex::new((None, None)),
     });
     state.conn.set(Arc::clone(&live)).await;
     *state.external_id.lock().await = Some("t-broken".into());
@@ -199,6 +201,7 @@ async fn early_notifications_overflow_replies_error_to_evicted_request() {
     let live = Arc::new(super::LiveCodex {
         rpc: Arc::clone(&rpc),
         thread_id: "t1".into(),
+        applied_override: Mutex::new((None, None)),
     });
     state.conn.set(Arc::clone(&live)).await;
     let turn_gen = state.flags.try_begin_turn().expect("begin");
@@ -239,6 +242,7 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
         .set(Arc::new(super::LiveCodex {
             rpc: Arc::clone(&old_rpc),
             thread_id: "old-thread".into(),
+            applied_override: Mutex::new((None, None)),
         }))
         .await;
     // 新轮 T2 尚未绑定到 old_rpc（模拟释锁窗口内开启的新轮）。
@@ -319,6 +323,7 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
         .set(Arc::new(super::LiveCodex {
             rpc: Arc::clone(&old_rpc),
             thread_id: "old".into(),
+            applied_override: Mutex::new((None, None)),
         }))
         .await;
     let t2 = state.flags.try_begin_turn().expect("begin T2");
@@ -381,6 +386,7 @@ async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_
     let c_live = Arc::new(super::LiveCodex {
         rpc: Arc::clone(&c_rpc),
         thread_id: "t-corrupt".into(),
+        applied_override: Mutex::new((None, None)),
     });
     c_state.conn.set(Arc::clone(&c_live)).await;
     *c_state.external_id.lock().await = Some("t-corrupt".into());
@@ -421,6 +427,7 @@ async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_
     let k_live = Arc::new(super::LiveCodex {
         rpc: Arc::clone(&k_rpc),
         thread_id: "t-keep".into(),
+        applied_override: Mutex::new((None, None)),
     });
     k_state.conn.set(Arc::clone(&k_live)).await;
     let k_gen = k_state.flags.try_begin_turn().expect("begin compact");

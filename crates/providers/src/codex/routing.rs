@@ -252,27 +252,7 @@ enum EarlyFrame {
     },
 }
 
-fn estimate_json_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(b) => {
-            if *b {
-                4
-            } else {
-                5
-            }
-        }
-        Value::Number(_) => 16,
-        Value::String(s) => s.len().saturating_add(2),
-        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
-            acc.saturating_add(estimate_json_bytes(item) + 1)
-        }),
-        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
-            acc.saturating_add(k.len().saturating_add(4))
-                .saturating_add(estimate_json_bytes(v))
-        }),
-    }
-}
+use crate::json_util::estimate_json_bytes;
 
 /// 仅在 turn/start 往返及重放期间存在。限制帧数与总字节，噪声过多时优先保留完成帧与反向请求。
 #[derive(Default)]

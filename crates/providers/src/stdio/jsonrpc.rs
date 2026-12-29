@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use super::jsonrpc_guard::{
-    InboundQueueState, MAX_BUFFERED_INBOUND, PendingMap, apply_redactor, dispatch_frame,
-    spawn_inbound_forwarder, trigger_channel_shutdown,
+    InboundQueueState, MAX_BUFFERED_INBOUND, MAX_BUFFERED_INBOUND_BYTES, PendingMap,
+    apply_redactor, dispatch_frame, estimate_inbound_bytes, spawn_inbound_forwarder,
+    trigger_channel_shutdown,
 };
 pub(crate) use super::jsonrpc_guard::{JsonRpcLaunch, RpcFailure, RpcInbound, RpcResponseWaiter};
+use super::ndjson_io::{BoundedRx, bounded_channel};
 use crate::redact::SecretRedactor;
 use crate::stdio::ndjson::{NdjsonChannel, read_stderr_snapshot};
 use crate::traits::ProviderError;
@@ -38,23 +40,32 @@ impl JsonRpcClient {
     /// 包装一个已建立的 `NdjsonChannel`，启动后台分派循环。
     pub(crate) fn new(
         channel: NdjsonChannel,
-        incoming: mpsc::Receiver<Value>,
-    ) -> (Self, mpsc::Receiver<RpcInbound>) {
+        incoming: BoundedRx<Value>,
+    ) -> (Self, BoundedRx<RpcInbound>) {
         Self::with_redactor(channel, incoming, None)
     }
 
     /// 包装 `NdjsonChannel` 并注入脱敏规则，确保错误与 stderr 在离开传输层前即完成脱敏。
     pub(crate) fn with_redactor(
         channel: NdjsonChannel,
-        mut incoming: mpsc::Receiver<Value>,
+        incoming: BoundedRx<Value>,
         redactor: Option<SecretRedactor>,
-    ) -> (Self, mpsc::Receiver<RpcInbound>) {
+    ) -> (Self, BoundedRx<RpcInbound>) {
+        Self::with_redactor_and_budget(channel, incoming, redactor, MAX_BUFFERED_INBOUND_BYTES)
+    }
+
+    pub(super) fn with_redactor_and_budget(
+        channel: NdjsonChannel,
+        mut incoming: BoundedRx<Value>,
+        redactor: Option<SecretRedactor>,
+        max_buffered_bytes: usize,
+    ) -> (Self, BoundedRx<RpcInbound>) {
         use std::collections::HashMap;
         let channel = Arc::new(channel);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (closed_tx, _) = watch::channel(false);
-        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
+        let (inbound_tx, inbound_rx) = bounded_channel(INBOUND_CHANNEL_CAP, max_buffered_bytes);
 
         let pending_loop = Arc::clone(&pending);
         let closed_loop = Arc::clone(&closed);
@@ -98,18 +109,23 @@ impl JsonRpcClient {
                     current_seq,
                     &queue_dispatch,
                 ) {
+                    let bytes = estimate_inbound_bytes(&event);
                     let mut q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
                     if q.dead {
                         consumer_dead = true;
                         break;
                     }
-                    if q.items.len() >= MAX_BUFFERED_INBOUND {
+                    if q.items.len() >= MAX_BUFFERED_INBOUND
+                        || (!q.items.is_empty()
+                            && q.buffered_bytes.saturating_add(bytes) > max_buffered_bytes)
+                    {
                         overflowed = true;
                         break;
                     }
                     q.next_seq = q.next_seq.saturating_add(1);
                     let seq = q.next_seq;
-                    q.items.push_back((seq, event));
+                    q.buffered_bytes = q.buffered_bytes.saturating_add(bytes);
+                    q.items.push_back((seq, event, bytes));
                     drop(q);
                     notify_dispatch.notify_one();
                 }
@@ -148,6 +164,7 @@ impl JsonRpcClient {
                     q.overflowed = true;
                     // 积压溢出后直接清空失控队列，确保 `Closed` 立刻送达消费端。
                     q.items.clear();
+                    q.buffered_bytes = 0;
                 }
                 q.response_fence_seq = None;
                 if !q.dead {
@@ -158,6 +175,7 @@ impl JsonRpcClient {
                         RpcInbound::Closed {
                             stderr: close_stderr,
                         },
+                        0,
                     ));
                 }
                 q.done = true;
@@ -216,24 +234,24 @@ impl JsonRpcClient {
             } else if q.dead {
                 DrainAction::WaitDrained
             } else if let Some(anchor) = resp_seq
-                && let Some(insert_idx) = q
-                    .items
-                    .iter()
-                    .position(|(seq, ev)| *seq > anchor || matches!(ev, RpcInbound::Closed { .. }))
+                && let Some(insert_idx) = q.items.iter().position(|(seq, ev, _)| {
+                    *seq > anchor || matches!(ev, RpcInbound::Closed { .. })
+                })
             {
                 // 将栅栏锚定在响应到达时刻，避免迟到的尾部通知抢先混入已完成回合。
                 let (tx, rx) = oneshot::channel();
                 q.items
-                    .insert(insert_idx, (anchor, RpcInbound::Barrier(tx)));
+                    .insert(insert_idx, (anchor, RpcInbound::Barrier(tx), 0));
                 DrainAction::Barrier(rx)
             } else if let Some(closed_idx) = q
                 .items
                 .iter()
-                .rposition(|(_, ev)| matches!(ev, RpcInbound::Closed { .. }))
+                .rposition(|(_, ev, _)| matches!(ev, RpcInbound::Closed { .. }))
             {
                 let (tx, rx) = oneshot::channel();
                 let seq = q.next_seq;
-                q.items.insert(closed_idx, (seq, RpcInbound::Barrier(tx)));
+                q.items
+                    .insert(closed_idx, (seq, RpcInbound::Barrier(tx), 0));
                 DrainAction::Barrier(rx)
             } else if !q.done {
                 if q.items.len() >= MAX_BUFFERED_INBOUND {
@@ -241,7 +259,7 @@ impl JsonRpcClient {
                 } else {
                     let (tx, rx) = oneshot::channel();
                     let seq = q.next_seq;
-                    q.items.push_back((seq, RpcInbound::Barrier(tx)));
+                    q.items.push_back((seq, RpcInbound::Barrier(tx), 0));
                     DrainAction::Barrier(rx)
                 }
             } else {
@@ -290,7 +308,7 @@ impl JsonRpcClient {
             } else {
                 let (tx, rx) = oneshot::channel();
                 let seq = q.next_seq;
-                q.items.push_back((seq, RpcInbound::Barrier(tx)));
+                q.items.push_back((seq, RpcInbound::Barrier(tx), 0));
                 Some(rx)
             }
         };
@@ -444,10 +462,10 @@ impl JsonRpcClient {
         self.channel.stderr_snapshot().await
     }
 
-    pub(super) fn abort_sync(&self) {
+    pub(crate) fn abort_and_kill_sync(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.closed_tx.send(true);
-        self.channel.abort_sync();
+        self.channel.abort_and_kill_sync();
     }
 
     pub(crate) async fn shutdown(&self) {

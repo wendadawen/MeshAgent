@@ -197,3 +197,198 @@ fn tool_call_acc_preserves_text_over_nontext_caps_chunks_and_replaces_chunk_diff
     );
     assert!(bounded.text_chunks.ends_with('…'));
 }
+
+#[tokio::test]
+async fn active_prompt_and_acc_enforce_512_item_caps_and_o1_location_dedup() {
+    let mut acc = ToolCallAcc::default();
+    let locs: Vec<Value> = (0..(MAX_TRACKED_ITEMS + 20))
+        .map(|i| json!({ "path": format!("src/f{i}.rs") }))
+        .chain([json!({ "path": "src/f0.rs" })])
+        .collect();
+    acc.absorb_update(&json!({ "locations": locs }));
+    assert_eq!(acc.locations.len(), MAX_TRACKED_ITEMS);
+    assert_eq!(acc.location_keys.len(), MAX_TRACKED_ITEMS);
+
+    for i in 0..(MAX_TRACKED_ITEMS + 20) {
+        acc.upsert_diff(json!({
+            "type": "diff",
+            "path": format!("src/d{i}.rs"),
+            "oldText": "a",
+            "newText": "b"
+        }));
+    }
+    assert_eq!(acc.diff_blocks.len(), MAX_TRACKED_ITEMS);
+
+    let (rpc, _inbound, _peer) = duplex_rpc(1024);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut prompt = ActivePrompt::new(rpc, "s-cap".into(), tx);
+    for i in 0..(MAX_TRACKED_ITEMS + 20) {
+        prompt
+            .update(&json!({
+                "sessionId": "s-cap",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call-{i}"),
+                    "kind": "read",
+                    "title": "read"
+                }
+            }))
+            .await;
+    }
+    assert_eq!(prompt.tools.len(), MAX_TRACKED_ITEMS);
+}
+
+#[tokio::test]
+async fn anon_admission_fifo_completed_eviction_and_byte_budget_preserve_existing() {
+    // 1) 工具槽位满 512 后到达匿名 tool_call 不得向 anon_started 压入幽灵 ID。
+    let (rpc, _inbound, _peer) = duplex_rpc(1024);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut prompt = ActivePrompt::new(rpc, "s-anon".into(), tx);
+    for i in 0..MAX_TRACKED_ITEMS {
+        prompt
+            .update(&json!({
+                "sessionId": "s-anon",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("id-{i}"),
+                    "kind": "read",
+                    "title": "read"
+                }
+            }))
+            .await;
+    }
+    prompt
+        .update(&json!({
+            "sessionId": "s-anon",
+            "update": { "sessionUpdate": "tool_call", "kind": "read", "title": "anon-overflow" }
+        }))
+        .await;
+    assert!(prompt.anon_started.is_empty());
+
+    // 2) completed_tools 定长 FIFO 淘汰：第 513+ 个工具完成仍被记录，重放不会复活。
+    let mut completed = BoundedCompletedSet::default();
+    for i in 0..(MAX_TRACKED_ITEMS + 2) {
+        assert!(completed.insert(format!("done-{i}")));
+    }
+    assert!(!completed.contains("done-0"));
+    assert!(completed.contains(&format!("done-{}", MAX_TRACKED_ITEMS + 1)));
+    assert!(!completed.insert(format!("done-{}", MAX_TRACKED_ITEMS + 1)));
+
+    // 3) upsert_diff 替换超预算时保留旧条目，且 location_keys / rawInput 均计入总字节预算。
+    let mut acc = ToolCallAcc::default();
+    acc.upsert_diff(json!({ "type": "diff", "path": "a.rs", "newText": "keep" }));
+    let huge = "x".repeat(MAX_TOOL_ACC_BYTES + 16);
+    acc.upsert_diff(json!({ "type": "diff", "path": "a.rs", "newText": huge }));
+    assert_eq!(acc.diff_blocks.len(), 1);
+    assert_eq!(acc.diff_blocks[0]["newText"], "keep");
+
+    let mut loc_acc = ToolCallAcc::default();
+    loc_acc.absorb_update(&json!({
+        "locations": [{ "path": "src/main.rs" }],
+        "rawInput": { "blob": "y".repeat(MAX_TOOL_ACC_BYTES + 16) }
+    }));
+    assert_eq!(loc_acc.locations.len(), 1);
+    assert!(loc_acc.raw_input.is_none());
+    assert!(loc_acc.acc_bytes >= r#"{"path":"src/main.rs"}"#.len());
+}
+
+#[tokio::test]
+async fn merge_budget_matches_object_overhead_and_terminal_update_clears_anon_collision() {
+    let mut acc = ToolCallAcc::default();
+    acc.absorb_update(&json!({ "_meta": { "a": 1 } }));
+    assert_eq!(acc.acc_bytes, estimate_json_bytes(&json!({ "a": 1 })));
+    acc.absorb_update(&json!({ "_meta": { "b": 2, "c": 3 } }));
+    assert_eq!(
+        acc.acc_bytes,
+        estimate_json_bytes(&json!({ "a": 1, "b": 2, "c": 3 }))
+    );
+    // 随后替换 _meta 为 null-等效小对象时，acc_bytes 不得因漏计 +4 而下溢吞掉其他字段余额。
+    acc.absorb_update(&json!({
+        "locations": [{ "path": "keep.rs" }],
+        "rawInput": { "x": 1 }
+    }));
+    let expected = estimate_json_bytes(&json!({ "a": 1, "b": 2, "c": 3 }))
+        + estimate_json_bytes(&json!({ "path": "keep.rs" }))
+        + r#"{"path":"keep.rs"}"#.len()
+        + estimate_json_bytes(&json!({ "x": 1 }));
+    assert_eq!(acc.acc_bytes, expected);
+
+    // 显式 toolCallId 撞名 acp-tool-1 在 tool_call_update 终态完成时必须同步清出 anon_started。
+    let (rpc, _inbound, _peer) = duplex_rpc(1024);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut prompt = ActivePrompt::new(rpc, "s-collide".into(), tx);
+    prompt
+        .update(&json!({
+            "sessionId": "s-collide",
+            "update": { "sessionUpdate": "tool_call", "kind": "read", "title": "anon" }
+        }))
+        .await;
+    assert_eq!(prompt.anon_started.len(), 1);
+    prompt
+        .update(&json!({
+            "sessionId": "s-collide",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "acp-tool-1",
+                "status": "completed"
+            }
+        }))
+        .await;
+    assert!(prompt.anon_started.is_empty());
+
+    // _meta 替换、同键覆盖与超预算单键拒收，且总账本始终精确对齐。
+    let mut meta_acc = ToolCallAcc::default();
+    meta_acc.absorb_update(&json!({ "_meta": { "k": "v1" } }));
+    meta_acc.absorb_update(&json!({ "_meta": { "k": "v22" } }));
+    assert_eq!(
+        meta_acc.acc_bytes,
+        estimate_json_bytes(&json!({ "k": "v22" }))
+    );
+    meta_acc.absorb_update(&json!({
+        "_meta": { "huge": "z".repeat(MAX_TOOL_ACC_BYTES + 16), "ok": 1 }
+    }));
+    let expected_meta = json!({ "k": "v22", "ok": 1 });
+    assert_eq!(meta_acc.meta, Some(expected_meta.clone()));
+    assert_eq!(meta_acc.acc_bytes, estimate_json_bytes(&expected_meta));
+    meta_acc.absorb_update(&json!({ "_meta": "scalar" }));
+    assert_eq!(meta_acc.meta, Some(json!("scalar")));
+    assert_eq!(meta_acc.acc_bytes, estimate_json_bytes(&json!("scalar")));
+
+    // 进行中与已终态显式 acp-tool-1 均须被匿名 ID 跳过，防止撞名合并或吞掉 ToolFinished。
+    let (rpc2, _in2, _peer2) = duplex_rpc(1024);
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let mut p2 = ActivePrompt::new(rpc2, "s-skip".into(), tx2);
+    p2.update(&json!({
+        "sessionId": "s-skip",
+        "update": { "sessionUpdate": "tool_call", "toolCallId": "acp-tool-1", "kind": "read", "title": "exp" }
+    })).await;
+    p2.update(&json!({
+        "sessionId": "s-skip",
+        "update": { "sessionUpdate": "tool_call", "kind": "read", "title": "anon" }
+    }))
+    .await;
+    assert_eq!(
+        p2.anon_started.front().map(String::as_str),
+        Some("acp-tool-2")
+    );
+    assert_eq!(p2.tools.len(), 2);
+
+    p2.update(&json!({
+        "sessionId": "s-skip",
+        "update": { "sessionUpdate": "tool_call_update", "toolCallId": "acp-tool-3", "status": "completed" }
+    })).await;
+    p2.update(&json!({
+        "sessionId": "s-skip",
+        "update": { "sessionUpdate": "tool_call", "kind": "read", "title": "anon2" }
+    }))
+    .await;
+    assert!(p2.anon_started.iter().any(|id| id == "acp-tool-4"));
+    assert!(!p2.anon_started.iter().any(|id| id == "acp-tool-3"));
+    let mut started_ids = Vec::new();
+    while let Ok(ev) = rx2.try_recv() {
+        if let DriverEvent::ToolStarted { call_id, .. } = ev {
+            started_ids.push(call_id);
+        }
+    }
+    assert!(started_ids.contains(&"acp-tool-4".to_owned()));
+}

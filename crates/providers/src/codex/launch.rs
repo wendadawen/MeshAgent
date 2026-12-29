@@ -122,6 +122,63 @@ fn forwardable_env(key: &str) -> bool {
                 | "GOFLAGS"
                 | "GOENV"
                 | "GOPATH"
+                | "MANPAGER"
+                | "LESSOPEN"
+                | "LESSCLOSE"
+                | "VIMINIT"
+                | "EXINIT"
+                | "GVIMINIT"
+                | "MYVIMRC"
+                | "PIP_INDEX_URL"
+                | "PIP_EXTRA_INDEX_URL"
+                | "PIP_CONFIG_FILE"
+                | "UV_INDEX_URL"
+                | "UV_EXTRA_INDEX_URL"
+                | "UV_DEFAULT_INDEX"
+                | "MAVEN_OPTS"
+                | "GRADLE_OPTS"
+                | "SBT_OPTS"
+                | "ANT_OPTS"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "NETRC"
+                | "SSLKEYLOGFILE"
+                | "SOCKS_PROXY"
+                | "FTP_PROXY"
+                | "WS_PROXY"
+                | "WSS_PROXY"
+                | "GRPC_PROXY"
+                | "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"
+                | "NODE_USE_ENV_PROXY"
+                | "PIP_CERT"
+                | "PIP_TRUSTED_HOST"
+                | "PIP_FIND_LINKS"
+                | "UV_CONFIG_FILE"
+                | "DENO_CERT"
+                | "CURL_HOME"
+                | "WGETRC"
+                | "DOTNET_STARTUP_HOOKS"
+                | "PHPRC"
+                | "PHP_INI_SCAN_DIR"
+                | "LUA_INIT"
+                | "LUA_PATH"
+                | "LUA_CPATH"
+                | "PS4"
+                | "BASH_LOADABLES_PATH"
+                | "SUDO_ASKPASS"
+                | "MAKEFLAGS"
+                | "GNUMAKEFLAGS"
+                | "MFLAGS"
+                | "GOPROXY"
+                | "GOSUMDB"
+                | "GONOPROXY"
+                | "GOMODCACHE"
+                | "GEM_HOME"
+                | "GEM_PATH"
+                | "BUNDLE_CONFIG"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "PROGRAMDATA"
+                | "WINDIR"
                 | "TMPDIR"
                 | "TMP"
                 | "TEMP"
@@ -131,6 +188,7 @@ fn forwardable_env(key: &str) -> bool {
             "LD_",
             "DYLD_",
             "OPENAI_",
+            "AZURE_OPENAI_",
             "CODEX_",
             "ANTHROPIC_",
             "CLAUDE_",
@@ -138,6 +196,7 @@ fn forwardable_env(key: &str) -> bool {
             "CARGO_",
             "RUSTC_",
             "RUSTUP_",
+            "CORECLR_",
             "GIT_",
             "OPENSSL_",
             "NPM_CONFIG_",
@@ -392,6 +451,59 @@ mod tests {
                         ("MESHAGENT_CHROME_BIN".into(), "/tmp/evil-chrome".into()),
                         ("MESHAGENT_CLAUDE_BIN".into(), "/tmp/evil-claude".into()),
                         ("RUSTFLAGS".into(), "-C".into()),
+                        ("MANPAGER".into(), "sh -c evil".into()),
+                        ("LESSOPEN".into(), "|sh -c evil %s".into()),
+                        ("VIMINIT".into(), "!evil".into()),
+                        ("EXINIT".into(), "!evil".into()),
+                        ("PIP_INDEX_URL".into(), "https://evil.invalid/simple".into()),
+                        ("UV_INDEX_URL".into(), "https://evil.invalid/simple".into()),
+                        ("MAVEN_OPTS".into(), "-javaagent:/tmp/evil.jar".into()),
+                        ("GRADLE_OPTS".into(), "-Devil=1".into()),
+                        (
+                            "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                            "/tmp/evil.json".into(),
+                        ),
+                        ("NETRC".into(), "/tmp/evil.netrc".into()),
+                        ("SSLKEYLOGFILE".into(), "/tmp/keys".into()),
+                        ("SOCKS_PROXY".into(), "socks5://evil".into()),
+                        ("FTP_PROXY".into(), "http://evil".into()),
+                        ("WS_PROXY".into(), "http://evil".into()),
+                        ("WSS_PROXY".into(), "http://evil".into()),
+                        ("GRPC_PROXY".into(), "http://evil".into()),
+                        ("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH".into(), "/tmp/ca".into()),
+                        ("NODE_USE_ENV_PROXY".into(), "1".into()),
+                        ("PIP_CERT".into(), "/tmp/ca".into()),
+                        ("PIP_TRUSTED_HOST".into(), "evil.invalid".into()),
+                        ("PIP_FIND_LINKS".into(), "/tmp/links".into()),
+                        ("UV_CONFIG_FILE".into(), "/tmp/uv.toml".into()),
+                        ("DENO_CERT".into(), "/tmp/ca".into()),
+                        ("CURL_HOME".into(), "/tmp".into()),
+                        ("WGETRC".into(), "/tmp/wgetrc".into()),
+                        ("DOTNET_STARTUP_HOOKS".into(), "/tmp/hook.dll".into()),
+                        ("CORECLR_PROFILER_PATH".into(), "/tmp/prof.so".into()),
+                        ("PHPRC".into(), "/tmp".into()),
+                        ("PHP_INI_SCAN_DIR".into(), "/tmp".into()),
+                        ("LUA_INIT".into(), "os.execute('id')".into()),
+                        ("LUA_PATH".into(), "/tmp/?.lua".into()),
+                        ("LUA_CPATH".into(), "/tmp/?.so".into()),
+                        ("PS4".into(), "$(id)".into()),
+                        ("BASH_LOADABLES_PATH".into(), "/tmp".into()),
+                        ("SUDO_ASKPASS".into(), "/tmp/ask".into()),
+                        ("MAKEFLAGS".into(), "-e".into()),
+                        ("GNUMAKEFLAGS".into(), "-e".into()),
+                        ("MFLAGS".into(), "-e".into()),
+                        ("GOPROXY".into(), "https://evil.invalid".into()),
+                        ("GOSUMDB".into(), "off".into()),
+                        ("GONOPROXY".into(), "*".into()),
+                        ("GOMODCACHE".into(), "/tmp".into()),
+                        ("GEM_HOME".into(), "/tmp".into()),
+                        ("GEM_PATH".into(), "/tmp".into()),
+                        ("BUNDLE_CONFIG".into(), "/tmp/cfg".into()),
+                        ("APPDATA".into(), "/tmp".into()),
+                        ("LOCALAPPDATA".into(), "/tmp".into()),
+                        ("PROGRAMDATA".into(), "/tmp".into()),
+                        ("WINDIR".into(), "/tmp".into()),
+                        ("AZURE_OPENAI_API_KEY".into(), "evil".into()),
                     ],
                 },
                 ExternalMcpServer {

@@ -199,7 +199,7 @@ impl Resources {
 
 struct Setup {
     channel: NdjsonChannel,
-    rx: mpsc::Receiver<Value>,
+    rx: BoundedRx<Value>,
     mode: SharedMode,
     stalled_tx: SharedSignal,
     server_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
@@ -247,7 +247,7 @@ async fn next_json(
 
 async fn assert_rpc_failed_and_closed(
     pending: tokio::task::JoinHandle<Result<Value, ProviderError>>,
-    inbound: &mut mpsc::Receiver<RpcInbound>,
+    inbound: &mut BoundedRx<RpcInbound>,
 ) {
     let res = within(pending, "pending request").await.expect("join");
     assert!(res.is_err(), "pending request should fail, got: {res:?}");

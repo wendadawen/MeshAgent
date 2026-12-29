@@ -7,10 +7,77 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub(super) const STDERR_DRAIN: Duration = Duration::from_millis(100);
 pub(super) const STDERR_CAP: usize = 8 * 1024;
+
+/// 带帧数与总字节预算双重上限的异步入站发送端（仅用于进程内通道背压，防大帧洪泛 OOM）。
+pub(crate) struct BoundedTx<T> {
+    tx: mpsc::Sender<(T, Option<OwnedSemaphorePermit>)>,
+    budget: Arc<Semaphore>,
+    max_bytes: usize,
+}
+
+impl<T> BoundedTx<T> {
+    pub(super) async fn acquire_permit(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        if bytes == 0 || self.max_bytes == 0 {
+            return None;
+        }
+        let permits = u32::try_from(bytes.min(self.max_bytes)).unwrap_or(u32::MAX);
+        Arc::clone(&self.budget)
+            .acquire_many_owned(permits)
+            .await
+            .ok()
+    }
+
+    pub(super) async fn send_with_permit(
+        &self,
+        item: T,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<(), mpsc::error::SendError<(T, Option<OwnedSemaphorePermit>)>> {
+        self.tx.send((item, permit)).await
+    }
+
+    pub(super) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+}
+
+/// 带字节预算自动归还的异步入站接收端：消费者取出消息并处理后释放对应信号量额度。
+pub(crate) struct BoundedRx<T> {
+    rx: mpsc::Receiver<(T, Option<OwnedSemaphorePermit>)>,
+}
+
+impl<T> BoundedRx<T> {
+    pub(crate) async fn recv(&mut self) -> Option<T> {
+        self.rx.recv().await.map(|(item, _permit)| item)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bounded_channel<T>(
+    cap: usize,
+) -> (
+    mpsc::Sender<(T, Option<OwnedSemaphorePermit>)>,
+    BoundedRx<T>,
+) {
+    let (tx, rx) = mpsc::channel(cap);
+    (tx, BoundedRx { rx })
+}
+
+pub(super) fn bounded_channel<T>(cap: usize, max_bytes: usize) -> (BoundedTx<T>, BoundedRx<T>) {
+    let (tx, rx) = mpsc::channel(cap);
+    let budget = Arc::new(Semaphore::new(max_bytes));
+    (
+        BoundedTx {
+            tx,
+            budget,
+            max_bytes,
+        },
+        BoundedRx { rx },
+    )
+}
 
 pub(super) enum LineRead {
     Line,
@@ -53,20 +120,30 @@ pub(super) fn reap_child_sync(mut child: Child) {
         mesh_execution::kill_process_group_now(pid);
     }
     let _ = child.start_kill();
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    // Tokio runtime 存活时交由异步任务 wait，避免在 Drop 内忙自旋或阻塞 worker 线程。
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = child.wait().await;
+        });
+        return;
+    }
+    // 无 runtime 时按短退避轮询回收，避免 100% CPU 自旋且防止遗留 `<defunct>` 僵尸 PID。
     let deadline = Instant::now() + Duration::from_millis(200);
+    let mut backoff = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
-            Ok(None) if Instant::now() >= deadline => {
-                // 极端情况下子进程仍未退完（如 D 状态），若 runtime 仍存活则交由其继续回收。
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = child.wait().await;
-                    });
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
                 }
-                return;
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(5));
             }
-            Ok(None) => std::thread::yield_now(),
         }
     }
 }

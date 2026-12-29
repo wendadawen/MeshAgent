@@ -44,6 +44,33 @@ pub(super) struct PendingQuestion {
 pub(super) struct LiveCodex {
     pub rpc: Arc<JsonRpcClient>,
     pub thread_id: String,
+    /// 记录持久线程曾应用过的显式 `(model, effort)` 覆盖；切回默认/`None` 时需重建连接避免沿用旧覆盖。
+    pub applied_override: Mutex<(Option<String>, Option<String>)>,
+}
+
+pub(super) fn explicit_codex_model(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default")).then(|| trimmed.to_string())
+}
+
+impl LiveCodex {
+    pub(super) async fn needs_reset_for(&self, model: &str, effort: Option<&str>) -> bool {
+        let next_model = explicit_codex_model(model);
+        let next_effort = crate::session_kit::trim_non_empty(effort);
+        let (prev_model, prev_effort) = &*self.applied_override.lock().await;
+        (prev_model.is_some() && next_model.is_none())
+            || (prev_effort.is_some() && next_effort.is_none())
+    }
+
+    pub(super) async fn record_override(&self, model: Option<String>, effort: Option<String>) {
+        let mut slot = self.applied_override.lock().await;
+        if let Some(m) = model {
+            slot.0 = Some(m);
+        }
+        if let Some(e) = effort {
+            slot.1 = Some(e);
+        }
+    }
 }
 
 impl LiveProcess for LiveCodex {
@@ -53,6 +80,10 @@ impl LiveProcess for LiveCodex {
 
     fn pid(&self) -> Option<u32> {
         self.rpc.pid()
+    }
+
+    fn abort_and_kill_sync(&self) {
+        self.rpc.abort_and_kill_sync();
     }
 
     async fn shutdown(&self) {
@@ -91,8 +122,6 @@ pub(super) struct CodexState {
     pub compacting: AtomicBool,
     /// 原生打断回执成功后的兜底强停宽限期（毫秒）。
     pub cancel_grace_ms: AtomicU64,
-    /// 当前存活子进程 PID（无 Tokio runtime 线程 `Drop` 时用于同步强杀兜底）。
-    pub live_pid: std::sync::atomic::AtomicU32,
 }
 
 impl CodexState {
@@ -105,10 +134,7 @@ impl CodexState {
 
         let launch = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens)?;
         let cwd_text = utf8_path(&self.cwd)?;
-        let init_params = json!({
-            "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": {}
-        });
+        let init_params = super::codex_init_params();
         let mut stopped_rx = self.stopped_tx.subscribe();
         let (rpc, _, guard) = tokio::select! {
             biased;
@@ -194,9 +220,8 @@ impl CodexState {
         let live = Arc::new(LiveCodex {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
+            applied_override: Mutex::new((explicit_codex_model(&model), None)),
         });
-        self.live_pid
-            .store(rpc.pid().unwrap_or(0), Ordering::SeqCst);
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
             .await?;
@@ -212,7 +237,6 @@ impl CodexState {
 
     /// `CodexSession::drop` 异步兜底回收：关停底层连接并清空待决请求与早到通知，断开强引用链。
     pub(super) async fn shutdown_for_drop(&self) {
-        self.live_pid.store(0, Ordering::SeqCst);
         self.conn.shutdown().await;
         let _ = self.approvals.drain().await;
         let _ = self.questions.drain().await;
@@ -325,7 +349,6 @@ impl CodexState {
     ) -> Option<(DetachedConn<LiveCodex>, Option<u64>)> {
         let _ready = self.ready_gate.lock().await;
         let detached = self.conn.take_if(|cur| Arc::ptr_eq(&cur.rpc, rpc)).await?;
-        self.live_pid.store(0, Ordering::SeqCst);
         let bound_turn = self.flags.current_for_conn(detached.generation());
         if let Some(reason) = reset_reason {
             self.clear_thread_and_emit_reset(reason).await;
@@ -353,55 +376,12 @@ pub(super) struct OpenThreadReq<'a> {
     pub mcp_servers: &'a [ExternalMcpServer],
 }
 
-fn contains_http_status_token(lower: &str, code: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let code_bytes = code.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(code) {
-        let start = from + rel;
-        let end = start + code_bytes.len();
-        // 拒绝出现在连字符/下划线/字母数字标识符内（如 `thr-500-429`）的误报数字。
-        let left_ok = start == 0
-            || !bytes[start - 1].is_ascii_alphanumeric()
-                && !matches!(bytes[start - 1], b'-' | b'_');
-        let right_ok = end == bytes.len()
-            || !bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'-' | b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
-
 pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
-    // 限流、鉴权、5xx 等瞬态/配置错误绝不能回退新建线程销毁原 external_id。
-    if ["429", "401", "403", "500", "502", "503", "504"]
-        .iter()
-        .any(|code| contains_http_status_token(&lower, code))
-        || [
-            "rate limit",
-            "rate_limit",
-            "usage limit",
-            "too many requests",
-            "unauthorized",
-            "forbidden",
-        ]
-        .iter()
-        .any(|m| lower.contains(m))
-    {
+    if crate::json_util::is_transient_or_auth_error(&lower) {
         return false;
     }
-    [
-        "not found",
-        "thread_not_found",
-        "thread not found",
-        "unknown thread",
-        "does not exist",
-    ]
-    .iter()
-    .any(|m| lower.contains(m))
+    crate::json_util::is_missing_or_corrupt_session_error(&lower)
         || crate::codex::error_map::is_corrupted_history_message(&lower)
 }
 

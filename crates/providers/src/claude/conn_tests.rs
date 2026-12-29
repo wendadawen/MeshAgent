@@ -73,7 +73,7 @@ fn activated_rx() -> oneshot::Receiver<()> {
 pub(in crate::claude) fn spawn_activated_pump(
     state: &Arc<ClaudeState>,
     ch: &Arc<NdjsonChannel>,
-    inbound: mpsc::Receiver<Value>,
+    inbound: crate::stdio::ndjson::BoundedRx<Value>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(pump_claude(
         Arc::clone(state),
@@ -88,7 +88,7 @@ pub(in crate::claude) fn spawn_activated_pump(
 pub(in crate::claude) fn spawn_gated_pump(
     state: &Arc<ClaudeState>,
     ch: &Arc<NdjsonChannel>,
-    inbound: mpsc::Receiver<Value>,
+    inbound: crate::stdio::ndjson::BoundedRx<Value>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let (activate, activated) = oneshot::channel();
     let pump = tokio::spawn(pump_claude(

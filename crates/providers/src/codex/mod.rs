@@ -107,6 +107,14 @@ fn find_codex_bin() -> Result<PathBuf, ProviderError> {
         .ok_or_else(|| ProviderError::Unavailable("未找到 Codex CLI (`codex`)".into()))
 }
 
+/// 统一构造 Codex `initialize` 握手参数，版本来自根 `Cargo.toml` 单一真源。
+pub(super) fn codex_init_params() -> serde_json::Value {
+    json!({
+        "clientInfo": { "name": "meshagent", "version": env!("MESHAGENT_BUILD_VERSION") },
+        "capabilities": {}
+    })
+}
+
 /// 统一执行一次短命 `codex app-server --stdio` 握手与查询（供模型探测与官方额度探测共用）。
 pub(super) async fn with_probe_rpc<T>(
     bin: &Path,
@@ -116,16 +124,9 @@ pub(super) async fn with_probe_rpc<T>(
     let cwd = std::env::temp_dir();
     let args = ["app-server".to_string(), "--stdio".to_string()];
     JsonRpcClient::probe(bin, &args, &cwd, timeout, async |rpc| {
-        rpc.call(
-            "initialize",
-            json!({
-                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {}
-            }),
-            Some(timeout),
-        )
-        .await
-        .ok()?;
+        rpc.call("initialize", codex_init_params(), Some(timeout))
+            .await
+            .ok()?;
         let _ = rpc.notify("initialized", json!({})).await;
         Some(f(rpc).await)
     })
@@ -196,4 +197,44 @@ pub(super) async fn fetch_all_codex_models(
         }
     }
     models
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::codex_init_params;
+    use std::path::Path;
+
+    #[test]
+    fn codex_client_info_uses_workspace_release_version() {
+        let built = env!("MESHAGENT_BUILD_VERSION");
+        assert_ne!(built, "0.1.0", "Codex 握手版本不得回退为内部占位 0.1.0");
+        assert_eq!(
+            codex_init_params()["clientInfo"]["version"].as_str(),
+            Some(built)
+        );
+        let root_cargo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let manifest = std::fs::read_to_string(&root_cargo).expect("read root Cargo.toml");
+        let mut in_meta = false;
+        let expected = manifest.lines().find_map(|raw| {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                in_meta = line.split('#').next().unwrap_or(line).trim()
+                    == "[workspace.metadata.meshagent]";
+                return None;
+            }
+            if !in_meta {
+                return None;
+            }
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == "version").then(|| {
+                v.split('#')
+                    .next()
+                    .unwrap_or(v)
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_owned()
+            })
+        });
+        assert_eq!(expected.as_deref(), Some(built));
+    }
 }

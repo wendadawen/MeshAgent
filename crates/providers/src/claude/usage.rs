@@ -10,7 +10,7 @@ use crate::diff_util::{
     ClaudeToolResultDiff, extract_claude_edit_input_diff, extract_claude_edit_target_path,
     extract_claude_tool_result_diff, is_claude_edit_tool_name, looks_like_unified_diff,
 };
-use crate::json_util::{join_content_text, str_field, text_part};
+use crate::json_util::{join_content_text, normalize_tool_id, str_field, text_part};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 pub(super) use crate::quota::parse_reset_timestamp;
 use crate::quota::{FIVE_HOUR_MINS, SEVEN_DAY_MINS, quota_bucket, slugify, used_to_remaining_opt};
@@ -246,31 +246,44 @@ impl ClaudeToolTracker {
         self.anon_started.clear();
     }
 
-    fn normalize_start_id(&mut self, raw: Option<&Value>) -> String {
-        match raw {
-            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
-            Some(Value::Number(n)) => format!("num:{n}"),
-            _ => {
-                self.next_anon_id = self.next_anon_id.saturating_add(1);
-                let id = format!("claude-tool-{}", self.next_anon_id);
-                self.anon_started.push_back(id.clone());
-                id
-            }
-        }
+    fn normalize_result_id(&mut self, raw: Option<&Value>) -> Option<String> {
+        normalize_tool_id(raw).or_else(|| self.anon_started.pop_front())
     }
 
-    fn normalize_result_id(&mut self, raw: Option<&Value>) -> Option<String> {
-        match raw {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(Value::Number(n)) => Some(format!("num:{n}")),
-            _ => self.anon_started.pop_front(),
-        }
+    #[cfg(test)]
+    pub(super) fn anon_started_len(&self) -> usize {
+        self.anon_started.len()
     }
 
     pub(super) fn record_started(&mut self, block: &Value) -> Option<DriverEvent> {
-        let call_id = self.normalize_start_id(block.get("id"));
+        let (call_id, is_anon) = match normalize_tool_id(block.get("id")) {
+            Some(id) => {
+                if !self.started_tools.contains(&id)
+                    && self.started_tools.len() >= MAX_PENDING_EDITS
+                {
+                    return None;
+                }
+                (id, false)
+            }
+            None => {
+                if self.started_tools.len() >= MAX_PENDING_EDITS {
+                    return None;
+                }
+                let max_probes = MAX_PENDING_EDITS * 2 + 8;
+                let id = (0..max_probes).find_map(|_| {
+                    self.next_anon_id = self.next_anon_id.saturating_add(1);
+                    let cand = format!("claude-tool-{}", self.next_anon_id);
+                    (!self.started_tools.contains(&cand) && !self.finished_tools.contains(&cand))
+                        .then_some(cand)
+                })?;
+                (id, true)
+            }
+        };
         let name = str_field(block, "name").unwrap_or("tool").to_string();
         let is_new = self.started_tools.insert(call_id.clone());
+        if is_anon && is_new {
+            self.anon_started.push_back(call_id.clone());
+        }
         // content_block_start 可能仅带部分 input，后续完整 assistant 帧到来时须补齐 Edit 兜底 diff。
         let can_track = self.pending_edits.contains_key(&call_id)
             || self.pending_edits.len() < MAX_PENDING_EDITS;
@@ -344,6 +357,7 @@ impl ClaudeToolTracker {
             {
                 continue;
             }
+            self.anon_started.retain(|x| x != &call_id);
             let ok = !crate::claude::result_class::value_is_truthy(block.get("is_error"));
             let pending_edit = self.pending_edits.remove(&call_id);
             let output = resolve_tool_result_output(

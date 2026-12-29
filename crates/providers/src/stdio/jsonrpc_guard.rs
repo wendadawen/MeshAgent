@@ -6,22 +6,25 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 
 use super::jsonrpc::JsonRpcClient;
+use super::ndjson_io::{BoundedRx, BoundedTx};
 use crate::redact::SecretRedactor;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderError;
 
 pub(super) const MAX_BUFFERED_INBOUND: usize = 4096;
+pub(super) const MAX_BUFFERED_INBOUND_BYTES: usize = 32 * 1024 * 1024;
 pub(super) type PendingMap =
     Arc<Mutex<HashMap<String, (oneshot::Sender<(Result<Value, RpcFailure>, u64)>, bool)>>>;
 
 /// 入站有界缓冲队列与终态标记统一受同一短锁保护，杜绝 `Closed`/`done`/`dead` 跨锁竞态。
-/// `items` 携带单调递增入队序号，用于将回合收尾 `Barrier` 精确锚定在响应到达时刻。
+/// `items` 携带单调递增入队序号与估算字节数，既支持精确锚定回合栅栏，也防御大帧洪泛 OOM。
 #[derive(Default)]
 pub(super) struct InboundQueueState {
-    pub(super) items: VecDeque<(u64, RpcInbound)>,
+    pub(super) items: VecDeque<(u64, RpcInbound, usize)>,
+    pub(super) buffered_bytes: usize,
     pub(super) next_seq: u64,
     pub(super) last_turn_response_seq: Option<u64>,
     /// 当 `session/prompt` 成功响应先于迟到通知到达时，暂缓转发 `seq > anchor` 的入站帧，
@@ -33,10 +36,23 @@ pub(super) struct InboundQueueState {
     pub(super) consumer_dropped: bool,
 }
 
+pub(super) fn estimate_inbound_bytes(ev: &RpcInbound) -> usize {
+    match ev {
+        RpcInbound::Notification { method, params } => method
+            .len()
+            .saturating_add(crate::json_util::estimate_json_bytes(params)),
+        RpcInbound::Request { id, method, params } => method
+            .len()
+            .saturating_add(crate::json_util::estimate_json_bytes(id))
+            .saturating_add(crate::json_util::estimate_json_bytes(params)),
+        RpcInbound::Barrier(_) | RpcInbound::Closed { .. } => 0,
+    }
+}
+
 pub(super) fn spawn_inbound_forwarder(
     queue: Arc<Mutex<InboundQueueState>>,
     notify: Arc<Notify>,
-    inbound_tx: mpsc::Sender<RpcInbound>,
+    inbound_tx: BoundedTx<RpcInbound>,
     ch_weak: Weak<NdjsonChannel>,
 ) {
     tokio::spawn(async move {
@@ -48,14 +64,17 @@ pub(super) fn spawn_inbound_forwarder(
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                 let fenced = matches!(
                     (q.response_fence_seq, q.items.front()),
-                    (Some(anchor), Some((seq, ev)))
+                    (Some(anchor), Some((seq, ev, _)))
                         if *seq > anchor && !matches!(ev, RpcInbound::Barrier(_) | RpcInbound::Closed { .. })
                 );
                 if fenced {
                     None
                 } else {
                     match q.items.pop_front() {
-                        Some((_, event)) => Some(event),
+                        Some((_, event, bytes)) => {
+                            q.buffered_bytes = q.buffered_bytes.saturating_sub(bytes);
+                            Some((event, bytes))
+                        }
                         None if q.done => {
                             q.dead = true;
                             break;
@@ -64,13 +83,33 @@ pub(super) fn spawn_inbound_forwarder(
                     }
                 }
             };
-            if let Some(event) = next {
-                if inbound_tx.send(event).await.is_err() {
+            if let Some((event, bytes)) = next {
+                let permit = if bytes == 0 {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = inbound_tx.closed() => {
+                            {
+                                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                q.dead = true;
+                                q.consumer_dropped = true;
+                                q.items.clear();
+                                q.buffered_bytes = 0;
+                            }
+                            trigger_channel_shutdown(&ch_weak);
+                            break;
+                        }
+                        perm = inbound_tx.acquire_permit(bytes) => perm,
+                    }
+                };
+                if inbound_tx.send_with_permit(event, permit).await.is_err() {
                     {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.dead = true;
                         q.consumer_dropped = true;
                         q.items.clear();
+                        q.buffered_bytes = 0;
                     }
                     trigger_channel_shutdown(&ch_weak);
                     break;
@@ -158,7 +197,7 @@ impl Drop for ShutdownGuard {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move { rpc.shutdown().await });
             } else {
-                rpc.abort_sync();
+                rpc.abort_and_kill_sync();
             }
         }
     }
@@ -168,7 +207,7 @@ impl JsonRpcClient {
     /// 拉起子进程并完成 `initialize` 握手：spawn -> 启动入站泵 -> 带超时握手，失败即回收子进程。
     pub(crate) async fn launch_with_init(
         launch: JsonRpcLaunch<'_>,
-        spawn_pump: impl FnOnce(Arc<Self>, mpsc::Receiver<RpcInbound>),
+        spawn_pump: impl FnOnce(Arc<Self>, BoundedRx<RpcInbound>),
     ) -> Result<(Arc<Self>, Value, ShutdownGuard), ProviderError> {
         let (channel, raw_rx) =
             NdjsonChannel::spawn(launch.bin, launch.args, launch.cwd, launch.env)?;

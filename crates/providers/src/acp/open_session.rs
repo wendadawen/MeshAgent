@@ -105,6 +105,10 @@ pub(super) async fn open_or_load_session(
             match try_existing_session(rpc, "session/resume", existing_id, &req).await? {
                 Ok(res) => return Ok((existing_id.to_owned(), res, None)),
                 Err(redacted) => {
+                    if crate::json_util::is_transient_or_auth_error(&redacted.to_ascii_lowercase())
+                    {
+                        return Err(ProviderError::Process(redacted));
+                    }
                     warn!("ACP session/resume 失败，降级尝试 session/load: {redacted}");
                 }
             }
@@ -112,7 +116,12 @@ pub(super) async fn open_or_load_session(
         match try_existing_session(rpc, "session/load", existing_id, &req).await? {
             Ok(res) => return Ok((existing_id.to_owned(), res, None)),
             Err(redacted) => {
-                warn!("ACP session/load 失败，回退新建会话: {redacted}");
+                // 仅明确属于会话缺失或历史损坏时才回退新建；429/401/403/5xx 等错误直接上抛保留 external_id。
+                let lower = redacted.to_ascii_lowercase();
+                if !crate::json_util::is_missing_or_corrupt_session_error(&lower) {
+                    return Err(ProviderError::Process(redacted));
+                }
+                warn!("ACP session/load 会话缺失或已损坏，回退新建会话: {redacted}");
                 reset_reason = Some(format!("ACP 续聊失败已重建会话: {redacted}"));
             }
         }

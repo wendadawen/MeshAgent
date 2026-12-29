@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 use tokio::sync::mpsc;
 
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::stdio::ndjson::{BoundedRx, NdjsonChannel};
 use crate::traits::DriverEvent;
 
 const TEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -73,7 +73,7 @@ impl TestPeer {
 }
 
 /// 创建内存双工原始 `NdjsonChannel` 与对端 `TestPeer`。
-pub(crate) fn duplex_ndjson_raw(buf: usize) -> (NdjsonChannel, mpsc::Receiver<Value>, TestPeer) {
+pub(crate) fn duplex_ndjson_raw(buf: usize) -> (NdjsonChannel, BoundedRx<Value>, TestPeer) {
     let (client, server) = tokio::io::duplex(buf);
     let (cr, cw) = tokio::io::split(client);
     let (ch, rx) = NdjsonChannel::from_streams(cw, cr);
@@ -81,13 +81,13 @@ pub(crate) fn duplex_ndjson_raw(buf: usize) -> (NdjsonChannel, mpsc::Receiver<Va
 }
 
 /// 创建内存双工 `Arc<NdjsonChannel>` 与对端 `TestPeer`。
-pub(crate) fn duplex_ndjson(buf: usize) -> (Arc<NdjsonChannel>, mpsc::Receiver<Value>, TestPeer) {
+pub(crate) fn duplex_ndjson(buf: usize) -> (Arc<NdjsonChannel>, BoundedRx<Value>, TestPeer) {
     let (ch, rx, peer) = duplex_ndjson_raw(buf);
     (Arc::new(ch), rx, peer)
 }
 
 /// 创建内存双工 `Arc<JsonRpcClient>` 与对端 `TestPeer`。
-pub(crate) fn duplex_rpc(buf: usize) -> (Arc<JsonRpcClient>, mpsc::Receiver<RpcInbound>, TestPeer) {
+pub(crate) fn duplex_rpc(buf: usize) -> (Arc<JsonRpcClient>, BoundedRx<RpcInbound>, TestPeer) {
     let (ch, raw_rx, peer) = duplex_ndjson_raw(buf);
     let (rpc, inbound) = JsonRpcClient::new(ch, raw_rx);
     (Arc::new(rpc), inbound, peer)

@@ -169,3 +169,186 @@ while IFS= read -r _; do :; done
     .expect("OS 线程 Drop 后子进程 PID 必须已终止");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dropping_claude_session_with_frozen_runtime_and_pinned_channel_kills_process_group() {
+    let dir = std::env::temp_dir().join(format!("mesh-claude-frozen-drop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let bin = dir.join("fake-claude");
+    let grand_file = dir.join("grand.pid");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--warmup" ]; then exit 0; fi
+exec 3<&0
+IFS= read -r line
+id=${{line#*\"request_id\":\"}}
+id=${{id%%\"*}}
+/bin/cat <&3 >/dev/null &
+echo $! > "{}"
+printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+while IFS= read -r _; do :; done
+"#,
+        grand_file.display()
+    );
+    std::fs::write(&bin, script).expect("write script");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(
+        std::process::Command::new(&bin)
+            .arg("--warmup")
+            .status()
+            .expect("warmup")
+            .success()
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build rt");
+    let (session, pid, grand_pid, pinned_ch) = rt.block_on(async {
+        let spec = SessionLaunchSpec {
+            cwd: dir.clone(),
+            model: "sonnet".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: PermissionMode::Auto,
+            external_id: None,
+            mcp_servers: Vec::new(),
+            auto_compact: None,
+            system_prompt: None,
+        };
+        let (session, _rx) = ClaudeSession::open(
+            bin,
+            spec,
+            Arc::new(ClaudeQuotaCache::default()),
+            Arc::new(ClaudeInitCache::default()),
+        )
+        .expect("open session");
+        session.warm_up().await.expect("warm up");
+        let pid = session.process_status().await.pid.expect("child pid");
+        let grand_pid: u32 = std::fs::read_to_string(&grand_file)
+            .expect("read grand pid")
+            .trim()
+            .parse()
+            .expect("parse grand pid");
+        // 额外持有 Arc<NdjsonChannel> 阻止 NdjsonChannel::drop 触发；
+        // 且退出 block_on 后 runtime 完全冻结，pump_claude 无法运行，仅 ClaudeSession::drop 可杀进程组。
+        let pinned = session.state.channel.get().await.expect("pinned channel");
+        (session, pid, grand_pid, pinned)
+    });
+
+    drop(session);
+
+    let check_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("check rt");
+    check_rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let root_alive = mesh_execution::process_identity(pid).await.is_some();
+                    let grand_alive = mesh_execution::process_identity(grand_pid).await.is_some();
+                    if !root_alive && !grand_alive {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("frozen runtime 下 Drop 必须同步终止根进程与同组孙进程");
+    // 已回收通道再次调 abort_and_kill_sync 必须安全无副作用。
+    rt.block_on(async {
+        pinned_ch.shutdown().await;
+        pinned_ch.abort_and_kill_sync();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stop_clears_active_channel_so_drop_cannot_signal_stale_channel() {
+    let (state, _rx) = crate::claude::conn::ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, _peer) = crate::test_support::duplex_ndjson(256);
+    state.channel.set(Arc::clone(&ch)).await;
+    *state
+        .active_channel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&ch));
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    session.stop().await.expect("stop");
+    assert!(
+        state.abort_channel_sync().is_none(),
+        "stop() 后必须清空 active_channel"
+    );
+    assert!(state.channel.abort_and_kill_sync(false).is_none());
+}
+
+#[tokio::test]
+async fn dropping_claude_session_on_live_runtime_runs_terminate_with_turn_sigterm_first() {
+    let dir = std::env::temp_dir().join(format!("mesh-claude-live-drop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let bin = dir.join("fake-claude");
+    let term_flag = dir.join("got_term");
+    let hold_fifo = dir.join("hold.fifo");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--warmup" ]; then exit 0; fi
+trap 'echo GOT_TERM > "{}"; exit 0' TERM
+IFS= read -r line
+id=${{line#*\"request_id\":\"}}
+id=${{id%%\"*}}
+printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+mkfifo "{}" 2>/dev/null || true
+exec 4<>"{}"
+read -r _ <&4
+"#,
+        term_flag.display(),
+        hold_fifo.display(),
+        hold_fifo.display(),
+    );
+    std::fs::write(&bin, script).expect("write script");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(
+        std::process::Command::new(&bin)
+            .arg("--warmup")
+            .status()
+            .expect("warmup")
+            .success()
+    );
+
+    let spec = SessionLaunchSpec {
+        cwd: dir.clone(),
+        model: "sonnet".into(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+        permission: PermissionMode::Auto,
+        external_id: None,
+        mcp_servers: Vec::new(),
+        auto_compact: None,
+        system_prompt: None,
+    };
+    let (session, mut rx) = ClaudeSession::open(
+        bin,
+        spec,
+        Arc::new(ClaudeQuotaCache::default()),
+        Arc::new(ClaudeInitCache::default()),
+    )
+    .expect("open session");
+    session.warm_up().await.expect("warm up");
+    drop(session);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("drop 后后台清理必须在有界时间内完成");
+    assert!(
+        term_flag.is_file(),
+        "有 Tokio runtime 时 Drop 必须保留槽位交由 terminate_with_turn 先发 SIGTERM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

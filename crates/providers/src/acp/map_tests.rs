@@ -374,18 +374,34 @@ fn preserves_both_stdout_and_stderr_and_extracts_builtin_mcp_permission_tool_nam
                 && output_summary.contains("panicked at src/lib.rs:9")
     ));
 
-    // 2) parse_permission_request 仅在非执行/读取或泛型 kind 且精确匹配标题（无尾随参数）时提取内置安全工具名。
+    // 2) parse_permission_request 仅在非执行/读取或泛型 kind 且显式带前缀精确匹配标题（无尾随参数）时返回规范前缀工具名。
     for (kind, title, expected) in [
-        ("read", "`mesh_team_list_models`", "mesh_team_list_models"),
+        (
+            "read",
+            "`mesh_team:mesh_team_list_models`",
+            "mcp__mesh_team__mesh_team_list_models",
+        ),
         (
             "other",
             "Call `mcp__mesh_team__mesh_team_spawn_child`",
-            "mesh_team_spawn_child",
+            "mcp__mesh_team__mesh_team_spawn_child",
         ),
-        ("read", "MCP: mesh_bg:mesh_bg_logs", "mesh_bg_logs"),
-        ("other", "Tool: `mesh_bg_stop`", "mesh_bg_stop"),
-        ("read", "mesh_bg/mesh_bg_list", "mesh_bg_list"),
-        ("other", "mesh_bg_timer", "mesh_bg_timer"),
+        (
+            "read",
+            "MCP: mesh_bg:mesh_bg_logs",
+            "mcp__mesh_bg__mesh_bg_logs",
+        ),
+        (
+            "other",
+            "Tool: `mesh_bg.mesh_bg_stop`",
+            "mcp__mesh_bg__mesh_bg_stop",
+        ),
+        ("read", "mesh_bg/mesh_bg_list", "mcp__mesh_bg__mesh_bg_list"),
+        (
+            "other",
+            "mcp_mesh_bg_mesh_bg_timer",
+            "mcp__mesh_bg__mesh_bg_timer",
+        ),
     ] {
         let parsed = parse_permission_request(&json!({
             "toolCall": { "kind": kind, "title": title },
@@ -435,7 +451,7 @@ fn resolves_acp_other_kind_into_specific_tool_names() {
         ),
         (
             "Run mcp_mesh_team_mesh_team_spawn_child",
-            "mesh_team_spawn_child",
+            "mcp__mesh_team__mesh_team_spawn_child",
         ),
         ("Run mcp_mesh_bg_mesh_bg_run", "mcp_mesh_bg_mesh_bg_run"),
         ("Run update_steps", "update_steps"),
@@ -516,5 +532,30 @@ fn resolves_acp_other_kind_into_specific_tool_names() {
     let upper_team = parse_permission_request(&json!({
         "toolCall": { "kind": "other", "name": "MCP__MESH_TEAM__MESH_TEAM_SPAWN_CHILD" }
     }));
-    assert_eq!(upper_team.tool_name, "mesh_team_spawn_child");
+    assert_eq!(
+        upper_team.tool_name,
+        "mcp__mesh_team__mesh_team_spawn_child"
+    );
+}
+
+#[test]
+fn build_prompt_blocks_caps_images_at_max_attachments() {
+    let mut input = TurnInput::text("imgs");
+    // 前置 2 张非法图片不得挤占 16 张合法图片名额。
+    input.images = (0..2)
+        .map(|_| mesh_protocol::ImageAttachment {
+            mime_type: "image/svg+xml".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            name: String::new(),
+        })
+        .chain((0..20).map(|_| mesh_protocol::ImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            name: String::new(),
+        }))
+        .collect();
+    let blocks = build_prompt_blocks(&input);
+    let arr = blocks.as_array().expect("blocks array");
+    let img_count = arr.iter().filter(|b| b["type"] == "image").count();
+    assert_eq!(img_count, crate::claude::MAX_IMAGE_ATTACHMENTS);
 }

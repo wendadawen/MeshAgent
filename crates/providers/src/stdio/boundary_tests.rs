@@ -293,3 +293,30 @@ fn reap_child_sync_reaps_short_lived_child_without_zombie() {
         assert!(stat.trim().is_empty(), "pid {pid} 不得滞留僵尸态: {stat:?}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_child_sync_delegates_to_live_runtime_and_reaps_without_zombie() {
+    let child =
+        mesh_execution::agent_command(std::path::Path::new("/bin/sh"), std::path::Path::new("."))
+            .args(["-c", "trap '' TERM; while :; do sleep 30; done"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+    let pid = child.id().expect("pid");
+    let started = std::time::Instant::now();
+    super::ndjson_io::reap_child_sync(child);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "runtime 存活时不应同步忙等 200ms"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mesh_execution::process_identity(pid).await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("异步 wait 必须完成子进程回收");
+}

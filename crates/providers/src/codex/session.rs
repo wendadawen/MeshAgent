@@ -29,6 +29,35 @@ use crate::traits::{
 
 const DEFAULT_CANCEL_GRACE_MS: u64 = 5_000;
 
+fn validate_codex_options(
+    effort: Option<&str>,
+    thinking: bool,
+    context_tier: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    if thinking {
+        return Err(ProviderError::InvalidInput(
+            "Codex 不支持显式 thinking 开关".into(),
+        ));
+    }
+    if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        return Err(ProviderError::InvalidInput(format!(
+            "Codex 不支持自定义 context_tier 参数值: {tier}"
+        )));
+    }
+    let cleaned_effort = trim_non_empty(effort);
+    if let Some(eff) = cleaned_effort.as_deref()
+        && !matches!(
+            eff.to_ascii_lowercase().as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        )
+    {
+        return Err(ProviderError::InvalidInput(format!(
+            "非法的 Codex effort 参数值: {eff}"
+        )));
+    }
+    Ok(cleaned_effort)
+}
+
 pub(crate) struct CodexSession {
     pub(super) state: Arc<CodexState>,
 }
@@ -39,6 +68,11 @@ impl CodexSession {
         spec: SessionLaunchSpec,
         quota_cache: Arc<CodexQuotaCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        let cleaned_effort = validate_codex_options(
+            spec.effort.as_deref(),
+            spec.thinking,
+            spec.context_tier.as_deref(),
+        )?;
         let (events, rx) = mpsc::unbounded_channel();
         let auto_compact_tokens =
             crate::auto_compact::parse_codex_launch_auto_compact(spec.auto_compact.as_deref());
@@ -52,7 +86,7 @@ impl CodexSession {
             events,
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
             model: Mutex::new(spec.model.trim().to_string()),
-            effort: Mutex::new(trim_non_empty(spec.effort.as_deref())),
+            effort: Mutex::new(cleaned_effort),
             fast: Mutex::new(spec.fast),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
@@ -69,7 +103,6 @@ impl CodexSession {
             stopped_tx,
             compacting: AtomicBool::new(false),
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
-            live_pid: std::sync::atomic::AtomicU32::new(0),
         });
 
         let warm = Arc::downgrade(&state);
@@ -258,27 +291,13 @@ impl DriverSession for CodexSession {
         model: &str,
         effort: Option<&str>,
         fast: bool,
-        _thinking: bool,
+        thinking: bool,
         context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
-        if let Some(tier) = context_tier.map(str::trim).filter(|s| !s.is_empty()) {
-            return Err(ProviderError::InvalidInput(format!(
-                "Codex 不支持自定义 context_tier 参数值: {tier}"
-            )));
-        }
-        let cleaned_effort = trim_non_empty(effort);
-        if let Some(eff) = cleaned_effort.as_deref()
-            && !matches!(
-                eff.to_ascii_lowercase().as_str(),
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-            )
-        {
-            return Err(ProviderError::InvalidInput(format!(
-                "非法的 Codex effort 参数值: {eff}"
-            )));
-        }
-        *self.state.model.lock().await = model.trim().to_string();
-        *self.state.effort.lock().await = cleaned_effort;
+        let cleaned_effort = validate_codex_options(effort, thinking, context_tier)?;
+        let trimmed_model = model.trim().to_string();
+        *self.state.model.lock().await = trimmed_model.clone();
+        *self.state.effort.lock().await = cleaned_effort.clone();
         let prev_fast = {
             let mut guard = self.state.fast.lock().await;
             let prev = *guard;
@@ -299,12 +318,32 @@ impl DriverSession for CodexSession {
                     )
                     .await
                 {
-                    tracing::warn!(
-                        "Codex thread/settings/update(serviceTier={service_tier}) 失败，将在下轮 turn/start 显式兜底: {}",
-                        redact_mcp_secrets(&err.to_string(), &self.state.mcp_servers)
-                    );
+                    let mut guard = self.state.fast.lock().await;
+                    if *guard == latest_fast {
+                        *guard = prev_fast;
+                    }
+                    return Err(ProviderError::Process(redact_mcp_secrets(
+                        &format!("Codex 更新 serviceTier={service_tier} 失败: {err}"),
+                        &self.state.mcp_servers,
+                    )));
                 }
             }
+        }
+        // 持久线程曾下发显式 model/effort 后切回 default/None 时，空闲即拆链防下轮沿用旧覆盖。
+        if !self.state.flags.is_active()
+            && let Some(live) = self.state.conn.get().await
+            && live
+                .needs_reset_for(&trimmed_model, cleaned_effort.as_deref())
+                .await
+        {
+            self.state
+                .conn
+                .detach_if_and_shutdown(
+                    |cur| Arc::ptr_eq(cur, &live),
+                    &self.state.events,
+                    &self.state.flags,
+                )
+                .await;
         }
         Ok(())
     }
@@ -355,10 +394,8 @@ impl Drop for CodexSession {
                 state.shutdown_for_drop().await;
             });
         } else {
-            let pid = self.state.live_pid.swap(0, Ordering::SeqCst);
-            if pid > 1 && pid <= i32::MAX as u32 {
-                mesh_execution::kill_process_group_now(pid);
-            }
+            // 仅对仍驻留在 ConnSlot 中且尚未回收的进程组强杀；stop()/detach_* 摘槽后绝不触碰旧 PID。
+            let _ = self.state.conn.abort_and_kill_sync(true);
         }
     }
 }
@@ -444,5 +481,103 @@ done
             .is_ok_and(|s| s.success());
         assert!(!alive, "drop 后 Codex 子进程 PID {pid} 必须已终止");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_detach_and_failed_install_leave_no_live_conn_for_drop_kill() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyProc {
+            killed: AtomicBool,
+        }
+        impl crate::session_kit::LiveProcess for SpyProc {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn pid(&self) -> Option<u32> {
+                Some(424242)
+            }
+            fn abort_and_kill_sync(&self) {
+                self.killed.store(true, Ordering::SeqCst);
+            }
+            async fn shutdown(&self) {}
+        }
+
+        let (events, _rx) = mpsc::unbounded_channel();
+        let flags = TurnFlags::default();
+        let slot: ConnSlot<SpyProc> = ConnSlot::default();
+        let p1 = Arc::new(SpyProc {
+            killed: AtomicBool::new(false),
+        });
+        slot.install_and_notify(Arc::clone(&p1), &flags, &events)
+            .await
+            .expect("install p1");
+        assert!(
+            slot.detach_if_and_shutdown(|c| Arc::ptr_eq(c, &p1), &events, &flags)
+                .await
+        );
+        assert!(slot.abort_and_kill_sync(false).is_none());
+        assert!(
+            !p1.killed.load(Ordering::SeqCst),
+            "摘槽后 Drop 不得误杀旧 PID"
+        );
+
+        let p2 = Arc::new(SpyProc {
+            killed: AtomicBool::new(false),
+        });
+        slot.install_and_notify(Arc::clone(&p2), &flags, &events)
+            .await
+            .expect("install p2");
+        let turn_gen = flags.try_begin_turn().expect("begin");
+        assert!(slot.bind_turn(&p2, &flags, turn_gen).await.is_some());
+        assert!(
+            slot.detach_for_turn_and_shutdown(&flags, turn_gen, &events)
+                .await
+        );
+        assert!(slot.abort_and_kill_sync(false).is_none());
+        assert!(
+            !p2.killed.load(Ordering::SeqCst),
+            "按轮摘槽后 Drop 不得误杀旧 PID"
+        );
+
+        let p3 = Arc::new(SpyProc {
+            killed: AtomicBool::new(false),
+        });
+        slot.install_and_notify(Arc::clone(&p3), &flags, &events)
+            .await
+            .expect("install p3");
+        slot.shutdown().await;
+        assert!(slot.abort_and_kill_sync(false).is_none());
+        assert!(
+            !p3.killed.load(Ordering::SeqCst),
+            "stop/shutdown 后 Drop 不得误杀"
+        );
+
+        flags.mark_stopped();
+        let p4 = Arc::new(SpyProc {
+            killed: AtomicBool::new(false),
+        });
+        assert!(
+            slot.install_and_notify(Arc::clone(&p4), &flags, &events)
+                .await
+                .is_err()
+        );
+        assert!(slot.abort_and_kill_sync(false).is_none());
+        assert!(
+            !p4.killed.load(Ordering::SeqCst),
+            "安装失败后 Drop 不得误杀"
+        );
+
+        // 在任未摘槽连接在同步兜底时必须被强杀一次且随后清空。
+        let flags2 = TurnFlags::default();
+        let p5 = Arc::new(SpyProc {
+            killed: AtomicBool::new(false),
+        });
+        slot.install_and_notify(Arc::clone(&p5), &flags2, &events)
+            .await
+            .expect("install p5");
+        assert!(slot.abort_and_kill_sync(false).is_some());
+        assert!(p5.killed.load(Ordering::SeqCst));
+        assert!(slot.abort_and_kill_sync(false).is_none());
     }
 }

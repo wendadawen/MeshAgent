@@ -511,3 +511,90 @@ fn thinking_seal_advances_text_output_preventing_result_dup_and_out_of_order_rol
         "乱序单块确认后已确认正文不得被误回滚"
     );
 }
+
+#[test]
+fn assistant_draft_replacement_never_rolls_back_text_across_thinking() {
+    let push_stream = |p: &mut ClaudeTurnParser, event: Value| {
+        p.push(&json!({"type": "stream_event", "event": event})).0
+    };
+    // 1) Text("草稿") -> Thinking("思考") -> assistant 替换正文为 "终稿"：
+    //    Text 已被 Thinking 压在栈下，绝不得发射跨通道 StreamRollback(Text)。
+    let mut parser = ClaudeTurnParser::new(None);
+    push_stream(
+        &mut parser,
+        json!({"type": "message_start", "message": {"id": "m-cross"}}),
+    );
+    push_stream(
+        &mut parser,
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "草稿"}}),
+    );
+    push_stream(
+        &mut parser,
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "thinking_delta", "thinking": "思考"}}),
+    );
+    let (ev, _) = parser.push(&json!({
+        "type": "assistant",
+        "message": {"id": "m-cross", "content": [{"type": "text", "index": 0, "text": "终稿"}]}
+    }));
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, DriverEvent::StreamRollback { .. })),
+        "跨 thinking 时不得发射 StreamRollback(Text): {ev:?}"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, DriverEvent::TextDelta { text } if text == "终稿")),
+        "应原地封口并下发新正文: {ev:?}"
+    );
+
+    // 2) Text("草稿") 独占栈顶时仍应正常回滚后再发射 "终稿"。
+    parser.reset_turn();
+    push_stream(
+        &mut parser,
+        json!({"type": "message_start", "message": {"id": "m-top"}}),
+    );
+    push_stream(
+        &mut parser,
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "草稿"}}),
+    );
+    let (ev2, _) = parser.push(&json!({
+        "type": "assistant",
+        "message": {"id": "m-top", "content": [{"type": "text", "index": 0, "text": "终稿"}]}
+    }));
+    assert!(matches!(
+        ev2.as_slice(),
+        [
+            DriverEvent::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 2
+            },
+            DriverEvent::TextDelta { text }
+        ] if text == "终稿"
+    ));
+}
+
+#[test]
+fn pending_tool_blocks_and_started_tools_enforce_512_cap() {
+    use crate::claude::stream::MAX_TRACKED_ITEMS;
+    let mut parser = ClaudeTurnParser::new(None);
+    for idx in 0..(MAX_TRACKED_ITEMS + 20) {
+        parser.push(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": { "type": "tool_use", "id": format!("t-{idx}"), "name": "Read" }
+            }
+        }));
+    }
+    assert_eq!(parser.pending_tool_blocks.len(), MAX_TRACKED_ITEMS);
+    let mut emitted = 0usize;
+    for idx in 0..(MAX_TRACKED_ITEMS + 20) {
+        let evs = parser.push(&json!({
+            "type": "assistant",
+            "message": { "id": "m-cap", "content": [{ "type": "tool_use", "id": format!("s-{idx}"), "name": "Read" }] }
+        })).0;
+        emitted += evs.len();
+    }
+    assert_eq!(emitted, MAX_TRACKED_ITEMS);
+}

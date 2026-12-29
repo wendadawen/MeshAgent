@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use crate::acp::conn::{AcpState, PendingApproval};
 use crate::acp::elicitation::{
@@ -17,6 +16,7 @@ use crate::acp::question_flow::{
 };
 use crate::session_kit::{ConnClosed, on_conn_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::ndjson::BoundedRx;
 use crate::traits::DriverEvent;
 
 async fn owns_active_prompt(state: &AcpState, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
@@ -32,7 +32,7 @@ async fn owns_active_prompt(state: &AcpState, rpc: &Arc<JsonRpcClient>, params: 
 pub(super) async fn pump_inbound(
     state: Arc<AcpState>,
     rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::Receiver<RpcInbound>,
+    mut rx: BoundedRx<RpcInbound>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -97,9 +97,6 @@ pub(super) async fn pump_inbound(
                     |_, _, _| std::future::ready(()),
                 )
                 .await;
-                if owned {
-                    state.live_pid.store(0, Ordering::SeqCst);
-                }
                 // 仅排空并取消仍归属退出连接 `rpc` 的审批与提问，防止误撤新连接请求。
                 state.cancel_pending_approvals(Some(&rpc)).await;
                 cancel_pending_questions(&state, Some(&rpc)).await;

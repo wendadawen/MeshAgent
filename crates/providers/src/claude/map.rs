@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::claude::result_class::{ResultClassification, classify_result};
 use crate::claude::stream::{
-    ActiveStream, CompactTracker, ContextTracker, is_abandoned_stop, message_id,
+    ActiveStream, CompactTracker, ContextTracker, PendingToolBlocks, is_abandoned_stop, message_id,
 };
 use crate::claude::text_output::TextOutput;
 pub(crate) use crate::claude::usage::summarize_input;
@@ -19,15 +19,6 @@ use crate::traits::DriverEvent;
 /// 单轮结束摘要：`(ok, error, usage)`。
 pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
 
-/// 单个流式 `input_json_delta` 缓冲上限（128 KiB），防异常流撑爆内存。
-const MAX_PENDING_TOOL_JSON_BYTES: usize = 128 * 1024;
-
-struct PendingToolBlock {
-    block: Value,
-    partial_json: String,
-    overflowed: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
@@ -35,7 +26,7 @@ pub(crate) struct ClaudeTurnParser {
     tools: ClaudeToolTracker,
     consumed_results: HashSet<String>,
     /// 流式 `content_block_start` 的空入参 `tool_use` 块，等待 `input_json_delta` 拼完后发射。
-    pending_tool_blocks: std::collections::HashMap<usize, PendingToolBlock>,
+    pending_tool_blocks: PendingToolBlocks,
     /// 流式异常收口（无 `message_delta` 且未确认）的在途草稿，遇 `api_retry` 或下一次 `message_start` 时回滚。
     unconfirmed_draft: Option<ActiveStream>,
     active_block_index: Option<usize>,
@@ -243,14 +234,7 @@ impl ClaudeTurnParser {
                     return self.emit_tool_started(block);
                 }
                 let key = block_idx.or(self.active_block_index).unwrap_or(0);
-                self.pending_tool_blocks.insert(
-                    key,
-                    PendingToolBlock {
-                        block: block.clone(),
-                        partial_json: String::new(),
-                        overflowed: false,
-                    },
-                );
+                self.pending_tool_blocks.insert(key, block);
                 Vec::new()
             }
             "content_block_stop" => {
@@ -348,18 +332,8 @@ impl ClaudeTurnParser {
                 })
                 .unwrap_or_default(),
             "input_json_delta" => {
-                if let Some(part) = str_field(delta, "partial_json").filter(|s| !s.is_empty())
-                    && let Some(pending) = self.pending_tool_blocks.get_mut(&block_idx)
-                    && !pending.overflowed
-                {
-                    if pending.partial_json.len().saturating_add(part.len())
-                        <= MAX_PENDING_TOOL_JSON_BYTES
-                    {
-                        pending.partial_json.push_str(part);
-                    } else {
-                        pending.overflowed = true;
-                        pending.partial_json.clear();
-                    }
+                if let Some(part) = str_field(delta, "partial_json").filter(|s| !s.is_empty()) {
+                    self.pending_tool_blocks.push_delta(block_idx, part);
                 }
                 Vec::new()
             }
@@ -400,6 +374,15 @@ impl ClaudeTurnParser {
         };
         if current {
             let diff = self.output.diff_content_blocks(msg_id, content);
+            // 须在 `step.confirm(...)` 清出 `write_stack` 前核对栈顶：仅 `Text` 独占栈顶时才可回滚。
+            let can_rollback_text = self
+                .active_stream
+                .as_ref()
+                .filter(|s| !s.synthetic)
+                .or(self.unconfirmed_draft.as_ref())
+                .is_some_and(|step| {
+                    step.can_rollback_chars(StreamChannel::Text, diff.rollback_chars)
+                });
             let sealed_text_chars = self
                 .active_stream
                 .as_mut()
@@ -420,7 +403,7 @@ impl ClaudeTurnParser {
                 self.unconfirmed_draft = None;
             }
             if let Some(text) = diff.delta {
-                if diff.rollback_chars > 0 {
+                if can_rollback_text {
                     out.push(DriverEvent::StreamRollback {
                         channel: StreamChannel::Text,
                         chars: diff.rollback_chars,
@@ -433,8 +416,7 @@ impl ClaudeTurnParser {
         for block in content {
             if str_field(block, "type") == Some("tool_use") {
                 if let Some(id) = block.get("id").filter(|v| !v.is_null()) {
-                    self.pending_tool_blocks
-                        .retain(|_, p| p.block.get("id") != Some(id));
+                    self.pending_tool_blocks.retain_not_id(id);
                 }
                 out.extend(self.emit_tool_started(block));
             }
@@ -525,27 +507,15 @@ impl ClaudeTurnParser {
     }
 
     fn flush_pending_tool_block(&mut self, idx: usize) -> Vec<DriverEvent> {
-        let Some(mut pending) = self.pending_tool_blocks.remove(&idx) else {
+        let Some(block) = self.pending_tool_blocks.take_block(idx) else {
             return Vec::new();
         };
-        if !pending.overflowed
-            && !pending.partial_json.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<Value>(&pending.partial_json)
-            && let Some(obj) = pending.block.as_object_mut()
-        {
-            obj.insert("input".to_owned(), parsed);
-        }
-        self.emit_tool_started(&pending.block)
+        self.emit_tool_started(&block)
     }
 
     fn flush_all_pending_tool_blocks(&mut self) -> Vec<DriverEvent> {
-        if self.pending_tool_blocks.is_empty() {
-            return Vec::new();
-        }
-        let mut keys: Vec<usize> = self.pending_tool_blocks.keys().copied().collect();
-        keys.sort_unstable();
         let mut out = Vec::new();
-        for key in keys {
+        for key in self.pending_tool_blocks.sorted_keys() {
             out.extend(self.flush_pending_tool_block(key));
         }
         out

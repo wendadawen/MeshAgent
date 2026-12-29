@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use mesh_protocol::{ModelInfo, QuotaBucket};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::claude::control::build_control_request;
@@ -18,7 +17,7 @@ use crate::claude::dynamic::{
 };
 use crate::claude::usage::parse_get_usage_response;
 use crate::json_util::str_field;
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::stdio::ndjson::{BoundedRx, NdjsonChannel};
 use crate::traits::ProviderError;
 
 const INIT_STEP_CAP: Duration = Duration::from_secs(8);
@@ -134,7 +133,7 @@ pub(super) fn build_probe_env() -> Vec<(String, String)> {
 
 async fn send_probe_request(
     channel: &NdjsonChannel,
-    rx: &mut mpsc::Receiver<Value>,
+    rx: &mut BoundedRx<Value>,
     request: Value,
     deadline: tokio::time::Instant,
 ) -> Result<Value, ProviderError> {

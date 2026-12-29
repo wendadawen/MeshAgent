@@ -9,6 +9,125 @@ use crate::claude::text_output::TextOutput;
 use crate::claude::usage::extract_model;
 use crate::traits::DriverEvent;
 
+/// 单个流式 `input_json_delta` 缓冲上限（128 KiB），防异常流撑爆内存。
+const MAX_PENDING_TOOL_JSON_BYTES: usize = 128 * 1024;
+/// 单轮未完成工具块上限与总字节预算（对齐 Codex `MAX_TRACKED_ITEMS = 512`）。
+pub(super) const MAX_TRACKED_ITEMS: usize = 512;
+const MAX_PENDING_TOOL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+struct PendingToolBlock {
+    block: Value,
+    partial_json: String,
+    block_bytes: usize,
+    overflowed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PendingToolBlocks {
+    items: std::collections::HashMap<usize, PendingToolBlock>,
+    total_bytes: usize,
+}
+
+impl PendingToolBlocks {
+    pub(super) fn clear(&mut self) {
+        self.items.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(super) fn insert(&mut self, key: usize, block: &Value) {
+        let block_bytes = crate::json_util::estimate_json_bytes(block);
+        let prev_bytes = self
+            .items
+            .get(&key)
+            .map_or(0, |p| p.block_bytes.saturating_add(p.partial_json.len()));
+        let next_total = self
+            .total_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(block_bytes);
+        let next_count = if self.items.contains_key(&key) {
+            self.items.len()
+        } else {
+            self.items.len() + 1
+        };
+        if next_count > MAX_TRACKED_ITEMS || next_total > MAX_PENDING_TOOL_TOTAL_BYTES {
+            return;
+        }
+        self.total_bytes = next_total;
+        self.items.insert(
+            key,
+            PendingToolBlock {
+                block: block.clone(),
+                partial_json: String::new(),
+                block_bytes,
+                overflowed: false,
+            },
+        );
+    }
+
+    pub(super) fn push_delta(&mut self, key: usize, part: &str) {
+        let Some(pending) = self.items.get_mut(&key).filter(|p| !p.overflowed) else {
+            return;
+        };
+        if pending.partial_json.len().saturating_add(part.len()) <= MAX_PENDING_TOOL_JSON_BYTES
+            && self.total_bytes.saturating_add(part.len()) <= MAX_PENDING_TOOL_TOTAL_BYTES
+        {
+            pending.partial_json.push_str(part);
+            self.total_bytes = self.total_bytes.saturating_add(part.len());
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(pending.partial_json.len());
+            pending.overflowed = true;
+            pending.partial_json.clear();
+        }
+    }
+
+    pub(super) fn retain_not_id(&mut self, id: &Value) {
+        let mut dropped = 0usize;
+        self.items.retain(|_, p| {
+            if p.block.get("id") == Some(id) {
+                dropped = dropped
+                    .saturating_add(p.block_bytes)
+                    .saturating_add(p.partial_json.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(dropped);
+    }
+
+    pub(super) fn take_block(&mut self, key: usize) -> Option<Value> {
+        let mut pending = self.items.remove(&key)?;
+        let used = pending
+            .block_bytes
+            .saturating_add(pending.partial_json.len());
+        self.total_bytes = self.total_bytes.saturating_sub(used);
+        if !pending.overflowed
+            && !pending.partial_json.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Value>(&pending.partial_json)
+            && let Some(obj) = pending.block.as_object_mut()
+        {
+            obj.insert("input".to_owned(), parsed);
+        }
+        Some(pending.block)
+    }
+
+    pub(super) fn sorted_keys(&self) -> Vec<usize> {
+        let mut keys: Vec<usize> = self.items.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 pub(super) fn message_id(message: &Value) -> Option<&str> {
     message
         .get("id")
@@ -293,6 +412,29 @@ impl ActiveStream {
         self.text.confirm_all();
         self.thinking.confirm_all();
         self.write_stack.clear();
+    }
+
+    /// 判断 `channel` 的全部未落定草稿是否严格位于写入栈顶（未被其他通道压在下方）。
+    fn is_exclusively_at_top(&self, channel: StreamChannel) -> bool {
+        self.write_stack
+            .last()
+            .is_some_and(|(ch, _)| *ch == channel)
+            && self
+                .write_stack
+                .iter()
+                .filter(|(ch, _)| *ch == channel)
+                .count()
+                == 1
+    }
+
+    /// 仅当 `channel` 独占 `write_stack` 栈顶且字符数足以覆盖时，才允许向前端发射回滚事件。
+    pub(super) fn can_rollback_chars(&self, channel: StreamChannel, chars: usize) -> bool {
+        chars > 0
+            && self.is_exclusively_at_top(channel)
+            && self
+                .write_stack
+                .last()
+                .is_some_and(|&(_, top)| top >= chars)
     }
 
     pub(super) fn rollback_events(&self) -> Vec<DriverEvent> {

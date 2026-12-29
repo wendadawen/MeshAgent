@@ -130,49 +130,6 @@ pub(crate) fn cache_file_path(data_dir: &Path) -> PathBuf {
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
-#[cfg(unix)]
-fn unix_safe_read_flags() -> i32 {
-    let mut flags = 0;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        flags |= 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x"
-        )
-    ))]
-    {
-        flags |= 0o400_000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        flags |= 0o100_000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-    }
-    flags
-}
-
 /// 以非阻塞且不跟随软链的方式安全读取普通缓存文件，防止软链 FIFO 挂死启动流程。
 fn read_regular_cache_file(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -185,10 +142,7 @@ fn read_regular_cache_file(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flags = unix_safe_read_flags();
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
+        opts.custom_flags(mesh_execution::safe_read_open_flags());
     }
     let mut file = opts.open(path).ok()?;
     let opened_meta = file.metadata().ok()?;

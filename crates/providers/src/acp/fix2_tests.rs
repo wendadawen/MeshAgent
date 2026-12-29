@@ -41,11 +41,11 @@ fn v50_099_blocks_nested_case_variant_shell_keys_diff_content_and_mismatched_tit
         );
     }
 
-    // 正常精确匹配的内置只读工具仍可放行。
+    // 正常精确匹配（且带显式服务器前缀）的内置只读工具返回规范前缀名，保持服务端免审链路闭环。
     let ok = parse_permission_request(&json!({
-        "toolCall": { "kind": "read", "name": "mesh_bg_list", "title": "mesh_bg_list", "rawInput": {} }
+        "toolCall": { "kind": "read", "name": "mcp_mesh_bg_mesh_bg_list", "title": "mcp_mesh_bg_mesh_bg_list", "rawInput": {} }
     }));
-    assert_eq!(ok.tool_name, "mesh_bg_list");
+    assert_eq!(ok.tool_name, "mcp__mesh_bg__mesh_bg_list");
 }
 
 #[test]
@@ -427,4 +427,116 @@ async fn v50_805_steer_end_turn_does_not_overwrite_main_refusal() {
             ..
         } if err.detail.contains("refusal")
     ));
+}
+
+#[tokio::test]
+async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_on_missing() {
+    for msg in [
+        "HTTP 429 rate limit exceeded",
+        "401 unauthorized",
+        "403 forbidden",
+        "500 internal server error",
+        "503 service unavailable",
+    ] {
+        let (rpc, _in, mut peer) = duplex_rpc(2048);
+        let srv = tokio::spawn(async move {
+            let req = peer.recv().await;
+            assert_eq!(req["method"], "session/load");
+            peer.send(&json!({ "id": req["id"], "error": { "code": -32000, "message": msg } }))
+                .await;
+        });
+        let err = open_or_load_session(
+            &rpc,
+            OpenSessionReq {
+                saved_id: Some("sid-keep".into()),
+                cwd: "/tmp",
+                mcp_json: &json!([]),
+                mcp_servers: &[],
+                prompt_mode: None,
+                system_prompt: None,
+                can_resume: false,
+                extra_meta: None,
+            },
+        )
+        .await
+        .expect_err("瞬态/鉴权错误不得回退新建会话");
+        assert!(err.to_string().contains(msg), "got: {err}");
+        srv.await.expect("srv");
+        rpc.shutdown().await;
+    }
+
+    // 明确会话缺失时才允许回退 session/new。
+    let (rpc, _in, mut peer) = duplex_rpc(2048);
+    let srv = tokio::spawn(async move {
+        let req1 = peer.recv().await;
+        assert_eq!(req1["method"], "session/load");
+        peer.send(
+            &json!({ "id": req1["id"], "error": { "code": -32002, "message": "Session not found" } }),
+        )
+        .await;
+        let req2 = peer.recv().await;
+        assert_eq!(req2["method"], "session/new");
+        peer.send(&json!({ "id": req2["id"], "result": { "sessionId": "sid-fresh" } }))
+            .await;
+    });
+    let (sid, _, reset) = open_or_load_session(
+        &rpc,
+        OpenSessionReq {
+            saved_id: Some("sid-gone".into()),
+            cwd: "/tmp",
+            mcp_json: &json!([]),
+            mcp_servers: &[],
+            prompt_mode: None,
+            system_prompt: None,
+            can_resume: false,
+            extra_meta: None,
+        },
+    )
+    .await
+    .expect("会话缺失应回退新建");
+    assert_eq!(sid, "sid-fresh");
+    assert!(reset.is_some());
+    srv.await.expect("srv");
+    rpc.shutdown().await;
+}
+
+#[tokio::test]
+async fn parameterized_effort_and_unsupported_acp_model_flags_fail_explicitly() {
+    let (rpc, _in, mut peer) = duplex_rpc(4096);
+    let live = LiveConn::for_test(Arc::clone(&rpc), "s-no-effort".into());
+    let srv = tokio::spawn(async move {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "session/set_config_option");
+        peer.send(&json!({
+            "id": req["id"],
+            "result": {
+                "configOptions": [{ "id": "model", "currentValue": "m1", "options": [{ "value": "m1" }] }]
+            }
+        }))
+        .await;
+    });
+    let err = parameters::apply(&live, "model", "m1", Some("high"))
+        .await
+        .expect_err("显式 effort 但无 thought_level 选项必须返回 InvalidInput");
+    assert!(matches!(err, crate::traits::ProviderError::InvalidInput(_)));
+    srv.await.expect("srv");
+    rpc.shutdown().await;
+
+    let (state, _rx) = AcpState::for_test(
+        Arc::new(crate::acp::conn::StubAdapter),
+        PermissionMode::Auto,
+        None,
+    );
+    let session = crate::acp::session::AcpSession::from_state_for_test(state);
+    for (fast, thinking, tier) in [
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some("1m")),
+    ] {
+        let err = session
+            .set_model("default", None, fast, thinking, tier)
+            .await
+            .expect_err("不支持的选项必须显式拒绝");
+        assert!(matches!(err, crate::traits::ProviderError::InvalidInput(_)));
+    }
 }

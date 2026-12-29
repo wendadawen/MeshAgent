@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::claude::conn::{ClaudeState, ControlWaiter, PendingApproval, PendingQuestion};
@@ -19,7 +19,7 @@ use crate::json_util::str_field;
 use crate::process::PrivateTempFile;
 use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{ConnClosed, on_conn_closed};
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::stdio::ndjson::{BoundedRx, NdjsonChannel};
 use crate::traits::{DriverEvent, ProviderError};
 
 #[cfg(not(test))]
@@ -225,7 +225,7 @@ impl ClaudeState {
 pub(super) async fn pump_claude(
     state: Arc<ClaudeState>,
     channel: Arc<NdjsonChannel>,
-    mut rx: mpsc::Receiver<Value>,
+    mut rx: BoundedRx<Value>,
     mut activate_rx: oneshot::Receiver<()>,
     handshake_error: Arc<HandshakeErrorSlot>,
     _mcp_file: Option<PrivateTempFile>,
@@ -423,6 +423,14 @@ async fn handle_control_request(
         reject_control_request(channel, msg, true).await;
         return;
     };
+    struct IdGuard<'a>(&'a ClaudeState, &'a Arc<NdjsonChannel>, Option<String>);
+    impl Drop for IdGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(id) = self.2.take() {
+                self.0.release_control_id(self.1, &id);
+            }
+        }
+    }
     let owner_ptr = Arc::as_ptr(channel) as usize;
     let raw_req_id = parse_can_use_tool_raw(msg).map(|(id, _, _)| id);
     if let Some(ref req_id) = raw_req_id
@@ -435,8 +443,8 @@ async fn handle_control_request(
         // 重复的在途 request_id 直接忽略，避免生成多张审批/提问卡或重复写回响应（V50-738）。
         return;
     }
+    let mut id_guard = IdGuard(state, channel, raw_req_id);
     if let Some(parsed_q) = parse_control_question(msg) {
-        let req_id_copy = parsed_q.request_id.clone();
         let pending = PendingQuestion {
             channel: Arc::clone(channel),
             request_id: parsed_q.request_id,
@@ -451,10 +459,10 @@ async fn handle_control_request(
             )
             .await
         else {
-            state.release_control_id(channel, &req_id_copy);
             reject_control_request(channel, msg, true).await;
             return;
         };
+        id_guard.2 = None;
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
             items: parsed_q.parsed.items,
@@ -462,7 +470,8 @@ async fn handle_control_request(
         });
         return;
     }
-    // 命中提问工具但载荷无法解析时直接回退拒绝，绝不允许落入普通审批或 Auto 自动放行。
+    // 命中提问工具但载荷无法解析时直接回退拒绝，绝不允许落入普通审批或 Auto 自动放行；
+    // 返回后由 `id_guard` 立即释放 `request_id`，避免同轮复用/重试被静默吞掉。
     if let Some((request_id, tool_name, input)) = parse_can_use_tool_raw(msg)
         && is_question_tool(tool_name)
     {
@@ -471,15 +480,11 @@ async fn handle_control_request(
         return;
     }
     let Some(parsed) = parse_control_approval(msg) else {
-        if let Some(ref req_id) = raw_req_id {
-            state.release_control_id(channel, req_id);
-        }
         reject_control_request(channel, msg, true).await;
         return;
     };
     if *state.permission.lock().await == PermissionMode::Auto {
         if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
-            state.release_control_id(channel, &parsed.request_id);
             reject_control_request(channel, msg, true).await;
             return;
         }
@@ -492,7 +497,6 @@ async fn handle_control_request(
         let _ = channel.send(&reply).await;
         return;
     }
-    let req_id_copy = parsed.request_id.clone();
     let pending = PendingApproval {
         channel: Arc::clone(channel),
         request_id: parsed.request_id,
@@ -506,10 +510,10 @@ async fn handle_control_request(
         )
         .await
     else {
-        state.release_control_id(channel, &req_id_copy);
         reject_control_request(channel, msg, true).await;
         return;
     };
+    id_guard.2 = None;
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,
         tool_name: parsed.tool_name,

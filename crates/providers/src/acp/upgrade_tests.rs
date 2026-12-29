@@ -123,26 +123,32 @@ async fn thought_level_and_eager_mcp_servers_work_with_version_gates() {
         .expect("apply thought_level");
     server_task.await.expect("server ok");
 
-    // 旧版无 thought_level 选项时平滑跳过不报错
+    // 无 thought_level 选项时：显式传入 effort 必须报 InvalidInput，未指定 effort 则平滑通过。
     let (rpc2, _in2, mut peer2) = duplex_rpc(4096);
     let live2 = LiveConn::for_test(rpc2, "sid-1".into());
     let old_task = tokio::spawn(async move {
-        let req1 = peer2.recv().await;
-        peer2
-            .send(&json!({
-                "jsonrpc": "2.0",
-                "id": req1["id"],
-                "result": {
-                    "configOptions": [
-                        { "id": "model", "currentValue": "legacy-model", "options": [{ "value": "legacy-model" }] }
-                    ]
-                }
-            }))
-            .await;
+        for _ in 0..2 {
+            let req = peer2.recv().await;
+            peer2
+                .send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "configOptions": [
+                            { "id": "model", "currentValue": "legacy-model", "options": [{ "value": "legacy-model" }] }
+                        ]
+                    }
+                }))
+                .await;
+        }
     });
-    parameters::apply(&live2, "model", "legacy-model", Some("high"))
+    assert!(matches!(
+        parameters::apply(&live2, "model", "legacy-model", Some("high")).await,
+        Err(ProviderError::InvalidInput(_))
+    ));
+    parameters::apply(&live2, "model", "legacy-model", None)
         .await
-        .expect("legacy without thought_level should succeed");
+        .expect("未显式传 effort 且无 thought_level 时应平滑通过");
     old_task.await.expect("old server ok");
 }
 

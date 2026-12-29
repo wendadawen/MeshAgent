@@ -17,6 +17,8 @@ pub(crate) trait LiveProcess: Send + Sync {
         !self.is_closed()
     }
     fn pid(&self) -> Option<u32>;
+    /// 同步标记关闭并强杀仍未回收的底层进程组（仅用于 `Drop` 无 Tokio runtime 兜底）。
+    fn abort_and_kill_sync(&self) {}
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 
@@ -31,6 +33,10 @@ impl LiveProcess for NdjsonChannel {
 
     fn pid(&self) -> Option<u32> {
         NdjsonChannel::pid(self)
+    }
+
+    fn abort_and_kill_sync(&self) {
+        NdjsonChannel::abort_and_kill_sync(self);
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
@@ -138,6 +144,18 @@ impl<T: LiveProcess> ConnSlot<T> {
         if let Some(conn) = conn {
             conn.shutdown().await;
         }
+    }
+
+    /// 供 `Drop` 兜底路径同步摘槽并强杀仍未回收的进程组；
+    /// 槽位已由 `stop()` / `detach_*` / `on_conn_closed` 摘空时直接返回 `None`，绝不误杀已复用 PID。
+    pub(crate) fn abort_and_kill_sync(&self, blocking: bool) -> Option<Arc<T>> {
+        let conn = if blocking {
+            self.inner.blocking_lock().conn.take()
+        } else {
+            self.inner.try_lock().ok()?.conn.take()
+        }?;
+        conn.abort_and_kill_sync();
+        Some(conn)
     }
 
     /// 命中谓词时摘除并返回带代号的连接句柄（锁外由调用方回收），未命中返回 `None`。

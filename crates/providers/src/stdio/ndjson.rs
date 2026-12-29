@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, watch};
 use tracing::debug;
 
-pub(crate) use super::ndjson_io::read_stderr_snapshot;
+#[cfg(test)]
+pub(crate) use super::ndjson_io::test_bounded_channel;
+pub(crate) use super::ndjson_io::{BoundedRx, read_stderr_snapshot};
 use super::ndjson_io::{
-    LineRead, STDERR_DRAIN, append_stderr_bytes, collect_stderr, read_bounded_line,
-    reap_child_sync, sanitize_lone_surrogates,
+    LineRead, STDERR_DRAIN, append_stderr_bytes, bounded_channel, collect_stderr,
+    read_bounded_line, reap_child_sync, sanitize_lone_surrogates,
 };
 use crate::process::spawn_piped;
 use crate::traits::ProviderError;
@@ -26,8 +28,9 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const OVERSIZED_LINE_REASON: &str = "NDJSON 单行超过 16 MiB 上限，已主动断开通道";
 /// 单行缓冲回缩阈值，读过超大行（如图片）后释放闲置堆内存。
 const SHRINK_BUF_THRESHOLD: usize = 64 * 1024;
-/// 入站有界通道容量，对失控高噪音 CLI 施加背压避免 OOM。
+/// 入站有界通道容量与字节预算上限，对失控高噪音或大帧 CLI 施加双重背压避免 OOM。
 const INBOUND_CHANNEL_CAP: usize = 512;
+const INBOUND_BYTES_CAP: usize = 32 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 /// `BrokenPipe` 放行 stdout 排空后的有界看门狗时长（与 `HANDSHAKE_ERROR_WAIT` 对齐），防孙进程占住 stdout FD 僵死。
@@ -124,7 +127,7 @@ impl NdjsonChannel {
         args: &[String],
         cwd: &Path,
         extra_env: &[(String, String)],
-    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
+    ) -> Result<(Self, BoundedRx<Value>), ProviderError> {
         let mut child = spawn_piped(bin, args, cwd, extra_env)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -149,7 +152,7 @@ impl NdjsonChannel {
 
     /// 基于任意异步读写流构造通道（供单测使用内存双工流，无需拉起外部子进程）。
     #[cfg(test)]
-    pub(crate) fn from_streams<W, R>(writer: W, reader: R) -> (Self, mpsc::Receiver<Value>)
+    pub(crate) fn from_streams<W, R>(writer: W, reader: R) -> (Self, BoundedRx<Value>)
     where
         W: AsyncWrite + Send + Unpin + 'static,
         R: AsyncRead + Send + Unpin + 'static,
@@ -169,12 +172,12 @@ impl NdjsonChannel {
         stderr_pipe: Option<E>,
         child: Option<Child>,
         write_timeout: Duration,
-    ) -> (Self, mpsc::Receiver<Value>)
+    ) -> (Self, BoundedRx<Value>)
     where
         R: AsyncRead + Send + Unpin + 'static,
         E: AsyncRead + Send + Unpin + 'static,
     {
-        let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
+        let (tx, rx) = bounded_channel(INBOUND_CHANNEL_CAP, INBOUND_BYTES_CAP);
         let closed = Arc::new(AtomicBool::new(false));
         let writer_dead = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(Mutex::new(Vec::new()));
@@ -245,13 +248,22 @@ impl NdjsonChannel {
                 let sanitized = sanitize_lone_surrogates(trimmed);
                 match serde_json::from_str::<Value>(sanitized.as_ref()) {
                     Ok(value) => {
+                        let cost = crate::json_util::estimate_json_bytes(&value).max(1);
+                        let permit = tokio::select! {
+                            biased;
+                            _ = wait_closed(&mut shutdown_rx) => {
+                                cancelled = true;
+                                break;
+                            }
+                            perm = tx.acquire_permit(cost) => perm,
+                        };
                         let sent = tokio::select! {
                             biased;
                             _ = wait_closed(&mut shutdown_rx) => {
                                 cancelled = true;
                                 break;
                             }
-                            res = tx.send(value) => res,
+                            res = tx.send_with_permit(value, permit) => res,
                         };
                         if sent.is_err() {
                             break;
@@ -492,6 +504,18 @@ impl NdjsonChannel {
     pub(crate) fn abort_sync(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// 供 `Drop` 兜底路径同步关闭通道并在持 `child` 锁确认尚未 `wait()` 回收时强杀进程组，
+    /// 避免先置关闭导致 `pid()` 返回 `None` 及向已复用 PID 误发信号的 TOCTOU 竞态。
+    pub(crate) fn abort_and_kill_sync(&self) {
+        self.abort_sync();
+        if let Ok(guard) = self.child.try_lock()
+            && let Some(child) = guard.as_ref()
+            && let Some(pid) = child.id()
+        {
+            mesh_execution::kill_process_group_now(pid);
+        }
     }
 
     /// 幂等关闭连接：先广播停止信号并关闭 stdin 写端（允许优雅 EOF 退出），再回收子进程。

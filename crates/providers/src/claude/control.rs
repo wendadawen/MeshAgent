@@ -106,17 +106,32 @@ pub(crate) fn sanitize_image_attachment(
     if trimmed.is_empty() {
         return None;
     }
-    let (data_mime, payload) = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
-        let rest = &trimmed[5..];
+    let (has_data_prefix, data_mime, payload) = if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        let rest = trimmed.get(5..)?;
         let (header, body) = rest.split_once(',')?;
-        let inferred_mime = header
-            .split(';')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        (inferred_mime, body)
+        if header.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let mut segments = header.split(';');
+        let inferred_mime = segments.next().filter(|s| !s.is_empty());
+        let rest_segs: Vec<&str> = segments.collect();
+        let (last, extra) = rest_segs.split_last()?;
+        // 要求 `;base64` 位于末段、至多一个合法 `charset=` 参数，且拒绝空白/控制字符注入。
+        if !last.eq_ignore_ascii_case("base64")
+            || extra.len() > 1
+            || extra.iter().any(|s| {
+                !s.eq_ignore_ascii_case("charset=utf-8")
+                    && !s.eq_ignore_ascii_case("charset=us-ascii")
+            })
+        {
+            return None;
+        }
+        (true, inferred_mime, body)
     } else {
-        (None, trimmed)
+        (false, None, trimmed)
     };
     let clean: String = payload
         .chars()
@@ -125,15 +140,24 @@ pub(crate) fn sanitize_image_attachment(
     if !is_valid_base64(&clean) {
         return None;
     }
-    let mime = {
+    let normalized_data = match data_mime {
+        Some(raw) => Some(normalize_image_mime(raw)?),
+        None => None,
+    };
+    let explicit = {
         let m = mime_type.trim();
-        if !m.is_empty() {
-            normalize_image_mime(m)?
-        } else if let Some(inferred) = data_mime {
-            normalize_image_mime(inferred)?
+        if m.is_empty() {
+            None
         } else {
-            "image/png".to_owned()
+            Some(normalize_image_mime(m)?)
         }
+    };
+    let mime = match (explicit, normalized_data) {
+        (Some(e), Some(d)) if e != d => return None,
+        (Some(e), _) => e,
+        (None, Some(d)) => d,
+        (None, None) if !has_data_prefix => "image/png".to_owned(),
+        (None, None) => return None,
     };
     Some((mime, clean))
 }
@@ -423,6 +447,9 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
         return false;
     };
     let lowered = detail.to_lowercase();
+    if crate::json_util::is_transient_or_auth_error(&lowered) {
+        return false;
+    }
     let has_prefix = detail.starts_with(EXIT_REASON_PREFIX)
         || detail.starts_with(RESULT_ERROR_PREFIX)
         || detail.starts_with(CONTROL_ERROR_PREFIX);
@@ -447,127 +474,4 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
         || (lowered.contains("jsonl") && lowered.contains("parse"))
         || ((lowered.contains("session") || lowered.contains("conversation"))
             && lowered.contains("corrupt"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_approval_and_question_control_requests() {
-        let req = json!({
-            "type": "control_request",
-            "request_id": "req-42",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "Bash",
-                "input": { "command": "rm -rf /tmp/demo" },
-                "decision_reason": "destructive shell command"
-            }
-        });
-        let parsed = parse_control_approval(&req).expect("should parse approval");
-        assert_eq!(parsed.tool_name, "Bash");
-        let allow = build_permission_response(
-            &parsed.request_id,
-            ApprovalDecision::Allow,
-            &parsed.input,
-            false,
-        );
-        assert_eq!(allow["response"]["response"]["behavior"], "allow");
-
-        let q = json!({
-            "type": "control_request",
-            "request_id": "q-1",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "AskUserQuestion",
-                "input": {
-                    "questions": [{ "question": "选择方案？", "options": [{ "label": "A" }, { "label": "B" }] }]
-                }
-            }
-        });
-        let parsed_q = parse_control_question(&q).expect("should parse question");
-        assert_eq!(parsed_q.parsed.items.len(), 1);
-        assert_eq!(parsed_q.parsed.items[0].prompt, "选择方案？");
-        assert_eq!(parsed_q.parsed.items[0].options.len(), 2);
-
-        // 兼容顶层 `question` 字段；无法解析的提问工具绝不降级成普通工具审批。
-        let top_q = json!({
-            "type": "control_request",
-            "request_id": "q-2",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "AskUserQuestion",
-                "input": { "question": "确认继续？", "options": [{ "label": "继续" }] }
-            }
-        });
-        let parsed_top = parse_control_question(&top_q).expect("should parse top-level question");
-        assert_eq!(parsed_top.parsed.items[0].prompt, "确认继续？");
-        assert_eq!(parsed_top.parsed.items[0].options.len(), 1);
-
-        let broken_q = json!({
-            "type": "control_request",
-            "request_id": "q-3",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "AskQuestion",
-                "input": {}
-            }
-        });
-        assert!(parse_control_question(&broken_q).is_none());
-        assert!(parse_control_approval(&broken_q).is_none());
-    }
-
-    #[test]
-    fn claude_args_use_equals_form_and_reject_dash_prefixed_injection() {
-        let ok = build_claude_args_with_options(&ClaudeLaunchArgs {
-            resume_id: Some("sid-123"),
-            model: "opus[1m]",
-            effort: Some("high"),
-            mcp_config_path: Some("/tmp/mcp.json"),
-            auto_compact_tokens: Some("200000"),
-            system_prompt: Some("- markdown bullet rule"),
-            fast: false,
-            thinking: false,
-        })
-        .expect("合法参数应生成成功");
-        assert!(ok.iter().any(|a| a == "--resume=sid-123"));
-        assert!(ok.iter().any(|a| a == "--model=opus[1m]"));
-        assert!(ok.iter().any(|a| a == "--effort=high"));
-        assert!(ok.iter().any(|a| a == "--autocompact=200000"));
-        assert!(ok.iter().any(|a| a == "--mcp-config=/tmp/mcp.json"));
-        assert!(
-            ok.iter()
-                .any(|a| a == "--append-system-prompt=- markdown bullet rule")
-        );
-
-        for bad in [
-            ClaudeLaunchArgs {
-                model: "--dangerously-skip-permissions",
-                ..Default::default()
-            },
-            ClaudeLaunchArgs {
-                model: "sonnet --extra",
-                ..Default::default()
-            },
-            ClaudeLaunchArgs {
-                model: "sonnet",
-                effort: Some("-x"),
-                ..Default::default()
-            },
-            ClaudeLaunchArgs {
-                model: "sonnet",
-                resume_id: Some("--mcp-config=/evil.json"),
-                ..Default::default()
-            },
-            ClaudeLaunchArgs {
-                model: "sonnet",
-                auto_compact_tokens: Some("-100"),
-                ..Default::default()
-            },
-        ] {
-            let err = build_claude_args_with_options(&bad).expect_err("非法注入参数必须拒绝");
-            assert!(matches!(err, ProviderError::InvalidInput(_)));
-        }
-    }
 }

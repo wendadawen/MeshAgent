@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::codex::conn::{CodexState, PendingApproval, PendingQuestion};
@@ -15,6 +14,7 @@ use crate::codex::elicitation::{
 use crate::codex::map::{ParsedCodexApproval, parse_approval_request, parse_user_question};
 use crate::session_kit::{ConnClosed, PendingInsert, on_conn_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::ndjson::BoundedRx;
 use crate::traits::DriverEvent;
 
 /// 收到 `thread/closed` 通知时先在 `ready_gate` 下摘槽并原子捕获归属该 `rpc` 的轮号，再清 `external_id` / 收口轮次 / 关停旧连接。
@@ -50,7 +50,7 @@ pub(super) async fn handle_thread_closed(state: &CodexState, rpc: &Arc<JsonRpcCl
 pub(super) async fn pump_inbound(
     state: Arc<CodexState>,
     rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::Receiver<RpcInbound>,
+    mut rx: BoundedRx<RpcInbound>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -80,9 +80,6 @@ pub(super) async fn pump_inbound(
                     },
                 )
                 .await;
-                if owned {
-                    state.live_pid.store(0, std::sync::atomic::Ordering::SeqCst);
-                }
                 let pending = state.take_pending(Some(&rpc)).await;
                 CodexState::reply_cancelled(pending).await;
                 if !owned {

@@ -264,7 +264,6 @@ async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes
         stopped_tx,
         compacting: std::sync::atomic::AtomicBool::new(false),
         cancel_grace_ms: std::sync::atomic::AtomicU64::new(5000),
-        live_pid: std::sync::atomic::AtomicU32::new(0),
     });
     let invalid_payload = classify_codex_failure(
         &state,
@@ -298,4 +297,68 @@ async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_override() {
+    let base_spec = |thinking: bool, context_tier: Option<&str>, effort: Option<&str>| {
+        crate::traits::SessionLaunchSpec {
+            cwd: std::env::temp_dir(),
+            model: "default".into(),
+            effort: effort.map(str::to_owned),
+            fast: false,
+            thinking,
+            context_tier: context_tier.map(str::to_owned),
+            permission: PermissionMode::Auto,
+            external_id: None,
+            mcp_servers: Vec::new(),
+            auto_compact: None,
+            system_prompt: None,
+        }
+    };
+    for (t, tier, eff) in [
+        (true, None, None),
+        (false, Some("1m"), None),
+        (false, None, Some("ultra")),
+    ] {
+        let err = CodexSession::open(
+            std::path::PathBuf::from("/bin/true"),
+            base_spec(t, tier, eff),
+            Arc::new(CodexQuotaCache::default()),
+        )
+        .err()
+        .expect("CodexSession::open 必须拒绝非法参数");
+        assert!(matches!(err, ProviderError::InvalidInput(_)));
+    }
+
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("t-opt").await;
+    assert!(matches!(
+        session.set_model("default", None, false, true, None).await,
+        Err(ProviderError::InvalidInput(_))
+    ));
+
+    // thread/settings/update 遭远端拒绝时必须回滚 fast 并上抛错误。
+    let call = session.set_model("gpt-5", Some("high"), true, false, None);
+    let srv = async {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "thread/settings/update");
+        peer.send(
+            &json!({ "id": req["id"], "error": { "code": -32000, "message": "fast unsupported" } }),
+        )
+        .await;
+    };
+    let (res, ()) = tokio::join!(call, srv);
+    assert!(res.is_err());
+    assert!(!*session.state.fast.lock().await);
+
+    // 持久线程曾应用显式 model/effort 后切回 default/None 时，空闲即拆链防沿用旧覆盖。
+    let live = session.state.conn.get().await.expect("live");
+    live.record_override(Some("gpt-5".into()), Some("high".into()))
+        .await;
+    assert!(live.needs_reset_for("default", None).await);
+    session
+        .set_model("default", None, false, false, None)
+        .await
+        .expect("reset default");
+    assert!(session.state.conn.get().await.is_none());
 }

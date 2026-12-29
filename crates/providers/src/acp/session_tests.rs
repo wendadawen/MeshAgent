@@ -2,6 +2,7 @@ use super::*;
 use crate::acp::conn::{LiveConn, SteerHandle, StubAdapter, pump_inbound};
 use crate::acp::turn_drain::cancel_and_drain;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::ndjson::BoundedRx;
 use crate::test_support::{TestPeer, duplex_rpc, recv_event};
 use mesh_protocol::ErrorCode;
 use serde_json::Value;
@@ -16,7 +17,7 @@ async fn setup_session(permission: PermissionMode) -> TestSession {
 
 async fn setup_unpumped(
     permission: PermissionMode,
-) -> (TestSession, Arc<JsonRpcClient>, mpsc::Receiver<RpcInbound>) {
+) -> (TestSession, Arc<JsonRpcClient>, BoundedRx<RpcInbound>) {
     let (rpc, inbound_rx, peer) = duplex_rpc(8192);
     let (state, rx) = AcpState::for_test(Arc::new(StubAdapter), permission, Some("sid-1"));
     state
@@ -209,7 +210,7 @@ async fn interrupt_with_native_ack_keeps_connection() {
     assert!(session.process_status().await.alive);
 }
 
-async fn recv_inbound(inbound: &mut mpsc::Receiver<RpcInbound>) -> RpcInbound {
+async fn recv_inbound(inbound: &mut BoundedRx<RpcInbound>) -> RpcInbound {
     tokio::time::timeout(Duration::from_secs(1), inbound.recv())
         .await
         .expect("等待入站超时")
@@ -240,9 +241,10 @@ async fn error_response_waits_for_queued_text_and_tool_completion() {
     )
     .await;
     // 在确认错误路径已送入栅栏前故意不启动消费者，消除任务调度顺序的影响。
-    let (tx, queued) = mpsc::channel(3);
+    let (tx, queued) = crate::stdio::ndjson::test_bounded_channel(3);
     for _ in 0..3 {
-        tx.try_send(recv_inbound(&mut inbound).await).expect("入队");
+        tx.try_send((recv_inbound(&mut inbound).await, None))
+            .expect("入队");
     }
     drop(tx);
     pump_inbound(Arc::clone(&session.state), rpc, queued).await;
@@ -291,7 +293,7 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
     let (session, mut rx, mut peer) = setup_session(PermissionMode::Auto).await;
 
     // 先成功切到合法模型，建立基线。
-    let first = session.set_model("good-model", Some("medium"), false, true, None);
+    let first = session.set_model("good-model", Some("medium"), false, false, None);
     let first_srv = async {
         let req = peer.recv().await;
         assert_eq!(req["method"], "session/set_model");
@@ -303,7 +305,7 @@ async fn set_model_failure_keeps_previous_desired_model_and_next_turn_succeeds()
     res.expect("首次切模型应成功");
 
     // 切到远端拒绝的模型：返回错误且本地 desired_model 仍维持旧值。
-    let bad = session.set_model("bad-model", Some("high"), true, false, Some("1m"));
+    let bad = session.set_model("bad-model", Some("high"), false, false, None);
     let bad_srv = async {
         let req = peer.recv().await;
         assert_eq!(req["method"], "session/set_model");

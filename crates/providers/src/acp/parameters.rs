@@ -177,8 +177,8 @@ pub(super) async fn apply(
             EFFORT_OPTION_IDS,
             EFFORT_OPTION_CATEGORIES,
             value,
-            // 兼容旧版 agy 等未暴露 thought_level 配置项的服务端。
-            true,
+            // 显式传入 effort 时必须存在 reasoning_effort/thought_level 选项，禁止静默吞掉。
+            !is_explicit,
         ) {
             Ok(found) => found,
             Err(err) if is_explicit => return Err(err),
@@ -190,6 +190,10 @@ pub(super) async fn apply(
                 reply = set(live, key, choice).await?;
             }
             expected = Some(pair);
+        } else if is_explicit {
+            return Err(ProviderError::InvalidInput(format!(
+                "当前模型没有 reasoning_effort 选项，不支持 effort={value}，未发起推理"
+            )));
         }
     }
     confirmed(&reply, model_config_id, model)?;
