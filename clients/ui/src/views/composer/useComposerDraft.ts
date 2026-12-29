@@ -320,17 +320,30 @@ export function useComposerDraft(opts: {
     return () => ro.disconnect();
   }, [inputRef, scheduleResize]);
 
-  // 切后台或页面挂起前立即把防抖中的草稿落盘到 store 与 localStorage，避免移动端切 App 后未满 200ms 的输入丢失。
+  // 切后台或页面挂起前立即把防抖中的草稿落盘到 store 与 localStorage，回到前台时若 WebView 丢了未受控 DOM 值则自动回填。
   useEffect(() => {
     if (typeof window === "undefined") return;
     const flushNow = () => {
+      const domVal = inputRef.current?.value;
+      if (domVal && domVal !== textRef.current) {
+        textRef.current = domVal;
+        dirtyRef.current = true;
+      }
       if (dirtyRef.current) {
         flushText(sid, textRef.current, hubId);
       }
       flushPersistedDrafts();
     };
     const onVisibility = () => {
-      if (document.hidden) flushNow();
+      if (document.hidden) {
+        flushNow();
+        return;
+      }
+      const el = inputRef.current;
+      if (el && !el.value && textRef.current) {
+        el.value = textRef.current;
+        scheduleResize(false);
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flushNow);
@@ -338,7 +351,7 @@ export function useComposerDraft(opts: {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", flushNow);
     };
-  }, [sid, hubId, flushText]);
+  }, [sid, hubId, inputRef, flushText, scheduleResize]);
 
   // 仅在真正卸载时冲洗未落盘脏草稿；NewChat 仅在已提交/销毁（既非活跃也未暂存且无实时草稿）时跳过，
   // 切会话、切 Hub、快捷键、点击通知等离页动作仍同步落盘最后 200ms 防抖输入。

@@ -253,14 +253,6 @@
   }
 }
 
-@media (max-height: 620px) {
-  .dockScroll > [data-decision-dock] {
-    max-height: 48dvh;
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
-  }
-}
-
 /* 软键盘或短视口保护：滚动由内层 .dockScroll 承担，四周保留外描边/聚焦环与底部阴影净空避免被裁剪。 */
 @media (max-height: 560px) {
   .dock {
@@ -270,8 +262,8 @@
   }
 
   .dockScroll {
-    margin-inline: calc(var(--space-2) * -1);
-    padding: var(--space-2) var(--space-2) var(--space-3);
+    margin-inline: calc(var(--space-4) * -1);
+    padding: var(--space-2) var(--space-4) var(--space-4);
   }
 
   .dockScroll:not(:has([data-file-mention="true"])) {
@@ -279,14 +271,8 @@
     overscroll-behavior-y: contain;
   }
 
-  .dockScroll > [data-decision-dock] {
-    max-height: 45dvh;
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
-  }
-
   .dockScroll > [data-empty] textarea {
-    max-height: min(calc(var(--lh-input) * 3 + 14px), 20dvh);
+    max-height: min(calc(var(--lh-input) * 4 + 10px), 28dvh);
   }
 
   .jump {
