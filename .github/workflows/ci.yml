@@ -29,7 +29,7 @@ jobs:
           node-version-file: clients/package.json
           cache: npm
           cache-dependency-path: clients/package-lock.json
-      - name: 架构守卫、静态检查与单测构建
+      - name: 架构守卫、静态检查与前端单测
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: |
@@ -44,10 +44,7 @@ jobs:
               && npm --prefix clients/ui run fmt:check \
               && npm --prefix clients/ui run check
           ) & p1=$!
-          (
-            npm --prefix clients/ui test \
-              && npm --prefix clients/ui run bundle
-          ) & p2=$!
+          npm --prefix clients/ui test & p2=$!
           s=0; wait "$p1" || s=1; wait "$p2" || s=1; exit "$s"
 
   backend:

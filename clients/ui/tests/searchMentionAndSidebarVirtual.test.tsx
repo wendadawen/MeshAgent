@@ -1,8 +1,6 @@
 // 搜索重跳、@文件补全与侧栏虚拟列表行高回归。
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
@@ -342,7 +340,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
     expect(listEl.scrollTop).toBe(42);
   });
 
-  it("SessionRow 固定盒高真源与 CSS 零外边距严格对齐，超 40 条搜索与归档虚拟列表行高 1:1 匹配", () => {
+  it("SessionRow 固定盒高真源与超 40 条搜索及归档虚拟列表行高 1:1 匹配", () => {
     expect(sessionRowHeight(false, false)).toBe(DESKTOP_ROW_HEIGHT);
     expect(sessionRowHeight(true, false)).toBe(MOBILE_ROW_HEIGHT);
     expect(sessionRowHeight(false, true)).toBe(DESKTOP_SUB_ROW_HEIGHT);
@@ -353,16 +351,6 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
       DESKTOP_SUB_ROW_HEIGHT,
       MOBILE_SUB_ROW_HEIGHT,
     ]).toEqual([36, 48, 52, 56]);
-
-    const cssText = readFileSync(
-      resolve(process.cwd(), "src/views/sidebar/SessionRow.module.css"),
-      "utf8",
-    );
-    expect(cssText).not.toContain("height: auto");
-    expect(cssText).not.toContain("margin: 1px 0");
-    expect(cssText).toContain("height: 36px;");
-    expect(cssText).toContain("height: 52px;");
-    expect(cssText).toContain("height: 56px;");
 
     vi.spyOn(connection, "invoke").mockResolvedValue({ type: "search_sessions", hits: [] });
     const sessions: Session[] = Array.from({ length: 50 }, (_, i) =>

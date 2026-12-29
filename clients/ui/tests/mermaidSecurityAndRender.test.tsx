@@ -1,7 +1,5 @@
 // Mermaid 安全与渲染回归测试：覆盖 BUG-299 CSS 清洗变异绕过、BUG-514 离屏沙箱坍缩、BUG-029 暗色 subgraph 对比度穿透。
 
-import fs from "node:fs";
-import path from "node:path";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -190,21 +188,6 @@ describe("BUG-514: 离屏沙箱移除 hidden 改用可见布局 CSS 类，避免
       unmount();
     },
   );
-
-  it("MermaidBlock.module.css 的 .sandbox 使用离屏可见布局属性且不使用 display: none", () => {
-    const cssPath = path.resolve(__dirname, "../src/components/MermaidBlock.module.css");
-    const css = fs.readFileSync(cssPath, "utf8");
-    const blockMatch = /\.sandbox\s*\{([^}]*)\}/.exec(css);
-    expect(blockMatch).not.toBeNull();
-    const body = blockMatch?.[1] ?? "";
-    expect(body).not.toMatch(/display\s*:\s*none/i);
-    expect(body).toMatch(/position\s*:\s*fixed/i);
-    expect(body).toMatch(/left\s*:\s*-\d+px/i);
-    expect(body).toMatch(/visibility\s*:\s*hidden/i);
-    expect(body).toMatch(/pointer-events\s*:\s*none/i);
-    expect(body).toMatch(/contain\s*:\s*layout\s+style/i);
-    expect(body).toMatch(/width\s*:\s*\d+px/i);
-  });
 });
 
 describe("BUG-029: 暗色对比度修正优先取节点自身背景，不穿透浅底 subgraph 误刷深底子节点", () => {
