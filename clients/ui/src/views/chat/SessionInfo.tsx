@@ -211,19 +211,24 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
   return (
     <>
       <section aria-label="上下文与会话">
-        <div className={canCompact ? styles.uh : `${styles.uh} ${styles.uhOnlyTitle}`}>
+        <div className={styles.uh}>
           <span className={styles.uhTitle}>上下文与会话</span>
-          {canCompact ? (
-            <Button
-              size="xs"
-              disabled={!online || session.archived || busy || compactLock.busy}
-              onClick={() => compactLock.run(() => compact(session.id))}
-            >
-              压缩上下文
-            </Button>
-          ) : null}
         </div>
-        <Row label="上下文">{contextText(session)}</Row>
+        <div className={styles.ur}>
+          <span>上下文</span>
+          <span className={styles.procAct}>
+            <b>{contextText(session)}</b>
+            {canCompact ? (
+              <Button
+                size="xs"
+                disabled={!online || session.archived || busy || compactLock.busy}
+                onClick={() => compactLock.run(() => compact(session.id))}
+              >
+                压缩上下文
+              </Button>
+            ) : null}
+          </span>
+        </div>
         {pct === null ? null : (
           <div className={styles.meter}>
             <ProgressBar percent={pct} variant="meter" warnAt={75} />
