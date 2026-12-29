@@ -17,6 +17,7 @@ use crate::sessions::SessionError;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::telemetry::ActiveTurn;
 use crate::util::now_ms;
+pub(in crate::sessions) use driver::MAX_LAUNCH_RETRIES;
 pub(in crate::sessions) use persist::{
     STOP_DRIVER_TIMEOUT, spawn_stop_driver, stop_driver_bounded,
 };
@@ -163,6 +164,7 @@ impl LiveState {
         // 仅在消息真实投递或归档时关闭，非关联轮次失败/打断或冷启动提前打断均不得静默清空。
         self.pending_questions.retain(|q| q.deferred);
         if turn.reset_context_on_finish {
+            self.session.context_used = None;
             self.session.context_limit = 0;
         }
         // 压缩未测得压缩后水位时旧高水位已失真：已知压缩前水位且成功收尾，或边界已落下，均须清空。

@@ -3,6 +3,7 @@
 mod continue_and_read;
 mod deferred_question;
 mod live;
+mod probe_cache;
 mod settle;
 
 use std::collections::BTreeMap;
@@ -310,4 +311,142 @@ fn clean_model_ids_trims_drops_empty_and_dedups_in_order() {
         "a ".into(),
     ]);
     assert_eq!(cleaned, ["b", "a"]);
+}
+
+#[tokio::test]
+async fn cold_child_deferred_awaiting_parent_question_wakes_and_escalates() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "冷态异步提问子").await?;
+    let child_session = h.manager.get_session(&child_id).await?;
+    let req = mesh_protocol::QuestionRequest {
+        id: "q-cold".into(),
+        session_id: child_id.clone(),
+        items: vec![QuestionItem {
+            id: "i1".into(),
+            prompt: "冷态确认方案".into(),
+            options: Vec::new(),
+            multi_select: false,
+        }],
+        deferred: true,
+        awaiting_parent: true,
+        created_at: 42,
+    };
+    h.store
+        .save_session_events(
+            &child_session,
+            vec![Event::QuestionRequested { request: req }],
+        )
+        .await?;
+    assert!(!h.manager.lives.lock().await.contains_key(&child_id));
+
+    let mut rx = h.manager.subscribe();
+    let woke = h
+        .manager
+        .try_collab_wake_for_question(&parent_id, &child_id, "q-cold", "请处理冷态子会话提问")
+        .await?;
+    assert!(woke, "冷态子会话待父异步提问不得被唤醒路径静默吞掉");
+    assert!(!h.manager.lives.lock().await.contains_key(&child_id));
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(parent_id.as_str())
+            && matches!(e.event, Event::TurnFinished { .. })
+    })
+    .await?;
+
+    assert!(
+        h.manager
+            .escalate_owned_child_request(&parent_id, &child_id, "q-cold")
+            .await?
+    );
+    assert!(
+        h.manager
+            .list_collab_pending_questions(Some(&parent_id))
+            .await
+            .is_empty()
+    );
+    let detail = h.manager.get_session_detail(&child_id, None).await?;
+    assert_eq!(detail.pending_questions.len(), 1);
+    assert!(detail.pending_questions[0].deferred);
+    assert!(!detail.pending_questions[0].awaiting_parent);
+    Ok(())
+}
+
+#[tokio::test]
+async fn respond_owned_child_question_allocates_round_after_driver_warmup() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (parent_id, child_id) = create_parent_and_child(&h, "并发轮号子").await?;
+    let child_session = h.manager.get_session(&child_id).await?;
+    let req = mesh_protocol::QuestionRequest {
+        id: "q-race".into(),
+        session_id: child_id.clone(),
+        items: Vec::new(),
+        deferred: true,
+        awaiting_parent: true,
+        created_at: 100,
+    };
+    h.store
+        .save_session_events(
+            &child_session,
+            vec![Event::QuestionRequested { request: req }],
+        )
+        .await?;
+    let child_live = h.manager.live_for(&child_id).await?;
+    let init_guard = child_live.driver_init.lock().await;
+
+    let mgr = Arc::clone(&h.manager);
+    let (pid, cid) = (parent_id.clone(), child_id.clone());
+    let answer_task = tokio::spawn(async move {
+        mgr.respond_owned_child_question(&pid, &cid, "q-race", "continue")
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let slotted = crate::util::lock_unpoisoned(&h.manager.dispatch_slots)
+                .get(&parent_id)
+                .is_some_and(|set| set.contains(&child_id));
+            if slotted && child_live.action.try_lock().is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "等待父代答进入预热阶段超时")?;
+
+    h.store
+        .upsert_collab_turn(&mesh_protocol::CollabTurn {
+            turn_id: Uuid::new_v4().to_string(),
+            parent_id: parent_id.clone(),
+            child_id: child_id.clone(),
+            round: 1,
+            status: CollabTurnStatus::Done,
+            start_seq: Some(1),
+            end_seq: Some(1),
+            summary: None,
+            error: None,
+            handled_at: Some(10),
+            created_at: 10,
+            finished_at: Some(10),
+        })
+        .await?;
+    drop(init_guard);
+
+    let mut rx = h.manager.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(3), answer_task).await???;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(child_id.as_str())
+            && matches!(e.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let turns = h
+        .store
+        .list_collab_turns(&parent_id, Some(&child_id), false)
+        .await?;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].round, 1);
+    assert_eq!(turns[1].round, 2);
+    assert_eq!(turns[1].status, CollabTurnStatus::Done);
+    Ok(())
 }

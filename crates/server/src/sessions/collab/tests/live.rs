@@ -492,3 +492,88 @@ async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn(
     assert!(!truncated);
     Ok(())
 }
+
+#[tokio::test]
+async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestResult {
+    let (ctx, child_id) = LiveCtx::new("终态保留子").await?;
+    let child_session = ctx.h.manager.get_session(&child_id).await?;
+    let t_done = Uuid::new_v4().to_string();
+    let t_err = Uuid::new_v4().to_string();
+    let t_run = Uuid::new_v4().to_string();
+    for (tid, round, status, finished_at) in [
+        (&t_done, 1, Done, Some(10)),
+        (&t_err, 2, Error, Some(20)),
+        (&t_run, 3, Running, None),
+    ] {
+        ctx.h
+            .store
+            .upsert_collab_turn(&CollabTurn {
+                turn_id: tid.clone(),
+                parent_id: ctx.parent.clone(),
+                child_id: child_id.clone(),
+                round,
+                status,
+                start_seq: Some(1),
+                end_seq: finished_at.map(|_| 2),
+                summary: None,
+                error: (status == Error).then(|| "boom".into()),
+                handled_at: None,
+                created_at: round as i64,
+                finished_at,
+            })
+            .await?;
+    }
+
+    for tid in [&t_done, &t_err] {
+        let fin = crate::sessions::live::FinishedTurn {
+            session: child_session.clone(),
+            turn_id: tid.clone(),
+            model_label: "mock".into(),
+            provider: mesh_protocol::ProviderKind::Mock,
+            duration_ms: 1,
+            wait_ms: 0,
+            rev: 1,
+            emit_compact_boundary: false,
+            git_base_sha: None,
+        };
+        let out = crate::sessions::turn::TurnOutcome {
+            ok: false,
+            interrupted: true,
+            error: None,
+            usage: None,
+            git_base_sha: None,
+            git_head_sha: None,
+        };
+        let _ = crate::sessions::collab::publish_turn_finished(
+            &ctx.h.manager.engine,
+            &fin,
+            out,
+            Some(crate::sessions::collab::CollabFinish {
+                parent_id: &ctx.parent,
+                force_handled: true,
+            }),
+        )
+        .await?;
+    }
+
+    let (r_parent, r_child) = tokio::join!(
+        ctx.h.manager.archive_session(&ctx.parent, true),
+        ctx.h.manager.archive_owned_child(&ctx.parent, &child_id),
+    );
+    r_parent?;
+    r_child?;
+
+    let turns = ctx
+        .h
+        .store
+        .list_collab_turns(&ctx.parent, Some(&child_id), false)
+        .await?;
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].status, Done);
+    assert!(turns[0].handled_at.is_some());
+    assert_eq!(turns[1].status, Error);
+    assert!(turns[1].handled_at.is_some());
+    assert_eq!(turns[2].status, CollabTurnStatus::Interrupted);
+    assert!(turns[2].handled_at.is_some());
+    Ok(())
+}

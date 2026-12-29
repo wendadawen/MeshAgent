@@ -343,9 +343,9 @@ impl SessionManager {
             None;
         let mut taken_driver = None;
         let mut offline_snap = None;
-        let mut ready = false;
+        let mut updated_opt = None;
         for _ in 0..=MAX_SYNC_RETRIES {
-            let sync_target = {
+            let (sync_target, expected_gen) = {
                 let mut state = live.inner.lock().await;
                 if state.session.archived {
                     return Err(SessionError::Archived);
@@ -354,7 +354,7 @@ impl SessionManager {
                     && state.can_detach_driver()
                     && state.driver.is_some()
                     && state.applied_auto_compact != next_auto_compact;
-                if !detach_for_auto_compact
+                let target = if !detach_for_auto_compact
                     && synced_driver
                         .as_ref()
                         .is_none_or(|(_, g, _)| *g != state.driver_gen)
@@ -374,104 +374,132 @@ impl SessionManager {
                         taken_driver = drv;
                         offline_snap = off;
                     }
-                    ready = true;
                     None
-                }
+                };
+                (target, state.driver_gen)
             };
-            let Some((driver, generation, prev_pref)) = sync_target else {
-                break;
-            };
-            if let Err(err) = driver
-                .set_model(
-                    &resolved.model,
-                    resolved.effort.as_deref(),
-                    resolved.fast,
-                    resolved.thinking,
-                    resolved.context_tier.as_deref(),
-                )
-                .await
-            {
-                if live.inner.lock().await.driver_gen != generation {
-                    continue;
-                }
-                return Err(SessionError::Provider(err.to_string()));
-            }
-            synced_driver = Some((driver, generation, prev_pref));
-        }
-        if !ready {
-            return Err(SessionError::Provider("驱动持续重建，未能同步模型".into()));
-        }
-        if let Some(driver) = taken_driver {
-            stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
-        }
-        let mut updated = match live
-            .commit_session_update(
-                &self.engine,
-                |state| {
-                    if state.session.archived {
-                        return Err(SessionError::Archived);
-                    }
-                    let mut updated = state.session.clone();
-                    apply_resolved_to_session(&mut updated, provider, &resolved, window_reset);
-                    updated.updated_at = now_ms();
-                    Ok(updated)
-                },
-                |state, saved| {
-                    apply_resolved_to_session(
-                        &mut state.session,
-                        provider,
-                        &resolved,
-                        window_reset,
-                    );
-                    state.session.updated_at = saved.updated_at;
-                    let next_label = state
-                        .current_turn
-                        .as_ref()
-                        .is_some_and(|turn| turn.cold_launching)
-                        .then(|| engine::format_model_label(&state.session));
-                    if let Some(turn) = state.current_turn.as_mut() {
-                        if let Some(label) = next_label {
-                            turn.model_label = label;
-                        } else if window_reset {
-                            turn.reset_context_on_finish = true;
-                        }
-                    }
-                },
-            )
-            .await
-        {
-            Ok(updated) => updated,
-            Err(err) => {
-                // 落盘失败时回滚已同步的活跃驱动模型；回滚失败则摘除驱动并补发离线快照。
-                if let Some((driver, driver_gen, prev_pref)) = synced_driver
-                    && driver
-                        .set_model(
-                            &prev_pref.model,
-                            prev_pref.effort.as_deref(),
-                            prev_pref.fast,
-                            prev_pref.thinking,
-                            prev_pref.context_tier.as_deref(),
-                        )
-                        .await
-                        .is_err()
+            if let Some((driver, generation, prev_pref)) = sync_target {
+                if let Err(err) = driver
+                    .set_model(
+                        &resolved.model,
+                        resolved.effort.as_deref(),
+                        resolved.fast,
+                        resolved.thinking,
+                        resolved.context_tier.as_deref(),
+                    )
+                    .await
                 {
-                    let taken = {
-                        let mut state = live.inner.lock().await;
-                        if state.driver_gen == driver_gen {
-                            state.take_driver()
-                        } else {
-                            (None, None)
-                        }
-                    };
-                    live.retire_and_persist(&self.engine, taken, false).await;
+                    if live.inner.lock().await.driver_gen != generation {
+                        continue;
+                    }
+                    return Err(SessionError::Provider(err.to_string()));
                 }
-                if let Some((off_rev, off_snap)) = offline_snap {
-                    let _ = live
-                        .persist_snapshot(&self.engine, off_rev, &off_snap, None)
-                        .await;
-                }
-                return Err(err);
+                synced_driver = Some((driver, generation, prev_pref));
+                continue;
             }
+            if let Some(driver) = taken_driver.take() {
+                stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
+            }
+            let mut gen_mismatch = false;
+            let mut installed_during_commit = false;
+            let res = live
+                .commit_session_update(
+                    &self.engine,
+                    |state| {
+                        if state.session.archived {
+                            return Err(SessionError::Archived);
+                        }
+                        if state.driver_gen != expected_gen {
+                            gen_mismatch = true;
+                            return Err(SessionError::Busy);
+                        }
+                        let mut updated = state.session.clone();
+                        apply_resolved_to_session(&mut updated, provider, &resolved, window_reset);
+                        updated.updated_at = now_ms();
+                        Ok(updated)
+                    },
+                    |state, saved| {
+                        installed_during_commit = state.driver_gen != expected_gen;
+                        apply_resolved_to_session(
+                            &mut state.session,
+                            provider,
+                            &resolved,
+                            window_reset,
+                        );
+                        state.session.updated_at = saved.updated_at;
+                        let next_label = state
+                            .current_turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.cold_launching)
+                            .then(|| engine::format_model_label(&state.session));
+                        if let Some(turn) = state.current_turn.as_mut() {
+                            if let Some(label) = next_label {
+                                turn.model_label = label;
+                            } else if window_reset {
+                                turn.reset_context_on_finish = true;
+                            }
+                        }
+                    },
+                )
+                .await;
+            match res {
+                Ok(updated) => {
+                    if installed_during_commit {
+                        self.resync_driver_model_or_retire(
+                            live,
+                            &resolved,
+                            window_reset,
+                            &next_auto_compact,
+                        )
+                        .await;
+                    }
+                    updated_opt = Some(updated);
+                    break;
+                }
+                Err(_) if gen_mismatch => continue,
+                Err(err) => {
+                    // 落盘失败时回滚已同步的活跃驱动模型；回滚失败则摘除驱动并同步收尾活跃回合。
+                    if let Some((driver, driver_gen, prev_pref)) = synced_driver
+                        && driver
+                            .set_model(
+                                &prev_pref.model,
+                                prev_pref.effort.as_deref(),
+                                prev_pref.fast,
+                                prev_pref.thinking,
+                                prev_pref.context_tier.as_deref(),
+                            )
+                            .await
+                            .is_err()
+                    {
+                        let taken = {
+                            let mut state = live.inner.lock().await;
+                            if state.driver_gen == driver_gen {
+                                state.take_driver()
+                            } else {
+                                (None, None)
+                            }
+                        };
+                        if taken.0.is_some() {
+                            live.retire_driver_and_settle_turn(
+                                &self.engine,
+                                taken,
+                                false,
+                                "模型落盘失败且回滚驱动失败，已收回驱动".into(),
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some((off_rev, off_snap)) = offline_snap {
+                        let _ = live
+                            .persist_snapshot(&self.engine, off_rev, &off_snap, None)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let Some(mut updated) = updated_opt else {
+            return Err(SessionError::Provider("驱动持续重建，未能同步模型".into()));
         };
         if let Ok(Some(pref)) = self
             .sync_existing_profile_model(&session_id, provider, &resolved)
@@ -494,76 +522,5 @@ impl SessionManager {
             updated = prof_snap;
         }
         Ok(self.engine.enrich(updated).await)
-    }
-
-    async fn has_successful_non_compact_turn_after(
-        &self,
-        session_id: &str,
-        switch_seq: u64,
-    ) -> Result<bool, SessionError> {
-        use std::collections::HashSet;
-        let rows = self
-            .engine
-            .store
-            .list_session_events_range_by_types_desc(
-                session_id,
-                Some(switch_seq.saturating_add(1)),
-                None,
-                &["turn_started", "turn_finished"],
-                64,
-            )
-            .await
-            .map_err(engine::map_store)?;
-        let mut compact_turns = HashSet::new();
-        let mut finished_ok = Vec::new();
-        for env in rows {
-            match env.event {
-                Event::TurnStarted {
-                    turn_id,
-                    kind: mesh_protocol::TurnKind::Compact,
-                } => {
-                    compact_turns.insert(turn_id);
-                }
-                Event::TurnFinished {
-                    turn_id,
-                    ok: true,
-                    interrupted: false,
-                    ..
-                } => {
-                    finished_ok.push(turn_id);
-                }
-                _ => {}
-            }
-        }
-        Ok(finished_ok.iter().any(|tid| !compact_turns.contains(tid)))
-    }
-
-    async fn sync_existing_profile_model(
-        &self,
-        session_id: &str,
-        provider: ProviderKind,
-        resolved: &ResolvedModel,
-    ) -> Result<Option<ModelPref>, SessionError> {
-        let mut profiles = self
-            .engine
-            .store
-            .get_agent_profiles(session_id)
-            .await
-            .map_err(engine::map_store)?;
-        let Some(profile) = profiles.iter_mut().find(|p| p.provider == provider) else {
-            return Ok(None);
-        };
-        profile.model.clone_from(&resolved.model);
-        profile.effort.clone_from(&resolved.effort);
-        profile.fast = resolved.fast;
-        profile.thinking = resolved.thinking;
-        profile.context_tier.clone_from(&resolved.context_tier);
-        let pref = profile.to_model_pref();
-        self.engine
-            .store
-            .save_agent_profiles(session_id, &profiles)
-            .await
-            .map_err(engine::map_store)?;
-        Ok(Some(pref))
     }
 }

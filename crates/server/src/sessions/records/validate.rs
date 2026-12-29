@@ -68,6 +68,8 @@ pub fn reject_system_dir(canonical: &Path) -> Result<(), String> {
 }
 /// 会话 ID 最大字节数（防止超长 ID 放大错误帧）。
 pub(in crate::sessions) const MAX_SESSION_ID_BYTES: usize = 256;
+/// 模型、推理强度、上下文档位等名称字符上限（与网关设置校验规则保持一致）。
+pub(super) const MAX_MODEL_NAME_CHARS: usize = 128;
 
 /// 校验会话 ID 非空、无 NUL 字节且不超过长度上限。
 pub(in crate::sessions) fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
@@ -80,17 +82,26 @@ pub(in crate::sessions) fn validate_session_id(session_id: &str) -> Result<(), S
     Ok(())
 }
 
-/// 判断字符是否为可伪造界面显示或终端注入的控制/双向/零宽字符。
+/// 判断字符是否为可伪造界面显示或终端注入的控制/双向/零宽/不可见填充字符。
 pub(in crate::sessions) fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{061C}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
                 | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{3164}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
         )
 }
 

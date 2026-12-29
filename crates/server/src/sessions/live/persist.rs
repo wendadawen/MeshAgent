@@ -201,6 +201,79 @@ impl LiveSession {
         self.retire_and_persist(engine, taken, true).await
     }
 
+    /// 退役已摘除的驱动；若仍有非冷启动活跃回合或处于忙态，同步失败收尾（含协作 `CollabFinish`），
+    /// 绝不把活跃回合遗弃在已递增的 `driver_gen` 之后导致会话永久卡死 `Running`/`WaitingApproval`。
+    pub(in crate::sessions) async fn retire_driver_and_settle_turn(
+        &self,
+        engine: &Engine,
+        taken: TakenDriver,
+        wait: bool,
+        err_detail: String,
+    ) {
+        let (finish_state, broadcast_held, idle_err_snapshot) = {
+            let mut state = self.inner.lock().await;
+            if state.cold_launching() {
+                (None, false, None)
+            } else if state.current_turn.is_some() {
+                let broadcast_held = state.hold_if_nonempty();
+                let collab_parent = state
+                    .dispatched()
+                    .then(|| state.session.parent_id.clone())
+                    .flatten();
+                let fin = state
+                    .finish_turn_state(false, false)
+                    .map(|finished| (finished, collab_parent));
+                (fin, broadcast_held, None)
+            } else if super::is_busy(state.session.status) {
+                let broadcast_held = state.hold_if_nonempty();
+                state.pending.clear();
+                state.pending_questions.retain(|q| q.deferred);
+                crate::sessions::pump::sync_pending_summary(&mut state);
+                state.session.status = SessionStatus::Error;
+                state.session.updated_at = now_ms();
+                (None, broadcast_held, Some(state.snapshot()))
+            } else {
+                (None, false, None)
+            }
+        };
+        if let Some((finished, collab_parent)) = finish_state {
+            let _ = retire_driver(taken, wait).await;
+            if broadcast_held {
+                self.broadcast_queue_state(engine, "摘除异常驱动收尾时")
+                    .await;
+            }
+            let outcome = crate::sessions::turn::TurnOutcome {
+                ok: false,
+                interrupted: false,
+                error: Some(mesh_protocol::ErrorPayload::new(
+                    mesh_protocol::ErrorCode::AgentExited,
+                    err_detail,
+                )),
+                usage: None,
+                git_base_sha: None,
+                git_head_sha: None,
+            };
+            let collab =
+                crate::sessions::collab::CollabFinish::async_turn(collab_parent.as_deref());
+            if let Err(err) =
+                crate::sessions::turn::settle_turn(engine, self, &finished, outcome, collab).await
+            {
+                tracing::warn!(session_id = %self.id, "摘除驱动后收尾活跃回合失败: {err}");
+            }
+        } else if let Some((rev, session)) = idle_err_snapshot {
+            let _ = retire_driver(taken, wait).await;
+            if broadcast_held {
+                self.broadcast_queue_state(engine, "摘除异常驱动收尾时")
+                    .await;
+            }
+            if let Err(err) = self.persist_snapshot(engine, rev, &session, None).await {
+                tracing::warn!(session_id = %session.id, "持久化忙态无回合摘驱错误快照失败: {err}");
+            }
+        } else {
+            let _ = self.retire_and_persist(engine, taken, wait).await;
+        }
+    }
+
     /// 退役已摘除的驱动并立即持久化广播离线快照，返回是否真有驱动被回收。
     pub(in crate::sessions) async fn retire_and_persist(
         &self,

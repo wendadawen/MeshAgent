@@ -282,7 +282,20 @@ async fn finalize_collab_turn(
     match engine.store.upsert_collab_turn(&updated).await {
         Ok(saved) => Ok(Some(saved)),
         Err(StoreError::Conflict(reason)) => {
-            tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
+            if status != CollabTurnStatus::Interrupted && (child_archived || parent_archived) {
+                tracing::warn!(
+                    parent_id,
+                    child_id,
+                    turn_id,
+                    ?status,
+                    child_archived,
+                    parent_archived,
+                    %reason,
+                    "归档并发阻断协作终态落盘（若存储层未放行已归档收尾，轮次可能被后续归档标为 Interrupted）"
+                );
+            } else {
+                tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
+            }
             Ok(None)
         }
         Err(err) => Err(engine::map_store(err)),

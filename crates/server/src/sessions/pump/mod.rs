@@ -11,7 +11,9 @@ use mesh_providers::DriverEvent;
 use tokio::sync::{MutexGuard, mpsc};
 
 use batch::{DELTA_FLUSH_BYTES, DeltaBatch, as_delta, wait_deadline};
-pub(in crate::sessions) use decisions::{compute_pending_summary, sync_pending_summary};
+pub(in crate::sessions) use decisions::{
+    compute_pending_summary, is_stale_approval_error, sync_pending_summary,
+};
 use decisions::{on_approval, on_question};
 pub(in crate::sessions) use lifecycle::on_turn_finished;
 use lifecycle::{
@@ -70,6 +72,12 @@ pub(in crate::sessions) async fn run_pump(
                 // 回滚先被未落盘缓冲吸收，仅剩余字数才需要作为事件下发。
                 let event = match event {
                     DriverEvent::StreamRollback { channel, chars } => {
+                        // 跨通道回滚前先刷出另一通道未落盘缓冲，保证事件流与实际渲染顺序一致。
+                        if batch.kind.is_some_and(|cur| cur != channel)
+                            && !flush_batch(&engine, &live, &mut batch, generation).await
+                        {
+                            return;
+                        }
                         let remaining = batch.rollback(channel, chars);
                         if remaining == 0 {
                             continue;

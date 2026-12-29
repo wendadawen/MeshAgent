@@ -11,7 +11,7 @@ use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, LiveState, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
-use crate::sessions::queue_state::QueueGate;
+use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 use crate::sessions::turn::launch_promoted_message;
 
 /// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
@@ -420,10 +420,11 @@ async fn control_locked(
                 }
             }
             Control::Promote(queue_id) => {
-                live.edit_queue(engine, |state| {
-                    let _ = promote_in_queue(state, queue_id)?;
-                    Ok(())
-                })
+                live.commit_queue_edit(
+                    engine,
+                    |state| build_promote_queue(state, queue_id),
+                    |state, _| apply_promote_in_queue(state, queue_id),
+                )
                 .await?;
             }
         }
@@ -454,12 +455,17 @@ async fn control_locked(
             }
         }
         Control::Promote(queue_id) => {
-            live.edit_queue(engine, |state| {
-                let pos = promote_in_queue(state, queue_id)?;
-                promoted_from = Some((queue_id.to_owned(), pos));
-                Ok(())
-            })
-            .await?;
+            let pos = live
+                .commit_queue_edit(
+                    engine,
+                    |state| build_promote_queue(state, queue_id),
+                    |state, pos| {
+                        apply_promote_in_queue(state, queue_id);
+                        pos
+                    },
+                )
+                .await?;
+            promoted_from = Some((queue_id.to_owned(), pos));
         }
     }
     let Some(driver) = driver else {
@@ -511,13 +517,26 @@ async fn control_locked(
     Ok(())
 }
 
-fn promote_in_queue(state: &mut LiveState, queue_id: &str) -> Result<usize, SessionError> {
+fn build_promote_queue(
+    state: &LiveState,
+    queue_id: &str,
+) -> Result<(Vec<mesh_protocol::QueuedMessage>, bool, usize), SessionError> {
     let pos = state
         .queue
         .iter()
         .position(|item| item.id == queue_id)
         .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
-    if pos > 0
+    let mut queue = queue_snapshot(&state.queue);
+    if pos > 0 {
+        let item = queue.remove(pos);
+        queue.insert(0, item);
+    }
+    Ok((queue, false, pos))
+}
+
+fn apply_promote_in_queue(state: &mut LiveState, queue_id: &str) {
+    if let Some(pos) = state.queue.iter().position(|item| item.id == queue_id)
+        && pos > 0
         && let Some(item) = state.queue.remove(pos)
     {
         state.queue.push_front(item);
@@ -526,5 +545,4 @@ fn promote_in_queue(state: &mut LiveState, queue_id: &str) -> Result<usize, Sess
     if let Some(turn) = state.current_turn.as_mut() {
         turn.interrupting = true;
     }
-    Ok(pos)
 }

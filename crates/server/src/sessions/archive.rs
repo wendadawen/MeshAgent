@@ -437,6 +437,7 @@ impl SessionManager {
             }
             if let Some(turn) = state.current_turn.as_ref() {
                 if turn.reset_context_on_finish {
+                    next.context_used = None;
                     next.context_limit = 0;
                 }
                 if turn

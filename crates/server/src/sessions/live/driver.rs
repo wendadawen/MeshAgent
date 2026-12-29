@@ -4,18 +4,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use mesh_protocol::Session;
+use mesh_protocol::{PermissionMode, Session};
 use mesh_providers::{DriverSession, SessionLaunchSpec};
 
-use super::persist::stop_driver;
+use super::persist::{STOP_DRIVER_TIMEOUT, stop_driver, stop_driver_bounded};
 use super::{LiveSession, LiveState, is_busy, provider_err};
 use crate::sessions::SessionError;
 use crate::sessions::engine::Engine;
 use crate::sessions::pump;
 use crate::util::now_ms;
 
-/// 冷启动窗口内会话参数被改动时，重新拉起驱动的最大重试次数。
-const MAX_LAUNCH_RETRIES: usize = 2;
+/// 冷启动窗口内会话参数被改动或驱动被并发回收时，重新拉起驱动的最大重试次数。
+pub(in crate::sessions) const MAX_LAUNCH_RETRIES: usize = 2;
 
 impl LiveSession {
     /// 锁外预热驱动后获取 `self.action` 锁并复核驱动仍在线；若间隙期被并发休眠/回收摘除则有界重试（消除 TOCTOU）。
@@ -128,10 +128,27 @@ impl LiveSession {
         if engine.is_shutting_down() {
             return Err(shutting_down_err());
         }
-        let session = self.inner.lock().await.session.clone();
+        let mut session = self.inner.lock().await.session.clone();
+        // 防御纵深（fail-closed）：父会话已非 Auto、缺失或查询失败时绝不以 Auto 冷启/重启子会话。
+        let parent_forces_ask = if session.permission == PermissionMode::Auto
+            && let Some(parent_id) = session.parent_id.as_deref()
+        {
+            match engine.store.get_session(parent_id).await {
+                Ok(Some(parent)) => parent.permission != PermissionMode::Auto,
+                Ok(None) => true,
+                Err(err) => return Err(crate::sessions::engine::map_store(err)),
+            }
+        } else {
+            false
+        };
         let auto_compact = engine.resolved_auto_compact(&session).await;
-        let existing_to_warm = {
-            let state = self.inner.lock().await;
+        enum PreLaunch {
+            Ready,
+            Warm(Arc<dyn DriverSession>, u64),
+            Relaunch(Box<super::TakenDriver>, u64),
+        }
+        let pre = {
+            let mut state = self.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
@@ -144,51 +161,64 @@ impl LiveSession {
                     || !state.pending.is_empty()
                     || state.has_blocking_questions());
             if state.driver.is_some() && in_use {
-                return Ok(true);
-            }
-            if state.driver_matches_config(&auto_compact) {
-                if !force_warm_up {
-                    return Ok(true);
-                }
-                state.driver.clone().map(|d| (d, state.driver_gen))
+                PreLaunch::Ready
             } else {
-                None
-            }
-        };
-        if let Some((driver, gen_before)) = existing_to_warm {
-            if driver.process_status().await.alive {
-                return Ok(true);
-            }
-            if let Err(err) = driver.warm_up().await {
-                let taken = {
-                    let mut state = self.inner.lock().await;
-                    if state.driver_gen == gen_before && state.can_detach_driver() {
+                // 在 `!in_use` 单一临界区内原子复核并钳制（覆盖 cold_launching 与 has_pending_work 重启）。
+                let mut clamped_to_ask = false;
+                if parent_forces_ask && state.session.permission == PermissionMode::Auto {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        parent_id = session.parent_id.as_deref().unwrap_or_default(),
+                        "父会话已非 Auto 或缺失，子会话冷启/重启权限强制收口为 Ask"
+                    );
+                    state.session.permission = PermissionMode::Ask;
+                    if state.driver.is_none() {
+                        state.driver_gen = state.driver_gen.saturating_add(1);
+                    }
+                    session.permission = PermissionMode::Ask;
+                    clamped_to_ask = true;
+                }
+                if !clamped_to_ask && state.driver_matches_config(&auto_compact) {
+                    if !force_warm_up {
+                        PreLaunch::Ready
+                    } else if let Some(driver) = state.driver.clone() {
+                        PreLaunch::Warm(driver, state.driver_gen)
+                    } else {
+                        state.mcp_dirty = false;
+                        PreLaunch::Relaunch(Box::new((None, None)), state.driver_gen)
+                    }
+                } else {
+                    state.mcp_dirty = false;
+                    let taken = if state.driver.is_some() {
                         state.take_driver()
                     } else {
                         (None, None)
-                    }
-                };
-                self.retire_and_persist(engine, taken, true).await;
-                return Err(provider_err(err));
+                    };
+                    PreLaunch::Relaunch(Box::new(taken), state.driver_gen)
+                }
             }
-            return Ok(true);
-        }
-
-        let (taken, start_gen) = {
-            let mut state = self.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
+        };
+        let (taken, start_gen) = match pre {
+            PreLaunch::Ready => return Ok(true),
+            PreLaunch::Warm(driver, gen_before) => {
+                if driver.process_status().await.alive {
+                    return Ok(true);
+                }
+                if let Err(err) = driver.warm_up().await {
+                    let taken = {
+                        let mut state = self.inner.lock().await;
+                        if state.driver_gen == gen_before && state.can_detach_driver() {
+                            state.take_driver()
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    self.retire_and_persist(engine, taken, true).await;
+                    return Err(provider_err(err));
+                }
+                return Ok(true);
             }
-            if expected_turn_id.is_some_and(|tid| state.turn_id() != Some(tid)) {
-                return Err(SessionError::Idle);
-            }
-            state.mcp_dirty = false;
-            let taken = if state.driver.is_some() {
-                state.take_driver()
-            } else {
-                (None, None)
-            };
-            (taken, state.driver_gen)
+            PreLaunch::Relaunch(taken, start_gen) => (*taken, start_gen),
         };
         // 摘除后立即退役并持久化 `process_alive=false` 快照，后续任一早期失败都不会丢失。
         self.retire_and_persist(engine, taken, false).await;
@@ -237,9 +267,9 @@ impl LiveSession {
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
         let mut driver_guard = UninstalledDriverGuard::new(Arc::clone(&driver));
         if force_warm_up || session.external_id.is_some() {
-            // 装入驱动前先完成预热确认：失败立即回收不留死句柄；启动期事件留在 rx 内交事件泵顺序处理。
+            // 装入驱动前先完成预热确认：失败立即有界回收不留死句柄，防卡死 `driver_init` 锁。
             if let Err(err) = driver.warm_up().await {
-                stop_driver(driver).await;
+                stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
                 driver_guard.disarm();
                 return Err(provider_err(err));
             }
@@ -293,7 +323,7 @@ impl LiveSession {
         let (generation, session_to_emit) = match post_check {
             Ok(installed) => installed,
             Err(outcome) => {
-                stop_driver(driver).await;
+                stop_driver_bounded(driver, STOP_DRIVER_TIMEOUT).await;
                 driver_guard.disarm();
                 return outcome;
             }
@@ -389,4 +419,106 @@ fn shutting_down_err() -> SessionError {
 
 fn unregistered_provider_err(kind: mesh_protocol::ProviderKind) -> SessionError {
     SessionError::Provider(format!("未注册厂商: {}", kind.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::test_support::{TestHub, TestResult};
+    use mesh_protocol::{ApprovalDecision, PermissionMode, ProviderInfo, ProviderKind};
+    use mesh_providers::{
+        DriverEvent, DriverProcessStatus, MockDriver, ProviderError, SessionDriver, TurnInput,
+    };
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn ensure_driver_bounds_hung_stop_when_warm_up_fails() -> TestResult {
+        struct HungStopWarmFailDriver;
+        #[async_trait::async_trait]
+        impl DriverSession for HungStopWarmFailDriver {
+            async fn warm_up(&self) -> Result<(), ProviderError> {
+                Err(ProviderError::Process("模拟预热失败".into()))
+            }
+            async fn send_turn(&self, _: TurnInput) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn steer(&self, _: &TurnInput) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn compact(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn respond_approval(
+                &self,
+                _: &str,
+                _: ApprovalDecision,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_model(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: bool,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn process_status(&self) -> DriverProcessStatus {
+                DriverProcessStatus {
+                    alive: false,
+                    pid: None,
+                }
+            }
+            async fn stop(&self) -> Result<(), ProviderError> {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        struct HungStopProvider;
+        #[async_trait::async_trait]
+        impl SessionDriver for HungStopProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Mock
+            }
+            async fn probe(&self) -> ProviderInfo {
+                MockDriver::new().probe().await
+            }
+            async fn open(
+                &self,
+                _: SessionLaunchSpec,
+            ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>
+            {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                Ok((Box::new(HungStopWarmFailDriver), rx))
+            }
+        }
+
+        let hub = TestHub::with_drivers("hung-stop", vec![Arc::new(HungStopProvider)]).await?;
+        let s = hub
+            .create_session(ProviderKind::Mock, None, None, None)
+            .await?;
+        let live = hub.manager.live_for(&s.id).await?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            live.ensure_driver_warm(&hub.manager.engine),
+        )
+        .await
+        .map_err(|_| "ensure_driver_warm 不得被挂死的 stop() 永久阻塞")?;
+        assert!(matches!(res, Err(SessionError::Provider(_))));
+        assert!(live.driver_init.try_lock().is_ok());
+        Ok(())
+    }
 }

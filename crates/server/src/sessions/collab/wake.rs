@@ -320,16 +320,25 @@ impl SessionManager {
         child_id: &str,
         request_id: &str,
     ) -> bool {
-        let Some(child_live) = self.lives.lock().await.get(child_id).cloned() else {
+        if let Some(child_live) = self.lives.lock().await.get(child_id).cloned() {
+            return child_live_has_awaiting_question(&child_live, parent_id, request_id).await;
+        }
+        // Hub 重启或空闲驱逐后的冷子会话可能仍留有持久化 `deferred + awaiting_parent` 提问，
+        // 须回读存储真源以免唤醒路径误返 `Ok(false)` 将其静默吞掉。
+        let Ok(stored) = self.stored_session(child_id).await else {
             return false;
         };
-        let state = child_live.inner.lock().await;
-        !state.session.archived
-            && state.session.parent_id.as_deref() == Some(parent_id)
-            && state
-                .pending_questions
-                .iter()
-                .any(|q| q.id == request_id && q.awaiting_parent)
+        if stored.archived || stored.parent_id.as_deref() != Some(parent_id) {
+            return false;
+        }
+        let deferred =
+            crate::sessions::records::load_pending_deferred_questions(&self.engine, child_id).await;
+        if let Some(child_live) = self.lives.lock().await.get(child_id).cloned() {
+            return child_live_has_awaiting_question(&child_live, parent_id, request_id).await;
+        }
+        deferred
+            .iter()
+            .any(|q| q.id == request_id && q.deferred && q.awaiting_parent)
     }
 
     async fn collect_valid_unhandled_turns(
@@ -376,6 +385,21 @@ impl SessionManager {
         }
         Ok(pending)
     }
+}
+
+/// 校验已驻留内存的子会话是否仍未归档、归属指定父会话且挂有对应 `awaiting_parent` 提问。
+async fn child_live_has_awaiting_question(
+    child_live: &LiveSession,
+    parent_id: &str,
+    request_id: &str,
+) -> bool {
+    let state = child_live.inner.lock().await;
+    !state.session.archived
+        && state.session.parent_id.as_deref() == Some(parent_id)
+        && state
+            .pending_questions
+            .iter()
+            .any(|q| q.id == request_id && q.awaiting_parent)
 }
 
 /// 仅确认属于当前未处理集合、且在最终提示词中完整可见的轮次；

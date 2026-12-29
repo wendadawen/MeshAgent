@@ -23,7 +23,8 @@ mod reserve;
 
 use queue::resolve_deferred_questions;
 pub(super) use queue::{
-    enqueue, enqueue_preserving_gate, launch_promoted_message, settle_after_turn, try_steer,
+    SteerOutcome, enqueue, enqueue_preserving_gate, enqueue_with_resume, launch_promoted_message,
+    settle_after_turn, try_steer,
 };
 use reserve::{ReserveSpec, Reserved, reserve_turn};
 
@@ -325,7 +326,7 @@ async fn deliver(
     if let Some(commit) = handoff_commit {
         commit.commit(engine).await;
     }
-    if kind == TurnKind::Chat {
+    if kind == TurnKind::Chat && !raw_text.trim().is_empty() {
         let actor = if is_collab {
             DecisionActor::ParentSession
         } else {

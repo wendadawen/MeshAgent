@@ -207,14 +207,27 @@ pub(super) async fn archive_failed_child(
     parent_id: &str,
     child_id: &str,
 ) {
-    if let Err(archive_err) = coord
+    let archived = match coord
         .sessions
         .archive_owned_child(parent_id, child_id)
         .await
     {
-        tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
+        Ok(()) => true,
+        Err(archive_err) => {
+            tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
+            // 仅在底层确已落盘为 archived=true 时才吊销附属资源，避免写库失败误杀存活子会话。
+            coord
+                .sessions
+                .get_stored_session(child_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.archived)
+        }
+    };
+    if archived {
+        coord.cleanup_archived_child(child_id).await;
     }
-    coord.cleanup_archived_child(child_id).await;
 }
 
 /// 首轮派发超时/取消兜底守卫：Future 被 drop 时后台归档尚未完成首轮派发的孤儿子会话。
@@ -291,5 +304,43 @@ mod tests {
             assert!(reject_system_dir(Path::new("/private/etc/ssh")).is_err());
             assert!(reject_system_dir(Path::new("/")).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn archive_failed_child_skips_cleanup_when_child_not_archived() -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let h = crate::team::tests::make_harness(Duration::from_secs(5)).await?;
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cleaned);
+        h.coord.set_child_archive_cleanup(Arc::new(move |_| {
+            let flag = Arc::clone(&flag);
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+        }));
+        let parent = h
+            .create_parent("父", mesh_protocol::PermissionMode::Auto)
+            .await?;
+        let other = h
+            .create_parent("他父", mesh_protocol::PermissionMode::Auto)
+            .await?;
+        let child = h
+            .hub
+            .create_child(
+                &parent.id,
+                "子",
+                "mock-a",
+                mesh_protocol::PermissionMode::Auto,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        // 传入错误 parent_id 使 archive_owned_child 失败且子会话仍未归档：不得误调清理回调。
+        archive_failed_child(&h.coord, &other.id, &child.id).await;
+        assert!(!cleaned.load(Ordering::SeqCst));
+        // 归档成功后正常触发清理回调。
+        archive_failed_child(&h.coord, &parent.id, &child.id).await;
+        assert!(cleaned.load(Ordering::SeqCst));
+        Ok(())
     }
 }

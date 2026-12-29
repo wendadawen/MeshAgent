@@ -1,12 +1,14 @@
 //! 排队消息原地编辑、搁置队列一键恢复与跨会话全文搜索门面。
 
-use mesh_protocol::{SessionSearchHit, SessionStatus};
+use mesh_protocol::{QueuedMessage, SessionSearchHit, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::queue_state::{QueueGate, check_message_text_bytes, check_queue_text_budget};
+use crate::sessions::queue_state::{
+    QueueGate, check_message_text_bytes, check_queue_text_budget, queue_snapshot,
+};
 use crate::sessions::turn::settle_after_turn;
 
 /// 打断失败后将已提升到队首的排队消息回滚回原位置，失败时显式记录告警。
@@ -18,16 +20,31 @@ pub(in crate::sessions) async fn rollback_promoted_queue_item(
     orig_pos: usize,
 ) {
     let res = live
-        .edit_queue(engine, |state| {
-            if let Some(cur) = state.queue.iter().position(|item| item.id == qid)
-                && cur != orig_pos
-                && let Some(item) = state.queue.remove(cur)
-            {
-                let dest = orig_pos.min(state.queue.len());
-                state.queue.insert(dest, item);
-            }
-            Ok(())
-        })
+        .commit_queue_edit(
+            engine,
+            |state| {
+                let mut queue = queue_snapshot(&state.queue);
+                let move_to = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == qid)
+                    .filter(|&cur| cur != orig_pos)
+                    .map(|cur| (cur, orig_pos.min(state.queue.len().saturating_sub(1))));
+                if let Some((cur, dest)) = move_to {
+                    let item = queue.remove(cur);
+                    queue.insert(dest, item);
+                }
+                Ok((queue, state.is_queue_held(), move_to))
+            },
+            |state, move_to| {
+                if let Some((cur, dest)) = move_to
+                    && let Some(item) = state.queue.remove(cur)
+                {
+                    let clamped = dest.min(state.queue.len());
+                    state.queue.insert(clamped, item);
+                }
+            },
+        )
         .await;
     if let Err(err) = res {
         tracing::warn!(session_id, "打断失败后回滚队列插队顺序失败: {err}");
@@ -35,6 +52,49 @@ pub(in crate::sessions) async fn rollback_promoted_queue_item(
 }
 
 impl SessionManager {
+    /// 取消排队中尚未发送的消息（写库成功后再移除内存队列与清理关联异步提问占位）。
+    pub async fn cancel_queued_message(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<QueuedMessage, SessionError> {
+        let live = self.live_for(session_id).await?;
+        live.touch().await;
+        let _action = live.action.lock().await;
+        live.commit_queue_edit(
+            &self.engine,
+            |state| {
+                let not_found = || SessionError::NotFound(queue_id.to_owned());
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == queue_id)
+                    .ok_or_else(not_found)?;
+                if state.gate == QueueGate::Promoting && pos == 0 {
+                    return Err(not_found());
+                }
+                let mut queue = queue_snapshot(&state.queue);
+                queue.remove(pos);
+                let held = state.gate == QueueGate::Held && !queue.is_empty();
+                Ok((queue, held, ()))
+            },
+            |state, ()| {
+                let removed = state.take_queued(queue_id);
+                if removed.is_ok() {
+                    state.clear_deferred_answer_owner(queue_id);
+                    if state.queue.is_empty()
+                        && state.system_queue.is_empty()
+                        && state.gate == QueueGate::Held
+                    {
+                        state.gate = QueueGate::Open;
+                    }
+                }
+                removed
+            },
+        )
+        .await?
+    }
+
     /// 原地修改排队中尚未发送的消息正文（不改变原排队位置与已附加图片；已提升队首不可改）。
     pub async fn update_queued_message(
         &self,
@@ -46,32 +106,40 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        live.edit_queue(&self.engine, |state| {
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            let pos = state
-                .queue
-                .iter()
-                .position(|item| item.id == queue_id)
-                .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
-            if state.gate == QueueGate::Promoting && pos == 0 {
-                return Err(SessionError::NotFound(queue_id.to_owned()));
-            }
-            let Some(item) = state.queue.get(pos) else {
-                return Err(SessionError::NotFound(queue_id.to_owned()));
-            };
-            if trimmed.is_empty() && item.images.is_empty() {
-                return Err(SessionError::InvalidInput("消息不能为空".into()));
-            }
-            check_message_text_bytes(trimmed)?;
-            let old_len = item.text.len();
-            check_queue_text_budget(&state.queue, old_len, trimmed.len())?;
-            if let Some(item) = state.queue.get_mut(pos) {
-                item.text = trimmed.to_owned();
-            }
-            Ok(())
-        })
+        live.commit_queue_edit(
+            &self.engine,
+            |state| {
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == queue_id)
+                    .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+                if state.gate == QueueGate::Promoting && pos == 0 {
+                    return Err(SessionError::NotFound(queue_id.to_owned()));
+                }
+                let Some(item) = state.queue.get(pos) else {
+                    return Err(SessionError::NotFound(queue_id.to_owned()));
+                };
+                if trimmed.is_empty() && item.images.is_empty() {
+                    return Err(SessionError::InvalidInput("消息不能为空".into()));
+                }
+                check_message_text_bytes(trimmed)?;
+                check_queue_text_budget(&state.queue, item.text.len(), trimmed.len())?;
+                let mut queue = queue_snapshot(&state.queue);
+                if let Some(preview) = queue.get_mut(pos) {
+                    preview.text = trimmed.to_owned();
+                }
+                Ok((queue, state.is_queue_held(), ()))
+            },
+            |state, ()| {
+                if let Some(item) = state.queue.iter_mut().find(|item| item.id == queue_id) {
+                    item.text = trimmed.to_owned();
+                }
+            },
+        )
         .await
     }
 
@@ -95,13 +163,16 @@ impl SessionManager {
             self.clear_auto_continue_paused(session_id, is_top_level)
                 .await?;
         }
-        live.edit_queue(&self.engine, |state| {
-            state.open_gate_for_resume();
-            if !busy && state.session.status == SessionStatus::Error {
-                state.session.status = SessionStatus::Idle;
-            }
-            Ok(())
-        })
+        live.commit_queue_edit(
+            &self.engine,
+            |state| Ok((queue_snapshot(&state.queue), false, ())),
+            |state, ()| {
+                state.open_gate_for_resume();
+                if !busy && state.session.status == SessionStatus::Error {
+                    state.session.status = SessionStatus::Idle;
+                }
+            },
+        )
         .await?;
         if !busy && has_work {
             settle_after_turn(&self.engine, &live).await?;

@@ -259,3 +259,33 @@ fn summary_keeps_images_empty_failed_tools_rollback_across_tool_and_truncation_e
     assert!(truncated.contains('…'));
     assert!(truncated.ends_with("尾部指令"));
 }
+
+#[test]
+fn stream_rollback_does_not_erase_assistant_reply_across_user_or_steer_boundary() {
+    let events = vec![
+        env(
+            1,
+            Event::TextDelta {
+                text: "已确认答复".into(),
+            },
+        ),
+        env(
+            2,
+            Event::UserSteered {
+                turn_id: "t1".into(),
+                text: "插话新指令".into(),
+                images: vec![],
+            },
+        ),
+        env(
+            3,
+            Event::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 20,
+            },
+        ),
+    ];
+    let rendered = render_event_summary(&events, handoff_opts(4096));
+    assert!(rendered.contains("已确认答复"));
+    assert!(rendered.contains("插话新指令"));
+}

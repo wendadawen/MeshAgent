@@ -172,12 +172,12 @@ pub(super) async fn on_context(
     let limit = limit.map(|l| l.min(i64::MAX as u64));
     let ((rev, session), effective_used) = {
         let mut state = live.inner.lock().await;
-        // 普通回合发生自动压缩时同样建立高水位守卫，阻断迟到旧高水位把上下文回弹超阈值。
+        // 普通回合发生自动压缩（含同长回合第二次及以上自动压缩）时重建高水位守卫，阻断旧高水位回弹。
         if reset == Some(ContextResetKind::Compact)
             && state
                 .current_turn
                 .as_ref()
-                .is_some_and(|turn| turn.compact.is_none())
+                .is_some_and(|turn| turn.compact.as_ref().is_none_or(|c| c.measured_post))
         {
             let pre_used = state.session.context_used;
             if let Some(turn) = state.current_turn.as_mut() {

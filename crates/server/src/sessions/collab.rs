@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
-use crate::sessions::live::is_busy;
+use crate::sessions::live::{MAX_LAUNCH_RETRIES, is_busy};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 use crate::util::now_ms;
@@ -145,6 +145,7 @@ impl SessionManager {
         if configured.is_empty() {
             return Ok((BTreeMap::new(), false));
         }
+        let cache_epoch = self.engine.delegation_probe_cache.read().await.epoch();
         let mut set = tokio::task::JoinSet::new();
         for (provider, ids) in configured {
             let providers = Arc::clone(&self.engine.providers);
@@ -160,12 +161,30 @@ impl SessionManager {
             };
             let Some(info) = probed else {
                 tracing::warn!(provider = provider.as_str(), "派工授权模型探测未返回结果");
+                self.engine
+                    .delegation_probe_cache
+                    .write()
+                    .await
+                    .remove(cache_epoch, provider);
                 probe_failed = true;
                 continue;
             };
             if !info.available {
+                self.engine.delegation_probe_cache.write().await.record(
+                    cache_epoch,
+                    provider,
+                    false,
+                    Vec::new(),
+                );
                 continue;
             }
+            let avail_ids: Vec<String> = info.models.iter().map(|m| m.id.clone()).collect();
+            self.engine.delegation_probe_cache.write().await.record(
+                cache_epoch,
+                provider,
+                true,
+                avail_ids,
+            );
             let models: Vec<ModelInfo> = ids
                 .into_iter()
                 .filter_map(|id| info.models.iter().find(|m| m.id == id).cloned())
@@ -178,6 +197,7 @@ impl SessionManager {
     }
 
     /// 检查指定 `(provider, model)` 是否同时处于全局派工授权清单且当前厂商可用（默认拒绝）。
+    /// 探测结果同步写入短期缓存，供 `archive_locks -> child.action` 临界区内无阻塞复核。
     pub(super) async fn is_model_delegated(
         &self,
         provider: ProviderKind,
@@ -194,10 +214,51 @@ impl SessionManager {
         if !ids.iter().any(|id| id == model) {
             return Ok(false);
         }
+        let cache_epoch = self.engine.delegation_probe_cache.read().await.epoch();
         let Some(info) = self.engine.providers.probe_one(provider).await else {
+            self.engine
+                .delegation_probe_cache
+                .write()
+                .await
+                .remove(cache_epoch, provider);
             return Ok(false);
         };
+        let avail_ids: Vec<String> = info.models.iter().map(|m| m.id.clone()).collect();
+        self.engine.delegation_probe_cache.write().await.record(
+            cache_epoch,
+            provider,
+            info.available,
+            avail_ids,
+        );
         Ok(info.available && info.models.iter().any(|m| m.id == model))
+    }
+
+    /// 临界区内无阻塞复核派工授权：实时读取配置清单并仅查探测缓存，缓存未命中或过期返回 `Ok(None)`。
+    pub(super) async fn is_model_delegated_cached(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+    ) -> Result<Option<bool>, SessionError> {
+        const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(Some(false));
+        }
+        let configured = load_raw_delegated_models(&self.engine).await?;
+        let Some(ids) = configured.get(&provider) else {
+            return Ok(Some(false));
+        };
+        if !ids.iter().any(|id| id == model) {
+            return Ok(Some(false));
+        }
+        let cache = self.engine.delegation_probe_cache.read().await;
+        let Some((at, available, avail_ids)) = cache.get(&provider) else {
+            return Ok(None);
+        };
+        if at.elapsed() > PROBE_CACHE_TTL {
+            return Ok(None);
+        }
+        Ok(Some(*available && avail_ids.iter().any(|id| id == model)))
     }
 
     /// 校验独立派工授权与父子归属后向子会话派发一轮，按准确 `turn_id` 持久化启动并返回已保存的 `CollabTurn`。
@@ -235,19 +296,53 @@ impl SessionManager {
         // 派工方需同步得知拉起失败，锁序固定为 `archive_locks[parent_id] -> child.action`（与归档完全一致），
         // 消除 ensure_driver 后被并发回收的空窗，并串行阻断父归档插入 reserve_turn 与 upsert_collab_turn 之间。
         let archive_lock = self.archive_locks.get_or_create(parent_id);
-        let (_archive_guard, _action) = loop {
-            live.ensure_driver(&self.engine).await?;
-            let archive_guard = archive_lock.lock().await;
-            let action = live.action.lock().await;
-            let mut state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
+        let (_archive_guard, _action) = {
+            let mut acquired = None;
+            for _ in 0..=MAX_LAUNCH_RETRIES {
+                live.ensure_driver(&self.engine).await?;
+                let archive_guard = archive_lock.lock().await;
+                let action = live.action.lock().await;
+                let (has_driver, p, m) = {
+                    let mut state = live.inner.lock().await;
+                    if state.session.archived {
+                        return Err(SessionError::Archived);
+                    }
+                    let ok = state.driver.is_some();
+                    if ok {
+                        state.mark_active(now_ms());
+                    }
+                    (ok, state.session.provider, state.session.model.clone())
+                };
+                if !has_driver {
+                    continue;
+                }
+                // 仅在临界区内查探测缓存，未命中则释放双锁探测后再重试，防慢 CLI 阻塞归档/打断。
+                match self.is_model_delegated_cached(p, &m).await? {
+                    Some(true) => {
+                        acquired = Some((archive_guard, action));
+                        break;
+                    }
+                    Some(false) => {
+                        return Err(SessionError::InvalidInput(format!(
+                            "模型 {}:{} 未获全局派工授权或当前不可用",
+                            p.as_str(),
+                            m
+                        )));
+                    }
+                    None => {
+                        drop(action);
+                        drop(archive_guard);
+                        if !self.is_model_delegated(p, &m).await? {
+                            return Err(SessionError::InvalidInput(format!(
+                                "模型 {}:{} 未获全局派工授权或当前不可用",
+                                p.as_str(),
+                                m
+                            )));
+                        }
+                    }
+                }
             }
-            if state.driver.is_some() {
-                state.mark_active(now_ms());
-                drop(state);
-                break (archive_guard, action);
-            }
+            acquired.ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?
         };
         let child_snapshot = {
             let state = live.inner.lock().await;

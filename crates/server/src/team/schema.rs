@@ -32,13 +32,15 @@ pub(super) fn is_builtin_team_tool(
     if low.is_empty() {
         return false;
     }
-    let candidate = low
+    let Some(candidate) = low
         .strip_prefix(&format!("mcp__{TEAM_MCP_NAME}__"))
         .or_else(|| low.strip_prefix(&format!("mcp_{TEAM_MCP_NAME}_")))
         .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}:")))
         .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}/")))
         .or_else(|| low.strip_prefix(&format!("{TEAM_MCP_NAME}.")))
-        .unwrap_or(&low);
+    else {
+        return false;
+    };
     TEAM_TOOL_NAMES.contains(&candidate)
 }
 
@@ -215,6 +217,17 @@ mod tests {
         assert!(!super::is_builtin_team_tool(
             &session,
             "mcp_mesh_team_unknown",
+            true
+        ));
+        // 严禁裸名或伪造第三方服务器前缀绕过 Ask 人工审批。
+        assert!(!super::is_builtin_team_tool(
+            &session,
+            "mesh_team_list_models",
+            true
+        ));
+        assert!(!super::is_builtin_team_tool(
+            &session,
+            "mcp__evil__mesh_team_spawn_child",
             true
         ));
         session.parent_id = Some("root".into());

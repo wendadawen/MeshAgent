@@ -48,6 +48,14 @@ fn compact_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// 判断底层驱动回报审批失败是否源于审批已失效/被取消（而非进程级致命故障）。
+pub(in crate::sessions) fn is_stale_approval_error(msg: &str) -> bool {
+    msg.contains("失效")
+        || msg.contains("不存在")
+        || msg.contains("未找到待处理")
+        || msg.contains("已取消")
+}
+
 pub(super) async fn on_approval(
     engine: &Engine,
     live: &LiveSession,
@@ -76,18 +84,43 @@ pub(super) async fn on_approval(
         }
     };
     if auto_allow {
-        let driver = live
-            .inner
-            .lock()
-            .await
-            .driver
-            .clone()
-            .ok_or_else(|| SessionError::Provider("自动审批时驱动未就绪".into()))?;
-        // 无法确定响应是否已被底层消费，不盲目重试或重复提交人工审批。
-        return driver
+        let driver = {
+            let state = live.inner.lock().await;
+            if state.current_turn.is_none() || state.interrupting() {
+                tracing::debug!(
+                    session_id = %live.id,
+                    approval_id,
+                    "回合已结束或正在打断，跳过内置工具自动审批"
+                );
+                return Ok(());
+            }
+            state
+                .driver
+                .clone()
+                .ok_or_else(|| SessionError::Provider("自动审批时驱动未就绪".into()))?
+        };
+        // 无法确定响应是否已被底层消费，不盲目重试或重复提交人工审批；
+        // 打断/收尾期或审批已失效导致的回报失败不得触发 abort_pump 误杀健康驱动。
+        if let Err(err) = driver
             .respond_approval(&approval_id, mesh_protocol::ApprovalDecision::Allow)
             .await
-            .map_err(provider_err);
+        {
+            let msg = err.to_string();
+            let graceful = {
+                let state = live.inner.lock().await;
+                state.current_turn.is_none() || state.interrupting()
+            } || is_stale_approval_error(&msg);
+            if graceful {
+                tracing::warn!(
+                    session_id = %live.id,
+                    approval_id,
+                    "内置工具自动审批回报失败（回合中断或请求已失效），保留健康驱动: {msg}"
+                );
+                return Ok(());
+            }
+            return Err(provider_err(err));
+        }
+        return Ok(());
     }
     let ((rev, session), request) = {
         let mut state = live.inner.lock().await;
@@ -395,6 +428,149 @@ mod tests {
             }
         }
         assert!(saw_error, "无活跃回合忙态兜底必须持久化广播 Error 快照");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_approval_failure_during_interrupt_or_stale_keeps_driver_alive() -> TestResult {
+        use mesh_providers::{DriverEvent, DriverProcessStatus, DriverSession, ProviderError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubDriver {
+            err_msg: &'static str,
+            stops: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl DriverSession for StubDriver {
+            async fn warm_up(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn send_turn(
+                &self,
+                _input: mesh_providers::TurnInput,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn steer(&self, _input: &mesh_providers::TurnInput) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn compact(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn respond_approval(
+                &self,
+                _approval_id: &str,
+                _decision: mesh_protocol::ApprovalDecision,
+            ) -> Result<(), ProviderError> {
+                Err(ProviderError::Process(self.err_msg.into()))
+            }
+            async fn respond_question(
+                &self,
+                _question_id: &str,
+                _answer: &str,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_model(
+                &self,
+                _model: &str,
+                _effort: Option<&str>,
+                _fast: bool,
+                _thinking: bool,
+                _context_tier: Option<&str>,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_permission(
+                &self,
+                _permission: mesh_protocol::PermissionMode,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn process_status(&self) -> DriverProcessStatus {
+                DriverProcessStatus {
+                    alive: true,
+                    pid: None,
+                }
+            }
+            async fn stop(&self) -> Result<(), ProviderError> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for (interrupting, err_msg, want_ok, want_interrupted) in [
+            (true, "broken pipe on cancelled turn", false, true),
+            (false, "未找到待处理的审批请求", true, false),
+        ] {
+            let (hub, live) = harness().await?;
+            let manager = &hub.manager;
+            let stops = Arc::new(AtomicUsize::new(0));
+            let generation = {
+                let mut state = live.inner.lock().await;
+                state.begin_test_turn("t-auto");
+                if let Some(turn) = state.current_turn.as_mut() {
+                    turn.interrupting = interrupting;
+                }
+                state.session.status = SessionStatus::Running;
+                state.driver = Some(Arc::new(StubDriver {
+                    err_msg,
+                    stops: Arc::clone(&stops),
+                }));
+                state.driver_gen
+            };
+            *manager.engine.auto_approve_tool.write().await = Some(Arc::new(|_, _| true));
+            let mut events = manager.subscribe();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(DriverEvent::ApprovalRequested {
+                approval_id: "ap-auto".into(),
+                tool_name: "mesh_team_list_models".into(),
+                summary: String::new(),
+                detail: None,
+            })?;
+            tx.send(DriverEvent::TurnFinished {
+                ok: want_ok,
+                interrupted: want_interrupted,
+                error: None,
+                usage: None,
+            })?;
+            let pump_task = tokio::spawn(super::super::run_pump(
+                rx,
+                manager.engine.clone(),
+                live.clone(),
+                generation,
+                None,
+            ));
+            let finish = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let env = events.recv().await?;
+                    if let Event::TurnFinished {
+                        ok, interrupted, ..
+                    } = env.event
+                    {
+                        return Ok::<_, tokio::sync::broadcast::error::RecvError>((
+                            ok,
+                            interrupted,
+                        ));
+                    }
+                }
+            })
+            .await??;
+            assert_eq!(finish, (want_ok, want_interrupted));
+            assert_eq!(stops.load(Ordering::SeqCst), 0);
+            {
+                let state = live.inner.lock().await;
+                assert_eq!(state.session.status, SessionStatus::Idle);
+                assert!(state.driver.is_some());
+            }
+            drop(tx);
+            pump_task.await?;
+            assert_eq!(stops.load(Ordering::SeqCst), 0);
+        }
         Ok(())
     }
 }

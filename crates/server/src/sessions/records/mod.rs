@@ -1,6 +1,7 @@
 //! 会话落盘、内存装载与字段更新。
 
 mod model;
+mod permission;
 mod validate;
 
 use std::collections::BTreeMap;
@@ -324,112 +325,6 @@ impl SessionManager {
             },
         )
         .await
-    }
-
-    pub async fn set_permission(
-        &self,
-        session_id: &str,
-        permission: PermissionMode,
-    ) -> Result<Session, SessionError> {
-        const MAX_SYNC_RETRIES: usize = 4;
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        // 复核子会话权限上限：Ask 父会话禁止将其子会话提权为 Auto。
-        let parent_id = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            state.session.parent_id.clone()
-        };
-        if permission == PermissionMode::Auto
-            && let Some(pid) = parent_id.as_deref()
-        {
-            let parent = self.get_session(pid).await?;
-            if parent.permission != PermissionMode::Auto {
-                return Err(SessionError::InvalidInput(
-                    "Ask 模式父会话的子会话不允许提权为 Auto".into(),
-                ));
-            }
-        }
-        let mut synced_driver: Option<(
-            Arc<dyn mesh_providers::DriverSession>,
-            u64,
-            PermissionMode,
-        )> = None;
-        let mut ready = false;
-        for _ in 0..=MAX_SYNC_RETRIES {
-            let sync_target = {
-                let state = live.inner.lock().await;
-                if state.session.archived {
-                    return Err(SessionError::Archived);
-                }
-                match state.driver.clone() {
-                    None => None,
-                    Some(_)
-                        if synced_driver
-                            .as_ref()
-                            .is_some_and(|(_, g, _)| *g == state.driver_gen) =>
-                    {
-                        None
-                    }
-                    Some(driver) => Some((driver, state.driver_gen, state.session.permission)),
-                }
-            };
-            let Some((driver, driver_gen, prev_perm)) = sync_target else {
-                ready = true;
-                break;
-            };
-            if let Err(err) = driver.set_permission(permission).await {
-                if live.inner.lock().await.driver_gen != driver_gen {
-                    continue;
-                }
-                return Err(SessionError::Provider(err.to_string()));
-            }
-            synced_driver = Some((driver, driver_gen, prev_perm));
-        }
-        if !ready {
-            return Err(SessionError::Provider("驱动持续重建，未能同步权限".into()));
-        }
-        let updated = match live
-            .commit_session_update(
-                &self.engine,
-                |state| {
-                    if state.session.archived {
-                        return Err(SessionError::Archived);
-                    }
-                    let mut updated = state.session.clone();
-                    updated.permission = permission;
-                    updated.updated_at = now_ms();
-                    Ok(updated)
-                },
-                |state, saved| {
-                    state.session.permission = saved.permission;
-                    state.session.updated_at = saved.updated_at;
-                },
-            )
-            .await
-        {
-            Ok(updated) => updated,
-            Err(err) => {
-                // 落盘失败时回滚已同步的活跃驱动权限；若回滚失败则摘除驱动并落盘离线快照。
-                if let Some((driver, driver_gen, prev_perm)) = synced_driver
-                    && driver.set_permission(prev_perm).await.is_err()
-                {
-                    let taken = {
-                        let mut state = live.inner.lock().await;
-                        if state.driver_gen == driver_gen {
-                            state.take_driver()
-                        } else {
-                            (None, None)
-                        }
-                    };
-                    live.retire_and_persist(&self.engine, taken, false).await;
-                }
-                return Err(err);
-            }
-        };
-        Ok(self.engine.enrich(updated).await)
     }
 
     pub async fn rename_session(

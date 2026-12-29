@@ -299,6 +299,8 @@ pub(super) fn render_event_summary<'a>(
                     &mut reply,
                     &mut reply_chars,
                 );
+                // 跨用户/插话边界后的回滚不得再抹除上一轮已刷入的助手回复块。
+                flushed_replies.clear();
                 let stripped = strip_continuity_preamble(text.as_str());
                 let raw_shown = if opts.trim_user_text {
                     stripped.trim()

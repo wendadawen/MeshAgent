@@ -68,7 +68,7 @@ async fn lag_recovery_rewakes_pending_question_that_was_never_notified() -> Resu
     assert_eq!(count_system_turns(&h.manager, &parent.id).await?, 1);
 
     // 模拟事件订阅滞后丢失了通知：清空已唤醒记录，再按存储真源补挂。
-    h.coord.notified_questions.lock().await.clear();
+    h.coord.questions.lock().await.notified.clear();
     recover_after_lag(&h.coord).await;
     wait_turn_done(&mut rx, &parent.id, false).await?;
     assert_eq!(
@@ -462,41 +462,34 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
     // 1. 差集裁剪校验：查询真源期间并发新增的 Q2 绝不被 prev_keys \ active_keys 误删。
     let stale_key = ("c-old".to_owned(), "q-old".to_owned(), 1i64);
     let fresh_key = ("c-new".to_owned(), "q-new".to_owned(), 2i64);
-    coord
-        .notified_questions
-        .lock()
-        .await
-        .insert(stale_key.clone());
-    coord
-        .armed_escalations
-        .lock()
-        .await
-        .insert(stale_key.clone());
+    {
+        let mut q = coord.questions.lock().await;
+        q.notified.insert(stale_key.clone());
+        q.armed.insert(stale_key.clone(), (1, None));
+    }
     let prev = coord.snapshot_question_keys().await;
-    coord
-        .notified_questions
-        .lock()
-        .await
-        .insert(fresh_key.clone());
-    coord
-        .armed_escalations
-        .lock()
-        .await
-        .insert(fresh_key.clone());
+    {
+        let mut q = coord.questions.lock().await;
+        q.notified.insert(fresh_key.clone());
+        q.armed.insert(fresh_key.clone(), (2, None));
+    }
     coord
         .retain_notified_questions(&prev, &HashSet::new())
         .await;
-    assert!(!coord.notified_questions.lock().await.contains(&stale_key));
-    assert!(!coord.armed_escalations.lock().await.contains(&stale_key));
-    assert!(coord.notified_questions.lock().await.contains(&fresh_key));
-    assert!(coord.armed_escalations.lock().await.contains(&fresh_key));
+    {
+        let q = coord.questions.lock().await;
+        assert!(!q.notified.contains(&stale_key));
+        assert!(!q.armed.contains_key(&stale_key));
+        assert!(q.notified.contains(&fresh_key));
+        assert!(q.armed.contains_key(&fresh_key));
+    }
 
     // 2. 已通知过的待决提问，若滞后期间父会话真实失败转为 Error，补扫必须直接上报给人并清理去重键。
     let (child_id, _) =
         super::spawn_mock_child(&coord, &parent.id, "滞后提问子", "[ask_question]").await?;
     let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
     let q_key = (child_id.clone(), q.id.clone(), q.created_at);
-    coord.notified_questions.lock().await.insert(q_key.clone());
+    coord.questions.lock().await.notified.insert(q_key.clone());
     hub.manager
         .send_message(&parent.id, "[fail_on_signal]", Vec::new(), false)
         .await
@@ -526,7 +519,7 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
         |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &q.id),
     )
     .await?;
-    assert!(!coord.notified_questions.lock().await.contains(&q_key));
+    assert!(!coord.questions.lock().await.notified.contains(&q_key));
     assert!(
         hub.manager
             .list_collab_pending_questions(Some(&parent.id))
@@ -547,7 +540,7 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
         super::spawn_mock_child(&coord, &paused_parent.id, "暂停提问子", "[ask_question]").await?;
     let pq = wait_question_request(&mut rx, &paused_child, Some(true)).await?;
     let pq_key = (paused_child.clone(), pq.id.clone(), pq.created_at);
-    coord.notified_questions.lock().await.insert(pq_key.clone());
+    coord.questions.lock().await.notified.insert(pq_key.clone());
     hub.store
         .set_auto_continue_paused(&paused_parent.id, true)
         .await
@@ -560,7 +553,7 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
         |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &pq.id),
     )
     .await?;
-    assert!(!coord.notified_questions.lock().await.contains(&pq_key));
+    assert!(!coord.questions.lock().await.notified.contains(&pq_key));
     assert!(
         hub.manager
             .list_collab_pending_questions(Some(&paused_parent.id))

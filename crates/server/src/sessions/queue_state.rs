@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use mesh_protocol::{Event, ImageAttachment, QueuedMessage, SessionStatus};
+use mesh_protocol::{Event, ImageAttachment, ProviderKind, QueuedMessage, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
@@ -15,6 +15,10 @@ const WAKE_SEPARATOR: &str = "\n\n";
 pub(in crate::sessions) const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
 pub(in crate::sessions) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// 单会话排队用户消息最大条数（与 `MAX_SYSTEM_QUEUE` 对齐，防止大量仅图/空壳消息堆放大）。
+pub(in crate::sessions) const MAX_QUEUE_LEN: usize = 32;
+/// 单会话排队图片 Base64 总字节硬上限（48 MiB，最多容纳约 2 条满额多图消息，防止内存无界增长）。
+pub(in crate::sessions) const MAX_QUEUE_IMAGES_BASE64_BYTES: usize = 48 * 1024 * 1024;
 
 /// 校验单条用户消息/拒绝理由/提问回答正文字节数不超过上限。
 pub(in crate::sessions) fn check_message_text_bytes(text: &str) -> Result<(), SessionError> {
@@ -27,6 +31,15 @@ pub(in crate::sessions) fn check_message_text_bytes(text: &str) -> Result<(), Se
 /// 统计队列中所有待发消息的正文总字节数。
 pub(in crate::sessions) fn queue_text_bytes(queue: &VecDeque<QueuedMessage>) -> usize {
     queue.iter().map(|m| m.text.len()).sum()
+}
+
+/// 统计队列中所有待发消息的图片 Base64 总字节数。
+pub(in crate::sessions) fn queue_image_bytes(queue: &VecDeque<QueuedMessage>) -> usize {
+    queue
+        .iter()
+        .flat_map(|m| m.images.iter())
+        .map(|img| img.data_base64.len())
+        .sum()
 }
 
 /// 校验新增或替换文本后队列总字节数不超出 `MAX_QUEUE_TOTAL_BYTES`。
@@ -42,6 +55,97 @@ pub(in crate::sessions) fn check_queue_text_budget(
         return Err(SessionError::InvalidInput(
             "排队消息总量超出上限，请等待处理或取消部分排队消息".into(),
         ));
+    }
+    Ok(())
+}
+
+/// 统一校验 Agy 会话在存在待答 `deferred` 异步提问期间禁止发送/出队图片附件。
+pub(in crate::sessions) fn check_agy_deferred_images(
+    state: &LiveState,
+    images: &[ImageAttachment],
+) -> Result<(), SessionError> {
+    if !images.is_empty()
+        && state.session.provider == ProviderKind::Agy
+        && state.pending_questions.iter().any(|q| q.deferred)
+    {
+        return Err(SessionError::InvalidInput(
+            "当前正在回答 Agy 的提问，仅支持纯文字回复，请移除图片后发送或直接点击上方选项卡片"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 统一校验入队条数、文本总字节与排队图片 Base64 总字节上限。
+pub(in crate::sessions) fn check_queue_enqueue_budget(
+    queue: &VecDeque<QueuedMessage>,
+    incoming_text_bytes: usize,
+    incoming_image_bytes: usize,
+) -> Result<(), SessionError> {
+    if queue.len() >= MAX_QUEUE_LEN {
+        return Err(SessionError::InvalidInput(format!(
+            "排队消息条数已达上限 {MAX_QUEUE_LEN}，请等待处理或取消部分排队消息"
+        )));
+    }
+    check_queue_text_budget(queue, 0, incoming_text_bytes)?;
+    let next_images = queue_image_bytes(queue).saturating_add(incoming_image_bytes);
+    if next_images > MAX_QUEUE_IMAGES_BASE64_BYTES {
+        return Err(SessionError::InvalidInput(
+            "排队图片总大小超出上限，请等待处理或取消部分排队消息".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 零堆分配严格校验标准 RFC-4648 Base64（无空白、合法填充、非空解码、末位填充比特归零）。
+pub(in crate::sessions) fn validate_base64_non_empty(raw: &str) -> Result<(), SessionError> {
+    let invalid = || SessionError::InvalidInput("图片 Base64 数据无效".into());
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return Err(SessionError::InvalidInput("图片数据不能为空".into()));
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(invalid());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let len = bytes.len();
+    for &b in &bytes[..len - 2] {
+        if val(b).is_none() {
+            return Err(invalid());
+        }
+    }
+    match (bytes[len - 2], bytes[len - 1]) {
+        (b'=', b'=') => {
+            let Some(v) = val(bytes[len - 3]) else {
+                return Err(invalid());
+            };
+            if v & 0x0f != 0 {
+                return Err(invalid());
+            }
+        }
+        (b'=', _) => return Err(invalid()),
+        (p, b'=') => {
+            let Some(v) = val(p) else {
+                return Err(invalid());
+            };
+            if v & 0x03 != 0 {
+                return Err(invalid());
+            }
+        }
+        (a, b) => {
+            if val(a).is_none() || val(b).is_none() {
+                return Err(invalid());
+            }
+        }
     }
     Ok(())
 }
@@ -153,21 +257,87 @@ impl LiveState {
 }
 
 impl LiveSession {
-    /// 在 `inner` 锁内修改队列相关状态，随后统一广播最新队列快照；修改失败则不广播。
-    pub(in crate::sessions) async fn edit_queue<R>(
+    /// 只读构建 `QueueUpdated` 载荷并先落盘 SQLite，成功后依次提交内存变更、再广播 `QueueUpdated`；
+    /// 写库失败时内存队列、`QueueGate` 与打断标志零污染（不克隆图片 Base64），广播时内存已同步。
+    pub(in crate::sessions) async fn commit_queue_edit<P, R>(
         &self,
         engine: &Engine,
-        edit: impl FnOnce(&mut LiveState) -> Result<R, SessionError>,
+        build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
+        apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
-        let (session_id, queue, held, out) = {
+        self.commit_queue_edit_with_resume(engine, false, build, apply)
+            .await
+    }
+
+    /// 同 `commit_queue_edit`；`clear_auto_continue_paused` 为真时在单事务内同时解除协作暂停标记，
+    /// 避免入队失败却提前解除暂停。
+    pub(in crate::sessions) async fn commit_queue_edit_with_resume<P, R>(
+        &self,
+        engine: &Engine,
+        clear_auto_continue_paused: bool,
+        build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
+        apply: impl FnOnce(&mut LiveState, P) -> R,
+    ) -> Result<R, SessionError> {
+        if !clear_auto_continue_paused {
+            let (session_id, queue, held, plan) = {
+                let state = self.inner.lock().await;
+                let (queue, held, plan) = build(&state)?;
+                (state.session.id.clone(), queue, held, plan)
+            };
+            let _guard = engine.publish_lock.lock().await;
+            let envelope = engine
+                .store
+                .append_event(Some(&session_id), Event::QueueUpdated { queue, held })
+                .await
+                .map_err(engine::map_store)?;
+            // 写库成功后先落内存再广播，防止订阅端收到 QueueUpdated 立即查详情读到旧队列。
+            let out = {
+                let mut state = self.inner.lock().await;
+                apply(&mut state, plan)
+            };
+            let _ = engine.events.send(envelope);
+            return Ok(out);
+        }
+        let mut gate = self.persist_gate.lock().await;
+        let (session, queue, held, plan, rev) = {
             let mut state = self.inner.lock().await;
-            let out = edit(&mut state)?;
-            let held = state.is_queue_held();
+            let (queue, held, plan) = build(&state)?;
+            let rev = state.advance_rev();
+            (state.session.clone(), queue, held, plan, rev)
+        };
+        let _guard = engine.publish_lock.lock().await;
+        let saved = engine
+            .store
+            .save_session_events_and_resume(
+                &session,
+                vec![Event::QueueUpdated { queue, held }],
+                true,
+            )
+            .await
+            .map_err(engine::map_store)?;
+        let out = {
+            let mut state = self.inner.lock().await;
+            let out = apply(&mut state, plan);
+            *gate = rev;
+            out
+        };
+        for envelope in saved {
+            let _ = engine.events.send(envelope);
+        }
+        Ok(out)
+    }
+
+    /// 仅落盘并广播当前内存队列快照（无状态修改）。
+    pub(in crate::sessions) async fn publish_queue_snapshot(
+        &self,
+        engine: &Engine,
+    ) -> Result<(), SessionError> {
+        let (session_id, queue, held) = {
+            let state = self.inner.lock().await;
             (
                 state.session.id.clone(),
                 queue_snapshot(&state.queue),
-                held,
-                out,
+                state.is_queue_held(),
             )
         };
         engine::publish(
@@ -176,36 +346,38 @@ impl LiveSession {
             Event::QueueUpdated { queue, held },
         )
         .await?;
-        Ok(out)
+        Ok(())
     }
 
     /// 广播当前队列状态（仅记录失败告警，不阻断主状态机推进）。
     pub(in crate::sessions) async fn broadcast_queue_state(&self, engine: &Engine, ctx: &str) {
-        if let Err(err) = self.edit_queue(engine, |_| Ok(())).await {
+        if let Err(err) = self.publish_queue_snapshot(engine).await {
             tracing::warn!(session_id = %self.id, "{ctx}广播队列状态失败: {err}");
         }
     }
 }
 
+/// 生成仅含图片元数据的排队消息预览（剥离 Base64 大载荷）。
+pub(in crate::sessions) fn queued_meta(msg: &QueuedMessage) -> QueuedMessage {
+    QueuedMessage {
+        id: msg.id.clone(),
+        text: msg.text.clone(),
+        queued_at: msg.queued_at,
+        images: msg
+            .images
+            .iter()
+            .map(|image| ImageAttachment {
+                name: image.name.clone(),
+                mime_type: image.mime_type.clone(),
+                data_base64: String::new(),
+            })
+            .collect(),
+    }
+}
+
 /// 队列广播与详情都只需要图片元数据；不克隆大图，原始数据留给出队或撤回。
 pub(in crate::sessions) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {
-    queue
-        .iter()
-        .map(|msg| QueuedMessage {
-            id: msg.id.clone(),
-            text: msg.text.clone(),
-            queued_at: msg.queued_at,
-            images: msg
-                .images
-                .iter()
-                .map(|image| ImageAttachment {
-                    name: image.name.clone(),
-                    mime_type: image.mime_type.clone(),
-                    data_base64: String::new(),
-                })
-                .collect(),
-        })
-        .collect()
+    queue.iter().map(queued_meta).collect()
 }
 
 /// 从队首起按字符上限合并系统唤醒；首条无论多长都单独成批。
@@ -228,40 +400,5 @@ fn drain_wake_batch(queue: &mut VecDeque<String>) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queued(items: &[&str]) -> VecDeque<String> {
-        items.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn wake_backlog_merges_into_one_turn_in_order() {
-        let mut queue = queued(&["任务 A 完成", "任务 B 完成", "任务 C 失败"]);
-        let merged = drain_wake_batch(&mut queue);
-        assert_eq!(
-            merged.as_deref(),
-            Some("任务 A 完成\n\n任务 B 完成\n\n任务 C 失败")
-        );
-        assert!(queue.is_empty());
-        assert!(drain_wake_batch(&mut queue).is_none());
-    }
-
-    #[test]
-    fn oversized_backlog_splits_into_batches_without_dropping_the_oldest() {
-        let big = "甲".repeat(MAX_WAKE_BATCH_CHARS - 3);
-        let mut queue = queued(&[&big, "紧随其后", "第三条"]);
-        // 首批只含最旧一条（再并入任何一条都会超限），其余顺序保留给下一批。
-        assert!(drain_wake_batch(&mut queue).is_some_and(|first| first == big));
-        assert_eq!(
-            drain_wake_batch(&mut queue).as_deref(),
-            Some("紧随其后\n\n第三条")
-        );
-
-        // 单条自身超限也必须完整成批，不截断不丢失。
-        let huge = "乙".repeat(MAX_WAKE_BATCH_CHARS + 5);
-        let mut queue = queued(&[&huge, "后续"]);
-        assert!(drain_wake_batch(&mut queue).is_some_and(|first| first == huge));
-        assert_eq!(drain_wake_batch(&mut queue).as_deref(), Some("后续"));
-    }
-}
+#[path = "queue_state_tests.rs"]
+mod tests;

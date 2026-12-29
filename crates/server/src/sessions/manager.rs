@@ -19,7 +19,8 @@ use crate::sessions::collab::clean_delegated_models;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{
-    QueueGate, check_message_text_bytes, check_queue_text_budget, queue_snapshot,
+    check_agy_deferred_images, check_message_text_bytes, check_queue_enqueue_budget,
+    queue_snapshot, validate_base64_non_empty,
 };
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
@@ -47,9 +48,6 @@ const FORGED_BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
 
 /// 校验并规整用户提交的图片附件列表，封堵空图绕过、伪造内部引用、非法 MIME、折行 Base64 与文件名穿越。
 fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, SessionError> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-
     if images.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(SessionError::InvalidInput(format!(
             "单条消息最多支持 {MAX_IMAGES_PER_MESSAGE} 张图片"
@@ -109,12 +107,7 @@ fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, Sess
         if img.data_base64.len() > MAX_SINGLE_IMAGE_BASE64_BYTES {
             return Err(SessionError::InvalidInput("单张图片大小超出上限".into()));
         }
-        let decoded = STANDARD
-            .decode(&img.data_base64)
-            .map_err(|_| SessionError::InvalidInput("图片 Base64 数据无效".into()))?;
-        if decoded.is_empty() {
-            return Err(SessionError::InvalidInput("图片数据不能为空".into()));
-        }
+        validate_base64_non_empty(&img.data_base64)?;
         total_bytes = total_bytes.saturating_add(img.data_base64.len());
         if total_bytes > MAX_TOTAL_IMAGES_BASE64_BYTES {
             return Err(SessionError::InvalidInput(
@@ -179,6 +172,9 @@ impl SessionManager {
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
             delegated_models: Arc::new(RwLock::new(None)),
+            delegation_probe_cache: Arc::new(RwLock::new(
+                crate::sessions::engine::DelegationProbeCache::default(),
+            )),
             browser_mcp_enabled: Arc::new(AtomicBool::new(true)),
             extra_mcps: Arc::new(RwLock::new(None)),
             auto_approve_tool: Arc::new(RwLock::new(None)),
@@ -245,6 +241,7 @@ impl SessionManager {
     /// 注入最新的全局派工授权清单（由网关设置层同步，避免协作热路径重复读库解析 JSON）。
     pub async fn set_delegated_models(&self, map: BTreeMap<ProviderKind, Vec<String>>) {
         *self.engine.delegated_models.write().await = Some(clean_delegated_models(map));
+        self.engine.delegation_probe_cache.write().await.clear();
     }
 
     /// 同步是否默认挂载内置隔离浏览器 MCP（由网关设置层调用）。
@@ -446,16 +443,10 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            let has_deferred = state.pending_questions.iter().any(|q| q.deferred);
-            if has_deferred && state.session.provider == ProviderKind::Agy && !images.is_empty() {
-                return Err(SessionError::InvalidInput(
-                    "当前正在回答 Agy 的提问，仅支持纯文字回复，请移除图片后发送或直接点击上方选项卡片"
-                        .into(),
-                ));
-            }
+            check_agy_deferred_images(&state, &images)?;
             let busy = is_busy(state.session.status);
             if busy {
-                check_queue_text_budget(&state.queue, 0, text.len())?;
+                check_queue_enqueue_budget(&state.queue, text.len(), images_bytes)?;
             }
             (busy, state.session.parent_id.is_none())
         };
@@ -463,8 +454,19 @@ impl SessionManager {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
             self.clear_auto_continue_paused(session_id, is_top_level)
                 .await?;
-            let steered = steer
-                && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?;
+            let steered = if steer {
+                match crate::sessions::turn::try_steer(&self.engine, &live, text, &images, true)
+                    .await?
+                {
+                    crate::sessions::turn::SteerOutcome::Steered => true,
+                    crate::sessions::turn::SteerOutcome::NotSteered => false,
+                    crate::sessions::turn::SteerOutcome::SteeredPersistFailed(err) => {
+                        return Err(err);
+                    }
+                }
+            } else {
+                false
+            };
             let queue_id = if steered {
                 None
             } else {
@@ -487,28 +489,6 @@ impl SessionManager {
             "send_message 完成"
         );
         Ok(outcome)
-    }
-
-    pub async fn cancel_queued_message(
-        &self,
-        session_id: &str,
-        queue_id: &str,
-    ) -> Result<QueuedMessage, SessionError> {
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        live.edit_queue(&self.engine, |state| {
-            let removed = state.take_queued(queue_id)?;
-            state.clear_deferred_answer_owner(queue_id);
-            if state.queue.is_empty()
-                && state.system_queue.is_empty()
-                && state.gate == QueueGate::Held
-            {
-                state.gate = QueueGate::Open;
-            }
-            Ok(removed)
-        })
-        .await
     }
 
     /// 按给定顺序重排当前所有未归档顶层置顶会话，通过递减 `pinned_at` 持久化并跨端广播。
@@ -583,6 +563,7 @@ mod background;
 mod controls;
 mod queue_ops;
 mod switch;
+mod switch_helpers;
 
 #[cfg(test)]
 mod tests;

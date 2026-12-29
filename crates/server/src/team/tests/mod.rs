@@ -1,4 +1,5 @@
 mod collab_flow;
+mod escalation;
 mod guardrails;
 mod hardening;
 mod question_lifecycle;
@@ -7,7 +8,7 @@ mod refresh;
 mod replay;
 mod routing;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -150,8 +151,7 @@ pub(super) async fn make_manual_coordinator(
         lag_recovery_running: AtomicBool::new(false),
         lag_recovery_pending: AtomicBool::new(false),
         escalation_timeout,
-        notified_questions: Mutex::new(HashSet::new()),
-        armed_escalations: Mutex::new(HashSet::new()),
+        questions: Mutex::new(crate::team::questions::QuestionTrack::default()),
         parent_wake_locks: crate::util::KeyedLocks::default(),
         spawn_locks: crate::util::KeyedLocks::default(),
         inflight_spawns: std::sync::Mutex::new(HashMap::new()),

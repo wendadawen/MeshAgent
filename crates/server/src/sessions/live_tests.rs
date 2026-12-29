@@ -442,3 +442,66 @@ fn refresh_from_stored_updates_all_fields_and_preserves_concurrent_mark_read() {
         assert_eq!(st.last_active_at, 3_500);
     }
 }
+
+#[tokio::test]
+async fn reset_context_on_finish_clears_used_and_limit_and_second_compact_refreshes_pre_used()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions::telemetry::on_context;
+    use crate::sessions::test_support::TestHub;
+    use mesh_protocol::ContextResetKind;
+
+    let hub = TestHub::with_mock("r2-ctx").await?;
+    let s = hub
+        .create_session(mesh_protocol::ProviderKind::Mock, None, None, None)
+        .await?;
+    let live = hub.manager.live_for(&s.id).await?;
+    {
+        let mut st = live.inner.lock().await;
+        st.begin_test_turn("t1");
+        st.session.context_used = Some(200_000);
+        st.session.context_limit = 500_000;
+        if let Some(turn) = st.current_turn.as_mut() {
+            turn.reset_context_on_finish = true;
+        }
+        let fin = st.finish_turn_state(true, false).ok_or("应有回合收尾")?;
+        assert_eq!(fin.session.context_used, None);
+        assert_eq!(fin.session.context_limit, 0);
+    }
+
+    // 同一长回合第一次自动压缩后（measured_post=true），再次收到 Compact 须以当前水位重建 pre_used。
+    {
+        let mut st = live.inner.lock().await;
+        st.begin_test_turn("t2");
+        st.session.context_used = Some(200_000);
+    }
+    on_context(
+        &hub.manager.engine,
+        &live,
+        Some(30_000),
+        None,
+        Some(ContextResetKind::Compact),
+    )
+    .await?;
+    on_context(&hub.manager.engine, &live, Some(120_000), None, None).await?;
+    // 第二次自动压缩前水位为 120_000：若未重建则 pre_used 仍为 200_000，膨胀值 150_000 会被误接受。
+    on_context(
+        &hub.manager.engine,
+        &live,
+        Some(150_000),
+        None,
+        Some(ContextResetKind::Compact),
+    )
+    .await?;
+    {
+        let st = live.inner.lock().await;
+        let compact = st
+            .current_turn
+            .as_ref()
+            .and_then(|t| t.compact.as_ref())
+            .ok_or("缺少压缩追踪")?;
+        assert_eq!(compact.pre_used, Some(120_000));
+        assert_eq!(st.session.context_used, None);
+    }
+    hub.manager.shutdown_all().await;
+    Ok(())
+}

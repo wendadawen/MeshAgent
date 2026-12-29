@@ -13,8 +13,18 @@ use super::{LaunchError, TurnSpec, after_launch, launch_auto};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
-use crate::sessions::queue_state::{Next, QueueGate};
+use crate::sessions::queue_state::{
+    Next, QueueGate, check_agy_deferred_images, check_queue_enqueue_budget, queue_snapshot,
+    queued_meta,
+};
 use crate::util::now_ms;
+
+/// 轮内插话投递结果：显式区分「已投递但落库广播失败」与「确定未投递」，严禁二次入队双投递。
+pub(in crate::sessions) enum SteerOutcome {
+    Steered,
+    NotSteered,
+    SteeredPersistFailed(SessionError),
+}
 
 /// 调用方持有本会话 action 锁，保证插话回执先于该轮结束事件落库。只在明确未投递时才排队。
 pub(in crate::sessions) async fn try_steer(
@@ -22,10 +32,11 @@ pub(in crate::sessions) async fn try_steer(
     live: &LiveSession,
     text: &str,
     images: &[ImageAttachment],
-) -> Result<bool, SessionError> {
+    resolve_deferred: bool,
+) -> Result<SteerOutcome, SessionError> {
     // 忙态斜杠命令（如 /compact、/clear 或自定义命令）绝不走轮内插话，一律排入等待队列。
     if text.trim_start().starts_with('/') {
-        return Ok(false);
+        return Ok(SteerOutcome::NotSteered);
     }
     let (session_id, turn_id, driver) = {
         let state = live.inner.lock().await;
@@ -35,10 +46,10 @@ pub(in crate::sessions) async fn try_steer(
             || state.interrupting()
             || !matches!(state.turn_kind(), Some(TurnKind::Chat | TurnKind::System))
         {
-            return Ok(false);
+            return Ok(SteerOutcome::NotSteered);
         }
         let (Some(driver), Some(turn_id)) = (&state.driver, state.turn_id()) else {
-            return Ok(false);
+            return Ok(SteerOutcome::NotSteered);
         };
         (
             state.session.id.clone(),
@@ -52,7 +63,8 @@ pub(in crate::sessions) async fn try_steer(
     };
     match driver.steer(&input).await {
         Ok(()) => {
-            engine::publish(
+            let steered_text = input.text.clone();
+            if let Err(err) = engine::publish(
                 engine,
                 Some(&session_id),
                 Event::UserSteered {
@@ -61,10 +73,18 @@ pub(in crate::sessions) async fn try_steer(
                     images: input.images,
                 },
             )
-            .await?;
-            Ok(true)
+            .await
+            {
+                return Ok(SteerOutcome::SteeredPersistFailed(err));
+            }
+            // 仅普通用户插话闭合未被在途正式回答占用的异步提问；审批拒绝附言严禁误闭合无关提问。
+            if resolve_deferred && !steered_text.trim().is_empty() {
+                resolve_deferred_questions(engine, live, &steered_text, DecisionActor::Human, None)
+                    .await;
+            }
+            Ok(SteerOutcome::Steered)
         }
-        Err(ProviderError::Unsupported(_)) => Ok(false),
+        Err(ProviderError::Unsupported(_)) => Ok(SteerOutcome::NotSteered),
         Err(err) => Err(provider_err(err)),
     }
 }
@@ -76,7 +96,18 @@ pub(in crate::sessions) async fn enqueue(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true).await
+    enqueue_inner(engine, live, text, images, true, false).await
+}
+
+/// 忙态人工回答 `deferred` 提问并原子解除协作自动继续暂停标记（入队失败绝不误解除暂停）。
+pub(in crate::sessions) async fn enqueue_with_resume(
+    engine: &Engine,
+    live: &LiveSession,
+    text: String,
+    images: Vec<ImageAttachment>,
+    clear_auto_continue_paused: bool,
+) -> Result<String, SessionError> {
+    enqueue_inner(engine, live, text, images, true, clear_auto_continue_paused).await
 }
 
 /// 审批拒绝理由回退排队：保留当前 `QueueGate`（不擅自释放打断搁置的旧排队消息）。
@@ -86,7 +117,7 @@ pub(in crate::sessions) async fn enqueue_preserving_gate(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, false).await
+    enqueue_inner(engine, live, text, images, false, false).await
 }
 
 async fn enqueue_inner(
@@ -95,21 +126,38 @@ async fn enqueue_inner(
     text: String,
     images: Vec<ImageAttachment>,
     resume_gate: bool,
+    clear_auto_continue_paused: bool,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
+    let image_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
     let message = QueuedMessage {
         id: id.clone(),
         text,
         images,
         queued_at: now_ms(),
     };
-    live.edit_queue(engine, |state| {
-        if resume_gate {
-            state.open_gate_for_resume();
-        }
-        state.queue.push_back(message);
-        Ok(())
-    })
+    let preview = queued_meta(&message);
+    live.commit_queue_edit_with_resume(
+        engine,
+        clear_auto_continue_paused,
+        |state| {
+            check_queue_enqueue_budget(&state.queue, preview.text.len(), image_bytes)?;
+            let mut queue = queue_snapshot(&state.queue);
+            queue.push(preview);
+            let next_gate = if resume_gate && state.gate == QueueGate::Held {
+                QueueGate::Open
+            } else {
+                state.gate
+            };
+            Ok((queue, next_gate == QueueGate::Held, ()))
+        },
+        |state, ()| {
+            if resume_gate {
+                state.open_gate_for_resume();
+            }
+            state.queue.push_back(message);
+        },
+    )
     .await?;
     Ok(id)
 }
@@ -133,19 +181,27 @@ pub(in crate::sessions) async fn launch_promoted_message(
     let next = Next::User { msg, resume };
     let result = launch_next(engine, live, &next, answering_question_id.as_deref()).await;
     if matches!(result, Err(LaunchError::BeforeCommit(_))) {
-        let restored = live
-            .edit_queue(engine, |state| {
-                match next {
-                    Next::User { msg, .. } => {
-                        let dest = orig_pos.min(state.queue.len());
-                        state.queue.insert(dest, msg);
-                    }
-                    other => state.restore(other),
-                }
-                Ok(())
-            })
-            .await;
-        if let Err(err) = restored {
+        let Next::User { msg, .. } = next else {
+            return after_launch(engine, live, result).await;
+        };
+        // 先在 `live.inner` 内完成恢复落态再广播，杜绝并发读者观察到队列撕裂态。
+        let (session_id, queue, held) = {
+            let mut state = live.inner.lock().await;
+            let dest = orig_pos.min(state.queue.len());
+            state.queue.insert(dest, msg);
+            (
+                state.session.id.clone(),
+                queue_snapshot(&state.queue),
+                state.is_queue_held(),
+            )
+        };
+        if let Err(err) = engine::publish(
+            engine,
+            Some(&session_id),
+            Event::QueueUpdated { queue, held },
+        )
+        .await
+        {
             tracing::warn!("放回提升失败的排队消息时广播出错: {err}");
         }
     }
@@ -161,7 +217,11 @@ async fn launch_next(
 ) -> Result<(), LaunchError> {
     let spec = match next {
         Next::User { msg, resume } => {
-            live.edit_queue(engine, |_| Ok(())).await?;
+            {
+                let state = live.inner.lock().await;
+                check_agy_deferred_images(&state, &msg.images)?;
+            }
+            live.publish_queue_snapshot(engine).await?;
             let mut spec = TurnSpec::chat(&msg.text, msg.images.clone(), *resume);
             if let Some(qid) = answering_question_id {
                 spec = spec.with_answering_question(qid);
@@ -175,19 +235,29 @@ async fn launch_next(
     Ok(())
 }
 
-/// 续跑在入库前失败：放回队首、搁置用户队列（让驱动可回收）、置 `Error`+`unread` 并补发 `TurnFinished(ok=false)`。
+/// 续跑在入库前失败：先在 `live.inner` 内原样放回队首并搁置闸门（防撕裂态与死循环重试），
+/// 再广播 `QueueUpdated`、置 `Error`+`unread` 并补发 `TurnFinished(ok=false)`。
 async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err: &SessionError) {
-    let parked = live
-        .edit_queue(engine, |state| {
-            state.restore(next);
-            if !state.queue.is_empty() || !state.system_queue.is_empty() {
-                state.gate = QueueGate::Held;
-            }
-            Ok(())
-        })
-        .await;
-    if let Err(err) = parked {
-        tracing::warn!("广播续跑失败后的队列状态出错: {err}");
+    let (session_id, queue, held) = {
+        let mut state = live.inner.lock().await;
+        state.restore(next);
+        if !state.queue.is_empty() || !state.system_queue.is_empty() {
+            state.gate = QueueGate::Held;
+        }
+        (
+            state.session.id.clone(),
+            queue_snapshot(&state.queue),
+            state.is_queue_held(),
+        )
+    };
+    if let Err(pub_err) = engine::publish(
+        engine,
+        Some(&session_id),
+        Event::QueueUpdated { queue, held },
+    )
+    .await
+    {
+        tracing::warn!("广播续跑失败后的队列状态出错: {pub_err}");
     }
     let (rev, session) = {
         let mut state = live.inner.lock().await;
@@ -236,6 +306,10 @@ pub(super) async fn resolve_deferred_questions(
     actor: DecisionActor,
     target_question_id: Option<&str>,
 ) {
+    // 纯图片消息不得以空串闭合待答异步提问。
+    if answer.trim().is_empty() {
+        return;
+    }
     let is_parent = actor == DecisionActor::ParentSession;
     let (removed, snapshot) = {
         let mut state = live.inner.lock().await;
@@ -361,5 +435,162 @@ pub(in crate::sessions) async fn settle_after_turn(
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::test_support::{TestHub, TestResult};
+    use mesh_protocol::{ProviderKind, QuestionRequest};
+
+    #[tokio::test]
+    async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> TestResult {
+        let hub = TestHub::with_mock("q-r2").await?;
+        let s = hub
+            .create_session(ProviderKind::Mock, None, None, None)
+            .await?;
+        let live = hub.manager.live_for(&s.id).await?;
+        {
+            let mut st = live.inner.lock().await;
+            st.session.provider = ProviderKind::Agy;
+            st.pending_questions.push(QuestionRequest {
+                id: "q-def".into(),
+                session_id: s.id.clone(),
+                items: Vec::new(),
+                deferred: true,
+                awaiting_parent: false,
+                created_at: 1,
+            });
+        }
+        let next = Next::User {
+            msg: QueuedMessage {
+                id: "m1".into(),
+                text: "附带图片".into(),
+                images: vec![ImageAttachment {
+                    name: "a.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: "YQ==".into(),
+                }],
+                queued_at: 1,
+            },
+            resume: true,
+        };
+        assert!(matches!(
+            launch_next(&hub.manager.engine, &live, &next, None).await,
+            Err(LaunchError::BeforeCommit(SessionError::InvalidInput(_)))
+        ));
+        resolve_deferred_questions(
+            &hub.manager.engine,
+            &live,
+            "   ",
+            DecisionActor::Human,
+            None,
+        )
+        .await;
+        assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
+        hub.manager.shutdown_all().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_preserves_deferred_when_flagged_distinguishes_persist_err_and_keeps_pause()
+    -> TestResult {
+        use mesh_protocol::PermissionMode;
+        use mesh_providers::{DriverProcessStatus, DriverSession};
+        struct OkSteerDriver;
+        #[async_trait::async_trait]
+        impl DriverSession for OkSteerDriver {
+            async fn warm_up(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn send_turn(&self, _: TurnInput) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn steer(&self, _: &TurnInput) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn compact(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn respond_approval(
+                &self,
+                _: &str,
+                _: mesh_protocol::ApprovalDecision,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_model(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: bool,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn process_status(&self) -> DriverProcessStatus {
+                DriverProcessStatus {
+                    alive: true,
+                    pid: None,
+                }
+            }
+            async fn stop(&self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+        }
+        let hub = TestHub::with_mock("steer-r4").await?;
+        let s = hub
+            .create_session(ProviderKind::Mock, None, None, None)
+            .await?;
+        let live = hub.manager.live_for(&s.id).await?;
+        {
+            let mut st = live.inner.lock().await;
+            st.begin_test_turn("t-s");
+            st.session.status = SessionStatus::Running;
+            st.driver = Some(Arc::new(OkSteerDriver));
+            st.pending_questions.push(QuestionRequest {
+                id: "q-keep".into(),
+                session_id: s.id.clone(),
+                items: Vec::new(),
+                deferred: true,
+                awaiting_parent: false,
+                created_at: 1,
+            });
+        }
+        assert!(matches!(
+            try_steer(&hub.manager.engine, &live, "纠偏说明", &[], false).await?,
+            SteerOutcome::Steered
+        ));
+        assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
+        hub.store.set_auto_continue_paused(&s.id, true).await?;
+        hub.store.set_fail_append_event_for_test(true);
+        assert!(matches!(
+            try_steer(&hub.manager.engine, &live, "二次插话", &[], false).await?,
+            SteerOutcome::SteeredPersistFailed(_)
+        ));
+        hub.store.set_fail_append_event_for_test(false);
+        // 触发 save_session_events_and_resume 真实落盘失败：队列未入队且暂停标记未被误解除。
+        live.inner.lock().await.session.context_used = Some(u64::MAX);
+        assert!(
+            enqueue_with_resume(&hub.manager.engine, &live, "回答".into(), Vec::new(), true)
+                .await
+                .is_err()
+        );
+        assert!(hub.store.is_auto_continue_paused(&s.id).await?);
+        assert!(live.inner.lock().await.queue.is_empty());
+        live.inner.lock().await.session.context_used = None;
+        hub.manager.shutdown_all().await;
+        Ok(())
     }
 }

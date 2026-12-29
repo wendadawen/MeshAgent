@@ -1,6 +1,7 @@
 //! 会话编排支撑原语：子会话创建、系统唤醒、归属方审批/提问裁决、请求升级与热进程 MCP 刷新。
 
 mod decisions;
+mod escalate;
 
 use std::collections::{BTreeMap, HashSet};
 

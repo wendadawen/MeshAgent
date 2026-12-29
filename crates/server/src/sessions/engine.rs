@@ -1,9 +1,10 @@
 //! 会话引擎共享依赖：存储、厂商注册表、数据目录与事件广播。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, ProviderKind, Session};
 use mesh_providers::ProviderRegistry;
@@ -25,6 +26,46 @@ pub type IdleExemptProvider =
 
 /// 全局派工授权清单（厂商 -> 允许模型 ID 列表）。
 pub(super) type DelegatedModelsMap = BTreeMap<ProviderKind, Vec<String>>;
+/// 派工可用性探测短期缓存（带单调 `epoch` 防止 `clear()` 后慢探测覆写脏结果，避免双锁内直调阻塞式 `probe_one`）。
+#[derive(Default)]
+pub(super) struct DelegationProbeCache {
+    epoch: u64,
+    entries: HashMap<ProviderKind, (Instant, bool, Vec<String>)>,
+}
+
+impl DelegationProbeCache {
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    pub(super) fn record(
+        &mut self,
+        expected_epoch: u64,
+        provider: ProviderKind,
+        available: bool,
+        avail_ids: Vec<String>,
+    ) {
+        if self.epoch == expected_epoch {
+            self.entries
+                .insert(provider, (Instant::now(), available, avail_ids));
+        }
+    }
+
+    pub(super) fn remove(&mut self, expected_epoch: u64, provider: ProviderKind) {
+        if self.epoch == expected_epoch {
+            self.entries.remove(&provider);
+        }
+    }
+
+    pub(super) fn get(&self, provider: &ProviderKind) -> Option<&(Instant, bool, Vec<String>)> {
+        self.entries.get(provider)
+    }
+}
 
 /// 会话引擎在各子模块之间传递的只读依赖。
 #[derive(Clone)]
@@ -40,6 +81,8 @@ pub(super) struct Engine {
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
     /// 全局派工授权清单缓存（由网关设置层经 `set_delegated_models` 注入；未注入时回退读取存储）。
     pub delegated_models: Arc<RwLock<Option<DelegatedModelsMap>>>,
+    /// 厂商探测结果短期缓存（供临界区内无阻塞复核派工可用性）。
+    pub delegation_probe_cache: Arc<RwLock<DelegationProbeCache>>,
     /// 是否默认挂载内置隔离浏览器 MCP（由网关设置层同步）。
     pub browser_mcp_enabled: Arc<AtomicBool>,
     /// 可选的会话级额外 MCP 提供器（如父会话内置总控、后台任务与隔离浏览器 MCP）。

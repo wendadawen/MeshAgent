@@ -3,6 +3,7 @@
 use mesh_protocol::{ModelInfo, ModelSelection, ProviderInfo, ProviderKind};
 use mesh_providers::ProviderRegistry;
 
+use super::validate::{MAX_MODEL_NAME_CHARS, is_unsafe_display_char};
 use crate::sessions::SessionError;
 
 /// 经厂商能力裁剪后的最终模型参数（`model` 必为非空具体模型 ID）。
@@ -14,9 +15,11 @@ pub(in crate::sessions) struct ResolvedModel {
     pub context_tier: Option<String>,
 }
 
-/// 校验传入底层 CLI 的模型/推理强度/档位参数：拒绝以 `-` 开头或含任意控制字符的取值，防止 CLI 选项注入。
+/// 校验传入底层 CLI 的模型/推理强度/档位参数：拒绝以 `-` 开头、超长或含控制/双向/不可见格式符的取值。
 fn is_safe_cli_token(value: &str) -> bool {
-    !value.starts_with('-') && !value.chars().any(char::is_control)
+    !value.starts_with('-')
+        && value.chars().count() <= MAX_MODEL_NAME_CHARS
+        && !value.chars().any(is_unsafe_display_char)
 }
 
 pub(super) fn validate_optional_cli_token(
@@ -26,9 +29,25 @@ pub(super) fn validate_optional_cli_token(
     let Some(raw) = raw else {
         return Ok(());
     };
-    if raw.chars().any(char::is_control) || raw.trim().starts_with('-') {
+    if raw.len() > MAX_MODEL_NAME_CHARS * 4 + 64 {
         return Err(SessionError::InvalidInput(format!(
-            "{label}参数不能以 '-' 开头或包含控制字符"
+            "{label}参数长度不能超过 {MAX_MODEL_NAME_CHARS} 个字符"
+        )));
+    }
+    if raw.chars().any(is_unsafe_display_char) {
+        return Err(SessionError::InvalidInput(format!(
+            "{label}参数不能包含控制字符或不可见格式符"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_MODEL_NAME_CHARS {
+        return Err(SessionError::InvalidInput(format!(
+            "{label}参数长度不能超过 {MAX_MODEL_NAME_CHARS} 个字符"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(SessionError::InvalidInput(format!(
+            "{label}参数不能以 '-' 开头"
         )));
     }
     Ok(())
@@ -150,11 +169,11 @@ pub(in crate::sessions) fn normalize_model_params(
         return normalize_model_options(info, effort, fast, thinking, context_tier, model_explicit);
     }
     let cleaned_effort = effort
-        .filter(|e| !e.chars().any(char::is_control))
+        .filter(|e| !e.chars().any(is_unsafe_display_char))
         .map(|e| e.trim().to_owned())
         .filter(|e| !e.is_empty() && is_safe_cli_token(e));
     let cleaned_tier = context_tier
-        .filter(|t| !t.chars().any(char::is_control))
+        .filter(|t| !t.chars().any(is_unsafe_display_char))
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty() && is_safe_cli_token(t));
     (cleaned_effort, fast, thinking, cleaned_tier)
@@ -165,11 +184,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_dash_prefixed_and_control_char_cli_tokens() {
-        for bad in ["--flag", " -p", "model\n--evil", "high\x00", "\tlow"] {
-            assert!(validate_optional_cli_token("模型", Some(bad)).is_err());
+    fn rejects_dash_prefixed_oversized_and_forbidden_char_cli_tokens() {
+        let too_long = "a".repeat(MAX_MODEL_NAME_CHARS + 1);
+        let padded = format!("{}gpt-5", " ".repeat(MAX_MODEL_NAME_CHARS * 4 + 65));
+        for bad in [
+            "--flag",
+            " -p",
+            "model\n--evil",
+            "high\x00",
+            "\tlow",
+            "m\u{202E}x",
+            "m\u{200B}x",
+            "m\u{00AD}x",
+            "m\u{3164}x",
+            "m\u{FFA0}x",
+            too_long.as_str(),
+            padded.as_str(),
+        ] {
+            assert!(
+                validate_optional_cli_token("模型", Some(bad)).is_err(),
+                "应拒绝 {bad:?}"
+            );
         }
-        for good in ["claude-sonnet-4-5", "  gpt-5  ", "high", "200k", "   "] {
+        let max_ok = "a".repeat(MAX_MODEL_NAME_CHARS);
+        for good in [
+            "claude-sonnet-4-5",
+            "  gpt-5  ",
+            "high",
+            "200k",
+            "   ",
+            max_ok.as_str(),
+        ] {
             assert!(validate_optional_cli_token("模型", Some(good)).is_ok());
         }
     }

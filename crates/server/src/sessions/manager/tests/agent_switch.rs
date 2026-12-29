@@ -518,3 +518,63 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
     m.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn has_successful_non_compact_turn_after_scans_past_32_compacts() -> Result<(), String> {
+    let h = harness().await.map_err(|e| e.to_string())?;
+    let m = &h.manager;
+    let s = m
+        .create_session(mock_params(None, None, None))
+        .await
+        .map_err(|e| e.to_string())?;
+    let turn_pair = |tid: String, kind: mesh_protocol::TurnKind| {
+        [
+            Event::TurnStarted {
+                turn_id: tid.clone(),
+                kind,
+            },
+            Event::TurnFinished {
+                turn_id: tid,
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 1,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                suppress_notify: false,
+                git_base_sha: None,
+                git_head_sha: None,
+            },
+        ]
+    };
+    let saved_chat = h
+        .store
+        .save_session_events(
+            &s,
+            turn_pair("chat-1".into(), mesh_protocol::TurnKind::Chat).into(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let chat_end_seq = saved_chat.last().map_or(0, |e| e.seq);
+    let compact_events: Vec<_> = (0..35)
+        .flat_map(|i| turn_pair(format!("cmp-{i}"), mesh_protocol::TurnKind::Compact))
+        .collect();
+    h.store
+        .save_session_events(&s, compact_events)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        m.has_successful_non_compact_turn_after(&s.id, 0)
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    assert!(
+        !m.has_successful_non_compact_turn_after(&s.id, chat_end_seq)
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    m.shutdown_all().await;
+    Ok(())
+}

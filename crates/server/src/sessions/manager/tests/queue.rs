@@ -536,3 +536,36 @@ async fn send_and_resume_during_interrupt_tail_do_not_steer_or_rehold() -> TestR
     m.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn deny_with_reason_prechecks_queue_budget_before_resolving_approval() -> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let mut first_qid = None;
+    for i in 0..crate::sessions::queue_state::MAX_QUEUE_LEN {
+        let qid = queue_user(m, &sid, &format!("占满-{i}"), false).await?;
+        if first_qid.is_none() {
+            first_qid = Some(qid);
+        }
+    }
+    // 队列已满时带附言拒绝审批必须在发 Deny 前被拒，且原审批保持待决以便重试。
+    assert!(matches!(
+        m.respond_approval(&sid, "ap-1", ApprovalDecision::Deny, Some("纠偏".into()))
+            .await,
+        Err(crate::sessions::SessionError::InvalidInput(_))
+    ));
+    let mid = m.get_session_detail(&sid, None).await?;
+    assert_eq!(mid.pending_approvals.len(), 1);
+    assert_eq!(mid.pending_approvals[0].id, "ap-1");
+
+    // 取消一条后重试拒绝附言应成功收敛。
+    m.cancel_queued_message(&sid, &first_qid.ok_or("缺少队列 ID")?)
+        .await?;
+    m.respond_approval(&sid, "ap-1", ApprovalDecision::Deny, Some("纠偏".into()))
+        .await?;
+    let after = m.get_session_detail(&sid, None).await?;
+    assert!(after.pending_approvals.is_empty());
+    m.shutdown_all().await;
+    Ok(())
+}
