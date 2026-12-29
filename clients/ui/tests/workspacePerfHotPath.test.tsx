@@ -212,11 +212,19 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
 
     const anchor = document.createElement("a");
     anchor.setAttribute("href", "https://example.com/test");
-    const fireAux = (button: number) => {
-      const ev = new MouseEvent("auxclick", { button, cancelable: true, bubbles: true });
-      Object.defineProperty(ev, "target", { value: anchor });
-      Object.defineProperty(ev, "composedPath", { value: () => [anchor] });
-      for (const fn of listeners.get("auxclick") ?? []) fn(ev);
+    const fireAux = (button: number, trusted = true) => {
+      const ev = {
+        button,
+        isTrusted: trusted,
+        target: anchor,
+        defaultPrevented: false,
+        composedPath: () => [anchor],
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      };
+      for (const fn of listeners.get("auxclick") ?? []) fn(ev as unknown as Event);
       return ev;
     };
 
@@ -224,10 +232,17 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
     expect(rightEv.defaultPrevented).toBe(false);
     expect(posted).toHaveLength(0);
 
-    const middleEv = fireAux(1);
+    const middleEv = fireAux(1, true);
     expect(middleEv.defaultPrevented).toBe(true);
     expect(posted).toEqual([
       { type: "mesh-preview-external-link", href: "https://example.com/test" },
+    ]);
+
+    posted.length = 0;
+    const untrustedMiddle = fireAux(1, false);
+    expect(untrustedMiddle.defaultPrevented).toBe(true);
+    expect(posted).toEqual([
+      { type: "mesh-preview-blocked-link", href: "https://example.com/test" },
     ]);
   });
 

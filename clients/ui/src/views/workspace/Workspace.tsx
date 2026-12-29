@@ -12,6 +12,7 @@ import {
   setDesktopBrowserSession,
   useDesktopBrowser,
 } from "../../state/desktopBrowser";
+import { isOnThisMachine } from "../../state/localHub";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -86,7 +87,11 @@ const Panel = memo(
       return Math.max(fromCollab, fromSessions);
     });
     const caps = capabilities();
-    const canNativeBrowser = caps.canNativeBrowser;
+    const isRemoteHub = useMesh((s) => {
+      const hub = s.hubs.find((item) => item.hubId === s.hubId);
+      return hub !== undefined && !isOnThisMachine(hub);
+    });
+    const canNativeBrowser = caps.canNativeBrowser && !isRemoteHub;
     const maxShortcut = caps.platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
     const browserOwnerId = session.parent_id ?? session.id;
     const allBrowserTabs = useDesktopBrowser((s) => s.tabs);

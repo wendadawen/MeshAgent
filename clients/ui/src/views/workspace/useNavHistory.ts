@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { hasBlockingOverlay, isEditableTarget, isNativeImeEvent } from "../../components/keys";
+import { capabilities } from "../../state/connection";
 
 export interface NavLocation {
   path: string;
@@ -65,16 +66,9 @@ export function stepNavHistory(
   };
 }
 
-/** 判断当前宿主是否 macOS（优先读取根元素 data-platform，兼容桌面与浏览器环境）。 */
+/** 判断当前宿主是否 macOS（与 useShellShortcuts 保持单一真源，避免读取死属性或误判 iPadOS）。 */
 export function isMacPlatform(): boolean {
-  if (typeof document !== "undefined") {
-    const platform = document.documentElement.dataset.platform;
-    if (platform) return platform === "macos";
-  }
-  if (typeof navigator !== "undefined") {
-    return /mac/i.test(navigator.platform || navigator.userAgent);
-  }
-  return false;
+  return capabilities().platform === "macos";
 }
 
 /** 识别 VS Code 风格阅读历史快捷键：macOS 为 Ctrl+- / Ctrl+Shift+-，非 macOS 为 Alt+← / Alt+→。 */
@@ -132,6 +126,9 @@ export function useNavHistory(opts: {
   useEffect(() => {
     if (!active) return;
 
+    const isInsideWorkspacePanel = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest("[data-workspace-panel]"));
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         e.defaultPrevented ||
@@ -142,16 +139,21 @@ export function useNavHistory(opts: {
       ) {
         return;
       }
+      if (!isInsideWorkspacePanel(e.target) && !isInsideWorkspacePanel(document.activeElement)) {
+        return;
+      }
       const delta = matchNavShortcut(e, isMacPlatform());
       if (delta === null) return;
-      e.preventDefault();
-      if (step(delta)) e.stopPropagation();
+      if (step(delta)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     };
 
     const handleSideButton = (e: MouseEvent, fromAuxClick: boolean) => {
       if (e.button !== 3 && e.button !== 4) return;
       if (isEditableTarget(e.target) || hasBlockingOverlay()) return;
-      e.preventDefault();
+      if (!isInsideWorkspacePanel(e.target)) return;
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       const prev = lastSideBtnRef.current;
       if (
@@ -161,12 +163,17 @@ export function useNavHistory(opts: {
         now - prev.at <= SIDE_BUTTON_DEDUP_MS
       ) {
         lastSideBtnRef.current = null;
+        e.preventDefault();
+        e.stopPropagation();
         return;
       }
-      if (!fromAuxClick) {
-        lastSideBtnRef.current = { button: e.button, at: now };
+      if (step(e.button === 3 ? -1 : 1)) {
+        if (!fromAuxClick) {
+          lastSideBtnRef.current = { button: e.button, at: now };
+        }
+        e.preventDefault();
+        e.stopPropagation();
       }
-      if (step(e.button === 3 ? -1 : 1)) e.stopPropagation();
     };
 
     const onMouseUp = (e: MouseEvent) => handleSideButton(e, false);

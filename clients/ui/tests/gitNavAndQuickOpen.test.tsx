@@ -396,12 +396,40 @@ describe("QuickFileOpen 与 AppShell Mod+P 集成", () => {
     expect(useDesktopBrowser.getState().overlayCount).toBe(0);
   });
 
-  it("无工作区会话时 Mod+P 不打开快开文件", () => {
+  it("无工作区会话时 Mod+P 不打开快开文件，且切会话立即清空上一会话 rootEntries", async () => {
     const sNoCwd = testSession({ id: "s-nocwd", cwd: null });
     useMesh.setState({ sessions: [sNoCwd], activeId: "s-nocwd", mode: "chat" });
 
-    render(<AppShell />);
+    const shell = render(<AppShell />);
     fireEvent.keyDown(window, { key: "p", ctrlKey: true });
     expect(screen.queryByRole("dialog", { name: "快速打开文件" })).toBeNull();
+    shell.unmount();
+
+    let resolveB!: (v: {
+      path: string;
+      entries: Array<{ name: string; path: string; is_dir: boolean; size: number }>;
+    }) => void;
+    vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation((sid) =>
+      sid === "s1"
+        ? Promise.resolve({
+            path: "",
+            entries: [{ name: "a-only.ts", path: "a-only.ts", is_dir: false, size: 10 }],
+          })
+        : new Promise((resolve) => {
+            resolveB = resolve;
+          }),
+    );
+    const view = render(<QuickFileOpen open sessionId="s1" hubId="hub-1" onClose={vi.fn()} />);
+    expect(await screen.findByText("a-only.ts")).toBeTruthy();
+
+    view.rerender(<QuickFileOpen open sessionId="s2" hubId="hub-1" onClose={vi.fn()} />);
+    expect(screen.queryByText("a-only.ts")).toBeNull();
+    await act(async () => {
+      resolveB({
+        path: "",
+        entries: [{ name: "b-only.ts", path: "b-only.ts", is_dir: false, size: 10 }],
+      });
+    });
+    expect(await screen.findByText("b-only.ts")).toBeTruthy();
   });
 });

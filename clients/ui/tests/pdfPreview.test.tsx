@@ -9,9 +9,11 @@ const pdfMock = vi.hoisted(() => {
   const finish = new Map<number, () => void>();
   const cancel = vi.fn();
   const TextLayer = vi.fn();
+  const getDocumentCalls: Array<Record<string, unknown>> = [];
   let autoResolve = false;
   let pageWidth = 600;
   let pageHeight = 800;
+  let rejectFirstPassword = false;
   const pageItems: Record<number, { str: string }[]> = {
     1: [{ str: "cross" }, { str: "span" }],
     2: [{ str: "other" }],
@@ -42,6 +44,7 @@ const pdfMock = vi.hoisted(() => {
     destroy,
     docDestroy,
     TextLayer,
+    getDocumentCalls,
     setAutoResolve: (v: boolean) => {
       autoResolve = v;
     },
@@ -49,21 +52,43 @@ const pdfMock = vi.hoisted(() => {
       pageWidth = w;
       pageHeight = h;
     },
+    setRejectFirstPassword: (v: boolean) => {
+      rejectFirstPassword = v;
+    },
+    setPageItems: (items: Record<number, { str: string }[]>) => {
+      Object.assign(pageItems, items);
+    },
+    shouldRejectPassword: () => {
+      if (rejectFirstPassword) {
+        rejectFirstPassword = false;
+        return true;
+      }
+      return false;
+    },
   };
 });
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: {},
   TextLayer: pdfMock.TextLayer,
-  getDocument: () => ({
-    promise: Promise.resolve({
-      numPages: 2,
-      getPage: pdfMock.getPage,
-      getOutline: pdfMock.getOutline,
-      destroy: pdfMock.docDestroy,
-    }),
-    destroy: pdfMock.destroy,
-  }),
+  getDocument: (source: Record<string, unknown>) => {
+    pdfMock.getDocumentCalls.push(source);
+    if (pdfMock.shouldRejectPassword()) {
+      return {
+        promise: Promise.reject({ name: "PasswordException", code: 1 }),
+        destroy: pdfMock.destroy,
+      };
+    }
+    return {
+      promise: Promise.resolve({
+        numPages: 2,
+        getPage: pdfMock.getPage,
+        getOutline: pdfMock.getOutline,
+        destroy: pdfMock.docDestroy,
+      }),
+      destroy: pdfMock.destroy,
+    };
+  },
 }));
 
 const origDpr = window.devicePixelRatio;
@@ -76,8 +101,11 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   pdfMock.finish.clear();
+  pdfMock.getDocumentCalls.length = 0;
   pdfMock.setAutoResolve(false);
   pdfMock.setPageSize(600, 800);
+  pdfMock.setRejectFirstPassword(false);
+  pdfMock.setPageItems({ 1: [{ str: "cross" }, { str: "span" }], 2: [{ str: "other" }] });
   Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
 });
 
@@ -173,5 +201,39 @@ describe("Android PDF 内嵌预览", () => {
     });
     expect(view.queryByLabelText("PDF 目录大纲")).toBeNull();
     expect(dispatchBack()).toBe(false);
+  });
+
+  it("换文件时立即重置密码不泄漏旧密码，且多空白文本层与跨页搜索高亮一致", async () => {
+    pdfMock.setAutoResolve(true);
+    pdfMock.setRejectFirstPassword(true);
+    pdfMock.setPageItems({ 1: [{ str: "foo   bar" }], 2: [{ str: "other" }] });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(360);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+    );
+
+    const view = render(<PdfPreview base64="JVBERi0=" />);
+    fireEvent.change(await view.findByLabelText("PDF 解锁密码"), {
+      target: { value: "secret123" },
+    });
+    fireEvent.click(view.getByRole("button", { name: "解锁" }));
+    await view.findByText("1 / 2");
+
+    // 验证多空白文本层命中 "foo bar" 高亮
+    fireEvent.click(view.getByTitle("搜索 PDF"));
+    fireEvent.change(await view.findByLabelText("在 PDF 中查找"), {
+      target: { value: "foo bar" },
+    });
+    await waitFor(() => {
+      expect(view.getByText("1 / 1")).toBeTruthy();
+      const spans = view.getByLabelText("PDF 可选文本层").querySelectorAll("span");
+      expect(spans[0]?.className).toContain("textHitActive");
+    });
+
+    // 切换 base64 后新文档的首个 getDocument 调用绝不能携带旧密码。
+    const callsBefore = pdfMock.getDocumentCalls.length;
+    view.rerender(<PdfPreview base64="JVBERi0x" />);
+    await waitFor(() => expect(pdfMock.getDocumentCalls.length).toBeGreaterThan(callsBefore));
+    expect(pdfMock.getDocumentCalls[callsBefore]?.password).toBeUndefined();
   });
 });

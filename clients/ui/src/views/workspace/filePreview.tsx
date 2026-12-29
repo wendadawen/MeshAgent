@@ -26,11 +26,31 @@ import { fileExt, fileName, parseDelimitedWithMeta } from "./filePreviewHelpers"
 import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
+import { resolveSvgBase64ToDataUrl, sanitizeSvgToDataUrl } from "./svgPreviewSanitize";
 import { useFilePreviewSearch } from "./useFilePreviewSearch";
 import { useMarkdownImages, usePreviewUrlState } from "./usePreviewAssets";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
+
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+]);
+const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const normalizeMime = (mime: string | null | undefined) =>
+  mime?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+const compactValidBase64 = (raw: string | null | undefined): string | null => {
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, "");
+  return compact.length > 0 && CANONICAL_BASE64_RE.test(compact) ? compact : null;
+};
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 
@@ -77,16 +97,20 @@ export function FilePreviewPane(props: {
   );
   const isHtml = (ext === "html" || ext === "htm") && !isBinary;
   const isMarkdown = (ext === "md" || ext === "markdown" || ext === "mdx") && !isBinary;
-  const isSvgType = ext === "svg" || file.mime_type === "image/svg+xml";
+  const normalizedMime = normalizeMime(file.mime_type);
+  const isSvgType = ext === "svg" || normalizedMime === "image/svg+xml";
   const hasSvgInline =
     isSvgType && !file.data_base64 && !isBinary && !file.truncated && Boolean(file.content);
   const isSvg = isSvgType && (Boolean(file.data_base64) || hasSvgInline);
+  const isBinarySvg = isSvg && isBinary && Boolean(file.data_base64);
   const isTable = (ext === "csv" || ext === "tsv") && !isBinary;
   const isJson = ext === "json" && !isBinary;
   const hubId = useMesh((s) => s.hubId);
-  const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
+  const isPdf = normalizedMime === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
-  const isImage = Boolean(file.mime_type?.startsWith("image/") && file.data_base64 && isBinary);
+  const isImage = Boolean(
+    SAFE_RASTER_IMAGE_MIMES.has(normalizedMime) && file.data_base64 && isBinary,
+  );
   const isExternal = isAbsoluteFilePath(file.path);
   const parsedTable = useMemo(
     () =>
@@ -245,10 +269,24 @@ export function FilePreviewPane(props: {
     active && isPdf && !inlinePdf ? file.data_base64 : null,
     "application/pdf",
   );
-  const svgState = usePreviewUrlState(
-    active && hasSvgInline && effectiveViewMode === "preview" ? file.content : null,
-    "image/svg+xml",
-  );
+  // 严禁构造未净化的同源 SVG blob: URL 或裸拼 data:image/svg+xml；统一走净化编码管线。
+  const svgDataUrl = useMemo(() => {
+    if (!active || !isSvg || (!isBinarySvg && (isBinary || effectiveViewMode !== "preview"))) {
+      return null;
+    }
+    if (file.data_base64) return resolveSvgBase64ToDataUrl(file.data_base64);
+    if (hasSvgInline) return sanitizeSvgToDataUrl(file.content);
+    return null;
+  }, [
+    active,
+    isSvg,
+    isBinarySvg,
+    isBinary,
+    effectiveViewMode,
+    file.data_base64,
+    hasSvgInline,
+    file.content,
+  ]);
   const lang = useMemo(
     () => detectCodeLanguage(file.path, isBinary ? undefined : file.content),
     [file.path, isBinary, file.content],
@@ -285,12 +323,15 @@ export function FilePreviewPane(props: {
     [props.onSelectDir, ctrl.setFullscreen],
   );
   const tableRows = isTable && effectiveViewMode === "preview" ? parsedTable.rows : [];
-  const imgSrc =
-    file.mime_type && file.data_base64
-      ? `data:${file.mime_type};base64,${file.data_base64}`
-      : isSvgType && file.data_base64
-        ? `data:image/svg+xml;base64,${file.data_base64}`
-        : svgState.url;
+  const rasterBase64 =
+    !isSvgType && SAFE_RASTER_IMAGE_MIMES.has(normalizedMime)
+      ? compactValidBase64(file.data_base64)
+      : null;
+  const imgSrc = isSvgType
+    ? svgDataUrl
+    : rasterBase64
+      ? `data:${normalizedMime};base64,${rasterBase64}`
+      : null;
 
   const handleSetViewMode = useCallback(
     (next: "preview" | "source" | "diff") => {
@@ -459,13 +500,13 @@ export function FilePreviewPane(props: {
         />
       ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={chrome.paneEmpty}>正在加载 PDF…</div>}>
-          <PdfPreview base64={file.data_base64} active={active} />
+          <PdfPreview base64={file.data_base64} active={active} fullscreen={ctrl.isFullscreen} />
         </Suspense>
       ) : isPdf && pdfState.url ? (
         <iframe title={file.path} src={pdfState.url} className={styles.docFrame} />
       ) : isPdf && !inlinePdf && pdfState.failed ? (
         <div className={chrome.paneEmpty}>PDF 文件数据无效或预览资源创建失败，请下载原文件查看</div>
-      ) : (isImage || (isSvg && effectiveViewMode === "preview")) && imgSrc ? (
+      ) : (isImage || isBinarySvg || (isSvg && effectiveViewMode === "preview")) && imgSrc ? (
         <ImageZoomView
           src={imgSrc}
           alt={file.path}
@@ -504,9 +545,7 @@ export function FilePreviewPane(props: {
           />
         </div>
       ) : isSvg && effectiveViewMode === "preview" ? (
-        <div className={chrome.paneEmpty}>
-          {svgState.failed ? "SVG 预览资源创建失败，请切换到源码查看" : "正在加载 SVG…"}
-        </div>
+        <div className={chrome.paneEmpty}>SVG 预览净化失败或内容无效，请切换到源码查看</div>
       ) : isTable && effectiveViewMode === "preview" && tableRows.length > 0 ? (
         <>
           {parsedTable.truncated ? (

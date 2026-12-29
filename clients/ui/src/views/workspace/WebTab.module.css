@@ -54,6 +54,12 @@
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
+@media (max-width: 959px), (pointer: coarse) {
+  .urlInput {
+    font-size: var(--fs-input-touch);
+  }
+}
+
 .emptyState {
   display: flex;
   flex: 1;

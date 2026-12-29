@@ -11,7 +11,7 @@ import { resolveCodeWrap, usePrefs } from "../../state/prefs";
 import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss, useNarrow } from "../hooks";
-import { repoPathToWorkspacePath } from "./fileReviewHelpers";
+import { isSafeRepoRelativePath, repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import styles from "./GitCommitDetail.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -197,7 +197,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
     });
   }, []);
   const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    if (!path) return null;
+    if (!path || staged || !isSafeRepoRelativePath(path)) return null;
     try {
       const file = await readWorkspaceFile(sessionId, repoPathToWorkspacePath(path, repoPrefix));
       if (file.binary || file.truncated) return null;
@@ -205,10 +205,12 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
     } catch {
       return null;
     }
-  }, [sessionId, path, repoPrefix]);
+  }, [sessionId, path, staged, repoPrefix]);
   const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    (targetPath: string) => {
+      if (!isSafeRepoRelativePath(targetPath)) return;
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix));
+    },
     [sessionId, repoPrefix],
   );
   const showStepper =
@@ -275,13 +277,14 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         ) : null}
         {diff ? (
           <DiffLines
+            key={`${path ?? ""}\0${staged ? "1" : "0"}`}
             diff={diff}
             variant="pane"
             filePath={path ?? ""}
             collapsibleFiles={path === null}
             wordWrap={diffView.wordWrap}
             layout={diffView.layout}
-            loadSourceLines={path ? loadSourceLines : undefined}
+            loadSourceLines={path && !staged ? loadSourceLines : undefined}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}
             searchFocusTick={searchFocusTick}
@@ -343,21 +346,11 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
       return !prev;
     });
   }, []);
-  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    try {
-      const file = await readWorkspaceFile(
-        sessionId,
-        repoPathToWorkspacePath(filePath, repoPrefix),
-      );
-      if (file.binary || file.truncated) return null;
-      return splitSourceLines(file.content);
-    } catch {
-      return null;
-    }
-  }, [sessionId, filePath, repoPrefix]);
   const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix)),
+    (targetPath: string) => {
+      if (!isSafeRepoRelativePath(targetPath)) return;
+      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix));
+    },
     [sessionId, repoPrefix],
   );
   const showStepper =
@@ -440,13 +433,13 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           <div className={chrome.paneEmpty}>未找到该文件的文本差异</div>
         ) : diff ? (
           <DiffLines
+            key={`${sha}\0${filePath}`}
             diff={diff}
             variant="pane"
             filePath={filePath}
             collapsibleFiles={false}
             wordWrap={diffView.wordWrap}
             layout={diffView.layout}
-            loadSourceLines={loadSourceLines}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}
             searchFocusTick={searchFocusTick}

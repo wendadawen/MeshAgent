@@ -1,7 +1,6 @@
 // 工作区「文件」标签页：窄屏单栏目录树/预览，宽屏（≥720px）自动进化为可拖宽左树右码双栏工作台与多文件标签栏。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Icon } from "../../components/Icon";
 import { useElementWidth } from "../../components/asyncHooks";
 import {
   closeCodeTab,
@@ -22,13 +21,19 @@ import { FileContextMenu, FileTreeMoreMenu, type FileContextMenuState } from "./
 import { FilePreviewPane } from "./filePreview";
 import {
   FileSearchResults,
+  FilesEmptyEditor,
+  buildPreviewEntry,
+  canReviewDeletedFile,
   makeDeletedPreviewFile,
-  reviewContextFromRequest,
+  resolvePreviewGitMeta,
+  toHistoryItem,
+  toReloadOpenOptions,
+  toRequestOpenOptions,
   type OpenFileOptions,
   type PreviewEntry,
+  type PreviewHistoryItem,
 } from "./fileReviewHelpers";
 import { formatFileMention } from "../../lib/format";
-import { findTreeEntry } from "./filesTreeHelpers";
 import { FileTree } from "./FileTree";
 import { FilterInput } from "../../components/FilterInput";
 import { OpenFileTabs } from "./OpenFileTabs";
@@ -38,22 +43,9 @@ import styles from "./FilesTab.module.css";
 import workbenchStyles from "./OpenFileTabs.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-const MAX_HISTORY_CONTENT_CHARS = 256 * 1024;
 const SPLIT_WORKBENCH_MIN_WIDTH = 720;
 const EDITOR_SAFE_MIN_WIDTH = 320;
 const EMPTY_TABS: readonly OpenFileTab[] = [];
-
-type PreviewHistoryItem = PreviewEntry & { needsReload?: boolean };
-
-function toHistoryItem(entry: PreviewEntry): PreviewHistoryItem {
-  const payloadChars = entry.file.content.length + (entry.file.data_base64?.length ?? 0);
-  if (payloadChars <= MAX_HISTORY_CONTENT_CHARS) return entry;
-  return {
-    ...entry,
-    file: { ...entry.file, content: "", data_base64: null },
-    needsReload: true,
-  };
-}
 
 /** 外壳按 Hub、会话与工作目录设 key，切换会话或目录变更时由 React 卸载重挂，天然丢弃旧目录树与在途请求。 */
 export function FilesTab(props: { session: Session; active?: boolean }) {
@@ -94,6 +86,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   previewRef.current = preview;
   const pendingReviewIdxRef = useRef<number | null>(null);
   const autoRestoredRef = useRef<string | null>(null);
+  const previewJumpSeqRef = useRef(0);
   const navPushRef = useRef<(loc: NavLocation) => void>(() => undefined);
 
   const splitWorkbench = containerWidth >= SPLIT_WORKBENCH_MIN_WIDTH;
@@ -152,11 +145,17 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           updateHistory([]);
         }
         if (!opts?.skipNavHistory) navPushRef.current({ path: file.path, line: opts?.line });
-        const meta = opts?.entry ?? findTreeEntry(fs.treeRef.current, file.path);
         const curSame = opts?.keepHistory && prev?.file.path === file.path ? prev : null;
-        const gitStatus = file.git_status ?? meta?.git_status;
-        const gitPath = file.git_path ?? meta?.git_path;
-        const gitStaged = Boolean(file.git_staged || meta?.git_staged);
+        const existingTab = useCodeReader
+          .getState()
+          .scopes[scopeKey]?.tabs.find((t) => t.path === file.path);
+        const { gitStatus, gitPath, gitStaged } = resolvePreviewGitMeta(
+          file,
+          fs.treeRef.current,
+          opts?.entry,
+          curSame,
+          existingTab,
+        );
         openCodeTab(scopeKey, {
           path: file.path,
           title: file.path.split(/[/\\]/).pop() || file.path,
@@ -164,21 +163,18 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           gitPath,
           gitStaged,
         });
-        setPreview({
-          file,
-          deleted,
-          line: opts?.line,
-          endLine: opts?.endLine,
-          gitStatus,
-          gitPath,
-          gitStaged,
-          gitBaseSha: opts?.gitBaseSha ?? curSame?.gitBaseSha,
-          gitHeadSha: opts?.gitHeadSha ?? curSame?.gitHeadSha,
-          initialDiff: deleted ? true : (opts?.initialDiff ?? curSame?.initialDiff),
-          fallbackDiff: opts?.fallbackDiff ?? curSame?.fallbackDiff,
-          review: opts?.review ?? curSame?.review,
-          jumpTick: opts?.jumpTick,
-        });
+        const nextJumpTick =
+          opts?.jumpTick !== undefined ? (previewJumpSeqRef.current += 1) : undefined;
+        setPreview(
+          buildPreviewEntry(
+            file,
+            deleted,
+            { gitStatus, gitPath, gitStaged },
+            opts,
+            curSame,
+            nextJumpTick,
+          ),
+        );
       };
       try {
         const file = await readWorkspaceFile(session.id, rel);
@@ -188,16 +184,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       } catch (err) {
         if (!alive()) return "aborted";
         const code = toError(err).code;
-        const canReviewDeleted = Boolean(
-          opts?.initialDiff ||
-          opts?.fallbackDiff ||
-          opts?.review ||
-          samePrev?.deleted ||
-          samePrev?.initialDiff ||
-          samePrev?.fallbackDiff ||
-          samePrev?.review,
-        );
-        if (canReviewDeleted && code === "path_not_found") {
+        if (canReviewDeletedFile(opts, samePrev) && code === "path_not_found") {
           applyPreview(makeDeletedPreviewFile(rel), true);
           return "ok";
         }
@@ -213,16 +200,25 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const navHistory = useNavHistory({
     scopeKey,
     active,
-    onNavigate: (target, tick) => {
+    onNavigate: (target, _tick) => {
+      const nextJumpTick = (previewJumpSeqRef.current += 1);
       if (previewRef.current?.file.path === target.path) {
         setPreview((p) =>
-          p ? { ...p, line: target.line, endLine: target.line, jumpTick: tick } : p,
+          p
+            ? {
+                ...p,
+                line: target.line,
+                endLine: target.line,
+                initialDiff: p.deleted ? true : false,
+                jumpTick: nextJumpTick,
+              }
+            : p,
         );
         return;
       }
       void openFile(target.path, {
         line: target.line,
-        jumpTick: tick,
+        jumpTick: nextJumpTick,
         keepHistory: true,
         skipNavHistory: true,
       });
@@ -327,17 +323,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       handleSearchSymbol(fileOpenRequest.path);
       return;
     }
-    void openFile(fileOpenRequest.path, {
-      line: fileOpenRequest.line,
-      endLine: fileOpenRequest.endLine,
-      initialDiff: fileOpenRequest.initialDiff,
-      fallbackDiff: fileOpenRequest.fallbackDiff,
-      gitBaseSha: fileOpenRequest.gitBaseSha,
-      gitHeadSha: fileOpenRequest.gitHeadSha,
-      review: reviewContextFromRequest(fileOpenRequest),
-      jumpTick: fileOpenRequest.tick,
-      pushHistory: true,
-    });
+    void openFile(fileOpenRequest.path, toRequestOpenOptions(fileOpenRequest));
   }, [fileOpenRequest, session.id, openFile, revealDir, handleSearchSymbol]);
 
   useEffect(() => {
@@ -385,17 +371,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       return;
     }
     if (prev.needsReload) {
-      void openFile(prev.file.path, {
-        line: prev.line,
-        endLine: prev.endLine,
-        initialDiff: prev.initialDiff,
-        fallbackDiff: prev.fallbackDiff,
-        gitBaseSha: prev.gitBaseSha,
-        gitHeadSha: prev.gitHeadSha,
-        review: prev.review,
-        jumpTick: prev.jumpTick,
-        keepHistory: true,
-      }).then((status) => {
+      void openFile(
+        prev.file.path,
+        toReloadOpenOptions(prev, { preserveJumpTick: true, skipNavHistory: true }),
+      ).then((status) => {
         if (
           (status === "failed" || status === "aborted") &&
           historyRef.current === nextStack &&
@@ -406,7 +385,12 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       });
       return;
     }
-    setPreview(prev);
+    setActiveCodeTab(scopeKey, prev.file.path);
+    setPreview(
+      prev.jumpTick !== undefined || prev.line !== undefined
+        ? { ...prev, jumpTick: (previewJumpSeqRef.current += 1) }
+        : prev,
+    );
   };
 
   const handleOpenEntry = useCallback(
@@ -550,43 +534,18 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               onStepReview={preview.review ? handleStepReview : undefined}
               onSelectDir={(dir) => void revealDir(dir)}
               onRefresh={() =>
-                void openFile(preview.file.path, {
-                  line: preview.line,
-                  endLine: preview.endLine,
-                  gitBaseSha: preview.gitBaseSha,
-                  gitHeadSha: preview.gitHeadSha,
-                  initialDiff: preview.deleted ? true : preview.initialDiff,
-                  fallbackDiff: preview.fallbackDiff,
-                  review: preview.review,
-                  keepHistory: true,
-                })
+                void openFile(
+                  preview.file.path,
+                  toReloadOpenOptions(preview, { forceDiffOnDeleted: true }),
+                )
               }
             />
           ) : splitWorkbench ? (
-            loadingFile ? (
-              <div className={chrome.paneEmpty}>正在读取文件…</div>
-            ) : (
-              <div className={workbenchStyles.emptyEditor}>
-                <span className={workbenchStyles.emptyIcon}>
-                  <Icon name="file" size={22} />
-                </span>
-                <p className={workbenchStyles.emptyText}>
-                  <span>从左侧选择文件，或按</span>
-                  <kbd className={workbenchStyles.kbd}>⌘P</kbd>
-                  <span>快速打开文件</span>
-                </p>
-                {!filesTreePinned ? (
-                  <button
-                    type="button"
-                    className={workbenchStyles.emptyActionBtn}
-                    onClick={toggleTreePinned}
-                  >
-                    <Icon name="sidebar" size={14} />
-                    <span>展开目录树</span>
-                  </button>
-                ) : null}
-              </div>
-            )
+            <FilesEmptyEditor
+              loading={loadingFile}
+              treePinned={filesTreePinned}
+              onToggleTree={toggleTreePinned}
+            />
           ) : null}
         </div>
       </div>

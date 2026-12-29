@@ -9,8 +9,12 @@ import {
   clampPreviewScroll,
   clearPendingSwapTimers,
   createPromptThrottler,
-  extractAllowedPreviewShortcut,
+  dispatchPreviewShortcut,
+  initFrameMessagePort,
+  isBlockedWindowBridgeMessage,
   postToFrame,
+  postToSlot,
+  resolvePreviewLinkPrompt,
   safeClosePort,
   sanitizeExternalPreviewUrl,
   sanitizeLocalPreviewHref,
@@ -60,6 +64,7 @@ export function HtmlDoubleBuffer(props: {
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const portsRef = useRef<[MessagePort | null, MessagePort | null]>([null, null]);
   const initPortKeyRef = useRef<[number | null, number | null]>([null, null]);
+  const portLockedKeyRef = useRef<[number | null, number | null]>([null, null]);
   const slotsRef = useRef<[BufferSlot | null, BufferSlot | null]>([null, null]);
   const activeIdxRef = useRef<0 | 1>(0);
   const seqRef = useRef(0);
@@ -88,10 +93,19 @@ export function HtmlDoubleBuffer(props: {
   }, []);
 
   const closePort = useCallback((idx: 0 | 1, resetInitKey = true) => {
-    if (resetInitKey) initPortKeyRef.current[idx] = null;
+    if (resetInitKey) {
+      initPortKeyRef.current[idx] = null;
+      portLockedKeyRef.current[idx] = null;
+    }
     const port = portsRef.current[idx];
     portsRef.current[idx] = null;
     safeClosePort(port);
+  }, []);
+
+  const sendToSlot = useCallback((idx: 0 | 1, msg: Record<string, unknown>) => {
+    const slotKey = slotsRef.current[idx]?.key ?? null;
+    const locked = slotKey !== null && portLockedKeyRef.current[idx] === slotKey;
+    postToSlot(frameRefs.current[idx], portsRef.current[idx], msg, locked);
   }, []);
 
   const writeSlots = useCallback((next: [BufferSlot | null, BufferSlot | null]) => {
@@ -139,10 +153,7 @@ export function HtmlDoubleBuffer(props: {
           postSwapRafRef.current = requestAnimationFrame(() => {
             postSwapRafRef.current = null;
             if (activeIdxRef.current !== slotIdx) return;
-            const msg = { type: "mesh-preview-restore-scroll", x, y };
-            const port = portsRef.current[slotIdx];
-            if (port) port.postMessage(msg);
-            else postToFrame(frameRefs.current[slotIdx], msg);
+            sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
           });
         }
       } else {
@@ -208,43 +219,11 @@ export function HtmlDoubleBuffer(props: {
       if (!activePropRef.current) return;
 
       if (type === "mesh-preview-shortcut") {
-        const shortcut = extractAllowedPreviewShortcut(data);
-        const now = Date.now();
-        if (!shortcut || now - lastShortcutAtRef.current < 150) return;
-        lastShortcutAtRef.current = now;
-        window.dispatchEvent(
-          new KeyboardEvent("keydown", {
-            ...shortcut,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
+        lastShortcutAtRef.current = dispatchPreviewShortcut(data, lastShortcutAtRef.current);
         return;
       }
-
-      if (type === "mesh-preview-external-link") {
-        const safeUrl = sanitizeExternalPreviewUrl(data.href);
-        throttlerRef.current?.emit(
-          safeUrl
-            ? { kind: "external", url: safeUrl }
-            : { kind: "blocked", url: clampBlockedHref(data.href) },
-        );
-        return;
-      }
-
-      if (type === "mesh-preview-local-link") {
-        const safeHref = sanitizeLocalPreviewHref(data.href);
-        throttlerRef.current?.emit(
-          safeHref
-            ? { kind: "local", url: safeHref }
-            : { kind: "blocked", url: clampBlockedHref(data.href) },
-        );
-        return;
-      }
-
-      if (type === "mesh-preview-blocked-link") {
-        throttlerRef.current?.emit({ kind: "blocked", url: clampBlockedHref(data.href) });
-      }
+      const nextPrompt = resolvePreviewLinkPrompt(data);
+      if (nextPrompt) throttlerRef.current?.emit(nextPrompt);
     },
     [cancelPostSwapRaf, scheduleTwoRafSwap],
   );
@@ -389,11 +368,12 @@ export function HtmlDoubleBuffer(props: {
 
   // 同步主应用深浅色主题给当前挂载的所有 iframe。
   useEffect(() => {
-    postToFrame(frameRefs.current[0], { type: "mesh-preview-theme", theme });
-    postToFrame(frameRefs.current[1], { type: "mesh-preview-theme", theme });
-  }, [theme]);
+    sendToSlot(0, { type: "mesh-preview-theme", theme });
+    sendToSlot(1, { type: "mesh-preview-theme", theme });
+  }, [theme, sendToSlot]);
 
-  // 监听来自无 MessageChannel 的帧（如旧原生预览桥）的窗口消息；本地链接绝不静默放行。
+  // 监听尚未建立 MessageChannel 的预览帧窗口消息；
+  // 任何帧（含原生 meshpreview://）一旦建好 MessagePort 即拒收 window message，且本地链接永不经 window message 放行。
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const data = event.data as Record<string, unknown> | null;
@@ -402,6 +382,7 @@ export function HtmlDoubleBuffer(props: {
       const activeWin = frameRefs.current[activeIdxNow]?.contentWindow ?? null;
       const activeSlot = slotsRef.current[activeIdxNow];
       const pending = pendingSwapRef.current;
+      const standbySlot = pending ? slotsRef.current[pending.slotIdx] : null;
       const standbyWin = pending
         ? (frameRefs.current[pending.slotIdx]?.contentWindow ?? null)
         : null;
@@ -412,11 +393,21 @@ export function HtmlDoubleBuffer(props: {
         standbyWin &&
         event.source === standbyWin
       ) {
+        const standbyLocked =
+          Boolean(standbySlot) && portLockedKeyRef.current[pending.slotIdx] === standbySlot!.key;
+        if (
+          !standbySlot ||
+          isBlockedWindowBridgeMessage(portsRef.current[pending.slotIdx], data.type, standbyLocked)
+        )
+          return;
         handleBridgeMessage(pending.slotIdx, pending.key, data);
         return;
       }
 
       if (!activeWin || !activeSlot || event.source !== activeWin) return;
+      const activeLocked = portLockedKeyRef.current[activeIdxNow] === activeSlot.key;
+      if (isBlockedWindowBridgeMessage(portsRef.current[activeIdxNow], data.type, activeLocked))
+        return;
       handleBridgeMessage(activeIdxNow, activeSlot.key, data);
     };
     window.addEventListener("message", onMessage);
@@ -426,33 +417,30 @@ export function HtmlDoubleBuffer(props: {
   const handleFrameLoad = (slotIdx: 0 | 1, key: number) => {
     const frame = frameRefs.current[slotIdx];
     const slot = slotsRef.current[slotIdx];
-    // 同一 (slotIdx, key) 仅允许首次 load 签发端口，防止 iframe 内部二次跳转骗取新端口。
+    // 卸载或槽位已替换时直接丢弃迟到的 load 事件，防给旧帧签发端口或误发主题消息。
+    if (!frame || !slot || slot.key !== key) return;
+    // 同一 (slotIdx, key) 仅允许首次 load 签发端口，二次 load 立即吊销端口、取消待切屏并永久封锁 window 回退。
     if (initPortKeyRef.current[slotIdx] === key) {
+      portLockedKeyRef.current[slotIdx] = key;
       closePort(slotIdx, false);
+      if (matchPending(slotIdx, key)) {
+        finalizeSwap(slotIdx, key, false, "新内容加载异常跳转，当前仍显示上一版预览");
+      }
       return;
     }
     initPortKeyRef.current[slotIdx] = key;
     closePort(slotIdx, false);
 
-    if (frame?.contentWindow && typeof MessageChannel === "function") {
-      try {
-        const channel = new MessageChannel();
-        portsRef.current[slotIdx] = channel.port1;
-        channel.port1.onmessage = (pe: MessageEvent) => {
-          const data = pe.data as Record<string, unknown> | null;
-          if (!data || typeof data !== "object") return;
-          handleBridgeMessage(slotIdx, key, data);
-        };
-        frame.contentWindow.postMessage(
-          { type: "mesh-preview-init-port", theme: themeRef.current },
-          "*",
-          [channel.port2],
-        );
-      } catch {
-        closePort(slotIdx, false);
-      }
+    if (slot) {
+      const issued = initFrameMessagePort(frame, themeRef.current, (data) =>
+        handleBridgeMessage(slotIdx, key, data),
+      );
+      portsRef.current[slotIdx] = issued;
+      if (issued) portLockedKeyRef.current[slotIdx] = key;
     }
-    postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
+    if (!portsRef.current[slotIdx] && portLockedKeyRef.current[slotIdx] !== key) {
+      postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
+    }
 
     const pending = matchPending(slotIdx, key);
     if (!pending) return;
@@ -460,10 +448,7 @@ export function HtmlDoubleBuffer(props: {
 
     const { x, y } = scrollRef.current;
     if (x > 0 || y > 0) {
-      const msg = { type: "mesh-preview-restore-scroll", x, y };
-      const port = portsRef.current[slotIdx];
-      if (port && slot && !slot.resource.native) port.postMessage(msg);
-      else postToFrame(frame, msg);
+      sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
       pending.scrollTimer = setTimeout(() => {
         scheduleTwoRafSwap(slotIdx, key);
       }, SCROLL_RESTORE_WAIT_MS);

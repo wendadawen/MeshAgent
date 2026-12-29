@@ -1,6 +1,14 @@
 // PDF 导航与搜索 Hook：目录大纲解析、窄容器点选自动收起、跨页防抖搜索、文本层高亮与返回键逐级退出。
 
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { collectCrossNodeMatches, prefersReducedMotion } from "./markdownHighlight";
@@ -185,8 +193,11 @@ function applyTextLayerHighlights(
   });
   const needle = query.trim().replace(/\s+/g, " ");
   if (!needle) return;
-  // 与跨页文本提取保持一致的 `" "` 节点拼接策略，确保跨 span 短语与同 span 多命中精确映射。
-  const matches = collectCrossNodeMatches(container, needle, { separatorBetweenNodes: " " });
+  // 与跨页文本提取保持一致的 `" "` 节点拼接与空白折叠策略，确保跨 span 短语与多空白精确映射。
+  const matches = collectCrossNodeMatches(container, needle, {
+    separatorBetweenNodes: " ",
+    collapseWhitespace: true,
+  });
   let activeSpan: HTMLElement | null = null;
   for (let i = 0; i < matches.length; i += 1) {
     const match = matches[i]!;
@@ -215,6 +226,7 @@ export function usePdfNavigation(opts: {
   page: number;
   currentPageRef: RefObject<number>;
   active: boolean;
+  fullscreen?: boolean;
   rendering: boolean;
   textLayerTick: number;
   textLayerRef: RefObject<HTMLDivElement | null>;
@@ -227,6 +239,7 @@ export function usePdfNavigation(opts: {
     page,
     currentPageRef,
     active,
+    fullscreen,
     rendering,
     textLayerTick,
     textLayerRef,
@@ -280,6 +293,7 @@ export function usePdfNavigation(opts: {
             try {
               const pdfPage = await acquirePage(pdf, p);
               acquired = true;
+              if (cancelled) return;
               const content = await pdfPage.getTextContent();
               text = content.items
                 .map((item) => ("str" in item ? item.str : ""))
@@ -348,10 +362,13 @@ export function usePdfNavigation(opts: {
     setSearchQuery("");
   }, []);
 
-  const inFullscreen = Boolean(
-    typeof document !== "undefined" &&
-    textLayerRef.current?.closest('[data-fullscreen-overlay="true"]'),
-  );
+  const [detectedFullscreen, setDetectedFullscreen] = useState(false);
+  useLayoutEffect(() => {
+    if (fullscreen !== undefined) return;
+    const next = Boolean(textLayerRef.current?.closest('[data-fullscreen-overlay="true"]'));
+    setDetectedFullscreen((prev) => (prev === next ? prev : next));
+  }, [fullscreen, active, searchOpen, outlineOpen, textLayerTick, textLayerRef]);
+  const inFullscreen = fullscreen ?? detectedFullscreen;
 
   useEffect(() => {
     if (!active || (!searchOpen && !outlineOpen)) return;

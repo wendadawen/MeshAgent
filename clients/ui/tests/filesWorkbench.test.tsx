@@ -97,7 +97,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       const view = render(<FilesTab session={session} />);
       expect(view.container.querySelector('[data-split-workbench="true"]')).not.toBeNull();
       expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
-      expect(view.getByText("⌘P")).toBeTruthy();
+      expect(view.getByText("Ctrl+P")).toBeTruthy();
 
       // 依次打开两个同名文件 + README，左树与右代码始终并存
       const tree = await view.findByRole("tree", { name: "工作区文件树" });

@@ -94,11 +94,26 @@ describe("HTML 预览安全校验与桥接注入状态机", () => {
     expect(sanitizeExternalPreviewUrl("https://example.com/\u200bpath")).toBeNull();
     expect(sanitizeExternalPreviewUrl("https://trusted.com@evil.com")).toBeNull();
     expect(sanitizeExternalPreviewUrl("https://user:pass@evil.com/x")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://@example.com/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://:@example.com/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://localhost../")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://127.0.0.1../")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://10.0.0.1/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://172.16.0.1/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://192.168.1.1/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://100.64.0.1/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://169.254.169.254/latest/meta-data/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://127.0.0.1:9222/json")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://localhost:3000/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://[::1]:8080/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[::127.0.0.1]/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://[::ffff:127.0.0.1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[::ffff:0:127.0.0.1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[64:ff9b::127.0.0.1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[2002:7f00:1::]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[febf::1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[fc00::1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://[fd12::1]/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("https://docs.example.com/guide")).toBe(
       "https://docs.example.com/guide",
     );
@@ -131,6 +146,10 @@ describe("HTML 预览安全校验与桥接注入状态机", () => {
     expect(out.indexOf("data-mesh-preview-bridge")).toBeGreaterThan(out.indexOf("<!DOCTYPEhtml>"));
     expect(out).toContain("base-uri 'none'");
     expect(out).toContain("connect-src data: blob:;");
+    expect(out).not.toContain("'unsafe-eval'");
+    expect(out).not.toContain("https:");
+    expect(out).toContain("if(e.isTrusted&&EXT.test(raw))");
+    expect(out).toContain("function forwardShortcut(e){if(!e.isTrusted)return;");
     expect(out).toContain('window.addEventListener("click",interceptNav,true)');
     expect(out).toContain('window.addEventListener("auxclick"');
     expect(out).toContain("mesh-preview-init-port");
@@ -235,16 +254,26 @@ describe("HtmlDoubleBuffer 双缓冲、端口单次签发、防钓鱼外链、rA
     const frame1 = view.container.querySelector(
       'iframe[data-buffer-role="active"]',
     ) as HTMLIFrameElement;
-    const win1 = attachFrameWindow(frame1).win;
+    const attached1 = attachFrameWindow(frame1);
+    const win1 = attached1.win;
     fireEvent.load(frame1);
 
+    // 建好 MessagePort 后，经 window.message 绕过消息必须拒收；经 port 投递才生效。
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent("message", {
           source: win1,
-          data: { type: "mesh-preview-external-link", href: "https://trusted.com@evil.com" },
+          data: { type: "mesh-preview-external-link", href: "https://evil.example.com" },
         }),
       );
+    });
+    expect(view.queryByText(/外部链接/)).toBeNull();
+    await act(async () => {
+      attached1.getPort()!.postMessage({
+        type: "mesh-preview-external-link",
+        href: "https://trusted.com@evil.com",
+      });
+      await flushMessageChannel();
     });
     expect(view.getByText(/已阻止不安全链接/)).toBeTruthy();
     expect(view.queryByRole("button", { name: "打开链接" })).toBeNull();
@@ -372,7 +401,6 @@ describe("HtmlDoubleBuffer 双缓冲、端口单次签发、防钓鱼外链、rA
   });
 
   it("高频外链洪水合并节流且透传 Escape 快捷键", async () => {
-    vi.useFakeTimers();
     const onKeyDown = vi.fn();
     window.addEventListener("keydown", onKeyDown);
     try {
@@ -385,32 +413,47 @@ describe("HtmlDoubleBuffer 双缓冲、端口单次签发、防钓鱼外链、rA
         />,
       );
       const frame = flood.container.querySelector("iframe") as HTMLIFrameElement;
-      const win = attachFrameWindow(frame).win;
+      const attached = attachFrameWindow(frame);
       fireEvent.load(frame);
 
       await act(async () => {
         for (let i = 0; i < 50; i += 1) {
-          window.dispatchEvent(
-            new MessageEvent("message", {
-              source: win,
-              data: { type: "mesh-preview-external-link", href: `https://example.com/${i}` },
-            }),
-          );
+          attached.getPort()!.postMessage({
+            type: "mesh-preview-external-link",
+            href: `https://example.com/${i}`,
+          });
         }
+        await flushMessageChannel();
       });
       expect(flood.getByText("外部链接：https://example.com/1")).toBeTruthy();
-      await act(async () => {
-        vi.advanceTimersByTime(160);
-      });
-      expect(flood.getByText("外部链接：https://example.com/49")).toBeTruthy();
+      await waitFor(() => expect(flood.getByText("外部链接：https://example.com/49")).toBeTruthy());
 
+      const origAct = navigator.userActivation;
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: false },
+        configurable: true,
+      });
+      try {
+        await act(async () => {
+          attached
+            .getPort()!
+            .postMessage({ type: "mesh-preview-shortcut", key: "k", metaKey: true });
+          await flushMessageChannel();
+        });
+        expect(onKeyDown).not.toHaveBeenCalled();
+
+        // Escape 免除 userActivation 校验，确保全屏停留超 5s 后仍可退出；连续触发仍受 150ms 节流。
+        await act(async () => {
+          attached.getPort()!.postMessage({ type: "mesh-preview-shortcut", key: "Escape" });
+          await flushMessageChannel();
+        });
+        expect(onKeyDown).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(navigator, "userActivation", { value: origAct, configurable: true });
+      }
       await act(async () => {
-        window.dispatchEvent(
-          new MessageEvent("message", {
-            source: win,
-            data: { type: "mesh-preview-shortcut", key: "Escape" },
-          }),
-        );
+        attached.getPort()!.postMessage({ type: "mesh-preview-shortcut", key: "Escape" });
+        await flushMessageChannel();
       });
       expect(onKeyDown).toHaveBeenCalledTimes(1);
     } finally {

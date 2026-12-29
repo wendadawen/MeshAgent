@@ -108,10 +108,20 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
     items[nextIdx]?.focus({ preventScroll: true });
   };
 
+  const showOutline = Boolean(
+    !props.deleted &&
+    !props.binary &&
+    props.viewMode === "source" &&
+    props.outlineSymbols &&
+    props.outlineSymbols.length > 0 &&
+    props.onSelectOutline,
+  );
+  const effectiveOutlineOpen = showOutline && outlineOpen;
+
   useEffect(() => {
     if (!active && moreOpen) closeMore(false);
-    if ((!active || props.viewMode !== "source") && outlineOpen) setOutlineOpen(false);
-  }, [active, moreOpen, closeMore, props.viewMode, outlineOpen]);
+    if ((!active || !showOutline) && outlineOpen) setOutlineOpen(false);
+  }, [active, moreOpen, closeMore, showOutline, outlineOpen]);
 
   useEffect(() => {
     setOutlineOpen(false);
@@ -134,15 +144,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   );
   const review = props.review;
   const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
-
-  const showOutline = Boolean(
-    !props.deleted &&
-    !props.binary &&
-    props.viewMode === "source" &&
-    props.outlineSymbols &&
-    props.outlineSymbols.length > 0 &&
-    props.onSelectOutline,
-  );
   const showWrap = Boolean(
     !props.binary &&
     (props.viewMode === "source" || props.viewMode === "diff") &&
@@ -245,7 +246,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             aria-label="更多操作"
             aria-haspopup="menu"
             aria-expanded={moreOpen}
-            active={moreOpen || outlineOpen}
+            active={moreOpen || effectiveOutlineOpen}
             onClick={() => {
               setOutlineOpen(false);
               setMoreOpen((v) => !v);
@@ -329,6 +330,9 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     icon="outline"
                     label="符号大纲"
                     onClick={() => {
+                      moreRef.current
+                        ?.querySelector<HTMLButtonElement>("button")
+                        ?.focus({ preventScroll: true });
                       closeMore(false);
                       setOutlineOpen(true);
                     }}
@@ -400,7 +404,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             <CodeOutlinePopover
               symbols={props.outlineSymbols}
               activeLine={props.targetLine}
-              open={outlineOpen}
+              open={effectiveOutlineOpen}
               onClose={closeOutline}
               onSelect={props.onSelectOutline}
               anchorRef={moreRef}

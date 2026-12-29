@@ -247,8 +247,15 @@ export const FileDiffView = memo(function FileDiffView(props: {
     retryTick,
   ]);
 
+  // 仅当差异右侧即当前工作区磁盘文件（unstaged / head）时允许读取磁盘展开上下文，防止暂存区或历史提交错读。
+  const canExpandFromWorkingTree =
+    !deleted &&
+    !state.commit &&
+    !state.fromTurnFallback &&
+    (state.source === "unstaged" || state.source === "head");
+
   const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    if (deleted) return null;
+    if (!canExpandFromWorkingTree) return null;
     try {
       const file = await readWorkspaceFile(sessionId, workspacePath);
       if (file.binary || file.truncated) return null;
@@ -256,14 +263,12 @@ export const FileDiffView = memo(function FileDiffView(props: {
     } catch {
       return null;
     }
-  }, [deleted, sessionId, workspacePath]);
+  }, [canExpandFromWorkingTree, sessionId, workspacePath]);
 
   const inlineSourceLines = useMemo(
     () =>
-      !deleted && !state.commit && state.source !== "staged" && sourceContent !== null
-        ? splitSourceLines(sourceContent)
-        : null,
-    [deleted, state.commit, state.source, sourceContent],
+      canExpandFromWorkingTree && sourceContent !== null ? splitSourceLines(sourceContent) : null,
+    [canExpandFromWorkingTree, sourceContent],
   );
 
   if (state.loading && (!state.loaded || !state.diff.trim())) {
@@ -374,6 +379,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
         </div>
       ) : (
         <DiffLines
+          key={`${workspacePath}\0${state.source}\0${state.commit?.sha ?? ""}`}
           diff={state.diff}
           variant="pane"
           filePath={workspacePath}
@@ -381,7 +387,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
           wordWrap={wordWrap}
           layout={layout}
           sourceLines={inlineSourceLines}
-          loadSourceLines={!deleted ? loadSourceLines : undefined}
+          loadSourceLines={canExpandFromWorkingTree ? loadSourceLines : undefined}
           searchOpen={searchOpen}
           onSearchOpenChange={onSearchOpenChange}
           searchFocusTick={searchFocusTick}

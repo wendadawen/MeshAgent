@@ -29,6 +29,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
   onToggleInternal: () => void;
   onConfirmKill: (procKey: string, pid: number) => void;
   onOpenPort?: (port: number) => void;
+  isRemoteHub?: boolean;
 }) {
   const {
     treeOpen,
@@ -48,6 +49,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
     onToggleInternal,
     onConfirmKill,
     onOpenPort,
+    isRemoteHub = false,
   } = props;
 
   return (
@@ -132,7 +134,11 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
                                   type="button"
                                   className={styles.portOpen}
                                   disabled={!connected || readOnly || opening}
-                                  title={`在网页面板打开 ${url}`}
+                                  title={
+                                    isRemoteHub
+                                      ? `在远端网页视图查看 :${port}`
+                                      : `在网页面板打开 ${url}`
+                                  }
                                   onClick={() => onOpenPort(port)}
                                 >
                                   <Icon name="globe" size={11} />

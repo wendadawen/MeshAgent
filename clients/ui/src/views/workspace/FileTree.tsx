@@ -59,6 +59,7 @@ type FlatTreeNode =
       kind: "dir";
       key: string;
       depth: number;
+      visualDepth: number;
       compact: CompactFolderResult;
       open: boolean;
       busy: boolean;
@@ -69,6 +70,7 @@ type FlatTreeNode =
       kind: "file";
       key: string;
       depth: number;
+      visualDepth: number;
       entry: FileEntry;
       statusTitle: string;
     };
@@ -87,7 +89,8 @@ function flattenTree(
     const entries = filterVisibleEntries(rawEntries, filter);
     const nextAncestors = new Set(ancestors);
     nextAncestors.add(rel);
-    const clampedDepth = Math.min(depth, 8);
+    // 结构 depth 保持真实层级（供 aria-level 与方向键导航），视觉缩进上限仅作用于 data-depth。
+    const visualDepth = Math.min(depth, 8);
     for (const entry of entries) {
       if (entry.is_dir) {
         if (nextAncestors.has(entry.path)) continue;
@@ -98,7 +101,8 @@ function flattenTree(
         out.push({
           kind: "dir",
           key: entry.path,
-          depth: clampedDepth,
+          depth,
+          visualDepth,
           compact,
           open,
           busy,
@@ -118,7 +122,8 @@ function flattenTree(
         out.push({
           kind: "file",
           key: entry.path,
-          depth: clampedDepth,
+          depth,
+          visualDepth,
           entry,
           statusTitle: gitStatusTitle(entry),
         });
@@ -355,7 +360,7 @@ export function FileTree(props: {
       {visible.map((node, sliceIdx) => {
         const nodeIdx = virtualized ? start + sliceIdx : sliceIdx;
         if (node.kind === "dir") {
-          const { compact, open, busy, statusTitle, depth, ancestors } = node;
+          const { compact, open, busy, statusTitle, depth, visualDepth, ancestors } = node;
           const isFocused = Boolean(
             focusDir && compact.chain.some((item) => item.path === focusDir.path),
           );
@@ -376,7 +381,7 @@ export function FileTree(props: {
                 data-tree-key={node.key}
                 aria-expanded={open}
                 draggable
-                data-depth={depth > 0 ? depth : undefined}
+                data-depth={visualDepth > 0 ? visualDepth : undefined}
                 data-git={compact.gitStatus || undefined}
                 data-ignored={compact.gitIgnored ? "true" : undefined}
                 title={
@@ -430,7 +435,7 @@ export function FileTree(props: {
           );
         }
 
-        const { entry, statusTitle, depth } = node;
+        const { entry, statusTitle, depth, visualDepth } = node;
         const safeName = sanitizeBidiDisplay(entry.name);
         return (
           <div key={node.key} className={styles.rowWrap}>
@@ -442,7 +447,7 @@ export function FileTree(props: {
               data-tree-row=""
               data-tree-key={node.key}
               draggable
-              data-depth={depth > 0 ? depth : undefined}
+              data-depth={visualDepth > 0 ? visualDepth : undefined}
               data-git={entry.git_status || undefined}
               data-ignored={entry.git_ignored ? "true" : undefined}
               title={

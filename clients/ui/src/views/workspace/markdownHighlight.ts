@@ -125,17 +125,61 @@ function findSegmentIndex(segments: readonly TextSegment[], offset: number): num
   return -1;
 }
 
+function buildNormalizedSegment(
+  raw: string,
+  prevEndedWithWs: boolean,
+): { text: string; startMap: Int32Array; endMap: Int32Array; endedWithWs: boolean } {
+  let text = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let inWs = prevEndedWithWs;
+  for (let i = 0; i < raw.length;) {
+    const cp = raw.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const end = i + step;
+    const ch = raw.slice(i, end);
+    if (/\s/.test(ch)) {
+      if (!inWs) {
+        text += " ";
+        starts.push(i);
+        ends.push(end);
+        inWs = true;
+      } else if (ends.length > 0) {
+        ends[ends.length - 1] = end;
+      }
+      i = end;
+      continue;
+    }
+    inWs = false;
+    const lower = ch.toLowerCase();
+    for (let j = 0; j < lower.length; j += 1) {
+      text += lower[j]!;
+      starts.push(i);
+      ends.push(end);
+    }
+    i = end;
+  }
+  return {
+    text,
+    startMap: Int32Array.from(starts),
+    endMap: Int32Array.from(ends),
+    endedWithWs: inWs,
+  };
+}
+
 /**
  * 跨相邻文本节点收集大小写不敏感的子串命中区间（支持 Markdown 行内标签跨越与 PDF 跨 span 短语匹配）。
  * - `separatorBetweenNodes`: 若提供（如 PDF TextLayer 传 `" "`），则在相邻非空文本节点之间插入该分隔符；
  *   默认按块级容器边界隔离（同块内行内节点无缝拼接，跨段落插入 `\n` 防止跨段误粘连）。
+ * - `collapseWhitespace`: 若为 true，连续空白折叠为单个空格并保留精确原 UTF-16 偏移映射（与 PDF 跨页搜索对齐）。
  */
 export function collectCrossNodeMatches(
   root: HTMLElement,
   query: string,
-  opts?: { separatorBetweenNodes?: string },
+  opts?: { separatorBetweenNodes?: string; collapseWhitespace?: boolean },
 ): TextMatch[] {
-  const needle = query.trim().toLowerCase();
+  const collapseWs = Boolean(opts?.collapseWhitespace);
+  const needle = (collapseWs ? query.trim().replace(/\s+/g, " ") : query.trim()).toLowerCase();
   if (!needle) return [];
   const doc = root.ownerDocument;
   const filter = (node: Node) => {
@@ -149,6 +193,7 @@ export function collectCrossNodeMatches(
   const parts: string[] = [];
   let cursor = 0;
   let prevBlock: Element | null = null;
+  let prevEndedWithWs = true;
   const fixedSep = opts?.separatorBetweenNodes;
 
   let current = walker.nextNode();
@@ -158,31 +203,51 @@ export function collectCrossNodeMatches(
     if (raw.length > 0) {
       if (segments.length > 0) {
         if (fixedSep !== undefined) {
-          if (fixedSep.length > 0) {
+          if (fixedSep.length > 0 && !(collapseWs && prevEndedWithWs && /^\s+$/.test(fixedSep))) {
             parts.push(fixedSep);
             cursor += fixedSep.length;
+            if (collapseWs && /\s$/.test(fixedSep)) prevEndedWithWs = true;
           }
         } else {
           const block = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? null;
           if (block !== prevBlock) {
             parts.push("\n");
             cursor += 1;
+            prevEndedWithWs = true;
           }
           prevBlock = block;
         }
       } else if (fixedSep === undefined) {
         prevBlock = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? null;
       }
-      const lower = raw.toLowerCase();
-      const start = cursor;
-      const end = start + lower.length;
-      segments.push(
-        lower.length !== raw.length
-          ? { node: textNode, start, end, ...buildLowerOffsetMaps(raw, lower.length) }
-          : { node: textNode, start, end },
-      );
-      parts.push(lower);
-      cursor = end;
+      if (collapseWs) {
+        const norm = buildNormalizedSegment(raw, prevEndedWithWs);
+        prevEndedWithWs = norm.endedWithWs;
+        if (norm.text.length > 0) {
+          const start = cursor;
+          const end = start + norm.text.length;
+          segments.push({
+            node: textNode,
+            start,
+            end,
+            startMap: norm.startMap,
+            endMap: norm.endMap,
+          });
+          parts.push(norm.text);
+          cursor = end;
+        }
+      } else {
+        const lower = raw.toLowerCase();
+        const start = cursor;
+        const end = start + lower.length;
+        segments.push(
+          lower.length !== raw.length
+            ? { node: textNode, start, end, ...buildLowerOffsetMaps(raw, lower.length) }
+            : { node: textNode, start, end },
+        );
+        parts.push(lower);
+        cursor = end;
+      }
     }
     current = walker.nextNode();
   }

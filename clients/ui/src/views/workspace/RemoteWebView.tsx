@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import type { RemoteBrowserSnapshot } from "../../protocol";
-import { errorLine } from "../../state/errors";
+import { errorLine, toError } from "../../state/errors";
 import { fetchRemoteBrowserSnapshot } from "../../state/remoteWeb";
 import { useMesh } from "../../state/store";
 import { isStatusBusy } from "../../state/types";
@@ -15,8 +15,16 @@ import chrome from "./workspaceChrome.module.css";
 const BUSY_POLL_MS = 1200;
 const IDLE_POLL_MS = 4000;
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function compactValidBase64(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, "");
+  return compact.length > 0 && CANONICAL_BASE64_RE.test(compact) ? compact : null;
+}
 
 interface CachedFrame {
+  tabId: string | null;
   src: string;
   width: number;
   height: number;
@@ -63,6 +71,8 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+  const [imgBrokenSrc, setImgBrokenSrc] = useState<string | null>(null);
   const [docHidden, setDocHidden] = useState(
     () => typeof document !== "undefined" && document.hidden,
   );
@@ -70,12 +80,14 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const guard = useHubSlotGuard<"snapshot">(hubId);
   const timerRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
+  const unsupportedRef = useRef(false);
   const pollMsRef = useRef(pollMs);
   pollMsRef.current = pollMs;
   const selectedTabIdRef = useRef<string | null>(selectedTabId);
   selectedTabIdRef.current = selectedTabId;
 
-  const shouldAutoPoll = active && connected && !sessionArchived && !paused && !docHidden;
+  const shouldAutoPoll =
+    active && connected && !sessionArchived && !paused && !docHidden && !unsupported;
   const shouldAutoPollRef = useRef(shouldAutoPoll);
   shouldAutoPollRef.current = shouldAutoPoll;
 
@@ -101,11 +113,14 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     clearTimer();
     guard.invalidateAll();
     inFlightRef.current = false;
+    unsupportedRef.current = false;
     selectedTabIdRef.current = null;
     setSnapshot(null);
     setLastFrame(null);
     setSelectedTabId(null);
     setFetchError(null);
+    setUnsupported(false);
+    setImgBrokenSrc(null);
     setLoading(false);
   }, [hubId, sessionId, clearTimer, guard]);
 
@@ -122,6 +137,8 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
           ...(targetTabId ? { tabId: targetTabId } : {}),
         });
         if (!alive()) return;
+        unsupportedRef.current = false;
+        setUnsupported(false);
         setSnapshot(res);
         setFetchError(null);
 
@@ -132,29 +149,58 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
             setSelectedTabId(null);
           }
         } else {
+          const validActiveId =
+            res.active_tab_id && res.tabs.some((t) => t.id === res.active_tab_id)
+              ? res.active_tab_id
+              : null;
           if (
             selectedTabIdRef.current !== null &&
             !res.tabs.some((t) => t.id === selectedTabIdRef.current)
           ) {
-            selectedTabIdRef.current = null;
-            setSelectedTabId(null);
+            selectedTabIdRef.current = validActiveId;
+            setSelectedTabId(validActiveId);
+          } else if (
+            validActiveId !== null &&
+            selectedTabIdRef.current !== null &&
+            selectedTabIdRef.current !== validActiveId &&
+            res.image_base64
+          ) {
+            // 服务端返回的活动帧与本地选中标签不一致时主动对齐，防止永久卡在「正在加载网页画面…」。
+            selectedTabIdRef.current = validActiveId;
+            setSelectedTabId(validActiveId);
           }
-          if (res.image_base64 && ALLOWED_IMAGE_MIMES.has(res.mime_type)) {
+          const frameTabId = validActiveId ?? targetTabId ?? res.tabs[0]?.id ?? null;
+          const validB64 = ALLOWED_IMAGE_MIMES.has(res.mime_type)
+            ? compactValidBase64(res.image_base64)
+            : null;
+          if (validB64) {
+            const nextSrc = `data:${res.mime_type};base64,${validB64}`;
+            setImgBrokenSrc((prev) => (prev === nextSrc ? prev : null));
             setLastFrame({
-              src: `data:${res.mime_type};base64,${res.image_base64}`,
+              tabId: frameTabId,
+              src: nextSrc,
               width: res.width,
               height: res.height,
             });
+          } else {
+            setLastFrame(null);
           }
         }
       } catch (err) {
         if (!alive()) return;
+        const parsed = toError(err);
         setFetchError(errorLine(err));
+        if (parsed.code === "unsupported") {
+          unsupportedRef.current = true;
+          setUnsupported(true);
+          setLastFrame(null);
+          clearTimer();
+        }
       } finally {
         if (alive()) {
           inFlightRef.current = false;
           setLoading(false);
-          if (shouldAutoPollRef.current) {
+          if (shouldAutoPollRef.current && !unsupportedRef.current) {
             clearTimer();
             timerRef.current = window.setTimeout(() => {
               timerRef.current = null;
@@ -204,8 +250,10 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   );
 
   const tabs = snapshot?.available ? snapshot.tabs : [];
-  const currentTabId = snapshot?.active_tab_id ?? selectedTabId ?? tabs[0]?.id ?? null;
+  const currentTabId = selectedTabId ?? snapshot?.active_tab_id ?? tabs[0]?.id ?? null;
   const activeTab = tabs.find((t) => t.id === currentTabId) ?? tabs[0] ?? null;
+  const visibleFrame =
+    lastFrame && currentTabId !== null && lastFrame.tabId === currentTabId ? lastFrame : null;
 
   const headerTitle = snapshot?.available
     ? activeTab
@@ -215,12 +263,13 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
       ? "桌面端未连接"
       : "网页";
   const headerTooltip = (snapshot?.url || activeTab?.url || headerTitle).trim();
-  const statusHint = paused ? "已暂停" : fetchError ? "同步受阻" : null;
+  const statusHint = unsupported ? "不支持" : paused ? "已暂停" : fetchError ? "同步受阻" : null;
 
   const handleSelectTab = (tabId: string) => {
     if (tabId === selectedTabId && tabId === snapshot?.active_tab_id) return;
     selectedTabIdRef.current = tabId;
     setSelectedTabId(tabId);
+    setLastFrame((prev) => (prev && prev.tabId === tabId ? prev : null));
     void fetchOnce(tabId);
   };
 
@@ -240,7 +289,16 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
             title="刷新画面"
             aria-label="刷新画面"
             disabled={!connected || sessionArchived || loading}
-            onClick={() => void fetchOnce(selectedTabIdRef.current)}
+            onClick={() => {
+              const wasUnsupported = unsupportedRef.current;
+              unsupportedRef.current = false;
+              if (wasUnsupported) {
+                setUnsupported(false);
+                // 自动轮询开启时由 effect 触发单次抓帧，避免 setUnsupported + fetchOnce 双发。
+                if (active && connected && !sessionArchived && !paused && !docHidden) return;
+              }
+              void fetchOnce(selectedTabIdRef.current);
+            }}
           >
             <Icon name="refresh" size={13} className={loading ? styles.spin : undefined} />
           </IconButton>
@@ -309,19 +367,28 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
               当前会话暂无网页，Agent 操控浏览器时将在此实时呈现
             </div>
           </div>
-        ) : lastFrame ? (
+        ) : visibleFrame && imgBrokenSrc !== visibleFrame.src ? (
           <img
             className={styles.frameImg}
-            src={lastFrame.src}
+            src={visibleFrame.src}
             alt={headerTitle}
-            width={lastFrame.width || undefined}
-            height={lastFrame.height || undefined}
+            width={visibleFrame.width || undefined}
+            height={visibleFrame.height || undefined}
             draggable={false}
+            onError={() => setImgBrokenSrc(visibleFrame.src)}
           />
+        ) : visibleFrame ? (
+          <div className={styles.empty}>
+            <Icon name="globe" size={26} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>网页画面解码失败</div>
+            <div className={styles.emptyDesc}>请点击右上角刷新重试</div>
+          </div>
         ) : fetchError ? (
           <div className={styles.empty}>
             <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>暂时无法获取网页画面</div>
+            <div className={styles.emptyTitle}>
+              {unsupported ? "当前 Hub 不支持远程网页画面" : "暂时无法获取网页画面"}
+            </div>
             <div className={styles.emptyDesc}>{fetchError}</div>
           </div>
         ) : (

@@ -145,15 +145,30 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     );
   });
 
-  it("多标签切换防闪烁：切标签在途保留上一帧，返回后精准更新目标标签画面", async () => {
+  it("切换标签或空帧时清空旧画面绝不串图，返回后精准更新目标标签画面", async () => {
     const s1 = testSession({ id: "s1", status: "idle" });
     const tab2Deferred = deferred<Reply>();
+    let tab2Empty = false;
     const tabs = [
       { id: "tab-1", title: "标签一", url: "https://one.example.com", active: true },
       { id: "tab-2", title: "标签二", url: "https://two.example.com", active: false },
     ];
     const { snapshotCalls } = bootMobileBridge((cmd) => {
-      if (cmd.tab_id === "tab-2") return tab2Deferred.promise;
+      if (cmd.tab_id === "tab-2") {
+        if (tab2Empty) {
+          return {
+            type: "web_remote_snapshot",
+            ...makeSnapshot({
+              tabs,
+              active_tab_id: "tab-2",
+              title: "标签二",
+              url: "https://two.example.com",
+              image_base64: "",
+            }),
+          };
+        }
+        return tab2Deferred.promise;
+      }
       return {
         type: "web_remote_snapshot",
         ...makeSnapshot({
@@ -177,9 +192,8 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     fireEvent.click(screen.getByRole("tab", { name: "标签二" }));
     await waitFor(() => expect(snapshotCalls.at(-1)?.tab_id).toBe("tab-2"));
 
-    // 在途期间不闪烁清空，仍保留上一帧图像。
-    const imgDuringSwitch = screen.getByRole("img") as HTMLImageElement;
-    expect(imgDuringSwitch.src).toBe("data:image/jpeg;base64,RkFNRTE=");
+    // 切标签在途立即清空上一标签画面，绝不串图。
+    expect(screen.queryByRole("img")).toBeNull();
 
     await act(async () => {
       tab2Deferred.resolve({
@@ -199,6 +213,33 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
       const img = screen.getByRole("img", { name: "标签二" }) as HTMLImageElement;
       expect(img.src).toBe("data:image/jpeg;base64,RkFNRTEy");
     });
+
+    // 空帧响应必须清空旧画面。
+    tab2Empty = true;
+    fireEvent.click(screen.getByRole("button", { name: "刷新画面" }));
+    await waitFor(() => expect(screen.queryByRole("img")).toBeNull());
+  });
+
+  it("遇到确定性 unsupported 错误时立即停止自动轮询", async () => {
+    vi.useFakeTimers();
+    const s1 = testSession({ id: "s1", status: "running" });
+    const { snapshotCalls } = bootMobileBridge(() => {
+      throw { code: "unsupported", detail: "hub too old" };
+    });
+    useMesh.setState({ sessions: [s1], activeId: "s1" });
+
+    render(<RemoteWebView sessionId="s1" active />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(snapshotCalls).toHaveLength(1);
+    expect(screen.getByText("当前 Hub 不支持远程网页画面")).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+      await flushMicrotasks();
+    });
+    expect(snapshotCalls).toHaveLength(1);
   });
 
   it("按运行态/空闲态自适应轮询（1.2s / 4s），支持暂停、手动刷新与退后台停轮询", async () => {

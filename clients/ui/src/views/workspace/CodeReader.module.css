@@ -63,36 +63,50 @@
   display: flex;
   flex: none;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-2);
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
+  background: var(--color-code-bg);
 }
 
 .symbolSearchBtn {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  flex: 1;
   min-width: 0;
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-xs);
-  text-align: left;
-  color: var(--color-accent);
+  max-width: calc(100% - var(--space-8));
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-control);
+  color: var(--color-text-2);
   font-size: var(--fs-sm);
+  line-height: 1.4;
+  transition:
+    border-color 0.14s var(--ease),
+    background 0.14s var(--ease),
+    color 0.14s var(--ease);
 }
 
 .symbolSearchLabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: none;
+  font-weight: 500;
 }
 
 .symbolName {
+  min-width: 0;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
+  color: var(--color-text);
   font-family: var(--font-mono);
-  font-weight: 600;
+  font-size: var(--fs-2xs);
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .outlinePop {
@@ -194,9 +208,19 @@
 
 @media (hover: hover) and (pointer: fine) {
   .loadMoreBtn:hover,
-  .symbolSearchBtn:hover,
   .outlineItem:hover {
     background: var(--color-hover);
+  }
+
+  .symbolSearchBtn:hover {
+    border-color: var(--color-accent-ring);
+    background: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .symbolSearchBtn:hover .symbolName {
+    background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+    color: var(--color-accent);
   }
 
   .outlineItemActive:hover {

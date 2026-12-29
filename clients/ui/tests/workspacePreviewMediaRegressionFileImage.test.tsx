@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { syntaxLowlight } from "../src/components/syntax";
 import { usePrefs } from "../src/state/prefs";
 import * as workspace from "../src/state/workspace";
 import { ImageZoomView, clampImagePan, clampImageZoom } from "../src/views/workspace/ImageZoomView";
@@ -60,9 +61,11 @@ describe("文件预览辅助函数、虚拟代码行与 FilePreviewPane 边界�
     ]);
 
     const longLine = "const x = " + "1+".repeat(60_000) + "0;";
-    const start = performance.now();
+    const highlightSpy = vi.spyOn(syntaxLowlight, "highlight");
     expect(highlightDocumentLines([longLine], "typescript", longLine.length)).toBeNull();
-    expect(performance.now() - start).toBeLessThan(200);
+    expect(highlightDocumentLines(["const a = 1;"], "typescript", 200_001)).toBeNull();
+    expect(highlightSpy).not.toHaveBeenCalled();
+    highlightSpy.mockRestore();
 
     const csv = ["id,name", ...Array.from({ length: 205 }, (_, i) => `${i},row-${i}`)].join("\n");
     const parsed = parseDelimitedWithMeta(csv, ",");

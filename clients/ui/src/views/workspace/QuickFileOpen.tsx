@@ -4,7 +4,11 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { Icon } from "../../components/Icon";
 import { useCompositionGuard } from "../../components/keys";
-import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
+import {
+  registerEscapeHandler,
+  useFocusTrap,
+  useOverlayVisualViewport,
+} from "../../components/overlays";
 import { baseName, safeBidiText } from "../../lib/format";
 import type { FileEntry, FileSearchMatch } from "../../protocol";
 import { makeCodeReaderScopeKey, useCodeReader } from "../../state/codeReader";
@@ -62,6 +66,7 @@ export function QuickFileOpen(props: {
   const [searching, setSearching] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
+  const ovlRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -84,6 +89,14 @@ export function QuickFileOpen(props: {
       searchTimerRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    setRootEntries([]);
+    setMatches([]);
+    setResultQuery("");
+    setActiveIdx(0);
+    setLoadFailed(false);
+  }, [hubId, sessionId]);
 
   useEffect(() => {
     if (!open) {
@@ -263,6 +276,7 @@ export function QuickFileOpen(props: {
     [sessionId],
   );
 
+  useOverlayVisualViewport(ovlRef, open);
   useFocusTrap(panelRef, open, () => !pickedRef.current);
   useModalBack(finishClose, open);
 
@@ -287,6 +301,7 @@ export function QuickFileOpen(props: {
 
   return createPortal(
     <div
+      ref={ovlRef}
       className={styles.ovl}
       onPointerDown={(e) => {
         backdropDownRef.current = e.target === e.currentTarget;

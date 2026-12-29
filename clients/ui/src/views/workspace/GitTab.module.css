@@ -20,6 +20,7 @@
 .gitSidebar {
   flex: none;
   width: var(--git-sidebar-w, 300px);
+  max-width: calc(100% - 340px);
 }
 
 .gitDiffArea {

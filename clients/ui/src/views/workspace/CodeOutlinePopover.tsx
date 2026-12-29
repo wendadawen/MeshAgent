@@ -3,12 +3,14 @@
 import {
   memo,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
+import { useCompositionGuard } from "../../components/keys";
 import { Popover } from "../../components/overlays";
 import type { OutlineSymbol, OutlineSymbolKind } from "../../lib/codeOutline";
 import { useDismiss } from "../hooks";
@@ -51,6 +53,10 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const pendingFocusRef = useRef<number | null>(null);
+  const listboxId = useId();
+  const ime = useCompositionGuard();
 
   useDismiss(anchorRef, open, onClose);
 
@@ -70,17 +76,36 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
 
   useEffect(() => {
     if (!open) {
+      wasOpenRef.current = false;
+      pendingFocusRef.current = null;
       setQuery("");
       setCursor(0);
       return;
     }
-    const idx = activeSymLine !== null ? symbols.findIndex((sym) => sym.line === activeSymLine) : 0;
-    setCursor(idx >= 0 ? idx : 0);
-    if (showSearch) {
-      window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
-    } else {
-      window.requestAnimationFrame(() => listRef.current?.focus({ preventScroll: true }));
+    // 分离打开初始化与焦点 rAF 消费态：StrictMode 双执行取消首次 rAF 后仍会在次轮补发焦点；
+    // 消费完成后打开期间 activeLine / symbols 引用变化不再重置 cursor 或抢焦。
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const idx =
+        activeSymLine !== null ? symbols.findIndex((sym) => sym.line === activeSymLine) : 0;
+      const initialIdx = idx >= 0 ? idx : 0;
+      setCursor(initialIdx);
+      pendingFocusRef.current = initialIdx;
     }
+    const targetIdx = pendingFocusRef.current;
+    if (targetIdx === null) return;
+    const raf = window.requestAnimationFrame(() => {
+      pendingFocusRef.current = null;
+      if (showSearch) {
+        inputRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      const targetOpt =
+        listRef.current?.querySelector<HTMLButtonElement>(`[data-outline-idx="${targetIdx}"]`) ??
+        listRef.current?.querySelector<HTMLButtonElement>('button[role="option"]');
+      (targetOpt ?? listRef.current)?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [open, showSearch, activeSymLine, symbols]);
 
   useEffect(() => {
@@ -104,7 +129,7 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
-    if (e.nativeEvent.isComposing || filtered.length === 0) return;
+    if (ime.shouldIgnoreKeyDown(e) || filtered.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setCursor((prev) => (prev + 1) % filtered.length);
@@ -123,6 +148,8 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
     }
   };
 
+  const activeDescendantId = filtered[cursor] ? `${listboxId}-opt-${cursor}` : undefined;
+
   return (
     <Popover
       placement="below-end"
@@ -137,10 +164,17 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
             <input
               ref={inputRef}
               type="text"
+              role="combobox"
+              aria-expanded={open}
+              aria-autocomplete="list"
+              aria-controls={listboxId}
+              aria-activedescendant={activeDescendantId}
               className={styles.outlineSearchInput}
               placeholder="筛选符号…"
               aria-label="筛选符号"
               value={query}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onChange={(e) => {
                 setQuery(e.target.value);
                 setCursor(0);
@@ -150,6 +184,7 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
         ) : null}
         <div
           ref={listRef}
+          id={listboxId}
           tabIndex={-1}
           role="listbox"
           aria-label="符号大纲"
@@ -159,17 +194,21 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
             <div className={styles.outlineEmpty}>无匹配符号</div>
           ) : (
             filtered.map((sym, idx) => {
-              const isCurrent =
-                idx === cursor || (query.trim() === "" && sym.line === activeSymLine);
-              const cls = isCurrent
-                ? `${styles.outlineItem} ${styles.outlineItemActive}`
-                : styles.outlineItem;
+              // 单选 listbox 严格仅允许唯一选项携带 aria-selected="true"。
+              const isSelected = idx === cursor;
+              const isActiveLine = query.trim() === "" && sym.line === activeSymLine;
+              const cls =
+                isSelected || isActiveLine
+                  ? `${styles.outlineItem} ${styles.outlineItemActive}`
+                  : styles.outlineItem;
               return (
                 <button
                   key={`${sym.line}:${sym.kind}:${sym.name}`}
+                  id={`${listboxId}-opt-${idx}`}
                   type="button"
                   role="option"
-                  aria-selected={isCurrent}
+                  aria-selected={isSelected}
+                  data-active-line={isActiveLine ? "true" : undefined}
                   data-outline-idx={idx}
                   data-depth={sym.depth}
                   className={cls}

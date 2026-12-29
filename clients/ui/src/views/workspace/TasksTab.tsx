@@ -10,9 +10,11 @@ import { capabilities } from "../../state/connection";
 import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
 import { errorLine, fail, reportError, toError } from "../../state/errors";
 import { titleOf } from "../../lib/format";
+import { isOnThisMachine } from "../../state/localHub";
 import { useTaskOwnerIds } from "../../state/selectors";
-import { useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import type { Session, SessionProcessEntry } from "../../state/types";
+import { openWorkspaceTab } from "../../state/ui";
 import {
   killSessionProcess,
   listBgTasks,
@@ -57,6 +59,10 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const { session, connected, active } = props;
   const archived = Boolean(session.archived);
   const canNativeBrowser = capabilities().canNativeBrowser;
+  const isRemoteHub = useMesh((s) => {
+    const hub = s.hubs.find((item) => item.hubId === s.hubId);
+    return hub !== undefined && !isOnThisMachine(hub);
+  });
   const owners = useTaskOwnerIds(session.id);
   const ownerTitles = useMesh(
     useShallow((s) => {
@@ -115,6 +121,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const guard = useSlotGuard();
   const activeRef = useRef(active);
   activeRef.current = active;
+  const busyKeysRef = useRef<Set<string>>(new Set());
   const openingPortsRef = useRef<Set<number>>(new Set());
   const ownersRef = useRef(owners);
   ownersRef.current = owners;
@@ -305,7 +312,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   const runAction = useCallback(
     async (key: string, action: () => Promise<void>, onDone: () => Promise<void>) => {
-      if (!connected) return;
+      if (!connected || busyKeysRef.current.has(key)) return;
+      busyKeysRef.current.add(key);
       setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
       try {
         await action();
@@ -314,6 +322,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       } catch (err) {
         if (guard.isMounted()) reportError(err);
       } finally {
+        busyKeysRef.current.delete(key);
         if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
       }
     },
@@ -385,6 +394,12 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         port > 65535
       )
         return;
+      // 远端 Hub 的监听端口位于远端主机，严禁误开本机 127.0.0.1，直接切至远端网页视图。
+      if (isRemoteHub) {
+        openWorkspaceTab(session.id, "web");
+        toast(`端口 :${port} 位于远端 Hub，已切换至远端网页视图`, "alert");
+        return;
+      }
       // 同步写锁防同帧连点重复打开多个网页标签。
       if (openingPortsRef.current.has(port)) return;
       openingPortsRef.current.add(port);
@@ -395,7 +410,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         if (guard.isMounted()) setBusyKeys((cur) => cur.filter((k) => k !== key));
       });
     },
-    [canNativeBrowser, connected, archived, session.id, guard],
+    [canNativeBrowser, isRemoteHub, connected, archived, session.id, guard],
   );
 
   const toggleTaskLog = useCallback((key: string) => {
@@ -502,6 +517,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           onToggleInternal={toggleInternal}
           onConfirmKill={confirmKillProc}
           onOpenPort={canNativeBrowser ? openPort : undefined}
+          isRemoteHub={isRemoteHub}
         />
 
         {historyTasks.length > 0 ? (

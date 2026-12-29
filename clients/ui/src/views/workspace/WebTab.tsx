@@ -18,6 +18,7 @@ import {
   toggleDesktopBrowserDevTools,
   useDesktopBrowser,
 } from "../../state/desktopBrowser";
+import { isOnThisMachine } from "../../state/localHub";
 import { toast, useMesh } from "../../state/store";
 import { RemoteWebView } from "./RemoteWebView";
 import styles from "./WebTab.module.css";
@@ -31,7 +32,11 @@ const hasDomOverlay = () =>
 
 export function WebTab(props: { sessionId: string; ownerId?: string; active?: boolean }) {
   const { sessionId, ownerId, active = true } = props;
-  if (!capabilities().canNativeBrowser) {
+  const isRemoteHub = useMesh((s) => {
+    const hub = s.hubs.find((item) => item.hubId === s.hubId);
+    return hub !== undefined && !isOnThisMachine(hub);
+  });
+  if (!capabilities().canNativeBrowser || isRemoteHub) {
     return <RemoteWebView sessionId={sessionId} active={active} />;
   }
   return <NativeWebTab sessionId={ownerId ?? sessionId} active={active} />;
@@ -65,34 +70,49 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
     if (!editingUrl) setUrlInput(activeUrl === "about:blank" ? "" : activeUrl);
   }, [activeTab?.id, activeUrl, editingUrl]);
 
+  const shouldObserve = supported && active && mode === "chat" && tabs.length > 0;
+
   useEffect(() => {
-    if (!supported || typeof MutationObserver === "undefined") return;
+    if (!shouldObserve || typeof MutationObserver === "undefined") {
+      setDomOverlay(false);
+      return;
+    }
+    let raf: number | null = null;
     const check = () => {
       const next = hasDomOverlay();
       setDomOverlay((prev) => (prev === next ? prev : next));
     };
+    const scheduleCheck = () => {
+      if (raf !== null) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = null;
+        check();
+      });
+    };
     check();
-    const obs = new MutationObserver(check);
+    const obs = new MutationObserver(scheduleCheck);
     obs.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ["role", "data-fullscreen-overlay", "data-mesh-popover", "data-ss-pop"],
     });
-    return () => obs.disconnect();
-  }, [supported]);
+    return () => {
+      if (raf !== null) window.cancelAnimationFrame(raf);
+      obs.disconnect();
+    };
+  }, [shouldObserve]);
 
-  const canShow =
-    supported && active && mode === "chat" && overlayCount === 0 && !domOverlay && tabs.length > 0;
+  const canShow = shouldObserve && overlayCount === 0 && !domOverlay;
 
   useEffect(() => {
-    if (!supported) {
+    if (!canShow) {
       setDesktopBrowserVisible(false);
       return;
     }
     const sync = () => {
       const el = viewportRef.current;
-      if (!canShow || !el) return setDesktopBrowserVisible(false);
+      if (!el) return setDesktopBrowserVisible(false);
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return setDesktopBrowserVisible(false);
       setDesktopBrowserSession(sessionId);
@@ -116,7 +136,7 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
       window.removeEventListener("scroll", sync, true);
       setDesktopBrowserVisible(false);
     };
-  }, [supported, canShow, activeTab?.id, sessionId, tabs.length]);
+  }, [canShow, activeTab?.id, sessionId]);
 
   const submitUrl = () => {
     const raw = urlInput.trim();

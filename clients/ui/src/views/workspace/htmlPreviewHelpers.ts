@@ -33,9 +33,13 @@ export interface PreviewShortcutPayload {
   shiftKey: boolean;
 }
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
-const HIDDEN_CONTROL_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
-const HIDDEN_CONTROL_GLOBAL_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const HAS_CR_LF_RE = /[\r\n]/;
+const HAS_HIDDEN_CONTROL_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/;
+const HAS_ANY_CONTROL_OR_HIDDEN_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/;
+const STRIP_CONTROL_AND_HIDDEN_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;
 const ENCODED_SLASH_RE = /%(?:2f|5c)/i;
 const BAD_LOCAL_PREFIX_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|[/\\~])/;
 const MAX_PREVIEW_HREF_LEN = 2048;
@@ -46,40 +50,133 @@ export const MAX_PREVIEW_SCROLL = 1_000_000;
 export const SWAP_TIMEOUT_MS = 5000;
 export const SCROLL_RESTORE_WAIT_MS = 180;
 
-function isBlockedIpv4(host: string): boolean {
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
   const parts = host.split(".");
-  if (parts.length !== 4) return false;
+  if (parts.length !== 4) return null;
   const nums = parts.map((p) => Number(p));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = nums;
-  if (a === 127 || a === 0) return true;
+  if (
+    parts.some((p) => !/^\d+$/.test(p)) ||
+    nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
+    return null;
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isBlockedIpv4Nums(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
   return false;
+}
+
+function isBlockedIpv4(host: string): boolean {
+  const octets = parseIpv4Octets(host);
+  return octets ? isBlockedIpv4Nums(octets[0], octets[1]) : false;
+}
+
+function parseIpv6SegmentList(part: string): number[] | null {
+  if (!part) return [];
+  const raw = part.split(":");
+  const groups: number[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const token = raw[i]!;
+    if (token.includes(".")) {
+      if (i !== raw.length - 1) return null;
+      const octets = parseIpv4Octets(token);
+      if (!octets) return null;
+      groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+    groups.push(Number.parseInt(token, 16));
+  }
+  return groups;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.includes(":")) return null;
+  const dbl = host.split("::");
+  if (dbl.length > 2) return null;
+  if (dbl.length === 1) {
+    const groups = parseIpv6SegmentList(dbl[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseIpv6SegmentList(dbl[0]!);
+  const right = parseIpv6SegmentList(dbl[1]!);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array<number>(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
+
+function isBlockedIpv6Groups(g: readonly number[]): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6] = g as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  // 未指定/回环/IPv4 兼容地址 (::/96，含 ::, ::1, ::127.0.0.1)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  // IPv4 映射地址 (::ffff:0:0/96)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isBlockedIpv4Nums((g6 >> 8) & 0xff, g6 & 0xff);
+  }
+  // SIIT IPv4 转换地址 (::ffff:0:0:0/96)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return isBlockedIpv4Nums((g6 >> 8) & 0xff, g6 & 0xff);
+  }
+  // NAT64 (64:ff9b::/96 与 64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b) return true;
+  // 6to4 (2002::/16)
+  if (g0 === 0x2002) return true;
+  // 链路本地 fe80::/10 (fe80..febf)
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // 唯一本地地址 ULA fc00::/7 (fc00..fdff)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // 组播 ff00::/8
+  if ((g0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function hasAuthorityAtSign(url: string): boolean {
+  const schemeEnd = url.indexOf("://");
+  if (schemeEnd < 0) return false;
+  const rest = url.slice(schemeEnd + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
+  return authority.includes("@");
 }
 
 function isBlockedPreviewHost(rawHostname: string): boolean {
   const host = rawHostname
     .toLowerCase()
-    .replace(/\.$/, "")
+    .trim()
+    .replace(/\.+$/, "")
     .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
     .trim();
   if (!host) return true;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::" || host === "::1" || host.startsWith("fe80:")) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    // 云元数据服务主机名（GCP 等）。
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal")
+  ) {
+    return true;
+  }
   if (isBlockedIpv4(host)) return true;
-  if (host.startsWith("::ffff:")) {
-    const mapped = host.slice("::ffff:".length);
-    if (isBlockedIpv4(mapped)) return true;
-    const hexParts = mapped.split(":");
-    if (hexParts.length === 2) {
-      const hi = Number.parseInt(hexParts[0]!, 16);
-      const lo = Number.parseInt(hexParts[1]!, 16);
-      if (Number.isInteger(hi) && Number.isInteger(lo)) {
-        const a = (hi >> 8) & 0xff;
-        const b = hi & 0xff;
-        if (a === 127 || a === 0 || (a === 169 && b === 254)) return true;
-      }
-    }
+  if (host.includes(":")) {
+    const groups = parseIpv6Groups(host);
+    // 无法规范解析的 IPv6 字面量按 fail-closed 拦截。
+    return groups ? isBlockedIpv6Groups(groups) : true;
   }
   return false;
 }
@@ -99,12 +196,13 @@ function decodeRepeatedly(value: string): string | null {
   return current;
 }
 
-/** 仅放行显式 `http:` / `https:` 无凭据、无 BiDi/零宽控制符、非本机/链路本地/元数据的绝对外链。 */
+/** 仅放行显式 `http:` / `https:` 无凭据、无 BiDi/零宽控制符、非本机/内网/链路本地/元数据的绝对外链。 */
 export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  if (HIDDEN_CONTROL_RE.test(raw)) return null;
-  const cleaned = raw.replace(CONTROL_CHAR_RE, "").trim();
+  if (HAS_CR_LF_RE.test(raw) || HAS_HIDDEN_CONTROL_RE.test(raw)) return null;
+  const cleaned = raw.replace(STRIP_CONTROL_AND_HIDDEN_RE, "").trim();
   if (!cleaned || cleaned.length > MAX_PREVIEW_HREF_LEN) return null;
+  if (hasAuthorityAtSign(cleaned)) return null;
   try {
     const parsed = new URL(cleaned);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
@@ -119,7 +217,7 @@ export function sanitizeExternalPreviewUrl(raw: unknown): string | null {
 /** 仅放行无协议、无 BiDi/零宽/控制符、无编码斜杠且解码后仍为相对路径的本地链接候选。 */
 export function sanitizeLocalPreviewHref(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  if (HIDDEN_CONTROL_RE.test(raw) || CONTROL_CHAR_RE.test(raw)) return null;
+  if (HAS_ANY_CONTROL_OR_HIDDEN_RE.test(raw)) return null;
   const cleaned = raw.trim();
   if (
     !cleaned ||
@@ -132,7 +230,7 @@ export function sanitizeLocalPreviewHref(raw: unknown): string | null {
   }
   const decoded = decodeRepeatedly(cleaned);
   if (decoded === null) return null;
-  if (HIDDEN_CONTROL_RE.test(decoded) || CONTROL_CHAR_RE.test(decoded)) return null;
+  if (HAS_ANY_CONTROL_OR_HIDDEN_RE.test(decoded)) return null;
   const decodedTrimmed = decoded.trim();
   if (
     !decodedTrimmed ||
@@ -155,7 +253,7 @@ export function clampBlockedHref(raw: unknown): string {
   } else {
     return "[无效链接]";
   }
-  const cleaned = text.replace(CONTROL_CHAR_RE, "").replace(HIDDEN_CONTROL_GLOBAL_RE, "").trim();
+  const cleaned = text.replace(STRIP_CONTROL_AND_HIDDEN_RE, "").trim();
   return cleaned.length > MAX_BLOCKED_HREF_LEN
     ? `${sliceUtf16Safe(cleaned, MAX_BLOCKED_HREF_LEN)}…`
     : cleaned;
@@ -202,6 +300,100 @@ export function postToFrame(frame: HTMLIFrameElement | null, message: Record<str
     frame?.contentWindow?.postMessage(message, "*");
   } catch {
     // 沙箱帧卸载或受限时静默忽略。
+  }
+}
+
+export function postToSlot(
+  frame: HTMLIFrameElement | null,
+  port: MessagePort | null,
+  message: Record<string, unknown>,
+  portLocked = false,
+) {
+  if (port) {
+    try {
+      port.postMessage(message);
+    } catch {
+      // 已建立专属端口后严禁回落 window.postMessage("*", ...)，避免绕过隔离通道。
+    }
+    return;
+  }
+  if (portLocked) return;
+  postToFrame(frame, message);
+}
+
+/** 任何预览帧一旦签发/吊销过端口（或当前持有 MessagePort），即永久拒收全部 window message；未建好时仍拒收 local-link 防绕过。 */
+export function isBlockedWindowBridgeMessage(
+  port: MessagePort | null,
+  type: unknown,
+  portLocked = false,
+): boolean {
+  return portLocked || Boolean(port) || type === "mesh-preview-local-link";
+}
+
+export function hasPreviewUserActivation(): boolean {
+  const userAct = typeof navigator !== "undefined" ? navigator.userActivation : undefined;
+  return !userAct || userAct.isActive;
+}
+
+/** 将桥接链接事件映射为待展示提示（外链/本地/阻断），未知消息返回 null。 */
+export function resolvePreviewLinkPrompt(data: Record<string, unknown>): LinkPrompt | null {
+  const type = data.type;
+  if (type === "mesh-preview-external-link") {
+    const safeUrl = sanitizeExternalPreviewUrl(data.href);
+    return safeUrl
+      ? { kind: "external", url: safeUrl }
+      : { kind: "blocked", url: clampBlockedHref(data.href) };
+  }
+  if (type === "mesh-preview-local-link") {
+    const safeHref = sanitizeLocalPreviewHref(data.href);
+    return safeHref
+      ? { kind: "local", url: safeHref }
+      : { kind: "blocked", url: clampBlockedHref(data.href) };
+  }
+  if (type === "mesh-preview-blocked-link") {
+    return { kind: "blocked", url: clampBlockedHref(data.href) };
+  }
+  return null;
+}
+
+/** 校验并派发允许透传的快捷键（Escape 免除用户激活校验），返回更新后的上次派发时间戳。 */
+export function dispatchPreviewShortcut(
+  data: Record<string, unknown>,
+  lastAt: number,
+  now = Date.now(),
+): number {
+  const shortcut = extractAllowedPreviewShortcut(data);
+  if (!shortcut) return lastAt;
+  if (shortcut.key !== "Escape" && !hasPreviewUserActivation()) return lastAt;
+  if (now - lastAt < 150) return lastAt;
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }),
+  );
+  return now;
+}
+
+/** 为预览 iframe 建立单次专属 MessageChannel 并绑定消息回调，失败时返回 null。 */
+export function initFrameMessagePort(
+  frame: HTMLIFrameElement | null,
+  theme: string,
+  onMessage: (data: Record<string, unknown>) => void,
+): MessagePort | null {
+  if (!frame?.contentWindow || typeof MessageChannel !== "function") return null;
+  let port1: MessagePort | null = null;
+  try {
+    const channel = new MessageChannel();
+    port1 = channel.port1;
+    port1.onmessage = (pe: MessageEvent) => {
+      const data = pe.data as Record<string, unknown> | null;
+      if (data && typeof data === "object") onMessage(data);
+    };
+    frame.contentWindow.postMessage({ type: "mesh-preview-init-port", theme }, "*", [
+      channel.port2,
+    ]);
+    return port1;
+  } catch {
+    safeClosePort(port1);
+    return null;
   }
 }
 

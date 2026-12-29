@@ -46,7 +46,11 @@ function isPdfPasswordError(err: unknown): boolean {
 const OUTLINE_LEVELS = [styles.outlineL0, styles.outlineL1, styles.outlineL2, styles.outlineL3];
 const outlineLevelClass = (level: number) => OUTLINE_LEVELS[Math.min(3, Math.max(0, level))] ?? "";
 
-export default function PdfPreview(props: { base64: string; active?: boolean }) {
+export default function PdfPreview(props: {
+  base64: string;
+  active?: boolean;
+  fullscreen?: boolean;
+}) {
   const active = props.active ?? true;
   const [loaded, setLoaded] = useState<{ data: string; pdf: PDFDocumentProxy } | null>(null);
   const pdf = loaded?.data === props.base64 ? loaded.pdf : null;
@@ -56,9 +60,15 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [error, setError] = useState<string | null>(null);
-  const [passwordNeeded, setPasswordNeeded] = useState(false);
-  const [passwordDraft, setPasswordDraft] = useState("");
-  const [password, setPassword] = useState<string | null>(null);
+  const [passwordNeededFor, setPasswordNeededFor] = useState<string | null>(null);
+  const passwordNeeded = passwordNeededFor === props.base64;
+  const [passwordDraftEntry, setPasswordDraftEntry] = useState<{ data: string; value: string }>({
+    data: props.base64,
+    value: "",
+  });
+  const passwordDraft = passwordDraftEntry.data === props.base64 ? passwordDraftEntry.value : "";
+  const [passwordEntry, setPasswordEntry] = useState<{ data: string; value: string } | null>(null);
+  const password = passwordEntry?.data === props.base64 ? passwordEntry.value : null;
   const [reloadTick, setReloadTick] = useState(0);
   const [width, setWidth] = useState(0);
   const [rendered, setRendered] = useState<{
@@ -97,6 +107,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     page,
     currentPageRef,
     active,
+    fullscreen: props.fullscreen,
     rendering,
     textLayerTick,
     textLayerRef,
@@ -114,13 +125,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     };
   }, []);
 
-  useEffect(() => {
-    setPassword(null);
-    setPasswordDraft("");
-    setPasswordNeeded(false);
-  }, [props.base64]);
-
-  // 加载 PDF 文档与目录大纲（切换文件时重置搜索态与缩放比）。
+  // 加载 PDF 文档与目录大纲（切换文件时重置搜索态与缩放比，且密码状态严格绑定 base64 绝不跨文件泄漏）。
   useEffect(() => {
     let disposed = false;
     resetNavigation();
@@ -129,7 +134,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
     setPage(1);
     setZoom(100);
     setError(null);
-    setPasswordNeeded(false);
+    setPasswordNeededFor((cur) => (cur === props.base64 ? null : cur));
 
     let task: ReturnType<typeof getDocument>;
     let resolvedDoc: DestroyablePdfDoc | null = null;
@@ -170,7 +175,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
       (err: unknown) => {
         if (disposed) return;
         if (isPdfPasswordError(err)) {
-          setPasswordNeeded(true);
+          setPasswordNeededFor(props.base64);
           setError(password !== null ? "密码不正确，请重试" : "该 PDF 已加密，请输入密码解锁");
           return;
         }
@@ -437,7 +442,7 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
                   className={styles.unlockForm}
                   onSubmit={(e) => {
                     e.preventDefault();
-                    setPassword(passwordDraft);
+                    setPasswordEntry({ data: props.base64, value: passwordDraft });
                     setReloadTick((t) => t + 1);
                   }}
                 >
@@ -447,7 +452,9 @@ export default function PdfPreview(props: { base64: string; active?: boolean }) 
                     aria-label="PDF 解锁密码"
                     placeholder="输入密码…"
                     value={passwordDraft}
-                    onChange={(e) => setPasswordDraft(e.target.value)}
+                    onChange={(e) =>
+                      setPasswordDraftEntry({ data: props.base64, value: e.target.value })
+                    }
                   />
                   <Button size="xs" variant="primary" type="submit">
                     解锁

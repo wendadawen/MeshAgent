@@ -34,6 +34,8 @@ const WRAP_BATCH_SIZE = 600;
 const OVERSCAN_LINES = 40;
 const DEFAULT_ROW_HEIGHT = 19;
 const MAX_HIGHLIGHT_CACHE = 1500;
+/** 浏览器单容器 CSS 最大安全高度（px）；超过后启用比例压缩映射，保证百万行级文件仍可滚到末行。 */
+export const MAX_VIRTUAL_SCROLL_PX = 10_000_000;
 
 interface VirtualWindow {
   start: number;
@@ -42,7 +44,69 @@ interface VirtualWindow {
   bottomPx: number;
 }
 
-/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度；拦截 NaN/越界偏移，防止大文件骤缩白屏。 */
+/** 将目标行号映射为虚拟滚动容器的粗略 `scrollTop`（兼容超高文件的比例压缩映射）。 */
+export function computeRoughLineScrollTop(
+  total: number,
+  line: number,
+  rowHeight: number,
+  viewHeight: number,
+): number {
+  if (
+    !Number.isFinite(total) ||
+    !Number.isFinite(line) ||
+    !Number.isFinite(rowHeight) ||
+    !Number.isFinite(viewHeight)
+  ) {
+    return 0;
+  }
+  const safeTotal = Math.floor(total);
+  if (safeTotal <= 0 || rowHeight <= 0 || viewHeight <= 0) return 0;
+  const virtualHeight = safeTotal * rowHeight;
+  if (virtualHeight <= MAX_VIRTUAL_SCROLL_PX) {
+    return Math.max(0, (line - 1) * rowHeight - viewHeight / 2);
+  }
+  const visibleCount = Math.ceil(viewHeight / rowHeight);
+  const maxFirstVisible = Math.max(1, safeTotal - visibleCount);
+  const targetFirst = Math.max(
+    0,
+    Math.min(maxFirstVisible, line - 1 - Math.floor(visibleCount / 2)),
+  );
+  const maxScrollTop = Math.max(0, MAX_VIRTUAL_SCROLL_PX - viewHeight);
+  return Math.round((targetFirst / maxFirstVisible) * maxScrollTop);
+}
+
+/** 将 DOM 像素偏移 `domDelta` 换算为容器 `scrollTop` 增量（超高压缩模式下按压缩比等比例缩放，避免放大跳出视口）。 */
+export function computeAdjustedLineScrollTop(
+  total: number,
+  currentScrollTop: number,
+  domDelta: number,
+  rowHeight: number,
+  viewHeight: number,
+): number {
+  const safeTop = Number.isFinite(currentScrollTop) ? Math.max(0, currentScrollTop) : 0;
+  if (
+    !Number.isFinite(total) ||
+    !Number.isFinite(rowHeight) ||
+    !Number.isFinite(viewHeight) ||
+    !Number.isFinite(domDelta)
+  ) {
+    return safeTop;
+  }
+  const safeTotal = Math.floor(total);
+  if (safeTotal <= 0 || rowHeight <= 0 || viewHeight <= 0) {
+    return safeTop;
+  }
+  const virtualHeight = safeTotal * rowHeight;
+  if (virtualHeight <= MAX_VIRTUAL_SCROLL_PX) {
+    return Math.max(0, safeTop + domDelta);
+  }
+  const maxVirtualScroll = Math.max(1, virtualHeight - viewHeight);
+  const maxCompressedScroll = Math.max(0, MAX_VIRTUAL_SCROLL_PX - viewHeight);
+  const scale = maxCompressedScroll / maxVirtualScroll;
+  return Math.max(0, Math.min(maxCompressedScroll, safeTop + domDelta * scale));
+}
+
+/** 根据滚动偏移与视口高度计算可见行区间及上下占位高度；拦截 NaN/越界偏移并在超高时启用比例压缩。 */
 export function computeLineWindow(
   total: number,
   scrollTop: number,
@@ -63,17 +127,36 @@ export function computeLineWindow(
       start: 0,
       end,
       topPx: 0,
-      bottomPx: Math.round(Math.max(0, safeTotal - 1 - end) * estRow),
+      bottomPx: Math.min(
+        MAX_VIRTUAL_SCROLL_PX,
+        Math.round(Math.max(0, safeTotal - 1 - end) * estRow),
+      ),
     };
   }
   const safeScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
   const visibleCount = Math.ceil(safeViewHeight / safeRowHeight);
   const maxFirstVisible = Math.max(0, safeTotal - visibleCount);
-  const firstVisible = Math.min(maxFirstVisible, Math.floor(safeScrollTop / safeRowHeight));
+  const virtualHeight = safeTotal * safeRowHeight;
+  if (virtualHeight <= MAX_VIRTUAL_SCROLL_PX) {
+    const firstVisible = Math.min(maxFirstVisible, Math.floor(safeScrollTop / safeRowHeight));
+    const start = Math.max(0, Math.min(safeTotal - 1, firstVisible - OVERSCAN_LINES));
+    const end = Math.min(safeTotal - 1, firstVisible + visibleCount + OVERSCAN_LINES);
+    const topPx = Math.round(start * safeRowHeight);
+    const bottomPx = Math.round(Math.max(0, safeTotal - 1 - end) * safeRowHeight);
+    return { start, end, topPx, bottomPx };
+  }
+  const maxScrollTop = Math.max(0, MAX_VIRTUAL_SCROLL_PX - safeViewHeight);
+  const ratio = maxScrollTop > 0 ? Math.min(1, safeScrollTop / maxScrollTop) : 0;
+  const firstVisible = Math.min(maxFirstVisible, Math.round(ratio * maxFirstVisible));
   const start = Math.max(0, Math.min(safeTotal - 1, firstVisible - OVERSCAN_LINES));
   const end = Math.min(safeTotal - 1, firstVisible + visibleCount + OVERSCAN_LINES);
-  const topPx = Math.round(start * safeRowHeight);
-  const bottomPx = Math.round(Math.max(0, safeTotal - 1 - end) * safeRowHeight);
+  const renderedHeight = (end - start + 1) * safeRowHeight;
+  const maxTopPx = Math.max(0, MAX_VIRTUAL_SCROLL_PX - renderedHeight);
+  const topPx = Math.max(
+    0,
+    Math.min(maxTopPx, Math.round(safeScrollTop - (firstVisible - start) * safeRowHeight)),
+  );
+  const bottomPx = Math.max(0, maxTopPx - topPx);
   return { start, end, topPx, bottomPx };
 }
 
@@ -144,6 +227,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const hitLineRef = useRef<HTMLDivElement | null>(null);
   const searchHitRef = useRef<HTMLDivElement | null>(null);
   const jumped = useRef({ target: "", search: "" });
+  const jumpAttemptsRef = useRef({ mark: "", count: 0, roughFallbackUsed: false });
   const scrollTrackRef = useRef({ scopeKey: "", filePath: "", lastTop: 0, dirty: false });
   const pendingRestoreRef = useRef<{ key: string; top: number } | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -260,7 +344,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     }
   }, [win.topPx, win.bottomPx, scopeKey, filePath, targetLine, activeSearchLine]);
 
-  // 两阶段精准定位：先用实测 DOM 行高将目标行滚入虚拟窗口，待目标 DOM 挂载后再像素级居中校准，彻底消除大文件偏行。
+  // 跳转校准：先粗定位让目标行挂入虚拟窗口，挂载后按压缩比校准并重检视口，防极端压缩下振荡或提前锁死。
   useLayoutEffect(() => {
     const done = jumped.current;
     if (!activeSearchLine) done.search = "";
@@ -271,12 +355,17 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const kind = activeSearchLine ? "search" : "target";
     const mark = `${filePath}\0${line}\0${activeSearchLine ? searchJumpKey : (jumpTick ?? "")}`;
     if (done[kind] === mark) return;
-
     const hit = activeSearchLine ? searchHitRef.current : hitLineRef.current;
-    // 容器隐藏时 clientHeight 为 0，严禁沿用过期 viewHeight 或对不可见节点调用空转 scrollIntoView 后误标已完成。
     const ch = el.clientHeight;
     if (ch <= 0) return;
     if (!wordWrap && lines.length > VIRTUAL_THRESHOLD) {
+      const attempt = jumpAttemptsRef.current;
+      if (attempt.mark !== mark) {
+        jumpAttemptsRef.current = { mark, count: 1, roughFallbackUsed: false };
+      } else if ((attempt.count += 1) > 8) {
+        done[kind] = mark;
+        return;
+      }
       const firstLine = el.querySelector<HTMLElement>("[data-code-line]");
       const measuredH = firstLine?.getBoundingClientRect().height ?? 0;
       const effectiveRowH = measuredH >= 12 && measuredH <= 64 ? measuredH : rowHeight;
@@ -284,8 +373,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
         setRowHeight(measuredH);
       }
       if (!hit) {
-        const roughTop = Math.max(0, (line - 1) * effectiveRowH - ch / 2);
-        el.scrollTop = roughTop;
+        el.scrollTop = computeRoughLineScrollTop(lines.length, line, effectiveRowH, ch);
         setScrollTop(el.scrollTop);
         return;
       }
@@ -293,11 +381,37 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       const elRect = el.getBoundingClientRect();
       if (hitRect.height > 0 && elRect.height > hitRect.height * 2) {
         const delta = hitRect.top - elRect.top - (elRect.height - hitRect.height) / 2;
-        el.scrollTop = Math.max(0, el.scrollTop + delta);
+        const prevTop = el.scrollTop;
+        el.scrollTop = computeAdjustedLineScrollTop(
+          lines.length,
+          prevTop,
+          delta,
+          effectiveRowH,
+          ch,
+        );
         setScrollTop(el.scrollTop);
+        const afterHit = hit.getBoundingClientRect();
+        const inViewportAfter =
+          afterHit.height > 0
+            ? afterHit.bottom > elRect.top && afterHit.top < elRect.bottom
+            : hitRect.bottom > elRect.top && hitRect.top < elRect.bottom;
+        if (!inViewportAfter) {
+          if (Math.abs(el.scrollTop - prevTop) >= 1) return;
+          if (!jumpAttemptsRef.current.roughFallbackUsed) {
+            jumpAttemptsRef.current.roughFallbackUsed = true;
+            const roughTop = computeRoughLineScrollTop(lines.length, line, effectiveRowH, ch);
+            if (Math.abs(roughTop - prevTop) >= 1) {
+              el.scrollTop = roughTop;
+              setScrollTop(el.scrollTop);
+              return;
+            }
+          }
+        }
       } else {
-        el.scrollTop = Math.max(0, (line - 1) * effectiveRowH - ch / 2);
+        const prevTop = el.scrollTop;
+        el.scrollTop = computeRoughLineScrollTop(lines.length, line, effectiveRowH, ch);
         setScrollTop(el.scrollTop);
+        if (Math.abs(el.scrollTop - prevTop) >= 1) return;
       }
       done[kind] = mark;
       return;
@@ -410,6 +524,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
           <button
             type="button"
             className={readerStyles.symbolSearchBtn}
+            aria-label={`查找「${selectedSymbol}」的全仓引用`}
             onClick={() => {
               const sym = selectedSymbol;
               setSelectedSymbol(null);
@@ -417,10 +532,9 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
               else if (sessionId) openWorkspaceSearch(sessionId, sym);
             }}
           >
-            <Icon name="search" size={13} />
-            <span className={readerStyles.symbolSearchLabel}>
-              查找「<span className={readerStyles.symbolName}>{selectedSymbol}</span>」的全仓引用
-            </span>
+            <Icon name="search" size={12} />
+            <span className={readerStyles.symbolSearchLabel}>全仓引用</span>
+            <code className={readerStyles.symbolName}>{selectedSymbol}</code>
           </button>
           <IconButton
             size="sm"

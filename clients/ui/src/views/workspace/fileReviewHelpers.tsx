@@ -1,6 +1,7 @@
 // 回合多文件审阅上下文、已删除文件占位构造与 Git 仓库子目录路径换算辅助。
 
 import { memo } from "react";
+import { Icon } from "../../components/Icon";
 import type {
   FileContent,
   FileEntry,
@@ -10,7 +11,9 @@ import type {
 } from "../../state/types";
 import { findTreeEntry, useSymbolIcons } from "./filesTreeHelpers";
 import layout from "../../components/layout.module.css";
+import { isMacPlatform } from "./useNavHistory";
 import tabStyles from "./FilesTab.module.css";
+import workbenchStyles from "./OpenFileTabs.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 export interface ReviewSessionContext {
@@ -50,6 +53,57 @@ export interface OpenFileOptions {
   jumpTick?: number;
 }
 
+export type PreviewHistoryItem = PreviewEntry & { needsReload?: boolean };
+
+const MAX_HISTORY_CONTENT_CHARS = 256 * 1024;
+
+export function toHistoryItem(entry: PreviewEntry): PreviewHistoryItem {
+  const payloadChars = entry.file.content.length + (entry.file.data_base64?.length ?? 0);
+  if (payloadChars <= MAX_HISTORY_CONTENT_CHARS) return entry;
+  return {
+    ...entry,
+    file: { ...entry.file, content: "", data_base64: null },
+    needsReload: true,
+  };
+}
+
+export function canReviewDeletedFile(
+  opts: OpenFileOptions | undefined,
+  samePrev: PreviewEntry | null,
+): boolean {
+  return Boolean(
+    opts?.initialDiff ||
+    opts?.fallbackDiff ||
+    opts?.review ||
+    samePrev?.deleted ||
+    samePrev?.initialDiff ||
+    samePrev?.fallbackDiff ||
+    samePrev?.review,
+  );
+}
+
+/** 解析文件预览与标签页 Git 状态：目录未展开且读接口未附带 git_status 时保留已有标签/同文件状态。 */
+export function resolvePreviewGitMeta(
+  file: FileContent,
+  tree: Record<string, FileEntry[]>,
+  optsEntry: FileEntry | undefined,
+  curSame: PreviewEntry | null,
+  existingTab: { gitStatus?: string; gitPath?: string; gitStaged?: boolean } | undefined,
+): { gitStatus?: string; gitPath?: string; gitStaged: boolean } {
+  const slash = file.path.lastIndexOf("/");
+  const parentDir = slash >= 0 ? file.path.slice(0, slash) : "";
+  const parentLoaded = Object.prototype.hasOwnProperty.call(tree, parentDir);
+  const meta = optsEntry ?? findTreeEntry(tree, file.path);
+  const hasFreshGit = file.git_status !== undefined || meta?.git_status !== undefined;
+  const fallback = !parentLoaded ? (curSame ?? existingTab) : undefined;
+  const gitStatus = file.git_status ?? meta?.git_status ?? fallback?.gitStatus;
+  const gitPath = file.git_path ?? meta?.git_path ?? fallback?.gitPath;
+  const gitStaged = hasFreshGit
+    ? Boolean(file.git_status !== undefined ? file.git_staged : meta?.git_staged)
+    : Boolean(fallback?.gitStaged);
+  return { gitStatus, gitPath, gitStaged };
+}
+
 /** 构造已删除文件的只读占位模型，使删文件从变更卡或 Git 点击后直接进入 Diff 审阅而不被 404 阻断。 */
 export function makeDeletedPreviewFile(path: string): FileContent {
   return {
@@ -65,8 +119,17 @@ export function makeDeletedPreviewFile(path: string): FileContent {
   };
 }
 
+/** 校验仓库相对路径不包含控制符、绝对前缀、盘符、波浪号或 `..` 越界段。 */
+export function isSafeRepoRelativePath(raw: string): boolean {
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+  if (raw.startsWith("/") || raw.startsWith("\\") || raw.startsWith("~")) return false;
+  if (/^[a-zA-Z]:/.test(raw)) return false;
+  return raw.split(/[\\/]/).every((seg) => seg !== "..");
+}
+
 /** 将 Git 仓库根相对路径换算为当前会话工作目录相对路径（兼容子目录会话、兄弟目录与首尾含空格文件名）。 */
 export function repoPathToWorkspacePath(repoPath: string, repoPrefix?: string): string {
+  if (!isSafeRepoRelativePath(repoPath)) return "";
   const clean = repoPath.replace(/^\/+/, "");
   const prefix = repoPrefix?.replace(/^\/+|\/+$/g, "") ?? "";
   if (!prefix || !clean) return clean;
@@ -83,6 +146,99 @@ export function reviewContextFromRequest(req: FileOpenRequest): ReviewSessionCon
     index: Math.max(0, Math.min(req.reviewIndex ?? 0, req.reviewFiles.length - 1)),
     gitBaseSha: req.gitBaseSha,
     gitHeadSha: req.gitHeadSha,
+  };
+}
+
+/** 宽屏双栏空编辑器占位：未固定目录树时提供一键展开入口。 */
+export function FilesEmptyEditor(props: {
+  loading: boolean;
+  treePinned: boolean;
+  onToggleTree: () => void;
+}) {
+  if (props.loading) {
+    return <div className={chrome.paneEmpty}>正在读取文件…</div>;
+  }
+  return (
+    <div className={workbenchStyles.emptyEditor}>
+      <span className={workbenchStyles.emptyIcon}>
+        <Icon name="file" size={22} />
+      </span>
+      <p className={workbenchStyles.emptyText}>
+        <span>从左侧选择文件，或按</span>
+        <kbd className={workbenchStyles.kbd}>{isMacPlatform() ? "⌘P" : "Ctrl+P"}</kbd>
+        <span>快速打开文件</span>
+      </p>
+      {!props.treePinned ? (
+        <button
+          type="button"
+          className={workbenchStyles.emptyActionBtn}
+          onClick={props.onToggleTree}
+        >
+          <Icon name="sidebar" size={14} />
+          <span>展开目录树</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** 构造预览条目并同步合并同文件上下文与跳转序号。 */
+export function buildPreviewEntry(
+  file: FileContent,
+  deleted: boolean,
+  meta: { gitStatus?: string; gitPath?: string; gitStaged: boolean },
+  opts: OpenFileOptions | undefined,
+  curSame: PreviewEntry | null,
+  jumpTick: number | undefined,
+): PreviewEntry {
+  return {
+    file,
+    deleted,
+    line: opts?.line,
+    endLine: opts?.endLine,
+    gitStatus: meta.gitStatus,
+    gitPath: meta.gitPath,
+    gitStaged: meta.gitStaged,
+    gitBaseSha: opts?.gitBaseSha ?? curSame?.gitBaseSha,
+    gitHeadSha: opts?.gitHeadSha ?? curSame?.gitHeadSha,
+    initialDiff: deleted ? true : (opts?.initialDiff ?? curSame?.initialDiff),
+    fallbackDiff: opts?.fallbackDiff ?? curSame?.fallbackDiff,
+    review: opts?.review ?? curSame?.review,
+    jumpTick,
+  };
+}
+
+/** 从已有预览或历史条目生成重读参数，统一保留 Diff / 审阅 / 跳转上下文。 */
+export function toReloadOpenOptions(
+  entry: PreviewEntry,
+  extra?: { skipNavHistory?: boolean; preserveJumpTick?: boolean; forceDiffOnDeleted?: boolean },
+): OpenFileOptions & { skipNavHistory?: boolean } {
+  return {
+    line: entry.line,
+    endLine: entry.endLine,
+    gitBaseSha: entry.gitBaseSha,
+    gitHeadSha: entry.gitHeadSha,
+    initialDiff: extra?.forceDiffOnDeleted && entry.deleted ? true : entry.initialDiff,
+    fallbackDiff: entry.fallbackDiff,
+    review: entry.review,
+    jumpTick: extra?.preserveJumpTick ? entry.jumpTick : undefined,
+    keepHistory: true,
+    skipNavHistory: extra?.skipNavHistory,
+  };
+}
+
+/** 从外部文件打开请求构造 `openFile` 参数。 */
+export function toRequestOpenOptions(req: FileOpenRequest): OpenFileOptions {
+  return {
+    line: req.line,
+    endLine: req.endLine,
+    initialDiff: req.initialDiff,
+    fallbackDiff: req.fallbackDiff,
+    gitBaseSha: req.gitBaseSha,
+    gitHeadSha: req.gitHeadSha,
+    review: reviewContextFromRequest(req),
+    jumpTick: req.tick,
+    pushHistory: true,
   };
 }
 

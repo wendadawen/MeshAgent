@@ -18,6 +18,7 @@ import {
   getViewportRect,
   registerEscapeHandler,
   suppressNextClick,
+  useDismissOnObscured,
   useViewportReposition,
 } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
@@ -47,9 +48,19 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
 }) {
   const { menu, readOnly = false, onClose, onCopyPath, onInsertRef, onViewDiff } = props;
   const ref = useRef<HTMLDivElement | null>(null);
+  const panelAnchorRef = useRef<HTMLElement | null>(null);
+  if (!panelAnchorRef.current && typeof document !== "undefined") {
+    const active = document.activeElement;
+    panelAnchorRef.current =
+      (active instanceof HTMLElement
+        ? active.closest<HTMLElement>("[data-workspace-panel]")
+        : null) ?? document.querySelector<HTMLElement>("[data-workspace-panel]");
+  }
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const skipFocusRestoreRef = useRef(false);
+
+  useDismissOnObscured(panelAnchorRef.current ? panelAnchorRef : ref, ref, true, onClose);
 
   useEffect(() => {
     const prevFocus = document.activeElement;
@@ -73,11 +84,11 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
       closeRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
       offEscape();
       offBack();
-      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       const activeEl = document.activeElement;
       const focusStillHere =
         activeEl === null || activeEl === document.body || Boolean(container?.contains(activeEl));

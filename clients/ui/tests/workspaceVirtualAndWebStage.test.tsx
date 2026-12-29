@@ -134,9 +134,8 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
     expect(screen.queryByText("+only-other")).toBeNull();
   });
 
-  it("FilePreviewPane 在 SVG 无 data_base64 且未截断时通过 Blob URL 渲染预览并卸载释放", async () => {
+  it("FilePreviewPane 在 SVG 无 data_base64 且未截断时经净化后以 data URL 渲染且不创建 Blob URL", async () => {
     const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:svg-preview-1");
-    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
 
     const svgFile: FileContent = {
       path: "diagram.svg",
@@ -147,17 +146,14 @@ describe("P2-8 & P1-C1: GitTab、FilesTab 断线重连恢复与 SVG Blob 预览"
       mime_type: "image/svg+xml",
       data_base64: null,
     };
-    const { unmount } = render(
+    render(
       <FilePreviewPane sessionId="s1" file={svgFile} onBack={() => {}} onRefresh={() => {}} />,
     );
     const img = (await screen.findByAltText("diagram.svg")) as HTMLImageElement;
-    expect(img.getAttribute("src")).toBe("blob:svg-preview-1");
-    expect(createUrl).toHaveBeenCalledTimes(1);
-    const createdBlob = createUrl.mock.calls[0]?.[0] as Blob;
-    expect(createdBlob.type).toBe("image/svg+xml");
-
-    unmount();
-    expect(revokeUrl).toHaveBeenCalledWith("blob:svg-preview-1");
+    const src = img.getAttribute("src") ?? "";
+    expect(src.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    expect(atob(src.slice("data:image/svg+xml;base64,".length))).toContain("<circle");
+    expect(createUrl).not.toHaveBeenCalled();
   });
 });
 

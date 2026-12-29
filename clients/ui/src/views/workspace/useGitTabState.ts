@@ -178,6 +178,7 @@ export function useGitTabState(session: Session, active: boolean) {
       void reload(selectedBranch, "", limit);
       return () => {
         guard.invalidate("graph");
+        setLoading(false);
       };
     }
     clearSearchTimer();
@@ -188,6 +189,7 @@ export function useGitTabState(session: Session, active: boolean) {
     return () => {
       clearSearchTimer();
       guard.invalidate("graph");
+      setLoading(false);
     };
   }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard, clearSearchTimer]);
 
@@ -495,9 +497,11 @@ export function useGitTabState(session: Session, active: boolean) {
     prevLimitRef.current = null;
     setLoadingCommitSha(null);
     setLoadingDirty(false);
+    setDirtyDiff(null);
     setLoadingFileDiff(false);
     setFileDiffErr(null);
     setExpandedSha(null);
+    setActiveFileDiff(null);
     setDetailFileFilter("");
     commitDetailsRef.current = new Map();
     fileDiffCacheRef.current = new Map();

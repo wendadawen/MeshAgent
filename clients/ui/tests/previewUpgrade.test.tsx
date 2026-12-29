@@ -51,6 +51,46 @@ async function flushTwoRafs() {
   });
 }
 
+function waitForPortTurn(timeoutMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel();
+    const timer = window.setTimeout(() => {
+      ch.port1.close();
+      ch.port2.close();
+      reject(new Error("MessagePort round-trip timeout"));
+    }, timeoutMs);
+    ch.port1.onmessage = () => {
+      window.clearTimeout(timer);
+      ch.port1.close();
+      ch.port2.close();
+      resolve();
+    };
+    ch.port2.postMessage(null);
+  });
+}
+
+function waitForPortMessage(
+  port: MessagePort,
+  predicate: (msg: unknown) => boolean,
+  timeoutMs = 2000,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const prev = port.onmessage;
+    const timer = window.setTimeout(() => {
+      port.onmessage = prev;
+      reject(new Error("Timed out waiting for MessagePort message"));
+    }, timeoutMs);
+    port.onmessage = (ev: MessageEvent) => {
+      if (typeof prev === "function") prev.call(port, ev);
+      if (predicate(ev.data)) {
+        window.clearTimeout(timer);
+        port.onmessage = prev;
+        resolve(ev.data);
+      }
+    };
+  });
+}
+
 describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外链安全门控", () => {
   let blobSeq = 0;
   let createUrl: ReturnType<typeof vi.spyOn>;
@@ -90,22 +130,34 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     expect(frame1.getAttribute("sandbox")).toBe("allow-scripts");
     expect(createUrl).toHaveBeenCalledTimes(1);
 
-    const frame1Post = vi.fn();
+    let frame1Port: MessagePort | null = null;
+    const frame1Post = vi.fn((msg: unknown, _origin?: string, transfer?: Transferable[]) => {
+      if (
+        msg &&
+        typeof msg === "object" &&
+        (msg as { type?: string }).type === "mesh-preview-init-port" &&
+        transfer?.[0]
+      ) {
+        frame1Port = transfer[0] as MessagePort;
+      }
+    });
     Object.defineProperty(frame1, "contentWindow", {
       value: { postMessage: frame1Post },
       configurable: true,
     });
     fireEvent.load(frame1);
-    expect(frame1Post).toHaveBeenCalledWith({ type: "mesh-preview-theme", theme: "light" }, "*");
+    expect(frame1Post).toHaveBeenCalledTimes(1);
+    expect(frame1Post).toHaveBeenCalledWith(
+      { type: "mesh-preview-init-port", theme: "light" },
+      "*",
+      expect.any(Array),
+    );
+    expect(frame1Port).not.toBeNull();
 
-    // 模拟活动帧上报滚动偏移
+    // 模拟活动帧经专属 MessagePort 上报滚动偏移
     await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          source: frame1.contentWindow,
-          data: { type: "mesh-preview-scroll", x: 12, y: 240 },
-        }),
-      );
+      frame1Port!.postMessage({ type: "mesh-preview-scroll", x: 12, y: 240 });
+      await waitForPortTurn();
     });
 
     // 热重载为 V2：旧帧必须保持 active 可见，新帧位于 standby 且标记 inert
@@ -137,7 +189,6 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
         standbyPort = transfer[0] as MessagePort;
       }
     });
-    const portMessages: unknown[] = [];
     Object.defineProperty(standby, "contentWindow", {
       value: { postMessage: standbyPost },
       configurable: true,
@@ -145,18 +196,20 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
 
     fireEvent.load(standby);
     expect(standbyPort).not.toBeNull();
-    standbyPort!.onmessage = (ev: MessageEvent) => portMessages.push(ev.data);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(portMessages).toContainEqual({ type: "mesh-preview-restore-scroll", x: 12, y: 240 });
+    const activeStandbyPort = standbyPort!;
+    const restoreMsg = await waitForPortMessage(activeStandbyPort, (msg) =>
+      Boolean(
+        msg &&
+        typeof msg === "object" &&
+        (msg as { type?: string }).type === "mesh-preview-restore-scroll",
+      ),
+    );
+    expect(restoreMsg).toEqual({ type: "mesh-preview-restore-scroll", x: 12, y: 240 });
 
-    // 模拟新帧回执滚动恢复完成并经过 2 帧 rAF 揭幕
+    // 模拟新帧经 MessagePort 回执滚动恢复完成并经过 2 帧 rAF 揭幕
     await act(async () => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          source: standby.contentWindow,
-          data: { type: "mesh-preview-scroll-restored" },
-        }),
-      );
+      activeStandbyPort.postMessage({ type: "mesh-preview-scroll-restored" });
+      await waitForPortTurn();
     });
     await flushTwoRafs();
 
@@ -278,7 +331,7 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     } as unknown as Window;
     Object.defineProperty(frame, "contentWindow", { value: frameWin, configurable: true });
 
-    // 未经每帧 MessageChannel 的伪造 window.message 绝不能静默触发宿主文件导航（降级为人工确认条）。
+    // 非 native 帧经 window.message 伪造 mesh-preview-local-link 一律拒收。
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent("message", {
@@ -288,7 +341,7 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
       );
     });
     expect(onOpenLocal).not.toHaveBeenCalled();
-    expect(view.getByText(/本地链接：架构图\.html/)).toBeTruthy();
+    expect(view.queryByText(/本地链接：架构图\.html/)).toBeNull();
 
     // 触发 load 建立每帧专属 MessageChannel 后，合法本地链接同样必须经过宿主确认条，绝不静默打开。
     await act(async () => {
@@ -297,7 +350,7 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     expect(transferredPort).not.toBeNull();
     await act(async () => {
       transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "架构图.html" });
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitForPortTurn();
     });
     expect(onOpenLocal).not.toHaveBeenCalled();
     expect(view.getByText(/本地链接：架构图\.html/)).toBeTruthy();
@@ -310,7 +363,7 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     // 越界相对链接在确认条点击「打开」时由宿主路由拒绝并转为阻止提示
     await act(async () => {
       transferredPort!.postMessage({ type: "mesh-preview-local-link", href: "../../etc/passwd" });
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitForPortTurn();
     });
     expect(view.getByText(/本地链接：\.\.\/\.\.\/etc\/passwd/)).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "打开" }));
