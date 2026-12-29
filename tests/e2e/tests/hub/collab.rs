@@ -79,21 +79,32 @@ async fn seed_session(
     permission: PermissionMode,
 ) -> Result<String, String> {
     let id = Uuid::new_v4().to_string();
-    let session: Session = serde_json::from_value(serde_json::json!({
-        "id": id,
-        "title": title,
-        "provider": ProviderKind::Mock,
-        "model": "mock-fast",
-        "cwd": null,
-        "permission": permission,
-        "status": SessionStatus::Idle,
-        "external_id": null,
-        "parent_id": parent_id,
-        "archived": false,
-        "created_at": 1_700_000_000,
-        "updated_at": 1_700_000_000,
-    }))
-    .map_err(|e| e.to_string())?;
+    let session = Session {
+        id: id.clone(),
+        title: title.to_owned(),
+        provider: ProviderKind::Mock,
+        model: "mock-fast".to_owned(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+        agent_models: Default::default(),
+        cwd: None,
+        permission,
+        status: SessionStatus::Idle,
+        external_id: None,
+        parent_id: parent_id.map(str::to_owned),
+        archived: false,
+        unread: false,
+        pinned_at: None,
+        context_used: None,
+        context_limit: 0,
+        auto_compact_threshold: None,
+        process_alive: false,
+        pending_summary: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    };
     let ev = Event::SessionUpdated {
         session: Box::new(session.clone()),
     };
@@ -110,7 +121,7 @@ async fn seed_collab_turn(
     child_id: &str,
     round: u32,
     chunks: &[&str],
-) -> Result<(String, u64), String> {
+) -> Result<(String, u64, u64), String> {
     let turn_id = Uuid::new_v4().to_string();
     let start_ev = Event::TurnStarted {
         turn_id: turn_id.clone(),
@@ -165,7 +176,7 @@ async fn seed_collab_turn(
         .upsert_collab_turn(&turn)
         .await
         .map_err(|e| e.to_string())?;
-    Ok((turn_id, finished.seq))
+    Ok((turn_id, started.seq, finished.seq))
 }
 
 fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a CollabChild, String> {
@@ -178,7 +189,7 @@ fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a Colla
 #[tokio::test]
 async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String> {
     let data = temp_dir()?;
-    let (parent_id, other_parent, child_detach, child_stay, turn_detach_id, end_seq) = {
+    let (parent_id, other_parent, child_detach, child_stay, turn_detach_id, start_seq, end_seq) = {
         let store = SqliteStore::open(data.path())
             .await
             .map_err(|e| e.to_string())?;
@@ -196,7 +207,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
             .append_event(Some(&parent_id), msg)
             .await
             .map_err(|e| e.to_string())?;
-        let (turn_id, end_seq) = seed_collab_turn(
+        let (turn_id, start_seq, end_seq) = seed_collab_turn(
             &store,
             &parent_id,
             &child_detach,
@@ -205,12 +216,14 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         )
         .await?;
         let _ = seed_collab_turn(&store, &parent_id, &child_stay, 1, &["留守输出"]).await?;
+        store.close().await;
         (
             parent_id,
             other_parent,
             child_detach,
             child_stay,
             turn_id,
+            start_seq,
             end_seq,
         )
     };
@@ -240,8 +253,8 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     )
     .await?;
     assert!(
-        matches!(older,Reply::SessionHistoryPage{events,..} if events.iter().all(|e| e.seq<before)),
-        "向前翻页应只携带游标前的历史，不应携带 collab"
+        matches!(older, Reply::SessionHistoryPage { events, .. } if !events.is_empty() && events.iter().all(|e| e.seq < before)),
+        "向前翻页应非空且只携带游标前的历史事件"
     );
     let (_, _, child_view) = get_detail(&pool, hub, &child_detach, Some(20)).await?;
     assert!(child_view.is_empty(), "子会话不应携带 collab");
@@ -267,7 +280,15 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
             break;
         }
     }
-    assert!(saw_more && collected.len() == 5 && collected.iter().all(|e| e.seq <= end_seq));
+    assert!(
+        saw_more
+            && collected.len() == 5
+            && collected
+                .iter()
+                .all(|e| e.seq >= start_seq && e.seq <= end_seq)
+            && collected.windows(2).all(|w| w[0].seq < w[1].seq),
+        "协作分页应完整、严格递增且落在 [start_seq={start_seq}, end_seq={end_seq}] 区间内"
+    );
     for (p, c, code) in [
         (&other_parent, &child_detach, ErrorCode::NotFound),
         (&child_detach, &child_detach, ErrorCode::InvalidInput),
@@ -345,7 +366,9 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         let _ = seed_session(&store, Some(&ask_p), "审批父Auto子", PermissionMode::Auto).await?;
         let ask_of_ask =
             seed_session(&store, Some(&ask_p), "审批父Ask子", PermissionMode::Ask).await?;
-        let (turn_id, _) = seed_collab_turn(&store, &ask_p, &ask_of_ask, 1, &["只读快照"]).await?;
+        let (turn_id, _, _) =
+            seed_collab_turn(&store, &ask_p, &ask_of_ask, 1, &["只读快照"]).await?;
+        store.close().await;
         (auto_p, ask_of_auto, ask_p, ask_of_ask, turn_id)
     };
 
@@ -367,7 +390,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     .await?;
 
     // 2. 第二台真实配对端平等拥有协作读/停止全部能力，同时仍严格遵守父子会话归属。
-    let (_, _, peer_pool, _) = running
+    let (peer_info, peer_token, peer_pool, mut peer_events) = running
         .pair_link(&first_pool, first_hub, peer_hub, "协作测试端")
         .await?;
     let (snap, _) = read_events(
@@ -422,7 +445,34 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
             .await?
             .1
     );
-    let _ = peer_pool.disconnect(peer_hub).await;
+
+    // 3. 真正撤销协作测试端：在线连接被 Unauthorized 踢下线，旧凭证重连与携带 since_seq 补齐均被拒绝。
+    pairing::revoke_and_verify_kicked(
+        pairing::RevokeCheck {
+            revoker: &first_pool,
+            revoker_hub: first_hub,
+            target_id: &peer_info.id,
+            target_token: &peer_token,
+            target_pool: &peer_pool,
+            target_hub: peer_hub,
+            ws_url: running.ws_url(),
+            pub_key: running.pub_key(),
+        },
+        &mut peer_events,
+    )
+    .await?;
+    let rejected_frames =
+        pairing::raw_hello_since_seq(running.ws_url(), running.pub_key(), Some(&peer_token), 0)
+            .await?;
+    assert!(
+        rejected_frames.len() == 1
+            && matches!(
+                rejected_frames.first(),
+                Some(mesh_protocol::ServerFrame::Rejected { error })
+                    if error.code == ErrorCode::Unauthorized
+            ),
+        "已撤销协作端重连补齐应被 Unauthorized 拒绝: {rejected_frames:?}"
+    );
     let _ = first_pool.disconnect(first_hub).await;
     running.shutdown_async().await;
     Ok(())

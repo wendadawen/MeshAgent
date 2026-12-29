@@ -246,3 +246,104 @@ async fn concurrent_same_image_writes_preserve_blob_across_prune() -> Result<(),
     }
     Ok(())
 }
+
+fn count_bin_blobs(dir: &std::path::Path) -> usize {
+    let mut count = 0;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            count += count_bin_blobs(&p);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("bin") {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn failed_multi_image_write_rolls_back_orphan_blob_and_keeps_live_blob() -> Result<(), String>
+{
+    let dir = temp_dir()?;
+    let store = SqliteStore::open(dir.path())
+        .await
+        .map_err(|e| e.to_string())?;
+    let att_dir = dir.path().join("attachments");
+    let live_b64 = STANDARD.encode([0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5]);
+    let doomed_b64 = STANDARD.encode([0x89, b'P', b'N', b'G', 9, 8, 7, 6, 5]);
+
+    store
+        .append_event(
+            Some("s-live"),
+            Event::UserMessage {
+                text: "keep".into(),
+                images: vec![ImageAttachment {
+                    name: "live.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: live_b64.clone(),
+                }],
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(count_bin_blobs(&att_dir), 1);
+
+    let err = store
+        .append_event(
+            Some("s-rollback"),
+            Event::UserMessage {
+                text: "must-fail".into(),
+                images: vec![
+                    ImageAttachment {
+                        name: "doomed.png".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: doomed_b64,
+                    },
+                    ImageAttachment {
+                        name: "shared-live.png".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: live_b64.clone(),
+                    },
+                    ImageAttachment {
+                        name: "bad.png".into(),
+                        mime_type: "image/png".into(),
+                        data_base64: "!!!not-valid-base64!!!".into(),
+                    },
+                ],
+            },
+        )
+        .await;
+    assert!(err.is_err(), "包含非法 Base64 图片的事件必须写入失败");
+    assert_eq!(
+        count_bin_blobs(&att_dir),
+        1,
+        "写入失败后应回滚删除新建的 doomed 附件且保留存活 live 附件"
+    );
+    assert!(
+        store
+            .list_session_events_before("s-rollback", None, 10)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_empty(),
+        "失败事件不得落盘到会话历史"
+    );
+    assert_eq!(
+        store
+            .prune_orphan_attachments()
+            .await
+            .map_err(|e| e.to_string())?,
+        0
+    );
+    let live_events = store
+        .list_session_events_before("s-live", None, 10)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(live_events.len(), 1);
+    match &live_events[0].event {
+        Event::UserMessage { images, .. } => assert_eq!(images[0].data_base64, live_b64),
+        other => return Err(format!("意外存活事件: {other:?}")),
+    }
+    Ok(())
+}

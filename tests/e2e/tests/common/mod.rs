@@ -18,6 +18,8 @@ use tokio::time::{Duration, Instant, timeout};
 mod hub_ext;
 #[allow(dead_code)]
 pub mod pairing;
+#[allow(dead_code)]
+pub mod ws_probe;
 
 #[allow(unused_imports)]
 pub use hub_ext::*;

@@ -41,6 +41,7 @@ jobs:
               && node --test clients/mobile/scripts/*.test.mjs \
               && node --test clients/desktop/scripts/*.test.mjs \
               && npm --prefix clients/desktop run check \
+              && npm --prefix clients/desktop run test:electron \
               && npm --prefix clients/ui run fmt:check \
               && npm --prefix clients/ui run check
           ) & p1=$!
@@ -65,7 +66,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/tests/**', 'tests/e2e/**') }}
+          key: rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('Cargo.toml', 'crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/build.rs', 'clients/desktop/core/tests/**', 'tests/e2e/**') }}
           restore-keys: |
             rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
             rust-ci-v4-

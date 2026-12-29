@@ -98,7 +98,12 @@ export function isCreateElementCall(ts, callExpr) {
   const callee = unwrapExpr(ts, callExpr.expression);
   if (!callee) return false;
   if (ts.isIdentifier(callee)) {
-    return callee.text === "createElement" || callee.text === "jsx" || callee.text === "jsxs" || callee.text === "jsxDEV";
+    return (
+      callee.text === "createElement" ||
+      callee.text === "jsx" ||
+      callee.text === "jsxs" ||
+      callee.text === "jsxDEV"
+    );
   }
   if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
     return getAccessPropName(ts, callee) === "createElement";

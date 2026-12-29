@@ -13,21 +13,12 @@ use tokio::time::{Duration, Instant};
 use super::{Running, is_turn_finished, is_user, next_relevant, rpc, server_config, session_from};
 
 impl Running {
-    /// 同一数据目录重启并沿用已配对的凭证。若独占锁或数据库句柄尚未释放，按短节拍退让重试直到超时。
+    /// 同一数据目录紧接重启并沿用已配对的凭证（单次直启不重试，直接暴露停机后锁或句柄未释放的竞态）。
     pub async fn restart(data_dir: &Path, token: String) -> Result<Self, String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut tick = tokio::time::interval(Duration::from_millis(20));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            match start_server(server_config(data_dir)).await {
-                Ok(handle) => return Ok(Self::new(handle, token)),
-                Err(err) if Instant::now() >= deadline => {
-                    return Err(format!("重启服务失败: {err}"));
-                }
-                Err(_) => {}
-            }
-        }
+        let handle = start_server(server_config(data_dir))
+            .await
+            .map_err(|err| format!("重启服务失败: {err}"))?;
+        Ok(Self::new(handle, token))
     }
 
     pub async fn stop_requested(&self) {
@@ -263,4 +254,109 @@ pub fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 定位或按当前测试 profile/target 一次性构建最新 `mesh-server` 可执行文件。
+#[allow(dead_code)]
+pub fn find_or_build_server_bin() -> Result<std::path::PathBuf, String> {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    if let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_mesh-server") {
+        let candidate = PathBuf::from(env_bin);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let bin_name = format!("mesh-server{}", std::env::consts::EXE_SUFFIX);
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let workspace_root = manifest_dir
+                .parent()
+                .and_then(Path::parent)
+                .ok_or("无法定位仓库根目录")?;
+            let target_root = match std::env::var_os("CARGO_TARGET_DIR") {
+                Some(dir) if !dir.is_empty() => {
+                    let p = PathBuf::from(dir);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        workspace_root.join(p)
+                    }
+                }
+                _ => workspace_root.join("target"),
+            };
+
+            let exe = std::env::current_exe().map_err(|e| format!("获取测试路径失败: {e}"))?;
+            let exe_canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let target_canon =
+                std::fs::canonicalize(&target_root).unwrap_or_else(|_| target_root.clone());
+            let rel = exe_canon.strip_prefix(&target_canon).map_err(|_| {
+                format!(
+                    "测试产物不在 target 目录 {} 下: {}",
+                    target_canon.display(),
+                    exe_canon.display()
+                )
+            })?;
+            let comps: Vec<&str> = rel
+                .components()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .ok_or_else(|| format!("测试路径包含非 UTF-8 分量: {}", rel.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // 兼容传统 `<profile>/deps/<test>` 与新版 `<profile>/build/<pkg>/<hash>/out/<test>` 两种布局。
+            let (triple, profile_name) = match comps.as_slice() {
+                [profile, "deps", _] | [profile, "build", ..] => (None, *profile),
+                [triple, profile, "deps", _] | [triple, profile, "build", ..] => {
+                    (Some(*triple), *profile)
+                }
+                _ => {
+                    return Err(format!(
+                        "无法从测试路径推导 profile/target: {}",
+                        rel.display()
+                    ));
+                }
+            };
+            let profile_dir = match triple {
+                Some(t) => target_root.join(t).join(profile_name),
+                None => target_root.join(profile_name),
+            };
+            let cargo_profile = match profile_name {
+                "debug" => "dev",
+                other => other,
+            };
+
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args([
+                "build",
+                "-p",
+                "mesh-server",
+                "--bin",
+                "mesh-server",
+                "--profile",
+                cargo_profile,
+            ])
+            .current_dir(workspace_root);
+            if let Some(target_triple) = triple {
+                cmd.args(["--target", target_triple]);
+            }
+            let status = cmd
+                .status()
+                .map_err(|e| format!("构建 mesh-server 失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("构建 mesh-server 退出码异常: {status}"));
+            }
+            let candidate = profile_dir.join(&bin_name);
+            if candidate.is_file() {
+                Ok(candidate)
+            } else {
+                Err(format!("未找到构建产物: {}", candidate.display()))
+            }
+        })
+        .clone()
 }

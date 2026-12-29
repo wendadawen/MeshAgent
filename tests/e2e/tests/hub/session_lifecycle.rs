@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::common::*;
 use mesh_connector::{ConnectionState, HubEvent, HubPool};
 use mesh_protocol::{
-    ApprovalDecision, Command, ErrorCode, Event, PermissionMode, ProviderKind, Reply,
+    ApprovalDecision, Command, ContextResetKind, ErrorCode, Event, PermissionMode, ProviderKind,
+    Reply, TurnKind,
 };
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_transport::PAIRING_PREFIX;
@@ -94,7 +95,12 @@ async fn verify_queue_interrupt(
         },
     )
     .await?;
-    wait_turn_finished(&mut *events, session_id, EVENT_TIMEOUT).await?;
+    let (ok, interrupted) = wait_turn_finished(&mut *events, session_id, EVENT_TIMEOUT).await?;
+    if ok || !interrupted {
+        return Err(format!(
+            "打断后期望 ok=false 且 interrupted=true，实际 ok={ok} interrupted={interrupted}"
+        ));
+    }
     Ok(())
 }
 
@@ -222,7 +228,11 @@ async fn verify_daily(
         None => return Err("按标题搜索未找到会话".into()),
     }
 
-    rpc(
+    let (before_compact, _) = session_events(pool, hub_id, session_id).await?;
+    let used_before = before_compact
+        .context_used
+        .ok_or("CompactSession 前会话缺少 context_used")?;
+    let reply = rpc(
         pool,
         hub_id,
         Command::CompactSession {
@@ -230,6 +240,44 @@ async fn verify_daily(
         },
     )
     .await?;
+    if !matches!(reply, Reply::Ok) {
+        return Err(format!("CompactSession 返回意外结果: {reply:?}"));
+    }
+    let compact_deadline = Instant::now() + EVENT_TIMEOUT;
+    let (mut saw_compact_turn, mut saw_compacted, mut used_after, mut compact_finished) =
+        (false, false, None, false);
+    while !saw_compact_turn || !saw_compacted || used_after.is_none() || !compact_finished {
+        let env = next_relevant(events, compact_deadline, session_id).await?;
+        match env.event {
+            Event::TurnStarted {
+                kind: TurnKind::Compact,
+                ..
+            } => saw_compact_turn = true,
+            Event::ContextUpdated {
+                reset: Some(ContextResetKind::Compact),
+                measured: Some(false),
+                ..
+            } => saw_compacted = true,
+            Event::ContextUpdated {
+                used,
+                measured: Some(true),
+                reset: None,
+                ..
+            } => used_after = Some(used),
+            Event::TurnFinished {
+                ok: true,
+                interrupted: false,
+                ..
+            } => compact_finished = true,
+            _ => {}
+        }
+    }
+    let after = used_after.ok_or("CompactSession 后缺少 ContextUpdated")?;
+    if after >= used_before {
+        return Err(format!(
+            "CompactSession 未降低上下文占用: before={used_before}, after={after}"
+        ));
+    }
     rpc(
         pool,
         hub_id,

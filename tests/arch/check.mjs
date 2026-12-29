@@ -8,6 +8,12 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { checkFrontendRules, loadTypeScript, parseTs } from "./frontend.mjs";
 import {
+  checkDesktopIpcAllowlist,
+  checkHtmlPreviewCsp,
+  collectInvokedMeshCommands,
+} from "./contracts.mjs";
+import { SCRIPT_EXTS } from "./frontendHelpers.mjs";
+import {
   extractRustEnumVariants,
   findCrossLayerImports,
   findCrossLayerPathAttrs,
@@ -23,7 +29,7 @@ import {
 
 const ROOT = process.cwd();
 const MAX_FILE_LINES = 600;
-const CODE_EXTS = [".rs", ".ts", ".tsx", ".js", ".css", ".mjs", ".sh", ".kt"];
+const CODE_EXTS = [".rs", ...SCRIPT_EXTS, ".css", ".sh", ".kt"];
 const DESKTOP_ONLY_CMDS = new Set([
   "mesh_local_hub_status",
   "mesh_start_local_hub",
@@ -189,6 +195,7 @@ function checkCargoAndConfigs() {
 
   checkBridgeIpcContract();
   checkTauriCommandContract();
+  checkHtmlPreviewCsp(ROOT, fail, loadTypeScript(ROOT));
 }
 
 function checkBridgeIpcContract() {
@@ -275,32 +282,15 @@ export function extractTauriRegisteredCommands(rustSource) {
   return new Set(m ? [...m[1].matchAll(/\b(mesh_[a-z0-9_]+)\b/g)].map((x) => x[1]) : []);
 }
 
-function collectInvokedMeshCommands(ts, fileRel, calleeNames) {
-  const sf = parseTs(ts, path.basename(fileRel), fs.readFileSync(path.join(ROOT, fileRel), "utf8"));
-  const out = new Set();
-  const visit = (node) => {
-    const first =
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      calleeNames.has(node.expression.text)
-        ? node.arguments[0]
-        : null;
-    if (
-      first &&
-      (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) &&
-      /^mesh_[a-z0-9_]+$/.test(first.text)
-    ) {
-      out.add(first.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return out;
-}
-
 function checkTauriCommandContract() {
   const ts = loadTypeScript(ROOT);
-  const invoked = collectInvokedMeshCommands(ts, "clients/ui/src/bridge/tauri.ts", new Set(["invoke"]));
+  const invoked = collectInvokedMeshCommands(
+    ROOT,
+    ts,
+    parseTs,
+    "clients/ui/src/bridge/tauri.ts",
+    new Set(["invoke"]),
+  );
   const mobileCmds = extractTauriRegisteredCommands(
     fs.readFileSync(path.join(ROOT, "clients/mobile/src-tauri/src/lib.rs"), "utf8"),
   );
@@ -315,11 +305,13 @@ function checkTauriCommandContract() {
       fail("tauri-cmd-sync", `clients/mobile 注册了未调用的死命令 ${cmd}`);
   }
 
-  // 校验桌面端 Electron 桥（electron.ts）与纯 Rust 核心（rpc.rs）命令契约一致。
   const electronInvoked = collectInvokedMeshCommands(
+    ROOT,
     ts,
+    parseTs,
     "clients/ui/src/bridge/electron.ts",
     new Set(["call", "callLocal"]),
+    new Set(["invoke"]),
   );
   const coreRpcSrc = stripRustComments(
     fs.readFileSync(path.join(ROOT, "clients/desktop/core/src/rpc.rs"), "utf8"),
@@ -334,6 +326,7 @@ function checkTauriCommandContract() {
     if (MOBILE_ONLY_CMDS.has(cmd))
       fail("desktop-rpc-sync", `clients/desktop/core/src/rpc.rs 禁止注册移动端专属命令 ${cmd}`);
   }
+  checkDesktopIpcAllowlist(ROOT, ts, parseTs, electronInvoked, coreCmds, MOBILE_ONLY_CMDS, fail);
 }
 
 export const SEMVER_RE =
@@ -342,7 +335,7 @@ export const SEMVER_RE =
 export const FORBIDDEN_SQLX_RE = /\bsqlx\s*::|\buse\s+(?:::\s*)?sqlx\b|\bextern\s+crate\s+sqlx\b/;
 
 const BANNED_LINT_RE =
-  /(?<![A-Za-z0-9_])(?:warnings|unsafe_code)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:r#)?clippy\s*::\s*(?:r#)?(?:unwrap_used|expect_used|panic|todo|all|restriction)\b/;
+  /(?<![A-Za-z0-9_])(?:warnings|unsafe_code)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:r#)?clippy\s*::\s*(?:r#)?(?:unwrap_used|expect_used|panic|todo|unimplemented|all|restriction)\b/;
 
 function splitAttrArgs(text) {
   const parts = [];

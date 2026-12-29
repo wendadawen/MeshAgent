@@ -9,13 +9,11 @@ _HASH := \#
 ROOT_DIR := $(shell ml=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value MAKEFILE_LIST))$(_SQ); if [ "$$(printf '%s' "$$ml" | wc -l | tr -d ' ')" != "0" ]; then printf '__MESH_NL_ERR__'; exit 0; fi; if [ ! -e "$$ml" ]; then ml=$$(printf "%s" "$$ml" | sed "s/^ //"); fi; d=$$(dirname -- "$$ml"); cd -- "$$d" && pwd -P)
 _TARGET_ASSIGN = $(if $(filter environment%,$(origin CARGO_TARGET_DIR)),t="$$CARGO_TARGET_DIR",t=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value CARGO_TARGET_DIR))$(_SQ))
 TARGET_DIR := $(shell $(_TARGET_ASSIGN); r=$(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ); if [ "$$(printf '%s' "$$t" | wc -l | tr -d ' ')" != "0" ]; then printf '__MESH_NL_ERR__'; exit 0; fi; if [ -z "$$t" ]; then printf "%s/target" "$$r"; else cur="$$t"; suffix=""; while [ ! -d "$$cur" ]; do b=$$(basename -- "$$cur"); p=$$(dirname -- "$$cur"); if [ "$$p" = "$$cur" ]; then break; fi; suffix="/$$b$$suffix"; cur="$$p"; done; if [ -d "$$cur" ] && base=$$(cd -- "$$cur" 2>/dev/null && pwd -P); then if [ "$$base" = "/" ]; then printf "%s" "$$suffix"; else printf "%s%s" "$$base" "$$suffix"; fi; else printf "%s" "$$t"; fi; fi)
-BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
-
-export ROOT_DIR TARGET_DIR BUNDLE_BIN
+export ROOT_DIR TARGET_DIR
 
 UNAME_S := $(shell uname -s)
 HOST = $(shell rustc --print host-tuple)
-VERSION = $(shell awk '/^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*($(_HASH).*)?$$/{s=1;next} /^[[:space:]]*\[/{s=0;next} (s && /^[[:space:]]*version[[:space:]]*=/) || /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/{v=$$0;sub(/^[^=]*=[[:space:]]*/,"",v); if(v ~ /^"[^"]*"([[:space:]]*($(_HASH).*)?)?$$/){sub(/^"/,"",v);sub(/".*$$/,"",v);print v;exit} if(v ~ /^\047[^\047]*\047([[:space:]]*($(_HASH).*)?)?$$/){sub(/^\047/,"",v);sub(/\047.*$$/,"",v);print v;exit}}' $(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ)/Cargo.toml)
+VERSION = $(shell awk 'BEGIN{r=1} /^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*($(_HASH).*)?$$/{r=0;s=1;next} /^[[:space:]]*\[/{r=0;s=0;next} (s && /^[[:space:]]*version[[:space:]]*=/) || (r && /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/){v=$$0;sub(/\r$$/,"",v);sub(/^[^=]*=[[:space:]]*/,"",v); if(v ~ /^"[^"]*"([[:space:]]*($(_HASH).*)?)?$$/){sub(/^"/,"",v);sub(/".*$$/,"",v);print v;exit} if(v ~ /^\047[^\047]*\047([[:space:]]*($(_HASH).*)?)?$$/){sub(/^\047/,"",v);sub(/\047.*$$/,"",v);print v;exit}}' $(_SQ)$(subst $(_SQ),$(_SQ)\$(_SQ)$(_SQ),$(value ROOT_DIR))$(_SQ)/Cargo.toml)
 
 # 本机若安装了 sccache，则在正式 Release 编译（CARGO_INCREMENTAL=0）时自动复用跨目录/跨清理缓存
 SCCACHE := $(shell command -v sccache 2>/dev/null)
@@ -91,9 +89,10 @@ release:
 	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
 
 # 本机 Mac 打包并上传未签名安装包至 Draft Release，由云端 Linux 秒签补齐 .sig/latest.json（绕开 GitHub macOS 排队）
+release-mac-upload: export VERSION := $(VERSION)
 release-mac-upload: release
 	@set -e; \
-		tag="v$(VERSION)"; \
+		tag="v$$VERSION"; \
 		dmg=$$(ls "$$TARGET_DIR/release/bundle/dmg"/MeshAgent_*.dmg 2>/dev/null | head -n 1); \
 		tarball="$$TARGET_DIR/release/bundle/macos/MeshAgent.app.tar.gz"; \
 		test -s "$$dmg" && test -s "$$tarball" || { echo "错误：未找到本机打包生成的 DMG 或 MeshAgent.app.tar.gz" >&2; exit 1; }; \
@@ -102,9 +101,9 @@ release-mac-upload: release
 		fi; \
 		gh release upload "$$tag" "$$dmg" "$$tarball" --clobber; \
 		if [ "$${TRIGGER_RELEASE:-1}" = "1" ]; then \
-			gh workflow run release.yml -f mac_mode=sign_only; \
-		fi
-	@echo "已上传本机 Mac 发版包至 v$(VERSION)，云端补签流程已接管"
+			gh workflow run release.yml -f mac_mode=sign_only -f force_mac=true; \
+		fi; \
+		echo "已上传本机 Mac 发版包至 v$$VERSION，云端补签流程已接管"
 
 # 在本机 macOS 登录钥匙串中创建并信任固定代码签名证书（仅信任 codeSign 策略）
 setup-mac-cert:
@@ -126,8 +125,10 @@ check-rust:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace $(RUST_EXCLUDE) --all-targets -- -D warnings
 	cargo check --locked -p mesh-updater --no-default-features
+	cargo clippy --locked -p mesh-updater --features android --all-targets -- -D warnings
 	cargo build --locked --bin mesh-server
 	MESH_E2E_QUICK_DOWNLOAD=0 cargo test --locked --workspace $(RUST_EXCLUDE) --lib --bins --tests
+	cargo test --locked -p mesh-updater --features android --lib
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
 
@@ -141,20 +142,23 @@ test:
 	cargo fmt --all -- --check
 	npm --prefix clients/ui run fmt:check
 	@mkdir -p clients/ui/dist
-	cargo test -p mesh-protocol --lib
+	cargo test --locked -p mesh-protocol --lib
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
 	@set -e; \
 		(npm --prefix clients/desktop run check \
+			&& npm --prefix clients/desktop run test:electron \
 			&& npm --prefix clients/ui run check \
 			&& npm --prefix clients/ui test \
 			&& npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir) & p1=$$!; \
-		(cargo clippy --workspace --all-targets -- -D warnings \
+		(cargo clippy --locked --workspace --all-targets -- -D warnings \
 			&& cargo check --locked -p mesh-updater --no-default-features \
-			&& cargo build --workspace --bin mesh-server \
-			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --exclude mesh-protocol --lib --bins --tests) & p2=$$!; \
+			&& cargo clippy --locked -p mesh-updater --features android --all-targets -- -D warnings \
+			&& cargo build --locked --workspace --bin mesh-server \
+			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --locked --workspace --exclude mesh-protocol --lib --bins --tests \
+			&& cargo test --locked -p mesh-updater --features android --lib) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 
 clean:
 	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }
-	rm -rf "$$TARGET_DIR" "$$ROOT_DIR/clients/ui/dist" "$$ROOT_DIR/clients/ui/target"
+	rm -rf "$$TARGET_DIR" "$$ROOT_DIR/clients/ui/dist"

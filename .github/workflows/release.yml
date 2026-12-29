@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       mac_mode:
-        description: "Mac 发版方式（auto: 已传本机包则云端秒签，否则云端打包；sign_only: 仅补签已上传的本机 Mac 包；cloud: 强制云端打包）"
+        description: "Mac 发版方式（auto: 已传本机包则云端秒签，否则云端打包；sign_only: 仅补签已上传的本机 Mac 包；cloud: 未签齐时走云端打包；force_mac=true 且非 sign_only 时强制云端重打）"
         required: false
         type: choice
         options:
@@ -68,10 +68,11 @@ jobs:
           FORCE_ANDROID: ${{ inputs.force_android }}
         run: |
           version=$(awk '
-            /^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*(#.*)?$/ { s=1; next }
-            /^[[:space:]]*\[/ { s=0; next }
-            (s && /^[[:space:]]*version[[:space:]]*=/) || /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/ {
-              v=$0; sub(/^[^=]*=[[:space:]]*/, "", v)
+            BEGIN { r=1 }
+            /^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*(#.*)?$/ { r=0; s=1; next }
+            /^[[:space:]]*\[/ { r=0; s=0; next }
+            (s && /^[[:space:]]*version[[:space:]]*=/) || (r && /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/) {
+              v=$0; sub(/\r$/, "", v); sub(/^[^=]*=[[:space:]]*/, "", v)
               if (v ~ /^"[^"]*"([[:space:]]*(#.*)?)?$/) { sub(/^"/, "", v); sub(/".*$/, "", v); print v; exit }
               if (v ~ /^\047[^\047]*\047([[:space:]]*(#.*)?)?$/) { sub(/^\047/, "", v); sub(/\047.*$/, "", v); print v; exit }
             }
@@ -111,7 +112,8 @@ jobs:
           has_mac_signed="false"
           if [ "$has_mac_raw" = "true" ] \
             && has_asset "MeshAgent.app.tar.gz.sig" \
-            && has_asset "latest.json"; then
+            && has_asset "latest.json" \
+            && has_asset "latest.json.sig"; then
             has_mac_signed="true"
           fi
 
@@ -200,7 +202,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/electron/**', 'clients/desktop/scripts/**', 'clients/desktop/icons/**') }}
+          key: rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/build.rs', 'clients/desktop/core/tests/**', 'clients/desktop/electron/**', 'clients/desktop/scripts/**', 'clients/desktop/icons/**') }}
           restore-keys: |
             rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-mac-v2-
@@ -234,17 +236,20 @@ jobs:
           PLATFORM=$([ "$(uname -m)" = "arm64" ] && echo "darwin-aarch64" || echo "darwin-x86_64")
           node .github/scripts/write-release-manifest.mjs macos \
             "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "target/release/bundle/latest.json"
+          npm --prefix clients/mobile run tauri -- signer sign "$PWD/target/release/bundle/latest.json"
+          test -s target/release/bundle/latest.json.sig
           shopt -s nullglob
           files=(
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.app.tar.gz
             target/release/bundle/macos/*.app.tar.gz.sig
             target/release/bundle/latest.json
+            target/release/bundle/latest.json.sig
           )
-          test "${#files[@]}" -eq 4
+          test "${#files[@]}" -eq 5
           ls -lh "${files[@]}"
           gh release upload "$TAG" "${files[@]}" --clobber
-          rm -rf target/release/bundle target/release/incremental target/bundle-bin
+          rm -rf target/release/bundle target/release/incremental
 
   sign-macos:
     name: 补签并生成 macOS 更新清单
@@ -277,20 +282,56 @@ jobs:
           work_dir=$(mktemp -d)
           trap 'rm -rf "$work_dir"' EXIT
           asset_version="${VERSION//+/.}"
+          snapshot_tar_meta() {
+            gh release view "$TAG" --json assets --jq \
+              '.assets[] | select(.name == "MeshAgent.app.tar.gz") | "\(.id)|\(.size)|\(.updatedAt)|\(.digest // "")"'
+          }
+          tar_meta_before=$(snapshot_tar_meta)
+          test -n "$tar_meta_before" || {
+            echo "::error::Release ${TAG} 缺少 MeshAgent.app.tar.gz"
+            exit 1
+          }
           gh release download "$TAG" \
             --pattern "MeshAgent.app.tar.gz" \
             --pattern "MeshAgent_${asset_version}_*.dmg" \
             --dir "$work_dir"
           ARTIFACT="${work_dir}/MeshAgent.app.tar.gz"
           test -s "$ARTIFACT"
+          IFS='|' read -r _tar_id tar_size _tar_updated tar_digest <<< "$tar_meta_before"
+          actual_size=$(stat -c%s "$ARTIFACT")
+          test "$actual_size" = "$tar_size" || {
+            echo "::error::下载的 MeshAgent.app.tar.gz 大小 (${actual_size}) 与 Release 记录 (${tar_size}) 不一致，疑似并发覆盖"
+            exit 1
+          }
+          case "$tar_digest" in
+            sha256:*)
+              expected_sha="${tar_digest#sha256:}"
+              actual_sha=$(sha256sum "$ARTIFACT" | awk '{print $1}')
+              test "$actual_sha" = "$expected_sha" || {
+                echo "::error::下载的 MeshAgent.app.tar.gz SHA-256 与 Release 记录不一致，疑似并发覆盖"
+                exit 1
+              }
+              ;;
+          esac
           # 核验本机上传的归档确实包含双内置二进制且 Info.plist 版本号与目标发版一致，杜绝误签旧包。
           tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-server"
           tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
-          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | grep -Fq "<string>${VERSION}</string>" || {
-            echo "::error::MeshAgent.app.tar.gz 内 Info.plist 版本号与目标版本 ${VERSION} 不一致"
+          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | python3 -c '
+          import os, plistlib, sys
+          info = plistlib.loads(sys.stdin.buffer.read())
+          actual = info.get("CFBundleShortVersionString")
+          expected = os.environ["VERSION"]
+          if actual != expected:
+              sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
+              sys.exit(1)
+          '
+          shopt -s nullglob
+          dmg_files=("${work_dir}"/MeshAgent_"${asset_version}"_*.dmg)
+          test "${#dmg_files[@]}" -eq 1 || {
+            echo "::error::预期恰好 1 个 MeshAgent_${asset_version}_*.dmg，实际找到 ${#dmg_files[@]} 个"
             exit 1
           }
-          dmg_name=$(basename "$(ls "${work_dir}"/MeshAgent_"${asset_version}"_*.dmg | head -n 1)")
+          dmg_name=$(basename "${dmg_files[0]}")
           case "$dmg_name" in
             *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
             *_x64.dmg) PLATFORM="darwin-x86_64" ;;
@@ -300,8 +341,16 @@ jobs:
           test -s "${ARTIFACT}.sig"
           node .github/scripts/write-release-manifest.mjs macos \
             "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "${work_dir}/latest.json"
-          ls -lh "${ARTIFACT}.sig" "${work_dir}/latest.json"
-          gh release upload "$TAG" "${ARTIFACT}.sig" "${work_dir}/latest.json" --clobber
+          npm --prefix clients/mobile run tauri -- signer sign "${work_dir}/latest.json"
+          test -s "${work_dir}/latest.json.sig"
+          # 上传前复核远端归档元数据未发生变化，消除本机 --clobber 上传与云端补签的竞态。
+          tar_meta_after=$(snapshot_tar_meta)
+          test "$tar_meta_after" = "$tar_meta_before" || {
+            echo "::error::签名期间 MeshAgent.app.tar.gz 被并发更新（${tar_meta_before} -> ${tar_meta_after}），中止上传以防签名错配"
+            exit 1
+          }
+          ls -lh "${ARTIFACT}.sig" "${work_dir}/latest.json" "${work_dir}/latest.json.sig"
+          gh release upload "$TAG" "${ARTIFACT}.sig" "${work_dir}/latest.json" "${work_dir}/latest.json.sig" --clobber
 
   release-wss-relay:
     name: 打包发布 Linux WSS 中继
@@ -323,7 +372,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/transport/**') }}
+          key: rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/transport/**') }}
           restore-keys: |
             rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-relay-v1-
@@ -345,7 +394,8 @@ jobs:
           test -x "$bin"
           out_dir="target/release/bundle/wss-relay"
           mkdir -p "$out_dir"
-          tarball="mesh-wss-relay-v${VERSION}-linux-x86_64.tar.gz"
+          asset_version="${VERSION//+/.}"
+          tarball="mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
           tar -C target/x86_64-unknown-linux-musl/release -czf "${out_dir}/${tarball}" mesh-wss-relay
           (cd "$out_dir" && sha256sum "$tarball" > "${tarball}.sha256")
           gh release upload "$TAG" "${out_dir}/${tarball}" "${out_dir}/${tarball}.sha256" --clobber
@@ -409,7 +459,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
           restore-keys: |
             rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-android-v1-
@@ -421,9 +471,9 @@ jobs:
             clients/mobile/src-tauri/gen/android
           # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，tauri android build 会直接同步 tauri.properties，
           # 保留 gen/android 避免删掉 wry/tauri 生成的 Kotlin 触发 40s+ 全量重编与 800MB 缓存重传。
-          key: ${{ runner.os }}-android-gradle-v8-${{ hashFiles('Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**') }}
+          key: ${{ runner.os }}-android-gradle-v9-${{ hashFiles('Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
           restore-keys: |
-            ${{ runner.os }}-android-gradle-v8-
+            ${{ runner.os }}-android-gradle-v9-
       - uses: actions/cache@v4
         id: ui-dist-cache
         with:
@@ -471,7 +521,7 @@ jobs:
           s=0; wait "$p_npm" || s=1; [ "$s" -eq 0 ] || { wait "$p_rustup" || true; exit "$s"; }
 
           GEN_DIR="clients/mobile/src-tauri/gen/android"
-          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml clients/mobile/scripts/patch-android-manifest.mjs clients/mobile/android-src Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
           (
             if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
               rm -rf "$GEN_DIR"
@@ -518,7 +568,8 @@ jobs:
 
           trap 'rm -rf dist-apk' EXIT
           mkdir -p dist-apk
-          APK_NAME="MeshAgent-${TAG}-android-arm64.apk"
+          asset_tag="${TAG//+/.}"
+          APK_NAME="MeshAgent-${asset_tag}-android-arm64.apk"
           SIGNED="dist-apk/${APK_NAME}"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" dist-apk/aligned.apk
           (umask 077 && printf '%s\n' "$KEYSTORE_B64" | base64 -d > dist-apk/release.keystore)
@@ -541,7 +592,8 @@ jobs:
 
           APK_SHA256=$(sha256sum "$SIGNED" | awk '{print $1}')
           APK_SIZE=$(stat -c%s "$SIGNED")
-          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${APK_NAME}"
+          url_tag="${TAG//+/%2B}"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${url_tag}/${APK_NAME}"
           MANIFEST="$PWD/dist-apk/android-latest.json"
           node .github/scripts/write-release-manifest.mjs android \
             "$VERSION" "$TAG" "$APK_URL" "$APK_SHA256" "$APK_SIZE" "$MANIFEST"
@@ -571,6 +623,38 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           REPO: ${{ github.repository }}
         run: |
+          asset_version="${VERSION//+/.}"
+          asset_tag="${TAG//+/.}"
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          has_asset() { printf '%s\n' "$assets" | grep -F -qx "$1"; }
+          has_asset_glob() {
+            local name
+            while IFS= read -r name; do
+              case "$name" in
+                $1) return 0 ;;
+              esac
+            done <<< "$assets"
+            return 1
+          }
+          missing=()
+          for required in \
+            "MeshAgent.app.tar.gz" \
+            "MeshAgent.app.tar.gz.sig" \
+            "latest.json" \
+            "latest.json.sig" \
+            "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz" \
+            "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz.sha256" \
+            "MeshAgent-${asset_tag}-android-arm64.apk" \
+            "android-latest.json" \
+            "android-latest.json.sig"; do
+            has_asset "$required" || missing+=("$required")
+          done
+          has_asset_glob "MeshAgent_${asset_version}_?*.dmg" || missing+=("MeshAgent_${asset_version}_*.dmg")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Release ${TAG} 产物或签名不齐全，拒绝公开：${missing[*]}"
+            exit 1
+          fi
+
           is_draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
           if [ "$is_draft" = "true" ]; then
             case "${VERSION%%+*}" in

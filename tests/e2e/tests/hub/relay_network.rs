@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    AbortOnDrop, EVENT_TIMEOUT, Running, current_link, pairing, rpc, rpc_expect, send_text,
-    server_config, session_cmd, temp_dir, wait_connected, wait_turn_ok,
+    AbortOnDrop, EVENT_TIMEOUT, Running, collect_own_turn, current_link, ensure_finished_ok,
+    pairing, rpc, rpc_expect, send_text, server_config, session_cmd, session_events, temp_dir,
+    wait_connected,
 };
-use mesh_connector::{ConnectionState, ConnectionVia, HubPool};
+use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubPool};
 use mesh_protocol::{Command, ErrorCode, ModelSelection, ProviderKind, Reply, ServerFrame};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
@@ -243,9 +244,25 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             ),
             Reply::Session(session) => session
         );
-        let large_text = "R".repeat(96 * 1024);
+        let large_text = format!("BEGIN:{}:END", "R".repeat(96 * 1024));
         let _ = send_text(&mobile_pool, &hub_node_id, &session.id, &large_text, false).await?;
-        wait_turn_ok(&mut desktop_events, &session.id, EVENT_TIMEOUT).await?;
+        let turn_events =
+            collect_own_turn(&mut desktop_events, &session.id, &large_text, EVENT_TIMEOUT).await?;
+        ensure_finished_ok(&turn_events, &session.id)?;
+        let (_s, mobile_history) = session_events(&mobile_pool, &hub_node_id, &session.id).await?;
+        let echoed = mobile_history.iter().find_map(|env| match &env.event {
+            mesh_protocol::Event::UserMessage { text, .. } if text.starts_with("BEGIN:") => {
+                Some(text.as_str())
+            }
+            _ => None,
+        });
+        if echoed != Some(large_text.as_str()) {
+            return Err(format!(
+                "96 KiB 双向正文完整性校验失败: 期望 {} 字节，实际 {:?} 字节",
+                large_text.len(),
+                echoed.map(str::len)
+            ));
+        }
 
         // 5. 公钥钉扎防中间人校验：伪造期望公钥时连接必须被 HubKeyMismatch 拒绝
         let fake_key = NoiseKeypair::generate()
@@ -314,23 +331,35 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             revoked_events,
             revoked_token,
         ) = match (desktop_res, mobile_res) {
-            (Ok(Reply::Ok), Err(_)) => (
-                &desktop_pool,
-                &desktop_info.id,
-                &desktop_token,
-                &mobile_pool,
-                &mut mobile_events,
-                &mobile_token,
-            ),
-            (Err(_), Ok(Reply::Ok)) => (
-                &mobile_pool,
-                &mobile_info.id,
-                &mobile_token,
-                &desktop_pool,
-                &mut desktop_events,
-                &desktop_token,
-            ),
-            other => return Err(format!("并发互撤应恰好一方成功、一方失败，实际: {other:?}")),
+            (Ok(Reply::Ok), Err(ConnectorError::Remote(ref err)))
+                if err.code == ErrorCode::Unauthorized =>
+            {
+                (
+                    &desktop_pool,
+                    &desktop_info.id,
+                    &desktop_token,
+                    &mobile_pool,
+                    &mut mobile_events,
+                    &mobile_token,
+                )
+            }
+            (Err(ConnectorError::Remote(ref err)), Ok(Reply::Ok))
+                if err.code == ErrorCode::Unauthorized =>
+            {
+                (
+                    &mobile_pool,
+                    &mobile_info.id,
+                    &mobile_token,
+                    &desktop_pool,
+                    &mut desktop_events,
+                    &desktop_token,
+                )
+            }
+            other => {
+                return Err(format!(
+                    "并发互撤应恰好一方成功、另一方返回 Unauthorized，实际: {other:?}"
+                ));
+            }
         };
 
         pairing::wait_disconnected_code(

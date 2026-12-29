@@ -4,9 +4,9 @@ use std::path::Path;
 
 use crate::common::*;
 use mesh_connector::{HubEvent, HubPool};
-use mesh_protocol::{Command, EventEnvelope, Reply, ServerFrame};
+use mesh_protocol::{Command, Event, EventEnvelope, Reply, ServerFrame};
 use tokio::sync::broadcast;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 struct EventPage {
     events: Vec<EventEnvelope>,
@@ -239,12 +239,20 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
     // 等待首段 TextDelta 落盘进入阻塞等待后再记录基线序号。
     let (queued, _) = send_text(&pool, "e2e-lock", &id, "[slow]", false).await?;
     assert!(!queued, "空闲时 [slow] 不应排队");
-    wait_turn_started(&mut events, &id, "[slow]", EVENT_TIMEOUT).await?;
-    wait_for_event(&mut events, EVENT_TIMEOUT, |env| {
-        env.session_id.as_deref() == Some(id.as_str())
-            && matches!(env.event, mesh_protocol::Event::TextDelta { .. })
-    })
-    .await?;
+    let slow_deadline = Instant::now() + EVENT_TIMEOUT;
+    let (mut saw_start, mut saw_user, mut saw_delta) = (false, false, false);
+    while !saw_start || !saw_user || !saw_delta {
+        let env = next_relevant(&mut events, slow_deadline, &id).await?;
+        if matches!(env.event, Event::TurnStarted { .. }) {
+            saw_start = true;
+        }
+        if is_user(&env, &id, "[slow]") {
+            saw_user = true;
+        }
+        if matches!(&env.event, Event::TextDelta { text } if text.contains("[slow]")) {
+            saw_delta = true;
+        }
+    }
     let before = mesh_server::storage::SqliteStore::open_readonly(data.path())
         .await
         .map_err(|err| err.to_string())?
@@ -532,7 +540,7 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
 
     // 第二次重启：逾期不重放，已取消未来定时器不复活。
     let mut running2 = Running::restart(data.path(), token).await?;
-    let (pool2, _) = running2.connect("e2e-bg-r2").await?;
+    let (pool2, mut events2) = running2.connect("e2e-bg-r2").await?;
     let tasks2 = bg_list(&pool2, "e2e-bg-r2", &s_active).await?;
     assert_eq!(
         tasks2
@@ -541,6 +549,12 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
             .map(|t| t.status),
         Some(BgTaskStatus::Stopped)
     );
+    // 发送一次轻量探针回合作为确定性同步屏障：等服务端完成探针 TurnFinished，
+    // 确保任何已入队或异步排空的重启补发消息均已落盘，再断言逾期补发次数仍严格为 1。
+    send_text(&pool2, "e2e-bg-r2", &s_active, "bg-r2-sync-probe", false).await?;
+    let probe_turn =
+        collect_own_turn(&mut events2, &s_active, "bg-r2-sync-probe", EVENT_TIMEOUT).await?;
+    ensure_finished_ok(&probe_turn, &s_active)?;
     let active_events2 = session_events(&pool2, "e2e-bg-r2", &s_active).await?.1;
     assert_eq!(
         count_overdue(&active_events2),
