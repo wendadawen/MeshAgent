@@ -282,7 +282,7 @@ mod tests {
             assert!(
                 check_install_location_writable(None).is_err_and(|err| err.contains("暂不支持"))
             );
-            return Ok(());
+            Ok(())
         }
         #[cfg(target_os = "macos")]
         {

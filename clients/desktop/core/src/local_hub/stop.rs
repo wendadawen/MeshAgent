@@ -12,14 +12,11 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(unix)]
 pub(super) use matcher::FileId;
-#[cfg(all(test, unix))]
-use matcher::file_id_of_path;
 pub(super) use matcher::process_matches_server;
 #[cfg(test)]
-use matcher::{
-    equal_paths, parse_lsof_txt_entry, paths_match_canonical_inner, process_executable_candidates,
-    process_matches_target,
-};
+use matcher::{equal_paths, parse_lsof_txt_entry, paths_match_canonical_inner};
+#[cfg(all(test, target_os = "macos"))]
+use matcher::{file_id_of_path, process_executable_candidates, process_matches_target};
 use matcher::{match_embedded_executable, observe_pid_executable};
 
 use super::{EmbeddedStopPlan, LocalHub, StopEmbeddedError, VerifiedReused, lock_child, proc};

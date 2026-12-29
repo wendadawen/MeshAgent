@@ -84,7 +84,7 @@ pub(super) fn process_matches_target(
         .any(|cand| paths_match_canonical(&cand.path, expected_canon))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn file_id_of_path(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
