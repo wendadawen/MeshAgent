@@ -1,9 +1,9 @@
 // Markdown 流式增量分块与跨块风险探测：单源行状态机 O(L) 扫描围栏、块级公式、HTML 注释与 `<details>`/`<pre>`，支持已定稿前缀缓存复用。
 
+import { normalizeMarkdownBlock } from "./markdownLists";
 import {
   advanceBlockFence,
   inspectContainerLine,
-  normalizeMathDelimiters,
   openBlockFence,
   scanInlineCodeSpan,
   stripBlockquotePrefix,
@@ -547,7 +547,7 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
       if (keep) {
         buf.push(...pendingBlanks);
       } else {
-        const finalized = normalizeMathDelimiters(buf.join("\n"));
+        const finalized = normalizeMarkdownBlock(buf.join("\n"));
         if (hasNewline && volatileBlocks.length === 0 && pendingSplitEnd > 0) {
           newlyStable.push(finalized);
           newStableRelOffset = pendingSplitEnd;
@@ -572,7 +572,7 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
       : tailRaw
         ? endFence !== null && tailRaw.startsWith(cache.lastTailRaw) && volatileBlocks.length === 0
           ? cache.lastTailNormalized + tailRaw.slice(cache.lastTailRaw.length)
-          : normalizeMathDelimiters(tailRaw)
+          : normalizeMarkdownBlock(tailRaw)
         : "";
   const prefixBlocks =
     volatileBlocks.length > 0 ? [...mergedStable, ...volatileBlocks] : mergedStable;

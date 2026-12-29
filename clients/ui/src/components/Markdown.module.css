@@ -50,20 +50,26 @@
   margin-top: 0;
 }
 
-.md ul,
-.md ol {
+.md ul {
   padding-left: 1.35em;
 }
 
+.md ol {
+  padding-left: 1.65em;
+}
+
 @media (max-width: 959px) {
-  .md ul,
-  .md ol {
+  .md ul {
     padding-left: 1.15em;
+  }
+
+  .md ol {
+    padding-left: 1.45em;
   }
 
   .md li ul,
   .md li ol {
-    padding-left: 1.05em;
+    padding-left: 1.15em;
   }
 }
 

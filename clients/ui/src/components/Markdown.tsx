@@ -56,8 +56,9 @@ import {
   UNSAFE_HREF_RE,
   unwrapProtectedLocal,
 } from "./markdownSecurity";
+import { normalizeMarkdownBlock } from "./markdownLists";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
-import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
+import { remarkSafeMath } from "./remarkSafeMath";
 import { SYNTAX_LANGUAGES } from "./syntax";
 import { rehypeEnhanceSyntax } from "./syntaxEnhance";
 import { SYNTAX_ALIASES } from "./syntaxVocab";
@@ -431,7 +432,7 @@ export const Markdown = memo(function Markdown(props: {
     stickyBlocksRef.current = null;
     return {
       blocks: null,
-      fullSource: normalizeMathDelimiters(props.text),
+      fullSource: normalizeMarkdownBlock(props.text),
       allowCache: !streaming,
     };
   }, [streaming, props.text]);
@@ -446,7 +447,7 @@ export const Markdown = memo(function Markdown(props: {
       renderSlide: (slide: string) => (
         <MarkdownCtx.Provider value={slideRuntime}>
           <MarkdownBlock
-            source={normalizeMathDelimiters(slide)}
+            source={normalizeMarkdownBlock(slide)}
             light={streaming}
             allowCache={!streaming}
             idPrefix={`${idPrefix}-s`}
