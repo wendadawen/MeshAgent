@@ -459,7 +459,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'crates/build_version.rs', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
           restore-keys: |
             rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-android-v1-
@@ -515,10 +515,21 @@ jobs:
           org.gradle.workers.max=4
           EOF
 
-          # 并发拉取 Android Rust target、安装移动端/前端依赖（跳过 desktop/electron）、增量补丁原生工程与按需构建前端
+          # 并发拉取 Android Rust target、安装移动端/前端依赖（跳过 desktop/electron）与按需构建前端；
+          # 须等 rustup 完成工具链与 target 安装后再跑 android:init，避免 cargo/rustc 并发触发 rustup 写冲突。
           rustup target add aarch64-linux-android & p_rustup=$!
           npm --prefix clients ci --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund & p_npm=$!
           s=0; wait "$p_npm" || s=1; [ "$s" -eq 0 ] || { wait "$p_rustup" || true; exit "$s"; }
+
+          (
+            if [ ! -f "clients/ui/dist/index.html" ]; then
+              npm --prefix clients/ui run bundle
+            else
+              echo "命中 ui-dist 缓存，跳过前端重新打包"
+            fi
+          ) & p2=$!
+
+          wait "$p_rustup" || { wait "$p2" || true; exit 1; }
 
           GEN_DIR="clients/mobile/src-tauri/gen/android"
           CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml clients/mobile/scripts/patch-android-manifest.mjs clients/mobile/android-src Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
@@ -531,14 +542,7 @@ jobs:
             fi
             node clients/mobile/scripts/patch-android-manifest.mjs
           ) & p1=$!
-          (
-            if [ ! -f "clients/ui/dist/index.html" ]; then
-              npm --prefix clients/ui run bundle
-            else
-              echo "命中 ui-dist 缓存，跳过前端重新打包"
-            fi
-          ) & p2=$!
-          s=0; wait "$p_rustup" || s=1; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
+          s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
 
           for attempt in 1 2; do
             if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}" -- --locked; then
