@@ -7,7 +7,18 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { resolveSigningIdentity, signMacApp } from "./sign-mac.mjs";
+import {
+  copyRuntimeNodeModules,
+  isInsideDir,
+  resolvePackageDir,
+} from "./pack-mac-deps.mjs";
+import {
+  isEntrypointModule,
+  resolveSigningIdentity,
+  signMacApp,
+} from "./sign-mac.mjs";
+
+export { copyRuntimeNodeModules };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(__dirname, "..");
@@ -25,7 +36,12 @@ function runAsync(cmd, args, opts = {}) {
     child.on("error", reject);
     child.on("exit", (code, signal) => {
       if (code === 0) resolve();
-      else reject(new Error(`${cmd} ${args.join(" ")} 失败（code=${code}, signal=${signal}）`));
+      else
+        reject(
+          new Error(
+            `${cmd} ${args.join(" ")} 失败（code=${code}, signal=${signal}）`,
+          ),
+        );
     });
   });
 }
@@ -64,11 +80,21 @@ export function findCachedElectronZip(cacheRoot, version, arch) {
  * 复用已解压的 Electron 运行时目录，避免 electron-builder 每次发版重复解压 120MB zip。
  * 优先级：node_modules/electron/dist -> target/electron-dist-cache/<ver>-<arch> -> 从本机缓存 zip 首次解压。
  */
-export function resolveElectronDist(electronDir, version, arch, targetDir, cacheRoot) {
+export function resolveElectronDist(
+  electronDir,
+  version,
+  arch,
+  targetDir,
+  cacheRoot,
+) {
   const pkgDist = path.join(electronDir, "dist");
   if (fs.existsSync(path.join(pkgDist, "Electron.app"))) return pkgDist;
 
-  const unpacked = path.join(targetDir, "electron-dist-cache", `${version}-${arch}`);
+  const unpacked = path.join(
+    targetDir,
+    "electron-dist-cache",
+    `${version}-${arch}`,
+  );
   if (fs.existsSync(path.join(unpacked, "Electron.app"))) return unpacked;
 
   const effectiveCache =
@@ -97,16 +123,113 @@ export function resolveElectronDist(electronDir, version, arch, targetDir, cache
   }
 }
 
+/**
+ * 仅在根 Cargo.toml 的 [workspace.metadata.meshagent] 节（或根层点号键）内解析版本号，
+ * 绝不跨过下一个 [table] 误抓其他节（如 [workspace.package] 的 0.1.0）。
+ */
+export function readWorkspaceVersionFromToml(toml) {
+  let inRoot = true;
+  let inSection = false;
+  for (const rawLine of String(toml ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const sectionMatch = line.match(/^\[([^\]]+)\](?:\s*#.*)?$/);
+    if (sectionMatch) {
+      inRoot = false;
+      inSection = sectionMatch[1].trim() === "workspace.metadata.meshagent";
+      continue;
+    }
+    const kv = inSection
+      ? line.match(/^version\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s*#.*)?$/)
+      : inRoot
+        ? line.match(
+            /^workspace\.metadata\.meshagent\.version\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s*#.*)?$/,
+          )
+        : null;
+    const value = kv?.[1] ?? kv?.[2];
+    if (value) return value;
+  }
+  return null;
+}
+
+// 零回溯逐行提取 SPDX-License-Identifier，块注释仅接受严格配对的单行 /* ... */。
+function extractSpdxIdentifier(text) {
+  for (const line of text.split(/\r?\n/)) {
+    const s = line.trim();
+    let body = s;
+    if (s.startsWith("/*")) {
+      if (!s.endsWith("*/") || s.length < 4) continue;
+      body = s.slice(2, -2).trim();
+      if (body.includes("*/")) continue;
+    } else if (s.startsWith("//")) {
+      body = s.slice(2).trim();
+      if (body.includes("*/")) continue;
+    } else if (s.startsWith("#") || s.startsWith("*")) {
+      body = s.slice(1).trim();
+      if (body.includes("*/")) continue;
+    } else if (body.includes("*/")) {
+      continue;
+    }
+    const prefix = "SPDX-License-Identifier:";
+    if (!body.startsWith(prefix)) continue;
+    const value = body.slice(prefix.length).trim();
+    if (value) return value;
+  }
+  return null;
+}
+
+export function buildStagePackageJson(
+  desktopPkg,
+  version,
+  desktopDir = DESKTOP_DIR,
+) {
+  const raw =
+    typeof desktopPkg?.license === "string" ? desktopPkg.license.trim() : "";
+  if (!raw) throw new Error("clients/desktop/package.json 缺少 license 字段");
+  let license = raw;
+  if (/^SEE LICENSE IN\b/i.test(raw)) {
+    const relTarget = raw.slice("SEE LICENSE IN".length).trim();
+    if (!relTarget) {
+      throw new Error("许可证文件路径不能为空");
+    }
+    const repoRootReal = fs.realpathSync(path.resolve(desktopDir, "..", ".."));
+    const realTarget = fs.realpathSync(path.resolve(desktopDir, relTarget));
+    if (
+      !isInsideDir(realTarget, repoRootReal) ||
+      !fs.statSync(realTarget).isFile()
+    ) {
+      throw new Error(`许可证文件路径越界或非普通文件: ${relTarget}`);
+    }
+    const text = fs.readFileSync(realTarget, "utf8");
+    const spdx = extractSpdxIdentifier(text);
+    if (!spdx)
+      throw new Error(`许可证文件缺少 SPDX-License-Identifier: ${relTarget}`);
+    license = spdx;
+  }
+  return {
+    name: "meshagent",
+    productName: "MeshAgent",
+    version,
+    author: "MeshAgent",
+    description: "MeshAgent Desktop",
+    license,
+    type: "module",
+    main: "dist-electron/main.js",
+    dependencies: desktopPkg.dependencies ?? {},
+  };
+}
+
 function readVersion() {
   if (process.env.VERSION && process.env.VERSION.trim()) {
     return process.env.VERSION.trim();
   }
   const toml = fs.readFileSync(path.join(ROOT_DIR, "Cargo.toml"), "utf8");
-  const match = toml.match(
-    /\[workspace\.metadata\.meshagent\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m,
-  );
-  if (!match?.[1]) throw new Error("无法从根 Cargo.toml 读取版本号");
-  return match[1];
+  const version = readWorkspaceVersionFromToml(toml);
+  if (!version)
+    throw new Error(
+      "无法从根 Cargo.toml [workspace.metadata.meshagent] 读取版本号",
+    );
+  return version;
 }
 
 function resolveElectronBuilderBin() {
@@ -149,39 +272,50 @@ async function main() {
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.rmSync(ebOutDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(stageDir, "bin"), { recursive: true });
-  fs.cpSync(path.join(DESKTOP_DIR, "dist-electron"), path.join(stageDir, "dist-electron"), {
+  fs.cpSync(
+    path.join(DESKTOP_DIR, "dist-electron"),
+    path.join(stageDir, "dist-electron"),
+    {
+      recursive: true,
+    },
+  );
+  fs.cpSync(uiDist, path.join(stageDir, "ui-dist"), { recursive: true });
+  fs.cpSync(path.join(DESKTOP_DIR, "icons"), path.join(stageDir, "icons"), {
     recursive: true,
   });
-  fs.cpSync(uiDist, path.join(stageDir, "ui-dist"), { recursive: true });
-  fs.cpSync(path.join(DESKTOP_DIR, "icons"), path.join(stageDir, "icons"), { recursive: true });
   fs.copyFileSync(serverBin, path.join(stageDir, "bin", "mesh-server"));
   fs.copyFileSync(coreBin, path.join(stageDir, "bin", "mesh-desktop-core"));
   fs.chmodSync(path.join(stageDir, "bin", "mesh-server"), 0o755);
   fs.chmodSync(path.join(stageDir, "bin", "mesh-desktop-core"), 0o755);
 
-  const desktopPkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_DIR, "package.json"), "utf8"));
+  const desktopPkg = JSON.parse(
+    fs.readFileSync(path.join(DESKTOP_DIR, "package.json"), "utf8"),
+  );
   const electronDir = resolvePackageDir("electron", DESKTOP_DIR);
   if (!electronDir) {
     throw new Error("未找到已安装的 electron 包，请先运行 make install");
   }
-  const electronPkg = JSON.parse(fs.readFileSync(path.join(electronDir, "package.json"), "utf8"));
+  const electronPkg = JSON.parse(
+    fs.readFileSync(path.join(electronDir, "package.json"), "utf8"),
+  );
   const macArch = process.arch === "arm64" ? "arm64" : "x64";
-  const electronDist = resolveElectronDist(electronDir, electronPkg.version, macArch, targetDir);
-  const stagePkg = {
-    name: "meshagent",
-    productName: "MeshAgent",
-    version,
-    author: "MeshAgent",
-    description: "MeshAgent Desktop",
-    license: "MIT",
-    type: "module",
-    main: "dist-electron/main.js",
-    dependencies: desktopPkg.dependencies ?? {},
-  };
-  fs.writeFileSync(path.join(stageDir, "package.json"), JSON.stringify(stagePkg, null, 2) + "\n");
+  const electronDist = resolveElectronDist(
+    electronDir,
+    electronPkg.version,
+    macArch,
+    targetDir,
+  );
+  const stagePkg = buildStagePackageJson(desktopPkg, version, DESKTOP_DIR);
+  fs.writeFileSync(
+    path.join(stageDir, "package.json"),
+    JSON.stringify(stagePkg, null, 2) + "\n",
+  );
 
   // 仅复制声明的运行时依赖树到 stageDir/node_modules，彻底兼容 npm workspaces 变量提升且不打入开发依赖。
-  copyRuntimeNodeModules(Object.keys(stagePkg.dependencies), path.join(stageDir, "node_modules"));
+  copyRuntimeNodeModules(
+    Object.keys(stagePkg.dependencies),
+    path.join(stageDir, "node_modules"),
+  );
 
   const ebConfig = {
     appId: "dev.meshagent.desktop",
@@ -194,7 +328,12 @@ async function main() {
       app: stageDir,
       output: ebOutDir,
     },
-    files: ["dist-electron/**/*", "ui-dist/**/*", "node_modules/**/*", "package.json"],
+    files: [
+      "dist-electron/**/*",
+      "ui-dist/**/*",
+      "node_modules/**/*",
+      "package.json",
+    ],
     extraResources: [{ from: path.join(stageDir, "bin"), to: "bin" }],
     mac: {
       category: "public.app-category.developer-tools",
@@ -234,7 +373,10 @@ async function main() {
     fs.mkdirSync(dmgBundleDir, { recursive: true });
     const archLabel = macArch === "arm64" ? "aarch64" : "x64";
     const safeVer = version.replaceAll("+", ".");
-    const dmgPath = path.join(dmgBundleDir, `MeshAgent_${safeVer}_${archLabel}.dmg`);
+    const dmgPath = path.join(
+      dmgBundleDir,
+      `MeshAgent_${safeVer}_${archLabel}.dmg`,
+    );
     const dmgStage = path.join(stageDir, "dmg-root");
     fs.rmSync(dmgStage, { recursive: true, force: true });
     fs.mkdirSync(dmgStage, { recursive: true });
@@ -249,23 +391,34 @@ async function main() {
       tarball,
       "MeshAgent.app",
     ]).then(() => {
-      if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
-        return runAsync(
-          "npm",
-          ["--prefix", path.join(CLIENTS_DIR, "mobile"), "run", "tauri", "--", "signer", "sign", tarball],
-          {
-            cwd: ROOT_DIR,
-            env: {
-              ...process.env,
-              TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "",
-            },
-          },
+      if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
+        console.log(
+          "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，跳过生成 .sig 签名",
         );
+        return undefined;
       }
-      console.log("提示：未设置 TAURI_SIGNING_PRIVATE_KEY，跳过生成 .sig 签名");
-      return undefined;
+      return runAsync(
+        "npm",
+        [
+          "--prefix",
+          path.join(CLIENTS_DIR, "mobile"),
+          "run",
+          "tauri",
+          "--",
+          "signer",
+          "sign",
+          tarball,
+        ],
+        {
+          cwd: ROOT_DIR,
+          env: {
+            ...process.env,
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+              process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "",
+          },
+        },
+      );
     });
-
     const dmgTask = runAsync("/usr/bin/hdiutil", [
       "create",
       "-volname",
@@ -299,53 +452,7 @@ function findBuiltApp(dir) {
   return null;
 }
 
-function resolvePackageDir(pkgName, searchFrom) {
-  let cur = searchFrom;
-  while (true) {
-    const candidate = path.join(cur, "node_modules", pkgName);
-    if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
-    const parent = path.dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
-}
-
-function copyRuntimeNodeModules(rootDeps, destNodeModules) {
-  fs.mkdirSync(destNodeModules, { recursive: true });
-  const visited = new Set();
-  const queue = rootDeps.map((name) => ({ name, from: DESKTOP_DIR }));
-
-  while (queue.length > 0) {
-    const item = queue.shift();
-    if (!item || visited.has(item.name)) continue;
-    const pkgDir = resolvePackageDir(item.name, item.from);
-    if (!pkgDir) continue;
-    visited.add(item.name);
-
-    const dest = path.join(destNodeModules, item.name);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.cpSync(pkgDir, dest, { recursive: true, dereference: true });
-
-    try {
-      const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
-      const deps = {
-        ...(pkgJson.dependencies ?? {}),
-        ...(pkgJson.optionalDependencies ?? {}),
-      };
-      for (const depName of Object.keys(deps)) {
-        if (!visited.has(depName)) {
-          queue.push({ name: depName, from: pkgDir });
-        }
-      }
-    } catch {
-      // ignore malformed package.json
-    }
-  }
-}
-
-const isEntry =
-  process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-if (isEntry) {
+if (isEntrypointModule(import.meta.url)) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

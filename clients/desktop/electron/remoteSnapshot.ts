@@ -16,8 +16,11 @@ const MAX_QUALITY = 85;
 const FALLBACK_QUALITY = 45;
 
 const MAX_FRAME_BYTES = 384 * 1024;
-const CDP_CAPTURE_TIMEOUT_MS = 3000;
-const CAPTURE_PAGE_TIMEOUT_MS = 3000;
+const MAX_SNAPSHOT_WS_PAYLOAD = 4 * 1024 * 1024;
+const TOTAL_SNAPSHOT_TIMEOUT_MS = 3500;
+const CDP_CAPTURE_TIMEOUT_MS = 2000;
+
+const inFlightSnapshots = new Map<string, Promise<RemoteSnapshotPayload>>();
 
 export interface RemoteSnapshotTab {
   id: string;
@@ -60,10 +63,12 @@ function captureViaCdp(
   upstreamPort: number,
   targetId: string,
   quality: number,
+  timeoutMs: number,
 ): Promise<Buffer | null> {
+  if (timeoutMs <= 0) return Promise.resolve(null);
   return new Promise<Buffer | null>((resolve) => {
     const wsUrl = `ws://127.0.0.1:${upstreamPort}/devtools/page/${encodeURIComponent(targetId)}`;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(wsUrl, { maxPayload: MAX_SNAPSHOT_WS_PAYLOAD });
     let settled = false;
 
     const finish = (buf: Buffer | null) => {
@@ -71,14 +76,14 @@ function captureViaCdp(
       settled = true;
       clearTimeout(timer);
       try {
-        ws.close();
+        ws.terminate();
       } catch {
         // 忽略关闭异常
       }
       resolve(buf);
     };
 
-    const timer = setTimeout(() => finish(null), CDP_CAPTURE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(null), timeoutMs);
 
     ws.once("open", () => {
       try {
@@ -98,7 +103,11 @@ function captureViaCdp(
       }
     });
 
-    ws.on("message", (data) => {
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) {
+        finish(null);
+        return;
+      }
       try {
         const parsed: unknown = JSON.parse(rawDataToUtf8(data));
         if (!isRecord(parsed) || parsed.id !== 1) return;
@@ -118,16 +127,25 @@ function captureViaCdp(
   });
 }
 
-/** 兜底直接调用 Electron WebContents.capturePage()（带超时保护，不触碰焦点）。 */
-async function captureViaWebContents(tab: RemoteSessionTab): Promise<NativeImage | null> {
-  if (tab.webContents.isDestroyed()) return null;
+/** 兜底直接调用 Electron WebContents.capturePage()（带剩余预算超时与 render-process-gone 监听）。 */
+async function captureViaWebContents(
+  tab: RemoteSessionTab,
+  timeoutMs: number,
+): Promise<NativeImage | null> {
+  const wc = tab.webContents;
+  if (timeoutMs <= 0 || wc.isDestroyed() || wc.isCrashed()) return null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const onGone = () => finishAbort();
+  let finishAbort: () => void = () => undefined;
+  const abortPromise = new Promise<null>((resolve) => {
+    finishAbort = () => resolve(null);
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    wc.once("render-process-gone", onGone);
+  });
   try {
     const image = await Promise.race<NativeImage | null>([
-      tab.webContents.capturePage(),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), CAPTURE_PAGE_TIMEOUT_MS);
-      }),
+      wc.capturePage().catch(() => null),
+      abortPromise,
     ]);
     if (!image || image.isEmpty()) return null;
     return image;
@@ -135,6 +153,9 @@ async function captureViaWebContents(tab: RemoteSessionTab): Promise<NativeImage
     return null;
   } finally {
     if (timer !== null) clearTimeout(timer);
+    if (!wc.isDestroyed()) {
+      wc.removeListener("render-process-gone", onGone);
+    }
   }
 }
 
@@ -242,31 +263,49 @@ export async function captureSessionSnapshot(
     sessionTabs.find((t) => t.active) ??
     sessionTabs[0];
 
-  let frame: EncodedFrame | null = null;
-  if (target.targetId) {
-    const cdpBuf = await captureViaCdp(upstreamPort, target.targetId, clampedQuality);
-    if (cdpBuf) {
-      frame = processCdpBuffer(cdpBuf, clampedMaxWidth, clampedQuality);
+  const flightKey = `${ownerId}\0${target.id}\0${clampedMaxWidth}\0${clampedQuality}`;
+  const existing = inFlightSnapshots.get(flightKey);
+  if (existing) return existing;
+
+  const task = (async (): Promise<RemoteSnapshotPayload> => {
+    const deadline = Date.now() + TOTAL_SNAPSHOT_TIMEOUT_MS;
+    let frame: EncodedFrame | null = null;
+    if (target.targetId) {
+      const cdpBudget = Math.min(CDP_CAPTURE_TIMEOUT_MS, deadline - Date.now());
+      const cdpBuf = await captureViaCdp(upstreamPort, target.targetId, clampedQuality, cdpBudget);
+      if (cdpBuf) {
+        frame = processCdpBuffer(cdpBuf, clampedMaxWidth, clampedQuality);
+      }
+    }
+
+    if (!frame) {
+      const fallbackBudget = deadline - Date.now();
+      const fallbackImg = await captureViaWebContents(target, fallbackBudget);
+      if (fallbackImg) {
+        frame = encodeBoundedJpeg(fallbackImg, clampedMaxWidth, clampedQuality);
+      }
+    }
+
+    return {
+      available: true,
+      tabs,
+      active_tab_id: target.id,
+      title: target.title,
+      url: target.url,
+      mime_type: "image/jpeg",
+      image_base64: frame?.base64 ?? "",
+      width: frame?.width ?? 0,
+      height: frame?.height ?? 0,
+      captured_at: Date.now(),
+    };
+  })();
+
+  inFlightSnapshots.set(flightKey, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightSnapshots.get(flightKey) === task) {
+      inFlightSnapshots.delete(flightKey);
     }
   }
-
-  if (!frame) {
-    const fallbackImg = await captureViaWebContents(target);
-    if (fallbackImg) {
-      frame = encodeBoundedJpeg(fallbackImg, clampedMaxWidth, clampedQuality);
-    }
-  }
-
-  return {
-    available: true,
-    tabs,
-    active_tab_id: target.id,
-    title: target.title,
-    url: target.url,
-    mime_type: "image/jpeg",
-    image_base64: frame?.base64 ?? "",
-    width: frame?.width ?? 0,
-    height: frame?.height ?? 0,
-    captured_at: Date.now(),
-  };
 }

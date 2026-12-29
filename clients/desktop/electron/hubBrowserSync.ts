@@ -1,7 +1,11 @@
-// 自动将 Electron 内置浏览器的回环 CDP 代理端口与 Bearer 令牌注册到已连接的同机 Hub。
+// 自动将 Electron 内置浏览器的回环 CDP 代理端口与 Bearer 令牌注册到已连接的同机 Hub，
+// 并实时刷新 Hub 监听端口到内置浏览器 SSRF 黑名单。
 
+import type { BlockedPortRegistry } from "./browserSecurity.js";
 import type { DesktopCoreClient } from "./coreClient.js";
 import type { HostEvent } from "./types.js";
+
+const UNREGISTER_TIMEOUT_MS = 1000;
 
 interface HubEntryLike {
   hubId: string;
@@ -15,14 +19,21 @@ export class HubBrowserSync {
   private readonly core: DesktopCoreClient;
   private readonly port: number;
   private readonly token: string;
+  private readonly blockedPorts?: BlockedPortRegistry;
   private registeredHubId: string | null = null;
   private syncing = false;
   private rerun = false;
 
-  constructor(core: DesktopCoreClient, port: number, token: string) {
+  constructor(
+    core: DesktopCoreClient,
+    port: number,
+    token: string,
+    blockedPorts?: BlockedPortRegistry,
+  ) {
     this.core = core;
     this.port = port;
     this.token = token;
+    this.blockedPorts = blockedPorts;
   }
 
   handleCoreEvent(event: HostEvent): void {
@@ -40,6 +51,7 @@ export class HubBrowserSync {
   }
 
   scheduleSync(): void {
+    this.blockedPorts?.refreshHubPort();
     if (this.syncing) {
       this.rerun = true;
       return;
@@ -60,6 +72,7 @@ export class HubBrowserSync {
   }
 
   private async syncOnce(): Promise<void> {
+    this.blockedPorts?.refreshHubPort();
     const localNodeId = await this.core
       .invoke<string | null>("mesh_local_hub_node_id")
       .catch(() => null);
@@ -94,15 +107,29 @@ export class HubBrowserSync {
     const hubId = this.registeredHubId;
     this.registeredHubId = null;
     if (!hubId) return;
-    await this.core
-      .invoke("mesh_send_command", {
-        hubId,
-        command: {
-          type: "register_desktop_browser",
-          port: 0,
-          token: null,
-        },
-      })
-      .catch(() => undefined);
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        this.core
+          .invoke(
+            "mesh_send_command",
+            {
+              hubId,
+              command: {
+                type: "register_desktop_browser",
+                port: 0,
+                token: null,
+              },
+            },
+            UNREGISTER_TIMEOUT_MS,
+          )
+          .catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, UNREGISTER_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 }

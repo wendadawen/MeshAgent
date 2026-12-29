@@ -1,26 +1,34 @@
-// 本机回环 CDP 隔离代理（带 256-bit Bearer 鉴权）：
+// 本机回环 CDP 隔离代理（带 256-bit Bearer 鉴权与回环 Host 校验）：
 // - 彻底隐藏 Electron 主界面 BrowserWindow，仅暴露右侧面板托管的 WebContentsView；
-// - 拦截 Target.createTarget / Target.closeTarget / Target.activateTarget 直接驱动面板标签页；
-// - 阻断 Browser.close，避免 AI 断开时误退出桌面端。
+// - 拦截 Target.createTarget / closeTarget / activateTarget / createBrowserContext；
+// - 退出时立即 terminate() 所有活跃 socket，避免苦等 30s 优雅关闭。
 
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import type { BrowserTabManager } from "./browserManager.js";
+import { sanitizeNavigationUrl } from "./browserSecurity.js";
+import { bridgeBrowserWs, bridgePageWs } from "./cdpBridge.js";
 import {
-  type BrowserTabManager,
-  type CdpTargetInfoLike,
-  sanitizeNavigationUrl,
-} from "./browserManager.js";
-import {
-  bridgePageWs,
-  FOCUS_GUARD_CDP_METHODS,
+  isAllowedLoopbackHost,
   isRecord,
-  rawDataToUtf8,
+  isSafeCdpToken,
+  MAX_CDP_PAYLOAD_BYTES,
   readOwnerHeader,
   timingSafeBearerMatch,
 } from "./cdpHelpers.js";
-import { captureSessionSnapshot } from "./remoteSnapshot.js";
+
+const PROXY_CLOSE_TIMEOUT_MS = 800;
+
+export type SnapshotCapturer = (
+  tabManager: BrowserTabManager,
+  upstreamPort: number,
+  ownerId: string,
+  tabId?: string,
+  maxWidth?: number,
+  quality?: number,
+) => Promise<unknown>;
 
 interface CdpVersionJson {
   webSocketDebuggerUrl?: string;
@@ -37,22 +45,6 @@ interface CdpTargetListItem {
   [key: string]: unknown;
 }
 
-interface CdpMessage {
-  id?: number;
-  method?: string;
-  sessionId?: string;
-  params?: {
-    url?: string;
-    targetId?: string;
-    sessionId?: string;
-    targetInfo?: CdpTargetInfoLike;
-  };
-  result?: {
-    sessionId?: string;
-    targetInfos?: CdpTargetInfoLike[];
-  };
-}
-
 export interface CdpIsolationProxyHandle {
   port: number;
   token: string;
@@ -62,9 +54,11 @@ export interface CdpIsolationProxyHandle {
 export async function startCdpIsolationProxy(
   upstreamPort: number,
   tabManager: BrowserTabManager,
+  captureSnapshot: SnapshotCapturer,
 ): Promise<CdpIsolationProxyHandle> {
   const token = crypto.randomBytes(32).toString("hex");
   const instanceId = crypto.randomUUID();
+  const activeUpstreams = new Set<WebSocket>();
   let proxyPort = 0;
 
   const fetchUpstreamJson = async (pathname: string): Promise<unknown> => {
@@ -94,7 +88,10 @@ export async function startCdpIsolationProxy(
 
   const server = http.createServer(
     async (req: IncomingMessage, res: ServerResponse) => {
-      if (!timingSafeBearerMatch(req.headers.authorization, token)) {
+      if (
+        !isAllowedLoopbackHost(req.headers.host, proxyPort) ||
+        !timingSafeBearerMatch(req.headers.authorization, token)
+      ) {
         res.writeHead(401, { "Content-Type": "text/plain" });
         res.end("Unauthorized");
         return;
@@ -110,21 +107,21 @@ export async function startCdpIsolationProxy(
             return;
           }
           const owner = (urlObj.searchParams.get("owner") ?? "").trim();
-          if (!isSafeQueryToken(owner)) {
+          if (!isSafeCdpToken(owner)) {
             res.writeHead(400, { "Content-Type": "text/plain" });
             res.end("Invalid owner");
             return;
           }
           const rawTabId = urlObj.searchParams.get("tabId");
           const tabId = rawTabId !== null && rawTabId.length > 0 ? rawTabId.trim() : undefined;
-          if (tabId !== undefined && !isSafeQueryToken(tabId)) {
+          if (tabId !== undefined && !isSafeCdpToken(tabId)) {
             res.writeHead(400, { "Content-Type": "text/plain" });
             res.end("Invalid tabId");
             return;
           }
           const maxWidth = parseOptionalPositiveInt(urlObj.searchParams.get("maxWidth"));
           const quality = parseOptionalPositiveInt(urlObj.searchParams.get("quality"));
-          const snap = await captureSessionSnapshot(
+          const snap = await captureSnapshot(
             tabManager,
             upstreamPort,
             owner,
@@ -162,7 +159,7 @@ export async function startCdpIsolationProxy(
             : "about:blank";
           const ownerId = readOwnerHeader(req);
           const tab = await tabManager.createTab(
-            sanitizeNavigationUrl(rawTarget),
+            sanitizeNavigationUrl(rawTarget, tabManager.getBlockedPorts()),
             { activate: true, sessionId: ownerId, fromAutomation: true },
           );
           const list = await getAllowedTargets();
@@ -213,11 +210,15 @@ export async function startCdpIsolationProxy(
     },
   );
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_CDP_PAYLOAD_BYTES,
+  });
 
   server.on("upgrade", async (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     if (
       req.headers.origin ||
+      !isAllowedLoopbackHost(req.headers.host, proxyPort) ||
       !timingSafeBearerMatch(req.headers.authorization, token)
     ) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
@@ -244,7 +245,7 @@ export async function startCdpIsolationProxy(
         }
         const ownerId = readOwnerHeader(req);
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          bridgeBrowserWs(clientWs, wsUrl, tabManager, ownerId);
+          bridgeBrowserWs(clientWs, wsUrl, tabManager, ownerId, activeUpstreams);
         });
         return;
       }
@@ -258,7 +259,7 @@ export async function startCdpIsolationProxy(
         }
         const upstreamWsUrl = `ws://127.0.0.1:${upstreamPort}/devtools/page/${targetId}`;
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          bridgePageWs(clientWs, upstreamWsUrl, tabManager);
+          bridgePageWs(clientWs, upstreamWsUrl, tabManager, activeUpstreams);
         });
         return;
       }
@@ -289,288 +290,36 @@ export async function startCdpIsolationProxy(
     token,
     close: () =>
       new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, PROXY_CLOSE_TIMEOUT_MS);
+
         for (const client of wss.clients) {
           try {
-            client.close();
+            client.terminate();
           } catch {
             // 忽略清理异常
           }
         }
-        wss.close(() => server.close(() => resolve()));
+        for (const upstream of activeUpstreams) {
+          try {
+            upstream.terminate();
+          } catch {
+            // 忽略清理异常
+          }
+        }
+        activeUpstreams.clear();
+        server.closeAllConnections?.();
+        wss.close(() => {
+          server.close(() => finish());
+        });
       }),
   };
-}
-
-function bridgeBrowserWs(
-  clientWs: WebSocket,
-  upstreamWsUrl: string,
-  tabManager: BrowserTabManager,
-  ownerId: string | null,
-): void {
-  const upstreamWs = new WebSocket(upstreamWsUrl);
-  const queue: string[] = [];
-  const pendingFilterGetTargets = new Set<number>();
-  const allowedSessionIds = new Set<string>();
-  const attachedTargetIds = new Set<string>();
-  const attachedWaiters = new Map<string, () => void>();
-  const internalIds = new Set<number>();
-  let nextInternalId = 900_000_000;
-
-  const waitTargetAttached = (
-    targetId: string | null,
-    timeoutMs = 1500,
-  ): Promise<void> => {
-    if (!targetId || attachedTargetIds.has(targetId)) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        attachedWaiters.delete(targetId);
-        resolve();
-      }, timeoutMs);
-      attachedWaiters.set(targetId, () => {
-        clearTimeout(timer);
-        attachedWaiters.delete(targetId);
-        resolve();
-      });
-    });
-  };
-
-  const sendClient = (obj: unknown) => {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(JSON.stringify(obj));
-    }
-  };
-  const sendUpstream = (raw: string) => {
-    if (upstreamWs.readyState === WebSocket.OPEN) upstreamWs.send(raw);
-    else if (upstreamWs.readyState === WebSocket.CONNECTING) queue.push(raw);
-  };
-
-  upstreamWs.on("open", () => {
-    for (const raw of queue) upstreamWs.send(raw);
-    queue.length = 0;
-  });
-
-  clientWs.on("message", async (data) => {
-    const raw = rawDataToUtf8(data);
-    let msg: CdpMessage;
-    try {
-      msg = JSON.parse(raw) as CdpMessage;
-    } catch {
-      return;
-    }
-
-    if (msg.sessionId) {
-      if (!allowedSessionIds.has(msg.sessionId)) {
-        sendClient({
-          id: msg.id,
-          error: { code: -32000, message: "Forbidden sessionId" },
-        });
-        return;
-      }
-      // 拦截 flattened session 内的 Page.bringToFront，防止 Playwright 每次点击/输入/快照抢走主窗口打字光标。
-      if (msg.method === "Page.bringToFront") {
-        sendClient({ id: msg.id, sessionId: msg.sessionId, result: {} });
-        return;
-      }
-      if (msg.method && FOCUS_GUARD_CDP_METHODS.has(msg.method)) {
-        tabManager.guardMainFocus();
-      }
-      sendUpstream(raw);
-      return;
-    }
-
-    const method = msg.method;
-
-    if (method === "Browser.close") {
-      sendClient({ id: msg.id, result: {} });
-      return;
-    }
-
-    if (method === "Target.createTarget") {
-      try {
-        const targetUrl = sanitizeNavigationUrl(msg.params?.url);
-        const tab = await tabManager.createTab(targetUrl, {
-          activate: true,
-          sessionId: ownerId,
-          fromAutomation: true,
-        });
-        await waitTargetAttached(tab.targetId, 1500);
-        sendClient({ id: msg.id, result: { targetId: tab.targetId } });
-      } catch (err) {
-        sendClient({
-          id: msg.id,
-          error: {
-            code: -32000,
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
-      }
-      return;
-    }
-
-    if (method === "Target.closeTarget") {
-      const targetId = msg.params?.targetId;
-      if (!targetId || !tabManager.hasTargetId(targetId)) {
-        sendClient({
-          id: msg.id,
-          error: {
-            code: -32000,
-            message: "Forbidden: cannot close non-browser target",
-          },
-        });
-        return;
-      }
-      const ok = await tabManager.closeTabByTargetId(targetId);
-      sendClient({ id: msg.id, result: { success: ok } });
-      return;
-    }
-
-    if (method === "Target.activateTarget") {
-      const targetId = msg.params?.targetId;
-      if (!targetId || !tabManager.hasTargetId(targetId)) {
-        sendClient({
-          id: msg.id,
-          error: { code: -32000, message: "Forbidden: target not owned" },
-        });
-        return;
-      }
-      tabManager.activateByTargetId(targetId, true);
-      sendClient({ id: msg.id, result: {} });
-      return;
-    }
-
-    if (method === "Target.attachToTarget") {
-      const targetId = msg.params?.targetId;
-      if (!tabManager.isTargetAllowed(targetId)) {
-        sendClient({
-          id: msg.id,
-          error: { code: -32000, message: "Forbidden: target not owned" },
-        });
-        return;
-      }
-      sendUpstream(raw);
-      return;
-    }
-
-    if (method === "Target.getTargets" && typeof msg.id === "number") {
-      pendingFilterGetTargets.add(msg.id);
-      sendUpstream(raw);
-      return;
-    }
-
-    sendUpstream(raw);
-  });
-
-  upstreamWs.on("message", (data) => {
-    const raw = rawDataToUtf8(data);
-    let msg: CdpMessage;
-    try {
-      msg = JSON.parse(raw) as CdpMessage;
-    } catch {
-      return;
-    }
-
-    // 吞掉代理内部发出的 Target.detachFromTarget 回包，绝不转发给 Playwright。
-    if (typeof msg.id === "number" && internalIds.has(msg.id)) {
-      internalIds.delete(msg.id);
-      return;
-    }
-
-    if (typeof msg.id === "number" && pendingFilterGetTargets.has(msg.id)) {
-      pendingFilterGetTargets.delete(msg.id);
-      if (msg.result?.targetInfos) {
-        msg.result.targetInfos = msg.result.targetInfos.filter((info) =>
-          tabManager.isTargetInfoAllowed(info),
-        );
-      }
-      sendClient(msg);
-      return;
-    }
-
-    if (typeof msg.id === "number" && typeof msg.result?.sessionId === "string") {
-      allowedSessionIds.add(msg.result.sessionId);
-      sendClient(msg);
-      return;
-    }
-
-    if (msg.method === "Target.attachedToTarget") {
-      const info = msg.params?.targetInfo;
-      const sid = msg.params?.sessionId;
-      if (tabManager.isTargetInfoAllowed(info)) {
-        if (sid) allowedSessionIds.add(sid);
-        sendClient(msg);
-        if (info?.targetId) {
-          attachedTargetIds.add(info.targetId);
-          attachedWaiters.get(info.targetId)?.();
-        }
-      } else if (sid) {
-        const intId = nextInternalId++;
-        internalIds.add(intId);
-        sendUpstream(
-          JSON.stringify({
-            id: intId,
-            method: "Target.detachFromTarget",
-            params: { sessionId: sid },
-          }),
-        );
-      }
-      return;
-    }
-
-    if (msg.method === "Target.detachedFromTarget") {
-      const sid = msg.params?.sessionId;
-      if (!sid || !allowedSessionIds.has(sid)) return;
-      allowedSessionIds.delete(sid);
-      sendClient(msg);
-      return;
-    }
-
-    if (
-      msg.method === "Target.targetCreated" ||
-      msg.method === "Target.targetInfoChanged"
-    ) {
-      if (!tabManager.isTargetInfoAllowed(msg.params?.targetInfo)) return;
-      sendClient(msg);
-      return;
-    }
-
-    if (
-      msg.method === "Target.targetDestroyed" ||
-      msg.method === "Target.targetCrashed"
-    ) {
-      if (!tabManager.isTargetAllowed(msg.params?.targetId)) return;
-      sendClient(msg);
-      return;
-    }
-
-    if (msg.sessionId && !allowedSessionIds.has(msg.sessionId)) return;
-    sendClient(msg);
-  });
-
-  const closeBoth = () => {
-    try {
-      clientWs.close();
-    } catch {
-      // ignore
-    }
-    try {
-      upstreamWs.close();
-    } catch {
-      // ignore
-    }
-  };
-  clientWs.on("close", closeBoth);
-  clientWs.on("error", closeBoth);
-  upstreamWs.on("close", closeBoth);
-  upstreamWs.on("error", closeBoth);
-}
-
-function isSafeQueryToken(val: string): boolean {
-  if (!val || val.length > 128) return false;
-  for (let i = 0; i < val.length; i += 1) {
-    const c = val.charCodeAt(i);
-    if (c <= 0x20 || c >= 0x7f) return false;
-  }
-  return true;
 }
 
 function parseOptionalPositiveInt(raw: string | null): number | undefined {

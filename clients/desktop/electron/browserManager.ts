@@ -1,27 +1,29 @@
-// 右侧面板原生 Chromium 多标签管理器：基于 Electron WebContentsView + 独立持久化分区，
-// 实现 120Hz 原生渲染与原子级 browserContextId 隔离（彻底保护主界面窗口）。
+// 右侧面板原生 Chromium 多标签管理器：基于 Electron WebContentsView + 独立分区，
+// 实现 120Hz 原生渲染、原子级 browserContextId 隔离、独立内存上下文与完整安全防线。
 
+import { session, type BrowserWindow, WebContentsView } from "electron";
+import { BrowserTargetScope } from "./browserContexts.js";
 import {
-  clipboard,
-  Menu,
-  type BrowserWindow,
-  type MenuItemConstructorOptions,
-  WebContentsView,
-} from "electron";
+  BlockedPortRegistry,
+  BROWSER_PARTITION,
+  installBrowserPartitionSecurity,
+  sanitizeNavigationUrl,
+} from "./browserSecurity.js";
+import {
+  attachTabListeners,
+  destroyOrphanView,
+  resolveTargetInfoForWebContents,
+  type CdpTargetInfoLike,
+  type TabEventContext,
+} from "./browserTabEvents.js";
 import type {
   DesktopBrowserBounds,
   DesktopBrowserState,
   DesktopNavAction,
 } from "./types.js";
 
-const BROWSER_PARTITION = "persist:meshagent-browser";
-
-export interface CdpTargetInfoLike {
-  targetId?: string;
-  type?: string;
-  browserContextId?: string;
-  openerId?: string;
-}
+export type { CdpTargetInfoLike };
+export { resolveTargetInfoForWebContents, sanitizeNavigationUrl };
 
 export interface RemoteSessionTab {
   id: string;
@@ -32,16 +34,16 @@ export interface RemoteSessionTab {
   webContents: Electron.WebContents;
 }
 
-interface ManagedTab {
-  id: string;
-  sessionId: string | null;
-  targetId: string | null;
-  view: WebContentsView;
-  title: string;
-  url: string;
-  loading: boolean;
-  canGoBack: boolean;
-  canGoForward: boolean;
+interface ManagedTab extends TabEventContext {
+  attachedToWindow: boolean;
+}
+
+interface CreateTabOptions {
+  activate?: boolean;
+  sessionId?: string | null;
+  fromAutomation?: boolean;
+  browserContextId?: string | null;
+  partition?: string;
 }
 
 const SESSION_KEY_NONE = "";
@@ -52,107 +54,124 @@ const normalizeSessionId = (raw?: string | null): string | null => {
 const sessionMapKey = (sessionId: string | null): string =>
   sessionId ?? SESSION_KEY_NONE;
 
-interface TargetInfoCommandResult {
-  targetInfo?: CdpTargetInfoLike;
-}
-
-export async function resolveTargetInfoForWebContents(
-  wc: Electron.WebContents,
-): Promise<CdpTargetInfoLike | null> {
-  if (wc.isDestroyed()) return null;
-  const alreadyAttached = wc.debugger.isAttached();
-  if (!alreadyAttached) {
-    wc.debugger.attach("1.3");
-  }
-  try {
-    const res = (await wc.debugger.sendCommand(
-      "Target.getTargetInfo",
-    )) as TargetInfoCommandResult;
-    return res.targetInfo ?? null;
-  } finally {
-    if (!alreadyAttached && !wc.isDestroyed() && wc.debugger.isAttached()) {
-      wc.debugger.detach();
-    }
-  }
-}
-
-export function sanitizeNavigationUrl(raw: string | undefined): string {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed || trimmed === "about:blank") return "about:blank";
-  let candidate = trimmed;
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
-    const looksLocal =
-      /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(candidate);
-    candidate = `${looksLocal ? "http" : "https"}://${candidate}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.href;
-    }
-  } catch {
-    return "about:blank";
-  }
-  return "about:blank";
-}
-
 export class BrowserTabManager {
   private readonly win: BrowserWindow;
   private readonly onStateChanged: (state: DesktopBrowserState) => void;
+  private readonly blockedPorts: BlockedPortRegistry;
   private readonly tabs: ManagedTab[] = [];
   private currentSessionId: string | null = null;
   private readonly activeBySession = new Map<string, string>();
   private bounds: DesktopBrowserBounds = { x: 0, y: 0, width: 1, height: 1 };
   private visible = false;
   private seq = 1;
-  private mainTargetId: string | null = null;
-  private browserContextId: string | null = null;
   private preserveMainFocusUntil = 0;
-  private readonly ownedTargetIds = new Set<string>();
-  private readonly knownSubTargets = new Set<string>();
+  private readonly scope: BrowserTargetScope;
+  private readonly pendingCreations = new Set<Promise<void>>();
+  private closeAllEpoch = 0;
+  private readonly sessionCloseEpoch = new Map<string, number>();
 
   constructor(
     win: BrowserWindow,
     onStateChanged: (state: DesktopBrowserState) => void,
+    blockedPorts = new BlockedPortRegistry(),
   ) {
     this.win = win;
     this.onStateChanged = onStateChanged;
+    this.blockedPorts = blockedPorts;
+    this.scope = new BrowserTargetScope((partition) => {
+      installBrowserPartitionSecurity(session.fromPartition(partition), () =>
+        this.blockedPorts.ports(),
+      );
+    });
+    // 预先在默认浏览器分区上安装权限/下载/SSRF 安全防线。
+    installBrowserPartitionSecurity(
+      session.fromPartition(BROWSER_PARTITION),
+      () => this.blockedPorts.ports(),
+    );
   }
 
-  setMainTargetId(targetId: string | null): void {
-    this.mainTargetId = targetId;
+  setMainTargetInfo(info: CdpTargetInfoLike | null): void {
+    this.scope.setMainTargetInfo(info);
+  }
+
+  getMainBrowserContextId(): string | null {
+    return this.scope.getMainBrowserContextId();
+  }
+
+  getBlockedPorts(): ReadonlySet<number> {
+    return this.blockedPorts.ports();
   }
 
   getOwnedTargetIds(): ReadonlySet<string> {
-    return this.ownedTargetIds;
+    return this.scope.getOwnedTargetIds();
   }
 
   hasTargetId(targetId: string | undefined): boolean {
-    return Boolean(targetId && this.ownedTargetIds.has(targetId));
+    return this.scope.hasTargetId(targetId);
+  }
+
+  hasPendingTabCreation(): boolean {
+    return this.pendingCreations.size > 0;
+  }
+
+  async waitPendingTabCreations(): Promise<void> {
+    if (this.pendingCreations.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingCreations));
   }
 
   isTargetAllowed(targetId: string | undefined): boolean {
-    if (!targetId || targetId === this.mainTargetId) return false;
-    return this.ownedTargetIds.has(targetId) || this.knownSubTargets.has(targetId);
+    return this.scope.isTargetAllowed(targetId);
   }
 
   isTargetInfoAllowed(info: CdpTargetInfoLike | undefined): boolean {
-    if (!info?.targetId || info.targetId === this.mainTargetId) return false;
-    // 原子级零竞态隔离：只要属于专属浏览器分区 browserContextId，首帧事件即被放行。
-    if (this.browserContextId && info.browserContextId === this.browserContextId) {
-      if (info.type === "page") this.ownedTargetIds.add(info.targetId);
-      else this.knownSubTargets.add(info.targetId);
-      return true;
-    }
-    if (this.ownedTargetIds.has(info.targetId)) return true;
-    if (info.openerId && this.ownedTargetIds.has(info.openerId)) {
-      this.knownSubTargets.add(info.targetId);
-      return true;
-    }
-    return false;
+    return this.scope.isTargetInfoAllowed(info);
   }
 
-  /** AI 自动化操控网页前记录主窗口焦点状态，在短时间窗内阻止子 WebContentsView 抢走输入框光标。 */
+  revokeTarget(targetId: string): void {
+    this.scope.deleteTargetCascade(targetId);
+  }
+
+  createIsolatedContext(): string {
+    return this.scope.createIsolatedContext();
+  }
+
+  hasIsolatedContext(contextId: string): boolean {
+    return this.scope.hasIsolatedContext(contextId);
+  }
+
+  listIsolatedContextIds(): string[] {
+    return this.scope.listIsolatedContextIds();
+  }
+
+  async disposeIsolatedContext(contextId: string): Promise<boolean> {
+    const disposed = this.scope.takeContextForDispose(contextId);
+    if (!disposed) return false;
+    const { partition, revokedTargetIds } = disposed;
+    const ids = this.tabs
+      .filter(
+        (tab) =>
+          tab.requestedContextId === contextId ||
+          (tab.targetId !== null && revokedTargetIds.has(tab.targetId)),
+      )
+      .map((tab) => tab.id);
+    try {
+      for (const id of ids) {
+        try {
+          await this.closeTab(id);
+        } catch {
+          // 单个标签销毁异常不阻断其余标签与存储清理
+        }
+      }
+    } finally {
+      try {
+        await session.fromPartition(partition).clearStorageData();
+      } catch {
+        // 忽略清理异常
+      }
+    }
+    return true;
+  }
+
   guardMainFocus(durationMs = 450): void {
     if (this.win.isDestroyed()) return;
     if (this.win.webContents.isFocused()) {
@@ -173,6 +192,10 @@ export class BrowserTabManager {
     }
   }
 
+  private getSessionEpoch(sessionId: string | null): number {
+    return this.sessionCloseEpoch.get(sessionMapKey(sessionId)) ?? 0;
+  }
+
   private resolveActiveIdFor(sessionId: string | null): string | null {
     const key = sessionMapKey(sessionId);
     const saved = this.activeBySession.get(key);
@@ -182,13 +205,13 @@ export class BrowserTabManager {
     ) {
       return saved;
     }
-    const fallback = this.tabs.find((t) => t.sessionId === sessionId)?.id ?? null;
+    const fallback =
+      this.tabs.find((t) => t.sessionId === sessionId)?.id ?? null;
     if (fallback) this.activeBySession.set(key, fallback);
     else this.activeBySession.delete(key);
     return fallback;
   }
 
-  /** 仅供远端只读抓屏查询当前会话归属的标签页（绝不改动焦点、可见性或内部激活状态）。 */
   getSessionTabsForRemote(ownerId: string): RemoteSessionTab[] {
     const owner = normalizeSessionId(ownerId);
     if (!owner) return [];
@@ -214,7 +237,9 @@ export class BrowserTabManager {
   snapshot(): DesktopBrowserState {
     const activeBySession: Record<string, string> = {};
     for (const [k, v] of this.activeBySession) {
-      if (this.tabs.some((t) => t.id === v && sessionMapKey(t.sessionId) === k)) {
+      if (
+        this.tabs.some((t) => t.id === v && sessionMapKey(t.sessionId) === k)
+      ) {
         activeBySession[k] = v;
       }
     }
@@ -283,162 +308,151 @@ export class BrowserTabManager {
     if (changed) this.emitState();
   }
 
+  private cleanupView(
+    view: WebContentsView,
+    attached: boolean,
+    targetId: string | null,
+  ): void {
+    this.scope.deleteOwnedTarget(targetId);
+    destroyOrphanView(this.win, view, attached);
+  }
+
+  private bindTabEvents(tab: ManagedTab): void {
+    attachTabListeners(tab, {
+      getMainWindow: () => this.win,
+      getBlockedPorts: () => this.blockedPorts.ports(),
+      getCurrentSessionId: () => this.currentSessionId,
+      getSessionTabCount: (sid) =>
+        this.tabs.filter((t) => t.sessionId === sid).length,
+      restoreMainFocusIfGuarded: () => this.restoreMainFocusIfGuarded(),
+      onMetaChanged: () => this.emitState(),
+      onDestroyed: (tabId) => {
+        const idx = this.tabs.findIndex((item) => item.id === tabId);
+        if (idx < 0) return;
+        const [removed] = this.tabs.splice(idx, 1);
+        this.scope.deleteOwnedTarget(removed.targetId);
+        const key = sessionMapKey(removed.sessionId);
+        if (this.activeBySession.get(key) === tabId) {
+          this.activeBySession.delete(key);
+          this.resolveActiveIdFor(removed.sessionId);
+        }
+        this.applyLayout();
+        this.emitState();
+      },
+      onOpenPopup: (url, opts) => {
+        void this.createTab(url, opts).catch(() => undefined);
+      },
+    });
+  }
+
   async createTab(
     rawUrl?: string,
-    options: {
-      activate?: boolean;
-      sessionId?: string | null;
-      fromAutomation?: boolean;
-    } = {},
+    options: CreateTabOptions = {},
   ): Promise<{ id: string; targetId: string | null; url: string }> {
     const activate = options.activate ?? true;
     const ownerSessionId =
       options.sessionId !== undefined
         ? normalizeSessionId(options.sessionId)
         : this.currentSessionId;
+    const requestedContextId = options.browserContextId?.trim() || null;
+    if (
+      requestedContextId &&
+      requestedContextId === this.scope.getMainBrowserContextId()
+    ) {
+      throw new Error("禁止在主窗口 browserContextId 中创建浏览器标签");
+    }
+    if (
+      requestedContextId &&
+      !this.scope.hasIsolatedContext(requestedContextId)
+    ) {
+      throw new Error("未登记的隔离 browserContextId");
+    }
+    const partition =
+      options.partition ??
+      (requestedContextId
+        ? this.scope.ensureIsolatedPartition(requestedContextId)
+        : BROWSER_PARTITION);
+    installBrowserPartitionSecurity(session.fromPartition(partition), () =>
+      this.blockedPorts.ports(),
+    );
     if (options.fromAutomation) this.guardMainFocus(600);
-    const targetUrl = sanitizeNavigationUrl(rawUrl);
+    const targetUrl = sanitizeNavigationUrl(rawUrl, this.blockedPorts.ports());
     const id = `tab-${this.seq++}`;
+    const closeEpoch = this.closeAllEpoch;
+    const sessionEpoch = this.getSessionEpoch(ownerSessionId);
+
     const view = new WebContentsView({
       webPreferences: {
-        partition: BROWSER_PARTITION,
+        partition,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
       },
     });
-    if (!this.win.isDestroyed()) {
-      this.win.contentView.addChildView(view);
-      view.setVisible(false);
-    }
-
     const wc = view.webContents;
-    const targetInfo = await resolveTargetInfoForWebContents(wc);
-    const targetId = targetInfo?.targetId ?? null;
-    if (targetInfo?.browserContextId && !this.browserContextId) {
-      this.browserContextId = targetInfo.browserContextId;
-    }
-    if (targetId) this.ownedTargetIds.add(targetId);
+    let targetId: string | null = null;
+    let attachedToWindow = false;
+    let doneResolve: () => void = () => undefined;
+    const creationMarker = new Promise<void>((resolve) => {
+      doneResolve = resolve;
+    });
+    this.pendingCreations.add(creationMarker);
 
-    const tab: ManagedTab = {
-      id,
-      sessionId: ownerSessionId,
-      targetId,
-      view,
-      title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
-      url: targetUrl,
-      loading: false,
-      canGoBack: false,
-      canGoForward: false,
-    };
-    this.tabs.push(tab);
+    try {
+      // 关键修复：先解析 targetInfo 并校验取消/上下文释放状态，再登记归属与 addChildView，防竞态污染白名单或误拆首标签。
+      const targetInfo = await resolveTargetInfoForWebContents(wc);
+      targetId = targetInfo?.targetId ?? null;
+      if (
+        this.win.isDestroyed() ||
+        wc.isDestroyed() ||
+        closeEpoch !== this.closeAllEpoch ||
+        sessionEpoch !== this.getSessionEpoch(ownerSessionId)
+      ) {
+        throw new Error("标签页创建已取消");
+      }
+      if (
+        requestedContextId &&
+        !this.scope.hasIsolatedContext(requestedContextId)
+      ) {
+        throw new Error("隔离上下文已释放");
+      }
+      this.scope.registerCreatedTarget(targetInfo, requestedContextId);
 
-    const syncMeta = () => {
-      if (wc.isDestroyed()) return;
-      tab.url = wc.getURL() || tab.url;
-      tab.title = wc.getTitle() || tab.url || "新标签页";
-      tab.canGoBack = wc.navigationHistory.canGoBack();
-      tab.canGoForward = wc.navigationHistory.canGoForward();
+      this.win.contentView.addChildView(view);
+      attachedToWindow = true;
+      view.setVisible(false);
+
+      const tab: ManagedTab = {
+        id,
+        sessionId: ownerSessionId,
+        targetId,
+        partition,
+        requestedContextId,
+        view,
+        attachedToWindow,
+        title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
+        url: targetUrl,
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      };
+      this.tabs.push(tab);
+      this.bindTabEvents(tab);
+
+      const key = sessionMapKey(ownerSessionId);
+      if (activate || !this.activeBySession.has(key)) {
+        this.activeBySession.set(key, id);
+      }
+      this.applyLayout();
       this.emitState();
-    };
-
-    wc.on("focus", () => {
-      this.restoreMainFocusIfGuarded();
-    });
-    wc.on("did-start-loading", () => {
-      tab.loading = true;
-      syncMeta();
-    });
-    wc.on("did-stop-loading", () => {
-      tab.loading = false;
-      syncMeta();
-    });
-    wc.on("did-navigate", syncMeta);
-    wc.on("did-navigate-in-page", syncMeta);
-    wc.on("page-title-updated", syncMeta);
-    wc.on("destroyed", () => {
-      const idx = this.tabs.findIndex((item) => item.id === id);
-      if (idx >= 0) {
-        const [removed] = this.tabs.splice(idx, 1);
-        if (targetId) this.ownedTargetIds.delete(targetId);
-        const key = sessionMapKey(removed.sessionId);
-        if (this.activeBySession.get(key) === id) {
-          this.activeBySession.delete(key);
-          this.resolveActiveIdFor(removed.sessionId);
-        }
-        this.applyLayout();
-        this.emitState();
-      }
-    });
-
-    // 拦截 target=_blank / window.open，直接作为同会话面板内新标签打开。
-    wc.setWindowOpenHandler(({ url: nextUrl }) => {
-      const safe = sanitizeNavigationUrl(nextUrl);
-      if (safe !== "about:blank") {
-        void this.createTab(safe, {
-          activate: true,
-          sessionId: tab.sessionId,
-        });
-      }
-      return { action: "deny" };
-    });
-
-    // 阻止网页跳转到 file:// 等非法本地协议。
-    wc.on("will-navigate", (event, navUrl) => {
-      if (!/^https?:\/\//i.test(navUrl) && navUrl !== "about:blank") {
-        event.preventDefault();
-      }
-    });
-
-    // 原生系统右键菜单（前进/后退/刷新/复制粘贴/检查元素）。
-    wc.on("context-menu", (_event, params) => {
-      if (this.win.isDestroyed()) return;
-      const items: MenuItemConstructorOptions[] = [
-        {
-          label: "后退",
-          enabled: wc.navigationHistory.canGoBack(),
-          click: () => wc.navigationHistory.goBack(),
-        },
-        {
-          label: "前进",
-          enabled: wc.navigationHistory.canGoForward(),
-          click: () => wc.navigationHistory.goForward(),
-        },
-        { label: "重新加载", click: () => wc.reload() },
-        { type: "separator" },
-      ];
-      if (params.selectionText) {
-        items.push({
-          label: "复制",
-          click: () => clipboard.writeText(params.selectionText),
-        });
-      }
-      if (params.isEditable) {
-        items.push(
-          { role: "cut", label: "剪切" },
-          { role: "copy", label: "复制" },
-          { role: "paste", label: "粘贴" },
-          { role: "selectAll", label: "全选" },
-        );
-      }
-      items.push(
-        { type: "separator" },
-        {
-          label: "检查元素",
-          click: () => wc.inspectElement(params.x, params.y),
-        },
-      );
-      Menu.buildFromTemplate(items).popup({ window: this.win });
-    });
-
-    const key = sessionMapKey(ownerSessionId);
-    if (activate || !this.activeBySession.has(key)) {
-      this.activeBySession.set(key, id);
+    } catch (err) {
+      this.cleanupView(view, attachedToWindow, targetId);
+      throw err;
+    } finally {
+      this.pendingCreations.delete(creationMarker);
+      doneResolve();
     }
-    this.applyLayout();
-    this.emitState();
 
-    // 即使是 about:blank 也显式 loadURL 以触发渲染进程提交，确保 Playwright ctx.newPage() 不挂死。
     wc.loadURL(targetUrl).catch(() => undefined);
     this.restoreMainFocusIfGuarded();
     return { id, targetId, url: targetUrl };
@@ -458,7 +472,6 @@ export class BrowserTabManager {
     if (!tab) return false;
     if (fromAutomation) this.guardMainFocus(450);
     this.activeBySession.set(sessionMapKey(tab.sessionId), tab.id);
-    // 后台会话的 AI 切换其内部标签时仅更新该会话记录，绝不打断用户当前查看的其他会话网页。
     if (tab.sessionId === this.currentSessionId) {
       this.applyLayout();
     }
@@ -477,8 +490,11 @@ export class BrowserTabManager {
       : null;
   }
 
-  async navigateActive(rawUrl: string, sessionId?: string | null): Promise<void> {
-    const safeUrl = sanitizeNavigationUrl(rawUrl);
+  async navigateActive(
+    rawUrl: string,
+    sessionId?: string | null,
+  ): Promise<void> {
+    const safeUrl = sanitizeNavigationUrl(rawUrl, this.blockedPorts.ports());
     const active = this.activeTab(sessionId);
     if (!active) {
       await this.createTab(safeUrl, { activate: true, sessionId });
@@ -512,21 +528,7 @@ export class BrowserTabManager {
     const idx = this.tabs.findIndex((item) => item.id === id);
     if (idx < 0) return false;
     const [tab] = this.tabs.splice(idx, 1);
-    if (tab.targetId) this.ownedTargetIds.delete(tab.targetId);
-    if (!this.win.isDestroyed()) {
-      try {
-        this.win.contentView.removeChildView(tab.view);
-      } catch {
-        // 忽略窗口已销毁时的卸载异常
-      }
-    }
-    try {
-      if (!tab.view.webContents.isDestroyed()) {
-        tab.view.webContents.close({ waitForBeforeUnload: false });
-      }
-    } catch {
-      // 忽略已关闭视图异常
-    }
+    this.cleanupView(tab.view, tab.attachedToWindow, tab.targetId);
     const key = sessionMapKey(tab.sessionId);
     if (this.activeBySession.get(key) === id) {
       const sibling =
@@ -552,6 +554,15 @@ export class BrowserTabManager {
   async closeAllTabs(sessionId?: string | null): Promise<void> {
     const scoped =
       sessionId !== undefined ? normalizeSessionId(sessionId) : undefined;
+    if (scoped === undefined) {
+      this.closeAllEpoch += 1;
+    } else {
+      const key = sessionMapKey(scoped);
+      this.sessionCloseEpoch.set(
+        key,
+        (this.sessionCloseEpoch.get(key) ?? 0) + 1,
+      );
+    }
     const ids = this.tabs
       .filter((tab) => scoped === undefined || tab.sessionId === scoped)
       .map((tab) => tab.id);

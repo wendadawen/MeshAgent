@@ -2,12 +2,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { buildOpensslConfig } from "./setup-mac-cert.mjs";
+import {
+  buildOpensslConfig,
+  extractCertPemBySha1,
+  findExactIdentitySha1,
+  quoteSecurityArg,
+} from "./setup-mac-cert.mjs";
 import {
   buildCodesignArgs,
   collectSignTargets,
+  DEFAULT_ENTITLEMENTS_PATH,
   DEFAULT_LOCAL_CERT_NAME,
+  isEntrypointModule,
   isMachOFile,
   parseCodesignIdentities,
   selectSigningIdentity,
@@ -47,14 +55,21 @@ test("selectSigningIdentity 按显式覆盖 > Developer ID > 本机固定证书 
     explicit: true,
   });
 
-  // 2. 显式 Developer ID
+  // 2. 显式 Developer ID（名称与 40 位 SHA-1 指纹均需识别）
   assert.equal(
     selectSigningIdentity("Developer ID Application: Custom", []).mode,
     "developer_id",
   );
+  const explicitDevSha = selectSigningIdentity(SHA1_DEV.toLowerCase(), both);
+  assert.equal(explicitDevSha.identity, SHA1_DEV);
+  assert.equal(explicitDevSha.mode, "developer_id");
+  assert.equal(explicitDevSha.explicit, true);
 
-  // 3. 显式本地证书名
+  // 3. 显式本地证书名或本地证书 SHA-1 指纹
   assert.equal(selectSigningIdentity("Custom Local Cert", []).mode, "local_cert");
+  const explicitLocalSha = selectSigningIdentity(SHA1_LOCAL.toLowerCase(), both);
+  assert.equal(explicitLocalSha.identity, SHA1_LOCAL);
+  assert.equal(explicitLocalSha.mode, "local_cert");
 
   // 4. 自动选择优先 Developer ID（返回 SHA-1 避免重名歧义）
   const autoDev = selectSigningIdentity(undefined, both);
@@ -74,10 +89,36 @@ test("selectSigningIdentity 按显式覆盖 > Developer ID > 本机固定证书 
   assert.equal(fallback.explicit, false);
 });
 
-test("buildCodesignArgs 对不同签名模式生成正确的参数（自建证书禁用在线时间戳）", () => {
+test("buildCodesignArgs 对不同签名模式生成正确的参数（Developer ID 附带 entitlements）", () => {
+  assert.equal(fs.existsSync(DEFAULT_ENTITLEMENTS_PATH), true);
   assert.deepEqual(
     buildCodesignArgs("/tmp/App.app", { identity: SHA1_DEV, mode: "developer_id" }),
-    ["--force", "--options", "runtime", "--timestamp", "--sign", SHA1_DEV, "/tmp/App.app"],
+    [
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--entitlements",
+      DEFAULT_ENTITLEMENTS_PATH,
+      "--sign",
+      SHA1_DEV,
+      "/tmp/App.app",
+    ],
+  );
+  assert.deepEqual(
+    buildCodesignArgs("/tmp/App.app/Contents/Resources/bin/mesh-server", {
+      identity: SHA1_DEV,
+      mode: "developer_id",
+    }),
+    [
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      SHA1_DEV,
+      "/tmp/App.app/Contents/Resources/bin/mesh-server",
+    ],
   );
   assert.deepEqual(
     buildCodesignArgs("/tmp/App.app", { identity: SHA1_LOCAL, mode: "local_cert" }),
@@ -163,4 +204,50 @@ test("buildOpensslConfig 生成标准 codeSigning 扩展配置且拦截空名称
   assert.match(cfg, /extendedKeyUsage = critical, codeSigning/);
   assert.match(cfg, /keyUsage = critical, digitalSignature/);
   assert.throws(() => buildOpensslConfig("   "));
+});
+
+test("setup-mac-cert 按 SHA-1 精确匹配证书并安全转义 security -i 参数", () => {
+  const identityOut = [
+    `  1) ${SHA1_OTHER} "MeshAgent Local Signing Evil" (CSSMERR_TP_NOT_TRUSTED)`,
+    `  2) ${SHA1_LOCAL.toLowerCase()} "MeshAgent Local Signing" (CSSMERR_TP_NOT_TRUSTED)`,
+  ].join("\n");
+  assert.equal(findExactIdentitySha1(identityOut, "MeshAgent Local Signing"), SHA1_LOCAL);
+  assert.equal(findExactIdentitySha1(identityOut, "MeshAgent Local"), null);
+
+  const certDump = [
+    `SHA-1 hash: ${SHA1_OTHER}`,
+    "-----BEGIN CERTIFICATE-----",
+    "OTHER",
+    "-----END CERTIFICATE-----",
+    `SHA-1 hash: ${SHA1_LOCAL}`,
+    "-----BEGIN CERTIFICATE-----",
+    "EXACT",
+    "-----END CERTIFICATE-----",
+  ].join("\n");
+  assert.equal(
+    extractCertPemBySha1(certDump, SHA1_LOCAL),
+    "-----BEGIN CERTIFICATE-----\nEXACT\n-----END CERTIFICATE-----",
+  );
+  assert.equal(extractCertPemBySha1(certDump, SHA1_DEV), null);
+
+  assert.equal(quoteSecurityArg('/tmp/my "dir"\\a'), '"/tmp/my \\"dir\\"\\\\a"');
+  assert.throws(() => quoteSecurityArg("bad\ncmd"));
+});
+
+test("isEntrypointModule 兼容软链入口并在虚拟/不存在路径下安全返回 false", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-entry-test-"));
+  try {
+    const target = path.join(root, "real.mjs");
+    const link = path.join(root, "link.mjs");
+    fs.writeFileSync(target, "export {};\n");
+    fs.symlinkSync(target, link);
+    const metaUrl = pathToFileURL(target).href;
+
+    assert.equal(isEntrypointModule(metaUrl, target), true);
+    assert.equal(isEntrypointModule(metaUrl, link), true);
+    assert.equal(isEntrypointModule(metaUrl, path.join(root, "virtual-missing.mjs")), false);
+    assert.equal(isEntrypointModule(metaUrl, undefined), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

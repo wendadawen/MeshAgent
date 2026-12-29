@@ -9,10 +9,14 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_LOCAL_CERT_NAME = "MeshAgent Local Signing";
+export const DEFAULT_ENTITLEMENTS_PATH = path.join(__dirname, "entitlements.mac.plist");
 
 const IDENTITY_LINE_RE = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(?:\s+\(([^)]+)\))?\s*$/;
+const SHA1_RE = /^[0-9A-Fa-f]{40}$/;
 
 // Mach-O 32/64 位及 Universal Fat 魔数（含大小端）。
 const MACHO_MAGICS = new Set([
@@ -55,6 +59,25 @@ export function selectSigningIdentity(
     if (explicit === "-") {
       return { identity: "-", mode: "adhoc", label: "ad-hoc (-)", explicit: true };
     }
+    if (SHA1_RE.test(explicit)) {
+      const normalized = explicit.toUpperCase();
+      const matched = identities.find((item) => item.sha1.toUpperCase() === normalized);
+      if (matched) {
+        const mode = isDeveloperIdName(matched.name) ? "developer_id" : "local_cert";
+        return {
+          identity: normalized,
+          mode,
+          label: `${matched.name} (${normalized.slice(0, 8)})`,
+          explicit: true,
+        };
+      }
+      return {
+        identity: normalized,
+        mode: "local_cert",
+        label: normalized,
+        explicit: true,
+      };
+    }
     const mode = isDeveloperIdName(explicit) ? "developer_id" : "local_cert";
     return { identity: explicit, mode, label: explicit, explicit: true };
   }
@@ -83,6 +106,16 @@ export function selectSigningIdentity(
 }
 
 /** 查询当前 macOS 钥匙串中全部受信任的有效代码签名身份。 */
+export function isEntrypointModule(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    if (!fs.existsSync(argv1)) return false;
+    return fs.realpathSync(argv1) === fs.realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
 export function listValidCodesignIdentities() {
   try {
     const stdout = execFileSync("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], {
@@ -100,10 +133,23 @@ export function resolveSigningIdentity(
   localCertName = process.env.MESHAGENT_LOCAL_CERT_NAME?.trim() || DEFAULT_LOCAL_CERT_NAME,
 ) {
   const explicit = typeof envValue === "string" ? envValue.trim() : "";
-  if (explicit) {
+  if (explicit === "-") {
     return selectSigningIdentity(explicit, [], localCertName);
   }
-  return selectSigningIdentity(undefined, listValidCodesignIdentities(), localCertName);
+  const identities = listValidCodesignIdentities();
+  if (explicit) {
+    const selected = selectSigningIdentity(explicit, identities, localCertName);
+    if (
+      SHA1_RE.test(explicit) &&
+      !identities.some((item) => item.sha1.toUpperCase() === explicit.toUpperCase())
+    ) {
+      console.warn(
+        `警告：未在有效代码签名身份中找到指纹 ${explicit.toUpperCase()}，无法确认其是否为 Developer ID Application`,
+      );
+    }
+    return selected;
+  }
+  return selectSigningIdentity(undefined, identities, localCertName);
 }
 
 /** 通过前 4 字节魔数判断普通文件（跳过软链）是否为 Mach-O 可执行文件或动态库。 */
@@ -204,9 +250,26 @@ export function collectSignTargets(appPath) {
   return [...leafMachOs, ...nestedFrameworks, ...nestedApps, appPath];
 }
 
-export function buildCodesignArgs(targetPath, selection) {
+export function shouldAttachEntitlements(targetPath) {
+  return (
+    targetPath.endsWith(".app") ||
+    targetPath.endsWith(".xpc") ||
+    targetPath.endsWith(".framework")
+  );
+}
+
+export function buildCodesignArgs(
+  targetPath,
+  selection,
+  entitlementsPath = DEFAULT_ENTITLEMENTS_PATH,
+) {
   if (selection.mode === "developer_id") {
-    return ["--force", "--options", "runtime", "--timestamp", "--sign", selection.identity, targetPath];
+    const args = ["--force", "--options", "runtime", "--timestamp"];
+    if (entitlementsPath && shouldAttachEntitlements(targetPath)) {
+      args.push("--entitlements", entitlementsPath);
+    }
+    args.push("--sign", selection.identity, targetPath);
+    return args;
   }
   if (selection.mode === "local_cert") {
     return ["--force", "--timestamp=none", "--sign", selection.identity, targetPath];
@@ -217,7 +280,14 @@ export function buildCodesignArgs(targetPath, selection) {
 /**
  * 按 Apple 规范由内向外签名整个 .app，并执行 `--verify --deep --strict` 校验。
  */
-export function signMacApp(appPath, selection = resolveSigningIdentity()) {
+export function signMacApp(
+  appPath,
+  selection = resolveSigningIdentity(),
+  entitlementsPath = DEFAULT_ENTITLEMENTS_PATH,
+) {
+  if (selection.mode === "developer_id" && !fs.existsSync(entitlementsPath)) {
+    throw new Error(`Developer ID 签名缺少 entitlements 文件: ${entitlementsPath}`);
+  }
   const targets = collectSignTargets(appPath);
   console.log(`macOS 代码签名：${selection.label}（共 ${targets.length} 项）`);
   if (selection.mode === "adhoc" && !selection.explicit) {
@@ -226,7 +296,7 @@ export function signMacApp(appPath, selection = resolveSigningIdentity()) {
     );
   }
   for (const target of targets) {
-    execFileSync("/usr/bin/codesign", buildCodesignArgs(target, selection), {
+    execFileSync("/usr/bin/codesign", buildCodesignArgs(target, selection, entitlementsPath), {
       stdio: "inherit",
     });
   }

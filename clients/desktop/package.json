@@ -7,6 +7,7 @@
   "scripts": {
     "check": "tsc -p tsconfig.json --noEmit",
     "build:electron": "tsc -p tsconfig.json && cp electron/preload.cjs dist-electron/preload.cjs",
+    "test:electron": "npm run build:electron && node --test scripts/electron-security/*.test.mjs",
     "dev": "node scripts/dev.mjs",
     "pack:mac": "node scripts/pack-mac.mjs",
     "setup:cert": "node scripts/setup-mac-cert.mjs"

@@ -11,7 +11,11 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_LOCAL_CERT_NAME, listValidCodesignIdentities } from "./sign-mac.mjs";
+import {
+  DEFAULT_LOCAL_CERT_NAME,
+  isEntrypointModule,
+  listValidCodesignIdentities,
+} from "./sign-mac.mjs";
 
 const CERT_DAYS = 3650;
 
@@ -48,19 +52,59 @@ function defaultUserKeychainPath() {
   return match?.[1] || raw;
 }
 
+const IDENTITY_ANY_LINE_RE = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(?:\s+\([^)]+\))?\s*$/;
+
+/** 从 `security find-identity -p codesigning` 输出中按证书名称精确匹配并返回 40 位 SHA-1。 */
+export function findExactIdentitySha1(stdout, certName) {
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const match = line.match(IDENTITY_ANY_LINE_RE);
+    if (!match) continue;
+    if (match[2] === certName) return match[1].toUpperCase();
+  }
+  return null;
+}
+
+/** 从 `security find-certificate -a -Z -p` 输出中按 SHA-1 精确提取对应 PEM 证书块。 */
+export function extractCertPemBySha1(stdout, targetSha1) {
+  const expected = String(targetSha1 ?? "").trim().toUpperCase();
+  if (!/^[0-9A-F]{40}$/.test(expected)) return null;
+  const blocks = String(stdout ?? "").split(/(?=SHA-256 hash:|SHA-1 hash:)/);
+  let currentSha1 = null;
+  for (const block of blocks) {
+    const shaMatch = block.match(/SHA-1 hash:\s*([0-9A-Fa-f]{40})/);
+    if (shaMatch) {
+      currentSha1 = shaMatch[1].toUpperCase();
+    }
+    if (currentSha1 !== expected) continue;
+    const pemMatch = block.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+    if (pemMatch) return pemMatch[0].trim();
+  }
+  return null;
+}
+
+/** 为 `/usr/bin/security -i` 交互命令安全转义参数（禁止换行防命令注入）。 */
+export function quoteSecurityArg(value) {
+  const str = String(value);
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error("security 命令参数包含非法控制字符");
+  }
+  return `"${str.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
 function findExistingUntrustedCertPem(certName, keychain) {
   try {
     const allOut = execFileSync("/usr/bin/security", ["find-identity", "-p", "codesigning", keychain], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    if (!allOut.includes(`"${certName}"`)) return null;
-    const pem = execFileSync(
+    const exactSha1 = findExactIdentitySha1(allOut, certName);
+    if (!exactSha1) return null;
+    const certList = execFileSync(
       "/usr/bin/security",
-      ["find-certificate", "-c", certName, "-p", keychain],
+      ["find-certificate", "-a", "-Z", "-p", keychain],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    ).trim();
-    return pem.includes("BEGIN CERTIFICATE") ? pem : null;
+    );
+    return extractCertPemBySha1(certList, exactSha1);
   } catch {
     return null;
   }
@@ -147,22 +191,23 @@ function setupLocalMacCert() {
       );
 
       console.log(`正在导入证书至登录钥匙串：${keychain}`);
-      execFileSync(
+      // 经 security -i stdin 下发 import，避免临时 p12 密码出现在进程命令行参数（ps）中。
+      const importCmd = [
+        "import",
+        quoteSecurityArg(p12Path),
+        "-k",
+        quoteSecurityArg(keychain),
+        "-P",
+        quoteSecurityArg(p12Pass),
+        "-T",
+        "/usr/bin/codesign",
+        "-T",
         "/usr/bin/security",
-        [
-          "import",
-          p12Path,
-          "-k",
-          keychain,
-          "-P",
-          p12Pass,
-          "-T",
-          "/usr/bin/codesign",
-          "-T",
-          "/usr/bin/security",
-        ],
-        { stdio: "inherit" },
-      );
+      ].join(" ");
+      execFileSync("/usr/bin/security", ["-i"], {
+        input: `${importCmd}\n`,
+        stdio: ["pipe", "inherit", "inherit"],
+      });
     }
 
     console.log("正在为该证书授予「代码签名（codeSign）」信任，请在系统弹窗中确认…");
@@ -186,8 +231,6 @@ function setupLocalMacCert() {
   }
 }
 
-const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+if (isEntrypointModule(import.meta.url)) {
   setupLocalMacCert();
 }
