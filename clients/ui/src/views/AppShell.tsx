@@ -71,21 +71,24 @@ const FOCUSABLE_SELECTOR =
 
 function tryFocus(el: HTMLElement | null): boolean {
   if (!el || el.hasAttribute("disabled")) return false;
-  el.focus();
+  el.focus({ preventScroll: true });
   return document.activeElement === el;
 }
 
 function focusRegion(container: HTMLElement | null, preferredSelector?: string) {
   if (!container) return;
-  if (preferredSelector) {
-    for (const preferred of container.querySelectorAll<HTMLElement>(preferredSelector)) {
-      if (tryFocus(preferred)) return;
+  // 仅在真实键盘导航模式下将焦点落到区域内具体按钮；鼠标/触屏切页只将焦点安全移出 inert 子树至容器，避免左上角按钮无故被程序化聚焦。
+  if (document.documentElement.dataset.kbFocus === "1") {
+    if (preferredSelector) {
+      for (const preferred of container.querySelectorAll<HTMLElement>(preferredSelector)) {
+        if (tryFocus(preferred)) return;
+      }
+    }
+    for (const candidate of container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
+      if (tryFocus(candidate)) return;
     }
   }
-  for (const candidate of container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
-    if (tryFocus(candidate)) return;
-  }
-  container.focus();
+  container.focus({ preventScroll: true });
 }
 
 function StoreToasts() {

@@ -66,7 +66,7 @@
     background-color 0.16s var(--ease-spring);
 }
 
-.clear:focus-visible {
+:global([data-kb-focus="1"]) .clear:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   color: var(--color-text);

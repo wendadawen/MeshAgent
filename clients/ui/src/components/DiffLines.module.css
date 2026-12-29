@@ -308,7 +308,7 @@
   cursor: pointer;
 }
 
-.gapBtn:focus-visible {
+:global([data-kb-focus="1"]) .gapBtn:focus-visible {
   outline: 2px solid var(--color-accent-ring);
   outline-offset: -2px;
 }

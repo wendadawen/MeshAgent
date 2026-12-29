@@ -316,9 +316,9 @@
   }
 }
 
-.agentSeg:focus-visible,
-.dirRow:focus-visible,
-.quickChip:focus-visible {
+:global([data-kb-focus="1"]) .agentSeg:focus-visible,
+:global([data-kb-focus="1"]) .dirRow:focus-visible,
+:global([data-kb-focus="1"]) .quickChip:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }

@@ -113,7 +113,7 @@
 }
 
 .group:focus-within .groupAct,
-.groupAct:focus-visible {
+:global([data-kb-focus="1"]) .groupAct:focus-visible {
   opacity: 1;
 }
 

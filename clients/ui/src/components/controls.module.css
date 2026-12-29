@@ -20,7 +20,7 @@
   transform: scale(0.975);
 }
 
-.btn:focus-visible {
+:global([data-kb-focus="1"]) .btn:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
@@ -62,7 +62,7 @@
   box-shadow: var(--shadow-primary-pressed);
 }
 
-.primary:focus-visible {
+:global([data-kb-focus="1"]) .primary:focus-visible {
   box-shadow:
     inset 0 0 0 2px var(--color-on-primary),
     0 0 0 2px var(--color-accent-ring);
@@ -82,7 +82,7 @@
     var(--shadow-control);
 }
 
-.ghost:focus-visible {
+:global([data-kb-focus="1"]) .ghost:focus-visible {
   box-shadow:
     0 0 0 1px var(--color-line-strong),
     inset 0 0 0 2px var(--color-accent-ring);
@@ -128,7 +128,7 @@
   transform: scale(0.94);
 }
 
-.ib:focus-visible {
+:global([data-kb-focus="1"]) .ib:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   color: var(--color-text);
@@ -202,7 +202,7 @@
   transform: scaleX(1.12);
 }
 
-.sw:focus-visible {
+:global([data-kb-focus="1"]) .sw:focus-visible {
   outline: 2px solid transparent;
   outline-offset: 1px;
   box-shadow:
@@ -254,7 +254,7 @@
     box-shadow 0.16s var(--ease-spring);
 }
 
-.segBtn:focus-visible {
+:global([data-kb-focus="1"]) .segBtn:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);

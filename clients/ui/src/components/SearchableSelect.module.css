@@ -35,7 +35,7 @@
 }
 
 .triggerOpen,
-.trigger:focus-visible {
+:global([data-kb-focus="1"]) .trigger:focus-visible {
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
@@ -117,7 +117,7 @@
   transition: background 0.1s;
 }
 
-.opt:focus-visible {
+:global([data-kb-focus="1"]) .opt:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);

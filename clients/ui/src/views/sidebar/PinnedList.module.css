@@ -65,7 +65,7 @@
   cursor: grabbing;
 }
 
-.handle:focus-visible {
+:global([data-kb-focus="1"]) .handle:focus-visible {
   opacity: 1;
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);

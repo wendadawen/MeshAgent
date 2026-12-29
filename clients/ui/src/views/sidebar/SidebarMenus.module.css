@@ -189,7 +189,7 @@
   transform: scale(0.99);
 }
 
-.ibxOpt:focus-visible {
+:global([data-kb-focus="1"]) .ibxOpt:focus-visible {
   outline: none;
   box-shadow:
     0 0 0 1px var(--color-line-strong),

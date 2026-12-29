@@ -27,7 +27,7 @@
   }
 }
 
-.head:focus-visible {
+:global([data-kb-focus="1"]) .head:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
@@ -110,7 +110,7 @@
   transition: box-shadow 0.14s var(--ease);
 }
 
-.diffPreview:focus-visible {
+:global([data-kb-focus="1"]) .diffPreview:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow:
@@ -267,7 +267,7 @@
   }
 }
 
-.copyBtn:focus-visible {
+:global([data-kb-focus="1"]) .copyBtn:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);

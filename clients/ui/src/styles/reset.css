@@ -51,18 +51,21 @@ select {
   outline: 0;
 }
 
-/* 统一内嵌键盘焦点环，避免清除默认 outline 后全站无焦点反馈；输入控件由各自容器或输入框样式独立呈现聚焦态。 */
-button:focus-visible,
-a:focus-visible,
-select:focus-visible,
-summary:focus-visible,
-[tabindex]:not([tabindex="-1"]):focus-visible,
-[role="button"]:focus-visible,
-[role="tab"]:focus-visible,
-[role="menuitem"]:focus-visible,
-[role="option"]:focus-visible,
-[role="radio"]:focus-visible,
-[role="switch"]:focus-visible {
+/* 仅在真实键盘导航（Tab/方向键）下显示内嵌焦点环，触屏/鼠标点击与程序化聚焦绝不挂出残留蓝框。 */
+:root[data-kb-focus="1"]
+  :is(
+    button,
+    a,
+    select,
+    summary,
+    [tabindex]:not([tabindex="-1"]),
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="option"],
+    [role="radio"],
+    [role="switch"]
+  ):focus-visible {
   outline: 2px solid var(--color-accent-ring);
   outline-offset: -2px;
 }

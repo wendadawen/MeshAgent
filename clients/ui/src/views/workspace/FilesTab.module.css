@@ -163,7 +163,7 @@
     color 0.12s var(--ease);
 }
 
-.refBtn:focus-visible {
+:global([data-kb-focus="1"]) .refBtn:focus-visible {
   width: 24px;
   margin-right: 2px;
   opacity: 1;

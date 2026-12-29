@@ -82,7 +82,7 @@
   color: var(--color-text-4);
 }
 
-.hint:focus-visible,
+:global([data-kb-focus="1"]) .hint:focus-visible,
 .hintOn {
   color: var(--color-accent);
 }

@@ -135,7 +135,7 @@
   color: var(--color-accent);
 }
 
-.pathSeg:focus-visible {
+:global([data-kb-focus="1"]) .pathSeg:focus-visible {
   outline: 2px solid var(--color-accent-ring);
   outline-offset: -1px;
 }
