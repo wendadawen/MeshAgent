@@ -417,7 +417,7 @@ async fn real_non_leader_fast_exit_trap_grandchild_is_reaped() -> Result<(), Str
         /bin/sh -c '
             trap "/bin/cat <&3 >/dev/null & echo \"GRAND \$!\"; exit 0" TERM
             echo "TARGET $$"
-            /bin/cat <&3 >/dev/null
+            while :; do read _ <&3 || :; done
         ' &
         mid=$!
         echo "SIBLING $sibling"
