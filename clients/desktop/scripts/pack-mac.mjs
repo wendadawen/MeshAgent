@@ -1,8 +1,9 @@
 // macOS Electron 应用打包与发版产物脚本：
-// 输出 target/release/bundle/macos/MeshAgent.app；传 --release 时同步生成 .dmg、.app.tar.gz 与 minisign .sig。
+// 输出 target/release/bundle/macos/MeshAgent.app；传 --release 时并行生成 .dmg、.app.tar.gz 与 minisign .sig。
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -16,6 +17,84 @@ const IS_RELEASE = process.argv.includes("--release");
 
 function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: "inherit", ...opts });
+}
+
+function runAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: "inherit", ...opts });
+    child.on("error", reject);
+    child.on("exit", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${cmd} ${args.join(" ")} 失败（code=${code}, signal=${signal}）`));
+    });
+  });
+}
+
+function cloneTree(src, dest) {
+  try {
+    // APFS 写时复制瞬时克隆（0.8s 替代完整字节拷贝），非 APFS 卷自动回退普通复制。
+    execFileSync("/bin/cp", ["-cR", src, dest], { stdio: "pipe" });
+  } catch {
+    fs.rmSync(dest, { recursive: true, force: true });
+    run("/bin/cp", ["-R", src, dest]);
+  }
+}
+
+/** 在 Electron 下载缓存目录中定位与当前版本和架构匹配的预下载 zip（深度不超过 2 层）。 */
+export function findCachedElectronZip(cacheRoot, version, arch) {
+  if (!cacheRoot || !fs.existsSync(cacheRoot)) return null;
+  const targetName = `electron-v${version}-darwin-${arch}.zip`;
+  const direct = path.join(cacheRoot, targetName);
+  if (fs.existsSync(direct)) return direct;
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const nested = path.join(cacheRoot, entry.name, targetName);
+    if (fs.existsSync(nested)) return nested;
+  }
+  return null;
+}
+
+/**
+ * 复用已解压的 Electron 运行时目录，避免 electron-builder 每次发版重复解压 120MB zip。
+ * 优先级：node_modules/electron/dist -> target/electron-dist-cache/<ver>-<arch> -> 从本机缓存 zip 首次解压。
+ */
+export function resolveElectronDist(electronDir, version, arch, targetDir, cacheRoot) {
+  const pkgDist = path.join(electronDir, "dist");
+  if (fs.existsSync(path.join(pkgDist, "Electron.app"))) return pkgDist;
+
+  const unpacked = path.join(targetDir, "electron-dist-cache", `${version}-${arch}`);
+  if (fs.existsSync(path.join(unpacked, "Electron.app"))) return unpacked;
+
+  const effectiveCache =
+    cacheRoot ||
+    process.env.ELECTRON_CACHE?.trim() ||
+    path.join(os.homedir(), "Library", "Caches", "electron");
+  const zipPath = findCachedElectronZip(effectiveCache, version, arch);
+  if (!zipPath) return null;
+
+  const tmpDir = `${unpacked}.tmp-${process.pid}-${Date.now()}`;
+  fs.mkdirSync(path.dirname(unpacked), { recursive: true });
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    run("/usr/bin/ditto", ["-xk", zipPath, tmpDir]);
+    if (!fs.existsSync(path.join(tmpDir, "Electron.app"))) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      return null;
+    }
+    fs.rmSync(unpacked, { recursive: true, force: true });
+    fs.renameSync(tmpDir, unpacked);
+    return unpacked;
+  } catch {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return null;
+  }
 }
 
 function readVersion() {
@@ -41,7 +120,7 @@ function resolveElectronBuilderBin() {
   throw new Error("未找到 electron-builder，请先运行 make install");
 }
 
-function main() {
+async function main() {
   if (process.platform !== "darwin") {
     throw new Error("pack-mac.mjs 仅支持 macOS");
   }
@@ -86,7 +165,8 @@ function main() {
     throw new Error("未找到已安装的 electron 包，请先运行 make install");
   }
   const electronPkg = JSON.parse(fs.readFileSync(path.join(electronDir, "package.json"), "utf8"));
-  const electronDist = path.join(electronDir, "dist");
+  const macArch = process.arch === "arm64" ? "arm64" : "x64";
+  const electronDist = resolveElectronDist(electronDir, electronPkg.version, macArch, targetDir);
   const stagePkg = {
     name: "meshagent",
     productName: "MeshAgent",
@@ -107,8 +187,9 @@ function main() {
     appId: "dev.meshagent.desktop",
     productName: "MeshAgent",
     asar: false,
+    npmRebuild: false,
     electronVersion: electronPkg.version,
-    ...(fs.existsSync(electronDist) ? { electronDist } : {}),
+    ...(electronDist ? { electronDist } : {}),
     directories: {
       app: stageDir,
       output: ebOutDir,
@@ -120,7 +201,7 @@ function main() {
       icon: path.join(stageDir, "icons", "icon.icns"),
       identity: null,
       hardenedRuntime: false,
-      target: [{ target: "dir", arch: [process.arch === "arm64" ? "arm64" : "x64"] }],
+      target: [{ target: "dir", arch: [macArch] }],
     },
   };
   const ebConfigPath = path.join(stageDir, "electron-builder.json");
@@ -145,36 +226,47 @@ function main() {
   signMacApp(finalApp, signSelection);
 
   if (IS_RELEASE) {
-    // 4. 生成 OTA 更新归档 MeshAgent.app.tar.gz 与 minisign 签名
+    // 4 & 5. 并行生成 OTA 更新归档（.app.tar.gz）与标准拖拽安装 DMG（zlib-level=3 更快且更小）
     const tarball = path.join(macosBundleDir, "MeshAgent.app.tar.gz");
     fs.rmSync(tarball, { force: true });
     fs.rmSync(`${tarball}.sig`, { force: true });
-    run("/usr/bin/tar", ["-C", macosBundleDir, "-czf", tarball, "MeshAgent.app"]);
 
-    if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
-      run("npm", ["--prefix", path.join(CLIENTS_DIR, "mobile"), "run", "tauri", "--", "signer", "sign", tarball], {
-        cwd: ROOT_DIR,
-        env: {
-          ...process.env,
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "",
-        },
-      });
-    } else {
-      console.log("提示：未设置 TAURI_SIGNING_PRIVATE_KEY，跳过生成 .sig 签名");
-    }
-
-    // 5. 生成标准拖拽安装 DMG（MeshAgent_<version>_<arch>.dmg）
     fs.mkdirSync(dmgBundleDir, { recursive: true });
-    const archLabel = process.arch === "arm64" ? "aarch64" : "x64";
+    const archLabel = macArch === "arm64" ? "aarch64" : "x64";
     const safeVer = version.replaceAll("+", ".");
     const dmgPath = path.join(dmgBundleDir, `MeshAgent_${safeVer}_${archLabel}.dmg`);
     const dmgStage = path.join(stageDir, "dmg-root");
     fs.rmSync(dmgStage, { recursive: true, force: true });
     fs.mkdirSync(dmgStage, { recursive: true });
-    run("/bin/cp", ["-R", finalApp, path.join(dmgStage, "MeshAgent.app")]);
+    cloneTree(finalApp, path.join(dmgStage, "MeshAgent.app"));
     fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
     fs.rmSync(dmgPath, { force: true });
-    run("/usr/bin/hdiutil", [
+
+    const tarTask = runAsync("/usr/bin/tar", [
+      "-C",
+      macosBundleDir,
+      "-czf",
+      tarball,
+      "MeshAgent.app",
+    ]).then(() => {
+      if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
+        return runAsync(
+          "npm",
+          ["--prefix", path.join(CLIENTS_DIR, "mobile"), "run", "tauri", "--", "signer", "sign", tarball],
+          {
+            cwd: ROOT_DIR,
+            env: {
+              ...process.env,
+              TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "",
+            },
+          },
+        );
+      }
+      console.log("提示：未设置 TAURI_SIGNING_PRIVATE_KEY，跳过生成 .sig 签名");
+      return undefined;
+    });
+
+    const dmgTask = runAsync("/usr/bin/hdiutil", [
       "create",
       "-volname",
       "MeshAgent",
@@ -183,8 +275,12 @@ function main() {
       "-ov",
       "-format",
       "UDZO",
+      "-imagekey",
+      "zlib-level=3",
       dmgPath,
     ]);
+
+    await Promise.all([tarTask, dmgTask]);
   }
 
   fs.rmSync(stageDir, { recursive: true, force: true });
@@ -247,4 +343,11 @@ function copyRuntimeNodeModules(rootDeps, destNodeModules) {
   }
 }
 
-main();
+const isEntry =
+  process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+if (isEntry) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
