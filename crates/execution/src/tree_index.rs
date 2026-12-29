@@ -222,6 +222,48 @@ impl ExpandCtx<'_> {
     }
 }
 
+/// 按不动点收敛仍通过身份核验的存活成员 PID 集合，避免双 PID 复用链借 `tracked_pids` 放宽 `self_promoted`。
+pub(super) fn verified_tracked_pids(
+    members: &HashSet<Identity>,
+    root: &Identity,
+    owner: u32,
+    all: &Processes,
+    baseline: &HashSet<u32>,
+) -> HashSet<u32> {
+    let protected = owner_ancestors(owner, all);
+    let mut verified = HashSet::new();
+    loop {
+        let mut added = false;
+        for p in members {
+            if p.pid == root.pid
+                || baseline.contains(&p.pid)
+                || protected.contains(&p.pid)
+                || verified.contains(&p.pid)
+                || is_under_peer_of_root(p.pid, root, owner, all)
+            {
+                continue;
+            }
+            let Some(live) = all.get(&p.pid) else {
+                continue;
+            };
+            let exact = p.matches(live);
+            let under_live_root =
+                live.started == p.started && is_descendant_of_live_root(p.pid, root, owner, all);
+            let self_promoted = p.group != p.pid
+                && p.matches_or_self_promoted(live)
+                && (live.ppid <= 1 || verified.contains(&live.ppid));
+            if exact || under_live_root || self_promoted {
+                verified.insert(p.pid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    verified
+}
+
 pub(super) fn retain_tracked_members(
     members: &HashSet<Identity>,
     root: &Identity,
@@ -241,11 +283,7 @@ pub(super) fn retain_tracked_members(
         baseline,
         all,
     };
-    let tracked_pids: HashSet<u32> = members
-        .iter()
-        .filter(|m| !baseline.contains(&m.pid))
-        .map(|m| m.pid)
-        .collect();
+    let tracked_pids = verified_tracked_pids(members, root, owner, all, baseline);
     members
         .iter()
         .filter_map(|p| {
@@ -274,4 +312,64 @@ pub(super) fn retain_tracked_members(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(pid: u32, ppid: u32, pgid: u32, started: &str) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            ppid,
+            pgid,
+            zombie: false,
+            started: started.to_owned(),
+        }
+    }
+
+    #[test]
+    fn verified_tracked_pids_blocks_double_pid_reuse_chain() {
+        let root = Identity {
+            pid: 100,
+            group: 100,
+            started: "root".into(),
+        };
+        let p_parent = Identity {
+            pid: 101,
+            group: 100,
+            started: "orig-101".into(),
+        };
+        let p_child = Identity {
+            pid: 102,
+            group: 100,
+            started: "orig-102".into(),
+        };
+        let members = HashSet::from([p_parent, p_child]);
+        // 101 被复用为无关进程（ppid=999, pgid=101, started 改变）；
+        // 102 在同秒内挂到 101 名下且自举 pgid=102，不得借未核验的 101 放宽 self_promoted。
+        let now: Processes = [
+            (10, rec(10, 1, 10, "hub")),
+            (101, rec(101, 999, 101, "reused-101")),
+            (102, rec(102, 101, 102, "orig-102")),
+        ]
+        .into_iter()
+        .collect();
+        let baseline = HashSet::new();
+        assert!(verified_tracked_pids(&members, &root, 10, &now, &baseline).is_empty());
+        assert!(retain_tracked_members(&members, &root, 10, &now, &baseline).is_empty());
+
+        // 若 101 身份仍匹配且 ppid=1（合法自举），则不动点仍须同时保留 101 与 102。
+        let valid_chain: Processes = [
+            (10, rec(10, 1, 10, "hub")),
+            (101, rec(101, 1, 101, "orig-101")),
+            (102, rec(102, 101, 102, "orig-102")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            verified_tracked_pids(&members, &root, 10, &valid_chain, &baseline),
+            HashSet::from([101, 102])
+        );
+    }
 }

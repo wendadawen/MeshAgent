@@ -10,10 +10,10 @@ use tokio::time::timeout;
 mod index;
 
 use crate::proc_ops::{ProcessRecord, is_valid_user_pid, process_depth, snapshot_process_records};
-use crate::{ProcessSignal, kill_group, kill_pid, kill_process_group_now};
+use crate::{ProcessSignal, kill_group, kill_pid};
 use index::{
     ExpandCtx, Identity, Processes, is_descendant_of_live_root, is_under_peer_of_root,
-    owner_ancestors, retain_tracked_members,
+    owner_ancestors, retain_tracked_members, verified_tracked_pids,
 };
 
 /// `reap` 自顶向下收敛重扫最大轮次：捕获杀父瞬间新派生孙进程，同时确保有界退出。
@@ -24,39 +24,65 @@ pub async fn terminate(child: &mut Child) {
     terminate_with_turn(child, None).await;
 }
 
+/// 向仍未 `wait()` 回收的目标进程发信号：先尝试进程组，仅当失败（如非独立组长的 `ESRCH`）时回退单进程信号。
+fn send_group_or_pid(pid: u32, signal: ProcessSignal) {
+    if kill_group(pid, signal).is_err() {
+        let _ = kill_pid(pid, signal);
+    }
+}
+
 /// 停机会话时把本轮已验证的脱离工具合入整树快照，终止根进程后再统一复核身份。
 pub async fn terminate_with_turn(child: &mut Child, before: Option<&Children>) {
+    terminate_with_turn_using(child, before, processes).await;
+}
+
+async fn terminate_with_turn_using<F, Fut>(
+    child: &mut Child,
+    before: Option<&Children>,
+    snapshot: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<Processes>>,
+{
+    let mut snapshot = snapshot;
+    let owner = std::process::id();
     if let Some(pid) = child.id().filter(|p| is_valid_user_pid(*p)) {
-        let mut children = Children::for_shutdown(pid, before).await;
-        // 仅当确认根进程是独立进程组组长时发组信号；非独立进程组子进程回退单进程 SIGTERM，避免 killpg 失效。
-        if children.is_some() {
-            let _ = kill_group(pid, ProcessSignal::Term);
-        } else {
-            let _ = kill_pid(pid, ProcessSignal::Term);
-        }
+        let mut children = Children::for_shutdown_with(pid, owner, before, &mut snapshot).await;
+        // `child.id()` 尚未经 `wait()` 回收时 POSIX 保证不会有无关进程组复用该 PGID；
+        // 直接按进程组发信号（独立组长与否与 `/bin/ps` 快照成败解耦），仅失败时回退单进程信号。
+        send_group_or_pid(pid, ProcessSignal::Term);
         let exited = timeout(Duration::from_millis(400), child.wait())
             .await
             .is_ok();
         if !exited {
             match children.as_mut() {
-                Some(captured) => captured.refresh().await,
-                None => children = Children::for_shutdown(pid, before).await,
+                Some(captured) => {
+                    if let Some(now) = snapshot().await {
+                        captured.refresh_snapshot(owner, &now);
+                    }
+                }
+                None => {
+                    children = Children::for_shutdown_with(pid, owner, before, &mut snapshot).await;
+                }
             }
-            if children.is_some() {
-                kill_process_group_now(pid);
-            } else {
-                let _ = kill_pid(pid, ProcessSignal::Kill);
-            }
+            send_group_or_pid(pid, ProcessSignal::Kill);
         }
-        // 无论根进程是否在 400ms 内快退、也不论停机前快照成员是否为空，都必须执行 reap 重扫，
-        // 封堵 `for_shutdown` 与 `kill_group`/快退之间新派生同组或后代孙进程的逃逸窗口。
-        if let Some(children) = children {
-            children.reap().await;
+        // 无论根进程是否在 400ms 内快退、也不论 `/bin/ps` 首轮是否超时失败，
+        // 若仍有匹配 `pid` 的 `before` 基线则绝不丢弃，统一执行 reap 重扫回收脱离后代。
+        if let Some(children) = children.or_else(|| {
+            before
+                .filter(|b| b.root.pid == pid)
+                .map(Children::for_exited_root)
+        }) {
+            children.reap_with(owner, &mut snapshot).await;
         }
     } else if let Some(before) = before {
         // 根进程已由 `wait`/`try_wait` 回收（`child.id() == None`）时，绝不按裸 PID 盲杀进程组，
         // 仅基于 `before` 构造退化快照复核身份后回收已脱离后代与未复用同组残留。
-        before.for_exited_root().reap().await;
+        before
+            .for_exited_root()
+            .reap_with(owner, &mut snapshot)
+            .await;
     }
     let _ = child.start_kill();
     let _ = timeout(Duration::from_secs(2), child.wait()).await;
@@ -80,6 +106,9 @@ fn parse(raw: &str) -> Processes {
 enum ReapScope {
     /// 整树停机回收：除已记录成员外，继续扫 `root.pid` 当前全部非基线后代与未复用同组残留。
     Shutdown,
+    /// 退化回收（`child.id() == None` 或根进程已退出不可见）：严禁按裸 `pgid == root.pid` 扫杀，
+    /// 仅回收 `self.members` 中身份仍匹配的进程及其验证后代。
+    ExitedRoot,
     /// 轮次中断回收：仅回收本轮已观测成员及其验证后代，绝不盲扫 `root.pid` 误杀新轮工具。
     Turn,
 }
@@ -153,8 +182,17 @@ impl Children {
         Self::from_snapshot(pid?, std::process::id(), &processes().await?)
     }
 
-    async fn for_shutdown(pid: u32, before: Option<&Self>) -> Option<Self> {
-        Self::shutdown_snapshot(pid, std::process::id(), &processes().await?, before)
+    async fn for_shutdown_with<F, Fut>(
+        pid: u32,
+        owner: u32,
+        before: Option<&Self>,
+        snapshot: &mut F,
+    ) -> Option<Self>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<Processes>>,
+    {
+        Self::shutdown_snapshot(pid, owner, &snapshot().await?, before)
     }
 
     fn shutdown_snapshot(
@@ -191,7 +229,7 @@ impl Children {
             members,
             baseline: HashSet::new(),
             observed: Mutex::default(),
-            scope: ReapScope::Shutdown,
+            scope: ReapScope::ExitedRoot,
         }
     }
 
@@ -216,13 +254,6 @@ impl Children {
         current.baseline = resident;
         current.scope = ReapScope::Turn;
         Some(current)
-    }
-
-    async fn refresh(&mut self) {
-        let Some(now) = processes().await else {
-            return;
-        };
-        self.refresh_snapshot(std::process::id(), &now);
     }
 
     fn refresh_snapshot(&mut self, owner: u32, all: &Processes) {
@@ -251,14 +282,25 @@ impl Children {
     #[cfg(test)]
     fn reap_plan(&self, owner: u32, now: &Processes) -> Vec<u32> {
         let mut promoted_leaders = HashSet::new();
-        self.reap_plan_with(owner, now, &mut promoted_leaders)
+        self.reap_plan_with_sweep(owner, now, &mut promoted_leaders, true)
     }
 
+    #[cfg(test)]
     fn reap_plan_with(
         &self,
         owner: u32,
         now: &Processes,
         promoted_leaders: &mut HashSet<u32>,
+    ) -> Vec<u32> {
+        self.reap_plan_with_sweep(owner, now, promoted_leaders, true)
+    }
+
+    fn reap_plan_with_sweep(
+        &self,
+        owner: u32,
+        now: &Processes,
+        promoted_leaders: &mut HashSet<u32>,
+        allow_root_pgid_sweep: bool,
     ) -> Vec<u32> {
         let protected = owner_ancestors(owner, now);
         let mut by_parent: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
@@ -267,12 +309,8 @@ impl Children {
             by_parent.entry(rec.ppid).or_default().push(rec);
             by_pgid.entry(rec.pgid).or_default().push(rec);
         }
-        let tracked_pids: HashSet<u32> = self
-            .members
-            .iter()
-            .filter(|m| !self.baseline.contains(&m.pid))
-            .map(|m| m.pid)
-            .collect();
+        let tracked_pids =
+            verified_tracked_pids(&self.members, &self.root, owner, now, &self.baseline);
         let mut targets = HashSet::new();
         let mut todo_leaders: Vec<u32> = promoted_leaders.iter().copied().collect();
         for p in &self.members {
@@ -326,9 +364,8 @@ impl Children {
                         }
                     }
                 }
-                None => {
-                    // 根进程已由 `wait()` 回收且 PID 未被内核复用：
-                    // 残留的 `pgid == root.pid` 存活进程均属窗口期遗留同组后代。
+                None if allow_root_pgid_sweep => {
+                    // 仅在首轮重扫且根进程快退窗口内兜底清理一次 `pgid == root.pid`，后续轮次严禁裸扫防 PID 复用。
                     for rec in now.values() {
                         if !rec.zombie
                             && rec.pgid == self.root.pid
@@ -341,6 +378,7 @@ impl Children {
                         }
                     }
                 }
+                None => {}
             }
         }
         // 向下追踪已验证目标派生的后代与安全独立子组长的 double-fork 同组孤儿；
@@ -370,14 +408,22 @@ impl Children {
 
     /// 取消可能导致工具被重新托管。复核 PID、启动时间及组号并做有界重扫，绝不按组误杀无关进程。
     pub async fn reap(self) {
-        let owner = std::process::id();
+        let mut snapshot = processes;
+        self.reap_with(std::process::id(), &mut snapshot).await;
+    }
+
+    async fn reap_with<F, Fut>(self, owner: u32, snapshot: &mut F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<Processes>>,
+    {
         let mut signaled: HashSet<(u32, String)> = HashSet::new();
         let mut promoted_leaders: HashSet<u32> = HashSet::new();
-        for _ in 0..MAX_REAP_ROUNDS {
-            let Some(now) = processes().await else {
+        for round in 0..MAX_REAP_ROUNDS {
+            let Some(now) = snapshot().await else {
                 return;
             };
-            let plan = self.reap_plan_with(owner, &now, &mut promoted_leaders);
+            let plan = self.reap_plan_with_sweep(owner, &now, &mut promoted_leaders, round == 0);
             let mut sent_new = false;
             for pid in plan {
                 let Some(rec) = now.get(&pid) else {
@@ -398,3 +444,26 @@ impl Children {
 #[cfg(test)]
 #[path = "tree_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pgid_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_sweeps_bare_root_pgid_only_on_first_round() {
+        let start = parse("10 1 10 hub\n100 10 100 cli\n");
+        let captured = Children::shutdown_snapshot(100, 10, &start, None).expect("初采");
+        let after = parse("10 1 10 hub\n101 1 100 late_or_reused\n");
+        let mut promoted = HashSet::new();
+        assert_eq!(
+            captured.reap_plan_with_sweep(10, &after, &mut promoted, true),
+            vec![101]
+        );
+        assert!(
+            captured
+                .reap_plan_with_sweep(10, &after, &mut promoted, false)
+                .is_empty(),
+            "第 2-3 轮严禁继续按裸 pgid=root.pid 扫杀"
+        );
+    }
+}

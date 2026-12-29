@@ -182,9 +182,14 @@ fn shutdown_snapshot_falls_back_when_root_already_exited() {
     assert!(Children::shutdown_snapshot(999, 10, &exited, Some(&before)).is_none());
     let fallback = Children::shutdown_snapshot(100, 10, &exited, Some(&before)).expect("退化停机");
     assert_eq!(fallback.reap_plan(10, &exited), vec![101, 102]);
-    // `child.id() == None` 时直接从 `before.for_exited_root()` 构造退化快照，同样可回收脱离后代。
+    // `child.id() == None` 时直接从 `before.for_exited_root()` 构造退化快照，仅回收已验证成员且严禁裸扫 pgid=root.pid。
+    let exited_with_bare_pgid = parse(
+        "101 1 101 mcp\n102 1 102 tool\n103 1 103 reused\n104 10 104 peer\n199 1 100 unrelated_same_pgid",
+    );
     assert_eq!(
-        before.for_exited_root().reap_plan(10, &exited),
+        before
+            .for_exited_root()
+            .reap_plan(10, &exited_with_bare_pgid),
         vec![101, 102]
     );
 }
@@ -534,4 +539,55 @@ fn since_snapshot_keeps_self_promoted_descendant_and_exited_sub_leader_with_orph
     let d_b = parse("10 1 10 hub\n100 10 100 cli\n106 999 106 worker");
     let t_b = before2.since_snapshot(10, &d_b).expect("采样B");
     assert!(t_b.members.is_empty());
+}
+
+#[tokio::test]
+async fn terminate_without_ps_kills_group_and_reaps_without_dropping_before() -> Result<(), String>
+{
+    use std::path::Path;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let script = r#"
+        exec 3<&0
+        trap '' TERM
+        /bin/cat <&3 >/dev/null &
+        echo "GRAND $!"
+        /bin/cat <&3 >/dev/null
+    "#;
+    let mut child = crate::agent_command(Path::new("/bin/sh"), Path::new("."))
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动测试根进程失败: {e}"))?;
+    let _stdin = child.stdin.take();
+    let root_pid = child.id().ok_or("缺少 root_pid")?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("缺少 stdout")?).lines();
+    let grand_pid: u32 = timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .map_err(|_| "等待 GRAND 超时".to_owned())?
+        .map_err(|e| e.to_string())?
+        .and_then(|l| l.strip_prefix("GRAND ").and_then(|s| s.trim().parse().ok()))
+        .ok_or("解析 GRAND PID 失败")?;
+    assert!(crate::process_identity(grand_pid).await.is_some());
+
+    let mut calls = 0usize;
+    let before = Children::capture(Some(root_pid)).await;
+    terminate_with_turn_using(&mut child, before.as_ref(), || {
+        calls += 1;
+        async { None }
+    })
+    .await;
+    assert_eq!(calls, 3, "ps 失败后必须重试并在 reap 阶段保留 before");
+    assert!(child.id().is_none(), "根进程必须已 wait 回收");
+    timeout(Duration::from_secs(2), async {
+        while crate::process_identity(grand_pid).await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("ps 不可用时同组孙进程 {grand_pid} 泄漏"))?;
+    Ok(())
 }

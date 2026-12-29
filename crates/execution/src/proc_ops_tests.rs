@@ -195,3 +195,111 @@ fn single_and_full_snapshots_share_identity() {
         2
     );
 }
+
+#[test]
+fn parse_linux_proc_stat_handles_spaces_parens_zombies_and_distinct_ticks() {
+    let sample = b"4242 (my (weird) app 1) S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n";
+    let rec = parse_linux_proc_stat(sample).expect("解析含空格和括号 comm 失败");
+    assert_eq!(
+        rec,
+        ProcessRecord {
+            pid: 4242,
+            ppid: 100,
+            pgid: 4242,
+            zombie: false,
+            started: "tick:987654".to_owned(),
+        }
+    );
+    let reused = b"4242 (my (weird) app 1) Z 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987655 0 0\n";
+    let rec2 = parse_linux_proc_stat(reused).expect("解析僵尸进程 stat 失败");
+    assert!(rec2.zombie);
+    assert_ne!(rec.started, rec2.started);
+
+    let tricky = b"4321 (evil\ncomm\r\n)tail\xff\xfe) S 200 4321 4321 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 112233 0 0\n";
+    let rec3 = parse_linux_proc_stat(tricky).expect("解析含换行与非 UTF-8 字节 comm 失败");
+    assert_eq!(
+        rec3,
+        ProcessRecord {
+            pid: 4321,
+            ppid: 200,
+            pgid: 4321,
+            zombie: false,
+            started: "tick:112233".to_owned(),
+        }
+    );
+
+    for dead in ["Z", "X", "x"] {
+        let raw = format!(
+            "4242 (app) {dead} 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987655 0 0\n"
+        );
+        let parsed = parse_linux_proc_stat(raw.as_bytes()).expect("死亡态 stat 应可解析");
+        assert!(parsed.zombie, "状态 {dead} 应判为死亡/僵尸");
+    }
+    for alive in ["R", "S", "D", "T", "t", "W", "K", "P", "I"] {
+        let raw = format!(
+            "4242 (app) {alive} 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987656 0 0\n"
+        );
+        let parsed = parse_linux_proc_stat(raw.as_bytes()).expect("存活态 stat 应可解析");
+        assert!(!parsed.zombie, "状态 {alive} 应判为存活");
+    }
+
+    for bad in [
+        &b"1 (init) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 10 0 0"[..],
+        b"4242 (short) S 1 4242 4242 0 -1",
+        b"4242 broken S 1 4242 4242",
+        b"4242 (bad) S 1 4242 4242 \xff",
+        b"4242(app) S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+        b"4242 (app)S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+        b"4242(app)S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+        b"4242 (app) 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+        b"4242 (app) SS 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+        b"4242 (app) Q 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654 12345 678\n",
+    ] {
+        assert!(parse_linux_proc_stat(bad).is_none(), "非法 stat 应拒");
+    }
+}
+
+#[test]
+fn merge_linux_proc_started_requires_matching_ppid_and_pgid() {
+    let snaps = vec![
+        ProcessSnapshot {
+            pid: 4242,
+            ppid: 100,
+            pgid: 4242,
+            started: "ps-start-a".into(),
+            cpu_tenths: 0,
+            memory_bytes: 0,
+            elapsed: "00:01".into(),
+            command: "a".into(),
+        },
+        ProcessSnapshot {
+            pid: 4243,
+            ppid: 100,
+            pgid: 4243,
+            started: "ps-start-b".into(),
+            cpu_tenths: 0,
+            memory_bytes: 0,
+            elapsed: "00:01".into(),
+            command: "b".into(),
+        },
+    ];
+    let records = vec![
+        ProcessRecord {
+            pid: 4242,
+            ppid: 100,
+            pgid: 4242,
+            zombie: false,
+            started: "tick:111".into(),
+        },
+        ProcessRecord {
+            pid: 4243,
+            ppid: 999,
+            pgid: 4243,
+            zombie: false,
+            started: "tick:222".into(),
+        },
+    ];
+    let merged = merge_linux_proc_started_from(snaps, &records);
+    assert_eq!(merged[0].started, "tick:111");
+    assert_eq!(merged[1].started, "ps-start-b");
+}

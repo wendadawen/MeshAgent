@@ -52,6 +52,35 @@ pub fn kill_process_group_now(pid: u32) {
     let _ = kill_group(pid, ProcessSignal::Kill);
 }
 
+/// 查询目标用户态 PID 是否仍存在于系统进程表中（Unix 基于 `kill(pid, 0)`，`EPERM` 视为存活）。
+pub fn is_process_alive(pid: u32) -> bool {
+    let Ok(raw) = validate_pid(pid) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        matches!(kill(Pid::from_raw(raw), None), Ok(()) | Err(Errno::EPERM))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+/// 返回当前进程有效用户 ID（Unix `geteuid()`），非 Unix 返回 `None`。
+pub fn current_effective_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// 向单个进程发送信号（拒绝 PID <= 1 或超出平台有符号整数范围的 PID）。
 pub fn kill_pid(pid: u32, signal: ProcessSignal) -> io::Result<()> {
     let raw = validate_pid(pid)?;
@@ -110,10 +139,79 @@ pub(crate) async fn query_ps(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// 查询单个进程的进程组、僵尸标记与 UTC 启动标识（供安全终止核验僵尸组长身份复用）。
+/// 解析 Linux `/proc/<pid>/stat` 原始字节（兼容 `comm` 含空格、括号、换行与非 UTF-8 字节），
+/// 提取第 22 列单调启动 tick 作为亚秒级身份标识（`tick:{starttime}`），防同秒 PID 复用。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_stat(raw: &[u8]) -> Option<ProcessRecord> {
+    let line = raw.trim_ascii();
+    let open = line.iter().position(|&b| b == b'(')?;
+    let close = line.iter().rposition(|&b| b == b')')?;
+    if close <= open
+        || open == 0
+        || !line[open - 1].is_ascii_whitespace()
+        || close + 1 >= line.len()
+        || !line[close + 1].is_ascii_whitespace()
+    {
+        return None;
+    }
+    let pid_str = std::str::from_utf8(line[..open].trim_ascii()).ok()?;
+    let pid = parse_ascii_u32(pid_str).filter(|&p| is_valid_user_pid(p))?;
+    let tail = std::str::from_utf8(&line[close + 1..]).ok()?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next()?;
+    if !matches!(
+        state,
+        "R" | "S" | "D" | "Z" | "T" | "t" | "W" | "X" | "x" | "K" | "P" | "I"
+    ) {
+        return None;
+    }
+    let zombie = is_zombie_stat(state);
+    let ppid = parse_ascii_u32(fields.next()?).filter(|&p| p <= i32::MAX as u32)?;
+    let pgid = parse_ascii_u32(fields.next()?).filter(|&p| p <= i32::MAX as u32)?;
+    // 第 3..=5 列已消费；跳过第 6..=21 列（16 项），取第 22 列 starttime。
+    let starttime = fields.nth(16).and_then(parse_ascii_u64)?;
+    Some(ProcessRecord {
+        pid,
+        ppid,
+        pgid,
+        zombie,
+        started: format!("tick:{starttime}"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_stat(pid: u32) -> Option<ProcessRecord> {
+    parse_linux_proc_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_records() -> Option<Vec<ProcessRecord>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(parse_ascii_u32)
+            .filter(|&p| is_valid_user_pid(p))
+        else {
+            continue;
+        };
+        if let Some(rec) = read_linux_proc_stat(pid) {
+            out.push(rec);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 查询单个进程的进程组、僵尸标记与启动标识（Linux 优先 `/proc/<pid>/stat` 单调 tick，其余回退 `ps lstart=`）。
 #[cfg(unix)]
 pub(crate) async fn process_identity_raw(pid: u32) -> Option<(u32, bool, String)> {
     validate_pid(pid).ok()?;
+    #[cfg(target_os = "linux")]
+    if let Some(rec) = read_linux_proc_stat(pid) {
+        return Some((rec.pgid, rec.zombie, rec.started));
+    }
     parse_single_identity_record(
         &query_ps(&["-o", "pgid=,stat=,lstart=", "-p", &pid.to_string()]).await?,
     )
@@ -144,7 +242,7 @@ pub async fn is_same_group(pid: u32, expected_start: &str) -> bool {
     start_identity(pid).await.as_deref() == Some(expected_start)
 }
 
-/// 获取全机进程快照（固定 `LC_ALL=C` + `TZ=UTC`，带 1s 超时与 `kill_on_drop`）。
+/// 获取全机进程快照（Linux 合并 `/proc/<pid>/stat` 单调 tick 保持与 `process_identity` 一致）。
 pub async fn snapshot_processes() -> Option<Vec<ProcessSnapshot>> {
     #[cfg(unix)]
     {
@@ -154,7 +252,10 @@ pub async fn snapshot_processes() -> Option<Vec<ProcessSnapshot>> {
             "pid=,ppid=,pgid=,%cpu=,rss=,etime=,lstart=,command=",
         ])
         .await?;
-        Some(parse_process_snapshot(&text))
+        let snaps = parse_process_snapshot(&text);
+        #[cfg(target_os = "linux")]
+        let snaps = merge_linux_proc_started(snaps);
+        Some(snaps)
     }
     #[cfg(not(unix))]
     {
@@ -162,9 +263,40 @@ pub async fn snapshot_processes() -> Option<Vec<ProcessSnapshot>> {
     }
 }
 
-/// 获取轻量全机进程记录（含 `stat=` 以识别僵尸状态，固定 `LC_ALL=C` + `TZ=UTC`）。
+#[cfg(target_os = "linux")]
+fn merge_linux_proc_started(snaps: Vec<ProcessSnapshot>) -> Vec<ProcessSnapshot> {
+    match read_linux_proc_records() {
+        Some(records) => merge_linux_proc_started_from(snaps, &records),
+        None => snaps,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn merge_linux_proc_started_from(
+    mut snaps: Vec<ProcessSnapshot>,
+    records: &[ProcessRecord],
+) -> Vec<ProcessSnapshot> {
+    let by_pid: std::collections::HashMap<u32, &ProcessRecord> =
+        records.iter().map(|r| (r.pid, r)).collect();
+    for snap in &mut snaps {
+        // 核对 ppid 与 pgid 一致，防 `/bin/ps` 与 `/proc/*/stat` 两次采样间 PID 复用混拼元数据。
+        if let Some(rec) = by_pid.get(&snap.pid)
+            && rec.ppid == snap.ppid
+            && rec.pgid == snap.pgid
+        {
+            snap.started = rec.started.clone();
+        }
+    }
+    snaps
+}
+
+/// 获取轻量全机进程记录（Linux 优先读 `/proc` 单调 tick，其余平台回退 `ps`）。
 #[cfg(unix)]
 pub(crate) async fn snapshot_process_records() -> Option<Vec<ProcessRecord>> {
+    #[cfg(target_os = "linux")]
+    if let Some(records) = read_linux_proc_records() {
+        return Some(records);
+    }
     let text = query_ps(&["-eo", "pid=,ppid=,pgid=,stat=,lstart="]).await?;
     Some(parse_process_records_with_stat(&text))
 }
@@ -328,7 +460,7 @@ fn looks_like_ps_row(trimmed: &str) -> bool {
 
 #[cfg(any(unix, test))]
 fn is_zombie_stat(stat: &str) -> bool {
-    stat.starts_with('Z')
+    stat.starts_with(['Z', 'X', 'x'])
 }
 
 #[cfg(any(unix, test))]

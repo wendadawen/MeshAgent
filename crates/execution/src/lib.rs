@@ -45,15 +45,22 @@ use std::path::Path;
 use tokio::process::Command;
 
 pub use proc_ops::{
-    ProcessSignal, ProcessSnapshot, collect_ancestors, is_same_group, kill_group, kill_pid,
-    kill_process_group_now, parse_process_snapshot, process_identity, snapshot_processes,
-    start_identity,
+    ProcessSignal, ProcessSnapshot, collect_ancestors, current_effective_uid, is_process_alive,
+    is_same_group, kill_group, kill_pid, kill_process_group_now, parse_process_snapshot,
+    process_identity, snapshot_processes, start_identity,
 };
 pub use search_path::{
     agent_search_path, find_binary, find_binary_in_path, is_executable, tool_search_path,
 };
 pub use tree::{Children, terminate, terminate_with_turn};
 pub use verified_kill::kill_process_tree_verified;
+
+/// 返回当前 Unix 平台/架构的 `O_NOFOLLOW | O_NONBLOCK` 标志（单一真源取自 `nix`，避免手工架构常量表）。
+#[cfg(unix)]
+pub fn safe_read_open_flags() -> i32 {
+    use nix::fcntl::OFlag;
+    (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits()
+}
 
 /// 提升进程可打开文件描述符软上限，避免 macOS GUI 启动默认 256 限制导致多会话或并发测试报 EMFILE。
 pub fn raise_nofile_limit() {
@@ -140,6 +147,14 @@ mod tests {
         let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
         assert!(soft >= hard.min(1024));
         Ok(())
+    }
+
+    #[test]
+    fn safe_read_open_flags_include_nofollow_and_nonblock() {
+        use nix::fcntl::OFlag;
+        let flags = safe_read_open_flags();
+        assert_ne!(flags & OFlag::O_NOFOLLOW.bits(), 0);
+        assert_ne!(flags & OFlag::O_NONBLOCK.bits(), 0);
     }
 
     #[tokio::test]

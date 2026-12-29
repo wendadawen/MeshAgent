@@ -484,3 +484,25 @@ async fn real_non_leader_fast_exit_trap_grandchild_is_reaped() -> Result<(), Str
     crate::terminate(&mut agent).await;
     Ok(())
 }
+
+#[test]
+fn missing_initial_group_leader_blocks_bare_pgid_sweep() {
+    // target(101) 所属非根组长 200 在初始快照中已不存在，绝不按裸 PGID 200 补扫未知孤儿 202。
+    let snap0 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 200 S Mon Dec 5 10:00:02 2026\n",
+    );
+    let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+        .expect("ctx");
+    let mut tracked: HashMap<u32, ProcessRecord> =
+        subtree.into_iter().map(|r| (r.pid, r)).collect();
+    let snap1 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         202 1 200 S Mon Dec 5 10:00:03 2026\n",
+    );
+    assert!(expand_live_tracked(&ctx, &mut tracked, &snap1).is_empty());
+}

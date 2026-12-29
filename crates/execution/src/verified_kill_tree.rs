@@ -64,8 +64,9 @@ impl TreeContext {
             idx.by_pid.get(&self.target.pgid),
         ) {
             (Some(expected), Some(live)) => live.started == expected,
-            (None, Some(_)) => false,
-            _ => true,
+            // 初始快照未观测到组长身份时绝不盲扫裸 PGID，防止复用误杀。
+            (None, _) => false,
+            (Some(_), None) => true,
         }
     }
 }
