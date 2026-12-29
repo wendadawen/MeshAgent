@@ -1,4 +1,4 @@
-# GitHub Actions 日常自动化检查（前端与后端双路并行闭环，零本地依赖、不卡 Mac 排队）
+# GitHub Actions 自动化检查（按改动路径精准分流 + 前端多核并发 + 后端预建 GHCR 镜像与 nextest 并发测试）
 
 name: CI
 
@@ -18,8 +18,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: 按改动路径分流
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }}
+      arch: ${{ steps.filter.outputs.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 计算受影响检查域
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          frontend="false"
+          backend="false"
+          arch="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            frontend="true"; backend="true"; arch="true"
+          else
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$PR_BASE_SHA"
+            else
+              base="$BEFORE_SHA"
+            fi
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+              || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              frontend="true"; backend="true"; arch="true"
+            else
+              if [ "$EVENT_NAME" = "pull_request" ]; then
+                changed=$(git diff --name-only "${base}...HEAD")
+              else
+                changed=$(git diff --name-only "$base" HEAD)
+              fi
+              echo "本次变更文件："
+              printf '%s\n' "$changed"
+              while IFS= read -r f; do
+                [ -z "$f" ] && continue
+                case "$f" in
+                  crates/protocol/*|tests/arch/*|.github/workflows/ci.yml|Makefile|Cargo.lock|rust-toolchain.toml|clippy.toml|clients/package.json|clients/package-lock.json)
+                    frontend="true"; backend="true"; arch="true"
+                    ;;
+                  clients/ui/*|clients/desktop/electron/*|clients/desktop/scripts/*|clients/desktop/package.json|clients/desktop/tsconfig.json|clients/mobile/scripts/*|clients/mobile/package.json)
+                    frontend="true"; arch="true"
+                    ;;
+                  crates/*|clients/tauri_shared.rs|clients/desktop/core/*|clients/mobile/src-tauri/*|tests/e2e/*|Cargo.toml)
+                    backend="true"; arch="true"
+                    ;;
+                esac
+              done <<< "$changed"
+            fi
+          fi
+
+          echo "分流结果: frontend=${frontend}, backend=${backend}, arch=${arch}"
+          {
+            echo "frontend=${frontend}"
+            echo "backend=${backend}"
+            echo "arch=${arch}"
+          } >> "$GITHUB_OUTPUT"
+
   frontend:
-    name: 架构守卫与前端全检
+    name: 架构守卫与前端并发全检
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.arch == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -29,25 +97,52 @@ jobs:
           node-version-file: clients/package.json
           cache: npm
           cache-dependency-path: clients/package-lock.json
-      - name: 架构守卫与前端全检
+      - name: 架构守卫与前端并发检查
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+          RUN_FRONTEND: ${{ needs.changes.outputs.frontend }}
         run: |
+          # 使用 ubuntu-latest 预装系统 cargo 跑 cargo metadata --no-deps，避免前端机额外下载整套 Rust 工具链（省 ~14s）。
+          SYS_RUST=$(rustup toolchain list | awk '/default/{print $1; exit}')
+
+          if [ "$RUN_FRONTEND" != "true" ]; then
+            npm --prefix clients ci --workspace=@meshagent/desktop --include-workspace-root=false --no-audit --no-fund
+            node --test tests/arch/*.test.mjs
+            RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs
+            exit 0
+          fi
+
           npm --prefix clients ci --no-audit --no-fund
-          node --test tests/arch/*.test.mjs
-          node tests/arch/check.mjs
-          node --test clients/mobile/scripts/*.test.mjs
-          node --test clients/desktop/scripts/*.test.mjs
-          npm --prefix clients/desktop run check
-          make test-ui
-          npm --prefix clients/ui run bundle
+
+          # 在 4 核机器上将静态检查/脚本测试、Vitest 单测与 Vite 构建三路并发执行。
+          (
+            node --test tests/arch/*.test.mjs \
+              && RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs \
+              && node --test clients/mobile/scripts/*.test.mjs \
+              && node --test clients/desktop/scripts/*.test.mjs \
+              && npm --prefix clients/desktop run check \
+              && npm --prefix clients/ui run fmt:check \
+              && npm --prefix clients/ui run check
+          ) & p1=$!
+          npm --prefix clients/ui test & p2=$!
+          npm --prefix clients/ui run bundle & p3=$!
+          s=0
+          wait "$p1" || s=1
+          wait "$p2" || s=1
+          wait "$p3" || s=1
+          exit "$s"
 
   backend:
     name: 后端与双端原生壳全量检查
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/wendadawen/meshagent-ci:latest
     timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /home/ci/.cargo
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
@@ -55,34 +150,38 @@ jobs:
           fetch-depth: 0
       - name: 还原源码提交时间戳以复用工作区缓存
         run: python3 .github/scripts/restore-git-mtime.py
-      - name: 安装 mold、Linux 原生壳依赖并激活锁定 Rust 版本
-        run: |
-          { sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -0 -r sudo rm -f
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
-            mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-          rustup show active-toolchain
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            /home/ci/.cargo/registry
+            /home/ci/.cargo/git
             target
-          key: rust-ci-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/tests/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
+          key: rust-ci-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/tests/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
           restore-keys: |
-            rust-ci-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
-            rust-ci-v2-
-      - name: 后端全工作区格式、静态检查、测试与协议同步
+            rust-ci-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
+            rust-ci-v3-
+      - name: 后端全工作区格式、静态检查、并发测试与协议同步
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"
         run: |
-          mkdir -p clients/ui/dist
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo check --locked -p mesh-wss-relay --all-targets
-          cargo check --locked -p mesh-updater --no-default-features
-          cargo build --locked --workspace --bin mesh-server --bin mesh-desktop-core
-          cargo test --locked --workspace --lib --bins --tests
+          # 确保当前锁定工具链就绪（命中预建镜像时瞬时返回，升级 rust-toolchain.toml 尚未重建镜像时自动补齐）。
+          rustup show active-toolchain
+          mkdir -p clients/ui/dist /home/ci/.cargo
+          chown -R 1001:1001 "$GITHUB_WORKSPACE" /home/ci
+
+          # 切至非 root 用户 ci（UID 1001）执行全部检查与测试，确保只读权限安全单测真实生效。
+          su -p -s /bin/bash ci -c '
+            set -euo pipefail
+            export HOME=/home/ci
+            cd "$GITHUB_WORKSPACE"
+            cargo fmt --all -- --check
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            cargo check --locked -p mesh-wss-relay --all-targets
+            cargo check --locked -p mesh-updater --no-default-features
+            cargo build --locked --workspace --bin mesh-server --bin mesh-desktop-core
+            cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast
+          '
+
           git diff --exit-code clients/ui/src/protocol/generated
           test -z "$(git status --porcelain clients/ui/src/protocol/generated)" || {
             echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件"
