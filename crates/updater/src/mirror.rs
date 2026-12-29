@@ -19,7 +19,7 @@ use crate::util::{
 };
 
 /// 内置 GitHub Release 加速镜像（安装包与清单强制验签，不向 UI 暴露具体域名）。
-const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
+const BUILTIN_MIRRORS: &[&str] = &["https://edgeone.gh-proxy.org/", "https://gh-proxy.org/"];
 
 /// `updater.json` 配置文件最大读取字节上限。
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
@@ -130,7 +130,7 @@ where
                 if is_official {
                     return Ok(ProbeOutcome::Found {
                         release,
-                        winning_prefix: None,
+                        winning_prefix: mirror_candidate.map(|(_, mirror_prefix)| mirror_prefix),
                     });
                 }
                 if let Some(mirror_prefix) = prefix {
@@ -206,16 +206,11 @@ pub fn apply_mirror_prefix(prefix: Option<&str>, target: &Url) -> Url {
     Url::parse(&format!("{clean}{target}")).unwrap_or_else(|_| target.clone())
 }
 
-/// 路由候选偏好：显式区分「尚未探测（检查阶段）」「官方源胜出」「指定镜像胜出」。
-enum RoutePreference<'a> {
-    None,
-    Official,
-    Mirror(&'a str),
-}
-
 /// 统一的镜像与代理尝试序列构造：`(镜像前缀, 是否走系统代理)`。
+///
+/// `preferred_mirror` 仅用于将检查阶段已验证可用的镜像提前到首位，绝不在 `Auto` / `Custom` 模式下把加速镜像降级到直连之后。
 fn build_route_attempts(
-    preference: RoutePreference<'_>,
+    preferred_mirror: Option<&str>,
     cfg: &UpdaterConfig,
     has_proxy: bool,
 ) -> Vec<(Option<String>, bool)> {
@@ -242,36 +237,26 @@ fn build_route_attempts(
         push((None, true));
     }
     push((None, false));
-    match preference {
-        RoutePreference::None => {}
-        RoutePreference::Official => {
-            // 官方源已在检查阶段胜出：将代理/直连前置，镜像仅作下载失败时的回落。
-            attempts.sort_by_key(|(prefix, _)| prefix.is_some());
-        }
-        RoutePreference::Mirror(raw) => {
-            // 检查更新后可能已切换镜像，旧优胜者只能调整当前候选的顺序。
-            if let Some(prefix) = normalize_mirror_prefix(raw)
-                && let Some(pos) = attempts
-                    .iter()
-                    .position(|(p, _)| p.as_ref() == Some(&prefix))
-            {
-                attempts[..=pos].rotate_right(1);
-            }
-        }
+    if let Some(prefix) = preferred_mirror.and_then(normalize_mirror_prefix)
+        && let Some(pos) = attempts
+            .iter()
+            .position(|(p, _)| p.as_ref() == Some(&prefix))
+    {
+        attempts[..=pos].rotate_right(1);
     }
     attempts
 }
 
 /// 按当前模式生成「检查更新」的尝试顺序：`(镜像前缀, 是否走系统代理)`。
 pub fn build_check_attempts(cfg: &UpdaterConfig, has_proxy: bool) -> Vec<(Option<String>, bool)> {
-    build_route_attempts(RoutePreference::None, cfg, has_proxy)
+    build_route_attempts(None, cfg, has_proxy)
 }
 
 /// 生成安装包下载候选序列：`(目标 URL, 镜像前缀, 是否走系统代理)`。
 ///
 /// - 对非可镜像 GitHub 地址直接跳过镜像候选，按代理优先、直连回落返回；
-/// - `winning_prefix` 为 `Some(p)` 表示镜像 `p` 在检查阶段胜出；为 `None` 表示官方源胜出
-///   （优先官方代理/直连，配置的镜像仅作回落）。
+/// - `Auto` / `Custom` 模式下安装包已由清单签名/SHA-256 强绑定，下载始终优先走加速镜像（若 `winning_prefix` 在当前配置内则置顶），代理与直连作回落；
+/// - `Direct` 模式仅走代理与官方直连。
 pub fn build_download_attempts(
     winning_prefix: Option<&str>,
     cfg: &UpdaterConfig,
@@ -286,12 +271,8 @@ pub fn build_download_attempts(
         out.push((original.clone(), None, false));
         return out;
     }
-    let preference = match winning_prefix {
-        Some(prefix) => RoutePreference::Mirror(prefix),
-        None => RoutePreference::Official,
-    };
     let mut out = Vec::new();
-    for (prefix, use_proxy) in build_route_attempts(preference, cfg, has_proxy) {
+    for (prefix, use_proxy) in build_route_attempts(winning_prefix, cfg, has_proxy) {
         let url = apply_mirror_prefix(prefix.as_deref(), original);
         if !out
             .iter()

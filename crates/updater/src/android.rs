@@ -84,10 +84,18 @@ pub async fn check_android_update(
     };
     let ctx_ref = &ctx;
 
-    probe_check_attempts(attempts, |prefix, use_proxy| async move {
+    let mut outcome = probe_check_attempts(attempts, |prefix, use_proxy| async move {
         try_check_android_source(ctx_ref, prefix.as_deref(), use_proxy).await
     })
-    .await
+    .await?;
+    if let ProbeOutcome::Found {
+        ref mut release,
+        ref winning_prefix,
+    } = outcome
+    {
+        release.winning_prefix = winning_prefix.clone();
+    }
+    Ok(outcome)
 }
 
 async fn try_check_android_source(

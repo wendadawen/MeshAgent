@@ -66,47 +66,45 @@ fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
 }
 
 #[test]
-fn download_attempts_keep_official_first_when_official_won_and_skip_mirrors_for_non_github() {
+fn download_attempts_keep_mirrors_first_in_auto_mode_and_skip_mirrors_for_non_github() {
     let gh = Url::parse(
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
     )
     .unwrap();
-    // winning_prefix = None 表示官方源在检查阶段胜出：代理与直连必须排在内置镜像之前。
-    let official_won = build_download_attempts(None, &UpdaterConfig::default(), true, &gh);
-    assert_eq!(official_won.len(), 4);
+    // 即使清单由官方源最终确认（winning_prefix = None），Auto 模式下下载验签大包仍必须优先加速镜像，代理/直连作回落。
+    let auto_with_proxy = build_download_attempts(None, &UpdaterConfig::default(), true, &gh);
+    assert_eq!(auto_with_proxy.len(), 4);
+    assert_eq!(auto_with_proxy[0].1.as_deref(), Some(BUILTIN_MIRRORS[0]));
+    assert!(!auto_with_proxy[0].2);
+    assert_eq!(auto_with_proxy[1].1.as_deref(), Some(BUILTIN_MIRRORS[1]));
+    assert!(!auto_with_proxy[1].2);
     assert_eq!(
         (
-            official_won[0].0.clone(),
-            official_won[0].1.clone(),
-            official_won[0].2
+            auto_with_proxy[2].0.clone(),
+            auto_with_proxy[2].1.clone(),
+            auto_with_proxy[2].2
         ),
         (gh.clone(), None, true)
     );
     assert_eq!(
         (
-            official_won[1].0.clone(),
-            official_won[1].1.clone(),
-            official_won[1].2
+            auto_with_proxy[3].0.clone(),
+            auto_with_proxy[3].1.clone(),
+            auto_with_proxy[3].2
         ),
         (gh.clone(), None, false)
     );
-    assert_eq!(official_won[2].1.as_deref(), Some(BUILTIN_MIRRORS[0]));
-    assert!(!official_won[2].2);
-    assert_eq!(official_won[3].1.as_deref(), Some(BUILTIN_MIRRORS[1]));
-    assert!(!official_won[3].2);
 
-    let official_direct = build_download_attempts(None, &UpdaterConfig::default(), false, &gh);
-    assert_eq!(official_direct.len(), 3);
+    // Direct 模式下不走镜像，保持代理优先、直连回落。
+    let direct_cfg = UpdaterConfig {
+        mode: MirrorMode::Direct,
+        ..Default::default()
+    };
+    let direct_attempts = build_download_attempts(None, &direct_cfg, true, &gh);
     assert_eq!(
-        (
-            official_direct[0].0.clone(),
-            official_direct[0].1.clone(),
-            official_direct[0].2
-        ),
-        (gh.clone(), None, false)
+        direct_attempts,
+        vec![(gh.clone(), None, true), (gh, None, false)]
     );
-    assert_eq!(official_direct[1].1.as_deref(), Some(BUILTIN_MIRRORS[0]));
-    assert_eq!(official_direct[2].1.as_deref(), Some(BUILTIN_MIRRORS[1]));
 
     // 非 GitHub URL 不得绑定镜像前缀，且必须保持代理优先、直连回落。
     let other = Url::parse("https://example.com/pkg.apk").unwrap();
@@ -131,7 +129,7 @@ fn previous_custom_mirror_cannot_reenter_after_config_change() {
             ..Default::default()
         };
         assert_eq!(
-            build_route_attempts(RoutePreference::Mirror("https://old.example/"), &cfg, true),
+            build_route_attempts(Some("https://old.example/"), &cfg, true),
             build_check_attempts(&cfg, true)
         );
     }
@@ -382,7 +380,7 @@ async fn probe_check_attempts_probes_past_stale_mirrors_and_surfaces_official_er
         replay,
         ProbeOutcome::Found {
             release: "0.9.0",
-            winning_prefix: None,
+            winning_prefix: Some("https://mirror-a.example.com/".into()),
         }
     );
     // 已有镜像候选后跳过 mirror-b，直问官方代理与官方直连。
