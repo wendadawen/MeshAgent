@@ -15,6 +15,9 @@ use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
 
 use crate::traits::TransportError;
 
+#[cfg(test)]
+pub(crate) const CODEC_RAW: u8 = 0x00;
+#[cfg(not(test))]
 const CODEC_RAW: u8 = 0x00;
 const CODEC_ZSTD: u8 = 0x01;
 /// 低于该阈值的短帧（如心跳、短指令）直接原文发送，避免压缩头与字典初始化开销。
@@ -40,23 +43,26 @@ fn zstd_window_log_max(max_decoded_bytes: usize) -> u32 {
         .trailing_zeros()
 }
 
-/// 编码结果：保留原始所有权避免无谓整帧拷贝，发送加密时直接与单字节编码头拼接写入密文分片。
+/// 编码结果：保留原始所有权避免无谓整帧拷贝，发送加密时直接与可选单字节编码头拼接写入密文分片。
 pub(crate) enum EncodedFrame {
+    /// 兼容旧版 v4 对端：无编码头纯 JSON 原文（仅在首帧识别到 `0x7b` 后回发 `Rejected` 等帧时启用）。
+    LegacyJson(Vec<u8>),
     Raw(Vec<u8>),
     Compressed(Vec<u8>),
 }
 
 impl EncodedFrame {
-    pub(crate) fn tag(&self) -> u8 {
+    pub(crate) fn tag(&self) -> Option<u8> {
         match self {
-            Self::Raw(_) => CODEC_RAW,
-            Self::Compressed(_) => CODEC_ZSTD,
+            Self::LegacyJson(_) => None,
+            Self::Raw(_) => Some(CODEC_RAW),
+            Self::Compressed(_) => Some(CODEC_ZSTD),
         }
     }
 
     pub(crate) fn body(&self) -> &[u8] {
         match self {
-            Self::Raw(buf) | Self::Compressed(buf) => buf,
+            Self::LegacyJson(buf) | Self::Raw(buf) | Self::Compressed(buf) => buf,
         }
     }
 }
@@ -261,23 +267,37 @@ pub(crate) async fn encode_frame_async(
 pub(crate) type PendingDecodeHandle =
     JoinHandle<(FrameDecompressor, Result<Vec<u8>, TransportError>)>;
 
-/// 单帧解码分发结果：原文帧与小 Zstd 帧同步完成；大 Zstd 帧卸载至阻塞线程池并移交句柄。
+/// 单帧解码分发结果：原文帧、首帧旧版纯 JSON 与小 Zstd 帧同步完成；大 Zstd 帧卸载至阻塞线程池并移交句柄。
 pub(crate) enum DecodeStep {
     Ready(Result<Vec<u8>, TransportError>),
+    /// 首帧识别到旧版 v4 纯 JSON（首字节 `0x7b` `'{'`），保留首字节原样返回并提示通道切入无头 JSON 回复模式。
+    ReadyLegacyJson(Vec<u8>),
     Offloaded(PendingDecodeHandle),
 }
 
-/// 启动帧解码：原文帧原地去头零分配返回；大 Zstd 帧将复用解压器移入 `spawn_blocking` 返回托管句柄，
-/// 由调用方在门控锁内持久保存以保证 `tokio::select!` 取消安全。
+/// 启动帧解码：原文帧原地去头零分配返回；`allow_legacy_json` 为真时允许首字节 `0x7b` 的旧版纯 JSON 握手帧直通；
+/// 大 Zstd 帧将复用解压器移入 `spawn_blocking` 返回托管句柄，由调用方在门控锁内持久保存以保证 `tokio::select!` 取消安全。
 pub(crate) fn start_decode_frame(
     decompressor: &mut Option<FrameDecompressor>,
     mut buf: Vec<u8>,
     offset: usize,
     max_decoded_bytes: usize,
+    allow_legacy_json: bool,
 ) -> DecodeStep {
     let Some((&tag, body)) = buf.get(offset..).and_then(<[u8]>::split_first) else {
         return DecodeStep::Ready(Err(TransportError::Codec("传输帧缺少编码头".into())));
     };
+    if tag == b'{' && allow_legacy_json {
+        let total_len = buf.len() - offset;
+        if total_len > max_decoded_bytes {
+            return DecodeStep::Ready(Err(TransportError::Codec("解码后消息超出大小上限".into())));
+        }
+        if offset > 0 {
+            buf.copy_within(offset.., 0);
+            buf.truncate(total_len);
+        }
+        return DecodeStep::ReadyLegacyJson(buf);
+    }
     match tag {
         CODEC_RAW => {
             let body_len = body.len();

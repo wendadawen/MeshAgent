@@ -77,7 +77,8 @@ async fn immediate_failure_interleaves_families_without_waiting() {
 
 async fn pair() -> (WsChannel<DuplexStream>, WebSocketStream<DuplexStream>) {
     let (local, peer) = tokio::io::duplex(256);
-    let ws = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
+    let ws =
+        WebSocketStream::from_raw_socket(DeferCloseStream::new(local), Role::Server, None).await;
     let peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
     (
         WsChannel::new(
@@ -130,7 +131,12 @@ async fn cancelled_write_stays_closed_without_subscribers() {
 #[tokio::test]
 async fn passive_close_does_not_abort_concurrent_in_flight_large_send() {
     let (local, peer) = tokio::io::duplex(4096);
-    let ws = WebSocketStream::from_raw_socket(local, Role::Server, Some(ws_config())).await;
+    let ws = WebSocketStream::from_raw_socket(
+        DeferCloseStream::new(local),
+        Role::Server,
+        Some(ws_config()),
+    )
+    .await;
     let peer_ws = WebSocketStream::from_raw_socket(peer, Role::Client, Some(ws_config())).await;
     let channel = Arc::new(WsChannel::new(
         ws,
@@ -238,4 +244,91 @@ async fn connect_client_ws_rejects_unsolicited_sec_websocket_extensions() {
         "实际错误: {err}"
     );
     server.await.expect("server done");
+}
+
+fn incompressible_4mib(seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut buf = vec![0u8; 4 * 1024 * 1024 + 37];
+    for b in &mut buf {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (state >> 56) as u8;
+    }
+    buf
+}
+
+#[tokio::test]
+async fn ws_channel_bidirectional_4mib_incompressible_does_not_deadlock() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let socket = tokio_tungstenite::accept_async_with_config(
+            DeferCloseStream::new(tcp),
+            Some(ws_config()),
+        )
+        .await
+        .expect("server ws accept");
+        Arc::new(WsChannel::new(
+            socket,
+            "server".into(),
+            Arc::new(AtomicUsize::new(usize::MAX)),
+            None,
+        ))
+    });
+
+    let (client_ws, _) = connect_client_ws(
+        format!("ws://{addr}/ws"),
+        ws_config(),
+        None,
+        usize::MAX,
+        true,
+        "bidi-4m",
+    )
+    .await
+    .expect("client connect");
+    let client = Arc::new(WsChannel::new(
+        client_ws,
+        "client".into(),
+        Arc::new(AtomicUsize::new(usize::MAX)),
+        None,
+    ));
+    let server = server_task.await.expect("server task");
+
+    let c_payload = incompressible_4mib(0x1111_2222_3333_4444);
+    let s_payload = incompressible_4mib(0xAAAA_BBBB_CCCC_DDDD);
+    let (c_exp, s_exp) = (c_payload.clone(), s_payload.clone());
+
+    let c_send = {
+        let c = Arc::clone(&client);
+        tokio::spawn(async move { c.send(c_payload).await })
+    };
+    let s_send = {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move { s.send(s_payload).await })
+    };
+    let c_recv = {
+        let c = Arc::clone(&client);
+        tokio::spawn(async move { c.recv().await })
+    };
+    let s_recv = {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move { s.recv().await })
+    };
+
+    timeout(Duration::from_secs(10), async {
+        c_send.await.expect("join c_send").expect("c send ok");
+        s_send.await.expect("join s_send").expect("s send ok");
+        assert_eq!(
+            c_recv.await.expect("join c_recv").expect("c recv ok"),
+            Some(s_exp)
+        );
+        assert_eq!(
+            s_recv.await.expect("join s_recv").expect("s recv ok"),
+            Some(c_exp)
+        );
+    })
+    .await
+    .expect("WsChannel 双向并发 4 MiB 不可压缩传输绝不得死锁或超时");
+
+    client.close().await.expect("close client");
 }

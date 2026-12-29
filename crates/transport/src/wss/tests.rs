@@ -127,16 +127,6 @@ fn sanitize_redact_and_query_filter_cover_nested_at_secret_numeric_pass_and_doub
             &["user:", "pass", "a:b"][..],
         ),
         (
-            "wss://alice.smith:1234/ws@relay.example.com/ws",
-            "wss://relay.example.com/ws",
-            &["alice.smith", "1234", "ws@"][..],
-        ),
-        (
-            "wss://user:123/456@relay.example.com/ws",
-            "wss://relay.example.com/ws",
-            &["user:123", "456@"][..],
-        ),
-        (
             "wss://relay.example.com/@secret@host/ws",
             "wss://relay.example.com/host/ws",
             &["@secret", "secret@"][..],
@@ -158,6 +148,120 @@ fn sanitize_redact_and_query_filter_cover_nested_at_secret_numeric_pass_and_doub
         }
     }
 
+    // 仅日志脱敏路径继续隐藏疑似数字密码的 userinfo；配对/建连路径不得把合法 host:port 改写为路径里的域名。
+    for (raw, forbidden) in [
+        (
+            "wss://alice.smith:1234/ws@relay.example.com/ws",
+            &["alice.smith", "1234", "ws@"][..],
+        ),
+        (
+            "wss://user:123/456@relay.example.com/ws",
+            &["user:123", "456@"][..],
+        ),
+    ] {
+        let debug_numeric = redact_relay_url_for_debug(raw);
+        assert_eq!(debug_numeric, "wss://[REDACTED]@relay.example.com/ws");
+        for word in forbidden {
+            assert!(!debug_numeric.contains(word));
+        }
+    }
+
+    // P0 回归：显式端口 + 路径含 `x@evil.com` 绝不得被启发式改写为 evil.com 或外泄 Bearer 口令。
+    for (raw, expected_scheme, expected_auth, expected_sanitized) in [
+        (
+            "wss://relay.example.com:443/a/x@evil.com?token=SECRET",
+            "wss",
+            "relay.example.com:443",
+            "wss://relay.example.com:443/a/evil.com",
+        ),
+        (
+            "ws://127.0.0.1:8080/a/x@evil.com?token=SECRET",
+            "ws",
+            "127.0.0.1:8080",
+            "ws://127.0.0.1:8080/a/evil.com",
+        ),
+        (
+            "wss://[::1]:8443/a/x@evil.com?token=SECRET",
+            "wss",
+            "[::1]:8443",
+            "wss://[::1]:8443/a/evil.com",
+        ),
+    ] {
+        assert_eq!(sanitize_relay_url_for_pairing(raw), expected_sanitized);
+        let req = build_relay_request(raw, "hub", "node_id", "hub-1").expect("build req");
+        assert_eq!(req.uri().scheme_str(), Some(expected_scheme));
+        assert_eq!(
+            req.uri().authority().map(|a| a.as_str()),
+            Some(expected_auth),
+            "中继请求主机不得被路径里的 @ 劫持: {raw}"
+        );
+        assert_eq!(
+            req.headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer SECRET")
+        );
+        let link_url = build_relay_ws_url(raw, "link", "node_id", "hub-1", false).expect("link");
+        let parsed: Uri = link_url.parse().expect("parse link");
+        assert_eq!(parsed.scheme_str(), Some(expected_scheme));
+        assert_eq!(parsed.authority().map(|a| a.as_str()), Some(expected_auth));
+    }
+
+    // 回退路径（非 ws/wss、含控制字符或嵌套 ://）下，合法 host:port（含 IPv6 [::1]:443）且不含 @ 时绝不误剥端口或劫持主机。
+    for (raw, expected) in [
+        (
+            "https://[::1]:443/a/x@evil.com",
+            "https://[::1]:443/a/evil.com",
+        ),
+        (
+            "http://relay.example.com:8080/a/x@evil.com",
+            "http://relay.example.com:8080/a/evil.com",
+        ),
+        (
+            "wss://relay.example.com:443/a/x@evil.com/b\x01",
+            "wss://relay.example.com:443/a/evil.com/b\x01",
+        ),
+        (
+            "https://relay.example.com:443/wrap/https://127.0.0.1:8443/a/x@evil.com",
+            "https://relay.example.com:443/wrap/https://127.0.0.1:8443/a/evil.com",
+        ),
+        ("https://alice:s3cr3t/path@evil.com", "https://evil.com"),
+        ("https://alice:99999/path@evil.com", "https://evil.com"),
+        ("wss://[::1]:99999/path@evil.com", "wss://evil.com"),
+    ] {
+        assert_eq!(
+            sanitize_relay_url_for_pairing(raw),
+            expected,
+            "回退净化结果不符合预期: {raw}"
+        );
+    }
+    assert_eq!(
+        redact_relay_url_for_debug("wss://[::1]:443/a/x@evil.com"),
+        "wss://[::1]:443/a/[REDACTED]@evil.com"
+    );
+    // 日志脱敏在 `user:纯数字密码/前缀://secret@host` 与嵌套路径下必须整段遮罩，不漏出 `alice:1234`。
+    for (raw, expected, forbidden) in [
+        (
+            "wss://alice:1234/p://s3cr3t@relay.example.com/ws",
+            "wss://[REDACTED]@relay.example.com/ws",
+            &["alice", "1234", "s3cr3t"][..],
+        ),
+        (
+            "wss://relay.example.com/proxy/http://alice:1234/p://s3cr3t@inner",
+            "wss://relay.example.com/proxy/http://[REDACTED]@inner",
+            &["alice", "1234", "s3cr3t"][..],
+        ),
+    ] {
+        let redacted = redact_relay_url_for_debug(raw);
+        assert_eq!(redacted, expected, "raw: {raw}");
+        for word in forbidden {
+            assert!(
+                !redacted.contains(word),
+                "日志脱敏残留 {word:?}: raw={raw}, redacted={redacted}"
+            );
+        }
+    }
+
     // 多轮编码与大小写混淆的 token / node_id 参数必须全部剥离。
     let normalized = build_relay_ws_url_normalized(
         "wss://relay.example.com/?TOKEN=a&%2574oken=b&%74oken=c&NODE_ID=evil&%256eode_id=bad&ok=1",
@@ -165,7 +269,8 @@ fn sanitize_redact_and_query_filter_cover_nested_at_secret_numeric_pass_and_doub
         "node_id",
         "real-hub",
         true,
-    );
+    )
+    .expect("normalized");
     assert_eq!(
         normalized,
         "wss://relay.example.com/hub?node_id=real-hub&ok=1"

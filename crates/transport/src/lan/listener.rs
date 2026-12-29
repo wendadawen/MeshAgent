@@ -173,7 +173,7 @@ async fn upgrade_and_enqueue(
     let held_preauth = StdMutex::new(preauth_permit);
     let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let socket = tokio_tungstenite::accept_hdr_async_with_config(
-            limited,
+            crate::shared::DeferCloseStream::new(limited),
             |req: &Request, resp: Response| {
                 // 原生客户端不发送浏览器 Origin 头；直接拦截以杜绝网页跨站 WebSocket 劫持/耗尽攻击。
                 if req.headers().contains_key(ORIGIN) {

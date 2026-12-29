@@ -29,8 +29,10 @@ fn craft_zstd_frame_with_window_log(window_log: u8) -> Vec<u8> {
 }
 
 fn wire_bytes(frame: &EncodedFrame) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + frame.body().len());
-    out.push(frame.tag());
+    let mut out = Vec::with_capacity(usize::from(frame.tag().is_some()) + frame.body().len());
+    if let Some(tag) = frame.tag() {
+        out.push(tag);
+    }
     out.extend_from_slice(frame.body());
     out
 }
@@ -66,7 +68,7 @@ fn small_frames_bypass_compression_and_large_json_compresses_strongly() {
     let encoded_small = comp
         .encode(small.to_vec(), 1024 * 1024)
         .expect("encode small");
-    assert_eq!(encoded_small.tag(), CODEC_RAW);
+    assert_eq!(encoded_small.tag(), Some(CODEC_RAW));
     assert!(comp.compressor.is_none(), "小帧直通不应分配 ZSTD_CCtx");
     assert_eq!(
         decode_sync(&mut decomp, &wire_bytes(&encoded_small), 1024 * 1024).expect("decode small"),
@@ -87,7 +89,7 @@ fn small_frames_bypass_compression_and_large_json_compresses_strongly() {
     let encoded_big = comp
         .encode(big_json.as_bytes().to_vec(), 1024 * 1024)
         .expect("encode big");
-    assert_eq!(encoded_big.tag(), CODEC_ZSTD);
+    assert_eq!(encoded_big.tag(), Some(CODEC_ZSTD));
     assert!(
         (1 + encoded_big.body().len()) * 5 < big_json.len(),
         "大型 JSON 帧压缩率应优于 5x（实际 {} -> {}）",
@@ -116,7 +118,7 @@ fn base64_random_payload_recovers_expansion_and_incompressible_falls_back_to_raw
     let enc_raw = comp
         .encode(raw_bin.clone(), 1024 * 1024)
         .expect("encode raw");
-    assert_eq!(enc_raw.tag(), CODEC_RAW);
+    assert_eq!(enc_raw.tag(), Some(CODEC_RAW));
     assert_eq!(enc_raw.body().len(), raw_bin.len());
 
     // 不可压缩帧触发 dstSize_tooSmall 后，复用压缩器必须保持完好并正常压缩下一帧 Base64 负载。
@@ -124,7 +126,7 @@ fn base64_random_payload_recovers_expansion_and_incompressible_falls_back_to_raw
     let enc_b64 = comp
         .encode(b64.as_bytes().to_vec(), 1024 * 1024)
         .expect("encode b64");
-    assert_eq!(enc_b64.tag(), CODEC_ZSTD);
+    assert_eq!(enc_b64.tag(), Some(CODEC_ZSTD));
     assert!(
         1 + enc_b64.body().len() < raw_bin.len() + raw_bin.len() / 10,
         "Base64 膨胀应被大幅回收（原始 {} -> b64 {} -> zstd {}）",
@@ -146,7 +148,7 @@ fn decode_blocks_compression_bomb_and_unknown_tags() {
     // 1. 常规 512 KiB 压缩炸弹在预认证期必须被立即拦截
     let bomb_plain = vec![b'A'; 512 * 1024];
     let bomb_encoded = comp.encode(bomb_plain, 1024 * 1024).expect("encode bomb");
-    assert_eq!(bomb_encoded.tag(), CODEC_ZSTD);
+    assert_eq!(bomb_encoded.tag(), Some(CODEC_ZSTD));
     assert!(bomb_encoded.body().len() < 1024);
     assert!(
         decode_sync(
@@ -297,8 +299,9 @@ async fn decode_via_start(
     offset: usize,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    match start_decode_frame(decompressor, buf, offset, limit) {
+    match start_decode_frame(decompressor, buf, offset, limit, false) {
         DecodeStep::Ready(res) => res,
+        DecodeStep::ReadyLegacyJson(plain) => Ok(plain),
         DecodeStep::Offloaded(handle) => {
             let (dec, res) = handle.await.expect("join decode");
             *decompressor = Some(dec);
@@ -334,12 +337,12 @@ async fn async_codec_reuses_contexts_across_mixed_sizes_and_offloads_large_frame
             .await
             .expect("async encode");
         if plain.len() < COMPRESS_MIN_BYTES {
-            assert_eq!(encoded.tag(), CODEC_RAW, "case {idx}");
+            assert_eq!(encoded.tag(), Some(CODEC_RAW), "case {idx}");
         }
         // 模拟 Noise 单分片解密输出（带 1 字节前导分片标记 offset=1）
         let mut framed = Vec::with_capacity(2 + encoded.body().len());
         framed.push(0x01);
-        framed.push(encoded.tag());
+        framed.push(encoded.tag().expect("encoded tag"));
         framed.extend_from_slice(encoded.body());
         let decoded = decode_via_start(&mut decompressor, framed, 1, limit)
             .await
@@ -367,10 +370,42 @@ async fn async_codec_reuses_contexts_across_mixed_sizes_and_offloads_large_frame
         .await
         .expect("encode after bomb");
     let mut framed_after = Vec::with_capacity(1 + enc_after.body().len());
-    framed_after.push(enc_after.tag());
+    framed_after.push(enc_after.tag().expect("after tag"));
     framed_after.extend_from_slice(enc_after.body());
     let dec_after = decode_via_start(&mut decompressor, framed_after, 0, limit)
         .await
         .expect("decode after bomb");
     assert_eq!(dec_after, after);
+}
+
+#[test]
+fn start_decode_frame_allows_legacy_json_only_when_enabled_and_bounded() {
+    let mut decompressor = Some(FrameDecompressor::new());
+    let hello = br#"{"frame":"hello","protocol_version":4}"#;
+    let mut framed = vec![0x01];
+    framed.extend_from_slice(hello);
+
+    match start_decode_frame(
+        &mut decompressor,
+        framed.clone(),
+        1,
+        PRE_AUTH_DECODE_LIMIT,
+        true,
+    ) {
+        DecodeStep::ReadyLegacyJson(out) => assert_eq!(out, hello),
+        _ => panic!("首帧 0x7b 应按旧版纯 JSON 直通"),
+    }
+
+    match start_decode_frame(&mut decompressor, framed, 1, PRE_AUTH_DECODE_LIMIT, false) {
+        DecodeStep::Ready(Err(err)) => {
+            assert!(err.to_string().contains("未知传输帧编码标记: 0x7b"));
+        }
+        _ => panic!("非首帧 0x7b 必须被拒绝"),
+    }
+
+    let oversized = vec![b'{'; PRE_AUTH_DECODE_LIMIT + 1];
+    match start_decode_frame(&mut decompressor, oversized, 0, PRE_AUTH_DECODE_LIMIT, true) {
+        DecodeStep::Ready(Err(err)) => assert!(err.to_string().contains("超出大小上限")),
+        _ => panic!("超限旧版纯 JSON 必须被拒绝"),
+    }
 }

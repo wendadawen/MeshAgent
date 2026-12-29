@@ -19,6 +19,8 @@ mod traits;
 #[cfg(feature = "full")]
 mod ws;
 #[cfg(feature = "full")]
+mod ws_tls;
+#[cfg(feature = "full")]
 mod wss;
 
 #[cfg(feature = "full")]

@@ -23,6 +23,8 @@ pub(crate) const MAX_PAIRING_LAN_ADDRS: usize = 16;
 /// 配对码原始文本与清洗后最大长度上限（防止超大 Base64 载荷耗尽内存）。
 const MAX_PAIRING_RAW_BYTES: usize = 16 * 1024;
 const MAX_PAIRING_CLEAN_BYTES: usize = 8 * 1024;
+/// 配对码设备名称最大字符数上限（与服务端名称校验保持一致）。
+const MAX_PAIRING_NAME_CHARS: usize = 128;
 
 /// 一次性配对码载荷。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,12 +78,26 @@ pub enum PairingError {
     InvalidHubPubKey(String),
 }
 
-fn contains_control_or_bidi(s: &str) -> bool {
+fn contains_forbidden_name_char(s: &str) -> bool {
     s.chars().any(|ch| {
         ch.is_control()
             || matches!(
                 ch,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{3164}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
             )
     })
 }
@@ -126,7 +142,7 @@ impl PairingPayload {
         let bytes = URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|err| PairingError::InvalidBase64(err.to_string()))?;
-        let payload: Self = serde_json::from_slice(&bytes)
+        let mut payload: Self = serde_json::from_slice(&bytes)
             .map_err(|err| PairingError::InvalidJson(err.to_string()))?;
         if payload.version != 1 {
             return Err(PairingError::UnsupportedVersion(payload.version));
@@ -136,14 +152,23 @@ impl PairingPayload {
                 "配对码节点 ID 不能为空且须为合法 ASCII 标识符".into(),
             ));
         }
-        if contains_control_or_bidi(&payload.name) {
+        if payload.name.chars().count() > MAX_PAIRING_NAME_CHARS
+            || contains_forbidden_name_char(&payload.name)
+        {
             return Err(PairingError::InvalidJson(
-                "配对码设备名称不允许包含控制字符或双向文本控制符".into(),
+                "配对码设备名称须为 1..=128 个可见字符且不得包含控制或不可见字符".into(),
             ));
         }
-        if payload.secret.trim().is_empty() || contains_control_or_bidi(&payload.secret) {
+        let trimmed_name = payload.name.trim();
+        if trimmed_name.is_empty() {
             return Err(PairingError::InvalidJson(
-                "配对码密钥不能为空且不得包含控制字符或双向文本控制符".into(),
+                "配对码设备名称须为 1..=128 个可见字符且不得包含控制或不可见字符".into(),
+            ));
+        }
+        payload.name = trimmed_name.to_owned();
+        if payload.secret.trim().is_empty() || contains_forbidden_name_char(&payload.secret) {
+            return Err(PairingError::InvalidJson(
+                "配对码密钥不能为空且不得包含控制或不可见字符".into(),
             ));
         }
         if payload.expires_at <= 0 || payload.expires_at <= current_unix_secs()? {
@@ -379,8 +404,50 @@ mod tests {
             Err(PairingError::InvalidJson(_))
         ));
 
-        // 3. name / secret 包含控制字符或 BiDi 控制符
-        for bad_text in ["Hub\nFake", "Hub\x00", "Hub\u{202E}txt", "Hub\u{2066}x"] {
+        // 3. name 空值/超长，以及 name / secret 包含控制、BiDi 或零宽不可见伪造字符
+        for bad_name in ["", "   ", &"n".repeat(MAX_PAIRING_NAME_CHARS + 1)] {
+            let mut p = valid.clone();
+            p.name = bad_name.into();
+            assert!(
+                PairingPayload::decode(&p.encode().expect("encode")).is_err(),
+                "必须拒绝空或超长 name（len={}）",
+                bad_name.len()
+            );
+        }
+        let mut exact_max_name = valid.clone();
+        exact_max_name.name = "n".repeat(MAX_PAIRING_NAME_CHARS);
+        assert!(PairingPayload::decode(&exact_max_name.encode().expect("encode")).is_ok());
+
+        // 带首尾空白的合法名称必须写回 trim 后的规范值，使校验对象与落库值一致。
+        let mut padded_name = valid.clone();
+        padded_name.name = "  MacBook Pro  ".into();
+        let decoded_padded =
+            PairingPayload::decode(&padded_name.encode().expect("encode")).expect("decode padded");
+        assert_eq!(decoded_padded.name, "MacBook Pro");
+
+        // 原始长度超限（即使 trim 后未超限）也必须拒绝，防止绕过长度校验。
+        let mut padded_overlong = valid.clone();
+        padded_overlong.name = format!("{}MacBook Pro", " ".repeat(MAX_PAIRING_NAME_CHARS));
+        assert!(PairingPayload::decode(&padded_overlong.encode().expect("encode")).is_err());
+
+        for bad_text in [
+            "Hub\nFake",
+            "Hub\x00",
+            "Hub\u{202E}txt",
+            "Hub\u{2066}x",
+            "Hub\u{200B}x",
+            "Hub\u{200C}x",
+            "Hub\u{200D}x",
+            "Hub\u{2060}x",
+            "Hub\u{FEFF}x",
+            "Hub\u{2028}x",
+            "Hub\u{2029}x",
+            "Hub\u{00AD}x",
+            "Hub\u{3164}x",
+            "Hub\u{115F}x",
+            "Hub\u{180E}x",
+            "Hub\u{FFA0}x",
+        ] {
             let mut bad_name = valid.clone();
             bad_name.name = bad_text.into();
             assert!(

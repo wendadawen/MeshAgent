@@ -20,8 +20,21 @@ const V4_PROBES: &[&str] = &[
 
 const V6_PROBES: &[&str] = &["[fd00::1]:80", "[fc00::1]:80", "[2001:db8::1]:80"];
 
-/// 通配监听枚举同族活跃网卡并结合路由出口排序，裁剪至配对码上限后末尾追加同族回环；具体地址也须能通过配对解码校验。
+/// 探测当前平台 IPv6 套接字默认是否开启双栈（`IPV6_V6ONLY == false`）。
+fn probe_ipv6_dual_stack() -> bool {
+    socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
+        .and_then(|sock| sock.only_v6())
+        .map(|v6_only| !v6_only)
+        .unwrap_or(false)
+}
+
+/// 通配监听枚举活跃网卡并结合路由出口排序（`[::]:port` 在双栈下同时枚举 IPv4 私网与 IPv6 ULA），
+/// 裁剪至配对码上限后末尾追加同族回环；具体地址也须能通过配对解码校验。
 pub fn detect_lan_addrs(listen_addr: &str) -> Vec<String> {
+    detect_lan_addrs_inner(listen_addr, probe_ipv6_dual_stack())
+}
+
+fn detect_lan_addrs_inner(listen_addr: &str, v6_dual_stack: bool) -> Vec<String> {
     let Ok(addr) = listen_addr.parse::<SocketAddr>() else {
         return Vec::new();
     };
@@ -31,21 +44,47 @@ pub fn detect_lan_addrs(listen_addr: &str) -> Vec<String> {
             .into_iter()
             .collect();
     }
-    let (probes, loopback_ip) = if addr.is_ipv4() {
-        (V4_PROBES, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    let loopback_ip = if addr.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
-        (V6_PROBES, IpAddr::V6(Ipv6Addr::LOCALHOST))
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
     };
     let mut loopback = addr;
     loopback.set_ip(loopback_ip);
     if !is_allowed_lan_addr(loopback) {
         return Vec::new();
     }
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let include_v4 = addr.is_ipv4() || v6_dual_stack;
+    let include_v6 = addr.is_ipv6();
+    collect_and_rank_lan_addrs(&interfaces, include_v4, include_v6, addr.port(), loopback)
+}
+
+fn collect_and_rank_lan_addrs(
+    interfaces: &[Interface],
+    include_v4: bool,
+    include_v6: bool,
+    port: u16,
+    loopback: SocketAddr,
+) -> Vec<String> {
     let mut found = Vec::new();
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        collect_interface_addrs(&interfaces, addr.is_ipv4(), addr.port(), &mut found);
+    let mut routed = Vec::new();
+    if include_v4 {
+        collect_interface_addrs(interfaces, true, port, &mut found);
+        routed.extend(probe_route_egress(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port,
+            V4_PROBES,
+        ));
     }
-    let routed = probe_route_egress(addr.ip(), addr.port(), probes);
+    if include_v6 {
+        collect_interface_addrs(interfaces, false, port, &mut found);
+        routed.extend(probe_route_egress(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            port,
+            V6_PROBES,
+        ));
+    }
     for candidate in &routed {
         if !found.contains(candidate) {
             found.push(*candidate);
@@ -214,27 +253,60 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_v6_only_advertises_valid_v6_candidates() {
-        let addrs = detect_lan_addrs("[::]:39771");
-        assert!(addrs.len() <= MAX_PAIRING_LAN_ADDRS);
-        assert_eq!(addrs.last().map(String::as_str), Some("[::1]:39771"));
-        for addr in &addrs {
+    fn wildcard_v6_respects_dual_stack_flag_and_v6only_stays_v6() {
+        // v6-only 模式仅枚举 IPv6 候选。
+        let v6_only = detect_lan_addrs_inner("[::]:39771", false);
+        assert!(v6_only.len() <= MAX_PAIRING_LAN_ADDRS);
+        assert_eq!(v6_only.last().map(String::as_str), Some("[::1]:39771"));
+        for addr in &v6_only {
             let addr: SocketAddr = addr.parse().expect("候选地址");
             assert!(addr.is_ipv6() && is_allowed_lan_addr(addr));
             assert_eq!(addr.port(), 39771);
         }
+        // 双栈模式同时枚举 IPv4 私网与 IPv6 ULA 候选，且默认 detect_lan_addrs 与系统 IPV6_V6ONLY 一致。
+        let dual = detect_lan_addrs_inner("[::]:39771", true);
+        assert!(dual.len() <= MAX_PAIRING_LAN_ADDRS);
+        assert_eq!(dual.last().map(String::as_str), Some("[::1]:39771"));
+        for addr in &dual {
+            let addr: SocketAddr = addr.parse().expect("双栈候选地址");
+            assert!(is_allowed_lan_addr(addr));
+            assert_eq!(addr.port(), 39771);
+        }
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            let mut active = Vec::new();
-            collect_interface_addrs(&interfaces, false, 39771, &mut active);
-            if active.len() < MAX_PAIRING_LAN_ADDRS {
-                for expected in active {
+            let mut active_v4 = Vec::new();
+            let mut active_v6 = Vec::new();
+            collect_interface_addrs(&interfaces, true, 39771, &mut active_v4);
+            collect_interface_addrs(&interfaces, false, 39771, &mut active_v6);
+            if active_v4.len() + active_v6.len() < MAX_PAIRING_LAN_ADDRS {
+                for expected in active_v4.into_iter().chain(active_v6) {
                     assert!(
-                        addrs.contains(&expected.to_string()),
-                        "漏掉活跃 IPv6 ULA 网卡地址: {expected}"
+                        dual.contains(&expected.to_string()),
+                        "双栈模式漏掉活跃网卡地址: {expected}"
                     );
                 }
             }
         }
+        // 使用模拟网卡确定性覆盖仅 IPv4 私网 + IPv6 ULA 双栈枚举场景。
+        let ula: Ipv6Addr = "fd12:3456::9".parse().expect("ula");
+        let mock = vec![
+            mock_v4_iface("en0", Ipv4Addr::new(192, 168, 31, 158), IfOperStatus::Up),
+            mock_v6_iface("utun-v6", ula, IfOperStatus::Up),
+        ];
+        let v6_lo = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 39771);
+        let mut dual_found = Vec::new();
+        collect_interface_addrs(&mock, true, 39771, &mut dual_found);
+        collect_interface_addrs(&mock, false, 39771, &mut dual_found);
+        let dual_res = finalize_lan_addrs(dual_found, &[], v6_lo);
+        assert!(dual_res.contains(&"192.168.31.158:39771".to_owned()));
+        assert!(dual_res.contains(&format!("[{ula}]:39771")));
+        assert_eq!(dual_res.last().map(String::as_str), Some("[::1]:39771"));
+
+        let mut v6_only_found = Vec::new();
+        collect_interface_addrs(&mock, false, 39771, &mut v6_only_found);
+        let v6_only_res = finalize_lan_addrs(v6_only_found, &[], v6_lo);
+        assert!(!v6_only_res.contains(&"192.168.31.158:39771".to_owned()));
+        assert!(v6_only_res.contains(&format!("[{ula}]:39771")));
+
         for bad in ["8.8.8.8:80", "[fd00::1%2]:80", "[::]:0", "bad"] {
             assert!(detect_lan_addrs(bad).is_empty());
         }

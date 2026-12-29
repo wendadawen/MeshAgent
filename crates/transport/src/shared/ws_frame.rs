@@ -24,7 +24,7 @@ pub const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// 单帧（含刷出）无进展超时与整条消息的绝对上限。
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const WS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 业务数据通道 WebSocket 安全配置（单帧 64 KiB + 单消息 36 MiB + 256 KiB 紧凑写缓冲上限）。
 pub fn ws_config() -> WebSocketConfig {

@@ -48,9 +48,12 @@ pub(super) fn validate_node_id(node_id: &str) -> Result<(), TransportError> {
     Ok(())
 }
 
-/// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
-/// 拒绝首尾空白/控制字符、非法 UTF-8 百分比编码及任何重复 `token` 参数中的 CRLF。
-pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
+/// 校验并按 `http::Uri` 严格拆解中继地址（`check_query` 为真时同步校验查询串）：
+/// 返回 `(小写协议, authority, path, optional_query)`。
+fn parse_relay_uri(
+    raw: &str,
+    check_query: bool,
+) -> Result<(String, String, String, Option<String>), TransportError> {
     if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) || raw.trim() != raw {
         return Err(TransportError::Connect(
             "中继地址不允许包含首尾空白或控制字符".into(),
@@ -111,12 +114,22 @@ pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
             "非本机中继地址必须使用 wss:// 加密传输".into(),
         ));
     }
-    validate_relay_query(raw)?;
-    Ok(format!(
-        "{}{}",
+    if check_query {
+        validate_relay_query(raw)?;
+    }
+    Ok((
         scheme.to_ascii_lowercase(),
-        &raw[scheme.len()..]
+        raw_auth.to_owned(),
+        uri.path().to_owned(),
+        uri.query().map(str::to_owned),
     ))
+}
+
+/// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
+/// 拒绝首尾空白/控制字符、非法 UTF-8 百分比编码及任何重复 `token` 参数中的 CRLF。
+pub fn validate_relay_url(raw: &str) -> Result<String, TransportError> {
+    let (scheme, _, _, _) = parse_relay_uri(raw, true)?;
+    Ok(format!("{scheme}{}", &raw[scheme.len()..]))
 }
 
 const MAX_PERCENT_DECODE_PASSES: usize = 8;
@@ -191,11 +204,19 @@ fn validate_relay_query(raw: &str) -> Result<(), TransportError> {
 }
 
 /// 剥离中继地址上的查询参数、片段与用户信息（如 `?token=...`、`user:pass@`），避免泄露到配对码、存储或日志。
+/// 对已合法且 `authority` 不含 `@` 的 `ws://` / `wss://` URL 严格保留原 `scheme://authority`，绝不对合法 `host:port`
+/// 触发启发式 `strip_rest_credentials`，杜绝路径含 `@` 引发主机劫持与口令外泄。
 pub fn sanitize_relay_url_for_pairing(raw: &str) -> String {
     let trimmed = raw.trim();
     let base = trimmed.split(['?', '#']).next().unwrap_or("");
+    if let Ok((scheme, authority, path, _)) = parse_relay_uri(base, false) {
+        let clean_path = strip_path_credentials(&path, "", false);
+        return format!("{scheme}://{authority}{clean_path}")
+            .trim_end_matches('/')
+            .to_string();
+    }
     let (prefix, rest) = split_leading_scheme(base);
-    format!("{prefix}{}", strip_rest_credentials(rest, ""))
+    format!("{prefix}{}", strip_rest_credentials(rest, "", false))
         .trim_end_matches('/')
         .to_string()
 }
@@ -212,7 +233,10 @@ pub(crate) fn redact_relay_url_for_debug(raw: &str) -> String {
         None => (before_hash, false),
     };
     let (prefix, rest) = split_leading_scheme(base);
-    let mut out = format!("{prefix}{}", strip_rest_credentials(rest, "[REDACTED]@"));
+    let mut out = format!(
+        "{prefix}{}",
+        strip_rest_credentials(rest, "[REDACTED]@", true)
+    );
     if has_query {
         out.push_str("?[REDACTED]");
     }
@@ -234,9 +258,11 @@ fn is_plain_host_port(authority: &str) -> bool {
             return false;
         }
         return after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            || after.strip_prefix(':').is_some_and(|p| {
+                !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok_and(|port| port > 0)
+            });
     }
     match authority.split_once(':') {
         None => true,
@@ -304,7 +330,7 @@ fn strip_path_segments(path: &str, marker: &str) -> String {
     out
 }
 
-fn strip_path_credentials(path: &str, marker: &str) -> String {
+fn strip_path_credentials(path: &str, marker: &str, redact_colon_host_port: bool) -> String {
     if !path.contains('@') {
         return path.to_owned();
     }
@@ -319,41 +345,39 @@ fn strip_path_credentials(path: &str, marker: &str) -> String {
         return format!(
             "{}{}",
             strip_path_segments(before_scheme, marker),
-            strip_rest_credentials(nested_rest, marker)
+            strip_rest_credentials(nested_rest, marker, redact_colon_host_port)
         );
     }
     strip_path_segments(path, marker)
 }
 
-fn strip_rest_credentials(rest: &str, marker: &str) -> String {
+fn strip_rest_credentials(rest: &str, marker: &str, redact_colon_host_port: bool) -> String {
     let auth_end = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(auth_end);
     if let Some((_, host_port)) = authority.rsplit_once('@') {
         return format!(
             "{marker}{host_port}{}",
-            strip_path_credentials(path, marker)
+            strip_path_credentials(path, marker, redact_colon_host_port)
         );
     }
     if !path.is_empty() {
-        let path_before_scheme = path.find("://").map_or(path, |idx| &path[..idx]);
-        let suspect_user_pass = !is_plain_host_port(authority) || authority.contains(':');
-        if suspect_user_pass
-            && let Some(rel_at) = find_credential_at(if !is_plain_host_port(authority) {
-                rest
-            } else {
-                path_before_scheme
-            })
-        {
-            let at_pos = if !is_plain_host_port(authority) {
-                rel_at
-            } else {
-                auth_end + rel_at
-            };
+        let plain = is_plain_host_port(authority);
+        // 回退净化路径严禁把合法 `host:port`（含 `[::1]:443`）当凭据剥离；仅日志脱敏对非方括号 `host:port` 保守遮罩，
+        // 进入本分支时只可能为非法 authority 或日志脱敏模式，统一在完整 `rest` 上查找凭据 `@` 即可。
+        let suspect_user_pass = !plain
+            || (redact_colon_host_port && !authority.starts_with('[') && authority.contains(':'));
+        if suspect_user_pass && let Some(at_pos) = find_credential_at(rest) {
             let after_at = &rest[at_pos + 1..];
-            return format!("{marker}{}", strip_path_credentials(after_at, marker));
+            return format!(
+                "{marker}{}",
+                strip_path_credentials(after_at, marker, redact_colon_host_port)
+            );
         }
     }
-    format!("{authority}{}", strip_path_credentials(path, marker))
+    format!(
+        "{authority}{}",
+        strip_path_credentials(path, marker, redact_colon_host_port)
+    )
 }
 
 pub(super) fn build_relay_ws_url(
@@ -364,13 +388,7 @@ pub(super) fn build_relay_ws_url(
     include_query: bool,
 ) -> Result<String, TransportError> {
     let normalized = validate_relay_url(relay_url)?;
-    Ok(build_relay_ws_url_normalized(
-        &normalized,
-        route,
-        param_key,
-        param_val,
-        include_query,
-    ))
+    build_relay_ws_url_normalized(&normalized, route, param_key, param_val, include_query)
 }
 
 fn is_reserved_query_key(raw_key: &str, param_key: &str) -> bool {
@@ -381,19 +399,19 @@ fn is_reserved_query_key(raw_key: &str, param_key: &str) -> bool {
     decoded.eq_ignore_ascii_case("token") || decoded.eq_ignore_ascii_case(param_key)
 }
 
+/// 严格按 `http::Uri` 分离 `scheme`/`authority`/`path`/`query` 拼装请求地址，
+/// 绝不调用启发式 `strip_rest_credentials`，并在返回前复验 `scheme` 与 `authority` 未被改写。
 fn build_relay_ws_url_normalized(
     normalized: &str,
     route: &str,
     param_key: &str,
     param_val: &str,
     include_query: bool,
-) -> String {
-    let query = normalized
-        .split_once('?')
-        .map(|(_, q)| q.split('#').next().unwrap_or(""));
-    let base = sanitize_relay_url_for_pairing(normalized);
+) -> Result<String, TransportError> {
+    let (scheme, authority, raw_path, query) = parse_relay_uri(normalized, false)?;
+    let path = raw_path.trim_end_matches('/');
     let encoded_val = percent_encode_param(param_val);
-    let mut out = format!("{base}/{route}?{param_key}={encoded_val}");
+    let mut out = format!("{scheme}://{authority}{path}/{route}?{param_key}={encoded_val}");
     if include_query
         && let Some(q) = query
         && !q.is_empty()
@@ -410,7 +428,17 @@ fn build_relay_ws_url_normalized(
             out.push_str(pair);
         }
     }
-    out
+    let checked: Uri = out
+        .parse()
+        .map_err(|err| TransportError::Connect(format!("构造中继地址非法: {err}")))?;
+    if checked.scheme_str() != Some(scheme.as_str())
+        || checked.authority().map(|a| a.as_str()) != Some(authority.as_str())
+    {
+        return Err(TransportError::Connect(
+            "中继地址拼装异常：协议或主机端口发生偏移".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// 构造 Hub 侧连接中继的 HTTP 升级请求：将 `token` 从 URL 迁入 `Authorization: Bearer` 头，避免进入代理/反代访问日志。
@@ -422,7 +450,7 @@ pub(super) fn build_relay_request(
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, TransportError> {
     let normalized = validate_relay_url(relay_url)?;
     let token = extract_relay_token(&normalized);
-    let ws_url = build_relay_ws_url_normalized(&normalized, route, param_key, param_val, true);
+    let ws_url = build_relay_ws_url_normalized(&normalized, route, param_key, param_val, true)?;
     let mut req = ws_url
         .into_client_request()
         .map_err(|err| TransportError::Connect(format!("构造中继请求失败: {err}")))?;

@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -17,22 +17,23 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, lookup_host};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_EXTENSIONS;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::crypto::{handshake_pinned_initiator, require_pinned_pub_key};
 use crate::shared::{
-    LimitedStream, MAX_WS_FRAME_BYTES, WS_WRITE_TIMEOUT, configure_tcp_keepalive,
+    DeferCloseControl, DeferCloseStream, LimitedStream, WS_WRITE_TIMEOUT, configure_tcp_keepalive,
     send_fragmented_with_progress, unmap_ipv4, ws_config,
 };
 use crate::traits::{Channel, TransportError};
+use crate::ws_tls::{MaybeTlsClientStream, RustlsClientStream};
 
 /// 握手与鉴权完成前的底层读入字节上限（足敷 TLS 证书链 + HTTP 升级 + Noise XX + Hello）。
 pub(crate) const PRE_AUTH_READ_LIMIT: usize = 64 * 1024;
@@ -73,7 +74,8 @@ pub(crate) fn default_tls_client_config() -> Result<Arc<rustls::ClientConfig>, T
     }
 }
 
-type ClientSocket = WebSocketStream<MaybeTlsStream<LimitedStream<TcpStream>>>;
+type ClientSocket =
+    WebSocketStream<DeferCloseStream<MaybeTlsClientStream<LimitedStream<TcpStream>>>>;
 
 /// 明文 `ws://` 要求回环地址时，在建连前按 `unmap_ipv4` 过滤掉非回环候选地址，
 /// 避免先向非回环 IP 发出真实 TCP 握手，同时兼容 `::ffff:127.0.0.1`。
@@ -206,19 +208,27 @@ where
     configure_tcp_keepalive(&tcp);
     let (limited, budget) = LimitedStream::new(tcp, initial_read_limit);
 
-    let connector = if is_wss {
+    let transport_stream = if is_wss {
         let cfg = match tls_cfg {
             Some(c) => c,
             None => default_tls_client_config()?,
         };
-        Some(Connector::Rustls(cfg))
+        let tls = timeout_at(
+            deadline,
+            RustlsClientStream::connect(limited, cfg, connect_host),
+        )
+        .await
+        .map_err(|_| TransportError::Connect(format!("{display_target}: TLS 握手超时")))?
+        .map_err(|err| TransportError::Connect(format!("{display_target}: {err}")))?;
+        MaybeTlsClientStream::Rustls(Box::new(tls))
     } else {
-        Some(Connector::Plain)
+        MaybeTlsClientStream::Plain(limited)
     };
+    let defer_stream = DeferCloseStream::new(transport_stream);
 
     let (socket, response) = timeout_at(
         deadline,
-        tokio_tungstenite::client_async_tls_with_config(req, limited, Some(config), connector),
+        tokio_tungstenite::client_async_with_config(req, defer_stream, Some(config)),
     )
     .await
     .map_err(|_| TransportError::Connect(format!("{display_target}: WebSocket 握手超时")))?
@@ -261,15 +271,12 @@ pub(crate) async fn connect_encrypted_ws(
 type UnlockCallback = Box<dyn Fn() -> BoxFuture<'static, Result<(), TransportError>> + Send + Sync>;
 
 pub(crate) struct WsChannel<S> {
-    writer: Mutex<SplitSink<WebSocketStream<S>, Message>>,
-    reader: Mutex<SplitStream<WebSocketStream<S>>>,
+    writer: Mutex<SplitSink<WebSocketStream<DeferCloseStream<S>>, Message>>,
+    reader: Mutex<SplitStream<WebSocketStream<DeferCloseStream<S>>>>,
     peer: String,
     closed_tx: watch::Sender<bool>,
-    /// 对端已发来被动 `Close`：拦截新的 `send()`/`recv()`，但绝不先于写锁置位 `closed_tx` 强杀在途大帧。
-    peer_closing: AtomicBool,
-    /// 当前是否正在持锁分片直写多片大帧（> 64 KiB），暂缓 `recv()` 读入被动 `Close` 以防 `SendAfterClosing`。
-    sending_multi: AtomicBool,
-    send_multi_done: Notify,
+    /// 读写解耦的被动 `Close` 协调器：在途发送期间暂缓向 `tungstenite` 递交 `Close`，绝不暂停数据帧或 Ping/Pong 读取。
+    defer_close: DeferCloseControl,
     read_budget: Arc<AtomicUsize>,
     unlock_gate: Mutex<()>,
     on_unlock: Option<UnlockCallback>,
@@ -279,20 +286,20 @@ pub(crate) struct WsChannel<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
     pub(crate) fn new(
-        socket: WebSocketStream<S>,
+        mut socket: WebSocketStream<DeferCloseStream<S>>,
         peer: String,
         read_budget: Arc<AtomicUsize>,
         on_unlock: Option<UnlockCallback>,
     ) -> Self {
+        socket.get_mut().activate();
+        let defer_close = socket.get_ref().control();
         let (writer, reader) = socket.split();
         Self {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             peer,
             closed_tx: watch::Sender::new(false),
-            peer_closing: AtomicBool::new(false),
-            sending_multi: AtomicBool::new(false),
-            send_multi_done: Notify::new(),
+            defer_close,
             read_budget,
             unlock_gate: Mutex::new(()),
             on_unlock,
@@ -306,22 +313,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsChannel<S> {
     }
 
     fn is_closing(&self) -> bool {
-        *self.closed_tx.borrow() || self.peer_closing.load(Ordering::Acquire)
+        *self.closed_tx.borrow() || self.defer_close.is_peer_closing()
     }
 
-    /// 被动关闭时先标记 `peer_closing` 并等写锁完成再置位 `closed_tx` 刷出回执，绝不强杀在途出站大帧；
+    /// 被动关闭由 `DeferCloseStream` 保证在途发送已归零后才递交，此处只需置位 `closed_tx` 并刷出回执；
     /// 主动关闭立即置位 `closed_tx` 并限时发送关闭握手。
     async fn finish_close(&self, passive: bool) -> Result<(), TransportError> {
         if passive {
-            self.peer_closing.store(true, Ordering::Release);
             let mut closed_rx = self.closed_tx.subscribe();
             let mut writer = tokio::select! {
                 biased;
                 _ = closed_rx.changed() => return Ok(()),
                 guard = timeout(WS_CLOSE_TIMEOUT, self.writer.lock()) => match guard {
                     Ok(w) => w,
-                    // 写锁仍被健康大帧发送持有：交由发送方完成后自行置位 closed_tx 并刷出 Close 回执。
-                    Err(_) => return Ok(()),
+                    Err(_) => {
+                        self.mark_closed();
+                        return Ok(());
+                    }
                 },
             };
             self.mark_closed();
@@ -363,31 +371,11 @@ impl Drop for SendDropGuard<'_> {
     }
 }
 
-struct MultiSendGuard<'a> {
-    flag: &'a AtomicBool,
-    notify: &'a Notify,
-}
-
-impl<'a> MultiSendGuard<'a> {
-    fn enter(flag: &'a AtomicBool, notify: &'a Notify) -> Self {
-        flag.store(true, Ordering::Release);
-        notify.notify_waiters();
-        Self { flag, notify }
-    }
-}
-
-impl Drop for MultiSendGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-}
-
 #[async_trait]
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
     async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         let mut closed_rx = self.closed_tx.subscribe();
-        if *closed_rx.borrow() || self.peer_closing.load(Ordering::Acquire) {
+        if *closed_rx.borrow() || self.defer_close.is_peer_closing() {
             return Err(TransportError::Closed);
         }
         // 先等写锁完成再武装置毒守卫，防止并发等待超时误杀正在健康发送长消息的一方。
@@ -398,15 +386,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
                 guard.map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?
             }
         };
-        if *closed_rx.borrow() || self.peer_closing.load(Ordering::Acquire) {
+        if *closed_rx.borrow() {
             return Err(TransportError::Closed);
         }
+        let Some(_send_defer) = self.defer_close.try_enter_send() else {
+            return Err(TransportError::Closed);
+        };
         let mut guard = SendDropGuard {
             closed_tx: &self.closed_tx,
             armed: true,
         };
-        let _multi_guard = (payload.len() > MAX_WS_FRAME_BYTES)
-            .then(|| MultiSendGuard::enter(&self.sending_multi, &self.send_multi_done));
         let created_at = self.created_at;
         let last_write_us = Arc::clone(&self.last_write_us);
         tokio::select! {
@@ -427,10 +416,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
             }
         }
         guard.armed = false;
-        if self.peer_closing.load(Ordering::Acquire) {
-            self.mark_closed();
-            let _ = timeout(WS_CLOSE_TIMEOUT, writer.flush()).await;
-        }
+        // 若期间收到被动 Close，释放 _send_defer 会立即唤醒 recv() 递交并刷出 Close 回执，此处不提前置位 closed_tx。
         Ok(())
     }
 
@@ -438,32 +424,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         let mut closed_rx = self.closed_tx.subscribe();
         let mut reader = self.reader.lock().await;
         loop {
-            if self.is_closing() {
+            if *closed_rx.borrow() {
                 return Err(TransportError::Closed);
-            }
-            if self.sending_multi.load(Ordering::Acquire) {
-                let done = self.send_multi_done.notified();
-                tokio::pin!(done);
-                done.as_mut().enable();
-                if self.sending_multi.load(Ordering::Acquire) {
-                    tokio::select! {
-                        biased;
-                        _ = closed_rx.changed() => return Err(TransportError::Closed),
-                        () = &mut done => {}
-                    }
-                    continue;
-                }
-            }
-            let started = self.send_multi_done.notified();
-            tokio::pin!(started);
-            started.as_mut().enable();
-            if self.sending_multi.load(Ordering::Acquire) {
-                continue;
             }
             let item = tokio::select! {
                 biased;
                 _ = closed_rx.changed() => return Err(TransportError::Closed),
-                () = &mut started => continue,
                 item = reader.next() => item,
             };
             match item {

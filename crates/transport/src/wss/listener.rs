@@ -19,8 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::shared::{
-    HubCommand, RelayControlNotice, WS_WRITE_TIMEOUT, control_ws_config, is_valid_relay_id,
-    jitter_backoff, ws_config,
+    HubCommand, RelayControlNotice, control_ws_config, is_valid_relay_id, jitter_backoff, ws_config,
 };
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
@@ -33,6 +32,8 @@ const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_UNLOCKS: usize = 256;
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// 控制通道回复 `Pong` 刷出超时（严格短于 `UNLOCK_TIMEOUT`，避免阻塞主循环误杀在途 Link 鉴权）。
+const CONTROL_PONG_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_INFLIGHT_BRIDGES: usize = 64;
 /// 单条 `/bridge` 建桥 + Noise XX 握手合并总超时，防止半开建桥长期占槽。
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,6 +140,10 @@ impl Drop for WssListener {
 
 fn is_valid_conn_id(id: &str) -> bool {
     is_valid_relay_id(id)
+}
+
+async fn flush_control_pong<S: SinkExt<Message> + Unpin>(ws: &mut S, budget: Duration) -> bool {
+    matches!(tokio::time::timeout(budget, ws.flush()).await, Ok(Ok(())))
 }
 
 async fn hub_control_loop(
@@ -249,11 +254,8 @@ async fn hub_control_loop(
                                     Err(_) => {}
                                 },
                                 Message::Ping(_) => {
-                                    // tungstenite 已自动排队 Pong，限时刷出即可；超时或底层写错均立即重连。
-                                    if !matches!(
-                                        tokio::time::timeout(WS_WRITE_TIMEOUT, ws.flush()).await,
-                                        Ok(Ok(()))
-                                    ) {
+                                    // tungstenite 已自动排队 Pong，限时 2s 刷出；超时或写错立即重连，避免阻塞 Accept/Unlock。
+                                    if !flush_control_pong(&mut ws, CONTROL_PONG_TIMEOUT).await {
                                         break;
                                     }
                                 }
@@ -440,5 +442,51 @@ mod tests {
         pending.resolve("cid-same", true);
         assert_eq!(rx1.try_recv(), Ok(true));
         assert_eq!(rx2.try_recv(), Ok(true));
+    }
+
+    #[tokio::test]
+    async fn control_pong_flush_times_out_well_before_unlock_timeout() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct StalledFlushSink;
+        impl futures_util::Sink<Message> for StalledFlushSink {
+            type Error = std::io::Error;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        assert!(CONTROL_PONG_TIMEOUT <= Duration::from_secs(3));
+        assert!(CONTROL_PONG_TIMEOUT < UNLOCK_TIMEOUT);
+
+        let mut stalled = StalledFlushSink;
+        let started = Instant::now();
+        let ok = flush_control_pong(&mut stalled, Duration::from_millis(60)).await;
+        assert!(!ok, "卡住的 Pong 刷出必须在超时后返回 false 触发重连");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let mut healthy = Box::pin(futures_util::sink::unfold((), |(), _: Message| {
+            std::future::ready(Ok::<(), std::io::Error>(()))
+        }));
+        assert!(flush_control_pong(&mut healthy, CONTROL_PONG_TIMEOUT).await);
     }
 }

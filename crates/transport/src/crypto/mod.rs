@@ -160,7 +160,8 @@ impl NoiseCipher {
     ) -> Result<(Vec<u8>, u64), TransportError> {
         let tag = frame.tag();
         let body = frame.body();
-        let total_plain_len = 1 + body.len();
+        let tag_len = usize::from(tag.is_some());
+        let total_plain_len = tag_len + body.len();
         let chunk_count = total_plain_len.div_ceil(CHUNK_PLAIN_MAX).max(1);
         let next_nonce = cur_nonce
             .checked_add(chunk_count as u64)
@@ -181,8 +182,12 @@ impl NoiseCipher {
             plain_buf.clear();
             plain_buf.push(flag);
             let data_cap = if idx == 0 {
-                plain_buf.push(tag);
-                CHUNK_PLAIN_MAX - 1
+                if let Some(t) = tag {
+                    plain_buf.push(t);
+                    CHUNK_PLAIN_MAX - 1
+                } else {
+                    CHUNK_PLAIN_MAX
+                }
             } else {
                 CHUNK_PLAIN_MAX
             };
@@ -360,6 +365,8 @@ pub(crate) struct EncryptedChannel {
     unlock_gate: Mutex<()>,
     inner_unlocked: AtomicBool,
     large_frames_unlocked: AtomicBool,
+    /// 首帧识别到旧版 v4 纯 JSON（`0x7b`）后置位，确保回发的 `Rejected`（`ProtocolMismatch`）同样不插编码头。
+    legacy_json_peer: AtomicBool,
     poisoned_tx: watch::Sender<bool>,
 }
 
@@ -381,6 +388,7 @@ impl EncryptedChannel {
             unlock_gate: Mutex::new(()),
             inner_unlocked: AtomicBool::new(false),
             large_frames_unlocked: AtomicBool::new(large_frames_unlocked),
+            legacy_json_peer: AtomicBool::new(false),
             poisoned_tx: watch::Sender::new(false),
         })
     }
@@ -424,7 +432,17 @@ impl Channel for EncryptedChannel {
             return Err(TransportError::Closed);
         }
         // 在拿锁、加密与置毒前先校验上限并完成 Zstd 压缩，避免阻塞发送门控锁或误伤健康会话。
-        let encoded = encode_frame_async(&self.compressor, payload, MAX_FRAME_BYTES).await?;
+        let encoded = if self.legacy_json_peer.load(Ordering::Acquire) {
+            if payload.len() > PRE_AUTH_DECODE_LIMIT {
+                return Err(TransportError::Codec(format!(
+                    "旧版纯 JSON 帧超出预认证大小上限（{} > {PRE_AUTH_DECODE_LIMIT}）",
+                    payload.len()
+                )));
+            }
+            EncodedFrame::LegacyJson(payload)
+        } else {
+            encode_frame_async(&self.compressor, payload, MAX_FRAME_BYTES).await?
+        };
         let mut send_nonce = self.send_gate.lock().await;
         if self.is_poisoned() {
             return Err(TransportError::Closed);
@@ -469,6 +487,7 @@ impl Channel for EncryptedChannel {
             }
             res = self.inner.recv() => res,
         };
+        let is_first_frame = gate.nonce == 0;
         let (decrypted, limit) = match recv_res {
             Ok(None) => return Ok(None),
             Ok(Some(bytes)) => {
@@ -490,13 +509,19 @@ impl Channel for EncryptedChannel {
             }
             Err(err) => return self.poison_and_close(err).await,
         };
+        // 仅首帧允许旧版 v4 纯 JSON（0x7b）；非首帧严禁无编码头直通。
         let decoded = match start_decode_frame(
             &mut gate.decompressor,
             decrypted.buf,
             decrypted.offset,
             limit,
+            is_first_frame,
         ) {
             DecodeStep::Ready(res) => res,
+            DecodeStep::ReadyLegacyJson(plain) => {
+                self.legacy_json_peer.store(true, Ordering::Release);
+                Ok(plain)
+            }
             DecodeStep::Offloaded(handle) => {
                 gate.pending_decode = Some(handle);
                 match gate.finish_pending().await {
@@ -528,12 +553,22 @@ impl Channel for EncryptedChannel {
         if self.is_poisoned() {
             return Err(TransportError::Closed);
         }
+        if self.legacy_json_peer.load(Ordering::Acquire) {
+            return Err(TransportError::Codec(
+                "旧版纯 JSON 会话仅允许下发 ProtocolMismatch，拒绝解锁大帧".into(),
+            ));
+        }
         if self.inner_unlocked.load(Ordering::Acquire) {
             return Ok(());
         }
         let _guard = self.unlock_gate.lock().await;
         if self.is_poisoned() {
             return Err(TransportError::Closed);
+        }
+        if self.legacy_json_peer.load(Ordering::Acquire) {
+            return Err(TransportError::Codec(
+                "旧版纯 JSON 会话仅允许下发 ProtocolMismatch，拒绝解锁大帧".into(),
+            ));
         }
         if self.inner_unlocked.load(Ordering::Acquire) {
             return Ok(());
