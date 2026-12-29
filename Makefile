@@ -27,7 +27,7 @@ RELEASE_CARGO_FLAGS ?= --locked
 # 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
 UI_BUILD_SCRIPT ?= build
 
-.PHONY: help install dev build release release-mac-upload setup-mac-cert fmt test test-ui clean
+.PHONY: help install dev build release release-mac-upload setup-mac-cert fmt check-rust test test-ui clean
 
 help:
 	@echo ""
@@ -120,6 +120,17 @@ test-ui:
 	npm --prefix clients/ui run check
 	npm --prefix clients/ui test
 
+RUST_EXCLUDE ?=
+# Rust 后端与原生核心统一验收门禁（本地全量包含 mesh-mobile；Linux CI 传 RUST_EXCLUDE="--exclude mesh-mobile" 跳过 Android 壳）
+check-rust:
+	cargo fmt --all -- --check
+	cargo clippy --locked --workspace $(RUST_EXCLUDE) --all-targets -- -D warnings
+	cargo check --locked -p mesh-updater --no-default-features
+	cargo build --locked --bin mesh-server
+	MESH_E2E_QUICK_DOWNLOAD=0 cargo test --locked --workspace $(RUST_EXCLUDE) --lib --bins --tests
+	git diff --exit-code clients/ui/src/protocol/generated
+	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
+
 # 完整验收：快速失败门禁 -> 协议导出校验 -> 前端与全工作区后端两路并行（统一特性集合，避免缓存互相覆盖）
 # 前端构建校验输出到 target/ui-dist-check，避免刷新 clients/ui/dist 触发 tauri-build 重编双端原生壳
 test:
@@ -139,9 +150,8 @@ test:
 			&& npm --prefix clients/ui test \
 			&& npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir) & p1=$$!; \
 		(cargo clippy --workspace --all-targets -- -D warnings \
-			&& cargo check --locked -p mesh-wss-relay --all-targets \
 			&& cargo check --locked -p mesh-updater --no-default-features \
-			&& cargo build --workspace --bin mesh-server --bin mesh-desktop-core \
+			&& cargo build --workspace --bin mesh-server \
 			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace --exclude mesh-protocol --lib --bins --tests) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 

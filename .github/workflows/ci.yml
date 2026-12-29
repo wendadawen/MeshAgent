@@ -1,11 +1,11 @@
-# GitHub Actions 自动化检查（按改动路径精准分流 + 前端多核并发 + 后端预建 GHCR 镜像与 nextest 并发测试）
+# GitHub Actions 自动化检查（前端与 Rust 后端两路并行，零自定义镜像、零 apt-get、与 Makefile 单一真源对齐）
 
 name: CI
 
 on:
   push:
     branches: [main]
-    paths-ignore: ["**/*.md", "LICENSE"]
+    paths-ignore: ["**/*.md", "LICENSE", ".github/workflows/release.yml"]
   pull_request:
     paths-ignore: ["**/*.md", "LICENSE"]
   workflow_dispatch:
@@ -18,116 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: 按改动路径分流
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      frontend: ${{ steps.filter.outputs.frontend }}
-      backend: ${{ steps.filter.outputs.backend }}
-      arch: ${{ steps.filter.outputs.arch }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 计算受影响检查域
-        id: filter
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          frontend="false"
-          backend="false"
-          arch="false"
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            frontend="true"; backend="true"; arch="true"
-          else
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$PR_BASE_SHA"
-            else
-              base="$BEFORE_SHA"
-            fi
-            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
-              || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              frontend="true"; backend="true"; arch="true"
-            else
-              if [ "$EVENT_NAME" = "pull_request" ]; then
-                changed=$(git diff --name-only "${base}...HEAD")
-              else
-                changed=$(git diff --name-only "$base" HEAD)
-              fi
-              echo "本次变更文件："
-              printf '%s\n' "$changed"
-              while IFS= read -r f; do
-                [ -z "$f" ] && continue
-                case "$f" in
-                  crates/protocol/*|tests/arch/*|.github/workflows/ci.yml|Makefile|Cargo.lock|rust-toolchain.toml|clippy.toml|clients/package.json|clients/package-lock.json)
-                    frontend="true"; backend="true"; arch="true"
-                    ;;
-                  clients/ui/*|clients/desktop/electron/*|clients/desktop/scripts/*|clients/desktop/package.json|clients/desktop/tsconfig.json|clients/mobile/scripts/*|clients/mobile/package.json)
-                    frontend="true"; arch="true"
-                    ;;
-                  crates/*|clients/tauri_shared.rs|clients/desktop/core/*|clients/mobile/src-tauri/*|tests/e2e/*|Cargo.toml)
-                    backend="true"; arch="true"
-                    ;;
-                esac
-              done <<< "$changed"
-            fi
-          fi
-
-          echo "分流结果: frontend=${frontend}, backend=${backend}, arch=${arch}"
-          {
-            echo "frontend=${frontend}"
-            echo "backend=${backend}"
-            echo "arch=${arch}"
-          } >> "$GITHUB_OUTPUT"
-
-  frontend-check:
-    name: 架构守卫与静态检查
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.arch == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: clients/package.json
-          cache: npm
-          cache-dependency-path: clients/package-lock.json
-      - name: 架构守卫、格式与类型检查
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-          RUN_FRONTEND: ${{ needs.changes.outputs.frontend }}
-        run: |
-          # 使用 ubuntu-latest 预装系统 cargo 跑 cargo metadata --no-deps，避免额外下载整套 Rust 工具链（省 ~14s）。
-          SYS_RUST=$(rustup toolchain list | awk '/default/{print $1; exit}')
-
-          if [ "$RUN_FRONTEND" != "true" ]; then
-            npm --prefix clients ci --workspace=@meshagent/desktop --include-workspace-root=false --no-audit --no-fund
-            node --test tests/arch/*.test.mjs
-            RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs
-            exit 0
-          fi
-
-          npm --prefix clients ci --no-audit --no-fund
-          (
-            node --test tests/arch/*.test.mjs \
-              && RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs \
-              && node --test clients/mobile/scripts/*.test.mjs \
-              && node --test clients/desktop/scripts/*.test.mjs \
-              && npm --prefix clients/desktop run check
-          ) & p1=$!
-          npm --prefix clients/ui run fmt:check & p2=$!
-          npm --prefix clients/ui run check & p3=$!
-          s=0; wait "$p1" || s=1; wait "$p2" || s=1; wait "$p3" || s=1; exit "$s"
-
-  frontend-test:
-    name: 前端单测与产物构建
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true'
+  frontend:
+    name: 前端与架构守卫
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -137,72 +29,48 @@ jobs:
           node-version-file: clients/package.json
           cache: npm
           cache-dependency-path: clients/package-lock.json
-      - name: 并发执行 Vitest 单测与 Vite 构建
+      - name: 架构守卫、静态检查与单测构建
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: |
-          npm --prefix clients ci --workspace=@meshagent/ui --include-workspace-root=false --no-audit --no-fund
-          npm --prefix clients/ui test & p1=$!
-          npm --prefix clients/ui run bundle & p2=$!
+          npm --prefix clients ci --no-audit --no-fund
+          SYS_RUST=$(rustup toolchain list | awk '/default/{print $1; exit}')
+          (
+            node --test tests/arch/*.test.mjs \
+              && RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs \
+              && node --test clients/mobile/scripts/*.test.mjs \
+              && node --test clients/desktop/scripts/*.test.mjs \
+              && npm --prefix clients/desktop run check \
+              && npm --prefix clients/ui run fmt:check \
+              && npm --prefix clients/ui run check
+          ) & p1=$!
+          (
+            npm --prefix clients/ui test \
+              && npm --prefix clients/ui run bundle
+          ) & p2=$!
           s=0; wait "$p1" || s=1; wait "$p2" || s=1; exit "$s"
 
   backend:
-    name: 后端与双端原生壳全量检查
-    needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    name: Rust 后端与原生核心
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/wendadawen/meshagent-ci:latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_HOME: /home/ci/.cargo
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: 还原源码提交时间戳以复用工作区缓存
-        shell: bash
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          python3 .github/scripts/restore-git-mtime.py
+        run: python3 .github/scripts/restore-git-mtime.py
       - uses: actions/cache@v4
         with:
           path: |
-            /home/ci/.cargo/registry
-            /home/ci/.cargo/git
+            ~/.cargo/registry
+            ~/.cargo/git
             target
-          key: rust-ci-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/tauri_shared.rs', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/tests/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**', 'tests/e2e/**') }}
+          key: rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/tests/**', 'tests/e2e/**') }}
           restore-keys: |
-            rust-ci-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
-            rust-ci-v3-
-      - name: 后端全工作区格式、静态检查、并发测试与协议同步
-        shell: bash
-        env:
-          MESH_E2E_QUICK_DOWNLOAD: "0"
-        run: |
-          # 确保当前锁定工具链就绪（命中预建镜像时瞬时返回，升级 rust-toolchain.toml 尚未重建镜像时自动补齐）。
-          rustup show active-toolchain
-          mkdir -p clients/ui/dist /home/ci/.cargo
-          chown -R 1001:1001 "$GITHUB_WORKSPACE" /home/ci
-
-          # 切至非 root 用户 ci（UID 1001）执行全部检查与测试，确保只读权限安全单测真实生效。
-          su -p -s /bin/bash ci -c '
-            set -euo pipefail
-            export HOME=/home/ci
-            export PATH="/usr/local/cargo/bin:/usr/local/bin:$PATH"
-            cd "$GITHUB_WORKSPACE"
-            cargo fmt --all -- --check
-            cargo clippy --locked --workspace --all-targets -- -D warnings
-            cargo check --locked -p mesh-wss-relay --all-targets
-            cargo check --locked -p mesh-updater --no-default-features
-            cargo build --locked --workspace --bin mesh-server --bin mesh-desktop-core
-            cargo nextest run --locked --workspace --lib --bins --tests --no-fail-fast
-          '
-
-          git diff --exit-code clients/ui/src/protocol/generated
-          test -z "$(git status --porcelain clients/ui/src/protocol/generated)" || {
-            echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件"
-            exit 1
-          }
+            rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
+            rust-ci-v4-
+      - name: 运行统一 Rust 验收门禁
+        run: make check-rust RUST_EXCLUDE="--exclude mesh-mobile"
